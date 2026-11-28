@@ -28,7 +28,7 @@ export interface KeyAgentState {
 /** Agents that sign in with a device code in the orchestrator (`<agent>_login_state`, `<agent>_login`). */
 export const SIGN_IN_AGENTS = ["copilot", "grok"] as const;
 export type SetupState = "none" | "queued" | "running" | "ready" | "failed";
-export type JobKind = "login" | "setup" | "run" | "suggest";
+export type JobKind = "login" | "setup" | "run" | "suggest" | "release";
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 
 export interface User {
@@ -169,6 +169,27 @@ export interface Run {
   conflict: string | null;
 }
 
+/** Release notes of a project (releases.ts); `content` is JSON ReleaseContent. */
+export interface Release {
+  id: number;
+  project_id: number;
+  /** Unguessable part of the public URL. */
+  token: string;
+  /** First day, `YYYY-MM-DD` (UTC). */
+  start_day: string;
+  /** Last day, included. */
+  end_day: string;
+  /** What the user asked the agent for (language, audience). */
+  instructions: string;
+  content: string;
+  /** The agent's newest job that writes the text. */
+  job_id: number | null;
+  /** When the notes went public; null while only the project's users see them. */
+  published: string | null;
+  created: string;
+  updated: string;
+}
+
 const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
 create table if not exists users (
@@ -225,6 +246,11 @@ create table if not exists identities (
 create table if not exists project_access (
   project_id integer not null references projects(id), name text not null,
   sealed text not null, hint text not null, updated text not null, primary key (project_id, name));
+create table if not exists releases (
+  id integer primary key, project_id integer not null references projects(id), token text not null unique,
+  start_day text not null, end_day text not null, instructions text not null default '', content text not null,
+  job_id integer, published text, created text not null, updated text not null);
+create index if not exists releases_project on releases(project_id, id);
 `;
 
 /** A key stored for one of a project's outside services: never the key, only its last characters. */
@@ -994,6 +1020,53 @@ export class Db {
     return this.all<Run & { repo: string; installation_id: number }>(
       "select r.*, p.repo, p.installation_id from runs r join projects p on p.id = r.project_id where r.media_cleared is null and r.status in ('done', 'failed', 'cancelled') and r.files != '[]' order by r.id",
     );
+  }
+
+  /** The project's PRs merged in [from, to), oldest first, as far as gespann heard. */
+  mergedPrs(projectId: number, from: string, to: string): { pr: number; closed: string }[] {
+    return this.all("select pr, closed from pulls where project_id = ? and merged = 1 and closed >= ? and closed < ? order by closed, pr", projectId, from, to);
+  }
+
+  createRelease(r: { project_id: number; token: string; start_day: string; end_day: string; instructions: string; content: string }): number {
+    return this.run(
+      "insert into releases (project_id, token, start_day, end_day, instructions, content, created, updated) values (?, ?, ?, ?, ?, ?, ?, ?)",
+      r.project_id,
+      r.token,
+      r.start_day,
+      r.end_day,
+      r.instructions,
+      r.content,
+      now(),
+      now(),
+    );
+  }
+
+  release(id: number): Release | undefined {
+    return this.one<Release>("select * from releases where id = ?", id);
+  }
+
+  releaseByToken(token: string): Release | undefined {
+    return this.one<Release>("select * from releases where token = ?", token);
+  }
+
+  releases(projectId: number): Release[] {
+    return this.all<Release>("select * from releases where project_id = ? order by id desc", projectId);
+  }
+
+  updateRelease(id: number, fields: Partial<Pick<Release, "content" | "instructions" | "job_id" | "published">>): void {
+    const keys = Object.keys(fields);
+    if (!keys.length) return;
+    const values = keys.map((k) => (fields as Record<string, string | number | null>)[k] ?? null);
+    this.run(`update releases set ${keys.map((k) => `${k} = ?`).join(", ")}, updated = ? where id = ?`, ...values, now(), id);
+  }
+
+  /** Cancels a job that has not started; a running one ends by itself. */
+  cancelJob(id: number): void {
+    this.run("update jobs set status = 'cancelled', finished = ? where id = ? and status = 'queued'", now(), id);
+  }
+
+  deleteRelease(id: number): void {
+    this.run("delete from releases where id = ?", id);
   }
 
   runs(projectId: number, limit = 50): Run[] {

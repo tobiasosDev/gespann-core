@@ -18,21 +18,27 @@ pub(crate) async fn suggest(cx: &Cx<'_>, p: &Project) -> Result<()> {
     res
 }
 
-async fn run_suggest(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<()> {
+/// The default branch's newest commit, checked out under the journal key `key`; `out` (an earlier answer) removed.
+pub(super) async fn checkout_default(cx: &Cx<'_>, b: &Sbx, p: &Project, key: &str, out: &str) -> Result<()> {
     let sb = cx.sb();
-    let out = format!("{}/suggested-checks.md", b.gespann);
-    let prompt_file = format!("{}/suggest-prompt.txt", b.gespann);
     cx.jr
-        .step("suggest.checkout", || async {
+        .step(key, || async {
             ensure_repo(cx, b, p).await?;
             git(cx, b, p, &format!("-C {} fetch --quiet origin {}", b.repo, q(&p.default_branch)), 600).await?;
-            let co = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach FETCH_HEAD 2>&1 && rm -f {out}", b.repo), 120).await?;
+            let co = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach FETCH_HEAD 2>&1 && rm -f {}", b.repo, q(out)), 120).await?;
             if co.exit_code != Some(0) {
                 bail!("checkout of {} failed: {}", p.default_branch, tail(&co.stdout, 800));
             }
             Ok(())
         })
-        .await?;
+        .await
+}
+
+async fn run_suggest(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<()> {
+    let sb = cx.sb();
+    let out = format!("{}/suggested-checks.md", b.gespann);
+    let prompt_file = format!("{}/suggest-prompt.txt", b.gespann);
+    checkout_default(cx, b, p, "suggest.checkout", &out).await?;
     cx.jr
         .step("suggest.prompt", || async {
             let input = json!({ "repo": p.repo, "repoDir": b.repo, "out": out, "current": p.criteria });

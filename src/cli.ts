@@ -187,7 +187,7 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   verify finish [--run id] [--wait s]    wait for alongside checks, judge verdict.json, tear down
   verify recipe --recipe f               check a recipe; prints {"ok","timeout","prompt"} or {"ok":false,"error"}
   verify flag <key> on|off --work dir    switch one feature flag on the running copy (for the tester)
-  verify prompt <tester|setup|repair|suggest> --input f.json
+  verify prompt <tester|setup|repair|suggest|release> --input f.json
                                          print an agent prompt (used by the orchestrator)
   mirror --url u --sizes phone-s,desktop [--notes f] [--out f] [--port n]
                                          show the copy at every size side by side; what you do in

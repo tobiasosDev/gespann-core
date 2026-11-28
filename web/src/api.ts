@@ -132,7 +132,7 @@ export interface SettingsSection {
 
 export interface RunningBox {
   job_id: number;
-  kind: "login" | "setup" | "run" | "suggest";
+  kind: "login" | "setup" | "run" | "suggest" | "release";
   project_id: number;
   repo: string;
   pr: number | null;
@@ -185,7 +185,7 @@ export interface ProjectRow {
 
 export interface JobRow {
   id: number;
-  kind: "login" | "setup" | "run" | "suggest";
+  kind: "login" | "setup" | "run" | "suggest" | "release";
   status: "queued" | "running" | "done" | "failed" | "cancelled";
   run_id: number | null;
   error: string | null;
@@ -362,4 +362,57 @@ export function duration(a: string | null, b: string | null): string {
   if (!a) return "–";
   const s = Math.max(0, Math.round(((b ? Date.parse(b) : Date.now()) - Date.parse(a)) / 1000));
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+/** One entry in a project's list of release notes. */
+export interface ReleaseRow {
+  id: number;
+  start: string;
+  end: string;
+  title: string;
+  features: number;
+  published: string | null;
+  created: string;
+  /** The agent writes the text right now. */
+  writing: boolean;
+  /** Why the agent's last try failed. */
+  error: string | null;
+}
+
+export interface ReleaseShot {
+  file: string;
+  caption: string;
+}
+
+export interface ReleaseFeature {
+  pr: number;
+  title: string;
+  text: string;
+  run: number;
+  video: string | null;
+  shots: ReleaseShot[];
+}
+
+export interface ReleaseContent {
+  title: string;
+  intro: string;
+  features: ReleaseFeature[];
+  others: { pr: number; title: string }[];
+}
+
+export interface ReleaseDetail {
+  id: number;
+  project_id: number;
+  start_day: string;
+  end_day: string;
+  instructions: string;
+  published: string | null;
+  updated: string;
+  writing: boolean;
+  error: string | null;
+  content: ReleaseContent;
+  project: { id: number; repo: string };
+  agentReady: boolean;
+  /** The public page, while published. */
+  url: string | null;
 }

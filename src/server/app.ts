@@ -13,7 +13,7 @@ import { ACCESS_NAME_RE, parseRecipe, type Access } from "../verify/recipe.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
-import { AGENT_PROVIDERS, type Db, type Project, SIGN_IN_AGENTS, type User } from "./db.ts";
+import { AGENT_PROVIDERS, type Db, type Project, type Release, SIGN_IN_AGENTS, type User } from "./db.ts";
 import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
 import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
@@ -26,6 +26,7 @@ import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INF
 import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
 import { recordPrState } from "./pulls.ts";
+import { applyEdit, copyMedia, LIMITS, mediaOf, periodOf, planRelease, releaseDir, releaseMarkdown, releasePage, removeMedia, type ReleaseContent, validDate } from "./releases.ts";
 import { afterGithub, landingAfterSignIn, linkTag, mountSignIn, signInMethods, syncRepos } from "./signin.ts";
 
 /**
@@ -777,6 +778,120 @@ export function createApp(d: AppDeps): Hono<Env> {
     const p = project(c, String(run.project_id));
     const runId = await queueRun(d, p, await d.github().pull(p.installation_id, p.repo, run.pr));
     return c.json({ runId });
+  });
+
+  // Release notes: the features merged between two dates, from their tests (releases.ts).
+  const releaseOf = (c: Context<Env>): { r: Release; p: Project } => {
+    const r = db.release(Number(c.req.param("rid")));
+    if (!r) throw new HttpError(404, "release notes not found");
+    return { r, p: project(c, String(r.project_id)) };
+  };
+  const writing = (r: Release) => {
+    const job = r.job_id ? db.job(r.job_id) : undefined;
+    return { writing: job?.status === "queued" || job?.status === "running", error: job?.status === "failed" ? job.error : null };
+  };
+  const startWriting = (p: Project, r: Pick<Release, "id">) => db.updateRelease(r.id, { job_id: db.enqueue(p.id, "release") });
+  const noteUrl = (r: Release) => `${config.baseUrl}/notes/${r.token}`;
+  const noteFile = (r: Release) => (file: string) => `${noteUrl(r)}/${encodeURIComponent(file)}`;
+
+  app.get("/api/projects/:id/releases", (c) => {
+    const p = project(c);
+    return c.json({
+      agentReady: db.agentReady(p.owner_id),
+      releases: db.releases(p.id).map((r) => {
+        const content = JSON.parse(r.content) as ReleaseContent;
+        return { id: r.id, start: r.start_day, end: r.end_day, title: content.title, features: content.features.length, published: r.published, created: r.created, ...writing(r) };
+      }),
+    });
+  });
+
+  app.post("/api/projects/:id/releases", async (c) => {
+    const p = project(c);
+    const body = await c.req.json<{ start?: unknown; end?: unknown; instructions?: unknown }>().catch(() => ({}) as Record<string, unknown>);
+    if (!validDate(body.start) || !validDate(body.end)) throw new HttpError(400, "start and end must be dates (YYYY-MM-DD)");
+    if (body.start > body.end) throw new HttpError(400, "the start date is after the end date");
+    const instructions = typeof body.instructions === "string" ? body.instructions.trim().slice(0, LIMITS.instructions) : "";
+    const plan = planRelease(db, p.id, p.repo, body.start, body.end);
+    if (!plan.content.features.length && !plan.content.others.length) throw new HttpError(409, `no pull request of ${p.repo} was merged between ${body.start} and ${body.end}`);
+    const id = db.createRelease({ project_id: p.id, token: randomBytes(16).toString("hex"), start_day: body.start, end_day: body.end, instructions, content: JSON.stringify(plan.content) });
+    db.updateRelease(id, { content: JSON.stringify(copyMedia(config.dataDir, id, plan)) });
+    if (db.agentReady(p.owner_id) && plan.content.features.length) startWriting(p, { id });
+    return c.json({ id });
+  });
+
+  app.get("/api/releases/:rid", (c) => {
+    const { r, p } = releaseOf(c);
+    const { token: _t, content, ...rest } = r;
+    return c.json({ ...rest, ...writing(r), content: JSON.parse(content) as ReleaseContent, project: { id: p.id, repo: p.repo }, agentReady: db.agentReady(p.owner_id), url: r.published ? noteUrl(r) : null });
+  });
+
+  app.get("/api/releases/:rid/media/:file{[A-Za-z0-9._-]+}", (c) => {
+    const { r } = releaseOf(c);
+    const file = c.req.param("file");
+    if (!mediaOf(JSON.parse(r.content) as ReleaseContent).has(file)) return c.text("Not found", 404);
+    return sendFile(c, join(releaseDir(config.dataDir, r.id), file), "private, max-age=3600");
+  });
+
+  app.post("/api/releases/:rid", async (c) => {
+    const { r } = releaseOf(c);
+    if (writing(r).writing) throw new HttpError(409, "the agent is still writing these notes");
+    let next: ReleaseContent;
+    try {
+      next = applyEdit(JSON.parse(r.content) as ReleaseContent, await c.req.json().catch(() => null));
+    } catch (err) {
+      throw new HttpError(400, (err as Error).message);
+    }
+    db.updateRelease(r.id, { content: JSON.stringify(next) });
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/releases/:rid/write", async (c) => {
+    const { r, p } = releaseOf(c);
+    if (!db.agentReady(p.owner_id)) throw new HttpError(409, "connect an agent in Settings first");
+    if (writing(r).writing) return c.json({ ok: true });
+    const body = await c.req.json<{ instructions?: unknown }>().catch(() => ({}) as Record<string, unknown>);
+    if (typeof body.instructions === "string") db.updateRelease(r.id, { instructions: body.instructions.trim().slice(0, LIMITS.instructions) });
+    startWriting(p, r);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/releases/:rid/publish", async (c) => {
+    const { r } = releaseOf(c);
+    const { on } = await c.req.json<{ on?: unknown }>().catch(() => ({ on: undefined }));
+    if (typeof on !== "boolean") throw new HttpError(400, "on must be true or false");
+    if (on && writing(r).writing) throw new HttpError(409, "the agent is still writing these notes");
+    db.updateRelease(r.id, { published: on ? (r.published ?? new Date().toISOString()) : null });
+    return c.json({ ok: true, url: on ? noteUrl(r) : null });
+  });
+
+  app.post("/api/releases/:rid/delete", (c) => {
+    const { r } = releaseOf(c);
+    if (r.job_id && writing(r).writing) db.cancelJob(r.job_id);
+    db.deleteRelease(r.id);
+    removeMedia(config.dataDir, r.id);
+    return c.json({ ok: true });
+  });
+
+  // Published notes: public to everyone with the link, gone again when unpublished.
+  const published = (c: Context<Env>) => {
+    const r = db.releaseByToken(c.req.param("token") ?? "");
+    return r?.published ? r : undefined;
+  };
+  app.get("/notes/:token{[0-9a-f]{32}}", (c) => {
+    const r = published(c);
+    if (!r) return c.text("Not found", 404);
+    return c.html(releasePage(JSON.parse(r.content) as ReleaseContent, periodOf(r.start_day, r.end_day), noteFile(r), `${noteUrl(r)}/notes.md`));
+  });
+  app.get("/notes/:token{[0-9a-f]{32}}/notes.md", (c) => {
+    const r = published(c);
+    if (!r) return c.text("Not found", 404);
+    return c.body(releaseMarkdown(JSON.parse(r.content) as ReleaseContent, noteFile(r)), 200, { "Content-Type": "text/markdown; charset=utf-8" });
+  });
+  app.get("/notes/:token{[0-9a-f]{32}}/:file{[A-Za-z0-9._-]+}", (c) => {
+    const r = published(c);
+    const file = c.req.param("file");
+    if (!r || !mediaOf(JSON.parse(r.content) as ReleaseContent).has(file)) return c.text("Not found", 404);
+    return sendFile(c, join(releaseDir(config.dataDir, r.id), file), "public, max-age=300");
   });
 
   const signedIn = (c: Context<Env>, userId: number) => {

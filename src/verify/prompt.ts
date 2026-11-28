@@ -253,6 +253,44 @@ Only write that file. Reply with the same lines.
 `;
 }
 
+export interface ReleaseInput {
+  repo: string;
+  repoDir: string;
+  out: string;
+  start: string;
+  end: string;
+  /** The user's wishes: language, audience, tone. */
+  instructions?: string;
+  features: { pr: number; title: string; summary: string; checks: string[]; shots?: { file: string; caption: string }[] }[];
+  others: { pr: number; title: string }[];
+}
+
+/** Release notes for readers, from what the tester saw of each merged change. */
+export function releasePrompt(r: ReleaseInput): string {
+  const features = r.features
+    .map((f) => {
+      const shots = (f.shots ?? []).map((x) => `    - ${x.file}: ${x.caption || "(no caption)"}`).join("\n") || "    (none)";
+      return `- PR #${f.pr}: ${f.title}\n  The tester saw: ${f.summary || "(no summary)"}\n  Checks that passed:\n${f.checks.map((c) => `    - ${c}`).join("\n") || "    (none)"}\n  Screenshots (file: what it shows):\n${shots}`;
+    })
+    .join("\n");
+  const others = r.others.length ? `\nAlso merged, with nothing visible to show:\n${r.others.map((o) => `- PR #${o.pr}: ${o.title}`).join("\n")}\n` : "";
+  return `You write the release notes of ${r.repo} for the changes merged from ${r.start} to ${r.end}. The repository is checked out at ${r.repoDir}; read its README if you need to know what the product is and whom it is for. Do not build, install or start anything, and do not change files in the repository.
+
+An acceptance tester tried each change in a copy of the app. What the tester saw is your source; the readers are the product's users, not its developers:
+${features}
+${others}
+Write ${r.out} as JSON: {"title": "...", "intro": "...", "features": [{"pr": 12, "title": "...", "text": "...", "shots": [{"file": "file.png", "caption": "..."}]}]}, one entry per PR of the first list, in the order that serves readers best (the biggest change first). The PRs merged with nothing visible get no entry; they are listed by title as they are.
+- title: the release's headline, at most 80 characters.
+- intro: two or three sentences on what this release brings.
+- Each feature's title: what users can now do, at most 80 characters, no "feat:" or PR numbers.
+- Each feature's text: two to four sentences on what changed for users and why it helps. Plain text, no Markdown, no mention of tests, testers, checks, copies, fakes or pull requests.
+- Each feature's shots: the screenshots from its list that show this change, best first, at most 3, each with a caption for readers of at most 100 characters. Leave out sign-in, settings and other screens that look the same as before; an empty list when none shows the change.
+- Never invent a feature or a detail the source does not support.
+${r.instructions?.trim() ? `\nThe user asks: ${r.instructions.trim()}\n` : "\nWrite in English.\n"}
+Only write that file. Reply with "done".
+`;
+}
+
 export interface RepairInput {
   repo: string;
   repoDir: string;
@@ -284,7 +322,7 @@ Only if not even a fake can stand in (physical hardware the app reads, such as a
 `;
 }
 
-export const PROMPT_KINDS = ["tester", "setup", "repair", "suggest"] as const;
+export const PROMPT_KINDS = ["tester", "setup", "repair", "suggest", "release"] as const;
 export type PromptKind = (typeof PROMPT_KINDS)[number];
 
 /**
@@ -311,5 +349,7 @@ export function promptFor(kind: PromptKind, input: Record<string, unknown>): str
       const s = input as { repo: string; repoDir: string; out: string; current?: string };
       return suggestPrompt(s.repo, s.repoDir, s.out, s.current ?? "");
     }
+    case "release":
+      return releasePrompt(input as unknown as ReleaseInput);
   }
 }
