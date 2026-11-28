@@ -1,15 +1,17 @@
 import { readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { preExisting, type Judged } from "../verify/verdict.ts";
-import { conflictNote } from "./comment.ts";
+import { CLIP, conflictNote } from "./comment.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
+import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
 
 /**
  * MCP server (Streamable HTTP, stateless JSON responses) for coding agents: the status of a run, its
  * issues, the review text, the screenshots and the recording. The one tool that changes state,
- * rerun, tests a PR's current head again; nothing here cancels or approves.
+ * rerun, tests a PR's current head again; nothing here cancels or approves. It also serves one agent
+ * skill (skill.ts): wait for the result, fix what the tester found, show the user what it saw.
  */
 
 /** Who asks: a user sees the projects of repositories they can access; the operator sees all. */
@@ -36,6 +38,7 @@ export const MAX_RUNS_PER_HEAD = 3;
 
 const INSTRUCTIONS =
   "gespann tests pull requests in a production-near copy of the app and writes a verdict (PASS, FAIL, BLOCKED, SKIP) with checks, screenshots and a recording. " +
+  `After you open or push to a pull request in a repository gespann tests, read the skill ${SKILL_URI} (resources/read) and follow it: wait for the result, fix what the tester found, then show the user the result with screenshots. ` +
   "Start with get_run (repo + pr gives the newest run of a PR); its `issues` list what failed or blocked. An issue of kind pre_existing failed the same way on the base branch: it did not fail the run and is no fault of the PR, so fix it only when the PR is meant to. An issue of kind merge_conflict means the PR was not tested because its branch conflicts with the base: update the branch and resolve the conflicts yourself, then push. Otherwise do not rebase or merge the base just to catch up: every run merges the PR into its base branch as it is when the run starts. When the base got changes after a PASS that may affect the PR, use rerun. get_review returns the PR comment, get_run_file a screenshot (as an image) or the recording (as a link), get_run_log the job log. rerun tests the PR's current head again, e.g. after a run failed on something outside the PR or after you pushed a fix that did not start a run; it does nothing while a run of the PR is queued or running, and stops after " +
   `${MAX_RUNS_PER_HEAD} runs of the same head. No tool cancels or approves anything.`;
 
@@ -129,6 +132,34 @@ function issuesOf(run: Run, judged: Judged | null) {
   return issues;
 }
 
+const SHOW_SCREENSHOTS = 3;
+
+/**
+ * What a coding agent shows the person after a run: a few screenshots with what the tester saw on
+ * each (what went wrong first, then goals, then passed checks), the video of the change and the run page.
+ */
+function showUser(d: McpDeps, run: Run, judged: Judged | null) {
+  const files = filesOf(run);
+  const v = judged?.verdict;
+  const items = [
+    ...(v?.checks ?? []).filter((c) => c.result !== "pass" && !preExisting(c)).map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
+    ...(v?.goals ?? []).map((g) => ({ check: `${g.issue}: ${g.goal}`, result: g.result as string, observed: g.observed, proof: g.proof })),
+    ...(v?.checks ?? []).filter((c) => c.result === "pass").map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
+  ];
+  const seen = new Set<string>();
+  const screenshots: { url: string; check: string; result: string; observed: string }[] = [];
+  for (const it of items) {
+    const file = (it.proof ?? []).find((f) => kindOf(f) === "image" && files.includes(f) && !seen.has(f));
+    if (!file) continue;
+    seen.add(file);
+    screenshots.push({ url: fileUrl(d, run, file), check: it.check, result: it.result, observed: it.observed });
+    if (screenshots.length === SHOW_SCREENSHOTS) break;
+  }
+  const videos = files.filter((f) => kindOf(f) === "video");
+  const video = videos.includes(CLIP) ? CLIP : videos[0];
+  return { screenshots, video: video && !run.media_cleared ? fileUrl(d, run, video) : null, run: runUrl(d, run) };
+}
+
 /** The merge gate for this run's PR, from gespann's own memory (no GitHub call). */
 function mergeGate(d: McpDeps, p: Project, run: Run) {
   if (!p.gate) return { on: false };
@@ -175,7 +206,7 @@ const TOOLS: Tool[] = [
     name: "get_run",
     title: "Get run",
     description:
-      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, and the issues to act on. Give run_id, or repo and pr for the newest run of that pull request.",
+      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, the issues to act on, and show_user: up to three screenshot URLs with what the tester saw, the video and the run page, to show the user. Give run_id, or repo and pr for the newest run of that pull request.",
     inputSchema: {
       type: "object",
       properties: { run_id: { type: "integer" }, repo: { type: "string", description: "owner/repo or project id" }, pr: { type: "integer", minimum: 1 } },
@@ -199,6 +230,7 @@ const TOOLS: Tool[] = [
         ...(judged?.access?.length ? { access: judged.access } : {}),
         proof: judged?.verdict?.proof ?? [],
         files: files.map((f) => ({ name: f, kind: kindOf(f), url: fileUrl(d, run, f) })),
+        show_user: showUser(d, run, judged),
         ...(run.media_cleared ? { media_deleted: `${run.media_cleared}: screenshots and recording were deleted after the PR closed` } : {}),
       });
     },
@@ -340,7 +372,7 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
       const asked = String(msg.params?.protocolVersion ?? "");
       return reply(msg.id, {
         protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
-        capabilities: { tools: { listChanged: false } },
+        capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, extensions: { "io.modelcontextprotocol/skills": {} } },
         serverInfo: { name: "gespann", title: "gespann", version: VERSION },
         instructions: INSTRUCTIONS,
       });
@@ -351,6 +383,19 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
       return reply(msg.id, {
         tools: TOOLS.map((t) => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: { title: t.title, readOnlyHint: !t.writes, destructiveHint: false, idempotentHint: !t.writes, openWorldHint: !!t.writes } })),
       });
+    // The agent skill, as the MCP skills extension serves it and as a plain resource for other clients.
+    case "resources/list":
+      return reply(msg.id, { resources: [SKILL_RESOURCE] });
+    case "resources/templates/list":
+      return reply(msg.id, { resourceTemplates: [] });
+    case "resources/read":
+      if (msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, `unknown resource ${JSON.stringify(msg.params?.uri)}`);
+      return reply(msg.id, { contents: [{ uri: SKILL_URI, mimeType: "text/markdown", text: SKILL_MD }] });
+    case "skills/list":
+      return reply(msg.id, { resultType: "complete", skills: [SKILL_ENTRY], ttlMs: 300_000, cacheScope: "public" });
+    case "skills/get":
+      if (msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, `unknown skill ${JSON.stringify(msg.params?.uri)}`);
+      return reply(msg.id, { resultType: "complete", skill: SKILL_ENTRY, ttlMs: 300_000, cacheScope: "public" });
     case "tools/call": {
       const tool = TOOLS.find((t) => t.name === msg.params?.name);
       if (!tool) return fail(msg.id, -32602, `unknown tool ${JSON.stringify(msg.params?.name)}`);
