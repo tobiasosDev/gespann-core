@@ -5,6 +5,7 @@ import type { AppDeps, Env } from "./app.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { skipClosedRuns, withPrLock } from "./gate.ts";
 import { awaitChecks, ended, issuesText, pendingCheck, prContext, refusal, report } from "./jobs.ts";
+import type { JiraAccess, JiraNet } from "./jira.ts";
 import { open } from "./openrouter.ts";
 
 /**
@@ -91,6 +92,22 @@ function linearKeyOf(d: AppDeps, p: Project): string | Error | null {
   } catch {
     return new Error("the Linear key cannot be opened with this SESSION_SECRET; connect Linear again in Settings");
   }
+}
+
+/** The project owner's Jira, null without one, or an Error when the stored token no longer opens. */
+function jiraOf(d: AppDeps, p: Project): JiraAccess | Error | null {
+  const j = d.db.jira(p.owner_id);
+  if (!j?.jira_token || !j.jira_url) return null;
+  try {
+    return { url: j.jira_url, user: j.jira_user ?? "", token: open(d.config.sessionSecret, j.jira_token) };
+  } catch {
+    return new Error("the Jira token cannot be opened with this SESSION_SECRET; connect Jira again in Settings");
+  }
+}
+
+/** How this instance calls Jira. */
+export function jiraNet(d: AppDeps): JiraNet {
+  return { fetchImpl: d.fetch, allowPrivate: d.config.jiraAllowPrivate, lookup: d.lookup };
 }
 
 export function mountInternal(app: Hono<Env>, d: AppDeps): void {
@@ -191,7 +208,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
     try {
-      const { prText, issues, unread } = await prContext(d.github(), found.p, found.run.pr, linearKeyOf(d, found.p), d.fetch);
+      const { prText, issues, unread } = await prContext(d.github(), found.p, found.run.pr, { linear: linearKeyOf(d, found.p), jira: jiraOf(d, found.p) }, jiraNet(d));
       return c.json({ prText, issues, issuesMd: issuesText(issues), unread });
     } catch (err) {
       return upstream(c, err);

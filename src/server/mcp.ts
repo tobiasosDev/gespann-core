@@ -175,7 +175,7 @@ const TOOLS: Tool[] = [
     name: "get_run",
     title: "Get run",
     description:
-      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, and the issues to act on. Give run_id, or repo and pr for the newest run of that pull request.",
+      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, and the issues to act on. Give run_id, or repo and pr for the newest run of that pull request.",
     inputSchema: {
       type: "object",
       properties: { run_id: { type: "integer" }, repo: { type: "string", description: "owner/repo or project id" }, pr: { type: "integer", minimum: 1 } },

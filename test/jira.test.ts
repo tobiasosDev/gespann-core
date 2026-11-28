@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createApp } from "../src/server/app.ts";
+import { loadConfig } from "../src/server/config.ts";
+import { Db } from "../src/server/db.ts";
+import type { Github, LinkedIssue, PullRequest } from "../src/server/github.ts";
+import { type JiraAccess, jiraBaseUrl, jiraIssues, jiraRefs, jiraSite, type Lookup } from "../src/server/jira.ts";
+import { prContext } from "../src/server/jobs.ts";
+import { renderComment } from "../src/server/comment.ts";
+import { open as openKey } from "../src/server/openrouter.ts";
+import { parseRecipe } from "../src/verify/recipe.ts";
+import { finish, prepare } from "../src/verify/run.ts";
+
+const CLOUD: JiraAccess = { url: "https://acme.atlassian.net", user: "tobi@acme.com", token: "ATATT3xFfGF0abc" };
+const DC: JiraAccess = { url: "https://jira.acme.com/jira", user: "", token: "NjQ2Mzk4OTc0NTY3OkPAT" };
+const PUBLIC: Lookup = async () => ["203.0.113.7"];
+
+function pull(over: Partial<PullRequest> = {}): PullRequest {
+  return {
+    number: 4,
+    node_id: "PR_4",
+    title: "Export orders",
+    body: "",
+    draft: false,
+    state: "open",
+    merged: false,
+    head: { sha: "a".repeat(40), ref: "feature/ENG-12-export-orders", repo: { full_name: "acme/shop" } },
+    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "acme/shop" } },
+    labels: [],
+    html_url: "https://github.com/acme/shop/pull/4",
+    ...over,
+  };
+}
+
+type Known = Record<string, { summary: string; description?: unknown }>;
+
+/** A fake Jira at `base`: REST v2 issues, myself and serverInfo; records each request. */
+function fakeJira(base: string, known: Known, deployment: "Cloud" | "Server" = "Cloud") {
+  const calls: { url: string; auth: string | null; redirect: RequestRedirect | undefined }[] = [];
+  let fail: { status: number; body: string } | null = null;
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    calls.push({ url, auth: new Headers(init.headers).get("authorization"), redirect: init.redirect });
+    const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
+    if (fail) return new Response(fail.body, { status: fail.status });
+    assert.ok(url.startsWith(`${base}/rest/api/2/`), url);
+    const path = url.slice(base.length);
+    if (path === "/rest/api/2/myself") return json({ displayName: "Tobi", name: "tobi" });
+    if (path === "/rest/api/2/serverInfo") return json({ serverTitle: "Acme Jira", deploymentType: deployment });
+    const m = /^\/rest\/api\/2\/issue\/([^?]+)\?fields=summary,description$/.exec(path);
+    if (!m) return json({ errorMessages: ["not found"] }, 404);
+    const key = decodeURIComponent(m[1] ?? "");
+    const issue = known[key];
+    return issue ? json({ key, fields: issue }) : json({ errorMessages: ["Issue does not exist or you do not have permission to see it."] }, 404);
+  }) as typeof fetch;
+  return { fetchImpl, calls, failWith: (status: number, body: unknown) => (fail = { status, body: typeof body === "string" ? body : JSON.stringify(body) }) };
+}
+
+test("Jira address: an issue link or a board page gives the site; Cloud has no context path, a self-hosted Jira keeps its own", () => {
+  assert.equal(jiraBaseUrl("https://acme.atlassian.net/browse/ENG-12"), "https://acme.atlassian.net");
+  assert.equal(jiraBaseUrl(" https://acme.atlassian.net/jira/software/projects/ENG/boards/1 "), "https://acme.atlassian.net");
+  assert.equal(jiraBaseUrl("https://jira.acme.com/jira/browse/ENG-12"), "https://jira.acme.com/jira");
+  assert.equal(jiraBaseUrl("https://jira.acme.com:8443/secure/Dashboard.jspa"), "https://jira.acme.com:8443");
+  assert.equal(jiraBaseUrl("http://10.0.0.5:8080/"), "http://10.0.0.5:8080");
+  assert.throws(() => jiraBaseUrl("jira.acme.com"), /enter your Jira's address/);
+  assert.throws(() => jiraBaseUrl("ftp://jira.acme.com"), /https:\/\//);
+  assert.throws(() => jiraBaseUrl("https://tobi:pw@jira.acme.com"), /own fields/);
+});
+
+test("Jira keys the PR resolves: branch, title, closing words, and links into this Jira only", () => {
+  assert.deepEqual(jiraRefs(pull(), CLOUD.url), ["ENG-12"], "Jira's branch name");
+  assert.deepEqual(
+    jiraRefs(
+      pull({
+        head: { sha: "a", ref: "main", repo: null },
+        title: "[OPS-7] Export orders",
+        body: "Fixes ENG-3, closes https://acme.atlassian.net/browse/ENG-44.\nSee ENG-99. Resolves https://other.atlassian.net/browse/ENG-50.\nFixes [slow export](https://ACME.atlassian.net/browse/eng-60) and closes https://linear.app/acme/issue/ENG-70/x.",
+      }),
+      CLOUD.url,
+    ),
+    ["OPS-7", "ENG-3", "ENG-44", "ENG-60"],
+  );
+  const dc = pull({ head: { sha: "a", ref: "main", repo: null }, title: "x", body: "Fixes https://jira.acme.com/jira/browse/ENG-1, fixes https://jira.acme.com/browse/ENG-2" });
+  assert.deepEqual(jiraRefs(dc, DC.url), ["ENG-1"], "a self-hosted Jira's context path is part of the site");
+});
+
+test("Jira Cloud issues: email and API token as Basic auth, unknown keys left out, no redirects followed", async () => {
+  const j = fakeJira(CLOUD.url, { "ENG-12": { summary: "Export orders", description: "Admins export all orders as *CSV*." }, "ENG-3": { summary: "Paging", description: null } });
+  const got = await jiraIssues(CLOUD, pull({ title: "Export orders UTF-8", body: "Fixes ENG-3" }), { fetchImpl: j.fetchImpl, lookup: PUBLIC });
+  assert.deepEqual(got, [
+    { ref: "ENG-12", title: "Export orders", body: "Admins export all orders as *CSV*.", url: "https://acme.atlassian.net/browse/ENG-12" },
+    { ref: "ENG-3", title: "Paging", body: "", url: "https://acme.atlassian.net/browse/ENG-3" },
+  ]);
+  assert.deepEqual(
+    j.calls.map((c) => c.url),
+    ["ENG-12", "UTF-8", "ENG-3"].map((k) => `https://acme.atlassian.net/rest/api/2/issue/${k}?fields=summary,description`),
+  );
+  assert.equal(j.calls[0]?.auth, `Basic ${Buffer.from("tobi@acme.com:ATATT3xFfGF0abc").toString("base64")}`);
+  assert.ok(j.calls.every((c) => c.redirect === "manual"));
+
+  const none = fakeJira(CLOUD.url, {});
+  assert.deepEqual(await jiraIssues(CLOUD, pull({ head: { sha: "a", ref: "main", repo: null } }), { fetchImpl: none.fetchImpl, lookup: PUBLIC }), []);
+  assert.equal(none.calls.length, 0, "a PR without a key costs no request");
+
+  j.failWith(401, "");
+  await assert.rejects(jiraIssues(CLOUD, pull(), { fetchImpl: j.fetchImpl, lookup: PUBLIC }), /Jira 401: .*user or token wrong/);
+  j.failWith(200, "<html>Log in</html>");
+  await assert.rejects(jiraIssues(CLOUD, pull(), { fetchImpl: j.fetchImpl, lookup: PUBLIC }), /not Jira's API/);
+  j.failWith(302, "");
+  await assert.rejects(jiraIssues(CLOUD, pull(), { fetchImpl: j.fetchImpl, lookup: PUBLIC }), /redirects/);
+});
+
+test("self-hosted Jira Data Center: a personal access token as Bearer, the context path in every URL", async () => {
+  const j = fakeJira(DC.url, { "ENG-12": { summary: "Export orders", description: "h2. Goal\nAll orders." } }, "Server");
+  const got = await jiraIssues(DC, pull(), { fetchImpl: j.fetchImpl, lookup: PUBLIC });
+  assert.deepEqual(got, [{ ref: "ENG-12", title: "Export orders", body: "h2. Goal\nAll orders.", url: "https://jira.acme.com/jira/browse/ENG-12" }]);
+  assert.equal(j.calls[0]?.auth, "Bearer NjQ2Mzk4OTc0NTY3OkPAT");
+  assert.deepEqual(await jiraSite(DC, { fetchImpl: j.fetchImpl, lookup: PUBLIC }), { url: DC.url, title: "Acme Jira", deployment: "Server", user: "Tobi" });
+});
+
+test("the hosted service calls Jira only over https at public addresses; JIRA_ALLOW_PRIVATE opens the private network", async () => {
+  const j = fakeJira("http://10.0.0.5:8080", { "ENG-12": { summary: "Export orders" } }, "Server");
+  const inside: JiraAccess = { url: "http://10.0.0.5:8080", user: "", token: "pat" };
+  await assert.rejects(jiraIssues(inside, pull(), { fetchImpl: j.fetchImpl }), /https only/);
+  await assert.rejects(jiraIssues({ ...inside, url: "https://10.0.0.5" }, pull(), { fetchImpl: j.fetchImpl }), /private network/);
+  for (const addr of ["127.0.0.1", "169.254.169.254", "192.168.1.4", "::1", "fd00::1", "::ffff:10.0.0.1", "100.64.0.1"]) {
+    await assert.rejects(jiraIssues({ ...DC, url: "https://jira.internal" }, pull(), { fetchImpl: j.fetchImpl, lookup: async () => [addr] }), /private network/, addr);
+  }
+  await assert.rejects(jiraIssues(DC, pull(), { fetchImpl: j.fetchImpl, lookup: async () => ["203.0.113.7", "10.1.1.1"] }), /private network/, "every address of the name counts");
+  await assert.rejects(jiraIssues(DC, pull(), { fetchImpl: j.fetchImpl, lookup: async () => Promise.reject(new Error("ENOTFOUND")) }), /does not resolve/);
+  assert.equal(j.calls.length, 0, "none of them was called");
+  // The check and the connection resolve separately: a name that looked public to the check still cannot connect to a private address.
+  await assert.rejects(jiraIssues({ ...DC, url: "https://localhost:9" }, pull(), { lookup: PUBLIC }), /resolves to a private address/);
+  const huge = (async () => new Response("x".repeat(2 << 20), { status: 200 })) as unknown as typeof fetch;
+  await assert.rejects(jiraIssues(DC, pull(), { fetchImpl: huge, lookup: PUBLIC }), /more than 1 MB/, "an endless answer is cut off");
+  let cancelled = false;
+  const redirect = (async () => new Response(new ReadableStream({ pull: (c) => c.enqueue(new Uint8Array(1024)), cancel: () => void (cancelled = true) }), { status: 302, headers: { location: "https://jira.acme.com/login" } })) as unknown as typeof fetch;
+  await assert.rejects(jiraIssues(DC, pull(), { fetchImpl: redirect, lookup: PUBLIC }), /redirects to https:\/\/jira\.acme\.com\/login/);
+  assert.ok(cancelled, "a redirect's body is not read on");
+
+  const got = await jiraIssues(inside, pull(), { fetchImpl: j.fetchImpl, allowPrivate: true });
+  assert.deepEqual(got.map((i) => i.url), ["http://10.0.0.5:8080/browse/ENG-12"]);
+  assert.equal(loadConfig({ JIRA_ALLOW_PRIVATE: "1" }).jiraAllowPrivate, true);
+  assert.equal(loadConfig({}).jiraAllowPrivate, false);
+});
+
+test("the tester's context: GitHub, Linear and Jira issues together, each key once; Jira down keeps the rest and says so", async () => {
+  const gh = {
+    pull: async () => pull({ body: "Fixes #2, fixes OPS-5" }),
+    linkedIssues: async (): Promise<LinkedIssue[]> => [{ ref: "#2", title: "Checkout", body: "Users pay.", url: "https://github.com/acme/shop/issues/2" }],
+  } as unknown as Github;
+  const p = { installation_id: 9, repo: "acme/shop" } as never;
+  const j = fakeJira(CLOUD.url, { "ENG-12": { summary: "Export orders" }, "OPS-5": { summary: "Slow export" } });
+  const both = await prContext(gh, p, 4, { jira: CLOUD }, { fetchImpl: j.fetchImpl, lookup: PUBLIC });
+  assert.deepEqual(both.issues.map((i) => i.ref), ["#2", "ENG-12", "OPS-5"]);
+  assert.equal(both.unread, null);
+
+  // Linear and Jira both know ENG-12: the tester judges it once.
+  const linearFetch = (async (url: string, init: RequestInit) =>
+    url.startsWith("https://api.linear.app")
+      ? new Response(JSON.stringify({ data: { attachmentsForURL: { nodes: [] }, issues: { nodes: [{ identifier: "ENG-12", title: "Export (Linear)", description: "", url: "https://linear.app/acme/issue/ENG-12/x" }] } } }))
+      : j.fetchImpl(url, init)) as typeof fetch;
+  const twice = await prContext(gh, p, 4, { linear: `lin_api_${"a".repeat(40)}`, jira: CLOUD }, { fetchImpl: linearFetch, lookup: PUBLIC });
+  assert.deepEqual(twice.issues.map((i) => `${i.ref} ${i.title}`), ["#2 Checkout", "ENG-12 Export (Linear)", "OPS-5 Slow export"]);
+
+  j.failWith(503, { errorMessages: ["Jira is down for maintenance"] });
+  const down = await prContext(gh, p, 4, { jira: CLOUD }, { fetchImpl: j.fetchImpl, lookup: PUBLIC });
+  assert.deepEqual(down.issues.map((i) => i.ref), ["#2"]);
+  assert.match(String(down.unread), /^Jira issue goals not checked: Jira 503: Jira is down for maintenance$/);
+
+  const sealedOff = await prContext(gh, p, 4, { jira: new Error("the Jira token cannot be opened with this SESSION_SECRET; connect Jira again in Settings") });
+  assert.match(String(sealedOff.unread), /connect Jira again in Settings/);
+});
+
+test("Settings → Jira: checked against that Jira, token kept sealed, the site shown until disconnected", async () => {
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-jira-")), SESSION_SECRET: "s3cret" });
+  const db = new Db(":memory:");
+  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
+  db.createSession("s".repeat(64), u.id);
+  const j = fakeJira(CLOUD.url, {});
+  const server = createApp({ config, db, github: () => ({}) as Github, githubReady: () => false, fetch: j.fetchImpl, lookup: PUBLIC });
+  const headers = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1", "Content-Type": "application/json" };
+  const post = (path: string, body: unknown) => server.request(path, { method: "POST", headers, body: JSON.stringify(body) });
+  const settings = async () => (await (await server.request("/api/settings", { headers })).json()) as { jira: unknown };
+  const error = async (r: Response) => ((await r.json()) as { error: string }).error;
+
+  assert.deepEqual((await settings()).jira, { site: null });
+  assert.match(await error(await post("/api/settings/jira", { url: "https://acme.atlassian.net", token: "t" })), /Jira Cloud needs the email/);
+  assert.match(await error(await post("/api/settings/jira", { url: "https://acme.atlassian.net", user: "tobi@acme.com", token: "" })), /API token/);
+  assert.match(await error(await post("/api/settings/jira", { url: "http://localhost:8080", token: "t" })), /Jira did not accept the connection: gespann reaches Jira over https only/);
+  assert.equal(j.calls.length, 0, "nothing invalid reaches a Jira");
+
+  const ok = await post("/api/settings/jira", { url: "https://acme.atlassian.net/browse/ENG-1", user: " tobi@acme.com ", token: " ATATT3xFfGF0abc " });
+  assert.equal(ok.status, 200);
+  assert.deepEqual((await settings()).jira, { site: { url: "https://acme.atlassian.net", title: "Acme Jira", deployment: "Cloud", user: "Tobi" } });
+  const stored = db.jira(u.id);
+  assert.equal(stored?.jira_url, "https://acme.atlassian.net");
+  assert.equal(stored?.jira_user, "tobi@acme.com");
+  assert.ok(stored?.jira_token && !stored.jira_token.includes("ATATT3xFfGF0abc"), "never in the clear");
+  assert.equal(openKey("s3cret", stored?.jira_token ?? ""), "ATATT3xFfGF0abc");
+
+  j.failWith(401, "");
+  const refused = await post("/api/settings/jira", { url: "https://acme.atlassian.net", user: "tobi@acme.com", token: "wrong" });
+  assert.equal(refused.status, 400);
+  assert.match(await error(refused), /Jira did not accept the connection: Jira 401: user or token wrong/);
+  assert.equal(openKey("s3cret", db.jira(u.id)?.jira_token ?? ""), "ATATT3xFfGF0abc", "a refused token does not replace the working one");
+
+  // A self-hosted Jira with username and password: the password stays as typed.
+  const dc = fakeJira("https://jira.acme.com", {}, "Server");
+  const dcServer = createApp({ config, db, github: () => ({}) as Github, githubReady: () => false, fetch: dc.fetchImpl, lookup: PUBLIC });
+  const pw = await dcServer.request("/api/settings/jira", { method: "POST", headers, body: JSON.stringify({ url: "https://jira.acme.com", user: "tobi", token: " correct horse " }) });
+  assert.equal(pw.status, 200);
+  assert.equal(dc.calls[0]?.auth, `Basic ${Buffer.from("tobi: correct horse ").toString("base64")}`);
+  assert.equal(openKey("s3cret", db.jira(u.id)?.jira_token ?? ""), " correct horse ");
+
+  assert.equal((await post("/api/settings/jira/disconnect", {})).status, 200);
+  assert.deepEqual((await settings()).jira, { site: null });
+  assert.equal(db.jira(u.id)?.jira_token, null);
+});
+
+test("a goal from a self-hosted Jira over http keeps its link on the run and in the PR comment", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-jira-")));
+  writeFileSync(join(dir, "verify.yml"), "");
+  const c = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
+  const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:1\n');
+  assert.ok((await prepare(c, r)).ok);
+  mkdirSync(c.out, { recursive: true });
+  writeFileSync(join(c.work, "issues.json"), JSON.stringify([{ ref: "FIX-42", url: "http://jira.internal:8080/browse/FIX-42" }, { ref: "X-1", url: "javascript:alert(1)" }]));
+  writeFileSync(join(c.out, "a.png"), Buffer.from("89504e470d0a1a0a", "hex"));
+  const goal = (issue: string) => ({ issue, goal: "it works", observed: "it works", result: "met", proof: ["a.png"] });
+  const check = { expect: "Export works", observed: "CSV downloaded", result: "pass", proof: ["a.png"] };
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "s", checks: [check], goals: [goal("FIX-42"), goal("X-1")], proof: ["a.png"] }));
+  const f = await finish(c, r, 1000);
+  assert.deepEqual(f.judged.verdict?.goals?.map((g) => g.url), ["http://jira.internal:8080/browse/FIX-42", undefined], "http and https links only");
+  const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["a.png"], fileUrl: (x) => `https://x/${x}`, runUrl: "u", head: "abcdef1", baseRef: "main" });
+  assert.match(body, /\| \[FIX-42\]\(http:\/\/jira\.internal:8080\/browse\/FIX-42\) \| it works/);
+});

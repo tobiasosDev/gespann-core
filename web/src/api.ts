@@ -105,6 +105,7 @@ export interface Settings {
   openrouter: { connected: boolean; label: string | null; model: string | null };
   keyAgents: KeyAgent[];
   linear: { workspace: { name: string; urlKey: string } | null };
+  jira: { site: { url: string; title: string; deployment: "Cloud" | "Server"; user: string } | null };
   codex: {
     state: CodexState;
     account: string | null;
@@ -278,7 +279,7 @@ export interface FlagVerdict {
 }
 
 export interface Goal {
-  /** `#12` (GitHub) or `ENG-123` (Linear). */
+  /** `#12` (GitHub) or `ENG-123` (Linear or Jira). */
   issue: string;
   /** The issue's page; absent on runs from before issue links. */
   url?: string;

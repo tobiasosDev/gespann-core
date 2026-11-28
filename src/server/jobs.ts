@@ -6,6 +6,7 @@ import type { ServerModule } from "./extension.ts";
 import { applyGate, approvedHead, gated, gateLine, gateState, type GateState, runComment, upsertComment, withPrLock } from "./gate.ts";
 import type { Github, LinkedIssue, OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
+import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
 import { linearIssues } from "./linear.ts";
 import type { Judged } from "../verify/verdict.ts";
 
@@ -26,28 +27,44 @@ export interface JobDeps {
 
 const CONCLUSION = { PASS: "success", SKIP: "neutral", BLOCKED: "neutral", FAIL: "failure" } as const;
 
+/** The project owner's issue trackers: each already opened, or why its stored credentials do not open. */
+export interface Trackers {
+  linear?: string | Error | null;
+  jira?: JiraAccess | Error | null;
+}
+
 /**
  * The PR text and the issues it resolves, as the tester reads them. The issues set the PR's goal:
- * GitHub issues of this repository, and Linear issues when the project owner connected Linear
- * (`linearKey`, already opened, or why it does not open). When GitHub or Linear does not answer, the tester judges from what
- * it has, as for a PR without issues, and `unread` says so.
+ * GitHub issues of this repository, and Linear or Jira issues when the project owner connected them.
+ * When GitHub or a tracker does not answer, the tester judges from what it has, as for a PR without
+ * issues, and `unread` says so. An issue two trackers both know under the same key counts once.
  */
-export async function prContext(gh: Github, p: Project, pr: number, linearKey: string | Error | null = null, fetchImpl: typeof fetch = fetch): Promise<{ prText: string; issues: LinkedIssue[]; unread: string | null }> {
+export async function prContext(gh: Github, p: Project, pr: number, trackers: Trackers = {}, net: JiraNet = {}): Promise<{ prText: string; issues: LinkedIssue[]; unread: string | null }> {
   const pull = await gh.pull(p.installation_id, p.repo, pr);
   const unread: string[] = [];
-  const [github, linear] = await Promise.all([
+  const from = <T>(name: string, access: T | Error | null | undefined, read: (a: T) => Promise<LinkedIssue[]>): Promise<LinkedIssue[]> =>
+    access
+      ? (access instanceof Error ? Promise.reject(access) : read(access)).catch((err: Error) => {
+          unread.push(`${name} issue goals not checked: ${err.message.slice(0, 300)}`);
+          return [];
+        })
+      : Promise.resolve([]);
+  const lists = await Promise.all([
     gh.linkedIssues(p.installation_id, p.repo, pr, pull.body).catch((err: Error) => {
       unread.push(`Issue goals not checked: GitHub did not list the issues this PR resolves (${err.message.slice(0, 300)})`);
       return [];
     }),
-    linearKey
-      ? (linearKey instanceof Error ? Promise.reject(linearKey) : linearIssues(linearKey, pull, fetchImpl)).catch((err: Error) => {
-          unread.push(`Linear issue goals not checked: ${err.message.slice(0, 300)}`);
-          return [];
-        })
-      : [],
+    from("Linear", trackers.linear, (key) => linearIssues(key, pull, net.fetchImpl ?? fetch)),
+    from("Jira", trackers.jira, (a) => jiraIssues(a, pull, net)),
   ]);
-  return { prText: `# ${pull.title}\n\n${pull.body ?? ""}\n`, issues: [...github, ...linear], unread: unread.join("; ") || null };
+  const seen = new Set<string>();
+  const issues = lists.flat().filter((i) => {
+    const k = i.ref.trim().toLowerCase();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  return { prText: `# ${pull.title}\n\n${pull.body ?? ""}\n`, issues, unread: unread.join("; ") || null };
 }
 
 /** Title and description of each linked issue, for the tester. */

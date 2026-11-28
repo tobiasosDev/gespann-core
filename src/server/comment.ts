@@ -69,7 +69,7 @@ function table(checks: Check[]): string[] {
 /** The issue's ref, linked to its page when the goal carries one (GitHub links `#12` by itself; Linear ids it does not). */
 function issueCell(g: Goal): string {
   const ref = cell(g.issue, 40);
-  return g.url && /^https:\/\/[^\s()<>]+$/.test(g.url) ? `[${ref}](${g.url})` : ref;
+  return g.url && /^https?:\/\/[^\s()<>]+$/.test(g.url) ? `[${ref}](${g.url})` : ref;
 }
 
 /** Whether the PR reaches what each linked issue asks for; always in the open, it is the PR's purpose. */

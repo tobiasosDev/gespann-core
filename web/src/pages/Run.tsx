@@ -33,7 +33,7 @@ const GOAL_TONE = { met: "ok", missed: "bad", blocked: "warn" } as const;
 
 /**
  * The goal's issue page. Runs from before goals carried it: `#12` is an issue of the run's repository,
- * `owner/repo#12` one of another; a Linear id (`ENG-123`) has no link without it.
+ * `owner/repo#12` one of another; a Linear or Jira key (`ENG-123`) has no link without it.
  */
 function issueUrl(repo: string, g: Goal): string | null {
   if (g.url) return g.url;
@@ -41,8 +41,9 @@ function issueUrl(repo: string, g: Goal): string | null {
   return m ? `https://github.com/${m[1] ?? repo}/issues/${m[2]}` : null;
 }
 
-/** Where the issue lives, for the small label next to it. */
-const tracker = (url: string | null) => (url?.startsWith("https://linear.app/") ? "Linear" : url?.startsWith("https://github.com/") ? "GitHub" : null);
+/** Where the issue lives, for the small label next to it. A Jira issue's page is `<site>/browse/ENG-123`, wherever the site is. */
+const tracker = (url: string | null) =>
+  url?.startsWith("https://linear.app/") ? "Linear" : url?.startsWith("https://github.com/") ? "GitHub" : url && /\/browse\/[A-Za-z][A-Za-z0-9]*-\d+$/.test(url) ? "Jira" : null;
 
 /** "2 passed, 1 failed, 1 is running" for the tester's plan while it works. */
 function liveSummary(p: Progress): string {

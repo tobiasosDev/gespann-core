@@ -40,6 +40,7 @@ The UI (`gespann serve`):
 |---|---|
 | `ADMIN_TOKEN` | guards `/setup`; remove it after the GitHub App exists |
 | `ALLOWED_USERS` | GitHub logins that may sign in, comma-separated (`alice,bob`). Everyone else is turned away, and sessions and agent tokens of users not on the list stop working. Default: every GitHub user may sign in |
+| `JIRA_ALLOW_PRIVATE` | `1` lets users connect a Jira in your private network (`10.x`, `192.168.x`, `jira.internal`), also over http. Without it gespann calls Jira only over https at public addresses, so a user cannot point it at your internal services. Set it when your Jira Server or Data Center is reachable only inside your network |
 | `MEDIA_RETENTION_DAYS` | days after a PR is merged or closed until its runs' screenshots and recordings are deleted; verdicts and checks stay. Default `10`, `off` keeps them |
 | `SERVER_MODULE` | path of a module that adds pages, Settings sections and a say over jobs ([Server module](#server-module)); default: none |
 | `SMTP_URL` | the mail server for gespann's mail ([Mail](#mail)), e.g. `smtps://user:password@smtp.example.com:465`; default: none, mails only go to the log |
@@ -327,7 +328,7 @@ Coding agents read runs over MCP at `<BASE_URL>/mcp` (Streamable HTTP, JSON resp
 |---|---|
 | `list_projects` | projects with setup state and newest run |
 | `list_runs` | runs of a project, optionally of one PR |
-| `get_run` | status, verdict, summary, every check, per linked issue (GitHub or Linear) whether its goal was met, the `issues` to act on and the run's files; `repo` + `pr` gives the newest run of a PR |
+| `get_run` | status, verdict, summary, every check, per linked issue (GitHub, Linear or Jira) whether its goal was met, the `issues` to act on and the run's files; `repo` + `pr` gives the newest run of a PR |
 | `get_review` | the PR comment as Markdown |
 | `get_run_file` | a screenshot as an image; the recording as a link (MCP has no video content); `verdict.json` as text |
 | `get_run_log` | the end of the job log |

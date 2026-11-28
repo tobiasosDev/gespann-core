@@ -16,6 +16,8 @@ export interface Config {
   /** `ALLOWED_USERS`: GitHub logins (lowercase) that may sign in; empty lets every GitHub user in. */
   allowedUsers: string[];
   production: boolean;
+  /** `JIRA_ALLOW_PRIVATE=1`: Jira may sit in a private network and answer over http (a self-hosted instance inside that network). */
+  jiraAllowPrivate: boolean;
   /** `SMTP_URL` and `MAIL_FROM`; an empty `smtpUrl` sends no mail (mail.ts). */
   mail: { smtpUrl: string; from: string };
   /** Overrides for the GitHub App; otherwise they come from the settings table (manifest flow). */
@@ -62,6 +64,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     adminToken: env.ADMIN_TOKEN ?? "",
     allowedUsers,
     production,
+    jiraAllowPrivate: /^(1|true|yes)$/i.test((env.JIRA_ALLOW_PRIVATE ?? "").trim()),
     mail: mailSettings(env),
     github,
   };

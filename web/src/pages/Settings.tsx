@@ -734,6 +734,80 @@ function LinearSection({ linear, reload }: { linear: Settings["linear"]; reload:
   );
 }
 
+/** Jira, in the cloud or self-hosted: issues a PR names (branch, title, "Fixes ENG-123") set its goal like GitHub issues do. */
+function JiraSection({ jira, reload }: { jira: Settings["jira"]; reload: () => Promise<void> }) {
+  const [url, setUrl] = useState("");
+  const [user, setUser] = useState("");
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  const act = async (path: string, body: unknown) => {
+    setBusy(true);
+    setFailed(null);
+    try {
+      await api(path, body);
+      setToken("");
+    } catch (err) {
+      setFailed((err as Error).message);
+    } finally {
+      setBusy(false);
+      await reload();
+    }
+  };
+  const cloud = /\.atlassian\.net(\/|$)/i.test(url.replace(/^https?:\/\//i, ""));
+  const s = jira.site;
+  return (
+    <SettingsPane
+      title="Jira"
+      lead="When a pull request names a Jira issue (ENG-123 in the branch or title, or Fixes ENG-123 in the description), the tester reads the issue and checks that the PR does what it asks, as for GitHub issues. Jira Cloud and self-hosted Jira (Server or Data Center) both work. Used for all your projects. The goal of each issue appears in the PR comment, which is public on a public repository."
+    >
+      <Block title="Site">
+        {s ? (
+          <Rows>
+            <div className="flex flex-wrap items-center gap-3 px-4 py-3">
+              <Connected />
+              <span className="font-medium">{s.title}</span>
+              <Mono className="text-muted-foreground">{s.url.replace(/^https?:\/\//, "")}</Mono>
+              <span className="text-small text-muted-foreground">
+                {s.deployment === "Cloud" ? "Jira Cloud" : "Jira Server / Data Center"} · as {s.user}
+              </span>
+              <Button size="sm" variant="danger" className="ml-auto" disabled={busy} onClick={() => void act("/settings/jira/disconnect", {})}>
+                Disconnect
+              </Button>
+            </div>
+          </Rows>
+        ) : (
+          <form
+            className="flex max-w-xl flex-col gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void act("/settings/jira", { url, user, token });
+            }}
+          >
+            <Input aria-label="Jira address" autoComplete="off" className="font-mono" placeholder="https://acme.atlassian.net or https://jira.acme.com" value={url} onChange={(e) => setUrl(e.target.value)} />
+            <Input aria-label="Jira user" autoComplete="off" placeholder={cloud ? "Email of your Atlassian account" : "Username (leave empty for a personal access token)"} value={user} onChange={(e) => setUser(e.target.value)} />
+            <Input aria-label="Jira token" type="password" autoComplete="off" className="font-mono" placeholder={cloud ? "API token" : "Personal access token or password"} value={token} onChange={(e) => setToken(e.target.value)} />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="submit" disabled={busy || !url.trim() || !token.trim() || (cloud && !user.trim())}>
+                {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" /> : null} Connect Jira
+              </Button>
+              {cloud && (
+                <LinkButton href="https://id.atlassian.com/manage-profile/security/api-tokens" target="_blank" rel="noreferrer" size="sm" variant="ghost">
+                  Create an API token <ExternalLink className="size-3.5" />
+                </LinkButton>
+              )}
+            </div>
+            <span className="text-small text-muted-foreground">
+              Jira Cloud: your account's email and an API token. Jira Server or Data Center: a personal access token (Profile → Personal Access Tokens) with the username left empty, or a username and password. Read access is enough; gespann keeps the token encrypted and only reads the issues a PR names. Your Jira must be reachable from the internet over https, or run gespann yourself inside your network.
+            </span>
+          </form>
+        )}
+        {failed && <p className="mt-2 text-body text-bad">{failed}</p>}
+      </Block>
+    </SettingsPane>
+  );
+}
+
 /* ----------------------------------------------------------------- Page */
 
 type Item = { id: string; title: string; value?: ReactNode };
@@ -816,12 +890,18 @@ export function SettingsPage() {
       ],
     },
     { title: "Your coding agents", items: [{ id: "access", title: "Agent access", value: tokens ? (tokens.tokens.length ? `${tokens.tokens.length} connected` : "none") : undefined }] },
-    { title: "Issue tracking", items: [{ id: "linear", title: "Linear", value: data.linear.workspace ? data.linear.workspace.name : "off" }] },
+    {
+      title: "Issue tracking",
+      items: [
+        { id: "linear", title: "Linear", value: data.linear.workspace ? data.linear.workspace.name : "off" },
+        { id: "jira", title: "Jira", value: data.jira.site ? data.jira.site.title : "off" },
+      ],
+    },
     { title: "Notifications", items: [{ id: "mail", title: "Mail", value: mail ? (!mail.sends ? "off" : mail.email ? undefined : "no address") : undefined }] },
   ];
   if (sections.length) groups.push({ title: "Account", items: sections.map((s) => ({ id: s.id, title: s.title, value: s.badge?.text })) });
   const module = sections.find((s) => s.id === hash);
-  const known = hash === "agent" || hash === "sandboxes" || hash === "access" || hash === "linear" || hash === "mail" || !!module;
+  const known = hash === "agent" || hash === "sandboxes" || hash === "access" || hash === "linear" || hash === "jira" || hash === "mail" || !!module;
   // A module's section is not loaded yet: wait for it instead of opening the agent.
   const waiting = !known && hash !== "" && !modules.data && !modules.error;
   const current = known ? hash : "agent";
@@ -843,6 +923,8 @@ export function SettingsPage() {
             <AgentAccess />
           ) : current === "linear" ? (
             <LinearSection linear={data.linear} reload={reload} />
+          ) : current === "jira" ? (
+            <JiraSection jira={data.jira} reload={reload} />
           ) : current === "mail" ? (
             <MailSection />
           ) : module ? (
