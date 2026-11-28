@@ -110,9 +110,18 @@ const publicFetch = ((url: string, init: RequestInit) =>
   new Promise<Response>((resolve, reject) => {
     const headers = Object.fromEntries(new Headers(init.headers).entries());
     const req = httpsRequest(url, { method: "GET", headers, lookup: publicOnly, signal: init.signal ?? undefined }, (res) => {
-      const out = new Headers();
-      for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) out.set(k, Array.isArray(v) ? v.join(", ") : v);
-      resolve(new Response(Readable.toWeb(res) as ReadableStream, { status: res.statusCode ?? 502, headers: out }));
+      try {
+        const out = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) out.set(k, Array.isArray(v) ? v.join(", ") : v);
+        const status = res.statusCode ?? 502;
+        // A Response may not carry a body with these statuses.
+        const empty = status === 204 || status === 205 || status === 304;
+        if (empty) res.resume();
+        resolve(new Response(empty ? null : (Readable.toWeb(res) as ReadableStream), { status, headers: out }));
+      } catch (err) {
+        res.destroy();
+        reject(err as Error);
+      }
     });
     req.on("error", reject);
     req.end();
@@ -148,6 +157,7 @@ async function call<T>(a: JiraAccess, path: string, net: JiraNet): Promise<Answe
     throw new JiraError(`Jira at ${a.url} did not answer (${(err as Error).message})`);
   }
   if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel().catch(() => {});
     throw new JiraError(`Jira ${res.status}: ${a.url} redirects${res.headers.get("location") ? ` to ${res.headers.get("location")}` : ""}; enter the address it redirects to`);
   }
   const text = await capped(res, a.url);

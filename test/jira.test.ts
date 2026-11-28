@@ -132,6 +132,10 @@ test("the hosted service calls Jira only over https at public addresses; JIRA_AL
   await assert.rejects(jiraIssues({ ...DC, url: "https://localhost:9" }, pull(), { lookup: PUBLIC }), /resolves to a private address/);
   const huge = (async () => new Response("x".repeat(2 << 20), { status: 200 })) as unknown as typeof fetch;
   await assert.rejects(jiraIssues(DC, pull(), { fetchImpl: huge, lookup: PUBLIC }), /more than 1 MB/, "an endless answer is cut off");
+  let cancelled = false;
+  const redirect = (async () => new Response(new ReadableStream({ pull: (c) => c.enqueue(new Uint8Array(1024)), cancel: () => void (cancelled = true) }), { status: 302, headers: { location: "https://jira.acme.com/login" } })) as unknown as typeof fetch;
+  await assert.rejects(jiraIssues(DC, pull(), { fetchImpl: redirect, lookup: PUBLIC }), /redirects to https:\/\/jira\.acme\.com\/login/);
+  assert.ok(cancelled, "a redirect's body is not read on");
 
   const got = await jiraIssues(inside, pull(), { fetchImpl: j.fetchImpl, allowPrivate: true });
   assert.deepEqual(got.map((i) => i.url), ["http://10.0.0.5:8080/browse/ENG-12"]);
