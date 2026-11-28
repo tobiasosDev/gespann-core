@@ -6,7 +6,7 @@ import type { LinkedIssue, PullRequest } from "./github.ts";
  */
 
 const API = "https://api.linear.app/graphql";
-const MAX_REFS = 10;
+export const MAX_REFS = 10;
 const MAX_ISSUES = 5;
 
 export class LinearError extends Error {}
@@ -44,8 +44,8 @@ export async function linearWorkspace(key: string, fetchImpl: typeof fetch = fet
   return { name: d.viewer.organization.name, urlKey: d.viewer.organization.urlKey };
 }
 
-const ID = String.raw`([A-Za-z][A-Za-z0-9]{0,9}-\d{1,7})`;
-const CLOSING = String.raw`(?:close[sd]?|closing|fix(?:e[sd]|ing)?|resolve[sd]?|resolving|complete[sd]?|completing)`;
+export const ID = String.raw`([A-Za-z][A-Za-z0-9]{0,9}-\d{1,7})`;
+export const CLOSING = String.raw`(?:close[sd]?|closing|fix(?:e[sd]|ing)?|resolve[sd]?|resolving|complete[sd]?|completing)`;
 
 /** A Linear id the PR names, and the workspaces when it names it only by URL (`linear.app/<workspace>/issue/…`). */
 export interface LinearRef {

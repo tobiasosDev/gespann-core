@@ -17,7 +17,8 @@ import { AGENT_PROVIDERS, type Db, type Project, SIGN_IN_AGENTS, type User } fro
 import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
 import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
-import { hostSizeFor, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
+import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
+import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
 import { linearWorkspace } from "./linear.ts";
 import { mcpRespond, type Viewer } from "./mcp.ts";
 import { mountOAuth } from "./oauth.ts";
@@ -87,6 +88,8 @@ export interface AppDeps {
   module?: ServerModule | null;
   /** For calls to OpenRouter (tests pass a fake); default the global fetch. */
   fetch?: Fetch;
+  /** Resolves Jira host names before a call (tests pass a fake); default the system resolver. */
+  lookup?: Lookup;
   /** gespann's mail (mail.ts); without one, nobody is asked for an address and nothing is mailed. */
   mailer?: Mailer | null;
 }
@@ -277,11 +280,13 @@ export function createApp(d: AppDeps): Hono<Env> {
     const codex = db.codex(me(c).id);
     const agent = db.agent(me(c).id);
     const linear = db.linear(me(c).id);
+    const jira = db.jira(me(c).id);
     return c.json({
       agent: agent?.agent ?? "codex",
       openrouter: { connected: !!agent?.openrouter, label: agent?.openrouter_label ?? null, model: agent?.openrouter_model ?? null },
       keyAgents: KEY_AGENTS.map((a) => ({ ...KEY_AGENT_INFO[a], ...(agent?.[a] ?? { connected: false, label: null, model: null, login: null }) })),
       linear: { workspace: linear?.linear_key && linear.linear_workspace ? JSON.parse(linear.linear_workspace) : null },
+      jira: { site: jira?.jira_token && jira.jira_site ? (JSON.parse(jira.jira_site) as JiraSite) : null },
       codex: {
         state: codex?.codex_state ?? "none",
         account: codex?.codex_account ?? null,
@@ -373,6 +378,34 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.post("/api/settings/linear/disconnect", (c) => {
     db.setLinear(me(c).id, null, null);
+    return c.json({ ok: true });
+  });
+
+  // Jira Cloud (email + API token) or a self-hosted Jira Server / Data Center (personal access token,
+  // or username + password), checked against that Jira before it is kept.
+  app.post("/api/settings/jira", async (c) => {
+    const body = await c.req.json<{ url?: unknown; user?: unknown; token?: unknown }>();
+    const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+    const token = text(body.token);
+    const user = text(body.user);
+    if (!token || token.length > 2000 || /\s/.test(token)) throw new HttpError(400, "enter an API token (Jira Cloud) or a personal access token (Jira Server or Data Center)");
+    if (user.length > 200 || /[\s:]/.test(user)) throw new HttpError(400, "the user is the email of the Jira account, or its username");
+    let url: string;
+    try {
+      url = jiraBaseUrl(text(body.url));
+    } catch (err) {
+      throw new HttpError(400, (err as Error).message);
+    }
+    if (new URL(url).hostname.toLowerCase().endsWith(".atlassian.net") && !user) throw new HttpError(400, "Jira Cloud needs the email of the account the API token belongs to");
+    const site = await jiraSite({ url, user, token }, jiraNet(d)).catch((err: Error) => {
+      throw new HttpError(400, `Jira did not accept the connection: ${err.message}`);
+    });
+    db.setJira(me(c).id, { url, user, token: seal(config.sessionSecret, token), site: JSON.stringify(site) });
+    return c.json({ ok: true, site });
+  });
+
+  app.post("/api/settings/jira/disconnect", (c) => {
+    db.setJira(me(c).id, null);
     return c.json({ ok: true });
   });
 

@@ -122,21 +122,21 @@ test("the tester's context: GitHub and Linear issues together; Linear down keeps
   } as unknown as Github;
   const p = { installation_id: 9, repo: "acme/shop" } as never;
   const l = fakeLinear([issue("ENG-12", "Export orders", "All orders.")]);
-  const both = await prContext(gh, p, 4, KEY, l.fetchImpl);
+  const both = await prContext(gh, p, 4, { linear: KEY }, { fetchImpl: l.fetchImpl });
   assert.deepEqual(both.issues.map((i) => i.ref), ["#2", "ENG-12"]);
   assert.equal(both.unread, null);
 
-  const without = await prContext(gh, p, 4, null, l.fetchImpl);
+  const without = await prContext(gh, p, 4, {}, { fetchImpl: l.fetchImpl });
   assert.deepEqual(without.issues.map((i) => i.ref), ["#2"], "no key: Linear is not asked");
   assert.equal(l.calls.length, 1);
 
   l.failWith(500, { errors: [{ message: "internal" }] });
-  const down = await prContext(gh, p, 4, KEY, l.fetchImpl);
+  const down = await prContext(gh, p, 4, { linear: KEY }, { fetchImpl: l.fetchImpl });
   assert.deepEqual(down.issues.map((i) => i.ref), ["#2"]);
   assert.match(String(down.unread), /^Linear issue goals not checked: Linear 500: internal$/);
 
   // A key that no longer opens (SESSION_SECRET changed): the run says so instead of passing quietly.
-  const sealedOff = await prContext(gh, p, 4, new Error("the Linear key cannot be opened with this SESSION_SECRET; connect Linear again in Settings"), l.fetchImpl);
+  const sealedOff = await prContext(gh, p, 4, { linear: new Error("the Linear key cannot be opened with this SESSION_SECRET; connect Linear again in Settings") }, { fetchImpl: l.fetchImpl });
   assert.deepEqual(sealedOff.issues.map((i) => i.ref), ["#2"]);
   assert.match(String(sealedOff.unread), /connect Linear again in Settings/);
 });

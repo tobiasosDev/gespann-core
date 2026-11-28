@@ -327,6 +327,10 @@ export class Db {
       ["github_token", "text"],
       ["linear_key", "text"],
       ["linear_workspace", "text"],
+      ["jira_url", "text"],
+      ["jira_user", "text"],
+      ["jira_token", "text"],
+      ["jira_site", "text"],
     ] as const) {
       if (cols.has(name)) continue;
       try {
@@ -440,6 +444,15 @@ export class Db {
 
   setLinear(userId: number, key: string | null, workspace: string | null): void {
     this.run("update users set linear_key = ?, linear_workspace = ? where id = ?", key, workspace, userId);
+  }
+
+  /** The user's Jira: base URL, user (empty for a personal access token), the token sealed, and the site as JSON (jira.ts JiraSite). */
+  jira(userId: number): { jira_url: string | null; jira_user: string | null; jira_token: string | null; jira_site: string | null } | undefined {
+    return this.one("select jira_url, jira_user, jira_token, jira_site from users where id = ?", userId);
+  }
+
+  setJira(userId: number, j: { url: string; user: string; token: string; site: string } | null): void {
+    this.run("update users set jira_url = ?, jira_user = ?, jira_token = ?, jira_site = ? where id = ?", j?.url ?? null, j?.user ?? null, j?.token ?? null, j?.site ?? null, userId);
   }
 
   private one<T>(q: string, ...p: (string | number | null)[]): T | undefined {
