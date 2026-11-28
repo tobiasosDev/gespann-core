@@ -88,6 +88,35 @@ function flagLines(v: Verdict): string[] {
   );
 }
 
+/** The run's videos: the whole test, the part that shows the change, and that part per flag state (orchestrator/src/jobs/run.rs). */
+export const CLIP = "change.mp4";
+export const FLAG_CLIP = { off: "change-flag-off.mp4", on: "change-flag-on.mp4" } as const;
+const CLIPS = new Set<string>([CLIP, ...Object.values(FLAG_CLIP)]);
+
+/** The screenshots of a flag's checks in one state, kept files only, each once. */
+export function stateShots(checks: Check[], flag: string, state: "off" | "on", files: string[]): string[] {
+  return [...new Set(checks.filter((x) => x.flag === flag && x.state === state).flatMap((x) => x.proof ?? []))].filter((f) => IMAGE.test(f) && files.includes(f));
+}
+
+/** Off and on next to each other, per tested flag: the screenshots of both states, row by row. */
+function flagShots(v: Verdict, c: CommentInput): { lines: string[]; shown: Set<string> } {
+  const lines: string[] = [];
+  const shown = new Set<string>();
+  const caption = (f: string) => esc(cell(v.checks.find((x) => x.proof?.includes(f))?.expect ?? f, 60).replace(/\\\|/g, "|"));
+  const td = (f: string | undefined) => (f ? `<td width="50%" valign="top"><a href="${esc(c.fileUrl(f))}"><img src="${esc(c.fileUrl(f))}" width="100%" alt="${caption(f)}"></a><br><sub>${caption(f)}</sub></td>` : '<td width="50%"></td>');
+  for (const f of (v.flags ?? []).filter((x) => x.tested)) {
+    const off = stateShots(v.checks, f.flag, "off", c.files).slice(0, 3);
+    const on = stateShots(v.checks, f.flag, "on", c.files).slice(0, 3);
+    if (!off.length && !on.length) continue;
+    const key = esc(cell(f.flag, 60));
+    lines.push("", "<table>", `<tr><th>${key} off: as on ${esc(c.baseRef)}</th><th>${key} on: with the change</th></tr>`);
+    for (let i = 0; i < Math.max(off.length, on.length); i++) lines.push(`<tr>${td(off[i])}${td(on[i])}</tr>`);
+    lines.push("</table>");
+    for (const x of [...off, ...on]) shown.add(x);
+  }
+  return { lines, shown };
+}
+
 /** Which outside services the run faked and which it reached for real (docs/access.md). */
 export function accessLines(access: AccessUse[]): string[] {
   const fakes = access.filter((a) => !a.real);
@@ -125,7 +154,8 @@ export function renderComment(c: CommentInput): string {
   if (c.gate) lines.push("", c.gate);
   for (const p of c.judged?.problems ?? []) if (v) lines.push("", `⚠️ Verdict rejected: ${cell(p, 200)}`);
   if (v?.goals?.length) lines.push("", ...goalTable(v.goals));
-  if (v?.flags?.length) lines.push("", ...flagLines(v));
+  const sideBySide = v ? flagShots(v, c) : { lines: [], shown: new Set<string>() };
+  if (v?.flags?.length) lines.push("", ...flagLines(v), ...sideBySide.lines);
   if (v) lines.push(...accessLines(c.judged?.access ?? []));
   if (open.length) lines.push("", ...table(open));
   if (onBase.length)
@@ -141,13 +171,18 @@ export function renderComment(c: CommentInput): string {
 
   // GitHub plays no video from another site, so the recording is a link, above the screenshots.
   // change.mp4 is the part of the recording that shows what the PR changes; it leads when there is one.
+  // With a feature flag, each state has a video of its own.
   const videos = c.files.filter((f) => /\.(mp4|webm)$/i.test(f));
-  const clip = videos.find((f) => f === "change.mp4");
-  const whole = videos.find((f) => f !== "change.mp4");
-  if (clip) lines.push("", `🎬 **[Watch the change](${c.fileUrl(clip)})** in the tester's recording${whole ? ` · [whole test](${c.fileUrl(whole)})` : ""}`);
+  const clip = videos.find((f) => f === CLIP);
+  const whole = videos.find((f) => !CLIPS.has(f));
+  const [off, on] = [FLAG_CLIP.off, FLAG_CLIP.on].map((f) => (videos.includes(f) ? f : undefined));
+  const states = off && on ? ` · flag [off](${c.fileUrl(off)}) and [on](${c.fileUrl(on)})` : "";
+  if (clip) lines.push("", `🎬 **[Watch the change](${c.fileUrl(clip)})** in the tester's recording${states}${whole ? ` · [whole test](${c.fileUrl(whole)})` : ""}`);
+  else if (off && on) lines.push("", `🎬 **Watch the change** with the flag [off](${c.fileUrl(off)}) and [on](${c.fileUrl(on)})${whole ? ` · [whole test](${c.fileUrl(whole)})` : ""}`);
   else if (whole) lines.push("", `🎬 **[Watch the recording](${c.fileUrl(whole)})** of the tester's screen`);
 
-  const shown = [...new Set([...checks.flatMap((x) => x.proof ?? []), ...(v?.goals ?? []).flatMap((g) => g.proof ?? []), ...(v?.proof ?? [])])].filter((f) => IMAGE.test(f) && c.files.includes(f));
+  // Screenshots already side by side above are not repeated here.
+  const shown = [...new Set([...checks.flatMap((x) => x.proof ?? []), ...(v?.goals ?? []).flatMap((g) => g.proof ?? []), ...(v?.proof ?? [])])].filter((f) => IMAGE.test(f) && c.files.includes(f) && !sideBySide.shown.has(f));
   if (shown.length) {
     const caption = (f: string) => esc(cell(checks.find((x) => x.proof?.includes(f))?.expect ?? v?.goals?.find((g) => g.proof?.includes(f))?.goal ?? f, 48).replace(/\\\|/g, "|"));
     lines.push("", `<details><summary>📸 ${shown.length} ${shown.length === 1 ? "screenshot" : "screenshots"}</summary>`, "", "<table>");

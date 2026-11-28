@@ -263,6 +263,17 @@ export interface Check {
   proof?: string[];
   /** A failed check that fails the same way on the base branch: how the tester confirmed it. */
   pre_existing?: string;
+  /** A check of a feature flag the PR touches: its key, and the state the copy ran it in. */
+  flag?: string;
+  state?: "off" | "on";
+}
+
+/** A feature flag the PR touches: tested off and on, or why not. */
+export interface FlagVerdict {
+  flag: string;
+  tested: boolean;
+  how?: string;
+  why?: string;
 }
 
 export interface Goal {
@@ -281,7 +292,7 @@ export interface Progress {
   at: Partial<Record<Stage, string>>;
   attempt: number;
   sandboxDone?: string;
-  checks: { expect: string; result: Check["result"] | null; active?: true; observed?: string; at?: string; started?: string; focus?: true }[];
+  checks: { expect: string; result: Check["result"] | null; active?: true; observed?: string; at?: string; started?: string; focus?: true; state?: "off" | "on" }[];
   now: { at: string; text: string }[];
 }
 
@@ -289,7 +300,7 @@ export interface RunDetail extends RunRow {
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string };
-  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; proof: string[] } | null; problems: string[]; access?: AccessUse[] } | null;
+  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; flags?: FlagVerdict[]; proof: string[] } | null; problems: string[]; access?: AccessUse[] } | null;
   files: string[];
   token: string;
   progress: Progress | null;

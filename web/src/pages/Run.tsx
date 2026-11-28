@@ -8,7 +8,20 @@ import { Badge, Button, Card, CardHeader, Empty, LinkButton, Log, Mono } from ".
 import { cn } from "../cn.ts";
 import { Link, RunStatus } from "../nav.tsx";
 
+// The part of the recording that shows the change, and that part per state of the PR's feature flags (orchestrator/src/jobs/run.rs).
 const CLIP = "change.mp4";
+const FLAG_CLIP = { off: "change-flag-off.mp4", on: "change-flag-on.mp4" } as const;
+const CLIPS = new Set<string>([CLIP, ...Object.values(FLAG_CLIP)]);
+const STATES = ["off", "on"] as const;
+type State = (typeof STATES)[number];
+
+/** How a flag's checks in one state went: failed (the PR's fault), blocked, passed, or untested. */
+function stateResult(checks: Check[], state: State, flag?: string): Check["result"] | undefined {
+  const own = checks.filter((c) => c.state === state && (flag === undefined || c.flag === flag));
+  if (own.some((c) => c.result === "fail" && !c.pre_existing)) return "fail";
+  if (own.some((c) => c.result === "blocked")) return "blocked";
+  return own.length ? "pass" : undefined;
+}
 
 /** 84.2 → "1:24". */
 const minutes = (s: number) => {
@@ -57,8 +70,8 @@ export function Run({ id }: { id: number }) {
   const [busy, setBusy] = useState(false);
   const [fullLog, setFullLog] = useState(false);
   const [wholeTest, setWholeTest] = useState(false);
-  // The length of the video on screen, read from the file once it loads.
-  const [length, setLength] = useState<{ file: string; seconds: number } | null>(null);
+  // The length of each video on screen, read from the file once it loads.
+  const [lengths, setLengths] = useState<Record<string, number>>({});
   useTick(r?.status === "running");
   if (error) return <p className="text-bad">{error}</p>;
   if (!r) return <p className="text-muted-foreground">Loading…</p>;
@@ -68,37 +81,96 @@ export function Run({ id }: { id: number }) {
   const videos = r.files.filter((f) => /\.(mp4|webm)$/i.test(f));
   // change.mp4 is the part of the recording that shows what the PR changes (orchestrator/src/jobs/run.rs).
   const clip = videos.find((f) => f === CLIP);
-  const whole = videos.find((f) => f !== CLIP);
-  const video = clip && !wholeTest ? clip : (whole ?? clip);
+  const whole = videos.find((f) => !CLIPS.has(f));
+  // With a feature flag, off and on side by side lead instead of the one clip of the change.
+  const pair = videos.includes(FLAG_CLIP.off) && videos.includes(FLAG_CLIP.on);
+  const short = pair || !!clip;
+  const video = short && !wholeTest ? (pair ? null : clip) : (whole ?? clip);
   const live = r.status === "queued" || r.status === "running";
   const livePlan = r.status === "running" && r.progress?.checks.length ? r.progress : null;
   const logLines = r.log.split("\n").filter(Boolean);
   const conflict = r.conflict ? (JSON.parse(r.conflict) as string[]) : null;
-  const shots = images.map((f) => {
+  const shotOf = (f: string) => {
     const check = v?.checks.find((c) => c.proof?.includes(f));
     const goal = check ? undefined : v?.goals?.find((g) => g.proof?.includes(f));
     return { src: src(f), caption: check?.expect ?? goal?.goal ?? f, result: check?.result ?? (goal ? ({ met: "pass", missed: "fail", blocked: "blocked" } as const)[goal.result] : undefined) };
-  });
+  };
+  // Per tested flag, the screenshots of its checks in each state, shown next to each other.
+  const flagShots = (v?.flags ?? [])
+    .filter((f) => f.tested)
+    .map((f) => ({
+      flag: f.flag,
+      states: STATES.map((st) => ({
+        state: st,
+        result: stateResult(v?.checks ?? [], st, f.flag),
+        files: [...new Set((v?.checks ?? []).filter((c) => c.flag === f.flag && c.state === st).flatMap((c) => c.proof ?? []))].filter((x) => images.includes(x)),
+      })),
+    }))
+    .filter((f) => f.states.some((st) => st.files.length));
+  const paired = new Set(flagShots.flatMap((f) => f.states.flatMap((st) => st.files)));
+  const shots = images.map(shotOf);
+  const otherShots = images.filter((f) => !paired.has(f)).map(shotOf);
+  const stateLabel = (st: State) => (st === "off" ? `Flag off: as on ${r.base_ref}` : "Flag on: with the change");
+  const playVideo = (file: string, className: string, poster = shots[0]?.src) => (
+    <video
+      key={file}
+      onLoadedMetadata={(e) => {
+        const d = e.currentTarget.duration;
+        if (Number.isFinite(d)) setLengths((l) => ({ ...l, [file]: d }));
+      }}
+      controls
+      playsInline
+      preload="auto"
+      src={src(file)}
+      poster={poster}
+      className={className}
+    />
+  );
 
   const recordingCard = (
     <Card className="mb-6">
       <CardHeader
         title="Recording"
-        description={video ? `${video === clip ? "The part of the test that shows what this pull request changes." : "The tester's screen during the whole test."}${length?.file === video ? ` ${minutes(length.seconds)} long.` : ""}` : undefined}
+        description={
+          pair && !video
+            ? `The change with the feature flag off, where it has to behave as on ${r.base_ref}, and on.`
+            : video
+              ? `${video === clip ? "The part of the test that shows what this pull request changes." : "The tester's screen during the whole test."}${lengths[video] ? ` ${minutes(lengths[video])} long.` : ""}`
+              : undefined
+        }
         action={
-          clip && whole ? (
+          short && whole ? (
             <Button size="sm" variant="outline" onClick={() => setWholeTest(!wholeTest)}>
               {wholeTest ? "Only the change" : "Whole test"}
             </Button>
           ) : undefined
         }
       />
-      {video ? (
+      {pair && !video ? (
+        <div className="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2">
+          {STATES.map((st) => {
+            const result = stateResult(v?.checks ?? [], st);
+            const file = FLAG_CLIP[st];
+            // Before it plays, each clip shows a screenshot of its own state.
+            const still = flagShots.flatMap((f) => f.states.find((x) => x.state === st)?.files ?? [])[0];
+            return (
+              <figure key={st} className="min-w-0">
+                <figcaption className="mb-2 flex items-center gap-2 text-body font-medium">
+                  {result && <span className="flex h-6 items-center">{RESULT_ICON[result]}</span>}
+                  <span>{stateLabel(st)}</span>
+                  {lengths[file] ? <span className="ml-auto font-mono text-small font-normal text-muted-foreground">{minutes(lengths[file])}</span> : null}
+                </figcaption>
+                {playVideo(file, "aspect-video max-h-[60vh] w-full rounded-md border border-border bg-black object-contain", still ? src(still) : shots[0]?.src)}
+              </figure>
+            );
+          })}
+        </div>
+      ) : video ? (
         <div className="p-4">
           {/* Asks the browser to buffer the whole recording up front (7 minutes are about 1.5 MB): with only the
               metadata it fetches each spot on a seek. Smooth scrubbing also needs the keyframe every 5 s that
               finish_recording_script (orchestrator/src/sandbox/scripts.rs) gives the recording. */}
-          <video key={video} onLoadedMetadata={(e) => Number.isFinite(e.currentTarget.duration) && setLength({ file: video, seconds: e.currentTarget.duration })} controls playsInline preload="auto" src={src(video)} poster={shots[0]?.src} className="max-h-[70vh] w-full rounded-md border border-border bg-black object-contain" />
+          {playVideo(video, "max-h-[70vh] w-full rounded-md border border-border bg-black object-contain")}
         </div>
       ) : (
         <Empty>{live ? "The recording appears when the tester is done." : r.media_cleared ? `The recording and screenshots were deleted ${ago(r.media_cleared)}, after the pull request closed.` : "This run has no recording. The log below says why."}</Empty>
@@ -289,10 +361,27 @@ export function Run({ id }: { id: number }) {
 
       {live && recordingCard}
 
-      {images.length > 0 && (
+      {flagShots.map((f) => (
+        <Card key={f.flag} className="mb-6">
+          <CardHeader title={<>Feature flag <Mono>{f.flag}</Mono> off and on</>} description="The same app with the flag off, where nothing of this pull request may show, and on." />
+          <div className="grid grid-cols-2 gap-3 p-4 sm:gap-6">
+            {f.states.map((st) => (
+              <section key={st.state} className="min-w-0" aria-label={stateLabel(st.state)}>
+                <h3 className="mb-3 flex items-center gap-2 text-body font-medium">
+                  {st.result && <span className="flex h-6 items-center">{RESULT_ICON[st.result]}</span>}
+                  <span className="min-w-0">{stateLabel(st.state)}</span>
+                </h3>
+                {st.files.length ? <ShotList shots={st.files.map(shotOf)} /> : <p className="text-body text-muted-foreground">No screenshot in this state.</p>}
+              </section>
+            ))}
+          </div>
+        </Card>
+      ))}
+
+      {otherShots.length > 0 && (
         <Card className="mb-6">
-          <CardHeader title="Screenshots" description={`${shots.length} from the tester. Select one to see it full screen.`} />
-          <ShotList shots={shots} className="p-4" />
+          <CardHeader title={paired.size ? "Other screenshots" : "Screenshots"} description={`${otherShots.length} from the tester. Select one to see it full screen.`} />
+          <ShotList shots={otherShots} className="p-4" />
         </Card>
       )}
 

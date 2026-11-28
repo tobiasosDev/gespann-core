@@ -98,7 +98,7 @@ const sameRef = (a: string, b: string) => a.trim().toLowerCase() === b.trim().to
  * linked issues the tester was given: each needs a goal, and a missed goal fails the PR. A failed
  * check marked `pre_existing` behaves the same on the base branch: it never fails the PR. `flags` are
  * the feature flags found in the diff: each needs an entry, and a tested flag needs checks with it
- * off and on.
+ * off and on, with a screenshot in each state the copy could reach.
  */
 export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = []): Judged {
   if (raw === null) return { verdict: null, outcome: "FAIL", problems: ["the tester wrote no verdict.json"] };
@@ -157,7 +157,12 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   for (const f of flagged) {
     if (!f.flag) problems.push("flag entry without the flag's key");
     else if (f.tested) {
-      for (const st of ["off", "on"] as const) if (!checks.some((c) => c.flag === f.flag && c.state === st)) problems.push(`flag ${f.flag} tested without a check with it ${st}`);
+      for (const st of ["off", "on"] as const) {
+        const own = checks.filter((c) => c.flag === f.flag && c.state === st);
+        if (!own.length) problems.push(`flag ${f.flag} tested without a check with it ${st}`);
+        // The run page and PR comment put the two states side by side: a state the copy reached needs a picture.
+        else if (own.some((c) => c.result !== "blocked") && !own.some((c) => c.proof?.some((x) => IMAGE.test(x)))) problems.push(`flag ${f.flag} tested ${st} without a screenshot`);
+      }
     } else if (!f.why) problems.push(`flag ${f.flag} not tested without saying why`);
   }
   for (const key of new Set(checks.flatMap((c) => (c.flag ? [c.flag] : [])))) if (!flagged.some((f) => f.flag === key && f.tested)) problems.push(`checks for the flag ${key}, which the verdict does not list as tested`);

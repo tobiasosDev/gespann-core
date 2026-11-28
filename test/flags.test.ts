@@ -154,6 +154,13 @@ test("the tester tests a found flag off first, against the base, then on, and na
   assert.match(p, /with the flag off the PR must not affect any user/);
   assert.match(p, /Switch the flag with `gespann verify flag <key> off --work \/w` \(`on` to switch it on\), which returns once the copy runs in that state, or on the page http:\/\/localhost:1\/admin\/flags\./);
   assert.match(p, /"flags" has one entry per feature flag the PR touches \(at least async-source-upload\)/);
+  // Each state gets a video and a screenshot of its own, shown side by side.
+  assert.match(p, /mark them "state" in \/w\/progress\.json too: each state gets a short video of its own/);
+  assert.match(p, /at least one screenshot in the proof of its checks, at best of the same screen in both states/);
+  assert.match(p, /"state":"only for checks of a feature flag: off or on"/);
+  assert.match(p, /With several flags, test all of them off first, then switch them on and test all of them on/);
+  assert.match(p, /off and on are always two files, even when they look alike/);
+  assert.match(p, /a feature flag's off and on checks never share a file/);
   const none = testerPrompt({ ...input, recipe: parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:1\n') });
   assert.match(none, /gespann found none in the diff/);
   assert.match(none, /the way the app does it/);
@@ -210,4 +217,29 @@ test("a difference with the flag off fails the PR, and the comment shows both st
   assert.match(body, /- Feature flag `new-cart`: off ❌ behaves as before the PR · on ✅ the change works/);
   const skipped = judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false, why: "the PR removes it" }]);
   assert.match(renderComment({ outcome: skipped.outcome, judged: skipped, files: [], fileUrl: (f) => f, runUrl: "u", head: "abcdef123", baseRef: "main" }), /Feature flag `new-cart`: not tested, the PR removes it/);
+});
+
+test("a tested flag needs a screenshot in each state the copy reached", () => {
+  const tested = [{ flag: "new-cart", tested: true, how: "admin page" }];
+  assert.match(judged("PASS", [{ ...offCheck, proof: [] }, onCheck], tested).problems.join(), /flag new-cart tested off without a screenshot/);
+  assert.match(judged("PASS", [offCheck, { ...onCheck, proof: ["on.mp4"] }], tested).problems.join(), /flag new-cart tested on without a screenshot/);
+  // A state the copy could not reach has nothing to show.
+  const unreachable = { ...onCheck, result: "blocked", proof: [], fix: "a flags.switch command in the recipe" };
+  assert.doesNotMatch(judged("BLOCKED", [offCheck, unreachable], tested).problems.join(), /screenshot/);
+});
+
+test("the comment puts the screenshots and videos of both flag states side by side", () => {
+  const tested = [{ flag: "new-cart", tested: true, how: "admin page" }];
+  const smoke = { expect: "Sign in", observed: "fine", result: "pass", proof: ["signin.png"] };
+  const j = judged("PASS", [smoke, offCheck, onCheck], tested);
+  const files = ["recording.mp4", "change.mp4", "change-flag-off.mp4", "change-flag-on.mp4", "signin.png", "off.png", "on.png"];
+  const body = renderComment({ outcome: j.outcome, judged: j, files, fileUrl: (f) => `https://x/${f}`, runUrl: "u", head: "abcdef123", baseRef: "main" });
+  assert.match(body, /<tr><th>new-cart off: as on main<\/th><th>new-cart on: with the change<\/th><\/tr>/);
+  assert.match(body, /<tr><td width="50%" valign="top"><a href="https:\/\/x\/off.png">.*<\/td><td width="50%" valign="top"><a href="https:\/\/x\/on.png">/);
+  assert.match(body, /\[Watch the change\]\(https:\/\/x\/change.mp4\)\*\* in the tester's recording · flag \[off\]\(https:\/\/x\/change-flag-off.mp4\) and \[on\]\(https:\/\/x\/change-flag-on.mp4\) · \[whole test\]\(https:\/\/x\/recording.mp4\)/);
+  // The folded screenshots keep only what is not side by side already.
+  assert.match(body, /📸 1 screenshot<\/summary>/);
+  // Without the clip of the change, the two flag clips lead; a flag clip is never taken for the whole test.
+  const noClip = renderComment({ outcome: j.outcome, judged: j, files: files.filter((f) => f !== "change.mp4"), fileUrl: (f) => f, runUrl: "u", head: "abcdef123", baseRef: "main" });
+  assert.match(noClip, /🎬 \*\*Watch the change\*\* with the flag \[off\]\(change-flag-off.mp4\) and \[on\]\(change-flag-on.mp4\) · \[whole test\]\(recording.mp4\)/);
 });
