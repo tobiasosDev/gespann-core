@@ -1,5 +1,7 @@
 import { lookup as dnsLookup } from "node:dns/promises";
-import { BlockList, isIP } from "node:net";
+import { request as httpsRequest } from "node:https";
+import { BlockList, isIP, type LookupFunction } from "node:net";
+import { Readable } from "node:stream";
 import type { LinkedIssue, PullRequest } from "./github.ts";
 import { CLOSING, ID, MAX_REFS } from "./linear.ts";
 
@@ -10,6 +12,8 @@ import { CLOSING, ID, MAX_REFS } from "./linear.ts";
  */
 
 const MAX_ISSUES = 5;
+/** Jira's answers here are a few KB; more is no Jira, and a user-supplied endpoint must not fill the server's memory. */
+const MAX_BYTES = 1 << 20;
 
 export class JiraError extends Error {}
 
@@ -86,6 +90,34 @@ for (const [net, prefix] of [
 
 const systemLookup: Lookup = async (host) => (await dnsLookup(host, { all: true })).map((a) => a.address);
 
+const isPrivate = (a: string) => PRIVATE.check(a, isIP(a) === 6 ? "ipv6" : "ipv4");
+
+/** Resolves for the connection itself and refuses private addresses, so a name cannot resolve to a public address for the check and a private one for the call. */
+const publicOnly: LookupFunction = (host, options, done) => {
+  dnsLookup(host, { all: true, family: options.family }).then(
+    (addrs) => {
+      const bad = addrs.find((a) => isPrivate(a.address));
+      if (!addrs.length || bad) return done(Object.assign(new Error(`${host} resolves to a private address`), { code: "EPRIVATE" }), "", 4);
+      if (options.all) return (done as unknown as (e: null, a: typeof addrs) => void)(null, addrs);
+      done(null, addrs[0]!.address, addrs[0]!.family);
+    },
+    (err: Error) => done(err as NodeJS.ErrnoException, "", 4),
+  );
+};
+
+/** The hosted service's way to Jira: https whose connections only reach public addresses. */
+const publicFetch = ((url: string, init: RequestInit) =>
+  new Promise<Response>((resolve, reject) => {
+    const headers = Object.fromEntries(new Headers(init.headers).entries());
+    const req = httpsRequest(url, { method: "GET", headers, lookup: publicOnly, signal: init.signal ?? undefined }, (res) => {
+      const out = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) out.set(k, Array.isArray(v) ? v.join(", ") : v);
+      resolve(new Response(Readable.toWeb(res) as ReadableStream, { status: res.statusCode ?? 502, headers: out }));
+    });
+    req.on("error", reject);
+    req.end();
+  })) as typeof fetch;
+
 /** Refuses a Jira URL the server may not call: on the hosted service only https to public addresses. */
 async function reachable(url: string, net: JiraNet): Promise<void> {
   if (net.allowPrivate) return;
@@ -97,7 +129,7 @@ async function reachable(url: string, net: JiraNet): Promise<void> {
     : await (net.lookup ?? systemLookup)(host).catch(() => {
         throw new JiraError(`${host} does not resolve`);
       });
-  if (!addrs.length || addrs.some((a) => PRIVATE.check(a, isIP(a) === 6 ? "ipv6" : "ipv4"))) {
+  if (!addrs.length || addrs.some(isPrivate)) {
     throw new JiraError(`${host} is in a private network, which gespann cannot reach; a self-hosted gespann inside that network can (JIRA_ALLOW_PRIVATE=1)`);
   }
 }
@@ -111,19 +143,42 @@ async function call<T>(a: JiraAccess, path: string, net: JiraNet): Promise<Answe
   let res: Response;
   try {
     // No redirects: each hop would skip the address check.
-    res = await (net.fetchImpl ?? fetch)(url, { headers: { Accept: "application/json", Authorization: auth, "User-Agent": "gespann" }, redirect: "manual", signal: AbortSignal.timeout(15_000) });
+    res = await (net.fetchImpl ?? (net.allowPrivate ? fetch : publicFetch))(url, { headers: { Accept: "application/json", Authorization: auth, "User-Agent": "gespann" }, redirect: "manual", signal: AbortSignal.timeout(15_000) });
   } catch (err) {
     throw new JiraError(`Jira at ${a.url} did not answer (${(err as Error).message})`);
   }
   if (res.status >= 300 && res.status < 400) {
     throw new JiraError(`Jira ${res.status}: ${a.url} redirects${res.headers.get("location") ? ` to ${res.headers.get("location")}` : ""}; enter the address it redirects to`);
   }
-  const text = await res.text();
+  const text = await capped(res, a.url);
   try {
     return { status: res.status, json: JSON.parse(text) as T };
   } catch {
     return { status: res.status, json: null };
   }
+}
+
+/** The answer's text, at most MAX_BYTES. */
+async function capped(res: Response, site: string): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = res.body?.getReader();
+  try {
+    for (;;) {
+      const { done, value } = (await reader?.read()) ?? { done: true, value: undefined };
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_BYTES) {
+        await reader?.cancel();
+        throw new JiraError(`Jira at ${site} answered with more than ${MAX_BYTES >> 20} MB, which is no Jira API answer`);
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    if (err instanceof JiraError) throw err;
+    throw new JiraError(`Jira at ${site} broke off its answer (${(err as Error).message})`);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 /** Jira's own error text, or what a status means for a connection. */

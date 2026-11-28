@@ -128,6 +128,10 @@ test("the hosted service calls Jira only over https at public addresses; JIRA_AL
   await assert.rejects(jiraIssues(DC, pull(), { fetchImpl: j.fetchImpl, lookup: async () => ["203.0.113.7", "10.1.1.1"] }), /private network/, "every address of the name counts");
   await assert.rejects(jiraIssues(DC, pull(), { fetchImpl: j.fetchImpl, lookup: async () => Promise.reject(new Error("ENOTFOUND")) }), /does not resolve/);
   assert.equal(j.calls.length, 0, "none of them was called");
+  // The check and the connection resolve separately: a name that looked public to the check still cannot connect to a private address.
+  await assert.rejects(jiraIssues({ ...DC, url: "https://localhost:9" }, pull(), { lookup: PUBLIC }), /resolves to a private address/);
+  const huge = (async () => new Response("x".repeat(2 << 20), { status: 200 })) as unknown as typeof fetch;
+  await assert.rejects(jiraIssues(DC, pull(), { fetchImpl: huge, lookup: PUBLIC }), /more than 1 MB/, "an endless answer is cut off");
 
   const got = await jiraIssues(inside, pull(), { fetchImpl: j.fetchImpl, allowPrivate: true });
   assert.deepEqual(got.map((i) => i.url), ["http://10.0.0.5:8080/browse/ENG-12"]);
@@ -195,6 +199,14 @@ test("Settings → Jira: checked against that Jira, token kept sealed, the site 
   assert.equal(refused.status, 400);
   assert.match(await error(refused), /Jira did not accept the connection: Jira 401: user or token wrong/);
   assert.equal(openKey("s3cret", db.jira(u.id)?.jira_token ?? ""), "ATATT3xFfGF0abc", "a refused token does not replace the working one");
+
+  // A self-hosted Jira with username and password: the password stays as typed.
+  const dc = fakeJira("https://jira.acme.com", {}, "Server");
+  const dcServer = createApp({ config, db, github: () => ({}) as Github, githubReady: () => false, fetch: dc.fetchImpl, lookup: PUBLIC });
+  const pw = await dcServer.request("/api/settings/jira", { method: "POST", headers, body: JSON.stringify({ url: "https://jira.acme.com", user: "tobi", token: " correct horse " }) });
+  assert.equal(pw.status, 200);
+  assert.equal(dc.calls[0]?.auth, `Basic ${Buffer.from("tobi: correct horse ").toString("base64")}`);
+  assert.equal(openKey("s3cret", db.jira(u.id)?.jira_token ?? ""), " correct horse ");
 
   assert.equal((await post("/api/settings/jira/disconnect", {})).status, 200);
   assert.deepEqual((await settings()).jira, { site: null });

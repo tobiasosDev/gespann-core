@@ -386,9 +386,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/api/settings/jira", async (c) => {
     const body = await c.req.json<{ url?: unknown; user?: unknown; token?: unknown }>();
     const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
-    const token = text(body.token);
     const user = text(body.user);
-    if (!token || token.length > 2000 || /\s/.test(token)) throw new HttpError(400, "enter an API token (Jira Cloud) or a personal access token (Jira Server or Data Center)");
     if (user.length > 200 || /[\s:]/.test(user)) throw new HttpError(400, "the user is the email of the Jira account, or its username");
     let url: string;
     try {
@@ -396,7 +394,13 @@ export function createApp(d: AppDeps): Hono<Env> {
     } catch (err) {
       throw new HttpError(400, (err as Error).message);
     }
-    if (new URL(url).hostname.toLowerCase().endsWith(".atlassian.net") && !user) throw new HttpError(400, "Jira Cloud needs the email of the account the API token belongs to");
+    const cloud = new URL(url).hostname.toLowerCase().endsWith(".atlassian.net");
+    if (cloud && !user) throw new HttpError(400, "Jira Cloud needs the email of the account the API token belongs to");
+    // A self-hosted Jira's password (with a username) stays as typed, spaces and all; tokens have none.
+    const token = user && !cloud && typeof body.token === "string" ? body.token : text(body.token);
+    if (!token.trim() || token.length > 2000 || /[\r\n]/.test(token) || ((cloud || !user) && /\s/.test(token))) {
+      throw new HttpError(400, "enter an API token (Jira Cloud) or a personal access token (Jira Server or Data Center)");
+    }
     const site = await jiraSite({ url, user, token }, jiraNet(d)).catch((err: Error) => {
       throw new HttpError(400, `Jira did not accept the connection: ${err.message}`);
     });
