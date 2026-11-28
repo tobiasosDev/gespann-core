@@ -106,7 +106,34 @@ test("MCP: handshake and tool list; every tool but rerun is read-only", async ()
   assert.ok(tools.every((t) => !t.annotations.destructiveHint));
   assert.deepEqual(tools.filter((t) => !t.annotations.readOnlyHint).map((t) => t.name), ["rerun"]);
   assert.equal((await rpc(token, "tools/call", { name: "cancel", arguments: {} })).body?.error?.code, -32602);
-  assert.equal((await rpc(token, "resources/list")).body?.error?.code, -32601);
+  assert.match(init.body?.result.instructions, /read the skill skill:\/\/gespann\/SKILL\.md/);
+});
+
+test("MCP: serves the gespann skill over the skills extension and as a plain resource", async () => {
+  const { db, tobi, rpc } = setup();
+  const { token } = db.createToken(tobi.id, "x");
+  const caps = (await rpc(token, "initialize", { protocolVersion: "2025-11-25" })).body?.result.capabilities;
+  assert.deepEqual(caps.extensions, { "io.modelcontextprotocol/skills": {} });
+  assert.ok(caps.resources, "the extension needs the resources capability");
+
+  const listed = (await rpc(token, "resources/list")).body?.result.resources;
+  assert.deepEqual(listed.map((r: { uri: string; mimeType: string }) => [r.uri, r.mimeType]), [["skill://gespann/SKILL.md", "text/markdown"]]);
+  const read = (await rpc(token, "resources/read", { uri: "skill://gespann/SKILL.md" })).body?.result.contents[0];
+  const md = read.text as string;
+  assert.match(md, /^---\nname: gespann\ndescription: "Use after you open or push to a pull request/);
+  assert.match(md, /show_user\.screenshots/);
+  assert.equal((await rpc(token, "resources/read", { uri: "skill://other/SKILL.md" })).body?.error?.code, -32602);
+
+  const list = (await rpc(token, "skills/list")).body?.result;
+  assert.equal(list.resultType, "complete");
+  assert.ok(list.ttlMs > 0 && list.cacheScope);
+  const [entry] = list.skills;
+  assert.equal(entry.uri, "skill://gespann/SKILL.md");
+  assert.equal(entry.frontmatter.name, "gespann", "the last path segment is the name");
+  const bytes = Buffer.from(md, "utf8");
+  assert.deepEqual(entry.resources, [{ uri: entry.uri, digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}`, size: bytes.length }]);
+  assert.deepEqual((await rpc(token, "skills/get", { uri: entry.uri })).body?.result.skill, entry);
+  assert.equal((await rpc(token, "skills/get", { uri: "skill://nope/SKILL.md" })).body?.error?.code, -32602);
 });
 
 test("MCP: an agent reads the newest run of its PR: status, issues, review, screenshot, recording and log", async () => {
@@ -125,6 +152,15 @@ test("MCP: an agent reads the newest run of its PR: status, issues, review, scre
   assert.equal(r.checks.length, 3);
   assert.deepEqual(r.files.map((f: { kind: string }) => f.kind), ["image", "image", "video", "data"]);
   assert.equal(r.files[2].url, `http://localhost:3000/proof/${"2".repeat(32)}/recording.mp4`);
+  // What the agent shows the person: the failed check's screenshot first, then the passed one, and the video.
+  assert.deepEqual(r.show_user, {
+    screenshots: [
+      { url: `http://localhost:3000/proof/${"2".repeat(32)}/pay.png`, check: "Pay opens the payment page", result: "fail", observed: "Nothing happens on click" },
+      { url: `http://localhost:3000/proof/${"2".repeat(32)}/cart.png`, check: "Cart shows the item", result: "pass", observed: "It does" },
+    ],
+    video: `http://localhost:3000/proof/${"2".repeat(32)}/recording.mp4`,
+    run: `http://localhost:3000/runs/${run}`,
+  });
 
   const runs = (await call(token, "list_runs", { project: "acme/shop", pr: 7 })).structuredContent.runs;
   assert.equal(runs.length, 2);
