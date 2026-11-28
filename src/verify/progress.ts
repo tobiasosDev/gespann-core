@@ -20,6 +20,8 @@ export interface LiveCheck {
   started?: string;
   /** A check of what the PR changes: the short video of the change covers it. */
   focus?: true;
+  /** A check of a feature flag the PR touches, in this state: each state gets a video of its own. */
+  state?: "off" | "on";
 }
 
 export interface Progress {

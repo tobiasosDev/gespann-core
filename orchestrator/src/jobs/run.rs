@@ -22,7 +22,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{clip_recording_script, finish_recording_script, q};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{change_window, combine, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, start_stage, thumb_command, viewports_of, with_aliases, Progress, Stage, Viewport, FIRST};
+use crate::verify::{change_window, combine, flag_windows, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, start_stage, thumb_command, viewports_of, with_aliases, Progress, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -272,9 +272,11 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     let conflict = db.run(run.id)?.and_then(|r| r.conflict);
     let outcome = if conflict.is_some() { None } else { Some(a.outcome.clone()) };
     // Several screen sizes: the same page at two sizes can look alike on a small thumbnail, and each size needs its own proof.
+    // A tested feature flag too: its off and on screenshots often differ in one button and are shown side by side.
     let sizes = viewports_of(&web_viewports(&db.project(p.id)?.unwrap_or_else(|| p.clone()))).len();
     let out = format!("{dir}/out");
-    let col: Collected = cx.jr.step("collect", || collect(cx, b, run, &out, sizes < 2)).await?;
+    let dedupe = sizes < 2 && !tests_a_flag(a.judged.as_ref());
+    let col: Collected = cx.jr.step("collect", || collect(cx, b, run, &out, dedupe)).await?;
     if cancelled() {
         return stop(cx, b, run).await;
     }
@@ -457,8 +459,13 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
                     .jr
                     .step(&k("record.clip"), || async move {
                         let progress = db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref()));
-                        if let Some((start, length)) = progress.and_then(|p| change_window(&p, sb.min_poll().max(Duration::from_secs(2)).as_secs_f64())) {
+                        let poll = sb.min_poll().max(Duration::from_secs(2)).as_secs_f64();
+                        if let Some((start, length)) = progress.as_ref().and_then(|p| change_window(p, poll)) {
                             let _ = sb.exec(&b.id, &clip_recording_script(rec, &format!("{dir}/out/{CLIP}"), start, length), 300).await;
+                        }
+                        // With a feature flag, one clip per state, shown side by side: off as on the base, on with the change.
+                        for (state, start, length) in progress.as_ref().map(|p| flag_windows(p, poll)).unwrap_or_default() {
+                            let _ = sb.exec(&b.id, &clip_recording_script(rec, &format!("{dir}/out/{}", flag_clip(state)), start, length), 300).await;
                         }
                         Ok(())
                     })
@@ -688,6 +695,17 @@ const MAX_FILE: u64 = 100 * 1024 * 1024;
 
 /// The part of the recording that shows what the PR changes; the run page and PR comment lead with it.
 const CLIP: &str = "change.mp4";
+
+/// The verdict tested a feature flag off and on.
+fn tests_a_flag(judged: Option<&Value>) -> bool {
+    judged.and_then(|j| j["verdict"]["flags"].as_array()).is_some_and(|f| f.iter().any(|e| e["tested"] == true))
+}
+
+/// The part of the recording with the PR's feature flags in one state ("off" or "on"); the run page
+/// and PR comment show both side by side.
+fn flag_clip(state: &str) -> String {
+    format!("change-flag-{state}.mp4")
+}
 
 fn is_image(f: &str) -> bool {
     let f = f.to_ascii_lowercase();

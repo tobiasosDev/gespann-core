@@ -158,6 +158,10 @@ pub struct LiveCheck {
     /// The tester marked it as a check of what the PR changes: the clip of the change covers it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<bool>,
+    /// A check of a feature flag the PR touches: the state ("off" or "on") the copy ran it in. Each
+    /// state gets a clip of its own, shown side by side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,7 +259,8 @@ pub fn merge_tester(p: &Progress, raw: Option<&str>, at: &str) -> Progress {
             });
             let started = before.and_then(|b| b.started.clone()).or_else(|| active.then(|| at.to_string()));
             let focus = c.get("focus").and_then(Value::as_bool) == Some(true);
-            checks.push(LiveCheck { expect, result, active: active.then_some(true), observed, at: seen, started, focus: focus.then_some(true) });
+            let state = c.get("state").and_then(Value::as_str).filter(|s| FLAG_STATES.contains(s)).map(String::from);
+            checks.push(LiveCheck { expect, result, active: active.then_some(true), observed, at: seen, started, focus: focus.then_some(true), state });
         }
     }
     let mut next = p.clone();
@@ -284,12 +289,26 @@ const CLIP_TAIL: f64 = 3.0;
 /// recording's start: from when the first check the tester marked `focus` started to when the last one
 /// got its result. None without a recording time, focus checks or a finished one.
 pub fn change_window(p: &Progress, poll: f64) -> Option<(f64, f64)> {
+    window_of(p, poll, |c| c.focus == Some(true))
+}
+
+/// The states a feature flag the PR touches is tested in, off first.
+pub const FLAG_STATES: [&str; 2] = ["off", "on"];
+
+/// One clip per state of the feature flags the PR touches, as (state, start, length): from the first
+/// check of that state to the last, like `change_window`. A blocked check does not count: the copy
+/// never reached that state. Empty when the tester marked no flag checks.
+pub fn flag_windows(p: &Progress, poll: f64) -> Vec<(&'static str, f64, f64)> {
+    FLAG_STATES.iter().filter_map(|s| window_of(p, poll, |c| c.state.as_deref() == Some(*s) && c.result.as_deref() != Some("blocked")).map(|(a, b)| (*s, a, b))).collect()
+}
+
+fn window_of(p: &Progress, poll: f64, pick: impl Fn(&LiveCheck) -> bool) -> Option<(f64, f64)> {
     let secs = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok().map(|d| d.timestamp_millis() as f64 / 1000.0);
     let rec = secs(p.recording_at.as_deref()?)?;
     let ends: Vec<f64> = p.checks.iter().filter_map(|c| c.at.as_deref().and_then(secs)).collect();
     let mut from = f64::INFINITY;
     let mut to = f64::NEG_INFINITY;
-    for c in p.checks.iter().filter(|c| c.focus == Some(true)) {
+    for c in p.checks.iter().filter(|c| pick(c)) {
         let end = c.at.as_deref().and_then(secs);
         // A check the tester never set running started when the check before it ended, or with the plan.
         let start = c.started.as_deref().and_then(secs).or_else(|| {
@@ -516,7 +535,7 @@ mod tests {
     }
 
     fn check(expect: &str, result: Option<&str>) -> LiveCheck {
-        LiveCheck { expect: expect.into(), result: result.map(String::from), active: None, observed: None, at: None, started: None, focus: None }
+        LiveCheck { expect: expect.into(), result: result.map(String::from), active: None, observed: None, at: None, started: None, focus: None, state: None }
     }
 
     #[test]
@@ -540,7 +559,7 @@ mod tests {
         assert_eq!(p.checks, vec![check("A", None), check("B", None)]);
         p = merge_tester(&p, Some(&json!({"checks": [{"expect": "A", "result": "pass", "observed": "fine"}, {"expect": "B"}], "now": "Opening B"}).to_string()), T1);
         p = merge_tester(&p, Some(&json!({"checks": [{"expect": "A", "result": "pass", "observed": "fine"}, {"expect": "B", "result": "weird"}], "now": "Opening B"}).to_string()), T2);
-        assert_eq!(p.checks[0], LiveCheck { expect: "A".into(), result: Some("pass".into()), active: None, observed: Some("fine".into()), at: Some(T1.into()), started: None, focus: None });
+        assert_eq!(p.checks[0], LiveCheck { expect: "A".into(), result: Some("pass".into()), active: None, observed: Some("fine".into()), at: Some(T1.into()), started: None, focus: None, state: None });
         assert_eq!(p.checks[1], check("B", None), "an unknown result counts as not done");
         assert_eq!(p.now.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["Reading the diff", "Opening B"], "the same sentence twice is one entry");
     }
@@ -592,6 +611,31 @@ mod tests {
         assert_eq!(change_window(&Progress { recording_at: None, ..p.clone() }, 2.0), None, "no recording");
         let unmarked = merge_tester(&p, Some(&plan("pass", "pass", "pass").replace(r#","focus":true"#, "")), &t(3, 50));
         assert_eq!(change_window(&unmarked, 2.0), None, "no focus check");
+    }
+
+    #[test]
+    fn each_state_of_a_feature_flag_gets_a_clip_of_its_own() {
+        let t = |m: u32, s: u32| format!("2026-11-26T07:{m:02}:{s:02}.000Z");
+        let mut p = start_stage(&empty_progress(), Stage::Read, &t(0, 0), None);
+        p.recording_at = Some(t(0, 0));
+        let plan = |a: &str, b: &str, c: &str| {
+            json!({"checks": [{"expect": "Sign in", "result": a}, {"expect": "[new-cart off] old cart", "result": b, "focus": true, "state": "off"}, {"expect": "[new-cart on] new cart", "result": c, "focus": true, "state": "on"}]}).to_string()
+        };
+        p = merge_tester(&p, Some(&plan("pass", "running", "")), &t(1, 0));
+        p = merge_tester(&p, Some(&plan("pass", "pass", "")), &t(2, 0));
+        assert_eq!(flag_windows(&p, 2.0), vec![("off", 54.0, 69.0)], "only the off state is done");
+        p = merge_tester(&p, Some(&plan("pass", "pass", "running")), &t(2, 30));
+        p = merge_tester(&p, Some(&plan("pass", "pass", "pass")), &t(4, 0));
+        // Off: 1:00 less 6 s to 2:00 plus 3 s. On: 2:30 less 6 s to 4:00 plus 3 s.
+        assert_eq!(flag_windows(&p, 2.0), vec![("off", 54.0, 69.0), ("on", 144.0, 99.0)]);
+        // The clip of the change still covers both.
+        assert_eq!(change_window(&p, 2.0), Some((54.0, 189.0)));
+        let odd = merge_tester(&p, Some(&plan("pass", "pass", "pass").replace(r#""state":"on""#, r#""state":"maybe""#)), &t(4, 10));
+        assert_eq!(odd.checks[2].state, None, "a state other than off or on is dropped");
+        assert_eq!(flag_windows(&odd, 2.0).len(), 1);
+        // A state the copy could not switch to has no clip.
+        let blocked = merge_tester(&p, Some(&plan("pass", "pass", "blocked")), &t(4, 20));
+        assert_eq!(flag_windows(&blocked, 2.0), vec![("off", 54.0, 69.0)]);
     }
 
     #[test]
