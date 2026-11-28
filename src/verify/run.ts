@@ -384,7 +384,7 @@ function linkedIssues(ctx: RunContext): { ref: string; url?: string }[] {
     const list = JSON.parse(readFileSync(file, "utf8")) as { ref?: unknown; url?: unknown }[];
     if (!Array.isArray(list)) return [];
     return list
-      .map((i) => ({ ref: String(i?.ref ?? ""), ...(typeof i?.url === "string" && /^https:\/\//.test(i.url) ? { url: i.url } : {}) }))
+      .map((i) => ({ ref: String(i?.ref ?? ""), ...(typeof i?.url === "string" && /^https?:\/\//.test(i.url) ? { url: i.url } : {}) }))
       .filter((i) => i.ref);
   } catch {
     return [];
