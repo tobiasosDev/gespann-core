@@ -5,6 +5,7 @@ import type { AppDeps, Env } from "./app.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { skipClosedRuns, withPrLock } from "./gate.ts";
 import { awaitChecks, ended, issuesText, pendingCheck, prContext, refusal, report } from "./jobs.ts";
+import { open } from "./openrouter.ts";
 
 /**
  * The internal API the orchestrator calls (docs/orchestrator.md): everything a job needs that talks
@@ -79,6 +80,17 @@ export function orchestratorPresent(db: Db, now = Date.now()): boolean {
   const s = orchestratorState(db);
   const beat = typeof s?.beat === "number" ? s.beat : Date.parse(String(s?.beat ?? ""));
   return Number.isFinite(beat) && now - beat < PRESENT_MS;
+}
+
+/** The project owner's Linear key, null without one, or an Error when the stored key no longer opens. */
+function linearKeyOf(d: AppDeps, p: Project): string | Error | null {
+  const sealed = d.db.linear(p.owner_id)?.linear_key;
+  if (!sealed) return null;
+  try {
+    return open(d.config.sessionSecret, sealed);
+  } catch {
+    return new Error("the Linear key cannot be opened with this SESSION_SECRET; connect Linear again in Settings");
+  }
 }
 
 export function mountInternal(app: Hono<Env>, d: AppDeps): void {
@@ -179,7 +191,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
     try {
-      const { prText, issues, unread } = await prContext(d.github(), found.p, found.run.pr);
+      const { prText, issues, unread } = await prContext(d.github(), found.p, found.run.pr, linearKeyOf(d, found.p), d.fetch);
       return c.json({ prText, issues, issuesMd: issuesText(issues), unread });
     } catch (err) {
       return upstream(c, err);

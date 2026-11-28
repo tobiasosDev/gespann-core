@@ -66,9 +66,15 @@ function table(checks: Check[]): string[] {
   return ["| | Check | What the tester saw |", "|:-:|---|---|", ...checks.map((x) => `| ${MARK[x.result] ?? "❔"} | ${cell(x.expect, 80)} | ${cell(x.observed, 130)} |`)];
 }
 
+/** The issue's ref, linked to its page when the goal carries one (GitHub links `#12` by itself; Linear ids it does not). */
+function issueCell(g: Goal): string {
+  const ref = cell(g.issue, 40);
+  return g.url && /^https:\/\/[^\s()<>]+$/.test(g.url) ? `[${ref}](${g.url})` : ref;
+}
+
 /** Whether the PR reaches what each linked issue asks for; always in the open, it is the PR's purpose. */
 function goalTable(goals: Goal[]): string[] {
-  return ["| Issue | Goal | Result | What the tester saw |", "|---|---|---|---|", ...goals.map((g) => `| ${cell(g.issue, 40)} | ${cell(g.goal, 80)} | ${GOAL[g.result] ?? "❔"} | ${cell(g.observed, 130)} |`)];
+  return ["| Issue | Goal | Result | What the tester saw |", "|---|---|---|---|", ...goals.map((g) => `| ${issueCell(g)} | ${cell(g.goal, 80)} | ${GOAL[g.result] ?? "❔"} | ${cell(g.observed, 130)} |`)];
 }
 
 /** The state of a flag's checks in one state: passed, failed (the PR's fault), or blocked. */

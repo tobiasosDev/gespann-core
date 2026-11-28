@@ -42,8 +42,10 @@ const failed = (c: Check) => c.result === "fail" && !c.pre_existing;
 
 /** Whether the PR reaches what a linked issue asks for, judged against the issue's description. */
 export interface Goal {
-  /** `#12`, or `owner/repo#12` for an issue in another repository. */
+  /** `#12` for a GitHub issue of the repository, `ENG-123` for a Linear issue. */
   issue: string;
+  /** The issue's page, added by `finish` from the issues the tester was given. */
+  url?: string;
   /** The issue's goal in one sentence. */
   goal: string;
   observed: string;
