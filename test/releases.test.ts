@@ -171,6 +171,8 @@ test("release notes: the agent is queued when one is connected; edits wait for i
 
     assert.equal((await s.post(`/api/releases/${id}/delete`, {})).status, 200);
     assert.equal(s.db.release(id), undefined);
+    const { id: next } = (await (await s.post(`/api/projects/${s.p}/releases`, { start: "2026-11-01", end: "2026-11-30" })).json()) as { id: number };
+    assert.ok(next > id, "a deleted id is never given to new notes, so a stale editor cannot reach them");
     assert.ok(!existsSync(join(s.dataDir, "releases", String(id))), "its media go with it");
   } finally {
     s.done();
