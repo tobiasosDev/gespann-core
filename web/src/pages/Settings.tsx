@@ -674,6 +674,66 @@ function AgentAccess() {
   );
 }
 
+/** Linear: issues a PR names (branch, title, "Fixes ENG-123") set its goal like GitHub issues do. */
+function LinearSection({ linear, reload }: { linear: Settings["linear"]; reload: () => Promise<void> }) {
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  const act = async (path: string, body: unknown) => {
+    setBusy(true);
+    setFailed(null);
+    try {
+      await api(path, body);
+      setKey("");
+    } catch (err) {
+      setFailed((err as Error).message);
+    } finally {
+      setBusy(false);
+      await reload();
+    }
+  };
+  const w = linear.workspace;
+  return (
+    <SettingsPane
+      title="Linear"
+      lead="When a pull request names a Linear issue (ENG-123 in the branch or title, or Fixes ENG-123 in the description), the tester reads the issue and checks that the PR does what it asks, as for GitHub issues. Used for all your projects. The goal of each issue appears in the PR comment, which is public on a public repository."
+    >
+      <Block title="Workspace">
+        {w ? (
+          <Rows>
+            <div className="flex flex-wrap items-center gap-3 px-4 py-3">
+              <Connected />
+              <span className="font-medium">{w.name}</span>
+              <Mono className="text-muted-foreground">linear.app/{w.urlKey}</Mono>
+              <Button size="sm" variant="danger" className="ml-auto" disabled={busy} onClick={() => void act("/settings/linear/disconnect", {})}>
+                Disconnect
+              </Button>
+            </div>
+          </Rows>
+        ) : (
+          <form
+            className="flex flex-wrap items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void act("/settings/linear", { key });
+            }}
+          >
+            <Input aria-label="Linear API key" type="password" autoComplete="off" className="max-w-sm font-mono" placeholder="lin_api_…" value={key} onChange={(e) => setKey(e.target.value)} />
+            <Button type="submit" disabled={busy || !key.trim()}>
+              {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" /> : null} Connect Linear
+            </Button>
+            <LinkButton href="https://linear.app/settings/account/security" target="_blank" rel="noreferrer" size="sm" variant="ghost">
+              Create a key <ExternalLink className="size-3.5" />
+            </LinkButton>
+            <span className="w-full text-small text-muted-foreground">A personal API key with read access is enough. gespann keeps it encrypted and only reads the issues a PR names.</span>
+          </form>
+        )}
+        {failed && <p className="mt-2 text-body text-bad">{failed}</p>}
+      </Block>
+    </SettingsPane>
+  );
+}
+
 /* ----------------------------------------------------------------- Page */
 
 type Item = { id: string; title: string; value?: ReactNode };
@@ -756,11 +816,12 @@ export function SettingsPage() {
       ],
     },
     { title: "Your coding agents", items: [{ id: "access", title: "Agent access", value: tokens ? (tokens.tokens.length ? `${tokens.tokens.length} connected` : "none") : undefined }] },
+    { title: "Issue tracking", items: [{ id: "linear", title: "Linear", value: data.linear.workspace ? data.linear.workspace.name : "off" }] },
     { title: "Notifications", items: [{ id: "mail", title: "Mail", value: mail ? (!mail.sends ? "off" : mail.email ? undefined : "no address") : undefined }] },
   ];
   if (sections.length) groups.push({ title: "Account", items: sections.map((s) => ({ id: s.id, title: s.title, value: s.badge?.text })) });
   const module = sections.find((s) => s.id === hash);
-  const known = hash === "agent" || hash === "sandboxes" || hash === "access" || hash === "mail" || !!module;
+  const known = hash === "agent" || hash === "sandboxes" || hash === "access" || hash === "linear" || hash === "mail" || !!module;
   // A module's section is not loaded yet: wait for it instead of opening the agent.
   const waiting = !known && hash !== "" && !modules.data && !modules.error;
   const current = known ? hash : "agent";
@@ -780,6 +841,8 @@ export function SettingsPage() {
             <Sandboxes />
           ) : current === "access" ? (
             <AgentAccess />
+          ) : current === "linear" ? (
+            <LinearSection linear={data.linear} reload={reload} />
           ) : current === "mail" ? (
             <MailSection />
           ) : module ? (

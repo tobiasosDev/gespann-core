@@ -6,6 +6,7 @@ import type { ServerModule } from "./extension.ts";
 import { applyGate, approvedHead, gated, gateLine, gateState, type GateState, runComment, upsertComment, withPrLock } from "./gate.ts";
 import type { Github, LinkedIssue, OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
+import { linearIssues } from "./linear.ts";
 import type { Judged } from "../verify/verdict.ts";
 
 /**
@@ -26,18 +27,27 @@ export interface JobDeps {
 const CONCLUSION = { PASS: "success", SKIP: "neutral", BLOCKED: "neutral", FAIL: "failure" } as const;
 
 /**
- * The PR text and the issues it resolves, as the tester reads them. The issues set the PR's goal.
- * When GitHub does not list them, the tester judges from diff and PR text alone, as for a PR without
- * issues, and `unread` says so.
+ * The PR text and the issues it resolves, as the tester reads them. The issues set the PR's goal:
+ * GitHub issues of this repository, and Linear issues when the project owner connected Linear
+ * (`linearKey`, already opened, or why it does not open). When GitHub or Linear does not answer, the tester judges from what
+ * it has, as for a PR without issues, and `unread` says so.
  */
-export async function prContext(gh: Github, p: Project, pr: number): Promise<{ prText: string; issues: LinkedIssue[]; unread: string | null }> {
+export async function prContext(gh: Github, p: Project, pr: number, linearKey: string | Error | null = null, fetchImpl: typeof fetch = fetch): Promise<{ prText: string; issues: LinkedIssue[]; unread: string | null }> {
   const pull = await gh.pull(p.installation_id, p.repo, pr);
-  let unread: string | null = null;
-  const issues = await gh.linkedIssues(p.installation_id, p.repo, pr, pull.body).catch((err: Error) => {
-    unread = `Issue goals not checked: GitHub did not list the issues this PR resolves (${err.message.slice(0, 300)})`;
-    return [];
-  });
-  return { prText: `# ${pull.title}\n\n${pull.body ?? ""}\n`, issues, unread };
+  const unread: string[] = [];
+  const [github, linear] = await Promise.all([
+    gh.linkedIssues(p.installation_id, p.repo, pr, pull.body).catch((err: Error) => {
+      unread.push(`Issue goals not checked: GitHub did not list the issues this PR resolves (${err.message.slice(0, 300)})`);
+      return [];
+    }),
+    linearKey
+      ? (linearKey instanceof Error ? Promise.reject(linearKey) : linearIssues(linearKey, pull, fetchImpl)).catch((err: Error) => {
+          unread.push(`Linear issue goals not checked: ${err.message.slice(0, 300)}`);
+          return [];
+        })
+      : [],
+  ]);
+  return { prText: `# ${pull.title}\n\n${pull.body ?? ""}\n`, issues: [...github, ...linear], unread: unread.join("; ") || null };
 }
 
 /** Title and description of each linked issue, for the tester. */

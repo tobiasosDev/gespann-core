@@ -18,6 +18,7 @@ import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPR
 import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { hostSizeFor, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
+import { linearWorkspace } from "./linear.ts";
 import { mcpRespond, type Viewer } from "./mcp.ts";
 import { mountOAuth } from "./oauth.ts";
 import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INFO, KEY_AGENTS } from "./agentkeys.ts";
@@ -275,10 +276,12 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.get("/api/settings", (c) => {
     const codex = db.codex(me(c).id);
     const agent = db.agent(me(c).id);
+    const linear = db.linear(me(c).id);
     return c.json({
       agent: agent?.agent ?? "codex",
       openrouter: { connected: !!agent?.openrouter, label: agent?.openrouter_label ?? null, model: agent?.openrouter_model ?? null },
       keyAgents: KEY_AGENTS.map((a) => ({ ...KEY_AGENT_INFO[a], ...(agent?.[a] ?? { connected: false, label: null, model: null, login: null }) })),
+      linear: { workspace: linear?.linear_key && linear.linear_workspace ? JSON.parse(linear.linear_workspace) : null },
       codex: {
         state: codex?.codex_state ?? "none",
         account: codex?.codex_account ?? null,
@@ -354,6 +357,23 @@ export function createApp(d: AppDeps): Hono<Env> {
       console.error(JSON.stringify({ level: "error", at: `${m.name} settings`, message }));
       return c.json({ sections: [], error: `${m.name} could not load: ${message}` });
     }
+  });
+
+  // Linear: a personal API key (read is enough), checked against Linear before it is kept.
+  app.post("/api/settings/linear", async (c) => {
+    const body = await c.req.json<{ key?: unknown }>();
+    const key = typeof body.key === "string" ? body.key.trim() : "";
+    if (!/^lin_api_[A-Za-z0-9]{20,100}$/.test(key)) throw new HttpError(400, "a Linear API key starts with lin_api_ (Linear → Settings → Security & access → Personal API keys)");
+    const workspace = await linearWorkspace(key, d.fetch).catch((err: Error) => {
+      throw new HttpError(400, `Linear did not accept the key: ${err.message}`);
+    });
+    db.setLinear(me(c).id, seal(config.sessionSecret, key), JSON.stringify(workspace));
+    return c.json({ ok: true, workspace });
+  });
+
+  app.post("/api/settings/linear/disconnect", (c) => {
+    db.setLinear(me(c).id, null, null);
+    return c.json({ ok: true });
   });
 
   app.post("/api/settings/codex/login", (c) => {

@@ -1,6 +1,6 @@
 import { ExternalLink, RotateCw } from "lucide-react";
 import { useState } from "react";
-import { ago, api, duration, type Check, type Progress, type RunDetail } from "../api.ts";
+import { ago, api, duration, type Check, type Goal, type Progress, type RunDetail } from "../api.ts";
 import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/Live.tsx";
 import { navigate, useResource, useTick } from "../live.ts";
 import { ShotList } from "../components/Shots.tsx";
@@ -18,11 +18,18 @@ const minutes = (s: number) => {
 const GOAL = { met: RESULT_ICON.pass, missed: RESULT_ICON.fail, blocked: RESULT_ICON.blocked };
 const GOAL_TONE = { met: "ok", missed: "bad", blocked: "warn" } as const;
 
-/** `#12` is an issue of the run's repository, `owner/repo#12` one of another. */
-function issueUrl(repo: string, ref: string): string {
-  const m = /^(?:([\w.-]+\/[\w.-]+))?#(\d+)$/.exec(ref.trim());
-  return m ? `https://github.com/${m[1] ?? repo}/issues/${m[2]}` : `https://github.com/${repo}/issues`;
+/**
+ * The goal's issue page. Runs from before goals carried it: `#12` is an issue of the run's repository,
+ * `owner/repo#12` one of another; a Linear id (`ENG-123`) has no link without it.
+ */
+function issueUrl(repo: string, g: Goal): string | null {
+  if (g.url) return g.url;
+  const m = /^(?:([\w.-]+\/[\w.-]+))?#(\d+)$/.exec(g.issue.trim());
+  return m ? `https://github.com/${m[1] ?? repo}/issues/${m[2]}` : null;
 }
+
+/** Where the issue lives, for the small label next to it. */
+const tracker = (url: string | null) => (url?.startsWith("https://linear.app/") ? "Linear" : url?.startsWith("https://github.com/") ? "GitHub" : null);
 
 /** "2 passed, 1 failed, 1 is running" for the tester's plan while it works. */
 function liveSummary(p: Progress): string {
@@ -47,6 +54,23 @@ function OnBase({ base, note, className }: { base: string; note: string; classNa
     <div className={cn("mt-2 text-small font-normal text-muted-foreground", className)}>
       <Badge tone="warn">already on {base}</Badge> <span>{note}</span>
     </div>
+  );
+}
+
+function issueLink(repo: string, g: Goal) {
+  const url = issueUrl(repo, g);
+  const where = tracker(url);
+  return (
+    <>
+      {url ? (
+        <a href={url} target="_blank" rel="noreferrer" className="truncate font-mono text-small text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
+          {g.issue}
+        </a>
+      ) : (
+        <span className="truncate font-mono text-small text-muted-foreground">{g.issue}</span>
+      )}
+      {where && <span className="shrink-0 text-small text-muted-foreground/70">{where}</span>}
+    </>
   );
 }
 
@@ -223,9 +247,7 @@ export function Run({ id }: { id: number }) {
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
-                    <a href={issueUrl(r.project.repo, g.issue)} target="_blank" rel="noreferrer" className="truncate font-mono text-small text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
-                      {g.issue}
-                    </a>
+                    {issueLink(r.project.repo, g)}
                     <span className="ml-auto">
                       <Badge tone={GOAL_TONE[g.result]}>{g.result}</Badge>
                     </span>

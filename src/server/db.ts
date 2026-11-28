@@ -325,6 +325,8 @@ export class Db {
       ["email_source", "text"],
       ["email_pending", "text"],
       ["github_token", "text"],
+      ["linear_key", "text"],
+      ["linear_workspace", "text"],
     ] as const) {
       if (cols.has(name)) continue;
       try {
@@ -429,6 +431,15 @@ export class Db {
   /** The agent of the user's projects can run: Codex connected, or an OpenRouter key and model. */
   agentReady(userId: number): boolean {
     return this.agent(userId)?.ready ?? false;
+  }
+
+  /** The user's Linear API key, sealed (linear.ts), and its workspace as JSON {name, urlKey}. */
+  linear(userId: number): { linear_key: string | null; linear_workspace: string | null } | undefined {
+    return this.one("select linear_key, linear_workspace from users where id = ?", userId);
+  }
+
+  setLinear(userId: number, key: string | null, workspace: string | null): void {
+    this.run("update users set linear_key = ?, linear_workspace = ? where id = ?", key, workspace, userId);
   }
 
   private one<T>(q: string, ...p: (string | number | null)[]): T | undefined {

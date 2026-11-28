@@ -348,7 +348,18 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
       const text = existsSync(a.statusFile) ? readFileSync(a.statusFile, "utf8").trim() : "";
       return { name: a.name, exit: text === "" ? null : Number(text), required: a.required };
     });
-    judged = judge(existsSync(file) ? readFileSync(file, "utf8") : null, (f) => proofOk(join(ctx.out, f)), issueRefs(ctx), flagKeys(ctx));
+    const issues = linkedIssues(ctx);
+    judged = judge(
+      existsSync(file) ? readFileSync(file, "utf8") : null,
+      (f) => proofOk(join(ctx.out, f)),
+      issues.map((i) => i.ref),
+      flagKeys(ctx),
+    );
+    // Each goal links to its issue, on GitHub or in Linear.
+    for (const g of judged.verdict?.goals ?? []) {
+      const url = issues.find((i) => i.ref.trim().toLowerCase() === g.issue.trim().toLowerCase())?.url;
+      if (url) g.url = url;
+    }
   } finally {
     teardownErrors = await teardown(ctx, r);
   }
@@ -365,13 +376,16 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   return result;
 }
 
-/** The linked issues the tester was given (`issues.json` in the work dir, written by the server). */
-function issueRefs(ctx: RunContext): string[] {
+/** The linked issues the tester was given (`issues.json` in the work dir, written by the orchestrator). */
+function linkedIssues(ctx: RunContext): { ref: string; url?: string }[] {
   const file = join(ctx.work, "issues.json");
   if (!existsSync(file)) return [];
   try {
-    const list = JSON.parse(readFileSync(file, "utf8")) as { ref?: unknown }[];
-    return Array.isArray(list) ? list.map((i) => String(i?.ref ?? "")).filter(Boolean) : [];
+    const list = JSON.parse(readFileSync(file, "utf8")) as { ref?: unknown; url?: unknown }[];
+    if (!Array.isArray(list)) return [];
+    return list
+      .map((i) => ({ ref: String(i?.ref ?? ""), ...(typeof i?.url === "string" && /^https:\/\//.test(i.url) ? { url: i.url } : {}) }))
+      .filter((i) => i.ref);
   } catch {
     return [];
   }

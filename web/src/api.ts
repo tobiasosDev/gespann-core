@@ -104,6 +104,7 @@ export interface Settings {
   agent: AgentProvider;
   openrouter: { connected: boolean; label: string | null; model: string | null };
   keyAgents: KeyAgent[];
+  linear: { workspace: { name: string; urlKey: string } | null };
   codex: {
     state: CodexState;
     account: string | null;
@@ -266,7 +267,10 @@ export interface Check {
 }
 
 export interface Goal {
+  /** `#12` (GitHub) or `ENG-123` (Linear). */
   issue: string;
+  /** The issue's page; absent on runs from before issue links. */
+  url?: string;
   goal: string;
   observed: string;
   result: "met" | "missed" | "blocked";
