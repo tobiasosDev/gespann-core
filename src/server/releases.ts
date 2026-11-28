@@ -49,7 +49,9 @@ export const LIMITS = { title: 200, intro: 4000, featureTitle: 200, text: 4000, 
 
 /** `YYYY-MM-DD` that is a real date. */
 export function validDate(s: unknown): s is string {
-  return typeof s === "string" && DATE_RE.test(s) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s;
+  if (typeof s !== "string" || !DATE_RE.test(s)) return false;
+  const t = Date.parse(`${s}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === s;
 }
 
 /** The range as ISO times: from the start of `start` up to, not including, the day after `end` (UTC). */
@@ -90,9 +92,10 @@ export function planRelease(db: Db, projectId: number, repo: string, start: stri
   const { from, to } = rangeOf(start, end);
   const content: ReleaseContent = { title: `What's new in ${repo.split("/")[1] ?? repo}`, intro: "", features: [], others: [] };
   const copies: Planned["copies"] = [];
-  for (const { pr } of db.mergedPrs(projectId, from, to)) {
-    const runs = db.runsOfPr(projectId, pr, 50);
-    const title = featureTitle(runs.find((r) => r.title)?.title ?? `Pull request #${pr}`);
+  for (const merged of db.mergedPrs(projectId, from, to)) {
+    const pr = merged.pr;
+    const runs = db.runsOfPr(projectId, pr, 1000);
+    const title = featureTitle(merged.title ?? runs.find((r) => r.title)?.title ?? `Pull request #${pr}`);
     const best = bestRun(runs);
     if (!best || best.run.outcome === "SKIP") {
       content.others.push({ pr, title });

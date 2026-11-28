@@ -390,6 +390,8 @@ export class Db {
     if (!rcols.has("progress")) this.sql.exec("alter table runs add column progress text");
     if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
     if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
+    const ucols = new Set((this.sql.prepare("pragma table_info(pulls)").all() as { name: string }[]).map((c) => c.name));
+    if (!ucols.has("title")) this.sql.exec("alter table pulls add column title text");
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
     if (!hcols.has("comment_id")) this.sql.exec("alter table holds add column comment_id integer");
     const jcols = new Set((this.sql.prepare("pragma table_info(jobs)").all() as { name: string }[]).map((c) => c.name));
@@ -978,15 +980,16 @@ export class Db {
   }
 
   /** Marks the PR merged or closed (at `closed`), or open again with null. */
-  setPrClosed(projectId: number, pr: number, closed: { at: string; merged: boolean } | null): void {
+  setPrClosed(projectId: number, pr: number, closed: { at: string; merged: boolean; title?: string | null } | null): void {
     if (!closed) this.run("delete from pulls where project_id = ? and pr = ?", projectId, pr);
     else
       this.run(
-        "insert into pulls (project_id, pr, closed, merged) values (?, ?, ?, ?) on conflict (project_id, pr) do update set closed = excluded.closed, merged = excluded.merged",
+        "insert into pulls (project_id, pr, closed, merged, title) values (?, ?, ?, ?, ?) on conflict (project_id, pr) do update set closed = excluded.closed, merged = excluded.merged, title = coalesce(excluded.title, pulls.title)",
         projectId,
         pr,
         closed.at,
         closed.merged ? 1 : 0,
+        closed.title ?? null,
       );
   }
 
@@ -1023,8 +1026,8 @@ export class Db {
   }
 
   /** The project's PRs merged in [from, to), oldest first, as far as gespann heard. */
-  mergedPrs(projectId: number, from: string, to: string): { pr: number; closed: string }[] {
-    return this.all("select pr, closed from pulls where project_id = ? and merged = 1 and closed >= ? and closed < ? order by closed, pr", projectId, from, to);
+  mergedPrs(projectId: number, from: string, to: string): { pr: number; closed: string; title: string | null }[] {
+    return this.all("select pr, closed, title from pulls where project_id = ? and merged = 1 and closed >= ? and closed < ? order by closed, pr", projectId, from, to);
   }
 
   createRelease(r: { project_id: number; token: string; start_day: string; end_day: string; instructions: string; content: string }): number {
@@ -1058,6 +1061,18 @@ export class Db {
     if (!keys.length) return;
     const values = keys.map((k) => (fields as Record<string, string | number | null>)[k] ?? null);
     this.run(`update releases set ${keys.map((k) => `${k} = ?`).join(", ")}, updated = ? where id = ?`, ...values, now(), id);
+  }
+
+  /** Queues the agent that writes the notes and links it to them in one step, so the orchestrator never takes a job without its notes. */
+  enqueueRelease(projectId: number, releaseId: number): void {
+    this.sql.exec("begin immediate");
+    try {
+      this.updateRelease(releaseId, { job_id: this.enqueue(projectId, "release") });
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
   }
 
   /** Cancels a job that has not started; a running one ends by itself. */

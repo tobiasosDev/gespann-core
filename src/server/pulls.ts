@@ -8,8 +8,8 @@ const EVERY = 6 * 3600_000;
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
 
 /** Records whether the PR is merged, closed or open, as GitHub has it now. */
-export function recordPrState(db: Db, projectId: number, pr: Pick<PullRequest, "number" | "state" | "merged" | "closed_at">): void {
-  db.setPrClosed(projectId, pr.number, pr.state === "open" ? null : { at: pr.closed_at ?? now(), merged: !!pr.merged });
+export function recordPrState(db: Db, projectId: number, pr: Pick<PullRequest, "number" | "state" | "merged" | "closed_at"> & { title?: string }): void {
+  db.setPrClosed(projectId, pr.number, pr.state === "open" ? null : { at: pr.closed_at ?? now(), merged: !!pr.merged, title: pr.title ?? null });
 }
 
 /**

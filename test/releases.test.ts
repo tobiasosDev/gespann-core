@@ -51,6 +51,8 @@ function setup() {
   db.setPrClosed(p, 11, { at: "2026-11-30T23:59:00Z", merged: true });
   db.setPrClosed(p, 12, { at: "2026-10-31T23:59:59Z", merged: true });
   db.setPrClosed(p, 13, { at: "2026-11-21T00:00:00Z", merged: false });
+  // PR 14: merged without a gespann test (a draft, or outside the recipe's triggers); GitHub gave its title.
+  db.setPrClosed(p, 14, { at: "2026-11-22T00:00:00Z", merged: true, title: "docs: explain the cart" });
   const h = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1" };
   const get = (path: string) => server.request(path, { headers: h });
   const post = (path: string, body: unknown) => server.request(path, { method: "POST", headers: { ...h, "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -59,7 +61,7 @@ function setup() {
 
 test("dates and titles: real days only, the end day included, no commit prefixes", () => {
   assert.ok(validDate("2026-11-28"));
-  for (const bad of ["2026-02-30", "2026-11-28T00:00", "28.11.2026", 20261128]) assert.ok(!validDate(bad), String(bad));
+  for (const bad of ["2026-02-30", "2026-13-01", "2026-11-28T00:00", "28.11.2026", 20261128]) assert.ok(!validDate(bad), String(bad));
   assert.deepEqual(rangeOf("2026-11-01", "2026-11-30"), { from: "2026-11-01T00:00:00.000Z", to: "2026-12-01T00:00:00.000Z" });
   assert.equal(featureTitle("feat(ui): the run page shows its video"), "The run page shows its video");
   assert.equal(featureTitle("fix!: login works"), "Login works");
@@ -93,7 +95,14 @@ test("release notes: merged PRs of the period become features with their passing
       { file: `${s.passed}-pay.png`, caption: "Pay with PayPal from the cart" },
       { file: `${s.passed}-receipt.png`, caption: "The receipt lists PayPal" },
     ]);
-    assert.deepEqual(r.content.others, [{ pr: 11, title: "Split the cart module" }], "SKIP is listed by title; October and unmerged PRs are not there");
+    assert.deepEqual(
+      r.content.others,
+      [
+        { pr: 14, title: "Explain the cart" },
+        { pr: 11, title: "Split the cart module" },
+      ],
+      "SKIP and untested PRs are listed by title, oldest merge first; October and unmerged PRs are not there",
+    );
 
     // The media live in the release's own folder: deleting the run's media (retention) leaves them.
     rmSync(join(s.dataDir, "runs", String(s.passed)), { recursive: true });

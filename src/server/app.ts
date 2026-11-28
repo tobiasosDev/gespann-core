@@ -790,7 +790,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const job = r.job_id ? db.job(r.job_id) : undefined;
     return { writing: job?.status === "queued" || job?.status === "running", error: job?.status === "failed" ? job.error : null };
   };
-  const startWriting = (p: Project, r: Pick<Release, "id">) => db.updateRelease(r.id, { job_id: db.enqueue(p.id, "release") });
+  const startWriting = (p: Project, r: Pick<Release, "id">) => db.enqueueRelease(p.id, r.id);
   const noteUrl = (r: Release) => `${config.baseUrl}/notes/${r.token}`;
   const noteFile = (r: Release) => (file: string) => `${noteUrl(r)}/${encodeURIComponent(file)}`;
 
@@ -814,7 +814,14 @@ export function createApp(d: AppDeps): Hono<Env> {
     const plan = planRelease(db, p.id, p.repo, body.start, body.end);
     if (!plan.content.features.length && !plan.content.others.length) throw new HttpError(409, `no pull request of ${p.repo} was merged between ${body.start} and ${body.end}`);
     const id = db.createRelease({ project_id: p.id, token: randomBytes(16).toString("hex"), start_day: body.start, end_day: body.end, instructions, content: JSON.stringify(plan.content) });
-    db.updateRelease(id, { content: JSON.stringify(copyMedia(config.dataDir, id, plan)) });
+    try {
+      db.updateRelease(id, { content: JSON.stringify(copyMedia(config.dataDir, id, plan)) });
+    } catch (err) {
+      // No notes that point at media that were never copied.
+      db.deleteRelease(id);
+      removeMedia(config.dataDir, id);
+      throw err;
+    }
     if (db.agentReady(p.owner_id) && plan.content.features.length) startWriting(p, { id });
     return c.json({ id });
   });
@@ -832,12 +839,14 @@ export function createApp(d: AppDeps): Hono<Env> {
     return sendFile(c, join(releaseDir(config.dataDir, r.id), file), "private, max-age=3600");
   });
 
+  // Each handler reads its body before it loads the notes, so it changes the notes it just checked.
   app.post("/api/releases/:rid", async (c) => {
+    const body: unknown = await c.req.json().catch(() => null);
     const { r } = releaseOf(c);
     if (writing(r).writing) throw new HttpError(409, "the agent is still writing these notes");
     let next: ReleaseContent;
     try {
-      next = applyEdit(JSON.parse(r.content) as ReleaseContent, await c.req.json().catch(() => null));
+      next = applyEdit(JSON.parse(r.content) as ReleaseContent, body);
     } catch (err) {
       throw new HttpError(400, (err as Error).message);
     }
@@ -846,18 +855,18 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/releases/:rid/write", async (c) => {
+    const body = await c.req.json<{ instructions?: unknown }>().catch(() => ({}) as Record<string, unknown>);
     const { r, p } = releaseOf(c);
     if (!db.agentReady(p.owner_id)) throw new HttpError(409, "connect an agent in Settings first");
     if (writing(r).writing) return c.json({ ok: true });
-    const body = await c.req.json<{ instructions?: unknown }>().catch(() => ({}) as Record<string, unknown>);
     if (typeof body.instructions === "string") db.updateRelease(r.id, { instructions: body.instructions.trim().slice(0, LIMITS.instructions) });
     startWriting(p, r);
     return c.json({ ok: true });
   });
 
   app.post("/api/releases/:rid/publish", async (c) => {
-    const { r } = releaseOf(c);
     const { on } = await c.req.json<{ on?: unknown }>().catch(() => ({ on: undefined }));
+    const { r } = releaseOf(c);
     if (typeof on !== "boolean") throw new HttpError(400, "on must be true or false");
     if (on && writing(r).writing) throw new HttpError(409, "the agent is still writing these notes");
     db.updateRelease(r.id, { published: on ? (r.published ?? new Date().toISOString()) : null });
@@ -891,7 +900,8 @@ export function createApp(d: AppDeps): Hono<Env> {
     const r = published(c);
     const file = c.req.param("file");
     if (!r || !mediaOf(JSON.parse(r.content) as ReleaseContent).has(file)) return c.text("Not found", 404);
-    return sendFile(c, join(releaseDir(config.dataDir, r.id), file), "public, max-age=300");
+    // Asked again each time: an unpublished or deleted page's media stop at once, also in caches.
+    return sendFile(c, join(releaseDir(config.dataDir, r.id), file), "no-cache");
   });
 
   const signedIn = (c: Context<Env>, userId: number) => {
