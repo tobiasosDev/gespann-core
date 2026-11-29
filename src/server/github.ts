@@ -1,5 +1,6 @@
 import { createHmac, createSign, timingSafeEqual } from "node:crypto";
 import type { GithubApp } from "./config.ts";
+import type { ImageLink } from "./references.ts";
 import type { DiffFile } from "./scan.ts";
 
 const API = "https://api.github.com";
@@ -75,6 +76,8 @@ export interface LinkedIssue {
   title: string;
   body: string;
   url: string;
+  /** Images in the description that need the tracker to resolve (Jira attachments); never sent on to the tester. */
+  images?: ImageLink[];
 }
 
 const MAX_ISSUES = 5;
@@ -264,6 +267,18 @@ export class Github {
 
   async pull(installationId: number, repo: string, pr: number): Promise<PullRequest> {
     return this.asInstallation(installationId, "GET", `/repos/${repo}/pulls/${pr}`);
+  }
+
+  /**
+   * The description of an issue or PR as GitHub renders it. Images uploaded to a private repository
+   * carry a signed address there that works for a few minutes without a GitHub login.
+   */
+  async bodyHtml(installationId: number, repo: string, number: number): Promise<string> {
+    const token = await this.installationToken(installationId);
+    const res = await this.fetchImpl(`${API}/repos/${repo}/issues/${number}`, { headers: { ...HEADERS, Accept: "application/vnd.github.full+json", Authorization: `Bearer ${token}` } });
+    const text = await res.text();
+    if (!res.ok) throw new GithubError(res.status, `GET /repos/${repo}/issues/${number}: ${text.slice(0, 300)}`);
+    return String((JSON.parse(text) as { body_html?: unknown }).body_html ?? "");
   }
 
   /**

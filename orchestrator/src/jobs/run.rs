@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use futures::{stream, FutureExt, StreamExt};
 use rusqlite::types::Value as Sql;
 use serde::{Deserialize, Serialize};
@@ -581,6 +581,19 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 let refs: Vec<Value> = pr.issues.iter().map(|i| json!({ "ref": i.reference, "url": i.url })).collect();
                 sb.write_file(&b.id, &format!("{dir}/work/issues.json"), format!("{}\n", Value::Array(refs)).as_bytes()).await?;
             }
+            // The UI saved the images of the PR text and its issues next to the run; the tester compares the copy with them.
+            let local = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
+            let mut given = vec![];
+            for r in pr.references.iter().filter(|r| is_given(&r.file)) {
+                // A target the tester never sees cannot be checked: the attempt fails instead of passing without it.
+                let bytes = std::fs::read(format!("{local}/{}", r.file)).map_err(|e| anyhow!("could not hand {} to the tester: {e}", r.file))?;
+                sb.write_file(&b.id, &format!("{dir}/work/references/{}", r.file), &bytes).await?;
+                given.push(json!({ "file": r.file, "from": r.from, "alt": r.alt }));
+            }
+            if !given.is_empty() {
+                // finish reads the list to require one entry per image.
+                sb.write_file(&b.id, &format!("{dir}/work/references.json"), format!("{}\n", Value::Array(given)).as_bytes()).await?;
+            }
             Ok(())
         })
         .await?;
@@ -780,6 +793,18 @@ fn is_image(f: &str) -> bool {
     [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| f.ends_with(e))
 }
 
+/// `reference-<n>.<image type>`: an image of the PR text or an issue the UI saved in the run's directory (references.ts).
+/// Kept as a run file, so the run page and the PR comment show it.
+fn is_reference(f: &str) -> bool {
+    f.strip_prefix("reference-").and_then(|rest| rest.split_once('.')).is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) && is_image(f)
+}
+
+/// An image the tester gets: a `reference-<n>`, or a `private-reference-<n>` of a Linear or Jira issue on a
+/// public repository, which never becomes a run file (anyone may open a run file's link in the PR comment).
+fn is_given(f: &str) -> bool {
+    is_reference(f.strip_prefix("private-").unwrap_or(f))
+}
+
 fn is_video(f: &str) -> bool {
     let f = f.to_ascii_lowercase();
     f.ends_with(".mp4") || f.ends_with(".webm")
@@ -806,7 +831,8 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, dedupe: bool) -> Re
         cx.log(&format!("✗ {name} is too large to keep ({} MB, limit 100 MB)", js_num(mb.round())));
     }
     let valid = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && (is_image(f) || is_video(f) || f == "verdict.json")).collect();
+    // A tester's file must not replace an image of the PR or its issues on the server.
+    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json")).collect();
     let images: Vec<String> = all.iter().filter(|f| is_image(f)).cloned().collect();
     let thumbs = if dedupe && !images.is_empty() { sb.exec(&b.id, &format!("cd {} && {{ {}; }}", q(out), thumb_command(&images)), 120).await.ok() } else { None };
     let alias = same_screens(&parse_thumbs(thumbs.as_ref().map_or("", |t| t.stdout.as_str())));
@@ -833,7 +859,12 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, dedupe: bool) -> Re
             Err(e) => cx.log(&format!("could not copy {f}: {e:#}")),
         }
     }
-    Ok(Collected { complete: ls.exit_code == Some(0) && saved.len() == names.len(), files: saved, alias })
+    let complete = ls.exit_code == Some(0) && saved.len() == names.len();
+    // The images the tester compared the copy with are kept with the run, so the run page and the comment show both.
+    let mut refs: Vec<String> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|f| is_reference(f)).collect();
+    refs.sort_by_key(|f| f.trim_start_matches("reference-").split('.').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(u32::MAX));
+    saved.extend(refs);
+    Ok(Collected { complete, files: saved, alias })
 }
 
 /// The server now has the proof: the sandbox's copy of it goes, of both attempts. The work folders
@@ -910,6 +941,17 @@ mod listing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_uis_saved_images_count_as_references() {
+        for f in ["reference-1.png", "reference-12.jpg", "reference-3.webp"] {
+            assert!(is_reference(f), "{f}");
+        }
+        for f in ["reference-.png", "reference-1.svg", "reference-a.png", "my-reference-1.png", "reference-1", "private-reference-1.png"] {
+            assert!(!is_reference(f), "{f}");
+        }
+        assert!(is_given("private-reference-1.png") && is_given("reference-2.jpg") && !is_given("private-x.png"));
+    }
 
     #[test]
     fn the_conflict_title_names_five_files_and_counts_the_rest() {

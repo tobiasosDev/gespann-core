@@ -49,7 +49,7 @@ function fakeJira(base: string, known: Known, deployment: "Cloud" | "Server" = "
     const path = url.slice(base.length);
     if (path === "/rest/api/2/myself") return json({ displayName: "Tobi", name: "tobi" });
     if (path === "/rest/api/2/serverInfo") return json({ serverTitle: "Acme Jira", deploymentType: deployment });
-    const m = /^\/rest\/api\/2\/issue\/([^?]+)\?fields=summary,description$/.exec(path);
+    const m = /^\/rest\/api\/2\/issue\/([^?]+)\?fields=summary,description,attachment$/.exec(path);
     if (!m) return json({ errorMessages: ["not found"] }, 404);
     const key = decodeURIComponent(m[1] ?? "");
     const issue = known[key];
@@ -95,7 +95,7 @@ test("Jira Cloud issues: email and API token as Basic auth, unknown keys left ou
   ]);
   assert.deepEqual(
     j.calls.map((c) => c.url),
-    ["ENG-12", "UTF-8", "ENG-3"].map((k) => `https://acme.atlassian.net/rest/api/2/issue/${k}?fields=summary,description`),
+    ["ENG-12", "UTF-8", "ENG-3"].map((k) => `https://acme.atlassian.net/rest/api/2/issue/${k}?fields=summary,description,attachment`),
   );
   assert.equal(j.calls[0]?.auth, `Basic ${Buffer.from("tobi@acme.com:ATATT3xFfGF0abc").toString("base64")}`);
   assert.ok(j.calls.every((c) => c.redirect === "manual"));

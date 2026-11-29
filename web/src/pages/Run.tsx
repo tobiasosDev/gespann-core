@@ -108,7 +108,11 @@ export function Run({ id }: { id: number }) {
   const v = r.verdict?.verdict ?? null;
   const src = (f: string) => `/proof/${r.token}/${encodeURIComponent(f)}`;
   // A cut-out of one screen size (`checkout.size-phone-s.png`) is shown with the file it was cut from.
-  const images = r.files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f) && !sizeOfFile(f));
+  // The images of the PR and its issues (`reference-1.png`) show next to the copy, not among its screenshots.
+  const references = v?.references ?? [];
+  const targets = references.filter((x) => x.target);
+  const compared = new Set(targets.flatMap((x) => (x.proof ?? []).slice(0, 1)));
+  const images = r.files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f) && !sizeOfFile(f) && !/^(private-)?reference-\d+\./.test(f) && !compared.has(f));
   const videos = r.files.filter((f) => /\.(mp4|webm)$/i.test(f) && !sizeOfFile(f));
   // change.mp4 is the part of the recording that shows what the PR changes (orchestrator/src/jobs/run.rs).
   const clip = videos.find((f) => f === CLIP);
@@ -393,6 +397,68 @@ export function Run({ id }: { id: number }) {
                 </div>
               </li>
             ))}
+          </ul>
+        </Card>
+      )}
+
+      {references.length > 0 && (
+        <Card className="mb-6">
+          <CardHeader
+            title="Target images"
+            description={
+              targets.length
+                ? `${targets.filter((x) => x.result === "met").length} of ${targets.length} matched: each image from the PR or its issues that shows the intended result, next to the same view in the copy`
+                : "None of the images in the PR or its issues shows the intended result"
+            }
+          />
+          <ul className="divide-y divide-border">
+            {targets.map((x) => {
+              const shot = (x.proof ?? []).find((f) => r.files.includes(f));
+              const result = x.result ?? "blocked";
+              return (
+                <li key={x.image} className="px-4 py-3">
+                  <div className="flex items-center gap-2">
+                    <span aria-hidden>{GOAL[result]}</span>
+                    <span className="text-body font-medium">From {!x.from || x.from === "PR" ? "the PR text" : x.from}</span>
+                    <span className="ml-auto">
+                      <Badge tone={GOAL_TONE[result]}>{result}</Badge>
+                    </span>
+                  </div>
+                  {x.observed && <p className="mt-1 max-w-3xl text-body text-muted-foreground">{x.observed}</p>}
+                  <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    {[
+                      { label: "Target", file: r.files.includes(x.image) ? x.image : undefined },
+                      { label: "The copy", file: shot },
+                    ].map((s) => (
+                      <figure key={s.label} className="min-w-0">
+                        <figcaption className="mb-1 text-small text-muted-foreground">{s.label}</figcaption>
+                        {s.file ? (
+                          <a href={src(s.file)} target="_blank" rel="noreferrer">
+                            <img src={src(s.file)} alt={`${s.label}: ${x.why}`} className="w-full rounded-md border border-border" />
+                          </a>
+                        ) : (
+                          <p className="text-body text-muted-foreground">{s.label === "Target" ? "An image of a private issue, shown only to the tester" : "No picture"}</p>
+                        )}
+                      </figure>
+                    ))}
+                  </div>
+                </li>
+              );
+            })}
+            {references
+              .filter((x) => !x.target)
+              .map((x) => (
+                <li key={x.image} className="flex gap-3 px-4 py-3">
+                  {r.files.includes(x.image) && (
+                    <a href={src(x.image)} target="_blank" rel="noreferrer" className="shrink-0">
+                      <img src={src(x.image)} alt={x.why} className="h-12 w-20 rounded border border-border object-cover" />
+                    </a>
+                  )}
+                  <p className="min-w-0 text-body text-muted-foreground">
+                    No target, from {!x.from || x.from === "PR" ? "the PR text" : x.from}: {x.why}
+                  </p>
+                </li>
+              ))}
           </ul>
         </Card>
       )}

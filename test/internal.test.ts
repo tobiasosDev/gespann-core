@@ -120,7 +120,7 @@ test("internal API: pull, skip-closed, check, git-token and context ask GitHub",
   assert.deepEqual(gh.tokens, [[9, true]], "read-only");
 
   const ctx = (await call("GET", `/internal/runs/${run}/context`)).body;
-  assert.deepEqual(ctx, { prText: "# Add checkout\n\nFixes #2\n", issues: gh.issues, issuesMd: issuesText(gh.issues as LinkedIssue[]), unread: null });
+  assert.deepEqual(ctx, { prText: "# Add checkout\n\nFixes #2\n", issues: gh.issues, issuesMd: issuesText(gh.issues as LinkedIssue[]), references: [], unread: null });
   gh.issues = new Error("timeout");
   const unread = (await call("GET", `/internal/runs/${run}/context`)).body;
   assert.deepEqual([unread.issues, unread.issuesMd], [[], ""]);

@@ -26,6 +26,15 @@ pub struct Issue {
     pub body: String,
 }
 
+/// An image of the PR text or a linked issue, saved by the UI in the run's directory under `DATA_DIR`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reference {
+    pub file: String,
+    pub from: String,
+    #[serde(default)]
+    pub alt: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Context {
@@ -33,6 +42,9 @@ pub struct Context {
     pub issues: Vec<Issue>,
     pub issues_md: String,
     pub unread: Option<String>,
+    /// Images that may show the intended result; the tester decides which do.
+    #[serde(default)]
+    pub references: Vec<Reference>,
 }
 
 #[derive(Clone)]

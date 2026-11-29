@@ -462,7 +462,7 @@ pub fn with_aliases(j: &Value, alias: &BTreeMap<String, String>) -> Value {
     let mut j = j.clone();
     let v = &mut j["verdict"];
     v["proof"] = map(&v["proof"]);
-    for list in ["checks", "goals"] {
+    for list in ["checks", "goals", "references"] {
         if let Some(items) = v.get_mut(list).and_then(Value::as_array_mut) {
             for c in items {
                 if c.get("proof").is_some_and(|p| !p.is_null()) {
@@ -501,7 +501,7 @@ pub const FIRST: &str = "first-";
 
 /// The result after the copy was fixed and the PR tested again. The second test judges the PR on the
 /// fixed copy. A failure the first test found is a fault in the change, not in the copy: when the
-/// second test did not fail, the first test's failed checks and missed goals stay in the result and it
+/// second test did not fail, the first test's failed checks, missed goals and missed target images stay in the result and it
 /// fails. Their proof is renamed with `FIRST`; the list names the first test's files to keep. `None`
 /// when the second test's result stands as it is.
 pub fn combine(first: &Value, second: &Value) -> Option<(Value, Vec<String>)> {
@@ -541,6 +541,7 @@ pub fn combine(first: &Value, second: &Value) -> Option<(Value, Vec<String>)> {
         .map(&mut moved)
         .collect();
     let missed: Vec<Value> = list(v1, "goals").iter().filter(|g| g["result"] == "missed").map(&mut moved).collect();
+    let unmatched: Vec<Value> = list(v1, "references").iter().filter(|r| r["target"] == true && r["result"] == "missed").map(&mut moved).collect();
     let same = |a: &Value, b: &Value| a.as_str().unwrap_or("").trim().to_lowercase() == b.as_str().unwrap_or("").trim().to_lowercase();
     let mut verdict = v2.clone();
     verdict["verdict"] = "FAIL".into();
@@ -559,6 +560,9 @@ pub fn combine(first: &Value, second: &Value) -> Option<(Value, Vec<String>)> {
     }
     if let Some(goals) = v2.get("goals").and_then(Value::as_array) {
         verdict["goals"] = goals.iter().map(|g| missed.iter().find(|m| same(&m["issue"], &g["issue"])).unwrap_or(g).clone()).collect();
+    }
+    if let Some(refs) = v2.get("references").and_then(Value::as_array) {
+        verdict["references"] = refs.iter().map(|r| unmatched.iter().find(|m| m["image"] == r["image"]).unwrap_or(r).clone()).collect();
     }
     let mut proof = list(v2, "proof");
     proof.extend(carried.iter().map(|f| Value::String(format!("{FIRST}{f}"))));
@@ -822,6 +826,27 @@ mod tests {
         let mut blocked = first.clone();
         blocked["outcome"] = json!("BLOCKED");
         assert!(combine(&blocked, &passed).is_none());
+    }
+
+    #[test]
+    fn a_target_image_the_first_test_found_unmatched_stays_unmatched() {
+        let reference = |result: &str, observed: &str, proof: &str| json!({"image": "reference-1.png", "target": true, "why": "mockup", "observed": observed, "result": result, "proof": [proof]});
+        let first = json!({
+            "outcome": "FAIL", "problems": [],
+            "verdict": {"verdict": "FAIL", "summary": "s", "proof": ["cart.png"], "checks": [{"expect": "cart", "observed": "ok", "result": "pass", "proof": ["cart.png"]}],
+                "references": [reference("missed", "the button is left, not right", "cart.png"), {"image": "reference-2.png", "target": false, "why": "the old screen", "observed": ""}]}
+        });
+        let passed = json!({
+            "outcome": "PASS", "problems": [],
+            "verdict": {"verdict": "PASS", "summary": "s", "proof": ["cart2.png"], "checks": [{"expect": "cart", "observed": "ok", "result": "pass", "proof": ["cart2.png"]}],
+                "references": [reference("met", "matches", "cart2.png"), {"image": "reference-2.png", "target": false, "why": "the old screen", "observed": ""}]}
+        });
+        let (j, carried) = combine(&first, &passed).expect("the unmatched target is kept");
+        assert_eq!(j["outcome"], "FAIL");
+        assert_eq!(carried, ["cart.png"]);
+        assert_eq!(j["verdict"]["references"][0]["result"], "missed");
+        assert_eq!(j["verdict"]["references"][0]["proof"], json!(["first-cart.png"]));
+        assert_eq!(j["verdict"]["references"][1]["target"], false);
     }
 
     #[test]
