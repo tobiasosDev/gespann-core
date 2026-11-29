@@ -43,8 +43,8 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
   const [editing, setEditing] = useState(false);
   const [pr, setPr] = useState("");
   const [busy, setBusy] = useState(false);
-  /** Why the server did not start the PR asked for with "Test PR". */
-  const [startError, setStartError] = useState<string | null>(null);
+  /** Why the server did not start the PR typed into Test PR, e.g. a fork that waits for a maintainer. */
+  const [refused, setRefused] = useState<{ pr: string; why: string } | null>(null);
   /** Shown at once on a click; the server's list takes over again after the save. */
   const [sizes, setSizes] = useState<string[] | null>(null);
 
@@ -389,13 +389,19 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               </Card>
             )
           )}
+          {refused && (
+            <Card className="mb-6 border-warn/40" role="alert">
+              <p className="px-4 py-3 text-body">
+                PR #{refused.pr} was not started: {refused.why}
+              </p>
+            </Card>
+          )}
           <div className="flex items-start gap-6">
             <div className="min-w-0 flex-1">
               <PrRuns
                 runs={p.runs}
                 closed={p.closed}
                 header={
-                  <>
                   <CardHeader
                     // Never broken over two lines: on a narrow phone the form wraps under the title instead.
                     title={<span className="whitespace-nowrap">Pull requests</span>}
@@ -409,9 +415,9 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                         className="flex items-center gap-2"
                         onSubmit={async (e) => {
                           e.preventDefault();
-                          setStartError(null);
+                          setRefused(null);
                           const r = await attempt(post("/runs", { pr: Number(pr) }));
-                          if (r.error !== undefined) setStartError(r.error);
+                          if (r.error !== undefined) setRefused({ pr, why: r.error });
                           else if (r.value.runId) navigate(`/runs/${r.value.runId}`);
                         }}
                       >
@@ -422,12 +428,6 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                       </form>
                     }
                   />
-                  {startError && (
-                    <p role="alert" className="px-4 pb-3 text-body text-bad">
-                      {startError}
-                    </p>
-                  )}
-                  </>
                 }
               />
             </div>
