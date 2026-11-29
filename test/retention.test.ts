@@ -10,7 +10,7 @@ import { sweepMedia } from "../src/server/retention.ts";
 
 const DAY = 86_400_000;
 
-test("screenshots and recordings go 10 days after the PR closed; verdicts, open and reopened PRs stay", async () => {
+test("screenshots and recordings go 10 days after a PR closed unmerged, 90 after a merge; verdicts, open and reopened PRs stay", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "gespann-retention-"));
   const db = new Db(":memory:");
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
@@ -24,30 +24,35 @@ test("screenshots and recordings go 10 days after the PR closed; verdicts, open 
     db.updateRun(id, { status, files: JSON.stringify(files) });
     return id;
   };
-  // PR 1 closed 11 days ago (two runs), PR 2 closed 9 days ago, PR 3 open, PR 4 reopened after an old close.
+  // PR 1 closed 11 days ago (two runs), PR 2 closed 9 days ago, PR 3 open, PR 4 reopened after an old close,
+  // PR 5 merged 11 days ago, PR 6 merged 91 days ago.
   const old1 = run(1);
   const old2 = run(1);
   const recent = run(2);
   const open = run(3);
   const reopened = run(4);
-  const closed: Record<number, { state: string; closed_at: string | null }> = {
+  const merged = run(5);
+  const oldMerged = run(6);
+  const closed: Record<number, { state: string; closed_at: string | null; merged?: boolean }> = {
     1: { state: "closed", closed_at: new Date(t - 11 * DAY).toISOString() },
     2: { state: "closed", closed_at: new Date(t - 9 * DAY).toISOString() },
     3: { state: "open", closed_at: null },
     4: { state: "open", closed_at: new Date(t - 30 * DAY).toISOString() },
+    5: { state: "closed", merged: true, closed_at: new Date(t - 11 * DAY).toISOString() },
+    6: { state: "closed", merged: true, closed_at: new Date(t - 91 * DAY).toISOString() },
   };
   const asked: number[] = [];
   const github = { pull: async (_i: number, _r: string, pr: number) => (asked.push(pr), { number: pr, ...closed[pr] }) } as unknown as Github;
 
-  const deps = { db, github: () => github, dataDir, days: 10, now: () => t };
-  assert.deepEqual(await sweepMedia(deps), [old1, old2]);
-  assert.deepEqual(asked, [1, 2, 3, 4], "one GitHub call per PR, not per run");
-  for (const id of [old1, old2]) {
+  const deps = { db, github: () => github, dataDir, days: 10, mergedDays: 90, now: () => t };
+  assert.deepEqual(await sweepMedia(deps), [old1, old2, oldMerged]);
+  assert.deepEqual(asked, [1, 2, 3, 4, 5, 6], "one GitHub call per PR, not per run");
+  for (const id of [old1, old2, oldMerged]) {
     assert.deepEqual(JSON.parse(db.run_(id)!.files), ["verdict.json"]);
     assert.ok(db.run_(id)!.media_cleared);
     assert.deepEqual(readdirSync(join(dataDir, "runs", String(id))), ["verdict.json"]);
   }
-  for (const id of [recent, open, reopened]) {
+  for (const id of [recent, open, reopened, merged]) {
     assert.equal(db.run_(id)!.media_cleared, null);
     assert.ok(existsSync(join(dataDir, "runs", String(id), "recording.mp4")));
   }
@@ -55,7 +60,11 @@ test("screenshots and recordings go 10 days after the PR closed; verdicts, open 
   // Two days later PR 2 is past the limit; cleared runs are not asked about again.
   asked.length = 0;
   assert.deepEqual(await sweepMedia({ ...deps, now: () => t + 2 * DAY }), [recent]);
-  assert.deepEqual(asked, [2, 3, 4]);
+  assert.deepEqual(asked, [2, 3, 4, 5]);
+
+  // With merged PRs' limit off, PR 5 keeps its media for good.
+  assert.deepEqual(await sweepMedia({ ...deps, mergedDays: null, now: () => t + 400 * DAY }), []);
+  assert.equal(db.run_(merged)!.media_cleared, null);
 });
 
 test("a PR GitHub cannot answer for keeps its media", async () => {
@@ -65,12 +74,15 @@ test("a PR GitHub cannot answer for keeps its media", async () => {
   const id = db.createRun({ project_id: p, pr: 1, title: "t", head: "h", base: "b", base_ref: "main", token: "0".repeat(32) });
   db.updateRun(id, { status: "done", files: JSON.stringify(["recording.mp4"]) });
   const github = { pull: async () => Promise.reject(new Error("Not Found")) } as unknown as Github;
-  assert.deepEqual(await sweepMedia({ db, github: () => github, dataDir: "/nonexistent", days: 10 }), []);
+  assert.deepEqual(await sweepMedia({ db, github: () => github, dataDir: "/nonexistent", days: 10, mergedDays: 90 }), []);
   assert.equal(db.run_(id)!.media_cleared, null);
 });
 
-test("MEDIA_RETENTION_DAYS: 10 by default, off keeps media, anything else is refused", () => {
+test("MEDIA_RETENTION_DAYS: 10 by default, merged PRs 90, off keeps media, anything else is refused", () => {
   assert.equal(loadConfig({}).mediaRetentionDays, 10);
+  assert.equal(loadConfig({}).mediaRetentionMergedDays, 90);
+  assert.equal(loadConfig({ MEDIA_RETENTION_MERGED_DAYS: "off" }).mediaRetentionMergedDays, null);
+  assert.throws(() => loadConfig({ MEDIA_RETENTION_MERGED_DAYS: "-1" }), /MEDIA_RETENTION_MERGED_DAYS/);
   assert.equal(loadConfig({ MEDIA_RETENTION_DAYS: "30" }).mediaRetentionDays, 30);
   assert.equal(loadConfig({ MEDIA_RETENTION_DAYS: "off" }).mediaRetentionDays, null);
   assert.throws(() => loadConfig({ MEDIA_RETENTION_DAYS: "ten" }), /MEDIA_RETENTION_DAYS/);
