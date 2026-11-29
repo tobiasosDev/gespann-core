@@ -50,7 +50,7 @@ const INSTRUCTIONS =
   `After you open or push to a pull request in a repository gespann tests, read the skill ${SKILL_URI} (resources/read) and follow it: wait for the result, fix what the tester found, then show the user the result with screenshots. ` +
   "Start with get_run (repo + pr gives the newest run of a PR); its `issues` list what failed or blocked. An issue of kind pre_existing failed the same way on the base branch: it did not fail the run and is no fault of the PR, so fix it only when the PR is meant to. An issue of kind merge_conflict means the PR was not tested because its branch conflicts with the base: update the branch and resolve the conflicts yourself, then push. Otherwise do not rebase or merge the base just to catch up: every run merges the PR into its base branch as it is when the run starts. When the base got changes after a PASS that may affect the PR, use rerun. get_review returns the PR comment, get_run_file a screenshot (as an image) or the recording (as a link), get_run_log the job log. rerun tests the PR's current head again, e.g. after a run failed on something outside the PR or after you pushed a fix that did not start a run; it does nothing while a run of the PR is queued or running, and stops after " +
   `${MAX_RUNS_PER_HEAD} runs of the same head. No tool cancels or approves anything. ` +
-  "To set gespann up for a person or a repository it does not test yet, call setup_status and follow its `next` one step at a time (list_repos, add_project, connect_tester, prepare_project, set_pr_testing). connect_tester returns a link and a code: show both to the person. Never ask the person for a key or token in the chat; keys are pasted only in gespann's Settings or on the project page.";
+  "To set gespann up for a person or a repository it does not test yet, call setup_status and follow its `next` one step at a time (list_repos, add_project, connect_tester, prepare_project, start_pr_testing). connect_tester returns a link and a code: show both to the person. Never ask the person for a key or token in the chat; keys are pasted only in gespann's Settings or on the project page.";
 
 class ToolError extends Error {}
 
@@ -59,7 +59,7 @@ interface Tool {
   title: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  /** rerun and the setup tools that add, sign in, prepare or switch change state; every other tool just reads. */
+  /** rerun and the setup tools that add, sign in, prepare or turn testing on change state; every other tool just reads. */
   writes?: true;
   call: (args: Record<string, unknown>, v: Viewer, d: McpDeps) => ToolResult | Promise<ToolResult>;
 }
@@ -236,7 +236,8 @@ function nextFor(d: McpDeps, userId: number, only?: Project): string {
   if (!d.db.repos(userId).length)
     return `install the gespann GitHub App on the repository${installOf(d) ? `: ${installOf(d)}` : ""}. ${REPOS_NOTE} Then call setup_status again.`;
   const t = testerOf(d, userId);
-  if (!t.ready) {
+  // A teammate's project is prepared with its owner's tester; the person's own matters for their own projects.
+  if (!t.ready && (!only || only.owner_id === userId)) {
     if (t.tester === "openrouter" || t.tester === "claude")
       return `the tester ${t.name} needs a key: the person pastes it in gespann's Settings (${t.settings_url}); never ask for it in the chat. Or call connect_tester to sign in Codex with a ChatGPT plan instead.`;
     if (t.sign_in?.state === "pending" && t.sign_in.code) return `the person still has to open ${t.sign_in.url} and enter the code ${t.sign_in.code}; then call setup_status again`;
@@ -244,6 +245,8 @@ function nextFor(d: McpDeps, userId: number, only?: Project): string {
   }
   const projects = only ? [only] : d.db.projects(userId);
   if (!projects.length) return "add the repository: call add_project (list_repos shows the ones you can add)";
+  const ownerless = projects.find((p) => (p.setup === "failed" || p.setup === "none") && !d.db.agentReady(p.owner_id));
+  if (ownerless) return `${ownerless.repo} is prepared with the tester of its owner (${d.db.user(ownerless.owner_id)?.login ?? "unknown"}), who has none connected: ask them to connect one in gespann's Settings`;
   const failed = projects.find((p) => p.setup === "failed");
   if (failed) return `preparing ${failed.repo} failed: read why with setup_status and repo ${failed.repo}, fix what the repository needs, then call prepare_project`;
   const fresh = projects.find((p) => p.setup === "none");
@@ -251,7 +254,7 @@ function nextFor(d: McpDeps, userId: number, only?: Project): string {
   const busy = projects.find((p) => p.setup === "queued" || p.setup === "running");
   if (busy) return `gespann is preparing the copy of ${busy.repo} (${busy.setup}; several minutes). Call setup_status with repo ${busy.repo} later to follow it`;
   const off = projects.find((p) => p.setup === "ready" && !p.active);
-  if (off) return `the copy of ${off.repo} is ready: call set_pr_testing with on: true so every PR is tested`;
+  if (off) return `the copy of ${off.repo} is ready: call start_pr_testing so every PR is tested`;
   const more = !only && d.db.repos(userId).some((r) => !d.db.projectByRepoId(r.repo_id)) ? " To test another repository, call add_project (list_repos shows them)." : "";
   return `done: gespann tests every PR of ${projects.map((p) => p.repo).join(", ")}. After you open or push to a PR, follow the skill skill://gespann/SKILL.md.${more}`;
 }
@@ -571,7 +574,9 @@ const TOOLS: Tool[] = [
         url: s.url,
         code: s.code,
         tell_user: `Open ${s.url}, sign in with your ${who === "codex" ? "ChatGPT" : who === "copilot" ? "GitHub account that has Copilot" : "xAI"} account and enter the code ${s.code}. The code is valid for 15 minutes.`,
-        next: "after the person confirms, call setup_status: the tester shows as ready and gespann starts preparing the projects",
+        next: inUse
+          ? "after the person confirms, call setup_status: the tester shows as ready and gespann starts preparing the projects"
+          : `after the person confirms, call connect_tester with tester ${who} again: it says whether this sign-in is connected`,
         ...(inUse ? {} : { note: `your tester stays ${TESTER_NAMES[agent?.agent ?? "codex"]}; switch to ${TESTER_NAMES[who]} in Settings (${d.baseUrl}/settings) if you want it` }),
       });
     },
@@ -580,7 +585,7 @@ const TOOLS: Tool[] = [
     name: "prepare_project",
     title: "Prepare project",
     description:
-      "Starts preparing a project's copy of the app again, or for the first time: the tester agent reads the repository, writes the recipe (.gespann/verify.yml) and checks the copy starts. Use it after a failed setup once its cause is fixed, or after the repository changed how it starts. Takes several minutes; does nothing while one runs.",
+      "Prepares a project's copy of the app: the tester agent reads the repository, writes the recipe (.gespann/verify.yml) and checks the copy starts. For a project that was never prepared, or whose setup failed (once its cause is fixed). Takes several minutes; does nothing while one runs. A prepared project is set up again only by a person, on the project page.",
     inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
     writes: true,
     call: (a, v, d) => {
@@ -589,6 +594,7 @@ const TOOLS: Tool[] = [
         const own = !("operator" in v) && v.userId === p.owner_id;
         throw new ToolError(own ? "connect your tester agent first: call connect_tester" : `the project's owner (${d.db.user(p.owner_id)?.login ?? "unknown"}) has no tester agent connected; their tester prepares the project`);
       }
+      if (p.setup === "ready") throw new ToolError(`${p.repo} is already prepared; a person starts a new setup on the project page (${projectUrl(d, p)})`);
       const busy = p.setup === "running" || p.setup === "queued";
       if (!busy) {
         d.db.updateProject(p.id, { setup: "queued", setup_error: null });
@@ -598,17 +604,17 @@ const TOOLS: Tool[] = [
     },
   },
   {
-    name: "set_pr_testing",
-    title: "Set PR testing",
-    description: "Turns testing of the project's pull requests on or off. On needs a prepared environment (setup ready). From then on every new PR and every push gets the check gespann/verify.",
-    inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" }, on: { type: "boolean" } }, required: ["project", "on"], additionalProperties: false },
+    name: "start_pr_testing",
+    title: "Start PR testing",
+    description:
+      "Turns on testing of the project's pull requests; needs a prepared environment (setup ready). From then on every new PR and every push gets the check gespann/verify. Turning it off stays with a person, on the project page: the agent whose PRs are tested does not switch the test off.",
+    inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
     writes: true,
     call: (a, v, d) => {
       const p = projectOf(d, v, a.project);
-      if (typeof a.on !== "boolean") throw new ToolError("on: true or false");
-      if (a.on && p.setup !== "ready") throw new ToolError(`${p.repo} has no prepared environment yet (setup: ${p.setup}); setup_status with repo says what is missing`);
-      d.db.updateProject(p.id, { active: a.on ? 1 : 0 });
-      return json({ repo: p.repo, testing_prs: a.on, next: a.on ? "done: open or push to a pull request and gespann tests it; read the skill skill://gespann/SKILL.md for what to do with the result" : "PRs of this project are no longer tested" });
+      if (p.setup !== "ready") throw new ToolError(`${p.repo} has no prepared environment yet (setup: ${p.setup}); setup_status with repo says what is missing`);
+      d.db.updateProject(p.id, { active: 1 });
+      return json({ repo: p.repo, testing_prs: true, next: "done: open or push to a pull request and gespann tests it; read the skill skill://gespann/SKILL.md for what to do with the result" });
     },
   },
 ];

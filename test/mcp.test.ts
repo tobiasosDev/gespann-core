@@ -102,9 +102,9 @@ test("MCP: handshake and tool list; only rerun and the setup tools change state"
   const note = await server.request("/mcp", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
   assert.equal(note.status, 202);
   const tools = (await rpc(token, "tools/list")).body?.result.tools as { name: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }[];
-  assert.deepEqual(tools.map((t) => t.name), ["list_projects", "list_runs", "get_run", "get_review", "get_run_file", "get_run_log", "rerun", "setup_status", "list_repos", "add_project", "connect_tester", "prepare_project", "set_pr_testing"]);
+  assert.deepEqual(tools.map((t) => t.name), ["list_projects", "list_runs", "get_run", "get_review", "get_run_file", "get_run_log", "rerun", "setup_status", "list_repos", "add_project", "connect_tester", "prepare_project", "start_pr_testing"]);
   assert.ok(tools.every((t) => !t.annotations.destructiveHint));
-  assert.deepEqual(tools.filter((t) => !t.annotations.readOnlyHint).map((t) => t.name), ["rerun", "add_project", "connect_tester", "prepare_project", "set_pr_testing"]);
+  assert.deepEqual(tools.filter((t) => !t.annotations.readOnlyHint).map((t) => t.name), ["rerun", "add_project", "connect_tester", "prepare_project", "start_pr_testing"]);
   assert.equal((await rpc(token, "tools/call", { name: "cancel", arguments: {} })).body?.error?.code, -32602);
   assert.match(init.body?.result.instructions, /read the skill skill:\/\/gespann\/SKILL\.md/);
 });
@@ -530,7 +530,7 @@ test("MCP setup: a new person goes from no repository to tested PRs, one next st
   assert.equal((await call(token, "add_project", { repo: "acme/new" })).structuredContent.added, false, "a second add returns the project");
   assert.equal(db.jobs(p).filter((j) => j.kind === "setup").length, 1);
   assert.equal((await call(token, "prepare_project", { project: "acme/new" })).structuredContent.started, false, "no second setup while one is queued");
-  assert.match((await call(token, "set_pr_testing", { project: "acme/new", on: true })).content[0].text, /no prepared environment yet \(setup: queued\)/);
+  assert.match((await call(token, "start_pr_testing", { project: "acme/new" })).content[0].text, /no prepared environment yet \(setup: queued\)/);
 
   // 4. The setup failed: the agent reads why and starts it again.
   const job = db.jobs(p).find((j) => j.kind === "setup")!;
@@ -553,10 +553,24 @@ test("MCP setup: a new person goes from no repository to tested PRs, one next st
   assert.deepEqual(detail.keys_missing.services, [{ name: "STRIPE_KEY", about: "Stripe test mode" }]);
   assert.match(detail.keys_missing.how, /never in the chat/);
   assert.equal(ready.content[1]?.type, "image");
-  assert.match(detail.next, /call set_pr_testing/);
-  assert.equal((await call(token, "set_pr_testing", { project: "acme/new", on: true })).structuredContent.testing_prs, true);
+  assert.match(detail.next, /call start_pr_testing/);
+  assert.equal((await call(token, "start_pr_testing", { project: "acme/new" })).structuredContent.testing_prs, true);
   assert.equal(db.project(p)?.active, 1);
+  // The agent whose PRs are tested has no switch to turn the test off, and cannot set a prepared project up anew.
+  assert.equal(db.project(p)?.active, 1);
+  assert.match((await call(token, "prepare_project", { project: "acme/new" })).content[0].text, /already prepared; a person starts a new setup on the project page/);
   assert.match((await call(token, "setup_status")).structuredContent.next, /^done: gespann tests every PR of acme\/new, acme\/shop\. After you open or push to a PR, follow the skill skill:\/\/gespann\/SKILL\.md\.$/);
+
+  // A teammate's project is prepared with its owner's tester: the teammate is told who has to act.
+  const mate = db.upsertUser({ github_id: 4, login: "mate", name: null, avatar: null });
+  db.setRepos(mate.id, db.repos(neu.id));
+  const { token: mateToken } = db.createToken(mate.id, "x");
+  db.updateProject(p, { setup: "failed" });
+  assert.match((await call(mateToken, "setup_status", { repo: "acme/new" })).structuredContent.next, /preparing acme\/new failed/, "the owner's tester is ready, the teammate needs none");
+  db.setCodex(neu.id, { codex_state: "none" });
+  db.setCodex(mate.id, { codex_state: "connected" });
+  assert.match((await call(mateToken, "setup_status", { repo: "acme/new" })).structuredContent.next, /tester of its owner \(neu\), who has none connected/);
+  assert.match((await call(mateToken, "prepare_project", { project: "acme/new" })).content[0].text, /owner \(neu\) has no tester agent connected/);
 
   // Nobody sets up a project they cannot see, and the admin token belongs to no person.
   const { token: eveToken } = db.createToken(eve.id, "x");
@@ -589,6 +603,7 @@ test("MCP setup: a working tester stays when the person signs in another; key te
   const grok = (await call(token, "connect_tester", { tester: "grok" })).structuredContent;
   assert.deepEqual([grok.code, grok.in_use, db.agent(neu.id)?.agent], ["QRST-5678", false, "codex"]);
   assert.match(grok.note, /stays Codex \(ChatGPT plan\)/);
+  assert.match(grok.next, /call connect_tester with tester grok again/, "setup_status would show only the Codex in use");
   assert.equal((await call(token, "connect_tester")).structuredContent.state, "connected");
 
   // A failed sign-in says so with the CLI's output.
