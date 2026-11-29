@@ -9,8 +9,10 @@ export interface Config {
   sessionSecret: string;
   /** `SERVER_MODULE`: path of a module that adds pages and a say over jobs; "" for none. */
   serverModule: string;
-  /** Days after a PR closes until its runs' screenshots and recordings are deleted; null keeps them. */
+  /** Days after a PR closes unmerged until its runs' screenshots and recordings are deleted; null keeps them. */
   mediaRetentionDays: number | null;
+  /** The same for a merged PR, longer so release notes over a quarter still find its media; null keeps them. */
+  mediaRetentionMergedDays: number | null;
   /** Guards /setup (GitHub App creation). */
   adminToken: string;
   /** `ALLOWED_USERS`: GitHub logins (lowercase) that may sign in; empty lets every GitHub user in. */
@@ -51,8 +53,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (env.GITHUB_CLIENT_SECRET) github.clientSecret = env.GITHUB_CLIENT_SECRET;
   const allowedUsers = (env.ALLOWED_USERS ?? "").split(",").map((l) => l.trim().toLowerCase()).filter(Boolean);
   if (env.ALLOWED_USERS !== undefined && !allowedUsers.length) throw new Error("ALLOWED_USERS is set but names no GitHub login; remove it to let everyone sign in");
-  const retention = (env.MEDIA_RETENTION_DAYS ?? "10").trim().toLowerCase();
-  if (retention !== "off" && !/^\d{1,4}$/.test(retention)) throw new Error(`MEDIA_RETENTION_DAYS ${retention} is not a whole number of days or off`);
   return {
     baseUrl,
     port,
@@ -60,7 +60,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dbPath: env.DATABASE_PATH ?? join(dataDir, "gespann.sqlite"),
     sessionSecret,
     serverModule: (env.SERVER_MODULE ?? "").trim(),
-    mediaRetentionDays: retention === "off" ? null : Number(retention),
+    mediaRetentionDays: days(env, "MEDIA_RETENTION_DAYS", "10"),
+    mediaRetentionMergedDays: days(env, "MEDIA_RETENTION_MERGED_DAYS", "90"),
     adminToken: env.ADMIN_TOKEN ?? "",
     allowedUsers,
     production,
@@ -68,4 +69,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     mail: mailSettings(env),
     github,
   };
+}
+
+/** A whole number of days, or null for `off`. */
+function days(env: NodeJS.ProcessEnv, name: string, fallback: string): number | null {
+  const value = (env[name] ?? fallback).trim().toLowerCase();
+  if (value === "off") return null;
+  if (!/^\d{1,4}$/.test(value)) throw new Error(`${name} ${value} is not a whole number of days or off`);
+  return Number(value);
 }

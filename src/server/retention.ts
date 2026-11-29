@@ -14,21 +14,24 @@ export interface MediaSweepDeps {
   db: Db;
   github: () => Github;
   dataDir: string;
-  /** Days after a PR closed until its runs' media go. */
-  days: number;
+  /** Days after a PR closed unmerged until its runs' media go; null keeps them. */
+  days: number | null;
+  /** Days after a PR was merged until its runs' media go; null keeps them. Longer, for release notes. */
+  mergedDays: number | null;
   now?: () => number;
 }
 
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
 
 /**
- * Deletes the screenshots and recordings of every PR that closed (merged or not) more than `days` ago.
+ * Deletes the screenshots and recordings of every PR that was merged more than `mergedDays` ago, or
+ * closed unmerged more than `days` ago.
  * The run, its verdict and checks stay. GitHub says whether and when the PR closed, so PRs closed
  * before this ran, or while the server was down, are found too, and a reopened PR keeps its media.
  * Returns the ids of the runs it cleared.
  */
 export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
-  const cutoff = (d.now ?? Date.now)() - d.days * DAY;
+  const at = (d.now ?? Date.now)();
   const byPr = new Map<string, (ReturnType<Db["runsWithMedia"]>[number] & { media: string[] })[]>();
   for (const run of d.db.runsWithMedia()) {
     const media = (JSON.parse(run.files) as string[]).filter((f) => MEDIA.test(f));
@@ -43,7 +46,9 @@ export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
       .github()
       .pull(first.installation_id, first.repo, first.pr)
       .catch((err: Error) => (logError(`media sweep ${first.repo}#${first.pr}`, err), null));
-    if (!pr || pr.state === "open" || !pr.closed_at || Date.parse(pr.closed_at) > cutoff) continue;
+    if (!pr || pr.state === "open" || !pr.closed_at) continue;
+    const days = pr.merged ? d.mergedDays : d.days;
+    if (days === null || Date.parse(pr.closed_at) > at - days * DAY) continue;
     for (const run of runs) {
       // Files first: a run whose files could not all be removed is tried again by the next sweep.
       try {
@@ -59,11 +64,12 @@ export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
   return cleared;
 }
 
-/** Sweeps a minute after start, then every six hours. */
+/** Sweeps a minute after start, then every six hours; does nothing when both limits are off. */
 export function startMediaSweep(d: MediaSweepDeps): void {
+  if (d.days === null && d.mergedDays === null) return;
   const sweep = () =>
     void sweepMedia(d).then(
-      (ids) => ids.length && console.log(JSON.stringify({ level: "info", message: `deleted the screenshots and recordings of ${ids.length} runs whose PR closed more than ${d.days} days ago` })),
+      (ids) => ids.length && console.log(JSON.stringify({ level: "info", message: `deleted the screenshots and recordings of ${ids.length} runs whose PR was merged more than ${d.mergedDays ?? "∞"} or closed more than ${d.days ?? "∞"} days ago` })),
       (err: Error) => logError("media sweep", err),
     );
   setTimeout(sweep, 60_000).unref();

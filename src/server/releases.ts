@@ -8,7 +8,7 @@ import type { Db, Run } from "./db.ts";
  * video its gespann test left. gespann drafts them from the tests, the project's agent rewrites the
  * text for readers (orchestrator/src/jobs/release.rs), the user edits and publishes them as a page
  * and as Markdown. The media are copied when the notes are made, so they outlive the runs' media
- * retention.
+ * retention (90 days after a merge by default).
  */
 
 export interface ReleaseShot {

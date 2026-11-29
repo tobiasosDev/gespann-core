@@ -34,7 +34,7 @@ export async function serve(): Promise<void> {
   const publish = () => db.publishJobCaps((owner) => capFor(serverModule, owner)?.jobs ?? null);
   publish();
   setInterval(publish, 10_000).unref();
-  if (config.mediaRetentionDays !== null) startMediaSweep({ db, github, dataDir: config.dataDir, days: config.mediaRetentionDays });
+  startMediaSweep({ db, github, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });
   listen({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }, (info) => {
     console.log(JSON.stringify({ level: "info", message: `gespann listening on ${info.port}`, baseUrl: config.baseUrl }));
   });
