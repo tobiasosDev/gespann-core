@@ -1245,8 +1245,8 @@ async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: str
         // The current head's scan (just made or read by waitForMaintainer) decides whether the command needs `anyway`.
         const malicious = (await scanFork(d, p, pr)).scan?.level === "malicious";
         const command = malicious ? `${testCommand(pr)} anyway` : testCommand(pr);
-        const why = malicious ? " Its scan says it looks malicious (see the check), so read it first; the command needs `anyway`." : "";
-        await reply(`gespann did not start: a PR from a fork is approved per commit. ${named}To test the current head, comment:\n\n\`\`\`\n${command}\n\`\`\`${why}`);
+        const why = malicious ? "Its scan says it looks malicious (see the check), so read it first; the command needs `anyway`. " : "";
+        await reply(`gespann did not start: a PR from a fork is approved per commit. ${named}${why}To test the current head, comment:\n\n\`\`\`\n${command}\n\`\`\``);
         return;
       }
       // A commit the scan calls malicious needs `anyway`: the maintainer saw the findings.
