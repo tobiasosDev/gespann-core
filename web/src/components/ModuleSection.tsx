@@ -67,9 +67,9 @@ function Table({ row, busy, run }: { row: Extract<SettingsRow, { kind: "table" }
   const align = (i: number) => (row.columns[i]?.align === "right" ? "text-right" : "text-left");
   const buttons = row.rows.some((r) => r.button);
   return (
-    <div className="overflow-hidden rounded-lg border border-border bg-card focus-inset">
-      {/* On a phone each row becomes a block: the first cell, the others under their column's name, the button beside. */}
-      <ul className="divide-y divide-border sm:hidden">
+    <div className="@container overflow-hidden rounded-lg border border-border bg-card focus-inset">
+      {/* In a narrow section (a phone, a tablet beside the sidebars) each row becomes a block: the first cell, the others under their column's name, the button beside. */}
+      <ul className="divide-y divide-border @min-[40rem]:hidden">
         {row.rows.map((r, i) => (
           <li key={i} className={cn("flex items-center justify-between gap-3 px-4 py-3", r.current && "bg-muted/60")}>
             <div className="min-w-0">
@@ -89,7 +89,7 @@ function Table({ row, busy, run }: { row: Extract<SettingsRow, { kind: "table" }
           </li>
         ))}
       </ul>
-      <table className="hidden w-full text-body tabular-nums sm:table">
+      <table className="hidden w-full text-body tabular-nums @min-[40rem]:table">
         <thead>
           <tr>
             {row.columns.map((c, i) => (
