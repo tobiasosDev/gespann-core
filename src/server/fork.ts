@@ -2,6 +2,7 @@ import type { Db, Project } from "./db.ts";
 import { MAY_APPROVE } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
 import { orchestratorState, providerFor } from "./internal.ts";
+import { renderScan, type Scan } from "./scan.ts";
 
 /**
  * Pull requests from forks (docs/access.md). Their code runs in the project's sandbox next to the owner's
@@ -26,6 +27,9 @@ export const testCommand = (pr: Pick<PullRequest, "head">) => `/gespann test ${p
 
 /** The fetched PR belongs to the project's repository (by id: a repository renamed or replaced under the stored name is not it). */
 export const sameRepository = (p: Pick<Project, "repo_id">, pr: Pick<PullRequest, "base">) => pr.base.repo.id === p.repo_id;
+
+/** `/gespann test <full SHA> anyway`: also approves a fork commit the scan called malicious (scan.ts), after a maintainer read it. */
+export const TEST_ANYWAY = /^\s*\/gespann\s+test\s+[0-9a-f]{40}\s+anyway\b/i;
 
 /** The PR's branch lives in another repository (or one deleted since). */
 export const isFork = (pr: Pick<PullRequest, "head" | "base">) => pr.head.repo?.full_name !== pr.base.repo.full_name;
@@ -73,16 +77,27 @@ export function maintainerNeeded(pr: Pick<PullRequest, "head">): string {
   return `this pull request comes from a fork by someone without access to the repository, so gespann does not test it on its own: a maintainer reads the change and comments \`${testCommand(pr)}\` on the PR to test exactly that commit`;
 }
 
+/** What the scan of the head said, for a check or comment: its findings, or why there is none. */
+export interface ScanNote {
+  scan: Scan | null;
+  /** Why gespann could not scan the head, e.g. GitHub did not answer. */
+  error?: string;
+  fileUrl?: (file: string, line: number | null) => string;
+  /** The comment that approves the head (`testCommand`). */
+  command?: string;
+}
+
 /** The gespann check of a fork head that waits: for a maintainer (pending), or because of the host (neutral). */
-export function waitingCheck(g: Pick<ForkGate, "refused" | "waits">, again: boolean) {
+export function waitingCheck(g: Pick<ForkGate, "refused" | "waits">, again: boolean, note?: ScanNote) {
   if (g.waits === "host") {
     return { status: "completed" as const, conclusion: "neutral" as const, title: "Not tested: this instance does not test pull requests from forks", summary: `${cap(g.refused ?? "")}.` };
   }
   const push = again ? "The approval held for an earlier commit only: this push needs a new `/gespann test` naming it. " : "";
+  const scanned = note?.scan ? `\n\n${renderScan(note.scan, note.fileUrl, note.command)}` : note?.error ? `\n\ngespann could not scan this commit (${note.error}). Read the change yourself.` : "";
   return {
     status: "queued" as const,
-    title: "Waiting for a maintainer: comment /gespann test <commit>",
-    summary: `${push}${cap(g.refused ?? "")}. Approve only code you have read: it runs in a fresh sandbox of the project, next to the agent's sign-in, and against fakes of every outside service. A new push from the fork needs a new \`/gespann test\` with its commit.`,
+    title: note?.scan?.level === "malicious" ? "Waiting for a maintainer: the scan says this commit looks malicious" : "Waiting for a maintainer: comment /gespann test <commit>",
+    summary: `${push}${cap(g.refused ?? "")}. Approve only code you have read: it runs in a fresh sandbox of the project, next to the agent's sign-in, and against fakes of every outside service. A new push from the fork needs a new \`/gespann test\` with its commit.${scanned}`,
   };
 }
 

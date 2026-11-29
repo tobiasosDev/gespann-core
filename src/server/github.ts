@@ -1,5 +1,6 @@
 import { createHmac, createSign, timingSafeEqual } from "node:crypto";
 import type { GithubApp } from "./config.ts";
+import type { DiffFile } from "./scan.ts";
 
 const API = "https://api.github.com";
 const HEADERS = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "gespann" };
@@ -52,6 +53,8 @@ export interface PullRequest {
   number: number;
   /** GraphQL id, for draft changes. */
   node_id: string;
+  /** Files the PR changes, as GitHub counts them. */
+  changed_files?: number;
   title: string;
   body: string | null;
   draft: boolean;
@@ -307,6 +310,16 @@ export class Github {
       if (r.length < 100) break;
     }
     return out;
+  }
+
+  /**
+   * The files of `base...head` with their diffs, for the scan of a fork head (scan.ts). Both are commits,
+   * so a push while gespann reads cannot swap the content under the head it scans. GitHub returns at most
+   * 300 files here; `patch` is missing for binary files and very large diffs.
+   */
+  async compareFiles(installationId: number, repo: string, base: string, head: string): Promise<DiffFile[]> {
+    const r = await this.asInstallation<{ files?: DiffFile[] }>(installationId, "GET", `/repos/${repo}/compare/${base}...${head}?per_page=1`);
+    return (r.files ?? []).map((f) => ({ filename: f.filename, status: f.status, ...(f.patch === undefined ? {} : { patch: f.patch }) }));
   }
 
   /**
