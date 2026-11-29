@@ -48,9 +48,24 @@ pub(crate) fn sbx(cx: &Cx<'_>, slot: Slot) -> Sbx {
 /// build caches. Each job holds its own, so jobs of one project run side by side without sharing a
 /// checkout; a project gets another sandbox when all of its sandboxes are busy. After a takeover the
 /// job gets the slot it holds back. `key` names the install step, which runs once per call site.
+///
+/// A run of a PR from a fork never takes one of these: its code could leave a changed script, helper or
+/// cache behind that a later run executes with the project's keys. It gets a fresh sandbox outside the
+/// pool (`slots.fork`), which takes over the project's recipe like any new one and is deleted when the
+/// job ends (`jobs::release_slots`).
 pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Result<Sbx> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
-    let mut slot = db.take_slot(p.id, cx.job.id)?;
+    let fork = cx.fork();
+    // Fork sandboxes a stopped job left behind go first; nothing ever reuses them.
+    for s in db.orphan_fork_slots(p.id)? {
+        let _ = sb.stop(&s.sandbox_id).await;
+        if let Err(e) = sb.remove(&s.sandbox_id).await {
+            crate::log("warn", &format!("could not delete the fork sandbox {}: {e:#}", s.sandbox_id));
+        }
+        db.drop_slot(s.id)?;
+    }
+    let take = || if fork { db.own_fork_slot(p.id, cx.job.id) } else { db.take_slot(p.id, cx.job.id) };
+    let mut slot = take()?;
     // A sandbox deleted by hand, or made by the provider the instance used before, is replaced.
     while let Some(s) = slot.clone() {
         if sb.exists(&s.sandbox_id).await? {
@@ -58,7 +73,7 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
         }
         cx.log(&format!("sandbox {} no longer exists on {}; creating a new one", s.sandbox_id, sb.kind()));
         db.drop_slot(s.id)?;
-        slot = db.take_slot(p.id, cx.job.id)?;
+        slot = take()?;
     }
     let slot = match slot {
         Some(s) => {
@@ -68,8 +83,15 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
             }
             s
         }
+        None if fork => {
+            let name = cut(&format!("gespann-fork-{}", replace_runs(&p.repo)), 60);
+            let id = sb.create(CreateOpts { name, purpose: Purpose::Project, labels: vec![("gespann_project".into(), p.id.to_string())], ttl_seconds: None }).await?;
+            let s = db.add_slot_as(p.id, &id, cx.job.id, true)?;
+            cx.log(&format!("created sandbox {id} ({}) for this PR from a fork alone: it is deleted when the run ends", sb.kind()));
+            s
+        }
         None => {
-            let n = db.slots(p.id)?.len();
+            let n = db.slots(p.id)?.into_iter().filter(|s| !s.fork).count();
             let name = cut(&format!("gespann-{}", replace_runs(&p.repo)), 60);
             let id = sb.create(CreateOpts { name, purpose: Purpose::Project, labels: vec![("gespann_project".into(), p.id.to_string())], ttl_seconds: None }).await?;
             let s = db.add_slot(p.id, &id, cx.job.id)?;
@@ -248,6 +270,9 @@ pub(crate) fn bundle_file(cx: &Cx<'_>, project_id: i64) -> String {
 /// server, so the project's other sandboxes take it over. Called after a setup or repair passed.
 pub(crate) async fn save_bundle(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<()> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
+    if b.slot.fork {
+        bail!("a fork run's sandbox never becomes the project's recipe");
+    }
     let tgz = format!("{}/project.tgz", b.gespann);
     let r = sb.exec(&b.id, &format!("tar -czf {tgz} -C {} project 2>&1", b.gespann), 120).await?;
     if r.exit_code != Some(0) {
@@ -283,8 +308,9 @@ pub(crate) async fn sync_recipe(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<boo
         if !saved() {
             // Not from a sandbox another job is using: its recipe may be a setup's unchecked draft.
             let busy = |s: &Slot| s.job_id.is_some_and(|id| matches!(db.job_status(id).ok().flatten().as_deref(), Some("queued" | "running")));
-            let others: Vec<Slot> = db.slots(p.id)?.into_iter().filter(|s| s.id != b.slot.id && !busy(s)).collect();
-            for s in std::iter::once(b.slot.clone()).chain(others) {
+            // Never from a fork run's sandbox, this one included: what a fork leaves there must not become the project's recipe.
+            let others: Vec<Slot> = db.slots(p.id)?.into_iter().filter(|s| s.id != b.slot.id && !busy(s) && !s.fork).collect();
+            for s in std::iter::once(b.slot.clone()).filter(|s| !s.fork).chain(others) {
                 let other = if s.id == b.slot.id { b.clone() } else { sbx(cx, s) };
                 if !sb.exists(&other.id).await.unwrap_or(false) || !has_recipe(cx, &other).await.unwrap_or(false) {
                     continue;

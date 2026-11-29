@@ -33,7 +33,7 @@ function pr(over: Partial<PullRequest> = {}): PullRequest {
     draft: false,
     state: "open",
     head: { sha: "a".repeat(40), ref: "f", repo: { full_name: "o/r" } },
-    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r" } },
+    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r", id: 42 } },
     labels: [],
     html_url: "",
     ...over,

@@ -58,7 +58,7 @@ The orchestrator:
 | `MAX_PARALLEL_JOBS` | how many jobs each sandbox provider runs at once ([Parallel jobs](#parallel-jobs)); default: computed from its host, or what a sandbox service allows |
 | `UI_URL` | where it reaches the UI (default `BASE_URL`) |
 | `HEALTH_PORT` | port of its `GET /healthz` (default 3001) |
-| `SSH_ALLOW_FORKS` | `1`: an `ssh` provider also tests pull requests from forks. Off by default, because the `ssh` host keeps projects apart only by folder ([Pull requests from forks](#pull-requests-from-forks)) |
+| `SSH_ALLOW_FORKS` | operator opt-in: `1` lets an `ssh` provider also test pull requests from forks. Off by default, because the `ssh` host keeps projects apart only by folder ([Pull requests from forks](#pull-requests-from-forks)) |
 
 Restarting or redeploying either service never loses a job. Every long step runs as a background process in the sandbox; when the orchestrator stops (a deploy, a crash), the next one picks each job up where it was and attaches to what still runs. While the UI is down, the orchestrator waits for it, up to 20 minutes per call; a longer outage can fail the job. A job taken over more than ten times fails instead of starting again.
 
@@ -324,7 +324,9 @@ The project sandbox stops after every job, and the Codex sign-in or agent key is
 
 ### Pull requests from forks
 
-A PR from a fork is tested on its own when its author is the repository's owner, a member of its organization or a collaborator (GitHub's `author_association` OWNER, MEMBER or COLLABORATOR). Anyone else's waits: its `gespann/verify` check stays pending with *Waiting for a maintainer*, and a person with that access starts it by commenting `/gespann test`. That approves exactly the head the PR has at that moment; the next push from the fork waits again and its check says so. A label never approves fork code, since it stays on the PR across pushes. *Rerun*, the manual start and the MCP tool `rerun` refuse an unapproved fork head with the same message. `/gespann test` also works on any other PR and starts or joins a test of its current head, whatever the recipe's triggers say.
+A PR from a fork is tested on its own when its author is the repository's owner, a member of its organization or a collaborator (GitHub's `author_association` OWNER, MEMBER or COLLABORATOR). Anyone else's waits: its `gespann/verify` check stays pending with *Waiting for a maintainer* and names the exact command for the current head, `/gespann test <full 40-character SHA>`. A person with that access starts it by commenting that command. It approves and tests exactly that commit, and only while it is the PR's head, so a comment GitHub delivers late or again never approves a newer push. A bare `/gespann test` or a wrong SHA approves nothing; gespann replies with the command for the current head. The next push from the fork waits again and its check says so. A label never approves fork code, since it stays on the PR across pushes. *Rerun*, the manual start and the MCP tool `rerun` refuse an unapproved fork head with the same message. `/gespann test` (no SHA needed) also works on any other PR and starts or joins a test of its current head, whatever the recipe's triggers say. Webhooks and comments are matched to a project by the repository's id; gespann acts only when the PR it then fetches by name belongs to that same repository.
+
+A fork run never shares a sandbox: the orchestrator creates a new one for it (outside the project's pool), copies in the project's current recipe, and stops and removes it when the job ends, whether it passed, failed, broke or was cancelled, also after a takeover. A repair made during a fork run stays in that sandbox; the project's recipe and its other sandboxes never see it.
 
 A fork run never gets the project's keys for outside services: the orchestrator writes an empty keys file and passes `--fork` to `gespann verify prepare`, so every service runs as a fake, and the run page, the PR comment and `get_run` say so. The repository is fetched as `refs/pull/<n>/head` from the base repository, so a fork's commits arrive like a branch's.
 
@@ -344,7 +346,7 @@ Coding agents read runs over MCP at `<BASE_URL>/mcp` (Streamable HTTP, JSON resp
 | `get_review` | the PR comment as Markdown |
 | `get_run_file` | a screenshot as an image; the recording as a link (MCP has no video content); `verdict.json` as text |
 | `get_run_log` | the end of the job log |
-| `rerun` | starts a new run of the PR at its current head on its base branch as it is now, like *Rerun* on the run page (an agent uses it instead of a rebase when the base changed after a PASS); returns the queued or running run instead of starting one, refuses closed PRs and fork heads nobody approved with `/gespann test`, and stops after 3 runs of the same head |
+| `rerun` | starts a new run of the PR at its current head on its base branch as it is now, like *Rerun* on the run page (an agent uses it instead of a rebase when the base changed after a PASS); returns the queued or running run instead of starting one, refuses closed PRs and fork heads nobody approved with `/gespann test <SHA>`, and stops after 3 runs of the same head |
 
 ```bash
 claude mcp add --transport http gespann https://gespann.example.com/mcp   # then /mcp → gespann → Authenticate

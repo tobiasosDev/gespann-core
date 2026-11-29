@@ -11,8 +11,21 @@ import { orchestratorState, providerFor } from "./internal.ts";
  * outside services, and runs only on a sandbox host that keeps projects apart.
  */
 
-/** A comment that starts a test of the PR's current head; on a fork PR it also approves that head. */
-export const TEST = /^\s*\/gespann\s+test\b/i;
+/**
+ * A comment that starts a test of the PR's current head. On a fork PR that needs approval it has to
+ * name the commit, `/gespann test <full SHA>`, and approves only that commit while it is the PR's head:
+ * a comment GitHub delivers late or again never approves a newer push.
+ */
+export const TEST = /^\s*\/gespann\s+test(?:\s+([0-9a-f]{40}))?(?![\w])/i;
+
+/** The commit a `/gespann test` comment names, lower-case; null without one. */
+export const testedSha = (body: string): string | null => TEST.exec(body)?.[1]?.toLowerCase() ?? null;
+
+/** The exact comment that approves this head. */
+export const testCommand = (pr: Pick<PullRequest, "head">) => `/gespann test ${pr.head.sha}`;
+
+/** The fetched PR belongs to the project's repository (by id: a repository renamed or replaced under the stored name is not it). */
+export const sameRepository = (p: Pick<Project, "repo_id">, pr: Pick<PullRequest, "base">) => pr.base.repo.id === p.repo_id;
 
 /** The PR's branch lives in another repository (or one deleted since). */
 export const isFork = (pr: Pick<PullRequest, "head" | "base">) => pr.head.repo?.full_name !== pr.base.repo.full_name;
@@ -57,7 +70,7 @@ export function forkGate(db: Db, p: Project, pr: PullRequest): ForkGate {
 
 /** The refusal for a fork head nobody approved: what a maintainer does to start it. */
 export function maintainerNeeded(pr: Pick<PullRequest, "head">): string {
-  return `this pull request comes from a fork by someone without access to the repository, so gespann does not test it on its own: a maintainer reads the change and comments \`/gespann test\` on the PR to test head ${pr.head.sha.slice(0, 7)}`;
+  return `this pull request comes from a fork by someone without access to the repository, so gespann does not test it on its own: a maintainer reads the change and comments \`${testCommand(pr)}\` on the PR to test exactly that commit`;
 }
 
 /** The gespann check of a fork head that waits: for a maintainer (pending), or because of the host (neutral). */
@@ -65,11 +78,11 @@ export function waitingCheck(g: Pick<ForkGate, "refused" | "waits">, again: bool
   if (g.waits === "host") {
     return { status: "completed" as const, conclusion: "neutral" as const, title: "Not tested: this instance does not test pull requests from forks", summary: `${cap(g.refused ?? "")}.` };
   }
-  const push = again ? "The approval held for an earlier head only: this push needs a new `/gespann test`. " : "";
+  const push = again ? "The approval held for an earlier commit only: this push needs a new `/gespann test` naming it. " : "";
   return {
     status: "queued" as const,
-    title: "Waiting for a maintainer: comment /gespann test",
-    summary: `${push}${cap(g.refused ?? "")}. Approve only code you have read: it runs in the project's sandbox, next to the agent's sign-in, and against fakes of every outside service. A new push from the fork needs a new \`/gespann test\`.`,
+    title: "Waiting for a maintainer: comment /gespann test <commit>",
+    summary: `${push}${cap(g.refused ?? "")}. Approve only code you have read: it runs in a fresh sandbox of the project, next to the agent's sign-in, and against fakes of every outside service. A new push from the fork needs a new \`/gespann test\` with its commit.`,
   };
 }
 

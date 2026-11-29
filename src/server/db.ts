@@ -135,6 +135,8 @@ export interface Slot {
   job_id: number | null;
   /** The recipe bundle version this sandbox has; 0 when unknown. */
   bundle: number;
+  /** 1: made for one run of a PR from a fork, never reused, deleted when that job ends. */
+  fork: number;
 }
 
 export interface Run {
@@ -233,7 +235,7 @@ create table if not exists pulls (
   primary key (project_id, pr));
 create table if not exists slots (
   id integer primary key, project_id integer not null references projects(id), sandbox_id text not null,
-  job_id integer, bundle integer not null default 0);
+  job_id integer, bundle integer not null default 0, fork integer not null default 0);
 create table if not exists api_tokens (
   id integer primary key, user_id integer not null references users(id), name text not null,
   hash text not null unique, hint text not null, created text not null, last_used text);
@@ -404,6 +406,13 @@ export class Db {
     if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
     if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
     if (!rcols.has("fork")) this.sql.exec("alter table runs add column fork integer not null default 0");
+    const scols = new Set((this.sql.prepare("pragma table_info(slots)").all() as { name: string }[]).map((c) => c.name));
+    try {
+      if (!scols.has("fork")) this.sql.exec("alter table slots add column fork integer not null default 0");
+    } catch (err) {
+      // The orchestrator adds the same column and may have done so since `table_info` was read.
+      if (!String((err as Error).message).includes("duplicate column")) throw err;
+    }
     const ucols = new Set((this.sql.prepare("pragma table_info(pulls)").all() as { name: string }[]).map((c) => c.name));
     if (!ucols.has("title")) this.sql.exec("alter table pulls add column title text");
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));

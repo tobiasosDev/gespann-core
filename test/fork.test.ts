@@ -36,7 +36,7 @@ function forkPr(author_association: string, sha = HEAD, over: Partial<PullReques
     draft: false,
     state: "open",
     head: { sha, ref: "patch-1", repo: { full_name: "someone/r" } },
-    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r" } },
+    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r", id: 42 } },
     labels: [],
     html_url: "",
     author_association,
@@ -147,8 +147,8 @@ test("anyone else's fork PR waits for a maintainer; a label does not start it", 
   assert.equal(gh.created.length, 1, "one gespann check on the head");
   const wait = gh.updates.at(-1)!;
   assert.equal(wait.status, "queued", "pending, so a required check does not let it merge untested");
-  assert.equal(wait.title, "Waiting for a maintainer: comment /gespann test");
-  assert.match(wait.summary ?? "", /comments `\/gespann test`/);
+  assert.equal(wait.title, "Waiting for a maintainer: comment /gespann test <commit>");
+  assert.ok(wait.summary?.includes(`comments \`/gespann test ${HEAD}\``), "the check names the exact command for this head");
   assert.equal(hold()?.wait_head, HEAD);
 
   // The recipe's trigger label stays across pushes: it never approves fork code.
@@ -158,10 +158,10 @@ test("anyone else's fork PR waits for a maintainer; a label does not start it", 
   assert.equal(gh.created.length, 1, "the same head keeps its one waiting check");
 });
 
-test("/gespann test by a maintainer starts exactly the head the PR has then; a new push needs a new one", async () => {
+test("/gespann test <head SHA> by a maintainer starts exactly that commit; a new push needs a new one", async () => {
   const { gh, pushed, say, start, runs, hold } = setup();
   await pushed();
-  await say("/gespann test", "MEMBER");
+  await say(`/gespann test ${HEAD}`, "MEMBER");
   const [run] = runs();
   assert.equal(run?.head, HEAD);
   assert.equal(run?.status, "queued");
@@ -182,14 +182,52 @@ test("/gespann test by a maintainer starts exactly the head the PR has then; a n
   );
   const again = gh.updates.at(-1)!;
   assert.equal(gh.created.at(-1)?.sha, NEWER);
-  assert.equal(again.title, "Waiting for a maintainer: comment /gespann test");
-  assert.match(again.summary ?? "", /this push needs a new `\/gespann test`/);
+  assert.equal(again.title, "Waiting for a maintainer: comment /gespann test <commit>");
+  assert.match(again.summary ?? "", /this push needs a new `\/gespann test` naming it/);
+  assert.ok(again.summary?.includes(`/gespann test ${NEWER}`));
   const refused = await start();
   assert.equal(refused.status, 409, "the manual start route refuses the unapproved head");
-  assert.match(((await refused.json()) as { error: string }).error, /a maintainer reads the change and comments `\/gespann test`/);
+  assert.ok(((await refused.json()) as { error: string }).error.includes(`comments \`/gespann test ${NEWER}\``));
 
-  await say("/gespann test", "OWNER");
+  await say(`/gespann test ${NEWER.toUpperCase()}`, "OWNER");
   assert.deepEqual(runs()[0] && [runs()[0]!.head, runs()[0]!.status], [NEWER, "queued"]);
+});
+
+test("a /gespann test that names no commit, or an older one (a late or repeated delivery), approves nothing and gets the command to copy", async () => {
+  const { gh, pushed, say, runs, hold } = setup();
+  await pushed();
+  await say("/gespann test", "MEMBER");
+  assert.deepEqual(runs(), [], "a bare /gespann test approves nothing");
+  assert.equal(hold()?.test_head ?? null, null);
+  assert.ok(gh.comments.at(-1)?.includes(`\`\`\`\n/gespann test ${HEAD}\n\`\`\``), gh.comments.at(-1));
+  assert.ok(gh.updates.at(-1)?.summary?.includes(`/gespann test ${HEAD}`), "the check names it too");
+
+  // The maintainer read commit A and commented for it; the fork pushed B before gespann saw the comment.
+  gh.current = forkPr("CONTRIBUTOR", NEWER);
+  await say(`/gespann test ${HEAD}`, "MEMBER");
+  assert.deepEqual(runs(), [], "a comment for A never approves B");
+  assert.equal(hold()?.test_head ?? null, null);
+  assert.match(gh.comments.at(-1) ?? "", new RegExp(`names \`${HEAD.slice(0, 12)}\`, but the PR's head is now \`${NEWER.slice(0, 12)}\``));
+  assert.ok(gh.comments.at(-1)?.includes(`/gespann test ${NEWER}`));
+  assert.ok(gh.updates.at(-1)?.summary?.includes(`/gespann test ${NEWER}`));
+
+  // A SHA that is too short is no SHA.
+  await say(`/gespann test ${NEWER.slice(0, 12)}`, "MEMBER");
+  assert.deepEqual(runs(), []);
+});
+
+test("a comment or event whose PR, fetched by the stored name, is in another repository starts and approves nothing", async () => {
+  const { gh, pushed, say, runs, hold } = setup();
+  // The stored name now points at another repository (renamed, or deleted and made again).
+  gh.current = forkPr("MEMBER", HEAD, { base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r", id: 99 } } });
+  await pushed();
+  assert.deepEqual(runs(), []);
+  gh.current = forkPr("CONTRIBUTOR", HEAD, { base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r", id: 99 } } });
+  await say(`/gespann test ${HEAD}`, "OWNER");
+  await say("/gespann approve", "OWNER");
+  assert.deepEqual(runs(), []);
+  assert.equal(hold(), undefined, "no approval of any kind");
+  assert.deepEqual(gh.created, []);
 });
 
 test("a /gespann test by someone without access, by a bot, or other text starts nothing", async () => {
@@ -219,16 +257,16 @@ test("MCP rerun refuses an unapproved fork head and says a maintainer must comme
   const { gh, pushed, say, mcp, runs, db } = setup();
   // An earlier head that a maintainer approved and gespann tested.
   await pushed();
-  await say("/gespann test", "MEMBER");
+  await say(`/gespann test ${HEAD}`, "MEMBER");
   db.updateRun(runs()[0]!.id, { status: "done", outcome: "FAIL" });
   gh.current = forkPr("CONTRIBUTOR", NEWER);
   await pushed("synchronize");
   const r = await mcp("rerun", { repo: "o/r", pr: 7 });
   assert.equal(r.isError, true);
-  assert.match(r.content[0]!.text, /a maintainer reads the change and comments `\/gespann test`/);
+  assert.ok(r.content[0]!.text.includes(`a maintainer reads the change and comments \`/gespann test ${NEWER}\``), r.content[0]!.text);
   assert.equal(runs().length, 1, "no run started");
   // Approved: the agent may rerun that head.
-  await say("/gespann test", "MEMBER");
+  await say(`/gespann test ${NEWER}`, "MEMBER");
   db.updateRun(runs()[0]!.id, { status: "done", outcome: "BLOCKED" });
   assert.equal((await mcp("rerun", { repo: "o/r", pr: 7 })).structuredContent?.started, true);
 });
@@ -260,14 +298,14 @@ test("the Runs page's Test PR and the run page's Rerun show why the server did n
   await pushed();
   const tested = await browser(() => attempt(api<{ runId?: number }>(`/projects/${projectId}/runs`, { pr: 7 })));
   assert.equal(tested.value, undefined);
-  assert.match(tested.error ?? "", /a maintainer reads the change and comments `\/gespann test` on the PR to test head aaaaaaa/);
+  assert.ok(tested.error?.includes(`a maintainer reads the change and comments \`/gespann test ${HEAD}\` on the PR to test exactly that commit`), tested.error);
   assert.deepEqual(runs(), [], "nothing started");
 
   // An earlier run of the PR: Rerun on its page says the same.
   const old = db.createRun({ project_id: projectId, pr: 7, title: "t", head: "9".repeat(40), base: "b".repeat(40), base_ref: "main", token: "4".repeat(32), fork: true });
   db.updateRun(old, { status: "done", outcome: "PASS" });
   const rerun = await browser(() => attempt(api<{ runId: number }>(`/runs/${old}/rerun`, {})));
-  assert.match(rerun.error ?? "", /comments `\/gespann test`/);
+  assert.ok(rerun.error?.includes(`comments \`/gespann test ${HEAD}\``), rerun.error);
 
   // On an ssh host the reason is the host.
   const ssh = setup([{ ...DOCKER, spec: "ssh", kind: "ssh", forks: false }]);

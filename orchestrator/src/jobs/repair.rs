@@ -124,6 +124,12 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
         .await?;
     cx.log(&format!("the fixed recipe has to work for every PR: checking it on {}", run.base_ref));
     check_copy(cx, b, "repair.check", true).await?;
+    // A fix made while a PR from a fork ran next to it is that PR's to influence: it serves this run and
+    // is deleted with the run's sandbox, never kept for the project.
+    if !publishes(run) {
+        cx.note("repair.local", "the copy is fixed for this run only: a fix made while testing a PR from a fork is never kept for the project; the test runs again").await;
+        return Ok(());
+    }
     // The project's other sandboxes take the fixed recipe over before their next job.
     let recipe = &recipe;
     cx.jr
@@ -136,4 +142,20 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
         .await?;
     cx.log("the copy is fixed; the test runs again");
     Ok(())
+}
+
+/// A repair becomes the project's recipe only from a run of a branch of the repository itself.
+fn publishes(run: &Run) -> bool {
+    !run.fork
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repair_in_a_fork_run_is_never_published() {
+        assert!(publishes(&Run::default()));
+        assert!(!publishes(&Run { fork: true, ..Default::default() }));
+    }
 }

@@ -76,6 +76,8 @@ pub struct Slot {
     pub sandbox_id: String,
     pub job_id: Option<i64>,
     pub bundle: i64,
+    /// Made for one run of a PR from a fork: never handed to another job, deleted when its job ends.
+    pub fork: bool,
 }
 
 /// A background command a job started under a journal key.
@@ -181,7 +183,7 @@ create table if not exists jobs (
 create index if not exists jobs_status on jobs(status, id);
 create table if not exists slots (
   id integer primary key, project_id integer not null references projects(id), sandbox_id text not null,
-  job_id integer, bundle integer not null default 0);
+  job_id integer, bundle integer not null default 0, fork integer not null default 0);
 create table if not exists project_access (
   project_id integer not null references projects(id), name text not null,
   sealed text not null, hint text not null, updated text not null, primary key (project_id, name));
@@ -270,7 +272,7 @@ fn job_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
 }
 
 fn slot_row(r: &rusqlite::Row) -> rusqlite::Result<Slot> {
-    Ok(Slot { id: r.get("id")?, project_id: r.get("project_id")?, sandbox_id: r.get("sandbox_id")?, job_id: r.get("job_id")?, bundle: r.get("bundle")? })
+    Ok(Slot { id: r.get("id")?, project_id: r.get("project_id")?, sandbox_id: r.get("sandbox_id")?, job_id: r.get("job_id")?, bundle: r.get("bundle")?, fork: r.get::<_, i64>("fork")? != 0 })
 }
 
 /// `update <table> set a = ?, b = ? where id = ?`.
@@ -311,6 +313,12 @@ fn ensure_own(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             if !e.to_string().contains("duplicate column") {
                 return Err(e);
             }
+        }
+    }
+    // slots.fork: the UI adds it too; a fork run's sandbox must never be taken for another job.
+    if let Err(e) = conn.execute_batch("alter table slots add column fork integer not null default 0") {
+        if !e.to_string().contains("duplicate column") {
+            return Err(e);
         }
     }
     // job_procs from before `acked`: every process in it was started and confirmed.
@@ -643,7 +651,7 @@ impl Db {
             }
             let free = {
                 let mut st = c.prepare(
-                    "select s.* from slots s where s.project_id = ? and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))) order by s.id",
+                    "select s.* from slots s where s.project_id = ? and s.fork = 0 and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))) order by s.id",
                 )?;
                 let free = st.query_map([project_id], slot_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
                 free
@@ -658,9 +666,25 @@ impl Db {
         })
     }
     pub fn add_slot(&self, project_id: i64, sandbox_id: &str, job_id: i64) -> Result<Slot> {
+        self.add_slot_as(project_id, sandbox_id, job_id, false)
+    }
+    /// `fork`: the sandbox of one fork run, outside the project's pool (`take_slot` never hands it out).
+    pub fn add_slot_as(&self, project_id: i64, sandbox_id: &str, job_id: i64, fork: bool) -> Result<Slot> {
         self.with(|c| {
-            c.execute("insert into slots (project_id, sandbox_id, job_id) values (?, ?, ?)", rusqlite::params![project_id, sandbox_id, job_id])?;
+            c.execute("insert into slots (project_id, sandbox_id, job_id, fork) values (?, ?, ?, ?)", rusqlite::params![project_id, sandbox_id, job_id, fork as i64])?;
             c.query_row("select * from slots where id = ?", [c.last_insert_rowid()], slot_row)
+        })
+    }
+    /// The fork sandbox this job made, after a takeover; never one of the project's pool.
+    pub fn own_fork_slot(&self, project_id: i64, job_id: i64) -> Result<Option<Slot>> {
+        self.with(|c| c.query_row("select * from slots where project_id = ? and job_id = ? and fork = 1 order by id limit 1", [project_id, job_id], slot_row).optional())
+    }
+    /// Fork sandboxes whose job ended without deleting them (it stopped in between): deleted at the next chance.
+    pub fn orphan_fork_slots(&self, project_id: i64) -> Result<Vec<Slot>> {
+        self.with(|c| {
+            let mut st = c.prepare("select s.* from slots s where s.project_id = ? and s.fork = 1 and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))) order by s.id")?;
+            let all = st.query_map([project_id], slot_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(all)
         })
     }
     pub fn slot(&self, id: i64) -> Result<Option<Slot>> {

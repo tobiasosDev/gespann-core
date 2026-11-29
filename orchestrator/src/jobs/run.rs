@@ -173,6 +173,10 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         // One run at a time prepares it; runs waiting meanwhile take over the recipe it saved.
         let _held = ctx.locks.lock("recovering", p.id).await;
         if !cx.jr.step("recover.sync", || sync_recipe(cx, p, &b)).await? {
+            // A setup saves its recipe for the project: never from a fork run's sandbox.
+            if run.fork {
+                bail!("the project has no saved recipe yet; a PR from a fork is tested once a branch of the repository or the setup saved one");
+            }
             cx.note("recover.log", "the sandbox has no recipe yet: preparing the environment again before the test").await;
             let current = db.project(p.id)?.unwrap_or_else(|| p.clone());
             setup(cx, &current, "setup.", true).await?;

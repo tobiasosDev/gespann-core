@@ -28,7 +28,7 @@ Opening a PR or pushing to it starts a gespann run (the check \`gespann/verify\`
 - Otherwise wait once with \`gh pr checks <pr> --watch\`. Do not write a polling loop.
 - On every wake, call \`get_run\` with repo and pr. Go on to step 2 only when its \`head\` is the commit you pushed and its \`status\` is \`done\`. A run that is \`queued\` or \`running\`, or one for an older commit, means wait again; another check may have woken you.
 - If gespann has no run of the PR yet, keep waiting: a first run can take a moment to appear. When every other check of the PR has finished and it still has no \`gespann/verify\` check, tell the user that no gespann test has appeared (gespann skips drafts and PRs outside the recipe's triggers); do not claim it passed. If an earlier commit was tested but yours started no run, call \`rerun\` once.
-- If the \`gespann/verify\` check says it waits for a maintainer, the PR comes from a fork by someone without access to the repository: gespann tests it only after a maintainer reads the change and comments \`/gespann test\`, again after each push. \`rerun\` cannot start it. Tell the user and stop waiting.
+- If the \`gespann/verify\` check says it waits for a maintainer, the PR comes from a fork by someone without access to the repository: gespann tests it only after a maintainer reads the change and comments \`/gespann test <full commit SHA>\` with the exact command the check names, again after each push. \`rerun\` cannot start it. Tell the user and stop waiting.
 
 ## 2. Act on it
 

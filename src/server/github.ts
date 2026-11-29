@@ -58,7 +58,7 @@ export interface PullRequest {
   merged?: boolean;
   closed_at?: string | null;
   head: { sha: string; ref: string; repo: { full_name: string } | null };
-  base: { sha: string; ref: string; repo: { full_name: string } };
+  base: { sha: string; ref: string; repo: { full_name: string; id?: number } };
   labels: { name: string }[];
   html_url: string;
   /** The PR author's relation to the base repository: OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ... */

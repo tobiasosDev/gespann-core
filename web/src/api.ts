@@ -356,7 +356,7 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
 
 /**
  * The answer of an action, or the server's message when it refused, to show next to the button: a start
- * the server refuses (e.g. a fork PR that waits for a maintainer's `/gespann test`) must not look like nothing happened.
+ * the server refuses (e.g. a fork PR that waits for a maintainer's `/gespann test <commit>`) must not look like nothing happened.
  */
 export async function attempt<T>(call: Promise<T>): Promise<{ value: T; error?: undefined } | { value?: undefined; error: string }> {
   try {

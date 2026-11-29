@@ -14,7 +14,7 @@ import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
-import { type ForkGate, forkGate, hostRefusal, isFork, TEST, waitingCheck } from "./fork.ts";
+import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, trustedAuthor, waitingCheck } from "./fork.ts";
 import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
 import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
@@ -1084,6 +1084,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     if (p)
       await withPrLock(p, event.number, async () => {
         const pr = await d.github().pull(p.installation_id, p.repo, event.number);
+        if (!sameRepository(p, pr)) return;
         recordPrState(d.db, p.id, pr);
         if (pr.state !== "open") await skipClosedRuns(d, p, pr);
       });
@@ -1099,6 +1100,8 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
   await withPrLock(p, event.number, async () => {
     // Events arrive out of order: act on the PR as it is now, not on the event's snapshot.
     const pr = await d.github().pull(p.installation_id, p.repo, event.number);
+    // Found by the repository's id, fetched by its stored name: only the same repository counts.
+    if (!sameRepository(p, pr)) return logError("webhook", new Error(`${p.repo}#${event.number} is in another repository than the event`));
     if (pr.state !== "open") return;
     const hold = d.db.hold(p.id, pr.number);
     // A person clicking "Ready for review" on a PR the gate holds releases that head. A late click
@@ -1172,28 +1175,41 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>): Pro
   if (!p) return;
   await withPrLock(p, issue.number, async () => {
     const pr = await d.github().pull(p.installation_id, p.repo, issue.number);
+    // The project is found by the repository's id, the PR by its stored name: both must be the same repository.
+    if (!sameRepository(p, pr)) return logError("comment", new Error(`${p.repo}#${issue.number} is in another repository than the comment`));
     // Any open PR: the approval ends its gespann check, so a required check lets it merge.
     if (pr.state !== "open") return;
     if (command === "approve") return approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
-    await testOnRequest(d, p, pr, sender.login);
+    await testOnRequest(d, p, pr, sender.login, testedSha(body));
   });
 }
 
 /**
  * `/gespann test` by someone with access to the repository: tests the PR's head as it is now, whatever
- * the recipe's triggers say. On a fork PR it approves exactly that head; a later push needs a new one.
- * Call inside withPrLock.
+ * the recipe's triggers say. On a fork PR that needs approval the comment has to name the head's full
+ * commit SHA; it approves and tests exactly that commit. A bare `/gespann test`, or one naming an older
+ * commit (a late or repeated delivery), approves nothing and gets the command to copy. Call inside withPrLock.
  */
-async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: string): Promise<void> {
+async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: string, sha: string | null): Promise<void> {
   if (p.setup !== "ready" || !p.recipe) return;
+  const reply = (text: string) => d.github().comment(p.installation_id, p.repo, pr.number, `@${login} ${text}`).catch((err: Error) => logError("test-reply", err));
   if (isFork(pr)) {
     const host = hostRefusal(d.db, p);
     if (host) {
       await waitForMaintainer(d, p, pr, { fork: true, refused: host, waits: "host" }, true);
-      await d.github().comment(p.installation_id, p.repo, pr.number, `@${login} gespann did not start: ${host}.`).catch((err: Error) => logError("test-reply", err));
+      await reply(`gespann did not start: ${host}.`);
       return;
     }
-    d.db.setHold(p.id, pr.number, { test_head: pr.head.sha, test_by: login });
+    // A head already approved by its SHA starts or joins its test like any other PR.
+    if (!trustedAuthor(pr) && !approvedToTest(d.db, p, pr)) {
+      if (sha !== pr.head.sha.toLowerCase()) {
+        await waitForMaintainer(d, p, pr, { fork: true, refused: maintainerNeeded(pr), waits: "maintainer" }, true);
+        const named = sha ? `Your comment names \`${sha.slice(0, 12)}\`, but the PR's head is now \`${pr.head.sha.slice(0, 12)}\`. ` : "";
+        await reply(`gespann did not start: a PR from a fork is approved per commit. ${named}To test the current head, comment:\n\n\`\`\`\n${testCommand(pr)}\n\`\`\``);
+        return;
+      }
+      d.db.setHold(p.id, pr.number, { test_head: sha, test_by: login });
+    }
   }
   await queueRun(d, p, pr).catch((err: Error) => logError("test", err));
 }
