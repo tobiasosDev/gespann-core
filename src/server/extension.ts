@@ -17,7 +17,10 @@ export interface ModuleJob {
   platform: "linux" | "macos";
   /** The project's repository, `owner/name`. */
   repo: string;
-  /** Whether that repository is private on GitHub, as the last webhook or sign-in reported it. A module may treat public repositories differently. */
+  /**
+   * Whether that repository is private on GitHub. For `admit`, read from GitHub as the job asks (true when GitHub
+   * does not answer); for `jobEnded`, the value last seen. A module may treat public repositories differently.
+   */
   private: boolean;
 }
 

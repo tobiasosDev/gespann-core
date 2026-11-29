@@ -249,6 +249,13 @@ export class Github {
     return out;
   }
 
+  /** Whether the repository is private right now, read by its id (stays right across renames). */
+  async repoPrivate(installationId: number, repoId: number): Promise<boolean> {
+    const r = await this.asInstallation<{ private?: unknown }>(installationId, "GET", `/repositories/${repoId}`);
+    if (typeof r.private !== "boolean") throw new Error(`GET /repositories/${repoId} answered no visibility`);
+    return r.private;
+  }
+
   async pull(installationId: number, repo: string, pr: number): Promise<PullRequest> {
     return this.asInstallation(installationId, "GET", `/repos/${repo}/pulls/${pr}`);
   }

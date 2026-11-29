@@ -98,7 +98,7 @@ export interface Project {
   viewports: string;
   /** What the project's sandboxes run on: `linux` (web apps, servers) or `macos` (iOS apps, built with Xcode). */
   platform: Platform;
-  /** 1 while the repository is private on GitHub, 0 while it is public; refreshed by every webhook and sign-in that reports it. */
+  /** 1 while the repository is private on GitHub, 0 while it is public, as last seen (a job's live check, a webhook, a sign-in). For display; `admit` reads GitHub. */
   private: number;
   created: string;
 }
@@ -373,11 +373,8 @@ export class Db {
     if (!pcols.has("bundle")) this.sql.exec("alter table projects add column bundle integer not null default 0");
     if (!pcols.has("viewports")) this.sql.exec("alter table projects add column viewports text not null default ''");
     if (!pcols.has("platform")) this.sql.exec("alter table projects add column platform text not null default 'linux'");
-    if (!pcols.has("private")) {
-      // Taken from the repository lists of sign-ins; a repository nobody listed counts as private until GitHub says otherwise.
-      this.sql.exec("alter table projects add column private integer not null default 1");
-      this.sql.exec("update projects set private = coalesce((select min(r.private) from user_repos r where r.repo_id = projects.repo_id), 1)");
-    }
+    // Existing projects start private: stored repository lists may be old. The next job's live check, sign-in or webhook sets the real value.
+    if (!pcols.has("private")) this.sql.exec("alter table projects add column private integer not null default 1");
     if (!pcols.has("gate")) {
       // New projects start with the gate off; projects from before the setting keep the gate they had.
       this.sql.exec("alter table projects add column gate integer not null default 0");

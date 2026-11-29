@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,26 +9,48 @@ import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { ModuleJob } from "../src/server/extension.ts";
+import { Github } from "../src/server/github.ts";
 import { refusal } from "../src/server/jobs.ts";
 
 const repo = (id: number, full_name: string, priv: boolean) => ({ repo_id: id, installation_id: 9, account: full_name.split("/")[0]!, full_name, private: priv, default_branch: "main" });
 
-test("server module: every job names its repository and whether it is private", async () => {
+test("server module: admit reads the repository's visibility from GitHub as the job asks; private when GitHub fails", async () => {
   const db = new Db(":memory:");
   const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
-  const open = db.createProject({ owner_id: u.id, installation_id: 9, repo: "tobi/lib", repo_id: 11, default_branch: "main", private: false });
-  const shut = db.createProject({ owner_id: u.id, installation_id: 9, repo: "tobi/app", repo_id: 12, default_branch: "main" });
+  // Stored as public (a stale sign-in): GitHub's answer wins.
+  const lib = db.createProject({ owner_id: u.id, installation_id: 9, repo: "tobi/lib", repo_id: 11, default_branch: "main", private: false });
   const seen: ModuleJob[] = [];
   const module = { name: "test", admit: (j: ModuleJob) => (seen.push(j), null) };
-  for (const id of [open, shut]) await refusal({ db, module }, { id: db.enqueue(id, "setup"), kind: "setup" }, db.project(id)!);
-  assert.deepEqual(
-    seen.map((j) => [j.repo, j.private]),
-    [
-      ["tobi/lib", false],
-      ["tobi/app", true],
-    ],
-    "a project without a known visibility counts as private",
-  );
+  const live = new Map<number, boolean | Error>([[11, true]]);
+  const asked: string[] = [];
+  const gh = {
+    repoPrivate: async (installation: number, repoId: number) => {
+      asked.push(`${installation}:${repoId}`);
+      const v = live.get(repoId);
+      if (v instanceof Error || v === undefined) throw v ?? new Error("GitHub 404");
+      return v;
+    },
+  };
+  const github = () => gh as unknown as Github;
+  const admit = async (deps: Parameters<typeof refusal>[0]) => refusal(deps, { id: db.enqueue(lib, "run"), kind: "run" }, db.project(lib)!);
+
+  await admit({ db, module, github });
+  assert.deepEqual([seen.at(-1)?.repo, seen.at(-1)?.private], ["tobi/lib", true], "went private: no stale public flag");
+  assert.equal(db.project(lib)?.private, 1, "the answer refreshes the stored value");
+  assert.deepEqual(asked, ["9:11"], "one call per job, by repository id");
+
+  live.set(11, false);
+  await admit({ db, module, github });
+  assert.equal(seen.at(-1)?.private, false);
+  assert.equal(db.project(lib)?.private, 0);
+
+  live.set(11, new Error("GitHub 502"));
+  await admit({ db, module, github });
+  assert.equal(seen.at(-1)?.private, true, "GitHub failed: private");
+  assert.equal(db.project(lib)?.private, 0, "a failed call leaves the stored value");
+  await admit({ db, module, github: () => { throw new Error("no app"); } });
+  await admit({ db, module });
+  assert.deepEqual(seen.slice(-2).map((j) => j.private), [true, true], "no GitHub app: private");
 });
 
 test("a project takes its visibility from the repository list and keeps it fresh from sign-ins and webhooks", async () => {
@@ -63,7 +85,7 @@ test("a project takes its visibility from the repository list and keeps it fresh
   assert.equal(db.project(id)?.private, 1, "an event without the flag changes nothing");
 });
 
-test("projects from before the column take their visibility from the stored repository lists, else count as private", () => {
+test("projects from before the column start private, also when an old repository list says public", () => {
   const file = join(mkdtempSync(join(tmpdir(), "gespann-visibility-")), "db.sqlite");
   new Db(file);
   const raw = new DatabaseSync(file);
@@ -81,9 +103,27 @@ test("projects from before the column take their visibility from the stored repo
   assert.deepEqual(
     db.allProjects().map((p) => [p.repo, p.private]),
     [
-      ["tobi/lib", 0],
+      ["tobi/lib", 1],
       ["tobi/app", 1],
       ["tobi/gone", 1],
     ],
   );
+});
+
+test("GitHub: a repository's visibility is read by its id with the installation token", async () => {
+  const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const paths: string[] = [];
+  const answers: Record<string, unknown> = { "/repositories/11": { id: 11, private: false }, "/repositories/12": { id: 12, private: true }, "/repositories/13": { id: 13 } };
+  const fetchImpl = (async (url: string) => {
+    const path = new URL(url).pathname;
+    paths.push(path);
+    if (path.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "t", expires_at: new Date(Date.now() + 3600_000).toISOString() }));
+    return path in answers ? new Response(JSON.stringify(answers[path])) : new Response("Not Found", { status: 404 });
+  }) as unknown as typeof fetch;
+  const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
+  assert.equal(await gh.repoPrivate(9, 11), false);
+  assert.equal(await gh.repoPrivate(9, 12), true);
+  await assert.rejects(gh.repoPrivate(9, 13), /no visibility/);
+  await assert.rejects(gh.repoPrivate(9, 14), /404/);
+  assert.deepEqual(paths.slice(0, 2), ["/app/installations/9/access_tokens", "/repositories/11"]);
 });
