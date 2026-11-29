@@ -156,22 +156,23 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    with_agent_for(ctx, j, key, owner_id, sb, sandbox_id, agent, DEFAULT_STEP_MS, f).await
+    with_agent_for(ctx, j, key, owner_id, sb, sandbox_id, agent, DEFAULT_STEP_MS, "", f).await
 }
 
-/// `with_agent` for a step whose time limit is `step_ms`: in a fork run the access-only sign-in has to
-/// outlast it (`fork_ready`, `grok_fork_ready`), or is refreshed first, or the step does not start.
+/// `with_agent` for a step whose time limit is `step_ms` and whose background process the journal keeps
+/// under `launch`: in a fork run the access-only sign-in has to outlast the step from its (re)start, or
+/// is refreshed first, or the step does not start; a process still running after a takeover keeps its copy.
 #[allow(clippy::too_many_arguments)]
-pub async fn with_agent_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, step_ms: i64, f: F) -> Result<T>
+pub async fn with_agent_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, step_ms: i64, launch: &str, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
     if agent.auth {
-        return crate::agent_auth::with_grok_auth(ctx, j, key, owner_id, sb, sandbox_id, step_ms, f).await;
+        return crate::agent_auth::with_grok_auth(ctx, j, key, owner_id, sb, sandbox_id, step_ms, launch, f).await;
     }
     match agent.provider.key_file() {
-        None => with_codex_for(ctx, j, key, owner_id, sb, sandbox_id, step_ms, f).await,
+        None => with_codex_for(ctx, j, key, owner_id, sb, sandbox_id, step_ms, launch, f).await,
         Some(key_file) => with_key(ctx, j, key, owner_id, sb, sandbox_id, agent, key_file, f).await,
     }
 }
@@ -339,8 +340,10 @@ pub fn fork_ready(auth: &str, now_ms: i64, step_ms: i64) -> bool {
 }
 
 /// The copy of a sign-in a fork run's sandbox gets, built from an allowlist: `auth_mode`,
-/// `tokens.{id_token, access_token, account_id}`, `last_refresh`, and `OPENAI_API_KEY` null. Nothing
-/// else of the stored file reaches the sandbox: no refresh token, no API key, no field added later.
+/// `tokens.{id_token, access_token, account_id}`, `last_refresh`, `OPENAI_API_KEY` null, and
+/// `tokens.refresh_token` as the empty string (Codex 0.172.0 rejects the file as invalid credential
+/// JSON without the key, and loads it with ""). Nothing else of the stored file reaches the sandbox: no
+/// refresh token, no API key, no field added later.
 pub fn access_only(auth: &str) -> Result<String> {
     let v: serde_json::Value = serde_json::from_str(auth)?;
     let tokens = v.get("tokens").and_then(|t| t.as_object()).ok_or_else(|| anyhow!("the stored sign-in has no tokens"))?;
@@ -350,6 +353,7 @@ pub fn access_only(auth: &str) -> Result<String> {
             kept.insert(f.into(), t.clone());
         }
     }
+    kept.insert("refresh_token".into(), json!(""));
     let mut out = serde_json::Map::new();
     if let Some(mode) = v.get("auth_mode") {
         out.insert("auth_mode".into(), mode.clone());
@@ -370,12 +374,29 @@ fn backdated(auth: &str) -> Result<String> {
     Ok(v.to_string())
 }
 
-/// How long a refresh sandbox is its refresh's alone (`doomed_sandboxes.lease_until`): the refresh's
-/// `codex exec` limit (5 minutes) with room to spare. Before that, the sweep leaves it alone, so it does
-/// not delete a sandbox whose rotated sign-in is not stored yet.
+/// How long a refresh sandbox is its refresh's alone (`refresh_sandboxes.lease_until`) from each
+/// heartbeat. While the lease runs the sweep leaves it alone, so it does not delete a sandbox whose
+/// rotated sign-in is not stored yet.
 pub const REFRESH_LEASE_MS: i64 = 15 * 60_000;
+/// How often a running refresh renews its lease: far more often than the lease lasts, so even a provider
+/// call that waits half an hour (a remote file read) never lets it lapse.
+pub const REFRESH_HEARTBEAT: Duration = Duration::from_secs(60);
 
-/// Deletes refresh sandboxes whose delete failed before (`doomed_sandboxes`), whose refresh has ended or
+fn lease_until(from_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(from_ms + REFRESH_LEASE_MS).unwrap_or_default().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+/// Renews the lease of a refresh sandbox every `every` for as long as it is polled (alongside the refresh).
+pub async fn refresh_heartbeat(ctx: &Ctx, provider: &str, sandbox_id: &str, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        if let Err(e) = ctx.db.renew_doom_lease(provider, sandbox_id, &lease_until(now_ms())) {
+            crate::log("warn", &format!("could not renew the lease of the refresh sandbox {sandbox_id}: {e:#}"));
+        }
+    }
+}
+
+/// Deletes refresh sandboxes whose delete failed before (`refresh_sandboxes`), whose refresh has ended or
 /// whose lease ran out, with the provider that made them (matched by `Provider::key`). One whose provider
 /// is gone or still fails stays listed for the next try, also across restarts.
 pub async fn sweep_doomed(ctx: &Ctx) {
@@ -415,9 +436,8 @@ pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, s
     }
     let id = sb.create(CreateOpts { name: format!("gespann-refresh-{owner_id}"), purpose: Purpose::Login, labels: vec![("gespann_login".into(), owner_id.to_string())], ttl_seconds: Some(900) }).await?;
     // Listed before anything secret goes in, leased to this refresh: forgotten only once it is deleted.
-    let lease = chrono::DateTime::from_timestamp_millis(now_ms() + REFRESH_LEASE_MS).unwrap_or_default().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    ctx.db.doom_sandbox(&provider, &id, &format!("codex refresh of user {owner_id}"), &lease)?;
-    let refreshed = async {
+    ctx.db.doom_sandbox(&provider, &id, &format!("codex refresh of user {owner_id}"), &lease_until(now_ms()))?;
+    let work = async {
         sb.ensure_running(&id).await?;
         let file = auth_file(sb, &id);
         sb.exec(&id, "mkdir -p ~/.codex && umask 077 && : > ~/.codex/auth.json", 30).await?;
@@ -435,8 +455,12 @@ pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, s
             bail!("its access token does not last this step ({} hours with margin), or its expiry cannot be read", (step_ms + FORK_MARGIN_MS) / 3_600_000);
         }
         Ok(())
-    }
-    .await;
+    };
+    // The lease is renewed for as long as the refresh runs, however long one provider call waits.
+    let refreshed: Result<()> = tokio::select! {
+        r = work => r,
+        _ = refresh_heartbeat(ctx, &provider, &id, REFRESH_HEARTBEAT) => unreachable!("the heartbeat never ends"),
+    };
     // The refresh is over: from here the sweep may delete the sandbox if this delete fails.
     let _ = ctx.db.end_doom_lease(&provider, &id);
     match sb.remove(&id).await {
@@ -454,7 +478,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    with_codex_for(ctx, j, key, owner_id, sb, sandbox_id, DEFAULT_STEP_MS, f).await
+    with_codex_for(ctx, j, key, owner_id, sb, sandbox_id, DEFAULT_STEP_MS, "", f).await
 }
 
 /// `withCodex`: the owner's sign-in in the sandbox while `f` runs, refreshed copies shared at once.
@@ -462,9 +486,9 @@ where
 /// refreshed the copy in the sandbox meanwhile), only watched and read back. In a fork run
 /// (`j.fork`) the sandbox gets an access-only copy (`access_only`), refreshed beforehand unless it
 /// outlasts the step's limit `step_ms` (`refresh_before_fork`), and nothing is read back: the file is
-/// deleted, never kept.
+/// deleted, never kept. `launch` is the journal key of the background process `f` starts ("" when none).
 #[allow(clippy::too_many_arguments)]
-pub async fn with_codex_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, step_ms: i64, f: F) -> Result<T>
+pub async fn with_codex_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, step_ms: i64, launch: &str, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -475,8 +499,14 @@ where
     if j.step_done(&done)? {
         return f().await;
     }
-    // Before the sign-in is written once: a takeover attaches to the Codex step already running.
-    if j.fork && !j.step_done(&format!("{key}.auth"))? {
+    // A fork step's sign-in has to outlast the step from when its process starts. After a takeover the
+    // process may still run (confirmed in the journal under `launch`): it keeps the copy it started with.
+    // Otherwise it starts afresh, perhaps hours after the copy was written: checked (and refreshed) again
+    // and written again.
+    let auth_done = j.step_done(&format!("{key}.auth"))?;
+    let attached = !launch.is_empty() && ctx.db.proc_get(j.job_id, launch)?.is_some_and(|p| p.acked);
+    let rewrite = j.fork && auth_done && !attached;
+    if j.fork && !attached {
         refresh_before_fork(ctx, owner_id, sb, step_ms).await?;
     }
     let current = || -> Result<String> {
@@ -499,13 +529,17 @@ where
     let before = before;
     // A fork run's sandbox never sees the refresh token.
     let written = if j.fork { access_only(&before)? } else { before.clone() };
+    let write = || async {
+        sb.exec(sandbox_id, "mkdir -p ~/.codex && umask 077 && : > ~/.codex/auth.json", 30).await?;
+        sb.write_file(sandbox_id, &file, written.as_bytes()).await?;
+        Ok(true)
+    };
     let outcome = async {
-        j.step(&format!("{key}.auth"), || async {
-            sb.exec(sandbox_id, "mkdir -p ~/.codex && umask 077 && : > ~/.codex/auth.json", 30).await?;
-            sb.write_file(sandbox_id, &file, written.as_bytes()).await?;
-            Ok(true)
-        })
-        .await?;
+        j.step(&format!("{key}.auth"), write).await?;
+        // A fork step that starts afresh after a takeover: the copy checked just now replaces the old one.
+        if rewrite {
+            write().await?;
+        }
         if j.fork {
             return f().await;
         }

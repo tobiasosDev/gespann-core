@@ -427,7 +427,7 @@ async fn a_fork_run_gets_a_fresh_sandbox_of_its_own_keeps_its_repair_local_and_d
     assert_eq!(w.sb.started("--pr 0 --head HEAD --base HEAD --fork"), 1, "the repair's recipe check hands out no key either");
     // Every Codex sign-in written into the fork run's sandbox lacked the refresh token.
     let codex: Vec<String> = w.sb.state(|s| s.files.iter().filter(|(k, _)| k.ends_with(".codex/auth.json")).map(|(_, v)| String::from_utf8_lossy(v).into_owned()).collect());
-    assert!(codex.iter().all(|a| !a.contains("refresh_token")), "{codex:?}");
+    assert!(codex.iter().all(|a| !a.contains(r#""refresh_token":"r0""#) && a.contains(r#""refresh_token":"""#)), "{codex:?}");
     assert!(w.sb.executed("rm -f ~/.codex/auth.json") >= 1);
     assert_eq!(w.sb.executed("tar -czf"), 0, "no recipe was packed for the project");
     let (recipe, version): (String, i64) = w.ctx.db.with(|c| c.query_row("select recipe, bundle from projects where id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();

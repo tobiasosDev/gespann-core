@@ -199,7 +199,9 @@ create table if not exists job_steps (job_id integer not null, key text not null
 create table if not exists job_procs (job_id integer not null, key text not null, sandbox_id text not null, pid integer not null, started text not null, acked integer not null default 1, primary key (job_id, key));
 create table if not exists outbox (id integer primary key, kind text not null, payload text not null, created text not null, tries integer not null default 0, next_try text, done text);
 create index if not exists outbox_due on outbox(done, next_try);
-create table if not exists doomed_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
+-- doomed_sandboxes had other shapes on unmerged heads of the fork PR: never read, dropped.
+drop table if exists doomed_sandboxes;
+create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
 
 /// `HH:MM:SS line\n`, as `appendLog` writes it.
@@ -714,19 +716,23 @@ impl Db {
     /// A sandbox that has to be deleted (a sign-in refresh's), made by `provider` (`Provider::key`):
     /// listed until the delete worked. `owner` uses it until `lease_until` or `end_doom_lease`.
     pub fn doom_sandbox(&self, provider: &str, sandbox_id: &str, owner: &str, lease_until: &str) -> Result<()> {
-        self.with(|c| c.execute("insert or replace into doomed_sandboxes (provider, sandbox_id, owner, lease_until, created) values (?, ?, ?, ?, ?)", rusqlite::params![provider, sandbox_id, owner, lease_until, now()]).map(|_| ()))
+        self.with(|c| c.execute("insert or replace into refresh_sandboxes (provider, sandbox_id, owner, lease_until, created) values (?, ?, ?, ?, ?)", rusqlite::params![provider, sandbox_id, owner, lease_until, now()]).map(|_| ()))
+    }
+    /// Its owner still works with it: the lease runs until `lease_until` now.
+    pub fn renew_doom_lease(&self, provider: &str, sandbox_id: &str, lease_until: &str) -> Result<()> {
+        self.with(|c| c.execute("update refresh_sandboxes set lease_until = ? where provider = ? and sandbox_id = ?", [lease_until, provider, sandbox_id]).map(|_| ()))
     }
     /// Its owner is done with it: the sweep may delete it from now on.
     pub fn end_doom_lease(&self, provider: &str, sandbox_id: &str) -> Result<()> {
-        self.with(|c| c.execute("update doomed_sandboxes set lease_until = ? where provider = ? and sandbox_id = ?", [&now(), provider, sandbox_id]).map(|_| ()))
+        self.with(|c| c.execute("update refresh_sandboxes set lease_until = ? where provider = ? and sandbox_id = ?", [&now(), provider, sandbox_id]).map(|_| ()))
     }
     pub fn undoom_sandbox(&self, provider: &str, sandbox_id: &str) -> Result<()> {
-        self.with(|c| c.execute("delete from doomed_sandboxes where provider = ? and sandbox_id = ?", [provider, sandbox_id]).map(|_| ()))
+        self.with(|c| c.execute("delete from refresh_sandboxes where provider = ? and sandbox_id = ?", [provider, sandbox_id]).map(|_| ()))
     }
     /// (provider, sandbox id) of every sandbox to delete whose lease ended by `now`, oldest first.
     pub fn doomed_sandboxes(&self, now: &str) -> Result<Vec<(String, String)>> {
         self.with(|c| {
-            let mut st = c.prepare("select provider, sandbox_id from doomed_sandboxes where lease_until <= ? order by created")?;
+            let mut st = c.prepare("select provider, sandbox_id from refresh_sandboxes where lease_until <= ? order by created")?;
             let all = st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(all)
         })

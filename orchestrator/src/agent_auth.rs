@@ -197,9 +197,11 @@ pub fn grok_access_only(auth: &str) -> Result<String> {
 /// Runs `f` (a Grok step whose limit is `step_ms`) with the owner's Grok sign-in in the sandbox. Under
 /// the journal key `key`: written once per step, so a takeover attaches to the running step without
 /// writing it again. A fork step gets `grok_access_only`, refreshed at xAI first to outlast the step,
-/// and does not start when it cannot.
+/// and does not start when it cannot. After a takeover, a fork step whose process (`launch` in the
+/// journal) is not confirmed running starts afresh: its copy is checked, refreshed and written again;
+/// one still running keeps the copy it started with.
 #[allow(clippy::too_many_arguments)]
-pub async fn with_grok_auth<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, step_ms: i64, f: F) -> Result<T>
+pub async fn with_grok_auth<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, step_ms: i64, launch: &str, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -209,19 +211,24 @@ where
         return f().await;
     }
     let file = auth_file(sb, sandbox_id);
+    let attached = !launch.is_empty() && ctx.db.proc_get(j.job_id, launch)?.is_some_and(|p| p.acked);
+    let rewrite = j.fork && !attached && j.step_done(&format!("{key}.grok"))?;
+    let write = || async {
+        let auth = fresh_grok_auth(ctx, owner_id, grok_refresh_within(j.fork, step_ms)).await?;
+        let need = step_ms + crate::codex::FORK_MARGIN_MS;
+        if j.fork && grok_expires_at(&auth) - chrono::Utc::now().timestamp_millis() < need {
+            bail!("the Grok sign-in's access token does not last this step ({} hours with margin), and a fork run never gets its refresh token", need / 3_600_000);
+        }
+        let auth = if j.fork { grok_access_only(&auth)? } else { auth };
+        sb.exec(sandbox_id, &format!("mkdir -p ~/.grok && umask 077 && : > {}", q(&file)), 30).await?;
+        sb.write_file(sandbox_id, &file, auth.as_bytes()).await?;
+        Ok(true)
+    };
     let outcome = async {
-        j.step(&format!("{key}.grok"), || async {
-            let auth = fresh_grok_auth(ctx, owner_id, grok_refresh_within(j.fork, step_ms)).await?;
-            let need = step_ms + crate::codex::FORK_MARGIN_MS;
-            if j.fork && grok_expires_at(&auth) - chrono::Utc::now().timestamp_millis() < need {
-                bail!("the Grok sign-in's access token does not last this step ({} hours with margin), and a fork run never gets its refresh token", need / 3_600_000);
-            }
-            let auth = if j.fork { grok_access_only(&auth)? } else { auth };
-            sb.exec(sandbox_id, &format!("mkdir -p ~/.grok && umask 077 && : > {}", q(&file)), 30).await?;
-            sb.write_file(sandbox_id, &file, auth.as_bytes()).await?;
-            Ok(true)
-        })
-        .await?;
+        j.step(&format!("{key}.grok"), write).await?;
+        if rewrite {
+            write().await?;
+        }
         f().await
     }
     .await;
