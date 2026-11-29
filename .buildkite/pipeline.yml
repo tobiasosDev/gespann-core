@@ -5,6 +5,15 @@
 agents:
   queue: gespann
 
+# Report the whole build as the commit status `ci/core` too, the check name the
+# GitHub Actions workflow for fork PRs reports (.github/workflows/fork-ci.yml),
+# so one required check covers branch and fork PRs. Not for fork builds: the
+# agents refuse those, and their failure must not land next to the fork CI's.
+notify:
+  - github_commit_status:
+      context: "ci/core"
+    if: build.pull_request.repository.fork != true
+
 steps:
   - key: check
     label: Audit, lint, typecheck, tests, build

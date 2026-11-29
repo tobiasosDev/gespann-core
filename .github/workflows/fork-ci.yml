@@ -1,0 +1,57 @@
+# CI for pull requests from forks, on GitHub-hosted runners.
+#
+# Branch PRs are built by Buildkite on our self-hosted agents, which refuse
+# fork PRs on purpose (the CI host is shared). This workflow runs the same two
+# scripts for fork PRs instead and reports the same check name, `ci/core`,
+# that Buildkite reports for branch PRs (see .buildkite/pipeline.yml).
+#
+# Security: plain `pull_request` (never `pull_request_target`), so the run gets
+# a read-only token and no secrets. A fork can change this file in its own PR,
+# so a green `ci/core` on a fork PR is a convenience; the gate is the
+# maintainer's review and `gespann/verify`.
+name: Fork PR CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  fork-ci:
+    # Only fork PRs. The job id is not `ci/core` and the name is only
+    # `ci/core` for forks, so a skipped run on a branch PR never reports a
+    # skipped (= passing) `ci/core` next to Buildkite's.
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    name: ${{ github.event.pull_request.head.repo.full_name != github.repository && 'ci/core' || 'fork CI (skipped on branch PRs)' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CI: "true"
+    steps:
+      # The default ref of a `pull_request` run is the PR merged into its base,
+      # like the Buildkite post-checkout hook.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Node 24, as in the Dockerfile and on the Buildkite agents.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      # Stable Rust with clippy, as the agents' shared rustup toolchain.
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - name: Audit, lint, typecheck, tests, build
+        run: bash .buildkite/jobs/check.sh
+
+      - name: Orchestrator (Rust)
+        run: bash .buildkite/jobs/orchestrator.sh
