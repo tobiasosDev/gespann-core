@@ -161,6 +161,8 @@ export async function saveImages(dir: string, links: ImageLink[], net: ImageNet 
     } catch {
       continue;
     }
+    // A fragment never reaches the server: `a.png#x` and `a.png` are the same image.
+    parsed.hash = "";
     const known = seen.get(parsed.toString());
     // The same image in a GitHub issue and a tracker's issue: the tracker's privacy and credentials hold.
     if (known) {

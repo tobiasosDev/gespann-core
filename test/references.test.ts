@@ -126,7 +126,7 @@ test("saving images: each address once, own screenshots and non-pictures left ou
   const pub = await saveImages(dir, [{ url: "https://cdn.example/n1.png", alt: "", from: "ENG-3", private: true }, { url: "https://cdn.example/n2.png", alt: "", from: "#4" }], { fetchImpl: w.fetchImpl }, () => false, true);
   assert.deepEqual(pub.images.map((i) => i.file), ["private-reference-1.png", "reference-2.png"]);
   // The same address in a GitHub issue first and a tracker's issue after: still private.
-  const twice = await saveImages(dir, [{ url: "https://cdn.example/n3.png", alt: "", from: "#4" }, { url: "https://cdn.example/n3.png", alt: "", from: "ENG-3", private: true }], { fetchImpl: w.fetchImpl }, () => false, true);
+  const twice = await saveImages(dir, [{ url: "https://cdn.example/n3.png#preview", alt: "", from: "#4" }, { url: "https://cdn.example/n3.png", alt: "", from: "ENG-3", private: true }], { fetchImpl: w.fetchImpl }, () => false, true);
   assert.deepEqual(twice.images.map((i) => i.file), ["private-reference-1.png"]);
 
   const many = await saveImages(mkdtempSync(join(tmpdir(), "gespann-refs-")), Object.keys(pages).filter((u) => u.includes("/n")).map((url) => ({ url, alt: "", from: "PR" })), { fetchImpl: w.fetchImpl });
