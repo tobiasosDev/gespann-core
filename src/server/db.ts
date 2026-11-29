@@ -98,6 +98,8 @@ export interface Project {
   viewports: string;
   /** What the project's sandboxes run on: `linux` (web apps, servers) or `macos` (iOS apps, built with Xcode). */
   platform: Platform;
+  /** 1 while the repository is private on GitHub, 0 while it is public, as last seen (a job's live check, a webhook, a sign-in). For display; `admit` reads GitHub. */
+  private: number;
   created: string;
 }
 
@@ -371,6 +373,8 @@ export class Db {
     if (!pcols.has("bundle")) this.sql.exec("alter table projects add column bundle integer not null default 0");
     if (!pcols.has("viewports")) this.sql.exec("alter table projects add column viewports text not null default ''");
     if (!pcols.has("platform")) this.sql.exec("alter table projects add column platform text not null default 'linux'");
+    // Existing projects start private: stored repository lists may be old. The next job's live check, sign-in or webhook sets the real value.
+    if (!pcols.has("private")) this.sql.exec("alter table projects add column private integer not null default 1");
     if (!pcols.has("gate")) {
       // New projects start with the gate off; projects from before the setting keep the gate they had.
       this.sql.exec("alter table projects add column gate integer not null default 0");
@@ -637,7 +641,14 @@ export class Db {
         r.private ? 1 : 0,
         r.default_branch,
       );
+      this.run("update projects set private = ? where repo_id = ?", r.private ? 1 : 0, r.repo_id);
     }
+  }
+
+  /** The repository's visibility as a webhook reported it: a repository can switch between public and private. */
+  setRepoPrivate(repoId: number, isPrivate: boolean): void {
+    this.run("update projects set private = ? where repo_id = ?", isPrivate ? 1 : 0, repoId);
+    this.run("update user_repos set private = ? where repo_id = ?", isPrivate ? 1 : 0, repoId);
   }
 
   repos(userId: number): UserRepo[] {
@@ -665,14 +676,16 @@ export class Db {
     return !!this.one("select 1 from user_repos where user_id = ? and repo_id = ?", userId, p.repo_id);
   }
 
-  createProject(p: { owner_id: number; installation_id: number; repo: string; repo_id: number; default_branch: string }): number {
+  /** `private` defaults to true: a project counts as private until GitHub says the repository is public. */
+  createProject(p: { owner_id: number; installation_id: number; repo: string; repo_id: number; default_branch: string; private?: boolean }): number {
     return this.run(
-      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, created) values (?, ?, ?, ?, ?, ?)",
+      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, private, created) values (?, ?, ?, ?, ?, ?, ?)",
       p.owner_id,
       p.installation_id,
       p.repo,
       p.repo_id,
       p.default_branch,
+      p.private === false ? 0 : 1,
       now(),
     );
   }

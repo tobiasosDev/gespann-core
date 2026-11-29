@@ -602,7 +602,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const repo = db.repos(me(c).id).find((r) => r.repo_id === body.repo && r.installation_id === body.installation);
     if (!repo) throw new HttpError(404, "you have no access to that repository through the app");
     const existing = db.projectByRepoId(repo.repo_id);
-    const id = existing?.id ?? db.createProject({ owner_id: me(c).id, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch });
+    const id = existing?.id ?? db.createProject({ owner_id: me(c).id, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
     if (!existing) db.autoSetup(me(c).id);
     return c.json({ id });
   });
@@ -977,8 +977,12 @@ export function createApp(d: AppDeps): Hono<Env> {
     const body = await c.req.text();
     if (!verifySignature(gapp.webhookSecret, body, c.req.header("x-hub-signature-256"))) return c.text("bad signature", 401);
     const event = c.req.header("x-github-event");
+    const payload = JSON.parse(body) as Record<string, unknown>;
+    // Every event that names the repository says whether it is private; it can switch either way.
+    const repository = payload.repository as { id?: unknown; private?: unknown } | undefined;
+    if (typeof repository?.id === "number" && typeof repository.private === "boolean") db.setRepoPrivate(repository.id, repository.private);
     const handler = event === "pull_request" ? onPullRequest : event === "issue_comment" ? onIssueComment : null;
-    if (handler) void handler(d, JSON.parse(body) as Record<string, unknown>).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: `webhook ${event}`, message: err.message })));
+    if (handler) void handler(d, payload).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: `webhook ${event}`, message: err.message })));
     return c.json({ ok: true }, 202);
   });
 

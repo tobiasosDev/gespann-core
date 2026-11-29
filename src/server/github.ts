@@ -18,9 +18,10 @@ export class GithubError extends Error {
   }
 }
 
-async function request<T>(token: string, method: string, path: string, body?: unknown, fetchImpl: typeof fetch = fetch): Promise<T> {
+async function request<T>(token: string, method: string, path: string, body?: unknown, fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<T> {
   const res = await fetchImpl(path.startsWith("http") ? path : `${API}${path}`, {
     method,
+    ...(signal ? { signal } : {}),
     headers: { ...HEADERS, Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
@@ -154,12 +155,12 @@ export class Github {
    * An installation token, cached until shortly before it expires. `readOnly` narrows it to reading
    * code: that is the one handed into sandboxes, where pull request code runs.
    */
-  async installationToken(installationId: number, readOnly = false): Promise<string> {
+  async installationToken(installationId: number, readOnly = false, signal?: AbortSignal): Promise<string> {
     const key = `${installationId}:${readOnly ? "read" : "full"}`;
     const cached = this.tokens.get(key);
     if (cached && cached.expires > Date.now() + 5 * 60_000) return cached.token;
     const body = readOnly ? { permissions: { contents: "read", metadata: "read" } } : {};
-    const r = await request<{ token: string; expires_at: string }>(appJwt(this.app.appId, this.app.privateKey), "POST", `/app/installations/${installationId}/access_tokens`, body, this.fetchImpl);
+    const r = await request<{ token: string; expires_at: string }>(appJwt(this.app.appId, this.app.privateKey), "POST", `/app/installations/${installationId}/access_tokens`, body, this.fetchImpl, signal);
     this.tokens.set(key, { token: r.token, expires: Date.parse(r.expires_at) });
     return r.token;
   }
@@ -247,6 +248,13 @@ export class Github {
       if (r.repositories.length < 100) break;
     }
     return out;
+  }
+
+  /** Whether the repository is private right now, read by its id (stays right across renames). `signal` ends the token and the lookup together. */
+  async repoPrivate(installationId: number, repoId: number, signal?: AbortSignal): Promise<boolean> {
+    const r = await request<{ private?: unknown }>(await this.installationToken(installationId, false, signal), "GET", `/repositories/${repoId}`, undefined, this.fetchImpl, signal);
+    if (typeof r.private !== "boolean") throw new Error(`GET /repositories/${repoId} answered no visibility`);
+    return r.private;
   }
 
   async pull(installationId: number, repo: string, pr: number): Promise<PullRequest> {
