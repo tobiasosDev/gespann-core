@@ -14,7 +14,10 @@ export function Projects() {
   return (
     <>
       <div className="mb-4 flex items-center justify-between">
-        <h1 className="text-title font-semibold">Projects</h1>
+        <div>
+          <h1 className="text-title font-semibold">Projects</h1>
+          <p className="text-small text-muted-foreground">Every pull request is tested in a copy of your app.</p>
+        </div>
         <Button onClick={() => navigate("/projects/new")}>
           <Plus className="size-4" /> Add project
         </Button>
