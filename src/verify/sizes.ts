@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { MARKER, type MirrorLayout, parseLayout } from "./mirror.ts";
 
@@ -72,10 +72,10 @@ export function streamSize(log: string): { w: number; h: number } | null {
 }
 
 /**
- * After a screenshot: when the mirror is on screen, saves each size cut out of it next to `file` and
- * returns their names. Grabs the screen again, unchanged, so the cut-outs line up with the screen
- * rather than with the trimmed screenshot. Nothing when there is no mirror, it is not in front, or a
- * tool is missing.
+ * After a screenshot: when the mirror is on screen, grabs the screen once more and saves from that one
+ * frame both `file` (replacing the first grab, untrimmed) and each size cut out of it, so the sizes
+ * show exactly the moment of the screenshot with every size. Returns the cut-outs' names. Nothing when
+ * there is no mirror, it is not in front, or a tool is missing.
  */
 export function cutSizes(file: string, display: string): string[] {
   const out = dirname(resolve(file));
@@ -96,11 +96,16 @@ export function cutSizes(file: string, display: string): string[] {
   const crops = cropsOf(layout, origin, screen);
   if (!crops.length) return [];
   const names = crops.map((c) => sizeFile(basename(file), c.id));
-  const filter = `[0]split=${crops.length}${crops.map((_, i) => `[s${i}]`).join("")};${crops.map((c, i) => `[s${i}]crop=${c.w}:${c.h}:${c.x}:${c.y}[c${i}]`).join(";")}`;
-  const args = ["-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", `${screen.w}x${screen.h}`, "-i", "-", "-filter_complex", filter];
+  const filter = `[0]split=${crops.length + 1}[all]${crops.map((_, i) => `[s${i}]`).join("")};${crops.map((c, i) => `[s${i}]crop=${c.w}:${c.h}:${c.x}:${c.y}[c${i}]`).join(";")}`;
+  const args = ["-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", `${screen.w}x${screen.h}`, "-i", "-", "-filter_complex", filter, "-map", "[all]", "-frames:v", "1", `${resolve(file)}.tmp.png`];
   names.forEach((n, i) => args.push("-map", `[c${i}]`, "-frames:v", "1", join(out, n)));
   const cut = spawnSync("ffmpeg", args, { input: grab.stdout, timeout: 20_000 });
-  if (cut.status !== 0) return [];
+  // A failed cut keeps the first grab as the screenshot.
+  if (cut.status !== 0 || !existsSync(`${resolve(file)}.tmp.png`)) {
+    rmSync(`${resolve(file)}.tmp.png`, { force: true });
+    return [];
+  }
+  renameSync(`${resolve(file)}.tmp.png`, resolve(file));
   // The video is cut the same way: the window does not move during a run.
   writeFileSync(join(work, MIRROR_CROPS), `${JSON.stringify({ screen, frames: crops } satisfies Crops)}\n`);
   return names.filter((n) => existsSync(join(out, n)));

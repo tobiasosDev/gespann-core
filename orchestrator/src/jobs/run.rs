@@ -62,7 +62,17 @@ async fn keep_first(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, carried: &[Strin
     let copy: Vec<String> = carried
         .iter()
         .filter(safe)
-        .map(|f| format!("cp -f {} {} 2>&1 || fail=1", q(&format!("{from}/{f}")), q(&format!("{to}/{FIRST}{f}"))))
+        .map(|f| {
+            // With the mirror, its cut-outs per screen size come along (`<stem>.size-<id>.<ext>`).
+            let (stem, ext) = f.rsplit_once('.').unwrap_or((f.as_str(), ""));
+            format!(
+                "cp -f {} {} 2>&1 || fail=1; for s in {}.size-*.{ext}; do [ -e \"$s\" ] && cp -f \"$s\" {}\"${{s##*/}}\"; done",
+                q(&format!("{from}/{f}")),
+                q(&format!("{to}/{FIRST}{f}")),
+                q(&format!("{from}/{stem}")),
+                q(&format!("{to}/{FIRST}"))
+            )
+        })
         .collect();
     if !copy.is_empty() {
         match sb.exec(&b.id, &format!("fail=0; {}; exit $fail", copy.join("; ")), 120).await {
