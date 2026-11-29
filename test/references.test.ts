@@ -55,24 +55,40 @@ test("Jira wiki images: attachments of this Jira by file name, external https im
   ];
   const text = 'Wow! Great! It should look like !target.png|width=600,alt="The target"! and !https://cdn.example/mock.png!, see !spec.pdf! and !elsewhere.png!';
   assert.deepEqual(jiraImages(a, text, attachments, "OPS-5"), [
-    { url: "https://acme.atlassian.net/rest/api/2/attachment/content/10001", alt: "The target", from: "OPS-5" },
+    { url: "https://acme.atlassian.net/rest/api/2/attachment/content/10001", alt: "The target", from: "OPS-5", tracker: true },
     { url: "https://cdn.example/mock.png", alt: "https://cdn.example/mock.png", from: "OPS-5" },
   ]);
 });
 
-test("reading an image: credentials only for their host, redirects followed and checked, private addresses and non-images refused", async () => {
+test("reading an image: credentials only for a tracker's own link and its scope, redirects followed and checked, private addresses and non-images refused", async () => {
   const w = web({
-    "https://acme.atlassian.net/rest/api/2/attachment/content/1": redirect("https://api.media.atlassian.com/file/1/binary?token=signed"),
+    "https://acme.atlassian.net/jira/rest/api/2/attachment/content/1": redirect("https://api.media.atlassian.com/file/1/binary?token=signed"),
+    "https://evil.example/a.png": redirect("https://acme.atlassian.net/jira/rest/api/2/attachment/content/9"),
+    "https://acme.atlassian.net/jira/rest/api/2/attachment/content/9": image(),
+    "https://acme.atlassian.net/jira/out": redirect("https://acme.atlassian.net/other/secret.png"),
+    "https://acme.atlassian.net/other/secret.png": image(),
     "https://api.media.atlassian.com/file/1/binary?token=signed": image(),
     "https://cdn.example/badge.svg": image(SVG),
     "https://cdn.example/loop": redirect("https://cdn.example/loop"),
     "https://cdn.example/big.png": image(Buffer.concat([PNG, Buffer.alloc(6 << 20)])),
   });
-  const auth = (u: URL) => (u.host === "acme.atlassian.net" ? { Authorization: "Basic secret" } : undefined);
-  const r = await readImage("https://acme.atlassian.net/rest/api/2/attachment/content/1", { fetchImpl: w.fetchImpl, auth });
+  // The Jira lives at /jira on its host: only URLs there get its credentials.
+  const auth = (u: URL) => (u.host === "acme.atlassian.net" && u.pathname.startsWith("/jira/") ? { Authorization: "Basic secret" } : undefined);
+  const net = { fetchImpl: w.fetchImpl, auth };
+  const r = await readImage("https://acme.atlassian.net/jira/rest/api/2/attachment/content/1", net, true);
   assert.equal(r.type, "png");
   assert.equal(w.seen[0]?.headers.authorization, "Basic secret");
   assert.equal(w.seen[1]?.headers.authorization, undefined, "the signed redirect target gets no credentials");
+
+  // A link from the PR text never carries them, not even when it redirects to the tracker.
+  w.seen.length = 0;
+  await readImage("https://acme.atlassian.net/jira/rest/api/2/attachment/content/9", net);
+  await readImage("https://evil.example/a.png", net, true);
+  assert.deepEqual(w.seen.map((x) => x.headers.authorization), [undefined, undefined, undefined]);
+  // A redirect on the same host but out of the tracker's path loses them.
+  w.seen.length = 0;
+  await readImage("https://acme.atlassian.net/jira/out", net, true);
+  assert.deepEqual(w.seen.map((x) => x.headers.authorization), ["Basic secret", undefined]);
 
   await assert.rejects(readImage("https://cdn.example/badge.svg", { fetchImpl: w.fetchImpl }), /not a PNG/);
   await assert.rejects(readImage("https://cdn.example/loop", { fetchImpl: w.fetchImpl }), /redirect/);
@@ -99,6 +115,10 @@ test("saving images: each address once, own screenshots and non-pictures left ou
   assert.deepEqual(saved.failed, ["an image of the PR text from cdn.example: answered 404"]);
   assert.deepEqual(readFileSync(join(dir, "reference-1.png")), PNG);
   assert.ok(!w.seen.some((s) => s.url.includes("gespann.example")));
+
+  // On a public repository, a tracker's image reaches the tester but never becomes a public run file.
+  const pub = await saveImages(dir, [{ url: "https://cdn.example/n1.png", alt: "", from: "ENG-3", tracker: true }, { url: "https://cdn.example/n2.png", alt: "", from: "#4" }], { fetchImpl: w.fetchImpl }, () => false, true);
+  assert.deepEqual(pub.images.map((i) => i.file), ["private-reference-1.png", "reference-2.png"]);
 
   const many = await saveImages(mkdtempSync(join(tmpdir(), "gespann-refs-")), Object.keys(pages).filter((u) => u.includes("/n")).map((url) => ({ url, alt: "", from: "PR" })), { fetchImpl: w.fetchImpl });
   assert.equal(many.images.length, MAX_IMAGES);
@@ -142,7 +162,7 @@ test("the tester's context: images of GitHub, Linear and Jira issues first, then
   const fetchImpl = (async () =>
     new Response(JSON.stringify({ key: "OPS-5", fields: { summary: "Export", description: "!t.png!", attachment: [{ filename: "t.png", content: "https://acme.atlassian.net/rest/api/2/attachment/content/1", mimeType: "image/png" }] } }))) as unknown as typeof fetch;
   const j = await prContext(withJira, p, 4, { jira }, { fetchImpl, lookup: async () => ["1.2.3.4"] });
-  assert.deepEqual(j.images, [{ url: "https://acme.atlassian.net/rest/api/2/attachment/content/1", alt: "t.png", from: "OPS-5" }]);
+  assert.deepEqual(j.images, [{ url: "https://acme.atlassian.net/rest/api/2/attachment/content/1", alt: "t.png", from: "OPS-5", tracker: true }]);
   assert.equal("images" in (j.issues[0] ?? {}), false);
 });
 
@@ -167,7 +187,10 @@ test("judge: every image needs an entry, a target the copy does not match fails 
   assert.equal(blocked.outcome, "BLOCKED", "a blocked target is enough for BLOCKED");
   assert.ok(judge(verdict("BLOCKED", [missed, other]), () => true, [], [], both).problems.includes("BLOCKED with a target image the copy does not match"));
   assert.ok(judge(verdict("SKIP", [missed, other]), () => true, [], [], both).problems.includes("SKIP although a target image was not matched"));
-  assert.ok(judge(verdict("PASS", [{ ...target, proof: [] }, other]), () => true, [], [], both).problems.includes("image reference-1.png matched without a screenshot to compare"));
+  assert.ok(judge(verdict("PASS", [{ ...target, proof: [] }, other]), () => true, [], [], both).problems.includes("image reference-1.png compared without a screenshot of the copy"));
+  assert.ok(judge(verdict("FAIL", [{ ...missed, proof: [] }, other]), () => true, [], [], both).problems.includes("image reference-1.png compared without a screenshot of the copy"));
+  const unclassified = judge(verdict("PASS", [target, { image: "reference-2.png", why: "something" }]), () => true, [], [], both);
+  assert.ok(unclassified.problems.includes('image reference-2.png without "target": true or false'), "an image the tester did not classify cannot pass");
   assert.ok(judge(verdict("PASS", [target, { ...other, why: " " }]), () => true, [], [], both).problems.includes("image reference-2.png without what it shows"));
   assert.ok(judge(verdict("PASS", [target, other, { ...other, image: "reference-9.png" }]), () => true, [], [], both).problems.includes('reference "reference-9.png", which is no image the tester was given'));
   assert.ok(judge(verdict("FAIL", [{ ...missed, proof: ["gone.png"] }, other]), (f) => f !== "gone.png", [], [], both).problems.some((p) => /gone\.png/.test(p)));

@@ -584,7 +584,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             // The UI saved the images of the PR text and its issues next to the run; the tester compares the copy with them.
             let local = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
             let mut given = vec![];
-            for r in pr.references.iter().filter(|r| is_reference(&r.file)) {
+            for r in pr.references.iter().filter(|r| is_given(&r.file)) {
                 match std::fs::read(format!("{local}/{}", r.file)) {
                     Ok(bytes) => {
                         sb.write_file(&b.id, &format!("{dir}/work/references/{}", r.file), &bytes).await?;
@@ -797,8 +797,15 @@ fn is_image(f: &str) -> bool {
 }
 
 /// `reference-<n>.<image type>`: an image of the PR text or an issue the UI saved in the run's directory (references.ts).
+/// Kept as a run file, so the run page and the PR comment show it.
 fn is_reference(f: &str) -> bool {
     f.strip_prefix("reference-").and_then(|rest| rest.split_once('.')).is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) && is_image(f)
+}
+
+/// An image the tester gets: a `reference-<n>`, or a `private-reference-<n>` of a Linear or Jira issue on a
+/// public repository, which never becomes a run file (anyone may open a run file's link in the PR comment).
+fn is_given(f: &str) -> bool {
+    is_reference(f.strip_prefix("private-").unwrap_or(f))
 }
 
 fn is_video(f: &str) -> bool {
@@ -828,7 +835,7 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, dedupe: bool) -> Re
     }
     let valid = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     // A tester's file must not replace an image of the PR or its issues on the server.
-    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_reference(f) && (is_image(f) || is_video(f) || f == "verdict.json")).collect();
+    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json")).collect();
     let images: Vec<String> = all.iter().filter(|f| is_image(f)).cloned().collect();
     let thumbs = if dedupe && !images.is_empty() { sb.exec(&b.id, &format!("cd {} && {{ {}; }}", q(out), thumb_command(&images)), 120).await.ok() } else { None };
     let alias = same_screens(&parse_thumbs(thumbs.as_ref().map_or("", |t| t.stdout.as_str())));
@@ -943,9 +950,10 @@ mod tests {
         for f in ["reference-1.png", "reference-12.jpg", "reference-3.webp"] {
             assert!(is_reference(f), "{f}");
         }
-        for f in ["reference-.png", "reference-1.svg", "reference-a.png", "my-reference-1.png", "reference-1"] {
+        for f in ["reference-.png", "reference-1.svg", "reference-a.png", "my-reference-1.png", "reference-1", "private-reference-1.png"] {
             assert!(!is_reference(f), "{f}");
         }
+        assert!(is_given("private-reference-1.png") && is_given("reference-2.jpg") && !is_given("private-x.png"));
     }
 
     #[test]

@@ -112,7 +112,7 @@ export function Run({ id }: { id: number }) {
   const references = v?.references ?? [];
   const targets = references.filter((x) => x.target);
   const compared = new Set(targets.flatMap((x) => (x.proof ?? []).slice(0, 1)));
-  const images = r.files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f) && !sizeOfFile(f) && !/^reference-\d+\./.test(f) && !compared.has(f));
+  const images = r.files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f) && !sizeOfFile(f) && !/^(private-)?reference-\d+\./.test(f) && !compared.has(f));
   const videos = r.files.filter((f) => /\.(mp4|webm)$/i.test(f) && !sizeOfFile(f));
   // change.mp4 is the part of the recording that shows what the PR changes (orchestrator/src/jobs/run.rs).
   const clip = videos.find((f) => f === CLIP);
@@ -437,7 +437,7 @@ export function Run({ id }: { id: number }) {
                             <img src={src(s.file)} alt={`${s.label}: ${x.why}`} className="w-full rounded-md border border-border" />
                           </a>
                         ) : (
-                          <p className="text-body text-muted-foreground">No picture</p>
+                          <p className="text-body text-muted-foreground">{s.label === "Target" ? "An image of a private issue, shown only to the tester" : "No picture"}</p>
                         )}
                       </figure>
                     ))}

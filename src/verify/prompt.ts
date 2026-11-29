@@ -215,7 +215,7 @@ export function testerPrompt(t: TesterInput): string {
       : []),
     ...(t.references?.length
       ? [
-          `   "references" has one entry per image (${t.references.map((r) => r.file).join(", ")}). An image that is no target gets "target": false and "why", nothing else. A target gets "result": met when the copy matches it, with the screenshot of the same view in "proof"; missed when it does not, saying in observed what differs; blocked when the copy cannot show that state (same rule as a blocked check). A missed target is a FAIL even when every check passed; PASS needs every target met.`,
+          `   "references" has one entry per image (${t.references.map((r) => r.file).join(", ")}). An image that is no target gets "target": false and "why", nothing else. A target gets "result": met when the copy matches it, with the screenshot of the same view in "proof"; missed when it does not, with the screenshot of the same view in "proof" and saying in observed what differs; blocked when the copy cannot show that state (same rule as a blocked check). A missed target is a FAIL even when every check passed; PASS needs every target met.`,
         ]
       : []),
     ...(mirror

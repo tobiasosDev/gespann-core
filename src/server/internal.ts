@@ -248,7 +248,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       const ctx = await prContext(d.github(), found.p, found.run.pr, { linear, jira }, jiraNet(d));
       const { prText, issues } = ctx;
       // Saved next to the run's screenshots; the orchestrator hands them to the tester.
-      const saved = await saveImages(join(config.dataDir, "runs", String(found.run.id)), ctx.images, imageNet(d, linear, jira), (u) => isOwnProof(config.baseUrl, u));
+      const saved = await saveImages(join(config.dataDir, "runs", String(found.run.id)), ctx.images, imageNet(d, linear, jira), (u) => isOwnProof(config.baseUrl, u), !found.p.private);
       const unread = [ctx.unread, ...saved.failed.map((f) => `could not read ${f}`)].filter(Boolean).join("; ") || null;
       return c.json({ prText, issues, issuesMd: issuesText(issues), references: saved.images, unread });
     } catch (err) {

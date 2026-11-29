@@ -15,6 +15,11 @@ export interface ImageLink {
   alt: string;
   /** `PR`, or the issue's ref (`#12`, `ENG-123`). */
   from: string;
+  /**
+   * Found in a Linear or Jira issue: only then may the tracker's credentials go with it. A link in the
+   * PR text or a GitHub issue is read anonymously, so a PR cannot point the owner's key at another file.
+   */
+  tracker?: boolean;
 }
 
 /** A saved image, as the tester and the orchestrator get it. */
@@ -28,7 +33,7 @@ export interface SavedImage {
 /** How images are read. */
 export interface ImageNet {
   fetchImpl?: typeof fetch | undefined;
-  /** Credentials for this URL only (a Linear upload, a Jira attachment); none for any other host. */
+  /** Credentials for this URL only (a Linear upload, a Jira attachment); asked only for a tracker's own link. */
   auth?: (url: URL) => Record<string, string> | undefined;
   /** This URL may be in a private network (a self-hosted Jira with JIRA_ALLOW_PRIVATE=1). */
   privateOk?: (url: URL) => boolean;
@@ -36,8 +41,6 @@ export interface ImageNet {
 
 export const MAX_IMAGES = 8;
 const MAX_BYTES = 5 << 20;
-/** Smaller is an icon, an emoji or a tracking pixel, never a picture of a screen. */
-const MIN_BYTES = 1024;
 const MAX_HOPS = 3;
 
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", "#x27": "'" };
@@ -67,7 +70,7 @@ export function imagesInMarkdown(md: string, from: string): ImageLink[] {
   return out;
 }
 
-/** Read, but no picture of a screen: an SVG badge, an icon, a tracking pixel. Left out without a word. */
+/** Read, but no picture the tester can open: an SVG badge, an HTML page. Left out without a word. */
 class NoPicture extends Error {}
 
 /** What an image is, from its first bytes; null for anything else (an SVG, an HTML sign-in page). */
@@ -81,11 +84,15 @@ export function imageType(head: Uint8Array): "png" | "jpg" | "gif" | "webp" | nu
   return null;
 }
 
-/** Reads one image: https only, public addresses only (unless `privateOk`), redirects checked hop by hop, at most MAX_BYTES. */
-export async function readImage(raw: string, net: ImageNet = {}): Promise<{ type: NonNullable<ReturnType<typeof imageType>>; data: Buffer }> {
+/**
+ * Reads one image: https only, public addresses only (unless `privateOk`), redirects checked hop by hop,
+ * at most MAX_BYTES. With `withAuth` the credentials go along while the redirects stay on the same
+ * origin and in the credentials' scope; after the first hop elsewhere (a signed download) never again.
+ */
+export async function readImage(raw: string, net: ImageNet = {}, withAuth = false): Promise<{ type: NonNullable<ReturnType<typeof imageType>>; data: Buffer }> {
   let url = new URL(raw);
-  let headers = net.auth?.(url) ?? {};
   for (let hop = 0; ; hop++) {
+    const headers = (withAuth && net.auth?.(url)) || {};
     const privateOk = net.privateOk?.(url) ?? false;
     if (url.protocol !== "https:" && !(privateOk && url.protocol === "http:")) throw new Error(`${url.protocol} is no https address`);
     const host = url.hostname.replace(/^\[|\]$/g, "");
@@ -101,8 +108,8 @@ export async function readImage(raw: string, net: ImageNet = {}): Promise<{ type
       const next = res.headers.get("location");
       if (!next || hop >= MAX_HOPS) throw new Error(`${res.status} without a usable redirect`);
       const to = new URL(next, url);
-      // Credentials stay with the host they belong to; a signed redirect target needs none.
-      if (to.origin !== url.origin) headers = net.auth?.(to) ?? {};
+      // A signed redirect target needs no credentials, and a host that redirects elsewhere gets none back.
+      if (to.origin !== url.origin) withAuth = false;
       url = to;
       continue;
     }
@@ -126,7 +133,6 @@ export async function readImage(raw: string, net: ImageNet = {}): Promise<{ type
     const data = Buffer.concat(chunks);
     const type = imageType(data);
     if (!type) throw new NoPicture("not a PNG, JPEG, GIF or WebP image");
-    if (data.length < MIN_BYTES) throw new NoPicture("too small to show a screen");
     return { type, data };
   }
 }
@@ -135,8 +141,10 @@ export async function readImage(raw: string, net: ImageNet = {}): Promise<{ type
  * Reads the images and saves them in `dir` as `reference-<n>.<type>`, at most MAX_IMAGES, each address
  * once. An image that cannot be read is left out; `failed` says how many and why, for the run's log.
  * `skip` leaves out addresses that are no reference, e.g. this gespann's own screenshots in an earlier comment.
+ * On a public repository, a tracker's image is saved as `private-reference-<n>`: the tester gets it, but
+ * it never becomes a run file, whose links in the PR comment anyone can open.
  */
-export async function saveImages(dir: string, links: ImageLink[], net: ImageNet = {}, skip: (url: URL) => boolean = () => false): Promise<{ images: SavedImage[]; failed: string[] }> {
+export async function saveImages(dir: string, links: ImageLink[], net: ImageNet = {}, skip: (url: URL) => boolean = () => false, publicRepo = false): Promise<{ images: SavedImage[]; failed: string[] }> {
   const seen = new Set<string>();
   const wanted: (ImageLink & { parsed: URL })[] = [];
   for (const l of links) {
@@ -152,7 +160,7 @@ export async function saveImages(dir: string, links: ImageLink[], net: ImageNet 
   }
   const read = await Promise.all(
     wanted.slice(0, MAX_IMAGES).map((l) =>
-      readImage(l.parsed.toString(), net).then(
+      readImage(l.parsed.toString(), net, l.tracker === true).then(
         (r) => ({ l, r, err: null }),
         (err: Error) => ({ l, r: null, err }),
       ),
@@ -167,7 +175,7 @@ export async function saveImages(dir: string, links: ImageLink[], net: ImageNet 
       failed.push(`an image of ${l.from === "PR" ? "the PR text" : l.from} from ${l.parsed.host}: ${(err?.message ?? "").slice(0, 120)}`);
       continue;
     }
-    const file = `reference-${images.length + 1}.${r.type}`;
+    const file = `${l.tracker && publicRepo ? "private-" : ""}reference-${images.length + 1}.${r.type}`;
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, file), r.data);
     images.push({ file, from: l.from, alt: l.alt.replace(/\s+/g, " ").trim().slice(0, 200) });

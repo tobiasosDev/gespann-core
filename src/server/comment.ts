@@ -101,7 +101,7 @@ function referenceLines(v: Verdict, c: CommentInput): { lines: string[]; shown: 
       const shot = (r.proof ?? []).find((f) => IMAGE.test(f) && c.files.includes(f));
       const has = c.files.includes(r.image);
       lines.push(
-        `<tr><td width="50%" valign="top">${has ? img(r.image, `Target from ${fromText(r)}`) : esc(r.image)}</td><td width="50%" valign="top">${shot ? img(shot, "The copy") : ""}</td></tr>`,
+        `<tr><td width="50%" valign="top">${has ? img(r.image, `Target from ${fromText(r)}`) : "<sub>A private issue's image, shown only to the tester</sub>"}</td><td width="50%" valign="top">${shot ? img(shot, "The copy") : ""}</td></tr>`,
         `<tr><td colspan="2">${GOAL[r.result ?? "blocked"] ?? "❔"} · from ${esc(fromText(r))} · ${esc(cell(r.observed || r.why, 200).replace(/\\\|/g, "|"))}</td></tr>`,
       );
       if (shot) shown.add(shot);

@@ -217,6 +217,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
       continue;
     }
     const r = e as Record<string, unknown>;
+    if (typeof r.target !== "boolean") problems.push(`image ${String(r.image ?? "")} without "target": true or false`);
     const target = r.target === true;
     const result = target ? String(r.result ?? "") : undefined;
     if (result !== undefined && !GOALS.has(result)) problems.push(`reference result ${JSON.stringify(result)} is not met, missed or blocked`);
@@ -231,8 +232,8 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (!references.includes(r.image)) problems.push(`reference ${JSON.stringify(r.image)}, which is no image the tester was given`);
     if (!r.why.trim()) problems.push(`image ${r.image} without what it shows`);
     if (r.target && r.result !== "met" && !r.observed.trim()) problems.push(`image ${r.image} not matched without an observation`);
-    // The run page and PR comment show the target next to the copy: a match needs the picture it was compared with.
-    if (r.target && r.result === "met" && !r.proof?.some((x) => IMAGE.test(x))) problems.push(`image ${r.image} matched without a screenshot to compare`);
+    // The run page and PR comment show the target next to the copy: a comparison needs the picture it was made with.
+    if (r.target && (r.result === "met" || r.result === "missed") && !r.proof?.some((x) => IMAGE.test(x))) problems.push(`image ${r.image} compared without a screenshot of the copy`);
   }
   const targets = refs.filter((r) => r.target);
   const proof = Array.isArray(v.proof) ? v.proof.map(String) : [];
