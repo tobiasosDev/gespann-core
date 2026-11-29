@@ -66,7 +66,7 @@ async fn keep_first(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, carried: &[Strin
             // With the mirror, its cut-outs per screen size come along (`<stem>.size-<id>.<ext>`).
             let (stem, ext) = f.rsplit_once('.').unwrap_or((f.as_str(), ""));
             format!(
-                "cp -f {} {} 2>&1 || fail=1; for s in {}.size-*.{ext}; do [ -e \"$s\" ] && cp -f \"$s\" {}\"${{s##*/}}\"; done",
+                "cp -f {} {} 2>&1 || fail=1; for s in {}.size-*.{ext}; do [ -e \"$s\" ] || continue; cp -f \"$s\" {}\"${{s##*/}}\" 2>&1 || fail=1; done",
                 q(&format!("{from}/{f}")),
                 q(&format!("{to}/{FIRST}{f}")),
                 q(&format!("{from}/{stem}")),

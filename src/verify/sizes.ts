@@ -84,6 +84,9 @@ export function cutSizes(file: string, display: string): string[] {
   if (!existsSync(layoutFile)) return [];
   const layout = parseLayout(readFileSync(layoutFile, "utf8"));
   if (!layout?.frames.length) return [];
+  // Cut-outs of an earlier screenshot of the same name would show another moment.
+  const drop = (ids: string[]) => ids.forEach((id) => rmSync(join(out, sizeFile(basename(file), id)), { force: true }));
+  drop(layout.frames.map((f) => f.id));
   const grab = spawnSync("ffmpeg", ["-nostdin", "-hide_banner", "-f", "x11grab", "-i", display, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], {
     env: { ...process.env, DISPLAY: display },
     maxBuffer: 128 * 1024 * 1024,
@@ -103,6 +106,7 @@ export function cutSizes(file: string, display: string): string[] {
   // A failed cut keeps the first grab as the screenshot.
   if (cut.status !== 0 || !existsSync(`${resolve(file)}.tmp.png`)) {
     rmSync(`${resolve(file)}.tmp.png`, { force: true });
+    drop(crops.map((c) => c.id));
     return [];
   }
   renameSync(`${resolve(file)}.tmp.png`, resolve(file));
