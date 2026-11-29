@@ -236,7 +236,13 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
 }
 
 /** What the server module's calls need. */
-export type ModuleDeps = Pick<JobDeps, "db" | "module"> & Partial<Pick<JobDeps, "config" | "mailer" | "github">>;
+export type ModuleDeps = Pick<JobDeps, "db" | "module"> & Partial<Pick<JobDeps, "config" | "mailer" | "github">> & {
+  /** How long the visibility lookup before `admit` may take; VISIBILITY_MS unless a test shortens it. */
+  visibilityMs?: number;
+};
+
+/** The token and the repository lookup together, well inside the orchestrator's 120 s for an admission. */
+const VISIBILITY_MS = 10_000;
 
 function moduleJob(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project, isPrivate = p.private !== 0) {
   const owner = d.db.user(p.owner_id);
@@ -245,17 +251,32 @@ function moduleJob(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project, isP
 
 /**
  * Whether the project's repository is private now, asked from GitHub by repository id: the app gets no event
- * when a repository changes visibility. Private when GitHub does not answer. The answer refreshes the stored value.
+ * when a repository changes visibility. Private when GitHub does not answer within the deadline. The answer
+ * refreshes the stored value.
  */
 async function livePrivate(d: ModuleDeps, p: Project): Promise<boolean> {
+  const ms = d.visibilityMs ?? VISIBILITY_MS;
+  const abort = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, fail) => {
+    timer = setTimeout(() => {
+      abort.abort();
+      fail(new Error(`GitHub did not answer within ${ms / 1000} s`));
+    }, ms);
+  });
   try {
     if (!d.github) throw new Error("no GitHub app");
-    const isPrivate = await d.github().repoPrivate(p.installation_id, p.repo_id);
+    const ask = d.github().repoPrivate(p.installation_id, p.repo_id, abort.signal);
+    // After the deadline nobody waits for it: its late failure must not go unhandled.
+    ask.catch(() => undefined);
+    const isPrivate = await Promise.race([ask, late]);
     d.db.setRepoPrivate(p.repo_id, isPrivate);
     return isPrivate;
   } catch (err) {
     console.error(JSON.stringify({ level: "warn", at: "repository visibility", project: p.id, message: errText(err) }));
     return true;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

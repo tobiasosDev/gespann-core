@@ -127,3 +127,32 @@ test("GitHub: a repository's visibility is read by its id with the installation 
   await assert.rejects(gh.repoPrivate(9, 14), /404/);
   assert.deepEqual(paths.slice(0, 2), ["/app/installations/9/access_tokens", "/repositories/11"]);
 });
+
+test("the visibility lookup has one deadline for the token and the lookup; past it the job counts as private", async () => {
+  const db = new Db(":memory:");
+  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
+  const lib = db.createProject({ owner_id: u.id, installation_id: 9, repo: "tobi/lib", repo_id: 11, default_branch: "main", private: false });
+  const seen: ModuleJob[] = [];
+  const module = { name: "test", admit: (j: ModuleJob) => (seen.push(j), null) };
+  let signal: AbortSignal | undefined;
+  // A GitHub that never answers and ignores the signal: the deadline still ends the wait.
+  const hang = { repoPrivate: (_i: number, _r: number, s?: AbortSignal) => ((signal = s), new Promise<boolean>(() => undefined)) };
+  const started = Date.now();
+  await refusal({ db, module, github: () => hang as unknown as Github, visibilityMs: 50 }, { id: db.enqueue(lib, "run"), kind: "run" }, db.project(lib)!);
+  assert.equal(seen.at(-1)?.private, true);
+  assert.ok(Date.now() - started < 1000, "answered at the deadline");
+  assert.equal(signal?.aborted, true, "the lookup is told to stop");
+
+  // The real client hands the one signal to the token request and the lookup.
+  const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const signals: (AbortSignal | undefined)[] = [];
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    signals.push(init.signal ?? undefined);
+    if (new URL(url).pathname.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "t", expires_at: new Date(Date.now() + 3600_000).toISOString() }));
+    return new Response(JSON.stringify({ private: false }));
+  }) as unknown as typeof fetch;
+  const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
+  const ac = new AbortController();
+  assert.equal(await gh.repoPrivate(9, 11, ac.signal), false);
+  assert.deepEqual(signals, [ac.signal, ac.signal]);
+});
