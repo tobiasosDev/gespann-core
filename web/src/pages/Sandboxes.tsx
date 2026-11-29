@@ -9,7 +9,7 @@ import { Badge, Button, cn } from "../components/ui.tsx";
 /** Up to this many jobs at once the limit is drawn as one tile per sandbox; above it, only the stepper. */
 const MAX_TILES = 12;
 
-const what = (b: RunningBox) => (b.kind === "run" && b.pr ? `PR #${b.pr}` : b.kind === "setup" ? "preparing the environment" : b.kind === "suggest" ? "suggesting checks" : b.kind);
+const what = (b: RunningBox) => (b.kind === "run" && b.pr ? `PR #${b.pr}` : b.kind === "setup" ? "preparing the environment" : b.kind === "suggest" ? "suggesting checks" : b.kind === "release" ? "writing release notes" : b.kind);
 
 function RunningTile({ b, over }: { b: RunningBox; over: boolean }) {
   return (

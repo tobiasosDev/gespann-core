@@ -183,6 +183,10 @@ create table if not exists slots (
 create table if not exists project_access (
   project_id integer not null references projects(id), name text not null,
   sealed text not null, hint text not null, updated text not null, primary key (project_id, name));
+create table if not exists releases (
+  id integer primary key autoincrement, project_id integer not null references projects(id), token text not null unique,
+  start_day text not null, end_day text not null, instructions text not null default '', content text not null,
+  job_id integer, published text, created text not null, updated text not null);
 ";
 
 /// The orchestrator's own tables.

@@ -1,4 +1,4 @@
-//! The job steps (setup, suggest, PR run, repair) on top of the journal, so another orchestrator can pick a job up where it was.
+//! The job steps (setup, suggest, release notes, PR run, repair) on top of the journal, so another orchestrator can pick a job up where it was.
 //!
 //! The code of a job runs again from the top after a takeover. Every step that changes state runs
 //! under a journal key, so on the second pass it returns what it returned the first time instead of
@@ -6,6 +6,7 @@
 //! Reads (result files, progress.json) run again, they change nothing.
 
 mod boxes;
+mod release;
 mod repair;
 mod run;
 mod setup;
@@ -138,6 +139,11 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
         "suggest" => {
             admit(cx).await?;
             suggest::suggest(cx, p).await?;
+            Ok(Flow::Done)
+        }
+        "release" => {
+            admit(cx).await?;
+            release::release(cx, p).await?;
             Ok(Flow::Done)
         }
         _ => {

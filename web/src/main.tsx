@@ -1,6 +1,6 @@
 import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
-import type { Me, ProjectRow, RunDetail } from "./api.ts";
+import type { Me, ProjectRow, ReleaseDetail, RunDetail } from "./api.ts";
 import { EmailDialog } from "./components/EmailDialog.tsx";
 import { type Section, Sidebar } from "./components/Sidebar.tsx";
 import { LinkButton } from "./components/ui.tsx";
@@ -9,6 +9,7 @@ import { landing, Lockup, projectsBusy } from "./nav.tsx";
 import { NewProject } from "./pages/NewProject.tsx";
 import { Project } from "./pages/Project.tsx";
 import { Projects } from "./pages/Projects.tsx";
+import { Release, Releases } from "./pages/Releases.tsx";
 import { Run } from "./pages/Run.tsx";
 import { SettingsPage } from "./pages/Settings.tsx";
 import "./index.css";
@@ -76,6 +77,8 @@ function Signed({ me, path }: { me: Me; path: string }) {
   // The run page and the sidebar share this request; the sidebar only needs the run's project.
   const runId = path.match(/^\/runs\/(\d+)$/)?.[1];
   const runProject = useResource<RunDetail>(runId ? `/runs/${runId}` : null).data?.project.id ?? null;
+  const releaseId = path.match(/^\/releases\/(\d+)$/)?.[1];
+  const releaseProject = useResource<ReleaseDetail>(releaseId ? `/releases/${releaseId}` : null).data?.project.id ?? null;
 
   let m: RegExpMatchArray | null;
   let section: Section = { kind: "projects" };
@@ -91,6 +94,13 @@ function Signed({ me, path }: { me: Me; path: string }) {
     page = tab ? <Project key={id} id={id} tab={tab} onChange={reload} /> : null;
     if (!tab && projects && !known) page = <p className="text-bad">project not found</p>;
     if (!tab && error) page = <p className="text-bad">{error}</p>;
+  } else if ((m = path.match(/^\/projects\/(\d+)\/releases$/))) {
+    const id = Number(m[1]);
+    section = { kind: "project", id, tab: "releases" };
+    page = <Releases key={id} id={id} />;
+  } else if ((m = path.match(/^\/releases\/(\d+)$/))) {
+    section = releaseProject ? { kind: "project", id: releaseProject, tab: "releases" } : { kind: "projects" };
+    page = <Release key={m[1]} id={Number(m[1])} />;
   } else if ((m = path.match(/^\/runs\/(\d+)$/))) {
     section = runProject ? { kind: "project", id: runProject, tab: "runs" } : { kind: "projects" };
     page = <Run id={Number(m[1])} />;
