@@ -604,7 +604,7 @@ function AgentAccess() {
   return (
     <SettingsPane
       title="Agent access"
-      lead="Lets Claude Code or Codex read your runs over MCP: status, issues, the review text, screenshots and recordings. An agent can also rerun a pull request (at most 3 times per commit), but cannot cancel or approve anything, and sees only the projects you see."
+      lead="Lets Claude Code or Codex read your runs over MCP: status, issues, the review text, screenshots and recordings. An agent can also rerun a pull request (at most 3 times per commit) and set gespann up for you (add a repository, start your tester sign-in, prepare a project, turn PR testing on), but cannot cancel or approve anything, never sees a key, and sees only the projects you see."
     >
       {data.tokens.length > 0 && (
         <Block title="Connected">

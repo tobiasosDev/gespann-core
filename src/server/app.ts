@@ -189,7 +189,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.get("/healthz", (c) => c.json({ ok: true }));
 
-  // MCP endpoint for coding agents (Streamable HTTP, stateless): reads runs, and reruns a PR. An agent's OAuth sign-in or
+  // MCP endpoint for coding agents (Streamable HTTP, stateless): reads runs, reruns a PR and sets a project up. An agent's OAuth sign-in or
   // a personal token from Settings sees the projects its user sees; the ADMIN_TOKEN sees every project.
   app.post("/mcp", async (c) => {
     const origin = c.req.header("origin");
@@ -216,7 +216,8 @@ export function createApp(d: AppDeps): Hono<Env> {
       db,
       dataDir: config.dataDir,
       baseUrl: config.baseUrl,
-      ...(d.githubReady() ? { pull: (p: Project, pr: number) => d.github().pull(p.installation_id, p.repo, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr) } : {}),
+      orchestratorUp: () => orchestratorPresent(db),
+      ...(d.githubReady() ? { pull: (p: Project, pr: number) => d.github().pull(p.installation_id, p.repo, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr), installUrl: () => d.github().installUrl() } : {}),
     });
     return out === null ? c.body(null, 202) : c.json(out);
   });

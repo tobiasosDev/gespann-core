@@ -62,7 +62,7 @@ function setup(gh?: unknown) {
     return { status: res.status, body: res.status === 202 ? null : ((await res.json()) as { result?: any; error?: { code: number; message: string } }) };
   };
   const call = async (token: string, name: string, args: Record<string, unknown> = {}) => (await rpc(token, "tools/call", { name, arguments: args })).body?.result;
-  return { db, server, tobi, eve, shop, run, old, foreign, rpc, call };
+  return { db, server, dataDir, tobi, eve, shop, run, old, foreign, rpc, call };
 }
 
 test("MCP: a token is needed; a revoked or wrong token is refused; the admin token sees every project", async () => {
@@ -92,7 +92,7 @@ test("MCP: a token is needed; a revoked or wrong token is refused; the admin tok
   assert.equal((await server.request("/.well-known/openid-configuration")).status, 404, "no web app page for other discovery documents");
 });
 
-test("MCP: handshake and tool list; every tool but rerun is read-only", async () => {
+test("MCP: handshake and tool list; only rerun and the setup tools change state", async () => {
   const { db, tobi, rpc, server } = setup();
   const { token } = db.createToken(tobi.id, "x");
   const init = await rpc(token, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } });
@@ -102,9 +102,9 @@ test("MCP: handshake and tool list; every tool but rerun is read-only", async ()
   const note = await server.request("/mcp", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
   assert.equal(note.status, 202);
   const tools = (await rpc(token, "tools/list")).body?.result.tools as { name: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }[];
-  assert.deepEqual(tools.map((t) => t.name), ["list_projects", "list_runs", "get_run", "get_review", "get_run_file", "get_run_log", "rerun"]);
+  assert.deepEqual(tools.map((t) => t.name), ["list_projects", "list_runs", "get_run", "get_review", "get_run_file", "get_run_log", "rerun", "setup_status", "list_repos", "add_project", "connect_tester", "prepare_project", "set_pr_testing"]);
   assert.ok(tools.every((t) => !t.annotations.destructiveHint));
-  assert.deepEqual(tools.filter((t) => !t.annotations.readOnlyHint).map((t) => t.name), ["rerun"]);
+  assert.deepEqual(tools.filter((t) => !t.annotations.readOnlyHint).map((t) => t.name), ["rerun", "add_project", "connect_tester", "prepare_project", "set_pr_testing"]);
   assert.equal((await rpc(token, "tools/call", { name: "cancel", arguments: {} })).body?.error?.code, -32602);
   assert.match(init.body?.result.instructions, /read the skill skill:\/\/gespann\/SKILL\.md/);
 });
@@ -467,4 +467,135 @@ test("MCP: without a GitHub App the instance says it cannot rerun", async () => 
   const r = await call(token, "rerun", { run_id: run });
   assert.equal(r.isError, true);
   assert.match(r.content[0].text, /no GitHub App/);
+});
+
+const GH = { pull: async () => { throw new Error("not used"); }, installUrl: () => "https://github.com/apps/gespann/installations/new" };
+const RECIPE = `
+version: 1
+trigger: { paths: ["**"] }
+setup:
+  - { name: deps, run: npm ci }
+env:
+  up: npm start
+  down: pkill -f "npm start"
+  url: http://127.0.0.1:3000/
+access:
+  - { name: STRIPE_KEY, about: Stripe test mode, paths: ["src/pay/**"] }
+`;
+
+test("MCP setup: a new person goes from no repository to tested PRs, one next step at a time, with no key in the chat", async () => {
+  const { db, dataDir, eve, call } = setup(GH);
+  const neu = db.upsertUser({ github_id: 3, login: "neu", name: null, avatar: null });
+  db.setRepos(neu.id, []);
+  const { token } = db.createToken(neu.id, "agent");
+
+  // 1. No repository: install the GitHub App.
+  let s = (await call(token, "setup_status")).structuredContent;
+  assert.equal(s.github_app.repositories, 0);
+  assert.match(s.next, /install the gespann GitHub App.*https:\/\/github\.com\/apps\/gespann\/installations\/new/);
+  assert.match((await call(token, "add_project", { repo: "acme/new" })).content[0].text, /cannot reach "acme\/new".*installations\/new/);
+
+  // 2. The app is installed (the sign-in read the repositories): connect the tester.
+  db.setRepos(neu.id, [{ repo_id: 3, installation_id: 9, account: "acme", full_name: "acme/new", private: false, default_branch: "main" }, { repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  const repos = (await call(token, "list_repos")).structuredContent.repos;
+  assert.deepEqual(repos.map((r: { repo: string; project: unknown }) => [r.repo, !!r.project]), [["acme/new", false], ["acme/shop", true]]);
+  s = (await call(token, "setup_status")).structuredContent;
+  assert.equal(s.tester.ready, false);
+  assert.match(s.next, /call connect_tester/);
+
+  // The sign-in runs in the orchestrator; without it the tool says so.
+  const off = await call(token, "connect_tester");
+  assert.ok(off.isError);
+  assert.match(off.content[0].text, /job service is not running/);
+  db.setSetting("orchestrator", JSON.stringify({ kind: "ssh", parallel: 2, why: "", instance: "i", beat: new Date().toISOString() }));
+  // The orchestrator prints the link and code a moment later; the tool waits for them.
+  setTimeout(() => db.setCodex(neu.id, { codex_login: JSON.stringify({ url: "https://auth.openai.com/codex/device", code: "AB12-CD345", lines: "" }) }), 100);
+  const started = (await call(token, "connect_tester")).structuredContent;
+  assert.deepEqual([started.state, started.url, started.code, started.in_use], ["pending", "https://auth.openai.com/codex/device", "AB12-CD345", true]);
+  assert.match(started.tell_user, /enter the code AB12-CD345/);
+  assert.equal(db.codex(neu.id)?.codex_state, "pending");
+  assert.match((await call(token, "setup_status")).structuredContent.next, /still has to open https:\/\/auth\.openai\.com\/codex\/device and enter the code AB12-CD345/);
+  // A second call while it waits keeps that sign-in.
+  assert.equal((await call(token, "connect_tester")).structuredContent.code, "AB12-CD345");
+
+  // 3. Codex is connected: add the repository; its setup starts at once. (A teammate's acme/shop is already tested.)
+  db.updateProject(db.projectByRepoId(1)!.id, { setup: "ready", active: 1 });
+  db.setCodex(neu.id, { codex_state: "connected", codex_login: null });
+  assert.match((await call(token, "setup_status")).structuredContent.next, /^done: gespann tests every PR of acme\/shop\..* To test another repository, call add_project/);
+  const added = (await call(token, "add_project", { repo: "ACME/new" })).structuredContent;
+  assert.deepEqual([added.added, added.repo, added.setup], [true, "acme/new", "queued"]);
+  assert.match(added.next, /preparing the copy of acme\/new/);
+  const p = added.project_id as number;
+  assert.equal(db.jobs(p).filter((j) => j.kind === "setup").length, 1);
+  assert.equal((await call(token, "add_project", { repo: "acme/new" })).structuredContent.added, false, "a second add returns the project");
+  assert.equal(db.jobs(p).filter((j) => j.kind === "setup").length, 1);
+  assert.equal((await call(token, "prepare_project", { project: "acme/new" })).structuredContent.started, false, "no second setup while one is queued");
+  assert.match((await call(token, "set_pr_testing", { project: "acme/new", on: true })).content[0].text, /no prepared environment yet \(setup: queued\)/);
+
+  // 4. The setup failed: the agent reads why and starts it again.
+  const job = db.jobs(p).find((j) => j.kind === "setup")!;
+  db.appendLog(job.id, "npm ci\nnpm ERR! missing lockfile");
+  db.updateProject(p, { setup: "failed", setup_error: "npm ci failed: missing lockfile" });
+  let detail = (await call(token, "setup_status", { repo: "acme/new" })).structuredContent;
+  assert.equal(detail.setup_error, "npm ci failed: missing lockfile");
+  assert.match(detail.setup_job.log_tail, /missing lockfile/);
+  assert.match(detail.next, /preparing acme\/new failed.*prepare_project/);
+  assert.equal((await call(token, "prepare_project", { project: "acme/new" })).structuredContent.started, true);
+  assert.equal(db.jobs(p).filter((j) => j.kind === "setup").length, 2);
+
+  // 5. Ready: the person sees the setup screenshot, keys stay out of the chat, PR testing goes on.
+  db.updateProject(p, { setup: "ready", setup_error: null, recipe: RECIPE });
+  const dir = join(dataDir, "projects", String(p));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "setup-proof.png"), PNG);
+  const ready = await call(token, "setup_status", { repo: "acme/new" });
+  detail = ready.structuredContent;
+  assert.deepEqual(detail.keys_missing.services, [{ name: "STRIPE_KEY", about: "Stripe test mode" }]);
+  assert.match(detail.keys_missing.how, /never in the chat/);
+  assert.equal(ready.content[1]?.type, "image");
+  assert.match(detail.next, /call set_pr_testing/);
+  assert.equal((await call(token, "set_pr_testing", { project: "acme/new", on: true })).structuredContent.testing_prs, true);
+  assert.equal(db.project(p)?.active, 1);
+  assert.match((await call(token, "setup_status")).structuredContent.next, /^done: gespann tests every PR of acme\/new, acme\/shop\. After you open or push to a PR, follow the skill skill:\/\/gespann\/SKILL\.md\.$/);
+
+  // Nobody sets up a project they cannot see, and the admin token belongs to no person.
+  const { token: eveToken } = db.createToken(eve.id, "x");
+  assert.match((await call(eveToken, "prepare_project", { project: "acme/new" })).content[0].text, /no project "acme\/new" that you can see/);
+  assert.match((await call(eveToken, "add_project", { repo: "acme/new" })).content[0].text, /cannot reach/);
+  assert.match((await call("adm-token", "setup_status")).content[0].text, /admin token belongs to no person/);
+});
+
+test("MCP setup: a working tester stays when the person signs in another; key testers point to Settings", async () => {
+  const { db, call } = setup(GH);
+  const neu = db.upsertUser({ github_id: 3, login: "neu", name: null, avatar: null });
+  db.setRepos(neu.id, [{ repo_id: 3, installation_id: 9, account: "acme", full_name: "acme/new", private: false, default_branch: "main" }]);
+  const { token } = db.createToken(neu.id, "agent");
+  db.setSetting("orchestrator", JSON.stringify({ kind: "ssh", parallel: 2, why: "", instance: "i", beat: new Date().toISOString() }));
+
+  // Claude Code needs a key: the agent sends the person to Settings, never asks for it.
+  db.setAgent(neu.id, { agent: "claude" });
+  assert.match((await call(token, "setup_status")).structuredContent.next, /needs a key: the person pastes it in gespann's Settings \(http:\/\/localhost:3000\/settings\); never ask for it in the chat/);
+  assert.match((await call(token, "connect_tester", { tester: "claude" })).content[0].text, /tester: codex, copilot, grok/);
+  // An agent that cannot run gives way to the one signing in.
+  setTimeout(() => db.setKeyAgent(neu.id, "copilot", { login: JSON.stringify({ url: "https://github.com/login/device", code: "WXYZ-1234", lines: "" }) }), 50);
+  const copilot = (await call(token, "connect_tester", { tester: "copilot" })).structuredContent;
+  assert.deepEqual([copilot.code, copilot.in_use], ["WXYZ-1234", true]);
+  assert.equal(db.agent(neu.id)?.agent, "copilot");
+
+  // A connected Codex stays the tester when Grok signs in too.
+  db.setAgent(neu.id, { agent: "codex" });
+  db.setCodex(neu.id, { codex_state: "connected" });
+  setTimeout(() => db.setKeyAgent(neu.id, "grok", { login: JSON.stringify({ url: "https://accounts.x.ai/device", code: "QRST-5678", lines: "" }) }), 50);
+  const grok = (await call(token, "connect_tester", { tester: "grok" })).structuredContent;
+  assert.deepEqual([grok.code, grok.in_use, db.agent(neu.id)?.agent], ["QRST-5678", false, "codex"]);
+  assert.match(grok.note, /stays Codex \(ChatGPT plan\)/);
+  assert.equal((await call(token, "connect_tester")).structuredContent.state, "connected");
+
+  // A failed sign-in says so with the CLI's output.
+  db.setKeyAgent(neu.id, "grok", { login_state: "failed", login: JSON.stringify({ url: null, code: null, lines: "grok: network unreachable" }) });
+  db.setKeyAgent(neu.id, "grok", { login_state: "pending" });
+  setTimeout(() => db.setKeyAgent(neu.id, "grok", { login_state: "failed" }), 50);
+  const failed = await call(token, "connect_tester", { tester: "grok" });
+  assert.ok(failed.isError);
+  assert.match(failed.content[0].text, /sign-in failed.*\n.*network unreachable/s);
 });
