@@ -36,9 +36,17 @@ Every PR gets two checks:
 
 You do not need write access. Fork the repository, push a branch to your fork and open a PR against `main`. Three things happen that do not happen for branches of this repository:
 
-1. **CI waits for a maintainer.** `ci/core` runs on GitHub Actions for fork PRs. GitHub asks a maintainer to approve the workflow run before it starts, for every outside contributor.
+1. **CI waits for a maintainer.** `ci/core` runs on GitHub Actions for fork PRs. GitHub holds the workflow run until a maintainer starts it.
 2. **The acceptance test waits for a maintainer.** `gespann/verify` stays pending with "Waiting for a maintainer: comment /gespann test". A maintainer reads your change and comments `/gespann test`; gespann then tests exactly the commit your PR has at that moment. After a new push it waits again. Fork runs never get the project's keys for outside services, so they test against fakes ([docs/access.md](docs/access.md)).
-3. **You sign the CLA once.** A bot asks you to read the [Contributor License Agreement](CLA.md) and sign it with a comment on the PR. It lets TecMinds GmbH distribute your contribution under the project's licenses and in the hosted service at gespann.app. You keep the copyright to your work.
+3. **You sign the CLA once.** A bot asks you to read the [Contributor License Agreement](CLA.md). To sign it, post exactly this sentence as a comment of its own on the PR, with nothing else in the comment:
+
+   ```text
+   I have read the gespann CLA and I hereby sign it.
+   ```
+
+   The CLA lets TecMinds GmbH distribute your contribution under the project's licenses and in the hosted service at gespann.app. You keep the copyright to your work.
+
+When the checks are green, a maintainer reads the change and merges it or asks for changes.
 
 ## Never post secrets or customer data
 

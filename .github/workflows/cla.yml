@@ -4,6 +4,10 @@
 # PRs. It never checks out or runs code from the PR: the action only reads the
 # PR's commit authors and comments through the API. Signatures are committed to
 # the branch `cla-signatures` of this repository with the default GITHUB_TOKEN.
+#
+# Not a required check: the pinned action reads only the first 30 PR comments
+# and 100 commits, and can match the allowlist by git author name. Replace or
+# patch it before `cla` becomes required.
 name: CLA
 
 on:
@@ -17,37 +21,46 @@ permissions: {}
 jobs:
   cla:
     name: cla
+    # The action itself checks the comment exactly (trimmed, any case).
     if: >-
       github.event_name == 'pull_request_target' ||
       (github.event.issue.pull_request &&
         (github.event.comment.body == 'recheck' ||
-         github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA'))
+         contains(github.event.comment.body, 'I have read the gespann CLA and I hereby sign it')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # As the action documents: write the signature file, comment on and lock
-    # the PR, set the status, rerun the PR's CLA run after a signature.
+    # What the action calls: write the signature file, comment on and lock the
+    # PR, rerun the PR's CLA run after a signature. Its result is this job.
     permissions:
       actions: write
       contents: write
       pull-requests: write
-      statuses: write
     steps:
-      # The action writes into an existing branch only. Create `cla-signatures`
-      # once, as a branch without history that holds just a README.
-      - name: Signature branch
+      # The action writes into an existing branch and file only (the pinned
+      # version fails when the file is missing). Create the branch `cla-signatures`
+      # without history, and the empty signature file in it, when missing.
+      - name: Signature branch and file
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          FILE: signatures/v1/cla.json
         run: |
           set -euo pipefail
-          if gh api "repos/${REPO}/branches/cla-signatures" --silent 2>/dev/null; then exit 0; fi
-          readme="Signatures of the Contributor License Agreement (CLA.md on main), written by .github/workflows/cla.yml. Do not edit by hand."
-          blob="$(gh api "repos/${REPO}/git/blobs" -f content="${readme}" -f encoding=utf-8 --jq .sha)"
-          tree="$(gh api "repos/${REPO}/git/trees" -f 'tree[][path]=README.md' -f 'tree[][mode]=100644' -f 'tree[][type]=blob' -f "tree[][sha]=${blob}" --jq .sha)"
-          commit="$(gh api "repos/${REPO}/git/commits" -f message="chore: start the CLA signature branch" -f tree="${tree}" --jq .sha)"
-          # A run in parallel may have created it first.
-          gh api "repos/${REPO}/git/refs" -f ref=refs/heads/cla-signatures -f sha="${commit}" --silent \
-            || gh api "repos/${REPO}/branches/cla-signatures" --silent
+          if ! gh api "repos/${REPO}/branches/cla-signatures" --silent 2>/dev/null; then
+            readme="Signatures of the Contributor License Agreement (CLA.md on main), written by .github/workflows/cla.yml. Do not edit by hand."
+            blob="$(gh api "repos/${REPO}/git/blobs" -f content="${readme}" -f encoding=utf-8 --jq .sha)"
+            tree="$(gh api "repos/${REPO}/git/trees" -f 'tree[][path]=README.md' -f 'tree[][mode]=100644' -f 'tree[][type]=blob' -f "tree[][sha]=${blob}" --jq .sha)"
+            commit="$(gh api "repos/${REPO}/git/commits" -f message="chore: start the CLA signature branch" -f tree="${tree}" --jq .sha)"
+            # A run in parallel may have created it first.
+            gh api "repos/${REPO}/git/refs" -f ref=refs/heads/cla-signatures -f sha="${commit}" --silent \
+              || gh api "repos/${REPO}/branches/cla-signatures" --silent
+          fi
+          if ! gh api "repos/${REPO}/contents/${FILE}?ref=cla-signatures" --silent 2>/dev/null; then
+            content="$(printf '%s\n' '{"signedContributors":[]}' | base64 | tr -d '\n')"
+            gh api -X PUT "repos/${REPO}/contents/${FILE}" -f message="chore: start the CLA signature file" \
+                -f content="${content}" -f branch=cla-signatures --silent \
+              || gh api "repos/${REPO}/contents/${FILE}?ref=cla-signatures" --silent
+          fi
 
       - name: CLA Assistant
         uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
@@ -58,10 +71,11 @@ jobs:
           path-to-signatures: signatures/v1/cla.json
           branch: cla-signatures
           allowlist: tobiasosDev,*[bot]
+          custom-pr-sign-comment: I have read the gespann CLA and I hereby sign it.
           signed-commit-message: "chore: $contributorName signed the CLA in $owner/$repo"
           create-file-commit-message: "chore: start the CLA signature file"
           custom-notsigned-prcomment: >-
             Thank you for your contribution. Before we can merge it, please read our
             [Contributor License Agreement](https://github.com/tobiasosDev/gespann-core/blob/main/CLA.md)
-            and sign it by adding a comment with exactly the sentence below. You sign once, for all your PRs.
+            and sign it: post exactly the sentence below as a comment of its own. You sign once, for all your PRs.
           custom-allsigned-prcomment: All contributors have signed the CLA.

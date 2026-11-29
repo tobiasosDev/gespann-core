@@ -7,8 +7,8 @@
 #
 # Security: plain `pull_request` (never `pull_request_target`), so the run gets
 # a read-only token and no secrets. A fork can change this file in its own PR,
-# so a green `ci/core` on a fork PR is a convenience; the gate is the
-# maintainer's review and `gespann/verify`.
+# so a green `ci/core` on a fork PR is a convenience; what counts is
+# `gespann/verify` and the maintainer who reads the change before merging it.
 name: Fork PR CI
 
 on:
