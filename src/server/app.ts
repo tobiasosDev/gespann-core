@@ -14,7 +14,8 @@ import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
-import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, trustedAuthor, waitingCheck } from "./fork.ts";
+import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
+import { renderScan, type Scan, scanDiff } from "./scan.ts";
 import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
 import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
@@ -1166,7 +1167,35 @@ async function waitForMaintainer(d: AppDeps, p: Project, pr: PullRequest, fork: 
   const existing = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
   const check = existing ?? (await gh.createCheck(p.installation_id, p.repo, pr.head.sha, `${d.config.baseUrl}/projects/${p.id}`).catch((err: Error) => (logError("wait-check", err), null)));
   d.db.setHold(p.id, pr.number, { wait_head: pr.head.sha, wait_check: check });
-  if (check) await gh.updateCheck(p.installation_id, p.repo, check, waitingCheck(fork, again)).catch((err: Error) => logError("wait-check", err));
+  // A head that waits for a maintainer is scanned first, so the maintainer sees what to read closely.
+  const note = fork.waits === "maintainer" ? await scanFork(d, p, pr) : undefined;
+  if (check) await gh.updateCheck(p.installation_id, p.repo, check, waitingCheck(fork, again, note)).catch((err: Error) => logError("wait-check", err));
+  // A finding also reaches the PR's conversation, where a maintainer reads before commenting.
+  if (note?.fresh && note.scan && note.scan.level !== "clean") {
+    const body = `gespann scanned this fork PR before anyone tests it.\n\n${renderScan(note.scan, note.fileUrl, note.command)}`;
+    await gh.comment(p.installation_id, p.repo, pr.number, body).catch((err: Error) => logError("scan-comment", err));
+  }
+}
+
+/**
+ * The scan of a fork head (scan.ts), once per head: a later call reads the stored one. `fresh` when this
+ * call scanned. A scan GitHub does not answer for is no scan: the maintainer reads without it.
+ * Call inside withPrLock.
+ */
+async function scanFork(d: AppDeps, p: Project, pr: PullRequest): Promise<ScanNote & { fresh: boolean }> {
+  const repo = pr.head.repo?.full_name;
+  const fileUrl = repo ? (file: string, line: number | null) => `https://github.com/${repo}/blob/${pr.head.sha}/${file.split("/").map((x) => encodeURIComponent(x).replace(/[()]/g, (c) => `%${c.charCodeAt(0).toString(16)}`)).join("/")}${line ? `#L${line}` : ""}` : undefined;
+  const hold = d.db.hold(p.id, pr.number);
+  const command = testCommand(pr);
+  if (hold?.scan_head === pr.head.sha && hold.scan) return { scan: JSON.parse(hold.scan) as Scan, fileUrl, command, fresh: false };
+  try {
+    const scan = scanDiff(pr.head.sha, await d.github().compareFiles(p.installation_id, p.repo, pr.base.sha, pr.head.sha), pr.changed_files);
+    d.db.setHold(p.id, pr.number, { scan_head: pr.head.sha, scan: JSON.stringify(scan) });
+    return { scan, fileUrl, command, fresh: true };
+  } catch (err) {
+    logError("scan", err as Error);
+    return { scan: null, error: (err as Error).message, fileUrl, command, fresh: false };
+  }
 }
 
 async function onIssueComment(d: AppDeps, payload: Record<string, unknown>): Promise<void> {
@@ -1187,7 +1216,7 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>): Pro
     // Any open PR: the approval ends its gespann check, so a required check lets it merge.
     if (pr.state !== "open") return;
     if (command === "approve") return approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
-    await testOnRequest(d, p, pr, sender.login, testedSha(body));
+    await testOnRequest(d, p, pr, sender.login, testedSha(body), TEST_ANYWAY.test(body));
   });
 }
 
@@ -1195,9 +1224,10 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>): Pro
  * `/gespann test` by someone with access to the repository: tests the PR's head as it is now, whatever
  * the recipe's triggers say. On a fork PR that needs approval the comment has to name the head's full
  * commit SHA; it approves and tests exactly that commit. A bare `/gespann test`, or one naming an older
- * commit (a late or repeated delivery), approves nothing and gets the command to copy. Call inside withPrLock.
+ * commit (a late or repeated delivery), approves nothing and gets the command to copy. A commit the scan
+ * calls malicious needs the command with ` anyway` appended. Call inside withPrLock.
  */
-async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: string, sha: string | null): Promise<void> {
+async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: string, sha: string | null, anyway: boolean): Promise<void> {
   if (p.setup !== "ready" || !p.recipe) return;
   const reply = (text: string) => d.github().comment(p.installation_id, p.repo, pr.number, `@${login} ${text}`).catch((err: Error) => logError("test-reply", err));
   if (isFork(pr)) {
@@ -1214,6 +1244,14 @@ async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: str
         const named = sha ? `Your comment names \`${sha.slice(0, 12)}\`, but the PR's head is now \`${pr.head.sha.slice(0, 12)}\`. ` : "";
         await reply(`gespann did not start: a PR from a fork is approved per commit. ${named}To test the current head, comment:\n\n\`\`\`\n${testCommand(pr)}\n\`\`\``);
         return;
+      }
+      // A commit the scan calls malicious needs `anyway`: the maintainer saw the findings.
+      if (!anyway) {
+        const note = await scanFork(d, p, pr);
+        if (note.scan?.level === "malicious") {
+          await reply(`gespann did not start commit \`${pr.head.sha.slice(0, 12)}\`: its scan says it looks malicious.\n\n${renderScan(note.scan, note.fileUrl, note.command)}`);
+          return;
+        }
       }
       d.db.setHold(p.id, pr.number, { test_head: sha, test_by: login });
     }

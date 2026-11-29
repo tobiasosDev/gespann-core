@@ -229,7 +229,7 @@ create index if not exists jobs_status on jobs(status, id);
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
-  test_head text, test_by text, wait_head text, wait_check integer,
+  test_head text, test_by text, wait_head text, wait_check integer, scan_head text, scan text,
   primary key (project_id, pr));
 create table if not exists pulls (
   project_id integer not null references projects(id), pr integer not null,
@@ -309,9 +309,12 @@ export interface Hold {
   /** The head whose gespann check says it waits for a maintainer (or why forks are not tested), and that check. */
   wait_head: string | null;
   wait_check: number | null;
+  /** The fork head gespann scanned before a maintainer's `/gespann test`, and the scan as JSON (scan.ts). */
+  scan_head: string | null;
+  scan: string | null;
 }
 
-type HoldFields = "held" | "approved_by" | "approved_head" | "comment_id" | "test_head" | "test_by" | "wait_head" | "wait_check";
+type HoldFields = "held" | "approved_by" | "approved_head" | "comment_id" | "test_head" | "test_by" | "wait_head" | "wait_check" | "scan_head" | "scan";
 
 export const now = () => new Date().toISOString();
 
@@ -426,6 +429,8 @@ export class Db {
       ["test_by", "text"],
       ["wait_head", "text"],
       ["wait_check", "integer"],
+      ["scan_head", "text"],
+      ["scan", "text"],
     ] as const) {
       if (!hcols.has(name)) this.sql.exec(`alter table holds add column ${name} ${def}`);
     }
@@ -933,10 +938,10 @@ export class Db {
   }
 
   setHold(projectId: number, pr: number, fields: Partial<Pick<Hold, HoldFields>>): void {
-    const h = this.hold(projectId, pr) ?? { held: 0, approved_by: null, approved_head: null, comment_id: null, test_head: null, test_by: null, wait_head: null, wait_check: null };
+    const h = this.hold(projectId, pr) ?? { held: 0, approved_by: null, approved_head: null, comment_id: null, test_head: null, test_by: null, wait_head: null, wait_check: null, scan_head: null, scan: null };
     const next = { ...h, ...fields };
     this.run(
-      "insert into holds (project_id, pr, held, approved_by, approved_head, comment_id, test_head, test_by, wait_head, wait_check, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (project_id, pr) do update set held = excluded.held, approved_by = excluded.approved_by, approved_head = excluded.approved_head, comment_id = excluded.comment_id, test_head = excluded.test_head, test_by = excluded.test_by, wait_head = excluded.wait_head, wait_check = excluded.wait_check, updated = excluded.updated",
+      "insert into holds (project_id, pr, held, approved_by, approved_head, comment_id, test_head, test_by, wait_head, wait_check, scan_head, scan, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (project_id, pr) do update set held = excluded.held, approved_by = excluded.approved_by, approved_head = excluded.approved_head, comment_id = excluded.comment_id, test_head = excluded.test_head, test_by = excluded.test_by, wait_head = excluded.wait_head, wait_check = excluded.wait_check, scan_head = excluded.scan_head, scan = excluded.scan, updated = excluded.updated",
       projectId,
       pr,
       next.held,
@@ -947,6 +952,8 @@ export class Db {
       next.test_by,
       next.wait_head,
       next.wait_check,
+      next.scan_head,
+      next.scan,
       now(),
     );
   }
