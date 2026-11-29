@@ -122,6 +122,34 @@ pub fn clip_recording_script(file: &str, out: &str, start: f64, length: f64) -> 
     .join("\n")
 }
 
+/// Cuts each size of the mirror out of a finished video in one pass: `(out, w, h, x, y)` per size, in
+/// screen pixels, even. Encoded like `clip_recording_script`, a little sharper: a phone's text is small.
+/// Writes nothing when the video is missing or ffmpeg fails.
+pub fn crop_sizes_script(file: &str, crops: &[(String, u32, u32, u32, u32)]) -> String {
+    let f = q(file);
+    if crops.is_empty() {
+        return "true".to_string();
+    }
+    let tmp = |o: &str| q(&format!("{o}.tmp.mp4"));
+    let split: String = (0..crops.len()).map(|i| format!("[s{i}]")).collect();
+    let cuts: Vec<String> = crops.iter().enumerate().map(|(i, (_, w, h, x, y))| format!("[s{i}]crop={w}:{h}:{x}:{y}[c{i}]")).collect();
+    let filter = format!("[0:v]split={}{split};{}", crops.len(), cuts.join(";"));
+    let outs: Vec<String> = crops
+        .iter()
+        .enumerate()
+        .map(|(i, (o, ..))| format!("-map '[c{i}]' -an -c:v libx264 -preset veryfast -crf 30 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart {}", tmp(o)))
+        .collect();
+    let moves: Vec<String> = crops.iter().map(|(o, ..)| format!("  test -s {t} && mv {t} {}", q(o), t = tmp(o))).collect();
+    let mut lines = vec![format!("test -s {f} || exit 0")];
+    lines.extend(crops.iter().map(|(o, ..)| format!("rm -f {} {}", q(o), tmp(o))));
+    lines.push(format!("if ffmpeg -nostdin -loglevel error -y -i {f} -filter_complex {} {}; then", q(&filter), outs.join(" ")));
+    lines.extend(moves);
+    lines.push("fi".to_string());
+    lines.extend(crops.iter().map(|(o, ..)| format!("rm -f {}", tmp(o))));
+    lines.push("true".to_string());
+    lines.join("\n")
+}
+
 /// Starts a virtual screen for the sandbox at `dir` unless it has a live one, and writes its display to
 /// `dir/.gespann-display` (which `prelude` exports). Does nothing on a machine without `DISPLAY` or Xvfb.
 pub fn screen_script(dir: &str) -> String {

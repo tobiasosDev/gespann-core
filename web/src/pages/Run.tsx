@@ -3,7 +3,8 @@ import { useState } from "react";
 import { ago, api, duration, type Check, type Goal, type Progress, type RunDetail } from "../api.ts";
 import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/Live.tsx";
 import { navigate, useResource, useTick } from "../live.ts";
-import { ShotList } from "../components/Shots.tsx";
+import { ShotList, SizeShots } from "../components/Shots.tsx";
+import { aspect, cutsOf, sizeLabel, sizeOfFile } from "../sizes.ts";
 import { Badge, Button, Card, CardHeader, Empty, LinkButton, Log, Mono } from "../components/ui.tsx";
 import { cn } from "../cn.ts";
 import { Link, RunStatus } from "../nav.tsx";
@@ -95,6 +96,8 @@ export function Run({ id }: { id: number }) {
   const [busy, setBusy] = useState(false);
   const [fullLog, setFullLog] = useState(false);
   const [wholeTest, setWholeTest] = useState(false);
+  // With the mirror, each screen size plays on its own; this shows the video with every size instead.
+  const [together, setTogether] = useState(false);
   // The length of each video on screen, read from the file once it loads.
   const [lengths, setLengths] = useState<Record<string, number>>({});
   useTick(r?.status === "running");
@@ -102,8 +105,9 @@ export function Run({ id }: { id: number }) {
   if (!r) return <p className="text-muted-foreground">Loading…</p>;
   const v = r.verdict?.verdict ?? null;
   const src = (f: string) => `/proof/${r.token}/${encodeURIComponent(f)}`;
-  const images = r.files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f));
-  const videos = r.files.filter((f) => /\.(mp4|webm)$/i.test(f));
+  // A cut-out of one screen size (`checkout.size-phone-s.png`) is shown with the file it was cut from.
+  const images = r.files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f) && !sizeOfFile(f));
+  const videos = r.files.filter((f) => /\.(mp4|webm)$/i.test(f) && !sizeOfFile(f));
   // change.mp4 is the part of the recording that shows what the PR changes (orchestrator/src/jobs/run.rs).
   const clip = videos.find((f) => f === CLIP);
   const whole = videos.find((f) => !CLIPS.has(f));
@@ -111,6 +115,9 @@ export function Run({ id }: { id: number }) {
   const pair = videos.includes(FLAG_CLIP.off) && videos.includes(FLAG_CLIP.on);
   const short = pair || !!clip;
   const video = short && !wholeTest ? (pair ? null : clip) : (whole ?? clip);
+  // The video on screen, cut to each screen size of the mirror (src/verify/sizes.ts).
+  const videoCuts = cutsOf(r.files, video);
+  const bySize = videoCuts.length > 1 && !together;
   const live = r.status === "queued" || r.status === "running";
   const livePlan = r.status === "running" && r.progress?.checks.length ? r.progress : null;
   const logLines = r.log.split("\n").filter(Boolean);
@@ -134,7 +141,24 @@ export function Run({ id }: { id: number }) {
     .filter((f) => f.states.some((st) => st.files.length));
   const paired = new Set(flagShots.flatMap((f) => f.states.flatMap((st) => st.files)));
   const shots = images.map(shotOf);
-  const otherShots = images.filter((f) => !paired.has(f)).map(shotOf);
+  // Screenshots of the mirror show every size at once: each comes cut to its sizes, side by side.
+  // In the order of the checks they prove.
+  const checkOf = (f: string) => {
+    const i = (v?.checks ?? []).findIndex((c) => c.proof?.includes(f));
+    return i < 0 ? Infinity : i;
+  };
+  const sizeRows = images
+    .filter((f) => !paired.has(f) && cutsOf(r.files, f).length > 1)
+    .sort((a, b) => checkOf(a) - checkOf(b))
+    .map((f) => {
+      const s = shotOf(f);
+      return { caption: s.caption, ...(s.result ? { result: s.result } : {}), whole: s.src, cuts: cutsOf(r.files, f).map((c) => ({ size: c.size, src: src(c.file) })) };
+    });
+  const bySizeShots = new Set(sizeRows.map((x) => x.whole));
+  const otherShots = images
+    .filter((f) => !paired.has(f))
+    .map(shotOf)
+    .filter((x) => !bySizeShots.has(x.src));
   const stateLabel = (st: State) => (st === "off" ? `Flag off: as on ${r.base_ref}` : "Flag on: with the change");
   const playVideo = (file: string, className: string, poster = shots[0]?.src) => (
     <video
@@ -160,14 +184,23 @@ export function Run({ id }: { id: number }) {
           pair && !video
             ? `The change with the feature flag off, where it has to behave as on ${r.base_ref}, and on.`
             : video
-              ? `${video === clip ? "The part of the test that shows what this pull request changes." : "The tester's screen during the whole test."}${lengths[video] ? ` ${minutes(lengths[video])} long.` : ""}`
+              ? `${video === clip ? "The part of the test that shows what this pull request changes" : "The tester's screen during the whole test"}${bySize ? ", each screen size on its own." : "."}${lengths[video] ? ` ${minutes(lengths[video])} long.` : ""}`
               : undefined
         }
         action={
-          short && whole ? (
-            <Button size="sm" variant="outline" onClick={() => setWholeTest(!wholeTest)}>
-              {wholeTest ? "Only the change" : "Whole test"}
-            </Button>
+          (short && whole) || videoCuts.length > 1 ? (
+            <div className="flex flex-wrap justify-end gap-2">
+              {videoCuts.length > 1 && (
+                <Button size="sm" variant="outline" onClick={() => setTogether(!together)}>
+                  {together ? "Each size on its own" : "All sizes together"}
+                </Button>
+              )}
+              {short && whole && (
+                <Button size="sm" variant="outline" onClick={() => setWholeTest(!wholeTest)}>
+                  {wholeTest ? "Only the change" : "Whole test"}
+                </Button>
+              )}
+            </div>
           ) : undefined
         }
       />
@@ -189,6 +222,20 @@ export function Run({ id }: { id: number }) {
               </figure>
             );
           })}
+        </div>
+      ) : video && bySize ? (
+        // Every size at the same height, each as wide as its shape needs; on a narrow screen they wrap.
+        <div className="flex flex-wrap items-start gap-4 p-4">
+          {videoCuts.map((c) => (
+            <figure key={c.file} className="min-w-0" style={{ flex: `${aspect(c.size)} 1 ${Math.round(aspect(c.size) * 300)}px` }}>
+              <figcaption className="mb-2 flex items-baseline gap-2 text-body font-medium">
+                <span className="min-w-0">{sizeLabel(c.size)}</span>
+                {lengths[c.file] ? <span className="ml-auto font-mono text-small font-normal text-muted-foreground">{minutes(lengths[c.file] ?? 0)}</span> : null}
+              </figcaption>
+              {/* Before it plays, each size shows the first screenshot at that size. */}
+              {playVideo(c.file, "block h-auto max-h-[75vh] w-full rounded-md border border-border bg-black object-contain", sizeRows[0]?.cuts.find((x) => x.size.id === c.size.id)?.src)}
+            </figure>
+          ))}
         </div>
       ) : video ? (
         <div className="p-4">
@@ -401,9 +448,16 @@ export function Run({ id }: { id: number }) {
         </Card>
       ))}
 
+      {sizeRows.length > 0 && (
+        <Card className="mb-6">
+          <CardHeader title="Screenshots by screen size" description={`${sizeRows.length} from the tester, each cut to the ${sizeRows[0]?.cuts.length ?? 0} screen sizes it showed at once. Select one to see it full screen.`} />
+          <SizeShots rows={sizeRows} />
+        </Card>
+      )}
+
       {otherShots.length > 0 && (
         <Card className="mb-6">
-          <CardHeader title={paired.size ? "Other screenshots" : "Screenshots"} description={`${otherShots.length} from the tester. Select one to see it full screen.`} />
+          <CardHeader title={paired.size || sizeRows.length ? "Other screenshots" : "Screenshots"} description={`${otherShots.length} from the tester. Select one to see it full screen.`} />
           <ShotList shots={otherShots} className="p-4" />
         </Card>
       )}

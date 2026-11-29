@@ -6,6 +6,7 @@ import { matchesAny } from "../glob.ts";
 import { FLAG_CHANGES } from "./flags.ts";
 import { judge, type AccessUse, type Judged } from "./verdict.ts";
 import type { Access, Recipe, Step } from "./recipe.ts";
+import { cutSizes, MIRROR_LAYOUT } from "./sizes.ts";
 import type { Viewport } from "./viewports.ts";
 
 /**
@@ -234,7 +235,7 @@ async function mirrorUp(ctx: RunContext, state: State, url: string, viewports: V
   const out = join(ctx.work, "mirror.json");
   const sh = (a: string) => `'${a.replace(/'/g, "'\\''")}'`;
   const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
-  const command = [process.execPath, bin, "mirror", "--url", url, "--sizes", viewports.map((v) => v.id).join(","), "--notes", join(ctx.work, "mirror-notes.txt"), "--out", out];
+  const command = [process.execPath, bin, "mirror", "--url", url, "--sizes", viewports.map((v) => v.id).join(","), "--notes", join(ctx.work, "mirror-notes.txt"), "--layout", join(ctx.work, MIRROR_LAYOUT), "--out", out];
   const pid = background(ctx, "mirror", `exec ${command.map(sh).join(" ")}`);
   state.services.push({ name: "mirror", pid });
   save(ctx, state);
@@ -472,13 +473,18 @@ export function screenshotTries(file: string, platform: NodeJS.Platform = proces
 /**
  * Saves a PNG of the sandbox screen. Tries the tools a Linux desktop usually has, or on a Mac the iOS
  * Simulator. The empty screen around a browser window smaller than the screen (a phone size) is cut off.
+ * With the mirror on screen, every size is also saved on its own (`<file>.size-<id>.png`, sizes.ts).
  */
 export function screenshot(file: string): boolean {
   mkdirSync(dirname(resolve(file)), { recursive: true });
   const display = process.env.DISPLAY || ":0";
   for (const t of screenshotTries(file, process.platform, display)) {
     const r = spawnSync("bash", ["-c", t], { env: { ...process.env, DISPLAY: display }, timeout: 20_000 });
-    if (r.status === 0 && existsSync(resolve(file))) return true;
+    if (r.status === 0 && existsSync(resolve(file))) {
+      // With the mirror on screen, each size is cut out too, for the run page and the PR comment.
+      if (process.platform !== "darwin") cutSizes(file, display);
+      return true;
+    }
   }
   return false;
 }

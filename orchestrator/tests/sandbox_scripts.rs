@@ -136,3 +136,30 @@ fn the_clip_of_the_change_is_cut_from_the_recording() {
     assert!(sh(&clip_recording_script(&format!("{rec}.missing"), clip, 1.0, 5.0)).status.success(), "no recording: nothing to do");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Cuts two sizes out of a real 10 s video when ffmpeg is installed (skipped without it).
+#[test]
+fn each_size_of_the_mirror_is_cut_out_of_the_video() {
+    let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
+    if !sh("command -v ffmpeg").status.success() {
+        eprintln!("ffmpeg is not installed: skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("gespann-sizes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rec = dir.join("change.mp4");
+    let rec = rec.to_str().unwrap();
+    assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=640x360:rate=5 -t 10 -pix_fmt yuv420p {}", q(rec))).status.success());
+    let (phone, desk) = (format!("{rec}.phone.mp4"), format!("{rec}.desk.mp4"));
+    assert!(sh(&crop_sizes_script(rec, &[(phone.clone(), 120, 200, 10, 20), (desk.clone(), 400, 240, 200, 100)])).status.success());
+    let probe = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -select_streams v:0 -show_entries stream=width,height -show_entries format=duration -of csv=p=0 {}", q(f))).stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(probe(&phone).starts_with("120,200 10"), "phone: {}", probe(&phone));
+    assert!(probe(&desk).starts_with("400,240 10"), "desktop: {}", probe(&desk));
+    // A video ffmpeg cannot read: nothing is written, and no half file stays.
+    let (broken, bad) = (format!("{rec}.broken.mp4"), format!("{rec}.bad.mp4"));
+    std::fs::write(&broken, b"not a video").unwrap();
+    assert!(sh(&crop_sizes_script(&broken, &[(bad.clone(), 64, 64, 0, 0)])).status.success());
+    assert!(!std::path::Path::new(&bad).exists() && !std::path::Path::new(&format!("{bad}.tmp.mp4")).exists());
+    assert!(sh(&crop_sizes_script(&format!("{rec}.missing"), &[(bad, 16, 16, 0, 0)])).status.success(), "no video: nothing to do");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

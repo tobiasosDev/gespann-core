@@ -1,4 +1,4 @@
-import { appendFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, request as httpRequest, type ServerResponse } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { AddressInfo, Socket } from "node:net";
@@ -17,6 +17,25 @@ import type { Viewport } from "./viewports.ts";
  */
 export const MIRROR_PATH = "/__gespann/mirror";
 const NOTE_PATH = "/__gespann/note";
+const LAYOUT_PATH = "/__gespann/layout";
+
+/**
+ * Four pixels in the mirror page's top left corner, in colours no app uses. `gespann shot` finds them
+ * on the screen and so knows where the page sits, whatever the browser's toolbar or viewport emulation
+ * does, and cuts each size out of the screenshot (sizes.ts). Not found (another tab in front): no cut.
+ */
+export const MARKER: readonly (readonly [number, number, number])[] = [
+  [254, 1, 253],
+  [1, 254, 2],
+  [253, 2, 254],
+  [2, 253, 1],
+];
+
+/** Where each size's frame sits in the mirror page, in CSS px from the page's top left; the mirror writes it on every layout. */
+export interface MirrorLayout {
+  dpr: number;
+  frames: { id: string; x: number; y: number; w: number; h: number }[];
+}
 
 /** Space around and between the frames, the label above each, and the bar on top of the page, in CSS px. */
 export const LAYOUT = { pad: 16, gap: 16, label: 24, bar: 96 } as const;
@@ -59,6 +78,8 @@ export interface MirrorOptions {
   viewports: Viewport[];
   /** Notes the page reports (a step a size could not repeat, a page wider than its size), one per line. */
   notes?: string;
+  /** Where the page writes its current layout (`MirrorLayout`), for cutting each size out of screenshots and the video. */
+  layout?: string;
   port?: number;
 }
 
@@ -134,7 +155,7 @@ export async function startMirror(o: MirrorOptions): Promise<Mirror> {
     return Buffer.from(raw.toString("utf8").split(target.origin).join(origin), "utf8");
   };
 
-  const page = (path: string): string => mirrorPage({ viewports: o.viewports, path, note: NOTE_PATH });
+  const page = (path: string): string => mirrorPage({ viewports: o.viewports, path, note: NOTE_PATH, report: LAYOUT_PATH });
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = req.url ?? "/";
@@ -150,6 +171,16 @@ export async function startMirror(o: MirrorOptions): Promise<Mirror> {
       req.on("end", () => {
         const text = Buffer.concat(chunks).toString("utf8").replace(/\s+/g, " ").trim().slice(0, 500);
         if (text && o.notes) appendFileSync(o.notes, `${new Date().toISOString()} ${text}\n`);
+        res.writeHead(204).end();
+      });
+      return;
+    }
+    if (url === LAYOUT_PATH && req.method === "POST") {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const l = parseLayout(Buffer.concat(chunks).toString("utf8"));
+        if (l && o.layout) writeFileSync(o.layout, `${JSON.stringify(l)}\n`);
         res.writeHead(204).end();
       });
       return;
@@ -232,11 +263,25 @@ export async function startMirror(o: MirrorOptions): Promise<Mirror> {
   };
 }
 
+/** The layout the page posted, if it is one: numbers only, at most a few dozen frames. */
+export function parseLayout(raw: string): MirrorLayout | null {
+  try {
+    const v = JSON.parse(raw) as { dpr?: unknown; frames?: unknown };
+    const num = (x: unknown) => typeof x === "number" && Number.isFinite(x);
+    if (!num(v.dpr) || (v.dpr as number) <= 0 || !Array.isArray(v.frames) || v.frames.length > 20) return null;
+    const frames = (v.frames as Record<string, unknown>[]).filter((f) => typeof f?.id === "string" && /^[a-z0-9-]{1,40}$/.test(f.id) && ["x", "y", "w", "h"].every((k) => num(f[k])));
+    if (frames.length !== v.frames.length) return null;
+    return { dpr: v.dpr as number, frames: frames.map((f) => ({ id: f.id as string, x: f.x as number, y: f.y as number, w: f.w as number, h: f.h as number })) };
+  } catch {
+    return null;
+  }
+}
+
 const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** The mirror page: the bar, one frame per size, and the script that repeats steps between them. */
-export function mirrorPage(c: { viewports: Viewport[]; path: string; note: string }): string {
-  const config = JSON.stringify({ viewports: c.viewports, path: c.path, note: c.note, layout: LAYOUT }).replace(/</g, "\\u003c");
+export function mirrorPage(c: { viewports: Viewport[]; path: string; note: string; report?: string }): string {
+  const config = JSON.stringify({ viewports: c.viewports, path: c.path, note: c.note, report: c.report, layout: LAYOUT }).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -259,6 +304,7 @@ html,body{margin:0;height:100%;background:#1f2023;color:#e8e8ea;font:13px/1.4 sy
 .frame .label .warn{color:#ffb86b}
 .frame .box{position:relative;overflow:hidden;background:#fff;outline:1px solid #45464c}
 .frame.leader .box{outline:2px solid #7ee0a1}
+.marker{position:fixed;top:0;width:1px;height:1px;z-index:2147483647;pointer-events:none}
 </style>
 </head>
 <body>
@@ -269,6 +315,7 @@ html,body{margin:0;height:100%;background:#1f2023;color:#e8e8ea;font:13px/1.4 sy
   <ul id="notes" role="log" aria-label="Mirror notes"></ul>
 </div>
 <div id="stage"></div>
+${MARKER.map(([r, g, b], i) => `<div class="marker" aria-hidden="true" style="left:${i}px;background:rgb(${r},${g},${b})"></div>`).join("")}
 <script type="application/json" id="gespann-config">${config}</script>
 <script>${CLIENT}</script>
 </body>
@@ -316,6 +363,17 @@ const CLIENT = String.raw`
       f.box.style.height = f.v.height * lo + "px";
       f.el.style.transform = "scale(" + lo + ")";
     });
+    report();
+  }
+
+  // Where each frame sits, for cutting each size out of screenshots and the video (sizes.ts).
+  function report() {
+    if (!cfg.report) return;
+    var body = JSON.stringify({ dpr: window.devicePixelRatio || 1, frames: frames.map(function (f) {
+      var r = f.box.getBoundingClientRect();
+      return { id: f.v.id, x: r.left, y: r.top, w: r.width, h: r.height };
+    }) });
+    try { fetch(cfg.report, { method: "POST", body: body, keepalive: true }); } catch (e) { /* cutting the sizes out is optional */ }
   }
 
   function sizeName(f) { return f.v.name + " " + f.v.width + "x" + f.v.height; }
