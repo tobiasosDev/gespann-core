@@ -297,7 +297,7 @@ test("MCP OAuth: an agent discovers the sign-in, registers, gets the user's cons
   assert.equal(consent.status, 200);
   assert.match(consent.headers.get("content-security-policy") ?? "", /form-action 'self' http:\/\/localhost:50000;/);
   const pageHtml = await consent.text();
-  assert.match(pageHtml, /Allow <b>Claude Code \(gespann\)<\/b> to read your gespann runs\?/);
+  assert.match(pageHtml, /Allow <b>Claude Code \(gespann\)<\/b> to use gespann for you\?/);
   const csrf = /name="csrf" value="([^"]+)"/.exec(pageHtml)?.[1] ?? "";
   const post = (fields: Record<string, string>) => server.request("/oauth/authorize", { method: "POST", headers: { ...cookie, "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ ...Object.fromEntries(q), ...fields }).toString() });
   assert.equal((await post({ csrf: "wrong", decision: "allow" })).status, 400, "a cross-site form cannot approve");
