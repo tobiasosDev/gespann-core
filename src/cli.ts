@@ -23,7 +23,7 @@ interface Args {
   flags: Record<string, string | boolean>;
 }
 
-const BOOL = new Set(["yes", "help", "version"]);
+const BOOL = new Set(["yes", "help", "version", "fork"]);
 
 export function parseArgs(argv: string[]): Args {
   const out: Args = { _: [], flags: {} };
@@ -145,7 +145,7 @@ async function cmdVerify(root: string, args: Args) {
   const sub = args._[1];
   if (sub === "prepare") {
     const ctx = runContext(root, args, true);
-    const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"));
+    const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true);
     say(JSON.stringify({ ...p, run: ctx.run, work: ctx.work, out: ctx.out }));
     if (!p.ok) process.exitCode = 1;
     return;
@@ -181,9 +181,10 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   recipe trigger --base b [--labels a,b] [--file f] < changed-files
                                          exit 0 when the PR runs, 1 when it does not
 
-  verify prepare [--recipe f] [--pr n --head sha --base sha] [--sizes phone-s,desktop] [--keys f]
+  verify prepare [--recipe f] [--pr n --head sha --base sha] [--sizes phone-s,desktop] [--keys f] [--fork]
                                          bring the copy up; prints {"ok","url","mirror","run","work","out"}
-                                         (two sizes or more also start the mirror)
+                                         (two sizes or more also start the mirror; --fork: a PR from a fork,
+                                         every outside service runs as a fake)
   verify finish [--run id] [--wait s]    wait for alongside checks, judge verdict.json, tear down
   verify recipe --recipe f               check a recipe; prints {"ok","timeout","prompt"} or {"ok":false,"error"}
   verify flag <key> on|off --work dir    switch one feature flag on the running copy (for the tester)

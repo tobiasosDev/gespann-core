@@ -18,6 +18,9 @@ use crate::sandbox::{wait_long, LongResult, Sandboxes, Tick, WaitOpts};
 pub struct Journal {
     db: Db,
     pub job_id: i64,
+    /// The job tests a PR from a fork, as read once with the job (`jobs::process`): its sandbox never
+    /// hands a sign-in back (codex.rs, agent_auth.rs).
+    pub fork: bool,
     /// How often `long` looks at its process; 2 s.
     poll: Duration,
 }
@@ -30,7 +33,13 @@ pub struct Long<'a> {
 
 impl Journal {
     pub fn new(db: Db, job_id: i64) -> Journal {
-        Journal { db, job_id, poll: Duration::from_secs(2) }
+        Journal { db, job_id, fork: false, poll: Duration::from_secs(2) }
+    }
+
+    /// The job's PR comes from a fork.
+    pub fn with_fork(mut self, fork: bool) -> Journal {
+        self.fork = fork;
+        self
     }
 
     /// For tests: poll background processes this often.

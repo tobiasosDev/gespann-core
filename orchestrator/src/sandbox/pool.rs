@@ -25,6 +25,11 @@ pub struct Provider {
 }
 
 impl Provider {
+    /// Stable across restarts while the config stays: each spec is made once per platform.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.platform.as_str(), self.spec)
+    }
+
     /// For the log: whom it serves, e.g. "tobi, ops" or "everyone else".
     pub fn serves(&self, named: bool) -> String {
         if self.platform == Platform::Macos {
@@ -86,6 +91,12 @@ impl Pool {
 
     pub fn providers(&self) -> &[Provider] {
         &self.providers
+    }
+
+    /// The key (`Provider::key`) of the provider whose sandboxes `sb` is, or None.
+    pub fn key_of(&self, sb: &dyn Sandboxes) -> Option<String> {
+        let want = sb as *const dyn Sandboxes as *const ();
+        self.providers.iter().find(|p| Arc::as_ptr(&p.sb) as *const () == want).map(Provider::key)
     }
 
     pub fn is_empty(&self) -> bool {

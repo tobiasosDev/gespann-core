@@ -30,6 +30,19 @@ export interface OrchestratorProvider {
   default: boolean;
   /** What its sandboxes run on; missing from orchestrators before macOS sandboxes (Linux). */
   platform?: "linux" | "macos";
+  /**
+   * It may run pull requests from forks: true when it keeps projects apart (docker, remote), or for ssh
+   * when the operator set `SSH_ALLOW_FORKS=1`. Missing from orchestrators before fork PRs (no).
+   */
+  forks?: boolean;
+}
+
+/** The provider that serves this user's projects on `platform`, as the orchestrator picks it (`Pool::index_for`). */
+export function providerFor(s: OrchestratorState | null, login: string, platform: "linux" | "macos"): OrchestratorProvider | null {
+  if (!s || !Array.isArray(s.providers)) return null;
+  const l = login.toLowerCase();
+  const on = s.providers.filter((x) => (x.platform ?? "linux") === platform);
+  return on.find((x) => x.logins?.includes(l)) ?? on.find((x) => x.default) ?? null;
 }
 
 /** What the orchestrator writes to `settings.orchestrator` every 10 s. */

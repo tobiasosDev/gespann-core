@@ -51,6 +51,8 @@ pub struct Run {
     pub error: Option<String>,
     pub progress: Option<String>,
     pub conflict: Option<String>,
+    /// The PR comes from a fork: the run never gets the project's keys for outside services (docs/access.md).
+    pub fork: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -74,6 +76,8 @@ pub struct Slot {
     pub sandbox_id: String,
     pub job_id: Option<i64>,
     pub bundle: i64,
+    /// Made for one run of a PR from a fork: never handed to another job, deleted when its job ends.
+    pub fork: bool,
 }
 
 /// A background command a job started under a journal key.
@@ -169,7 +173,7 @@ create table if not exists runs (
   status text not null, outcome text, verdict text, check_run_id integer, comment_id integer,
   token text not null, files text not null default '[]',
   created text not null, started text, finished text, error text, conflict text,
-  progress text, media_cleared text);
+  progress text, media_cleared text, fork integer not null default 0);
 create index if not exists runs_project on runs(project_id, id);
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
@@ -179,7 +183,7 @@ create table if not exists jobs (
 create index if not exists jobs_status on jobs(status, id);
 create table if not exists slots (
   id integer primary key, project_id integer not null references projects(id), sandbox_id text not null,
-  job_id integer, bundle integer not null default 0);
+  job_id integer, bundle integer not null default 0, fork integer not null default 0);
 create table if not exists project_access (
   project_id integer not null references projects(id), name text not null,
   sealed text not null, hint text not null, updated text not null, primary key (project_id, name));
@@ -195,6 +199,9 @@ create table if not exists job_steps (job_id integer not null, key text not null
 create table if not exists job_procs (job_id integer not null, key text not null, sandbox_id text not null, pid integer not null, started text not null, acked integer not null default 1, primary key (job_id, key));
 create table if not exists outbox (id integer primary key, kind text not null, payload text not null, created text not null, tries integer not null default 0, next_try text, done text);
 create index if not exists outbox_due on outbox(done, next_try);
+-- doomed_sandboxes had other shapes on unmerged heads of the fork PR: never read, dropped.
+drop table if exists doomed_sandboxes;
+create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
 
 /// `HH:MM:SS line\n`, as `appendLog` writes it.
@@ -248,6 +255,8 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
         error: r.get("error")?,
         progress: r.get("progress")?,
         conflict: r.get("conflict")?,
+        // The UI adds the column; before it, no run came from a fork (the UI refused them).
+        fork: r.get::<_, Option<i64>>("fork").ok().flatten().unwrap_or(0) != 0,
     })
 }
 
@@ -266,7 +275,7 @@ fn job_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
 }
 
 fn slot_row(r: &rusqlite::Row) -> rusqlite::Result<Slot> {
-    Ok(Slot { id: r.get("id")?, project_id: r.get("project_id")?, sandbox_id: r.get("sandbox_id")?, job_id: r.get("job_id")?, bundle: r.get("bundle")? })
+    Ok(Slot { id: r.get("id")?, project_id: r.get("project_id")?, sandbox_id: r.get("sandbox_id")?, job_id: r.get("job_id")?, bundle: r.get("bundle")?, fork: r.get::<_, i64>("fork")? != 0 })
 }
 
 /// `update <table> set a = ?, b = ? where id = ?`.
@@ -307,6 +316,12 @@ fn ensure_own(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             if !e.to_string().contains("duplicate column") {
                 return Err(e);
             }
+        }
+    }
+    // slots.fork: the UI adds it too; a fork run's sandbox must never be taken for another job.
+    if let Err(e) = conn.execute_batch("alter table slots add column fork integer not null default 0") {
+        if !e.to_string().contains("duplicate column") {
+            return Err(e);
         }
     }
     // job_procs from before `acked`: every process in it was started and confirmed.
@@ -639,7 +654,7 @@ impl Db {
             }
             let free = {
                 let mut st = c.prepare(
-                    "select s.* from slots s where s.project_id = ? and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))) order by s.id",
+                    "select s.* from slots s where s.project_id = ? and s.fork = 0 and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))) order by s.id",
                 )?;
                 let free = st.query_map([project_id], slot_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
                 free
@@ -654,9 +669,25 @@ impl Db {
         })
     }
     pub fn add_slot(&self, project_id: i64, sandbox_id: &str, job_id: i64) -> Result<Slot> {
+        self.add_slot_as(project_id, sandbox_id, job_id, false)
+    }
+    /// `fork`: the sandbox of one fork run, outside the project's pool (`take_slot` never hands it out).
+    pub fn add_slot_as(&self, project_id: i64, sandbox_id: &str, job_id: i64, fork: bool) -> Result<Slot> {
         self.with(|c| {
-            c.execute("insert into slots (project_id, sandbox_id, job_id) values (?, ?, ?)", rusqlite::params![project_id, sandbox_id, job_id])?;
+            c.execute("insert into slots (project_id, sandbox_id, job_id, fork) values (?, ?, ?, ?)", rusqlite::params![project_id, sandbox_id, job_id, fork as i64])?;
             c.query_row("select * from slots where id = ?", [c.last_insert_rowid()], slot_row)
+        })
+    }
+    /// The fork sandbox this job made, after a takeover; never one of the project's pool.
+    pub fn own_fork_slot(&self, project_id: i64, job_id: i64) -> Result<Option<Slot>> {
+        self.with(|c| c.query_row("select * from slots where project_id = ? and job_id = ? and fork = 1 order by id limit 1", [project_id, job_id], slot_row).optional())
+    }
+    /// Fork sandboxes whose job ended without deleting them (it stopped in between): deleted at the next chance.
+    pub fn orphan_fork_slots(&self, project_id: i64) -> Result<Vec<Slot>> {
+        self.with(|c| {
+            let mut st = c.prepare("select s.* from slots s where s.project_id = ? and s.fork = 1 and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))) order by s.id")?;
+            let all = st.query_map([project_id], slot_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(all)
         })
     }
     pub fn slot(&self, id: i64) -> Result<Option<Slot>> {
@@ -680,6 +711,41 @@ impl Db {
                 c.execute("update projects set sandbox_id = null where id = ? and sandbox_id = ?", rusqlite::params![s.project_id, s.sandbox_id])?;
             }
             Ok(())
+        })
+    }
+    /// A sandbox that has to be deleted (a sign-in refresh's), made by `provider` (`Provider::key`):
+    /// listed until the delete worked. `owner` uses it until `lease_until` or `end_doom_lease`.
+    pub fn doom_sandbox(&self, provider: &str, sandbox_id: &str, owner: &str, lease_until: &str) -> Result<()> {
+        self.with(|c| c.execute("insert or replace into refresh_sandboxes (provider, sandbox_id, owner, lease_until, created) values (?, ?, ?, ?, ?)", rusqlite::params![provider, sandbox_id, owner, lease_until, now()]).map(|_| ()))
+    }
+    /// Its owner still works with it: the lease runs until `lease_until` now.
+    pub fn renew_doom_lease(&self, provider: &str, sandbox_id: &str, lease_until: &str) -> Result<()> {
+        self.with(|c| c.execute("update refresh_sandboxes set lease_until = ? where provider = ? and sandbox_id = ?", [lease_until, provider, sandbox_id]).map(|_| ()))
+    }
+    /// Its owner is done with it: the sweep may delete it from now on.
+    pub fn end_doom_lease(&self, provider: &str, sandbox_id: &str) -> Result<()> {
+        self.with(|c| c.execute("update refresh_sandboxes set lease_until = ? where provider = ? and sandbox_id = ?", [&now(), provider, sandbox_id]).map(|_| ()))
+    }
+    pub fn undoom_sandbox(&self, provider: &str, sandbox_id: &str) -> Result<()> {
+        self.with(|c| c.execute("delete from refresh_sandboxes where provider = ? and sandbox_id = ?", [provider, sandbox_id]).map(|_| ()))
+    }
+    /// (provider, sandbox id) of every sandbox to delete whose lease ended by `now`, oldest first.
+    pub fn doomed_sandboxes(&self, now: &str) -> Result<Vec<(String, String)>> {
+        self.with(|c| {
+            let mut st = c.prepare("select provider, sandbox_id from refresh_sandboxes where lease_until <= ? order by created")?;
+            let all = st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(all)
+        })
+    }
+    /// Forgets a slot only while it still names this sandbox: a cleanup running at the same time, or a
+    /// slot id taken again since, is left alone. True when it was forgotten.
+    pub fn drop_slot_if(&self, id: i64, sandbox_id: &str) -> Result<bool> {
+        self.with(|c| {
+            let n = c.execute("delete from slots where id = ? and sandbox_id = ?", rusqlite::params![id, sandbox_id])?;
+            if n > 0 {
+                c.execute("update projects set sandbox_id = null where sandbox_id = ?", [sandbox_id])?;
+            }
+            Ok(n > 0)
         })
     }
     pub fn release_slots(&self, job_id: i64) -> Result<()> {
@@ -786,6 +852,19 @@ mod tests {
 
     fn set(db: &Db, sql: &str, p: impl rusqlite::Params) {
         db.with(|c| c.execute(sql, p)).unwrap();
+    }
+
+    #[test]
+    fn a_run_says_whether_its_pr_comes_from_a_fork() {
+        let db = Db::memory().unwrap();
+        let (_, a, _) = owner(&db, 1, "t");
+        let insert = "insert into runs (project_id, pr, head, base, base_ref, status, token, created, fork) values (?, 7, 'h', 'b', 'main', 'queued', 't', '2026-01-01T00:00:00.000Z', ?)";
+        set(&db, insert, rusqlite::params![a, 0]);
+        let branch = db.with(|c| Ok(c.last_insert_rowid())).unwrap();
+        set(&db, insert, rusqlite::params![a, 1]);
+        let fork = db.with(|c| Ok(c.last_insert_rowid())).unwrap();
+        assert!(!db.run(branch).unwrap().unwrap().fork);
+        assert!(db.run(fork).unwrap().unwrap().fork);
     }
 
     #[test]

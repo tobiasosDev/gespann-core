@@ -1,6 +1,6 @@
 import { ExternalLink, RotateCw } from "lucide-react";
 import { useState } from "react";
-import { ago, api, duration, type Check, type Goal, type Progress, type RunDetail } from "../api.ts";
+import { ago, api, attempt, duration, type Check, type Goal, type Progress, type RunDetail } from "../api.ts";
 import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/Live.tsx";
 import { navigate, useResource, useTick } from "../live.ts";
 import { ShotList, SizeShots } from "../components/Shots.tsx";
@@ -94,6 +94,8 @@ const runLive = (d: RunDetail) => d.status === "queued" || d.status === "running
 export function Run({ id }: { id: number }) {
   const { data: r, error } = useResource<RunDetail>(`/runs/${id}`, runLive);
   const [busy, setBusy] = useState(false);
+  /** Why the server did not start the rerun (e.g. a fork head that waits for `/gespann test`). */
+  const [rerunError, setRerunError] = useState<string | null>(null);
   const [fullLog, setFullLog] = useState(false);
   const [wholeTest, setWholeTest] = useState(false);
   // With the mirror, each screen size plays on its own; this shows the video with every size instead.
@@ -274,8 +276,11 @@ export function Run({ id }: { id: number }) {
               disabled={busy}
               onClick={async () => {
                 setBusy(true);
-                const n = await api<{ runId: number }>(`/runs/${r.id}/rerun`, {}).finally(() => setBusy(false));
-                navigate(`/runs/${n.runId}`);
+                setRerunError(null);
+                const n = await attempt(api<{ runId: number }>(`/runs/${r.id}/rerun`, {}));
+                setBusy(false);
+                if (n.error !== undefined) setRerunError(n.error);
+                else navigate(`/runs/${n.value.runId}`);
               }}
             >
               <RotateCw className="size-3.5" /> Rerun
@@ -283,6 +288,11 @@ export function Run({ id }: { id: number }) {
           )}
         </div>
       </div>
+      {rerunError && (
+        <p role="alert" className="mb-4 text-body text-bad">
+          {rerunError}
+        </p>
+      )}
 
       <Card className="mb-6 grid grid-cols-2 gap-px overflow-hidden bg-border sm:grid-cols-4">
         {[
@@ -326,11 +336,17 @@ export function Run({ id }: { id: number }) {
                 .filter((a) => !a.real)
                 .map((a) => a.about)
                 .join(", ")}
-              . What the app does with the service was tested, not the real service.{" "}
-              <Link to={`/projects/${r.project.id}/setup?access=${r.verdict.access.find((a) => !a.real)?.name ?? ""}`} className="text-info hover:underline">
-                Store a key
-              </Link>{" "}
-              to test the real one on PRs that change its code.
+              {r.fork ? (
+                <>, because the PR comes from a fork: gespann never hands the project's keys to code from a fork. What the app does with the service was tested, not the real service.</>
+              ) : (
+                <>
+                  . What the app does with the service was tested, not the real service.{" "}
+                  <Link to={`/projects/${r.project.id}/setup?access=${r.verdict.access.find((a) => !a.real)?.name ?? ""}`} className="text-info hover:underline">
+                    Store a key
+                  </Link>{" "}
+                  to test the real one on PRs that change its code.
+                </>
+              )}
             </p>
           )}
           {r.verdict.access

@@ -30,7 +30,7 @@ function pr(sha = HEAD): PullRequest {
     draft: false,
     state: "open",
     head: { sha, ref: "f", repo: { full_name: "o/r" } },
-    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r" } },
+    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r", id: 42 } },
     labels: [],
     html_url: "",
   };

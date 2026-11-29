@@ -1,6 +1,6 @@
 import { Check, Circle, ExternalLink, Loader2, Play, Sparkles, Wrench, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { ago, api, type ProjectDetail } from "../api.ts";
+import { ago, api, attempt, type ProjectDetail } from "../api.ts";
 import { AccessCard } from "../components/Access.tsx";
 import { PrRuns, RunsPanel } from "../components/PrRuns.tsx";
 import { ScreenSizes } from "../components/ScreenSizes.tsx";
@@ -43,6 +43,8 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
   const [editing, setEditing] = useState(false);
   const [pr, setPr] = useState("");
   const [busy, setBusy] = useState(false);
+  /** Why the server did not start the PR typed into Test PR, e.g. a fork that waits for a maintainer. */
+  const [refused, setRefused] = useState<{ pr: string; why: string } | null>(null);
   /** Shown at once on a click; the server's list takes over again after the save. */
   const [sizes, setSizes] = useState<string[] | null>(null);
 
@@ -387,6 +389,13 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               </Card>
             )
           )}
+          {refused && (
+            <Card className="mb-6 border-warn/40" role="alert">
+              <p className="px-4 py-3 text-body">
+                PR #{refused.pr} was not started: {refused.why}
+              </p>
+            </Card>
+          )}
           <div className="flex items-start gap-6">
             <div className="min-w-0 flex-1">
               <PrRuns
@@ -406,8 +415,10 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                         className="flex items-center gap-2"
                         onSubmit={async (e) => {
                           e.preventDefault();
-                          const r = await post("/runs", { pr: Number(pr) });
-                          if (r.runId) navigate(`/runs/${r.runId}`);
+                          setRefused(null);
+                          const r = await attempt(post("/runs", { pr: Number(pr) }));
+                          if (r.error !== undefined) setRefused({ pr, why: r.error });
+                          else if (r.value.runId) navigate(`/runs/${r.value.runId}`);
                         }}
                       >
                         <Input value={pr} onChange={(e) => setPr(e.target.value.replace(/\D/g, ""))} placeholder="PR #" inputMode="numeric" aria-label="Pull request number" className="h-11 w-20 font-mono sm:h-9" disabled={setup !== "done"} />

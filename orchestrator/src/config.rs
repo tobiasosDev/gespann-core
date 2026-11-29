@@ -64,6 +64,8 @@ pub struct Config {
     pub gespann_ref: String,
     pub health_port: u16,
     pub production: bool,
+    /// `SSH_ALLOW_FORKS=1`: the operator lets `ssh` providers run pull requests from forks anyway.
+    pub ssh_allow_forks: bool,
 }
 
 impl Config {
@@ -141,7 +143,15 @@ impl Config {
             gespann_ref: env("GESPANN_REF").unwrap_or_else(|| "main".into()),
             health_port,
             production,
+            ssh_allow_forks: matches!(get("SSH_ALLOW_FORKS").trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
         })
+    }
+
+    /// Whether a provider of this spec may run pull requests from forks. `ssh` keeps every project in a
+    /// folder of one shared user, so fork code could read other projects' sandboxes, sign-ins and keys:
+    /// only with `SSH_ALLOW_FORKS=1`. Docker and remote sandboxes keep projects apart.
+    pub fn forks_on(&self, spec: &str) -> bool {
+        spec != "ssh" || self.ssh_allow_forks
     }
 }
 
@@ -265,5 +275,15 @@ mod tests {
         let e = cfg(&[("SANDBOX_PROVIDER_MACOS", "docker")]).unwrap_err();
         assert!(e.to_string().contains("not ssh or remote"), "{e}");
         assert!(cfg(&[("SANDBOX_PROVIDER_MACOS", "ssh"), ("MACOS_SSH_HOST", "h"), ("MACOS_MAX_PARALLEL_JOBS", "0")]).is_err());
+    }
+
+    #[test]
+    fn fork_prs_run_only_where_projects_are_kept_apart_unless_the_operator_allows_ssh() {
+        let c = cfg(&[("SANDBOX_PROVIDER", "ssh"), ("SSH_HOST", "ci@ci")]).unwrap();
+        assert!(!c.forks_on("ssh"), "one shared user for every project");
+        assert!(c.forks_on("docker") && c.forks_on("remote"));
+        let c = cfg(&[("SANDBOX_PROVIDER", "ssh"), ("SSH_HOST", "ci@ci"), ("SSH_ALLOW_FORKS", "1")]).unwrap();
+        assert!(c.forks_on("ssh"));
+        assert!(!cfg(&[("SSH_ALLOW_FORKS", "no")]).unwrap().forks_on("ssh"));
     }
 }

@@ -124,10 +124,14 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
         async move {
             let mut every = tokio::time::interval(OUTBOX_EVERY);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Refresh sandboxes whose delete failed are tried again (codex.rs), from the start and then each minute.
+            let mut sweep = tokio::time::interval(Duration::from_secs(60));
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = every.tick() => deliver_outbox(&ctx, &shutdown).await,
+                    _ = sweep.tick() => crate::codex::sweep_doomed(&ctx).await,
                 }
             }
         }
@@ -268,7 +272,8 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
     let main = all.iter().find(|p| linux(p) && p.default).or(all.iter().find(linux)).or(all.first());
     let providers: Vec<serde_json::Value> = all
         .iter()
-        .map(|p| serde_json::json!({ "spec": p.spec, "platform": p.platform.as_str(), "kind": p.sb.kind(), "parallel": p.parallel.jobs, "why": p.parallel.why, "logins": p.logins, "default": p.default }))
+        // `forks`: whether the UI may start pull requests from forks on it (`Config::forks_on`).
+        .map(|p| serde_json::json!({ "spec": p.spec, "platform": p.platform.as_str(), "kind": p.sb.kind(), "parallel": p.parallel.jobs, "why": p.parallel.why, "logins": p.logins, "default": p.default, "forks": ctx.cfg.forks_on(&p.spec) }))
         .collect();
     serde_json::json!({
         "kind": main.map(|p| p.sb.kind().to_string()),

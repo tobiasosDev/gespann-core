@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::boxes::{agent_for, agent_exec, js_code, long, recipe_check, save_bundle, write_prompt, Sbx};
 use super::setup::{check_copy, tear_down};
 use super::{cut, tail, Cx};
-use crate::codex::with_agent;
+use crate::codex::with_agent_for;
 use crate::db::{opt_text, text, Project, Run};
 use crate::sandbox::CommandResult;
 
@@ -95,7 +95,8 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
     cx.note("repair.log.codex", &format!("{name} fixes the copy")).await;
     let cancelled = || cx.stopped();
     let command = agent_exec(b, prompt_file, last_file, &format!("{}/repair.jsonl", b.gespann), &agent, "high");
-    let r = with_agent(cx.ctx, &cx.jr, "repair.signin", p.owner_id, cx.sb(), &b.id, &agent, || long(cx, b, "repair.codex", &command, Duration::from_secs(60 * 60), &cancelled)).await?;
+    let limit = Duration::from_secs(60 * 60);
+    let r = with_agent_for(cx.ctx, &cx.jr, "repair.signin", p.owner_id, cx.sb(), &b.id, &agent, limit.as_millis() as i64, "repair.codex", || long(cx, b, "repair.codex", &command, limit, &cancelled)).await?;
     // Codex may have left its own copy up; it may also have touched the checkout.
     tear_down(cx, b, "repair.teardown", None).await?;
     let last = sb.read_file(&b.id, last_file).await?.unwrap_or_default().trim().to_string();
@@ -123,7 +124,13 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
         })
         .await?;
     cx.log(&format!("the fixed recipe has to work for every PR: checking it on {}", run.base_ref));
-    check_copy(cx, b, "repair.check", true).await?;
+    check_copy(cx, b, "repair.check", true, run.fork).await?;
+    // A fix made while a PR from a fork ran next to it is that PR's to influence: it serves this run and
+    // is deleted with the run's sandbox, never kept for the project.
+    if !publishes(run) {
+        cx.note("repair.local", "the copy is fixed for this run only: a fix made while testing a PR from a fork is never kept for the project; the test runs again").await;
+        return Ok(());
+    }
     // The project's other sandboxes take the fixed recipe over before their next job.
     let recipe = &recipe;
     cx.jr
@@ -136,4 +143,20 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
         .await?;
     cx.log("the copy is fixed; the test runs again");
     Ok(())
+}
+
+/// A repair becomes the project's recipe only from a run of a branch of the repository itself.
+fn publishes(run: &Run) -> bool {
+    !run.fork
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repair_in_a_fork_run_is_never_published() {
+        assert!(publishes(&Run::default()));
+        assert!(!publishes(&Run { fork: true, ..Default::default() }));
+    }
 }

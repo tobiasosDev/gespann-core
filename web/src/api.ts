@@ -50,6 +50,8 @@ export interface RunRow {
   error: string | null;
   /** JSON list of the files in conflict with the base: the PR was not tested. */
   conflict: string | null;
+  /** 1 when the PR comes from a fork: every outside service ran as a fake. */
+  fork?: number;
   /** The run has a video of just the change; set in a project's run list. */
   clip?: boolean;
 }
@@ -350,6 +352,18 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
   const json = (await res.json().catch(() => ({}))) as { error?: string };
   if (!res.ok) throw new ApiError(res.status, json.error ?? res.statusText);
   return json as T;
+}
+
+/**
+ * The answer of an action, or the server's message when it refused, to show next to the button: a start
+ * the server refuses (e.g. a fork PR that waits for a maintainer's `/gespann test <commit>`) must not look like nothing happened.
+ */
+export async function attempt<T>(call: Promise<T>): Promise<{ value: T; error?: undefined } | { value?: undefined; error: string }> {
+  try {
+    return { value: await call };
+  } catch (err) {
+    return { error: (err as Error).message };
+  }
 }
 
 export function ago(iso: string | null): string {

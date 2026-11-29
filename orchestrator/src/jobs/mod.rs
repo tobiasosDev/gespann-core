@@ -56,6 +56,12 @@ impl Cx<'_> {
         self.sb.public(text)
     }
 
+    /// The job tests a PR from a fork: it gets a fresh sandbox of its own, deleted when it ends, and
+    /// nothing it changes flows back to the project (boxes.rs, repair.rs, codex.rs). Read once with the job.
+    pub fn fork(&self) -> bool {
+        self.jr.fork
+    }
+
     /// The job was cancelled, or a newer push superseded its run: what it still runs stops, and it reports nothing.
     pub fn stopped(&self) -> bool {
         let db = &self.ctx.db;
@@ -112,7 +118,18 @@ pub async fn process(ctx: Arc<Ctx>, job: Job) {
             return;
         }
     };
-    let cx = Cx { ctx, jr: Journal::new(ctx.db.clone(), job.id), job: &job, sb };
+    // Whether the job's PR comes from a fork decides what its sandbox may hand back: read once, and a job
+    // that cannot tell does not run (it counts as a fork while it fails, so nothing is trusted).
+    let fork = match job.run_id.map(|id| ctx.db.run(id)) {
+        None => Ok(false),
+        Some(Ok(Some(run))) => Ok(run.fork),
+        Some(Ok(None)) => Err(anyhow!("run gone")),
+        Some(Err(e)) => Err(anyhow!("could not tell whether the run's pull request comes from a fork: {e:#}")),
+    };
+    let cx = Cx { ctx, jr: Journal::new(ctx.db.clone(), job.id).with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb };
+    if let Err(e) = fork {
+        return failed(&cx, &p, &format!("{e:#}")).await;
+    }
     match body(&cx, &p).await {
         Ok(Flow::Ended) => {}
         Ok(Flow::Done) => {
@@ -188,6 +205,14 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
                     return Ok(Flow::Ended);
                 }
             }
+            // The UI starts no fork run on a host that does not keep projects apart; this holds when the
+            // operator changed the host or SSH_ALLOW_FORKS since.
+            if run.fork {
+                let spec = ctx.provider_for(p.owner_id, crate::sandbox::Platform::parse(&p.platform))?.map(|x| x.spec.clone()).unwrap_or_default();
+                if !ctx.cfg.forks_on(&spec) {
+                    return Err(anyhow!("not started: this instance does not test pull requests from forks on its {spec} sandbox host, which does not keep projects apart (SSH_ALLOW_FORKS)"));
+                }
+            }
             let refused = admit(cx).await.err();
             // Closed or superseded while GitHub (or the server module) answered.
             if !started && ctx.db.run(run.id)?.is_some_and(|r| r.status == "cancelled") {
@@ -259,11 +284,23 @@ fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
     }
 }
 
-/// Frees the job's sandboxes, stopped first, also when the job failed halfway.
+/// Frees the job's sandboxes, stopped first, also when the job failed halfway. A fork run's sandbox is
+/// deleted instead: on every way a job ends (done, failed, cancelled, after a takeover) it comes here,
+/// and a job that stopped before it is cleaned up by the project's next job (`ensure_sandbox`).
 async fn release_slots(cx: &Cx<'_>) {
     let db = &cx.ctx.db;
     for s in db.slots(cx.job.project_id).unwrap_or_default().into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
         let _ = cx.sb().stop(&s.sandbox_id).await;
+        if s.fork {
+            match cx.sb().remove(&s.sandbox_id).await {
+                Ok(()) => {
+                    let _ = db.drop_slot_if(s.id, &s.sandbox_id);
+                    cx.log(&format!("deleted sandbox {}: it was this fork run's alone", s.sandbox_id));
+                }
+                // Kept, marked as a fork's: never handed to another job, and deleted at the project's next job.
+                Err(e) => cx.log(&format!("✗ could not delete sandbox {} of this fork run yet; it is never reused and deleted at the project's next job: {e:#}", s.sandbox_id)),
+            }
+        }
     }
     let _ = db.release_slots(cx.job.id);
 }
