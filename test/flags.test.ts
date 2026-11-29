@@ -153,7 +153,7 @@ test("the tester tests a found flag off first, against the base, then on, and na
   assert.match(p, /Off, before you switch it on for the first time.*behave exactly as on b\./);
   assert.match(p, /with the flag off the PR must not affect any user/);
   assert.match(p, /Switch the flag with `gespann verify flag <key> off --work \/w` \(`on` to switch it on\), which returns once the copy runs in that state, or on the page http:\/\/localhost:1\/admin\/flags\./);
-  assert.match(p, /"flags" has one entry per feature flag the PR touches \(at least async-source-upload\)/);
+  assert.match(p, /"flags" has exactly one entry per key: each feature flag the PR touches and each flag gespann listed above \(async-source-upload\)/);
   // Each state gets a video and a screenshot of its own, shown side by side.
   assert.match(p, /mark them "state" in \/w\/progress\.json too: each state gets a short video of its own/);
   assert.match(p, /at least one screenshot in the proof of its checks, at best of the same screen in both states/);
@@ -264,11 +264,13 @@ test("an operator setting is no flag candidate, and the tester tests its default
   assert.doesNotMatch(p, /an environment flag\), it counts/);
   assert.match(p, /An operator setting is no feature flag, even when it is an environment variable/);
   assert.match(p, /with it unset the app may well differ from the base: that difference is the change under test, never a failed check/);
-  assert.match(p, /A state you cannot reach gets no check; say so in the summary\. Its checks carry no "flag" and no "state"\./);
+  assert.match(p, /When you cannot reach the opted-in state, it gets no check; say so in the summary\. When the copy cannot show the default, that check is blocked like any other\. Its checks carry no "flag" and no "state"\./);
   assert.match(p, /Tell the two apart by who sets it, not by its name/);
   assert.match(p, /An operator setting gespann did not list gets no entry in "flags"\./);
   // A candidate gespann listed may still turn out to be one.
   assert.match(testerPrompt({ ...input, flags: flagChanges(ADDS_A_FLAG) }), /is it a feature flag that switches behaviour a user can see, or an operator setting \(below\)\?/);
+  // A listed candidate needs its entry even when the tester judges it no feature flag: the verdict is checked against the list.
+  assert.match(testerPrompt({ ...input, flags: flagChanges(ADDS_A_FLAG) }), /and each flag gespann listed above \(async-source-upload\), also when you judged it no feature flag; leave it out only when there is none\./);
 });
 
 test("a PR with an operator setting passes when its default works as intended, without flag checks", () => {
