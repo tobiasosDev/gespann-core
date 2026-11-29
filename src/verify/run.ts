@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { matchesAny } from "../glob.ts";
 import { FLAG_CHANGES } from "./flags.ts";
+import { referenceImages } from "./prompt.ts";
 import { judge, type AccessUse, type Judged } from "./verdict.ts";
 import type { Access, Recipe, Step } from "./recipe.ts";
 import { cutSizes, MIRROR_LAYOUT } from "./sizes.ts";
@@ -362,16 +363,22 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
       return { name: a.name, exit: text === "" ? null : Number(text), required: a.required };
     });
     const issues = linkedIssues(ctx);
+    const images = referenceImages(ctx.work);
     judged = judge(
       existsSync(file) ? readFileSync(file, "utf8") : null,
       (f) => proofOk(join(ctx.out, f)),
       issues.map((i) => i.ref),
       flagKeys(ctx),
+      images.map((i) => i.file),
     );
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {
       const url = issues.find((i) => i.ref.trim().toLowerCase() === g.issue.trim().toLowerCase())?.url;
       if (url) g.url = url;
+    }
+    for (const r of judged.verdict?.references ?? []) {
+      const from = images.find((i) => i.file === r.image)?.from;
+      if (from) r.from = from;
     }
   } finally {
     teardownErrors = await teardown(ctx, r);

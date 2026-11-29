@@ -303,6 +303,19 @@ export interface Goal {
   proof?: string[];
 }
 
+/** An image of the PR text or a linked issue, as the tester judged it (src/verify/verdict.ts). */
+export interface Reference {
+  /** `reference-1.png`, a file of the run. */
+  image: string;
+  /** `PR`, or the issue's ref. */
+  from?: string;
+  target: boolean;
+  why: string;
+  observed: string;
+  result?: "met" | "missed" | "blocked";
+  proof?: string[];
+}
+
 export const STAGES = ["sandbox", "copy", "read", "checks", "verdict"] as const;
 export type Stage = (typeof STAGES)[number];
 
@@ -319,7 +332,7 @@ export interface RunDetail extends RunRow {
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string };
-  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; flags?: FlagVerdict[]; proof: string[] } | null; problems: string[]; access?: AccessUse[] } | null;
+  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; proof: string[] } | null; problems: string[]; access?: AccessUse[] } | null;
   files: string[];
   token: string;
   progress: Progress | null;

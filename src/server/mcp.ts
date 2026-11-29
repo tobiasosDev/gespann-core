@@ -140,6 +140,11 @@ function issuesOf(run: Run, judged: Judged | null) {
     if (g.result === "met") continue;
     issues.push({ kind: g.result === "missed" ? "goal_missed" : "goal_blocked", text: `${g.issue}: ${g.goal}`, observed: g.observed, ...(g.proof?.length ? { proof: g.proof } : {}) });
   }
+  for (const r of judged?.verdict?.references ?? []) {
+    if (!r.target || r.result === "met") continue;
+    // The target image itself is a run file too: get_run_file shows it next to the copy's screenshot.
+    issues.push({ kind: r.result === "missed" ? "target_missed" : "target_blocked", text: `Target image ${r.image} from ${r.from || "the PR"}: ${r.why}`, observed: r.observed, proof: [r.image, ...(r.proof ?? [])] });
+  }
   return issues;
 }
 
@@ -155,6 +160,7 @@ function showUser(d: McpDeps, run: Run, judged: Judged | null) {
   const items = [
     ...(v?.checks ?? []).filter((c) => c.result !== "pass" && !preExisting(c)).map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
     ...(v?.goals ?? []).map((g) => ({ check: `${g.issue}: ${g.goal}`, result: g.result as string, observed: g.observed, proof: g.proof })),
+    ...(v?.references ?? []).filter((r) => r.target).map((r) => ({ check: `Looks like the target image from ${r.from || "the PR"}`, result: (r.result ?? "blocked") as string, observed: r.observed, proof: r.proof })),
     ...(v?.checks ?? []).filter((c) => c.result === "pass").map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
   ];
   const seen = new Set<string>();
@@ -371,6 +377,7 @@ const TOOLS: Tool[] = [
         issues: issuesOf(run, judged),
         checks: (judged?.verdict?.checks ?? []).map((c, i) => ({ n: i + 1, ...c })),
         goals: judged?.verdict?.goals ?? [],
+        references: judged?.verdict?.references ?? [],
         // Outside services the copy faked or reached with the project's key (docs/access.md).
         ...(judged?.access?.length ? { access: judged.access } : {}),
         ...(run.fork ? { from_fork: `Every outside service ran as a fake: ${FORK_FAKES}.` } : {}),

@@ -1,0 +1,177 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { isIP } from "node:net";
+import { join } from "node:path";
+import { isPrivate, publicFetch } from "./jira.ts";
+
+/**
+ * Images in the PR text and the linked issues. One may show the intended result (a mockup, a design,
+ * "should look like this"): gespann saves them all next to the run, the tester decides which are
+ * targets and compares the copy with them (src/verify/prompt.ts, referenceRules).
+ */
+
+/** An image link as found, before it is read. Carries no credentials: `ImageNet.auth` adds them per URL. */
+export interface ImageLink {
+  url: string;
+  alt: string;
+  /** `PR`, or the issue's ref (`#12`, `ENG-123`). */
+  from: string;
+}
+
+/** A saved image, as the tester and the orchestrator get it. */
+export interface SavedImage {
+  /** `reference-1.png` in the run's directory. */
+  file: string;
+  from: string;
+  alt: string;
+}
+
+/** How images are read. */
+export interface ImageNet {
+  fetchImpl?: typeof fetch | undefined;
+  /** Credentials for this URL only (a Linear upload, a Jira attachment); none for any other host. */
+  auth?: (url: URL) => Record<string, string> | undefined;
+  /** This URL may be in a private network (a self-hosted Jira with JIRA_ALLOW_PRIVATE=1). */
+  privateOk?: (url: URL) => boolean;
+}
+
+export const MAX_IMAGES = 8;
+const MAX_BYTES = 5 << 20;
+/** Smaller is an icon, an emoji or a tracking pixel, never a picture of a screen. */
+const MIN_BYTES = 1024;
+const MAX_HOPS = 3;
+
+const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", "#x27": "'" };
+const unescape = (s: string) => s.replace(/&(amp|lt|gt|quot|#39|#x27);/g, (_, e: string) => ENTITIES[e] ?? "");
+const attr = (tag: string, name: string) => new RegExp(String.raw`\s${name}\s*=\s*("([^"]*)"|'([^']*)')`, "i").exec(tag);
+
+/** `<img>` tags of rendered HTML (GitHub's `body_html`, where private uploads carry a short-lived signed URL). */
+export function imagesInHtml(html: string, from: string): ImageLink[] {
+  const out: ImageLink[] = [];
+  for (const m of html.matchAll(/<img\b[^>]*>/gi)) {
+    const tag = m[0];
+    // GitHub's own emoji and avatars are images too.
+    if (/\sclass\s*=\s*["'][^"']*\bemoji\b/i.test(tag)) continue;
+    const src = attr(tag, "src");
+    const alt = attr(tag, "alt");
+    const url = unescape(src?.[2] ?? src?.[3] ?? "");
+    if (url) out.push({ url, alt: unescape(alt?.[2] ?? alt?.[3] ?? ""), from });
+  }
+  return out;
+}
+
+/** Markdown images (`![alt](url "title")`) and `<img>` tags in Markdown text (Linear descriptions). */
+export function imagesInMarkdown(md: string, from: string): ImageLink[] {
+  const out: ImageLink[] = [];
+  for (const m of md.matchAll(/!\[((?:[^[\]\n]|\[[^[\]\n]*\])*)\]\(\s*<?(https?:\/\/[^\s)>]+)>?(?:\s+"[^"]*")?\s*\)/g)) out.push({ url: m[2] as string, alt: m[1] as string, from });
+  out.push(...imagesInHtml(md, from));
+  return out;
+}
+
+/** Read, but no picture of a screen: an SVG badge, an icon, a tracking pixel. Left out without a word. */
+class NoPicture extends Error {}
+
+/** What an image is, from its first bytes; null for anything else (an SVG, an HTML sign-in page). */
+export function imageType(head: Uint8Array): "png" | "jpg" | "gif" | "webp" | null {
+  const b = Buffer.from(head.subarray(0, 12));
+  const text = b.toString("latin1");
+  if (b.toString("hex").startsWith("89504e470d0a1a0a")) return "png";
+  if (b.toString("hex").startsWith("ffd8ff")) return "jpg";
+  if (text.startsWith("GIF87a") || text.startsWith("GIF89a")) return "gif";
+  if (b.length === 12 && text.startsWith("RIFF") && text.slice(8, 12) === "WEBP") return "webp";
+  return null;
+}
+
+/** Reads one image: https only, public addresses only (unless `privateOk`), redirects checked hop by hop, at most MAX_BYTES. */
+export async function readImage(raw: string, net: ImageNet = {}): Promise<{ type: NonNullable<ReturnType<typeof imageType>>; data: Buffer }> {
+  let url = new URL(raw);
+  let headers = net.auth?.(url) ?? {};
+  for (let hop = 0; ; hop++) {
+    const privateOk = net.privateOk?.(url) ?? false;
+    if (url.protocol !== "https:" && !(privateOk && url.protocol === "http:")) throw new Error(`${url.protocol} is no https address`);
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    // A name is checked when the connection resolves it (publicFetch); an address is checked here.
+    if (!privateOk && isIP(host) && isPrivate(host)) throw new Error(`${host} is in a private network`);
+    const res = await (net.fetchImpl ?? (privateOk ? fetch : publicFetch))(url.toString(), {
+      headers: { Accept: "image/*", "User-Agent": "gespann", ...headers },
+      redirect: "manual",
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
+      const next = res.headers.get("location");
+      if (!next || hop >= MAX_HOPS) throw new Error(`${res.status} without a usable redirect`);
+      const to = new URL(next, url);
+      // Credentials stay with the host they belong to; a signed redirect target needs none.
+      if (to.origin !== url.origin) headers = net.auth?.(to) ?? {};
+      url = to;
+      continue;
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`answered ${res.status}`);
+    }
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    const reader = res.body?.getReader();
+    for (;;) {
+      const { done, value } = (await reader?.read()) ?? { done: true, value: undefined };
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_BYTES) {
+        await reader?.cancel();
+        throw new Error(`larger than ${MAX_BYTES >> 20} MB`);
+      }
+      chunks.push(value);
+    }
+    const data = Buffer.concat(chunks);
+    const type = imageType(data);
+    if (!type) throw new NoPicture("not a PNG, JPEG, GIF or WebP image");
+    if (data.length < MIN_BYTES) throw new NoPicture("too small to show a screen");
+    return { type, data };
+  }
+}
+
+/**
+ * Reads the images and saves them in `dir` as `reference-<n>.<type>`, at most MAX_IMAGES, each address
+ * once. An image that cannot be read is left out; `failed` says how many and why, for the run's log.
+ * `skip` leaves out addresses that are no reference, e.g. this gespann's own screenshots in an earlier comment.
+ */
+export async function saveImages(dir: string, links: ImageLink[], net: ImageNet = {}, skip: (url: URL) => boolean = () => false): Promise<{ images: SavedImage[]; failed: string[] }> {
+  const seen = new Set<string>();
+  const wanted: (ImageLink & { parsed: URL })[] = [];
+  for (const l of links) {
+    let parsed: URL;
+    try {
+      parsed = new URL(l.url);
+    } catch {
+      continue;
+    }
+    if (seen.has(parsed.toString()) || skip(parsed)) continue;
+    seen.add(parsed.toString());
+    wanted.push({ ...l, parsed });
+  }
+  const read = await Promise.all(
+    wanted.slice(0, MAX_IMAGES).map((l) =>
+      readImage(l.parsed.toString(), net).then(
+        (r) => ({ l, r, err: null }),
+        (err: Error) => ({ l, r: null, err }),
+      ),
+    ),
+  );
+  const images: SavedImage[] = [];
+  const failed: string[] = [];
+  for (const { l, r, err } of read) {
+    if (err instanceof NoPicture) continue;
+    if (!r) {
+      // The address may carry a signature; the host and where it was say enough.
+      failed.push(`an image of ${l.from === "PR" ? "the PR text" : l.from} from ${l.parsed.host}: ${(err?.message ?? "").slice(0, 120)}`);
+      continue;
+    }
+    const file = `reference-${images.length + 1}.${r.type}`;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, file), r.data);
+    images.push({ file, from: l.from, alt: l.alt.replace(/\s+/g, " ").trim().slice(0, 200) });
+  }
+  if (wanted.length > MAX_IMAGES) failed.push(`${wanted.length - MAX_IMAGES} more images left out (at most ${MAX_IMAGES})`);
+  return { images, failed };
+}

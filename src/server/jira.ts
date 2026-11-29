@@ -3,6 +3,7 @@ import { request as httpsRequest } from "node:https";
 import { BlockList, isIP, type LookupFunction } from "node:net";
 import { Readable } from "node:stream";
 import type { LinkedIssue, PullRequest } from "./github.ts";
+import type { ImageLink } from "./references.ts";
 import { CLOSING, ID, MAX_REFS } from "./linear.ts";
 
 /**
@@ -90,7 +91,7 @@ for (const [net, prefix] of [
 
 const systemLookup: Lookup = async (host) => (await dnsLookup(host, { all: true })).map((a) => a.address);
 
-const isPrivate = (a: string) => PRIVATE.check(a, isIP(a) === 6 ? "ipv6" : "ipv4");
+export const isPrivate = (a: string) => PRIVATE.check(a, isIP(a) === 6 ? "ipv6" : "ipv4");
 
 /** Resolves for the connection itself and refuses private addresses, so a name cannot resolve to a public address for the check and a private one for the call. */
 const publicOnly: LookupFunction = (host, options, done) => {
@@ -106,7 +107,7 @@ const publicOnly: LookupFunction = (host, options, done) => {
 };
 
 /** The hosted service's way to Jira: https whose connections only reach public addresses. */
-const publicFetch = ((url: string, init: RequestInit) =>
+export const publicFetch = ((url: string, init: RequestInit) =>
   new Promise<Response>((resolve, reject) => {
     const headers = Object.fromEntries(new Headers(init.headers).entries());
     const req = httpsRequest(url, { method: "GET", headers, lookup: publicOnly, signal: init.signal ?? undefined }, (res) => {
@@ -143,12 +144,24 @@ async function reachable(url: string, net: JiraNet): Promise<void> {
   }
 }
 
+/** The Authorization header for this Jira. */
+export function jiraAuth(a: JiraAccess): string {
+  return a.user ? `Basic ${Buffer.from(`${a.user}:${a.token}`).toString("base64")}` : `Bearer ${a.token}`;
+}
+
+/** Whether a URL is on this Jira (its host and context path), so its credentials may go with it. */
+export function onJira(a: JiraAccess, url: URL): boolean {
+  const base = new URL(a.url);
+  const path = base.pathname.replace(/\/+$/, "");
+  return url.origin === base.origin && (path === "" || url.pathname === path || url.pathname.startsWith(`${path}/`));
+}
+
 type Answer<T> = { status: number; json: T | null };
 
 async function call<T>(a: JiraAccess, path: string, net: JiraNet): Promise<Answer<T>> {
   const url = `${a.url}${path}`;
   await reachable(url, net);
-  const auth = a.user ? `Basic ${Buffer.from(`${a.user}:${a.token}`).toString("base64")}` : `Bearer ${a.token}`;
+  const auth = jiraAuth(a);
   let res: Response;
   try {
     // No redirects: each hop would skip the address check.
@@ -247,7 +260,32 @@ export function jiraRefs(pull: Pick<PullRequest, "title" | "body" | "head">, bas
   return out;
 }
 
-type JiraIssue = { key?: string; fields?: { summary?: string; description?: unknown } };
+type Attachment = { filename?: string; content?: string; mimeType?: string };
+type JiraIssue = { key?: string; fields?: { summary?: string; description?: unknown; attachment?: Attachment[] } };
+
+/**
+ * Images in a description in Jira's wiki markup: `!screenshot.png!`, `!screenshot.png|width=600,alt="Target"!`,
+ * `!https://…/mock.png!`. A file name is the issue's attachment of that name; only attachments on this Jira count.
+ */
+export function jiraImages(a: JiraAccess, description: string, attachments: Attachment[], from: string): ImageLink[] {
+  const out: ImageLink[] = [];
+  for (const m of description.matchAll(/!([^!\s|][^!\n|]*?)(?:\|([^!\n]*))?!/g)) {
+    const name = (m[1] as string).trim();
+    const alt = /alt="([^"]*)"/.exec(m[2] ?? "")?.[1] ?? name;
+    if (/^https:\/\//i.test(name)) {
+      out.push({ url: name, alt, from });
+      continue;
+    }
+    const file = attachments.find((x) => x.filename === name && x.content && (!x.mimeType || x.mimeType.startsWith("image/")));
+    if (!file?.content) continue;
+    try {
+      if (onJira(a, new URL(file.content))) out.push({ url: file.content, alt, from });
+    } catch {
+      // No URL: no image.
+    }
+  }
+  return out;
+}
 
 /**
  * The Jira issues a PR resolves, in the order it names them. Keys Jira does not know (or does not
@@ -256,7 +294,7 @@ type JiraIssue = { key?: string; fields?: { summary?: string; description?: unkn
  */
 export async function jiraIssues(a: JiraAccess, pull: Pick<PullRequest, "title" | "body" | "head">, net: JiraNet = {}): Promise<LinkedIssue[]> {
   const refs = jiraRefs(pull, a.url);
-  const answers = await Promise.all(refs.map((id) => call<JiraIssue>(a, `/rest/api/2/issue/${encodeURIComponent(id)}?fields=summary,description`, net)));
+  const answers = await Promise.all(refs.map((id) => call<JiraIssue>(a, `/rest/api/2/issue/${encodeURIComponent(id)}?fields=summary,description,attachment`, net)));
   const found = new Map<string, LinkedIssue>();
   for (const r of answers) {
     // 404: no such issue, or one these credentials may not see; 400: not a valid key in this Jira.
@@ -264,7 +302,9 @@ export async function jiraIssues(a: JiraAccess, pull: Pick<PullRequest, "title" 
     if (r.status !== 200 || !r.json?.key) throw failure(r);
     const { key, fields } = r.json;
     if (found.has(key)) continue;
-    found.set(key, { ref: key, title: fields?.summary ?? "", body: typeof fields?.description === "string" ? fields.description : "", url: `${a.url}/browse/${key}` });
+    const body = typeof fields?.description === "string" ? fields.description : "";
+    const images = jiraImages(a, body, Array.isArray(fields?.attachment) ? fields.attachment : [], key);
+    found.set(key, { ref: key, title: fields?.summary ?? "", body, url: `${a.url}/browse/${key}`, ...(images.length ? { images } : {}) });
   }
   return [...found.values()].slice(0, MAX_ISSUES);
 }

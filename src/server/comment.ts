@@ -1,5 +1,5 @@
 import { sizeFile, sizeOfFile } from "../verify/sizes.ts";
-import { preExisting, type AccessUse, type Check, type Goal, type Judged, type Verdict, type VerdictKind } from "../verify/verdict.ts";
+import { preExisting, type AccessUse, type Check, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
 import { VIEWPORTS, type Viewport } from "../verify/viewports.ts";
 
 export interface CommentInput {
@@ -79,6 +79,38 @@ function issueCell(g: Goal): string {
 /** Whether the PR reaches what each linked issue asks for; always in the open, it is the PR's purpose. */
 function goalTable(goals: Goal[]): string[] {
   return ["| Issue | Goal | Result | What the tester saw |", "|---|---|---|---|", ...goals.map((g) => `| ${issueCell(g)} | ${cell(g.goal, 80)} | ${GOAL[g.result] ?? "❔"} | ${cell(g.observed, 130)} |`)];
+}
+
+/** Where a reference image was: the PR text or an issue. */
+const fromText = (r: Reference) => (!r.from || r.from === "PR" ? "the PR text" : r.from);
+
+/**
+ * Each target image next to the tester's screenshot of the same view in the copy, always in the open:
+ * it shows at a glance whether the PR looks like what was asked for. Images that are no target are
+ * named in one line with the tester's reason.
+ */
+function referenceLines(v: Verdict, c: CommentInput): { lines: string[]; shown: Set<string> } {
+  const refs = v.references ?? [];
+  const lines: string[] = [];
+  const shown = new Set<string>();
+  const targets = refs.filter((r) => r.target);
+  const img = (f: string, alt: string) => `<a href="${esc(c.fileUrl(f))}"><img src="${esc(c.fileUrl(f))}" width="100%" alt="${esc(alt)}"></a>`;
+  if (targets.length) {
+    lines.push("", "<table>", "<tr><th>Target image</th><th>The copy</th></tr>");
+    for (const r of targets) {
+      const shot = (r.proof ?? []).find((f) => IMAGE.test(f) && c.files.includes(f));
+      const has = c.files.includes(r.image);
+      lines.push(
+        `<tr><td width="50%" valign="top">${has ? img(r.image, `Target from ${fromText(r)}`) : esc(r.image)}</td><td width="50%" valign="top">${shot ? img(shot, "The copy") : ""}</td></tr>`,
+        `<tr><td colspan="2">${GOAL[r.result ?? "blocked"] ?? "❔"} · from ${esc(fromText(r))} · ${esc(cell(r.observed || r.why, 200).replace(/\\\|/g, "|"))}</td></tr>`,
+      );
+      if (shot) shown.add(shot);
+    }
+    lines.push("</table>");
+  }
+  const others = refs.filter((r) => !r.target);
+  if (others.length) lines.push("", `🖼️ ${others.length === 1 ? "One image" : `${others.length} images`} in the PR or its issues ${others.length === 1 ? "is" : "are"} no target: ${others.map((r) => `${cell(r.why, 90)} (${fromText(r)})`).join("; ")}.`);
+  return { lines, shown };
 }
 
 /** The state of a flag's checks in one state: passed, failed (the PR's fault), or blocked. */
@@ -177,6 +209,8 @@ export function renderComment(c: CommentInput): string {
   if (c.gate) lines.push("", c.gate);
   for (const p of c.judged?.problems ?? []) if (v) lines.push("", `⚠️ Verdict rejected: ${cell(p, 200)}`);
   if (v?.goals?.length) lines.push("", ...goalTable(v.goals));
+  const compared = v ? referenceLines(v, c) : { lines: [], shown: new Set<string>() };
+  lines.push(...compared.lines);
   const sideBySide = v ? flagShots(v, c) : { lines: [], shown: new Set<string>() };
   if (v?.flags?.length) lines.push("", ...flagLines(v), ...sideBySide.lines);
   if (v) lines.push(...accessLines(c.judged?.access ?? [], c.fork));
@@ -208,7 +242,7 @@ export function renderComment(c: CommentInput): string {
   if (videoCuts.length > 1 && (clip || !(off && on))) lines.push("", `📐 **Each screen size on its own:** ${videoCuts.map((x) => `[${x.size.name}](${c.fileUrl(x.file)})`).join(" · ")}`);
 
   // Screenshots already side by side above are not repeated here.
-  const proofs = [...new Set([...checks.flatMap((x) => x.proof ?? []), ...(v?.goals ?? []).flatMap((g) => g.proof ?? []), ...(v?.proof ?? [])])].filter((f) => IMAGE.test(f) && c.files.includes(f) && !sideBySide.shown.has(f));
+  const proofs = [...new Set([...checks.flatMap((x) => x.proof ?? []), ...(v?.goals ?? []).flatMap((g) => g.proof ?? []), ...(v?.proof ?? [])])].filter((f) => IMAGE.test(f) && c.files.includes(f) && !sideBySide.shown.has(f) && !compared.shown.has(f));
   const caption = (f: string, max = 48) => esc(cell(checks.find((x) => x.proof?.includes(f))?.expect ?? v?.goals?.find((g) => g.proof?.includes(f))?.goal ?? f, max).replace(/\\\|/g, "|"));
   // A screenshot of the mirror shows every size at once: its sizes go next to each other, each as wide as its shape needs.
   const bySize = proofs.filter((f) => sizeCuts(f, c.files).length > 1);

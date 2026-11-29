@@ -8,6 +8,7 @@ import type { Github, LinkedIssue, OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
 import { linearIssues } from "./linear.ts";
+import { type ImageLink, imagesInHtml, imagesInMarkdown } from "./references.ts";
 import type { Judged } from "../verify/verdict.ts";
 
 /**
@@ -38,8 +39,10 @@ export interface Trackers {
  * GitHub issues of this repository, and Linear or Jira issues when the project owner connected them.
  * When GitHub or a tracker does not answer, the tester judges from what it has, as for a PR without
  * issues, and `unread` says so. An issue two trackers both know under the same key counts once.
+ * `images` are the images of the issues' descriptions and the PR text, issues first: one may show the
+ * intended result. GitHub's come from its rendered text, where private uploads are readable.
  */
-export async function prContext(gh: Github, p: Project, pr: number, trackers: Trackers = {}, net: JiraNet = {}): Promise<{ prText: string; issues: LinkedIssue[]; unread: string | null }> {
+export async function prContext(gh: Github, p: Project, pr: number, trackers: Trackers = {}, net: JiraNet = {}): Promise<{ prText: string; issues: LinkedIssue[]; images: ImageLink[]; unread: string | null }> {
   const pull = await gh.pull(p.installation_id, p.repo, pr);
   const unread: string[] = [];
   const from = <T>(name: string, access: T | Error | null | undefined, read: (a: T) => Promise<LinkedIssue[]>): Promise<LinkedIssue[]> =>
@@ -64,7 +67,22 @@ export async function prContext(gh: Github, p: Project, pr: number, trackers: Tr
     seen.add(k);
     return true;
   });
-  return { prText: `# ${pull.title}\n\n${pull.body ?? ""}\n`, issues, unread: unread.join("; ") || null };
+  const github = new Set((lists[0] ?? []).map((i) => i.ref));
+  const html = (n: number, from: string) =>
+    gh.bodyHtml(p.installation_id, p.repo, n).then(
+      (h) => imagesInHtml(h, from),
+      (err: Error) => {
+        unread.push(`Images of ${from === "PR" ? "the PR text" : from} not read: ${err.message.slice(0, 200)}`);
+        return [];
+      },
+    );
+  // Only a text with an image costs a request for its rendered form.
+  const pictured = (text: string) => /<img\b|!\[/i.test(text);
+  const found = await Promise.all([
+    ...issues.map((i) => (github.has(i.ref) ? (pictured(i.body) ? html(Number(i.ref.slice(1)), i.ref) : Promise.resolve([])) : Promise.resolve(i.images ?? imagesInMarkdown(i.body, i.ref)))),
+    pictured(pull.body ?? "") ? html(pr, "PR") : Promise.resolve([]),
+  ]);
+  return { prText: `# ${pull.title}\n\n${pull.body ?? ""}\n`, issues: issues.map(({ images: _, ...i }) => i), images: found.flat(), unread: unread.join("; ") || null };
 }
 
 /** Title and description of each linked issue, for the tester. */

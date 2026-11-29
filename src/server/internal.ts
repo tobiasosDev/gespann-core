@@ -1,11 +1,13 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { join } from "node:path";
 import type { Context, Hono } from "hono";
 import type { Judged } from "../verify/verdict.ts";
 import type { AppDeps, Env } from "./app.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { skipClosedRuns, withPrLock } from "./gate.ts";
 import { awaitChecks, ended, issuesText, pendingCheck, prContext, refusal, report } from "./jobs.ts";
-import type { JiraAccess, JiraNet } from "./jira.ts";
+import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
+import { type ImageNet, saveImages } from "./references.ts";
 import { open } from "./openrouter.ts";
 
 /**
@@ -123,6 +125,26 @@ export function jiraNet(d: AppDeps): JiraNet {
   return { fetchImpl: d.fetch, allowPrivate: d.config.jiraAllowPrivate, lookup: d.lookup };
 }
 
+/** How images of the PR and its issues are read: a tracker's credentials go only to that tracker. */
+function imageNet(d: AppDeps, linear: string | Error | null, jira: JiraAccess | Error | null): ImageNet {
+  const key = typeof linear === "string" ? linear : null;
+  const site = jira && !(jira instanceof Error) ? jira : null;
+  return {
+    fetchImpl: d.fetch,
+    auth: (u) => (key && u.origin === "https://uploads.linear.app" ? { Authorization: key } : site && onJira(site, u) ? { Authorization: jiraAuth(site) } : undefined),
+    privateOk: (u) => !!site && !!d.config.jiraAllowPrivate && onJira(site, u),
+  };
+}
+
+/** A screenshot of this gespann in an earlier comment or PR text is the tester's own proof, never a reference. */
+function isOwnProof(baseUrl: string, u: URL): boolean {
+  try {
+    return u.origin === new URL(baseUrl).origin && u.pathname.startsWith("/proof/");
+  } catch {
+    return false;
+  }
+}
+
 export function mountInternal(app: Hono<Env>, d: AppDeps): void {
   const { db, config } = d;
   const want = Buffer.from(`Bearer ${internalToken(config.sessionSecret)}`);
@@ -221,8 +243,14 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
     try {
-      const { prText, issues, unread } = await prContext(d.github(), found.p, found.run.pr, { linear: linearKeyOf(d, found.p), jira: jiraOf(d, found.p) }, jiraNet(d));
-      return c.json({ prText, issues, issuesMd: issuesText(issues), unread });
+      const linear = linearKeyOf(d, found.p);
+      const jira = jiraOf(d, found.p);
+      const ctx = await prContext(d.github(), found.p, found.run.pr, { linear, jira }, jiraNet(d));
+      const { prText, issues } = ctx;
+      // Saved next to the run's screenshots; the orchestrator hands them to the tester.
+      const saved = await saveImages(join(config.dataDir, "runs", String(found.run.id)), ctx.images, imageNet(d, linear, jira), (u) => isOwnProof(config.baseUrl, u));
+      const unread = [ctx.unread, ...saved.failed.map((f) => `could not read ${f}`)].filter(Boolean).join("; ") || null;
+      return c.json({ prText, issues, issuesMd: issuesText(issues), references: saved.images, unread });
     } catch (err) {
       return upstream(c, err);
     }

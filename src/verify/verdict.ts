@@ -53,12 +53,35 @@ export interface Goal {
   proof?: string[];
 }
 
+/**
+ * An image from the PR text or a linked issue, as the tester judged it. A target shows the intended
+ * result (a mockup, a design, a screenshot of how it should look): the copy has to match it. Any other
+ * image (the current or broken state, the author's own screenshot of the result, a diagram) is not.
+ */
+export interface Reference {
+  /** Its file in the work dir's `references/`, e.g. `reference-1.png`. */
+  image: string;
+  /** Where it was: `PR`, `#12`, `ENG-123`. Added by `finish` from the images the tester was given. */
+  from?: string;
+  target: boolean;
+  /** What the image shows, and why it is or is not the intended result. */
+  why: string;
+  /** For a target: how the copy compares with it. */
+  observed: string;
+  /** For a target only. */
+  result?: GoalResult;
+  /** For a target: the screenshot of the same view in the copy. */
+  proof?: string[];
+}
+
 export interface Verdict {
   verdict: VerdictKind;
   summary: string;
   checks: Check[];
   /** One per issue the PR resolves; absent when it links none. */
   goals?: Goal[];
+  /** One per image in the PR text and the linked issues; absent when they have none. */
+  references?: Reference[];
   /** One per feature flag the PR touches; absent when it touches none. */
   flags?: FlagVerdict[];
   proof: string[];
@@ -100,9 +123,11 @@ const sameRef = (a: string, b: string) => a.trim().toLowerCase() === b.trim().to
  * linked issues the tester was given: each needs a goal, and a missed goal fails the PR. A failed
  * check marked `pre_existing` behaves the same on the base branch: it never fails the PR. `flags` are
  * the feature flags found in the diff: each needs an entry, and a tested flag needs checks with it
- * off and on, with a screenshot in each state the copy could reach.
+ * off and on, with a screenshot in each state the copy could reach. `references` are the images of the
+ * PR text and the issues the tester was given: each needs an entry, and a target the copy does not
+ * match fails the PR like a missed goal.
  */
-export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = []): Judged {
+export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = []): Judged {
   if (raw === null) return { verdict: null, outcome: "FAIL", problems: ["the tester wrote no verdict.json"] };
   let v: Record<string, unknown>;
   try {
@@ -185,33 +210,61 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (n !== 1) problems.push(n ? `issue ${ref} judged ${n} times` : `no goal judged for issue ${ref}`);
   }
   for (const g of goals) if (!issues.some((ref) => sameRef(g.issue, ref))) problems.push(`goal for ${JSON.stringify(g.issue)}, which is no issue this PR resolves`);
+  const refs: Reference[] = [];
+  for (const e of Array.isArray(v.references) ? (v.references as unknown[]) : []) {
+    if (typeof e !== "object" || e === null) {
+      problems.push("a reference entry is not an object");
+      continue;
+    }
+    const r = e as Record<string, unknown>;
+    const target = r.target === true;
+    const result = target ? String(r.result ?? "") : undefined;
+    if (result !== undefined && !GOALS.has(result)) problems.push(`reference result ${JSON.stringify(result)} is not met, missed or blocked`);
+    const proof = Array.isArray(r.proof) ? r.proof.map(String) : undefined;
+    refs.push({ image: String(r.image ?? "").trim(), target, why: String(r.why ?? ""), observed: String(r.observed ?? ""), ...(result ? { result: result as GoalResult } : {}), ...(proof ? { proof } : {}) });
+  }
+  for (const file of references) {
+    const n = refs.filter((r) => r.image === file).length;
+    if (n !== 1) problems.push(n ? `image ${file} judged ${n} times` : `no entry for the image ${file} from the PR or its issues`);
+  }
+  for (const r of refs) {
+    if (!references.includes(r.image)) problems.push(`reference ${JSON.stringify(r.image)}, which is no image the tester was given`);
+    if (!r.why.trim()) problems.push(`image ${r.image} without what it shows`);
+    if (r.target && r.result !== "met" && !r.observed.trim()) problems.push(`image ${r.image} not matched without an observation`);
+    // The run page and PR comment show the target next to the copy: a match needs the picture it was compared with.
+    if (r.target && r.result === "met" && !r.proof?.some((x) => IMAGE.test(x))) problems.push(`image ${r.image} matched without a screenshot to compare`);
+  }
+  const targets = refs.filter((r) => r.target);
   const proof = Array.isArray(v.proof) ? v.proof.map(String) : [];
-  const missed = goals.some((g) => g.result === "missed");
-  const blockedGoal = goals.some((g) => g.result === "blocked");
+  const missed = goals.some((g) => g.result === "missed") || targets.some((r) => r.result === "missed");
+  const blockedGoal = goals.some((g) => g.result === "blocked") || targets.some((r) => r.result === "blocked");
   // A FAIL whose only failures are already on the base branch is what the other checks make it; the verdict keeps what the tester wrote.
   let kind = written;
   if (written === "FAIL" && !missed && !checks.some(failed) && checks.some(preExisting)) kind = checks.some((c) => c.result === "blocked") || blockedGoal ? "BLOCKED" : "PASS";
-  const verdict: Verdict = { verdict: written as VerdictKind, summary: String(v.summary ?? ""), checks, ...(goals.length ? { goals } : {}), ...(flagged.length ? { flags: flagged } : {}), proof };
+  const verdict: Verdict = { verdict: written as VerdictKind, summary: String(v.summary ?? ""), checks, ...(goals.length ? { goals } : {}), ...(refs.length ? { references: refs } : {}), ...(flagged.length ? { flags: flagged } : {}), proof };
 
   if (kind === "PASS") {
     if (!checks.length) problems.push("PASS without checks");
     if (checks.some((c) => c.result !== "pass" && !preExisting(c))) problems.push("PASS with a check that did not pass");
     if (goals.some((g) => g.result !== "met")) problems.push("PASS with an issue goal that was not met");
+    if (targets.some((r) => r.result !== "met")) problems.push("PASS with a target image the copy does not match");
     if (!proof.some((f) => IMAGE.test(f))) problems.push("PASS without a screenshot in proof");
   } else if (kind === "BLOCKED") {
     if (!checks.some((c) => c.result === "blocked") && !blockedGoal) problems.push("BLOCKED without a blocked check");
     if (checks.some(failed)) problems.push("BLOCKED with a failed check");
-    if (missed) problems.push("BLOCKED with a missed issue goal");
+    if (goals.some((g) => g.result === "missed")) problems.push("BLOCKED with a missed issue goal");
+    if (targets.some((r) => r.result === "missed")) problems.push("BLOCKED with a target image the copy does not match");
     if (checks.some((c) => c.result === "blocked" && !c.observed.trim())) problems.push("blocked check without an observation");
   } else if (kind === "FAIL") {
     if (!checks.some(failed) && !missed) problems.push("FAIL without a failed check");
-  } else if (kind === "SKIP" && issues.length) {
-    // An issue asks for a change; "nothing observable changed" cannot meet it.
-    if (!goals.length || goals.some((g) => g.result !== "met")) problems.push("SKIP although the PR resolves an issue whose goal was not met");
+  } else if (kind === "SKIP") {
+    // An issue asks for a change; "nothing observable changed" cannot meet it, nor a picture of the result.
+    if (issues.length && (!goals.length || goals.some((g) => g.result !== "met"))) problems.push("SKIP although the PR resolves an issue whose goal was not met");
+    if (targets.some((r) => r.result !== "met")) problems.push("SKIP although a target image was not matched");
   }
   if (goals.some((g) => !g.goal.trim())) problems.push("goal without the issue's goal");
   if (goals.some((g) => g.result !== "met" && !g.observed.trim())) problems.push("goal without an observation");
-  const all = [...proof, ...checks.flatMap((c) => c.proof ?? []), ...goals.flatMap((g) => g.proof ?? [])];
+  const all = [...proof, ...checks.flatMap((c) => c.proof ?? []), ...goals.flatMap((g) => g.proof ?? []), ...refs.flatMap((r) => r.proof ?? [])];
   const missing = [...new Set(all.filter((f) => f.includes("/") || f.startsWith(".") || !proofExists(f)))];
   if (missing.length) problems.push(`proof files missing: ${missing.join(", ")}`);
   return { verdict, outcome: problems.length ? "FAIL" : (kind as VerdictKind), problems };
