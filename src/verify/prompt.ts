@@ -70,17 +70,19 @@ function flagRules(t: TesterInput, site: string): string[] {
     "Feature flags the PR touches:",
     ...(found.length
       ? [
-          `gespann found these in the diff (also in ${t.work}/${FLAG_CHANGES}). Confirm each from the code: is it a feature flag that switches behaviour a user can see?`,
+          `gespann found these in the diff (also in ${t.work}/${FLAG_CHANGES}). Confirm each from the code: is it a feature flag that switches behaviour a user can see, or an operator setting (below)?`,
           ...found.map((c) => `- ${c.key}: ${c.kind === "added" ? "on new lines" : c.kind === "removed" ? "only on deleted lines" : "on new and deleted lines"}, in ${c.files.join(", ")}`),
           "A flag you find in the diff yourself that is missing here counts the same.",
         ]
-      : ["gespann found none in the diff. If you find one in the diff anyway (a flag SDK call, a flag in the app's flag list, an environment flag), it counts as below."]),
+      : ["gespann found none in the diff. If you find a feature flag in the diff anyway (a flag SDK call, a flag in the app's flag list, an environment variable that rolls a feature out), it counts as below."]),
+    "A feature flag rolls a feature out to the app's users: the team ships it off and switches it on later, for everyone or for some. With it off, the app behaves as before the PR; the change is what switching it on brings.",
+    'An operator setting is no feature flag, even when it is an environment variable: a value only whoever runs an installation sets in its environment or config, such as an opt-in for something risky (`ALLOW_SIGNUPS=1`), a provider, a limit or an address. Its default is the behaviour the PR intends, often a new safe default, so with it unset the app may well differ from the base: that difference is the change under test, never a failed check. Test an operator setting like any other change: the default as the diff and the PR text intend it, and the opted-in state too when the recipe sets it or you can set it on the copy. A state you cannot reach gets no check; say so in the summary. Its checks carry no "flag" and no "state". Tell the two apart by who sets it, not by its name: a PR text or comment calling it an operator or admin setting settles it.',
     "Test each confirmed flag on this copy twice, off first. With several flags, test all of them off first, then switch them on and test all of them on:",
     `- Off, before you switch it on for the first time, so nothing the new feature writes exists yet: the app must behave exactly as on ${t.base}. Check the screens and flows the flag guards against the base code (\`git show ${t.base}:<file>\`): the old behaviour, nothing of the new feature visible, no new errors. Anything a user can notice is a failed check: with the flag off the PR must not affect any user.`,
     "- On: the change works as the diff intends, plus the neighbouring flow it could break.",
     `Switch the flag ${ways.length ? ways.join(", or ") : "the way the app does it (its admin page, its flag settings)"}. When you cannot switch it on the copy, the checks of the state you cannot reach are blocked, with \`fix\` saying what the copy needs, e.g. "a flags.switch command in the recipe that switches <key> on the copy".`,
     `Run the checks of one state one after the other, and mark them "state" in ${t.work}/progress.json too: each state gets a short video of its own, and the run page and the PR comment show off and on side by side. Every state you can reach gets at least one screenshot in the proof of its checks, at best of the same screen in both states (e.g. \`cart-off.png\` and \`cart-on.png\`), so a reviewer compares the two pictures; off and on are always two files, even when they look alike.`,
-    'Each of these checks carries "flag" (the key) and "state" ("off" or "on"), and its expect starts with the flag and state, e.g. "[<key> off] ...". A flag that is no feature flag, never reaches a user, or that the PR removes gets "tested": false and "why"; test what the PR leaves instead like any other change.',
+    'Each of these checks carries "flag" (the key) and "state" ("off" or "on"), and its expect starts with the flag and state, e.g. "[<key> off] ...". A flag gespann listed that is no feature flag (an operator setting, for instance), never reaches a user, or that the PR removes gets "tested": false and "why"; test what the PR leaves instead like any other change. An operator setting gespann did not list gets no entry in "flags".',
     "",
   ];
   return lines;

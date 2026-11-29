@@ -89,12 +89,16 @@ Then a run executes the recipe in this order. Steps marked *always* run even whe
 
 Before the tester starts, gespann reads the PR's diff for feature flags it adds, changes or removes: calls of the usual flag SDKs (PostHog, LaunchDarkly, Unleash, GrowthBook, Statsig, OpenFeature, Flipper, waffle) and of the common home-made helpers (`isFeatureEnabled("x")`), environment flags (`FEATURE_X`, `X_ENABLED`) and keys in a flag registry file. Tests and docs do not count. A key and its environment variable (`new-checkout`, `NEW_CHECKOUT_ENABLED`) are one flag. The list goes to the tester and to `$GESPANN_WORK/flag-changes.json`.
 
-The tester confirms each one from the code and tests a real flag on the same copy twice, off first:
+The tester confirms each one from the code, and also counts a feature flag it finds in the diff itself. A feature flag rolls a feature out to the app's users: the team ships it off and switches it on later.
+
+An operator setting is no feature flag, even as an environment variable: a value only whoever runs an installation sets, such as an opt-in for something risky (`ALLOW_SIGNUPS=1`), a provider, a limit or an address. Its default is the behaviour the PR intends, often a new safe default, so with it unset the app may differ from the base on purpose. The tester tests it like any other change: the default as the diff and the PR text intend it, and the opted-in state when the recipe sets it or the tester can set it on the copy. A state it cannot reach is mentioned in the summary, not blocked. What tells the two apart is who sets the value, not its name; saying in the PR text that a variable is an operator setting settles it.
+
+The tester tests a real feature flag on the same copy twice, off first:
 
 1. **Off**, before it is ever switched on, so nothing the new feature writes exists yet: the app behaves exactly as on the base branch. Anything a user can notice is a failed check: with the flag off, the PR must not affect any user.
 2. **On**: the change works.
 
-It switches the flag with `flags.switch` (it calls `gespann verify flag <key> on|off --work <work dir>`, which runs the command in the recipe's environment), on the `flags.admin` page, or the way the app does it. When it cannot, the checks of that state are blocked and gespann's repair adds a `switch` command to the recipe. `verdict.json` then holds one `flags` entry per flag (`{"flag","tested":true,"how"}`, or `{"flag","tested":false,"why"}` for a flag that is none, never reaches a user or is removed), and those checks carry `"flag"` and `"state"`. A found flag without an entry, or a tested one without a check off and on, rejects the verdict.
+It switches the flag with `flags.switch` (it calls `gespann verify flag <key> on|off --work <work dir>`, which runs the command in the recipe's environment), on the `flags.admin` page, or the way the app does it. When it cannot, the checks of that state are blocked and gespann's repair adds a `switch` command to the recipe. `verdict.json` then holds one `flags` entry per flag (`{"flag","tested":true,"how"}`, or `{"flag","tested":false,"why"}` for a found flag that is none (an operator setting, for instance), never reaches a user or is removed), and those checks carry `"flag"` and `"state"`. A found flag without an entry, or a tested one without a check off and on, rejects the verdict.
 
 ## Commands
 

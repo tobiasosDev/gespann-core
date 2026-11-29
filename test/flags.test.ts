@@ -243,3 +243,41 @@ test("the comment puts the screenshots and videos of both flag states side by si
   const noClip = renderComment({ outcome: j.outcome, judged: j, files: files.filter((f) => f !== "change.mp4"), fileUrl: (f) => f, runUrl: "u", head: "abcdef123", baseRef: "main" });
   assert.match(noClip, /🎬 \*\*Watch the change\*\* with the flag \[off\]\(change-flag-off.mp4\) and \[on\]\(change-flag-on.mp4\) · \[whole test\]\(recording.mp4\)/);
 });
+
+// Cut from a PR that refuses forks on a shared sandbox host unless the operator opts in: no feature flag.
+const ADDS_AN_OPERATOR_SETTING = `diff --git a/src/config.rs b/src/config.rs
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -10,0 +11 @@
++            ssh_allow_forks: matches!(get("SSH_ALLOW_FORKS").trim(), "1" | "true"),
+diff --git a/src/server/app.ts b/src/server/app.ts
+--- a/src/server/app.ts
++++ b/src/server/app.ts
+@@ -20,0 +21 @@
++  if (!process.env.ALLOW_SIGNUPS) return refuse("this instance does not take sign-ups");
+`;
+
+test("an operator setting is no flag candidate, and the tester tests its default as the change, not as before the PR", () => {
+  assert.deepEqual(flagChanges(ADDS_AN_OPERATOR_SETTING), []);
+  const p = testerPrompt({ ...input, flags: [] });
+  assert.match(p, /gespann found none in the diff\. If you find a feature flag in the diff anyway/);
+  assert.doesNotMatch(p, /an environment flag\), it counts/);
+  assert.match(p, /An operator setting is no feature flag, even when it is an environment variable/);
+  assert.match(p, /with it unset the app may well differ from the base: that difference is the change under test, never a failed check/);
+  assert.match(p, /A state you cannot reach gets no check; say so in the summary\. Its checks carry no "flag" and no "state"\./);
+  assert.match(p, /Tell the two apart by who sets it, not by its name/);
+  assert.match(p, /An operator setting gespann did not list gets no entry in "flags"\./);
+  // A candidate gespann listed may still turn out to be one.
+  assert.match(testerPrompt({ ...input, flags: flagChanges(ADDS_A_FLAG) }), /is it a feature flag that switches behaviour a user can see, or an operator setting \(below\)\?/);
+});
+
+test("a PR with an operator setting passes when its default works as intended, without flag checks", () => {
+  const changed = { expect: "A fork PR on the shared host ends neutral with the reason", observed: "neutral check names the reason", result: "pass", proof: ["fork.png"] };
+  const unlisted = judge(JSON.stringify({ verdict: "PASS", summary: "The opt-in could not be set on the copy.", checks: [changed], proof: ["fork.png"] }), () => true, [], []);
+  assert.deepEqual(unlisted.problems, []);
+  assert.equal(unlisted.outcome, "PASS");
+  // Listed by gespann but judged an operator setting.
+  const listed = judged("PASS", [changed], [{ flag: "new-cart", tested: false, why: "an operator setting, not a feature flag" }]);
+  assert.deepEqual(listed.problems, []);
+  assert.equal(listed.outcome, "PASS");
+});
