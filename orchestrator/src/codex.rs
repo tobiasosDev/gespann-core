@@ -156,11 +156,22 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
+    with_agent_for(ctx, j, key, owner_id, sb, sandbox_id, agent, DEFAULT_STEP_MS, f).await
+}
+
+/// `with_agent` for a step whose time limit is `step_ms`: in a fork run the access-only sign-in has to
+/// outlast it (`fork_ready`, `grok_fork_ready`), or is refreshed first, or the step does not start.
+#[allow(clippy::too_many_arguments)]
+pub async fn with_agent_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, step_ms: i64, f: F) -> Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
     if agent.auth {
-        return crate::agent_auth::with_grok_auth(ctx, j, key, owner_id, sb, sandbox_id, f).await;
+        return crate::agent_auth::with_grok_auth(ctx, j, key, owner_id, sb, sandbox_id, step_ms, f).await;
     }
     match agent.provider.key_file() {
-        None => with_codex(ctx, j, key, owner_id, sb, sandbox_id, f).await,
+        None => with_codex_for(ctx, j, key, owner_id, sb, sandbox_id, step_ms, f).await,
         Some(key_file) => with_key(ctx, j, key, owner_id, sb, sandbox_id, agent, key_file, f).await,
     }
 }
@@ -303,12 +314,13 @@ fn keep_logged(ctx: &Ctx, owner_id: i64, auth: &str) -> bool {
 
 /// A fork run's sandbox gets an access-only copy of the sign-in (`access_only`): no refresh token, so
 /// the PR's code can neither keep a durable credential nor spend the owner's one-time refresh token.
-/// That copy has to last the whole run, outside of which only it is refreshed. Codex refreshes a sign-in
+/// That copy has to last the step, outside of which only it is refreshed. Codex refreshes a sign-in
 /// after 8 days (it could not without a refresh token); a day of margin covers the longest run.
 pub const FORK_REFRESH_AFTER_MS: i64 = 7 * 86_400_000;
-/// ... and its access token has to stay valid this long from the start of a fork run's Codex step: the
-/// longest step (a tester, a repair: an hour or so each) plus a wide margin.
-pub const FORK_ACCESS_VALID_MS: i64 = 12 * 3_600_000;
+/// The access token has to stay valid for the step's own time limit plus this, from the step's start.
+pub const FORK_MARGIN_MS: i64 = 2 * 3_600_000;
+/// The time limit of an agent step that does not name one (the setup's, the longest of them).
+pub const DEFAULT_STEP_MS: i64 = 2 * 3_600_000;
 
 const JWT: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::URL_SAFE, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
 
@@ -320,19 +332,34 @@ pub fn access_expires_at(auth: &str) -> Option<i64> {
     claims.get("exp")?.as_i64().map(|s| s * 1000)
 }
 
-/// The sign-in may go into a fork run's sandbox as it is: refreshed recently enough that Codex does not
-/// try to refresh, with an access token that lasts the run.
-pub fn fork_ready(auth: &str, now_ms: i64) -> bool {
-    now_ms - refreshed_at(auth) <= FORK_REFRESH_AFTER_MS && access_expires_at(auth).is_some_and(|exp| exp - now_ms >= FORK_ACCESS_VALID_MS)
+/// The sign-in may go into a fork run's sandbox for a step of up to `step_ms`: refreshed recently enough
+/// that Codex does not try to refresh, with an access token that outlasts the step by `FORK_MARGIN_MS`.
+pub fn fork_ready(auth: &str, now_ms: i64, step_ms: i64) -> bool {
+    now_ms - refreshed_at(auth) <= FORK_REFRESH_AFTER_MS && access_expires_at(auth).is_some_and(|exp| exp - now_ms >= step_ms + FORK_MARGIN_MS)
 }
 
-/// The copy of a sign-in a fork run's sandbox gets: everything but the refresh token. Codex runs on it
-/// as long as its access token is valid and never needs to refresh.
+/// The copy of a sign-in a fork run's sandbox gets, built from an allowlist: `auth_mode`,
+/// `tokens.{id_token, access_token, account_id}`, `last_refresh`, and `OPENAI_API_KEY` null. Nothing
+/// else of the stored file reaches the sandbox: no refresh token, no API key, no field added later.
 pub fn access_only(auth: &str) -> Result<String> {
-    let mut v: serde_json::Value = serde_json::from_str(auth)?;
-    let tokens = v.get_mut("tokens").and_then(|t| t.as_object_mut()).ok_or_else(|| anyhow!("the stored sign-in has no tokens"))?;
-    tokens.remove("refresh_token");
-    Ok(v.to_string())
+    let v: serde_json::Value = serde_json::from_str(auth)?;
+    let tokens = v.get("tokens").and_then(|t| t.as_object()).ok_or_else(|| anyhow!("the stored sign-in has no tokens"))?;
+    let mut kept = serde_json::Map::new();
+    for f in ["id_token", "access_token", "account_id"] {
+        if let Some(t) = tokens.get(f) {
+            kept.insert(f.into(), t.clone());
+        }
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(mode) = v.get("auth_mode") {
+        out.insert("auth_mode".into(), mode.clone());
+    }
+    out.insert("OPENAI_API_KEY".into(), serde_json::Value::Null);
+    out.insert("tokens".into(), serde_json::Value::Object(kept));
+    if let Some(at) = v.get("last_refresh") {
+        out.insert("last_refresh".into(), at.clone());
+    }
+    Ok(serde_json::Value::Object(out).to_string())
 }
 
 /// Codex refreshes a sign-in whose `last_refresh` is old enough; this copy says it is.
@@ -343,34 +370,43 @@ fn backdated(auth: &str) -> Result<String> {
     Ok(v.to_string())
 }
 
-/// Deletes refresh sandboxes whose delete failed before (`doomed_sandboxes`), with the provider that
-/// made them; one that still cannot be deleted stays listed for the next try, also across restarts.
+/// How long a refresh sandbox is its refresh's alone (`doomed_sandboxes.lease_until`): the refresh's
+/// `codex exec` limit (5 minutes) with room to spare. Before that, the sweep leaves it alone, so it does
+/// not delete a sandbox whose rotated sign-in is not stored yet.
+pub const REFRESH_LEASE_MS: i64 = 15 * 60_000;
+
+/// Deletes refresh sandboxes whose delete failed before (`doomed_sandboxes`), whose refresh has ended or
+/// whose lease ran out, with the provider that made them (matched by `Provider::key`). One whose provider
+/// is gone or still fails stays listed for the next try, also across restarts.
 pub async fn sweep_doomed(ctx: &Ctx) {
-    let Ok(doomed) = ctx.db.doomed_sandboxes() else { return };
-    for (kind, id) in doomed {
-        let Some(p) = ctx.pool.providers().iter().find(|p| p.sb.kind() == kind) else { continue };
+    let Ok(doomed) = ctx.db.doomed_sandboxes(&crate::db::now()) else { return };
+    for (provider, id) in doomed {
+        let Some(p) = ctx.pool.providers().iter().find(|p| p.key() == provider) else { continue };
         match p.sb.remove(&id).await {
             Ok(()) => {
-                let _ = ctx.db.undoom_sandbox(&kind, &id);
+                let _ = ctx.db.undoom_sandbox(&provider, &id);
             }
             Err(e) => crate::log("warn", &format!("could not delete the refresh sandbox {id} yet: {e:#}")),
         }
     }
 }
 
-/// Before a fork run's Codex step: refreshes the owner's sign-in unless it is `fork_ready`, in a fresh
-/// sandbox that never sees PR code (like the sign-in sandbox). There Codex runs one tiny prompt on a
-/// full copy marked as due, its refreshed sign-in is kept, and the sandbox is deleted; it is listed
-/// until the delete worked (`sweep_doomed`). An error means the fork run must not start Codex.
-pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes) -> Result<()> {
+/// Before a fork run's Codex step of up to `step_ms`: refreshes the owner's sign-in unless it is
+/// `fork_ready`, in a fresh sandbox that never sees PR code (like the sign-in sandbox). There Codex runs
+/// one tiny prompt on a full copy marked as due, its refreshed sign-in is kept, and the sandbox is
+/// deleted; it is listed until the delete worked (`sweep_doomed`). An error means the fork run must not
+/// start Codex.
+pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, step_ms: i64) -> Result<()> {
     let current = || -> Result<String> {
         let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;
         open(&ctx.cfg.session_secret, &sealed)
     };
-    let fresh = |auth: &str| fork_ready(auth, now_ms());
+    let fresh = |auth: &str| fork_ready(auth, now_ms(), step_ms);
     if fresh(&current()?) {
         return Ok(());
     }
+    // The provider as the sweep finds it again: a sandbox it cannot attribute is not made.
+    let provider = ctx.pool.key_of(sb).ok_or_else(|| anyhow!("the sandbox provider of this job is not one of the instance's"))?;
     // One refresh per owner at a time, also against branch runs that refresh in their own sandboxes.
     let _guard = ctx.locks.lock("codex-refresh", owner_id).await;
     let before = current()?;
@@ -378,8 +414,9 @@ pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes) -
         return Ok(());
     }
     let id = sb.create(CreateOpts { name: format!("gespann-refresh-{owner_id}"), purpose: Purpose::Login, labels: vec![("gespann_login".into(), owner_id.to_string())], ttl_seconds: Some(900) }).await?;
-    // Listed before anything secret goes in: forgotten only once it is deleted.
-    ctx.db.doom_sandbox(sb.kind(), &id)?;
+    // Listed before anything secret goes in, leased to this refresh: forgotten only once it is deleted.
+    let lease = chrono::DateTime::from_timestamp_millis(now_ms() + REFRESH_LEASE_MS).unwrap_or_default().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    ctx.db.doom_sandbox(&provider, &id, &format!("codex refresh of user {owner_id}"), &lease)?;
     let refreshed = async {
         sb.ensure_running(&id).await?;
         let file = auth_file(sb, &id);
@@ -395,26 +432,39 @@ pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes) -
             bail!("the refreshed sign-in could not be stored");
         }
         if !fresh(&current()?) {
-            bail!("its access token does not last the {} hours a fork run needs, or its expiry cannot be read", FORK_ACCESS_VALID_MS / 3_600_000);
+            bail!("its access token does not last this step ({} hours with margin), or its expiry cannot be read", (step_ms + FORK_MARGIN_MS) / 3_600_000);
         }
         Ok(())
     }
     .await;
+    // The refresh is over: from here the sweep may delete the sandbox if this delete fails.
+    let _ = ctx.db.end_doom_lease(&provider, &id);
     match sb.remove(&id).await {
         Ok(()) => {
-            let _ = ctx.db.undoom_sandbox(sb.kind(), &id);
+            let _ = ctx.db.undoom_sandbox(&provider, &id);
         }
         Err(e) => crate::log("warn", &format!("could not delete the refresh sandbox {id} yet; it is tried again: {e:#}")),
     }
     refreshed.map_err(|e: anyhow::Error| anyhow!("the Codex sign-in is due for a refresh, which gespann does outside a fork PR's sandbox, and that failed: {e:#}. Run the test again, or sign in to Codex again in Settings."))
 }
 
+/// `with_codex_for` for a step of the default length.
+pub async fn with_codex<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, f: F) -> Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    with_codex_for(ctx, j, key, owner_id, sb, sandbox_id, DEFAULT_STEP_MS, f).await
+}
+
 /// `withCodex`: the owner's sign-in in the sandbox while `f` runs, refreshed copies shared at once.
 /// Under the journal key `key`: on a takeover the sign-in is not written again (Codex may have
 /// refreshed the copy in the sandbox meanwhile), only watched and read back. In a fork run
 /// (`j.fork`) the sandbox gets an access-only copy (`access_only`), refreshed beforehand unless it
-/// lasts the run (`refresh_before_fork`), and nothing is read back: the file is deleted, never kept.
-pub async fn with_codex<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, f: F) -> Result<T>
+/// outlasts the step's limit `step_ms` (`refresh_before_fork`), and nothing is read back: the file is
+/// deleted, never kept.
+#[allow(clippy::too_many_arguments)]
+pub async fn with_codex_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, step_ms: i64, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -427,7 +477,7 @@ where
     }
     // Before the sign-in is written once: a takeover attaches to the Codex step already running.
     if j.fork && !j.step_done(&format!("{key}.auth"))? {
-        refresh_before_fork(ctx, owner_id, sb).await?;
+        refresh_before_fork(ctx, owner_id, sb, step_ms).await?;
     }
     let current = || -> Result<String> {
         let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;

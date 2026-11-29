@@ -16,7 +16,7 @@ use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, git, js_c
 use super::repair::repair;
 use super::setup::{setup, Finished};
 use super::{cut, never, tail, Cx};
-use crate::codex::with_agent;
+use crate::codex::with_agent_for;
 use crate::db::{now, opt_text, text, Db, Project, Run};
 use crate::journal::Long;
 use crate::sandbox::scripts::{clip_recording_script, crop_sizes_script, finish_recording_script, q};
@@ -727,7 +727,8 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let agent = agent_for(cx, p).await?;
     let command = agent_exec(b, &format!("{dir}/work/prompt.txt"), &format!("{dir}/work/last.txt"), &format!("{dir}/work/codex.jsonl"), &agent, "medium");
     let tester_key = k("tester");
-    let tester = with_agent(cx.ctx, &cx.jr, &k("signin"), p.owner_id, cx.sb(), &b.id, &agent, || {
+    // The tester's limit grows with the screen sizes: in a fork run its access-only sign-in has to outlast it.
+    let tester = with_agent_for(cx.ctx, &cx.jr, &k("signin"), p.owner_id, cx.sb(), &b.id, &agent, (minutes * 60_000.0).ceil() as i64, || {
         cx.jr.long(sb, &b.id, &tester_key, &command, Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: Some(&tick) })
     })
     .await;

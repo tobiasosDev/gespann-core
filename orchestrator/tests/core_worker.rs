@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use core_fake::Fake;
 use gespann_orchestrator::agent_auth::keep_grok;
-use gespann_orchestrator::codex::{give_back, open, seal, with_agent, with_codex, Agent, Provider};
+use gespann_orchestrator::codex::{give_back, open, seal, with_agent, with_codex, with_codex_for, Agent, Provider};
 use gespann_orchestrator::config::Config;
 use gespann_orchestrator::db::{now, text, Db};
 use gespann_orchestrator::journal::Journal;
@@ -387,7 +387,7 @@ async fn a_codex_sign_in_that_would_not_last_the_fork_run_is_refreshed_outside_i
     let (execs, ids) = (sb.execs.lock().unwrap().clone(), sb.exec_ids.lock().unwrap().clone());
     let codex_at = execs.iter().position(|e| e.contains("codex exec")).unwrap();
     assert_eq!(ids[codex_at], refresh_box, "Codex refreshed in its own sandbox, not in the fork run's");
-    assert!(c.db.doomed_sandboxes().unwrap().is_empty());
+    assert!(c.db.doomed_sandboxes("9999").unwrap().is_empty());
 
     // Codex does not refresh: the fork run fails with the reason and never starts Codex.
     let old = codex_auth(now - chrono::Duration::hours(180), now + chrono::Duration::days(3), "r0");
@@ -401,36 +401,130 @@ async fn a_codex_sign_in_that_would_not_last_the_fork_run_is_refreshed_outside_i
     let err = with_codex(&c, &Journal::new(c.db.clone(), 11).with_fork(true), "a1.tester", u, sb.as_ref(), "box", never).await.unwrap_err();
     assert!(err.to_string().contains("the Codex sign-in is due for a refresh, which gespann does outside a fork PR's sandbox, and that failed: Codex did not refresh it"), "{err}");
     assert_eq!(open(SECRET, &c.db.codex_auth(u).unwrap().unwrap()).unwrap(), old);
-    // The refresh gives an access token that does not last 12 hours: the run does not start either.
+    // The refresh gives an access token that does not outlast the step (2 h default + 2 h margin): the run does not start either.
     sb.exec_writes.lock().unwrap().insert("codex exec --json --skip-git-repo-check".into(), (file.into(), codex_auth(now, now + chrono::Duration::hours(3), "r2")));
     let err = with_codex(&c, &Journal::new(c.db.clone(), 12).with_fork(true), "a1.tester", u, sb.as_ref(), "box", never).await.unwrap_err();
-    assert!(err.to_string().contains("its access token does not last the 12 hours a fork run needs"), "{err}");
+    assert!(err.to_string().contains("its access token does not last this step (4 hours with margin)"), "{err}");
 }
 
 #[tokio::test]
-async fn a_refresh_sandbox_whose_delete_fails_stays_listed_and_is_deleted_later() {
+async fn a_fork_steps_sign_in_has_to_outlast_that_steps_own_limit() {
     let sb = Arc::new(Fake::default());
     let c = ctx(sb.clone(), "http://127.0.0.1:1", None);
     let (u, _) = user(&c.db);
     let now = chrono::Utc::now();
+    let stored = codex_auth(now, now + chrono::Duration::days(3), "r0");
+    c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &stored)))]).unwrap();
+    let file = "/home/user/.codex/auth.json";
+    let refreshed = codex_auth(now + chrono::Duration::seconds(1), now + chrono::Duration::days(10), "r1");
+    sb.exec_writes.lock().unwrap().insert("codex exec --json --skip-git-repo-check".into(), (file.into(), refreshed.clone()));
+    let hours = |h: i64| h * 3_600_000;
+    // A tester of 20 hours (many screen sizes): 3 days of access token are enough, no refresh.
+    with_codex_for(&c, &Journal::new(c.db.clone(), 9).with_fork(true), "a1.tester", u, sb.as_ref(), "box", hours(20), || async { Ok(()) }).await.unwrap();
+    assert!(sb.removed.lock().unwrap().is_empty());
+    assert_eq!(open(SECRET, &c.db.codex_auth(u).unwrap().unwrap()).unwrap(), stored);
+    // One of 80 hours would outlive those 3 days: refreshed first, and the run gets the fresh copy.
+    with_codex_for(&c, &Journal::new(c.db.clone(), 10).with_fork(true), "a1.tester", u, sb.as_ref(), "box", hours(80), || async {
+        assert_eq!(sb.file(file).unwrap(), gespann_orchestrator::codex::access_only(&refreshed).unwrap());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(sb.removed.lock().unwrap().len(), 1, "a refresh sandbox was used");
+    // Longer than even a fresh token lasts: the step does not start.
+    sb.exec_writes.lock().unwrap().insert("codex exec --json --skip-git-repo-check".into(), (file.into(), codex_auth(now + chrono::Duration::seconds(2), now + chrono::Duration::days(10), "r2")));
+    let err = with_codex_for(&c, &Journal::new(c.db.clone(), 11).with_fork(true), "a1.tester", u, sb.as_ref(), "box", hours(400), || async { Ok(()) }).await.unwrap_err();
+    assert!(err.to_string().contains("does not last this step (402 hours with margin)"), "{err}");
+    // Grok: a step that needs more than the token can give does not start either.
+    assert_eq!(gespann_orchestrator::agent_auth::grok_refresh_within(true, hours(4)), hours(6), "4 h step + 2 h margin");
+}
+
+#[tokio::test]
+async fn nothing_outside_the_allowlist_of_a_sign_in_reaches_a_fork_sandbox() {
+    let sb = Arc::new(Fake::default());
+    let c = ctx(sb.clone(), "http://127.0.0.1:1", None);
+    let (u, _) = user(&c.db);
+    let now = chrono::Utc::now();
+    // A sign-in that also carries an API key, an unknown field and an unknown token.
+    let stored = serde_json::json!({ "auth_mode": "chatgpt", "OPENAI_API_KEY": "sk-proj-durable-secret", "x_future": "secret-1", "tokens": { "id_token": "i", "access_token": jwt_exp(now + chrono::Duration::days(3)), "refresh_token": "r-secret", "account_id": "acc", "x_token": "secret-2" }, "last_refresh": now.to_rfc3339() }).to_string();
+    c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &stored)))]).unwrap();
+    let file = "/home/user/.codex/auth.json";
+    with_codex(&c, &Journal::new(c.db.clone(), 9).with_fork(true), "a1.tester", u, sb.as_ref(), "box", || async {
+        let inside: serde_json::Value = serde_json::from_str(&sb.file(file).unwrap()).unwrap();
+        let mut keys: Vec<&String> = inside.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["OPENAI_API_KEY", "auth_mode", "last_refresh", "tokens"]);
+        assert!(inside["OPENAI_API_KEY"].is_null());
+        let mut tokens: Vec<&String> = inside["tokens"].as_object().unwrap().keys().collect();
+        tokens.sort();
+        assert_eq!(tokens, ["access_token", "account_id", "id_token"]);
+        let text = sb.file(file).unwrap();
+        for secret in ["sk-proj-durable-secret", "secret-1", "secret-2", "r-secret"] {
+            assert!(!text.contains(secret), "{secret} reached the sandbox: {text}");
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    // Grok: only the selected account's entry, only its access-token fields.
+    let at = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339();
+    let ms = now.timestamp_millis();
+    let grok = serde_json::json!({
+        "https://auth.x.ai::c": { "key": "access-1", "create_time": at(ms), "expires_at": at(ms + 5 * 3_600_000 + 60_000), "refresh_token": "r-grok-secret", "email": "t@example.com", "user_id": "u-1", "oidc_client_id": "c", "x_extra": "secret-3" },
+        "https://auth.x.ai::other": { "key": "access-other-secret", "refresh_token": "r-other-secret", "user_id": "u-2" },
+        "settings": { "token": "secret-4" }
+    })
+    .to_string();
+    let copy = gespann_orchestrator::agent_auth::grok_access_only(&grok).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&copy).unwrap();
+    assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["https://auth.x.ai::c"]);
+    let mut fields: Vec<&String> = v["https://auth.x.ai::c"].as_object().unwrap().keys().collect();
+    fields.sort();
+    assert_eq!(fields, ["create_time", "expires_at", "key"]);
+    for secret in ["r-grok-secret", "access-other-secret", "r-other-secret", "secret-3", "secret-4"] {
+        assert!(!copy.contains(secret), "{secret} reached the sandbox: {copy}");
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_sandbox_is_deleted_only_after_its_lease_with_the_provider_that_made_it() {
+    let sb = Arc::new(Fake::default());
+    let c = ctx(sb.clone(), "http://127.0.0.1:1", None);
+    let (u, _) = user(&c.db);
+    let now = chrono::Utc::now();
+    let all = "9999-01-01T00:00:00.000Z";
     c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &codex_auth(now - chrono::Duration::hours(180), now + chrono::Duration::days(3), "r0"))))]).unwrap();
     sb.exec_writes.lock().unwrap().insert("codex exec --json --skip-git-repo-check".into(), ("/home/user/.codex/auth.json".into(), codex_auth(now, now + chrono::Duration::days(10), "r1")));
     sb.fail_remove.store(true, Ordering::SeqCst);
-    gespann_orchestrator::codex::refresh_before_fork(&c, u, sb.as_ref()).await.unwrap();
+    gespann_orchestrator::codex::refresh_before_fork(&c, u, sb.as_ref(), gespann_orchestrator::codex::DEFAULT_STEP_MS).await.unwrap();
     let refresh_box = format!("gespann-refresh-{u}-x1");
-    assert_eq!(c.db.doomed_sandboxes().unwrap(), vec![("fake".to_string(), refresh_box.clone())], "listed, also across restarts (it is in the database)");
+    assert_eq!(c.db.doomed_sandboxes(all).unwrap(), vec![("linux:fake".to_string(), refresh_box.clone())], "listed with its provider, also across restarts (it is in the database)");
     gespann_orchestrator::codex::sweep_doomed(&c).await;
-    assert_eq!(c.db.doomed_sandboxes().unwrap().len(), 1, "still failing: still listed");
+    assert_eq!(c.db.doomed_sandboxes(all).unwrap().len(), 1, "still failing: still listed");
     sb.fail_remove.store(false, Ordering::SeqCst);
     gespann_orchestrator::codex::sweep_doomed(&c).await;
-    assert!(c.db.doomed_sandboxes().unwrap().is_empty());
+    assert!(c.db.doomed_sandboxes(all).unwrap().is_empty(), "the refresh ended: the sweep deleted it");
     assert_eq!(sb.removed.lock().unwrap().clone(), vec![refresh_box]);
+
+    // A refresh still running holds its sandbox: the sweep leaves it alone until the lease ends.
+    let later = (now + chrono::Duration::minutes(15)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    c.db.doom_sandbox("linux:fake", "busy-box", "codex refresh of user 1", &later).unwrap();
+    gespann_orchestrator::codex::sweep_doomed(&c).await;
+    assert!(!sb.removed.lock().unwrap().contains(&"busy-box".to_string()), "a leased sandbox is not deleted");
+    c.db.end_doom_lease("linux:fake", "busy-box").unwrap();
+    gespann_orchestrator::codex::sweep_doomed(&c).await;
+    assert!(sb.removed.lock().unwrap().contains(&"busy-box".to_string()), "deleted once its refresh ended");
+    // A provider the instance no longer has: not deleted by another one, and kept for later.
+    c.db.doom_sandbox("linux:ssh", "elsewhere", "codex refresh of user 1", "2000-01-01T00:00:00.000Z").unwrap();
+    gespann_orchestrator::codex::sweep_doomed(&c).await;
+    assert!(!sb.removed.lock().unwrap().contains(&"elsewhere".to_string()));
+    assert_eq!(c.db.doomed_sandboxes(all).unwrap(), vec![("linux:ssh".to_string(), "elsewhere".to_string())]);
 }
 
 #[tokio::test]
 async fn a_fork_run_gets_a_grok_sign_in_without_its_refresh_token_and_never_reads_it_back() {
-    assert_eq!(gespann_orchestrator::agent_auth::grok_refresh_within(false), 3 * 3_600_000);
-    assert_eq!(gespann_orchestrator::agent_auth::grok_refresh_within(true), 5 * 3_600_000, "a fork step starts with at least 5 of the token's 6 hours");
+    assert_eq!(gespann_orchestrator::agent_auth::grok_refresh_within(false, 0), 3 * 3_600_000);
+    assert_eq!(gespann_orchestrator::agent_auth::grok_refresh_within(true, 3_600_000), 5 * 3_600_000, "a fork step starts with at least 5 of the token's 6 hours");
     let sb = Arc::new(Fake::default());
     let c = ctx(sb.clone(), "http://127.0.0.1:1", None);
     let (u, _) = user(&c.db);
