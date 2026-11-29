@@ -25,7 +25,19 @@ export interface ModuleJobEnd extends ModuleJob {
   seconds: number;
 }
 
-/** One line of a module's section on the Settings page. */
+/** A button in a summary or a table: it POSTs to `action` (a path under /api/) or opens `href` (https: or mailto: only). */
+export interface SettingsButton {
+  label: string;
+  action?: string;
+  href?: string;
+  primary?: boolean;
+  danger?: boolean;
+}
+
+/**
+ * One line of a module's section on the Settings page. Text, meter, button and number lines that follow each other
+ * share one bordered box; a summary and a table get a box of their own; a heading and a note stand outside any box.
+ */
 export type SettingsRow =
   | { kind: "text"; text: string; tone?: "muted" | "warn" | "bad" }
   /** A bar filled to `value` of `max`, with a line of text above it. */
@@ -33,7 +45,15 @@ export type SettingsRow =
   /** POSTs to `action` (a path under /api/). */
   | { kind: "button"; label: string; action: string; primary?: boolean; danger?: boolean }
   /** A number field; its button POSTs `{ [name]: number }` to `action` (a path under /api/). */
-  | { kind: "number"; label: string; name: string; value: number; min?: number; max?: number; step?: number; prefix?: string; button: string; action: string };
+  | { kind: "number"; label: string; name: string; value: number; min?: number; max?: number; step?: number; prefix?: string; button: string; action: string }
+  /** A box with a name in large type, a line under it, a button beside the name and a bar with a label left and right, e.g. the current plan. */
+  | { kind: "summary"; title: string; text?: string; tone?: "warn" | "bad"; button?: SettingsButton; meter?: { value: number; max: number; label: string; aside?: string } }
+  /** A table in a box, e.g. the plans to choose from. `current` shades a row; `tag` follows its first cell. */
+  | { kind: "table"; columns: { label: string; align?: "right" }[]; rows: { cells: string[]; tag?: string; current?: boolean; button?: SettingsButton }[] }
+  /** A title above the next box. */
+  | { kind: "heading"; text: string }
+  /** Small grey text under the box before it. */
+  | { kind: "note"; text: string };
 
 /**
  * A section on the Settings page, listed under Account. The page renders it with its own components; the module only
