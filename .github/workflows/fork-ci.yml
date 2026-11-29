@@ -1,0 +1,63 @@
+# CI for pull requests from forks, on GitHub-hosted runners.
+#
+# Branch PRs are built by Buildkite on our self-hosted agents, which refuse
+# fork PRs on purpose (the CI host is shared). This workflow runs the same two
+# scripts for fork PRs instead and reports the same check name, `ci/core`,
+# that Buildkite reports for branch PRs (see .buildkite/pipeline.yml).
+#
+# Security: plain `pull_request` (never `pull_request_target`), so the run gets
+# a read-only token and no secrets. A fork can change this file in its own PR,
+# so a green `ci/core` on a fork PR is a convenience; what counts is
+# `gespann/verify` and the maintainer who reads the change before merging it.
+name: Fork PR CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  fork-ci:
+    # The check `ci/core` exists only on fork PRs. On branch PRs the job is
+    # named differently and skips every step, so it never reports a passing
+    # `ci/core` next to Buildkite's. (A job-level `if` would skip the job
+    # before its name is evaluated and show the raw expression instead.)
+    name: ${{ github.event.pull_request.head.repo.full_name != github.repository && 'ci/core' || 'fork CI (not needed on branch PRs)' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CI: "true"
+      FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+    steps:
+      # The default ref of a `pull_request` run is the PR merged into its base,
+      # like the Buildkite post-checkout hook.
+      - if: env.FORK == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Node 24, as in the Dockerfile and on the Buildkite agents.
+      - if: env.FORK == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      # Stable Rust with clippy, as the agents' shared rustup toolchain.
+      - name: Rust toolchain
+        if: env.FORK == 'true'
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - name: Audit, lint, typecheck, tests, build
+        if: env.FORK == 'true'
+        run: bash .buildkite/jobs/check.sh
+
+      - name: Orchestrator (Rust)
+        if: env.FORK == 'true'
+        run: bash .buildkite/jobs/orchestrator.sh
