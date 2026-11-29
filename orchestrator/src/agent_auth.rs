@@ -167,6 +167,49 @@ pub fn keep_grok(ctx: &Ctx, owner_id: i64, auth: &str) -> Result<bool> {
     ctx.db.update_user_if(owner_id, &[("grok_auth", text(seal(&ctx.cfg.session_secret, auth)))], "grok_auth", Some(&sealed))
 }
 
+/// Why a Grok sign-in read back from a fork run's sandbox must not replace the stored one, or None.
+/// On top of `keep_grok`'s rules (same user id, newer): well-formed with an access token, and the
+/// same entry and email as the stored one, since the PR's code could have written the file.
+pub fn grok_fork_refusal(stored: &str, returned: &str) -> Option<String> {
+    let Some((k, e)) = grok_entry(returned) else { return Some("it is not a well-formed sign-in (no refresh token)".into()) };
+    if e.get("key").and_then(|t| t.as_str()).is_none_or(str::is_empty) {
+        return Some("it is not a well-formed sign-in (no access token)".into());
+    }
+    if grok_created_at(returned) == 0 {
+        return Some("it is not a well-formed sign-in (no readable create_time)".into());
+    }
+    let Some((sk, se)) = grok_entry(stored) else { return Some("the stored sign-in is not readable to compare it with".into()) };
+    let field = |m: &serde_json::Map<String, Json>, f: &str| m.get(f).and_then(|s| s.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+    if field(&se, "user_id").is_none() {
+        return Some("the stored sign-in names no account to compare it with".into());
+    }
+    if k != sk || field(&e, "user_id") != field(&se, "user_id") || (field(&se, "email").is_some() && field(&e, "email") != field(&se, "email")) {
+        return Some("it belongs to another xAI account".into());
+    }
+    if grok_created_at(returned) < grok_created_at(stored) {
+        return Some("it is older than the stored sign-in".into());
+    }
+    None
+}
+
+/// `keep_grok` for a job: from a fork run only past `grok_fork_refusal`; a refused copy leaves the
+/// stored sign-in as it is and the job log says why.
+pub fn keep_grok_for(ctx: &Ctx, j: &Journal, owner_id: i64, auth: &str) -> Result<bool> {
+    if crate::codex::fork_job(ctx, j.job_id) {
+        let stored = ctx.db.grok_auth(owner_id)?.and_then(|s| open(&ctx.cfg.session_secret, &s).ok());
+        let refused = match &stored {
+            Some(s) if s == auth => return Ok(false),
+            Some(s) => grok_fork_refusal(s, auth),
+            None => Some("there is no stored sign-in to compare it with".into()),
+        };
+        if let Some(why) = refused {
+            let _ = ctx.db.append_log(j.job_id, &format!("✗ kept the stored Grok sign-in: the one read back from this fork run's sandbox was not taken, {why}"));
+            return Ok(false);
+        }
+    }
+    keep_grok(ctx, owner_id, auth)
+}
+
 fn auth_file(sb: &dyn Sandboxes, id: &str) -> String {
     format!("{}/{GROK_AUTH_FILE}", sb.home(id))
 }
@@ -195,7 +238,7 @@ where
     }
     .await;
     if let Ok(Some(after)) = sb.read_file(sandbox_id, &file).await {
-        if let Err(e) = keep_grok(ctx, owner_id, &after) {
+        if let Err(e) = keep_grok_for(ctx, j, owner_id, &after) {
             crate::log("warn", &format!("could not keep the refreshed Grok sign-in of user {owner_id}: {e:#}"));
         }
     }
