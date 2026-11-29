@@ -268,7 +268,8 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
     let main = all.iter().find(|p| linux(p) && p.default).or(all.iter().find(linux)).or(all.first());
     let providers: Vec<serde_json::Value> = all
         .iter()
-        .map(|p| serde_json::json!({ "spec": p.spec, "platform": p.platform.as_str(), "kind": p.sb.kind(), "parallel": p.parallel.jobs, "why": p.parallel.why, "logins": p.logins, "default": p.default }))
+        // `forks`: whether the UI may start pull requests from forks on it (`Config::forks_on`).
+        .map(|p| serde_json::json!({ "spec": p.spec, "platform": p.platform.as_str(), "kind": p.sb.kind(), "parallel": p.parallel.jobs, "why": p.parallel.why, "logins": p.logins, "default": p.default, "forks": ctx.cfg.forks_on(&p.spec) }))
         .collect();
     serde_json::json!({
         "kind": main.map(|p| p.sb.kind().to_string()),

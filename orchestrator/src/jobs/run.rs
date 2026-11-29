@@ -366,6 +366,34 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
     Ok(())
 }
 
+/// Fetches the run's base branch and the PR's head from the base repository. `refs/pull/<n>/head` holds the
+/// head of a PR from a fork as well as of a branch of the repository; the merge then takes the run's exact commit.
+fn fetch_command(repo: &str, run: &Run, tracking: &str) -> String {
+    format!(
+        "-C {repo} fetch --quiet origin {} {}",
+        q(&format!("+refs/heads/{}:{tracking}", run.base_ref)),
+        q(&format!("+refs/pull/{}/head:refs/remotes/origin/pr/{}", run.pr, run.pr))
+    )
+}
+
+/// The project's keys for prepare, by variable, and the services whose stored key does not open. None
+/// for a PR from a fork: its code runs as the sandbox's user and could read them (docs/access.md).
+fn run_keys(fork: bool, stored: Vec<(String, String)>, open: impl Fn(&str) -> Result<String>) -> (serde_json::Map<String, Value>, Vec<String>) {
+    let (mut keys, mut unopened) = (serde_json::Map::new(), vec![]);
+    if fork {
+        return (keys, unopened);
+    }
+    for (name, sealed) in stored {
+        match open(&sealed) {
+            Ok(key) => {
+                keys.insert(name, Value::String(key));
+            }
+            Err(_) => unopened.push(name),
+        }
+    }
+    (keys, unopened)
+}
+
 /// The PR merged onto its base in the checkout, and its text and issues in parallel. Both once:
 /// after a takeover the checkout holds the running copy's build, and the tester was given this text.
 async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<(Context, String)> {
@@ -375,7 +403,12 @@ async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<
         // The PR is tested on its base branch as it is now. GitHub's base commit of a PR stays where it was
         // at the last push, so a rerun after newer merges would otherwise test the PR without them.
         let tracking = format!("refs/remotes/origin/{}", run.base_ref);
-        git(cx, b, p, &format!("-C {} fetch --quiet origin {} {}", b.repo, q(&run.head), q(&format!("+refs/heads/{}:{tracking}", run.base_ref))), 600).await?;
+        git(cx, b, p, &fetch_command(&b.repo, run, &tracking), 600).await?;
+        // The PR ref moved on since the run was queued (a newer push supersedes this run anyway): the run's own commit by its id.
+        let has_head = sb.exec(&b.id, &format!("cd {} && git cat-file -e {}", b.repo, q(&format!("{}^{{commit}}", run.head))), 30).await?;
+        if has_head.exit_code != Some(0) {
+            git(cx, b, p, &format!("-C {} fetch --quiet origin {}", b.repo, q(&run.head)), 600).await?;
+        }
         let read = sb.exec(&b.id, &format!("cd {} && git rev-parse --verify --quiet {}", b.repo, q(&format!("{tracking}^{{commit}}"))), 30).await?;
         let tip = read.stdout.trim().to_string();
         if read.exit_code != Some(0) || tip.len() != 40 || !tip.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -572,23 +605,24 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let keys_file = format!("{dir}/keys.json");
     let keys_file = &keys_file;
     // Always written, `{}` without keys: without `--keys` prepare would take keys from the sandbox's own environment.
+    // A PR from a fork gets `{}` and `--fork`: every outside service runs as a fake.
     cx.jr
         .step(&k("keys"), || async move {
-            let mut keys = serde_json::Map::new();
-            for (name, sealed) in db.access_keys(p.id)? {
-                match crate::codex::open(&cx.ctx.cfg.session_secret, &sealed) {
-                    Ok(key) => {
-                        keys.insert(name, Value::String(key));
-                    }
-                    Err(_) => cx.log(&format!("✗ the key for {name} cannot be opened; that service runs as a fake. Store it again on the Setup page.")),
-                }
+            let stored = if run.fork { vec![] } else { db.access_keys(p.id)? };
+            let (keys, unopened) = run_keys(run.fork, stored, |sealed| crate::codex::open(&cx.ctx.cfg.session_secret, sealed));
+            if run.fork {
+                cx.log("the PR comes from a fork: it never gets the project's keys, every outside service runs as a fake");
+            }
+            for name in unopened {
+                cx.log(&format!("✗ the key for {name} cannot be opened; that service runs as a fake. Store it again on the Setup page."));
             }
             sb.exec(&b.id, &format!("umask 077 && : > {}", q(keys_file)), 30).await?;
             sb.write_file(&b.id, keys_file, Value::Object(keys).to_string().as_bytes()).await?;
             Ok(())
         })
         .await?;
-    let prepare = with_env(b, &format!("cd {} && gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
+    let fork = if run.fork { " --fork" } else { "" };
+    let prepare = with_env(b, &format!("cd {} && gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
     let prep = long(cx, b, &k("prepare"), &prepare, Duration::from_secs(60 * 60), &cancelled).await;
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
@@ -877,6 +911,23 @@ mod tests {
         let files: Vec<String> = (1..=7).map(|i| format!("f{i}")).collect();
         assert_eq!(conflict_title("main", &files[..2]), "Not tested: the PR has merge conflicts with main in `f1`, `f2`");
         assert_eq!(conflict_title("main", &files), "Not tested: the PR has merge conflicts with main in `f1`, `f2`, `f3`, `f4`, `f5` and 2 more");
+    }
+
+    #[test]
+    fn a_fork_run_gets_no_keys() {
+        let stored = || vec![("MAC_PROVIDER_TOKEN".to_string(), "sealed-mac".to_string()), ("BROKEN".to_string(), "bad".to_string())];
+        let open = |s: &str| if s == "bad" { bail!("does not open") } else { Ok(format!("key-of-{s}")) };
+        let (keys, unopened) = run_keys(false, stored(), open);
+        assert_eq!(Value::Object(keys), json!({ "MAC_PROVIDER_TOKEN": "key-of-sealed-mac" }));
+        assert_eq!(unopened, ["BROKEN"]);
+        let (keys, unopened) = run_keys(true, stored(), |_| panic!("a fork run opens no key"));
+        assert!(keys.is_empty() && unopened.is_empty());
+    }
+
+    #[test]
+    fn the_head_is_fetched_from_the_pr_ref_so_fork_commits_arrive_too() {
+        let run = Run { pr: 12, base_ref: "main".into(), head: "a".repeat(40), ..Default::default() };
+        assert_eq!(fetch_command("/r", &run, "refs/remotes/origin/main"), "-C /r fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main' '+refs/pull/12/head:refs/remotes/origin/pr/12'");
     }
 
     #[test]

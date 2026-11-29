@@ -119,6 +119,22 @@ test("every other PR runs against the fake, even when the machine's environment 
   assert.equal((await finish(c, r, 1000)).judged.access?.[0]?.real, false);
 });
 
+test("a PR from a fork gets no key, even when it changes the service's code: the key file is still deleted", async () => {
+  const c = repo("orchestrator/src/sandbox/macos.rs");
+  const r = parseRecipe(recipe(ACCESS));
+  const file = keysFile(c);
+  process.env.MAC_PROVIDER_TOKEN = "from-the-machine";
+  try {
+    assert.ok((await prepare(c, r, [], file, true)).ok);
+  } finally {
+    delete process.env.MAC_PROVIDER_TOKEN;
+  }
+  assert.equal(existsSync(file), false);
+  assert.equal(readFileSync(join(c.work, "seen"), "utf8"), "up saw nothing\n");
+  assert.deepEqual(JSON.parse(readFileSync(join(c.work, "access.json"), "utf8")), [{ name: "MAC_PROVIDER_TOKEN", about: "Mac sandbox provider", real: false, why: "the PR comes from a fork, which never gets the project's keys" }]);
+  assert.equal(readFileSync(join(c.work, "run.log"), "utf8").includes(KEY), false);
+});
+
 test("without a key every PR runs against the fake; a CI runner's own environment counts as stored", () => {
   const a = parseRecipe(recipe(ACCESS)).access;
   assert.deepEqual(accessUses(a, {}, ["orchestrator/src/sandbox/macos.rs"]), [{ name: "MAC_PROVIDER_TOKEN", about: "Mac sandbox provider", real: false, why: "no key stored" }]);

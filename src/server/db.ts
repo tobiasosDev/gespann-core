@@ -167,6 +167,8 @@ export interface Run {
    * not tested: it has no outcome, and the PR's agent brings the branch up to date.
    */
   conflict: string | null;
+  /** 1 when the PR comes from a fork: the run never gets the project's keys for outside services (docs/access.md). */
+  fork: number;
 }
 
 /** Release notes of a project (releases.ts); `content` is JSON ReleaseContent. */
@@ -213,7 +215,7 @@ create table if not exists runs (
   head text not null, base text not null, base_ref text not null,
   status text not null, outcome text, verdict text, check_run_id integer, comment_id integer,
   token text not null, files text not null default '[]',
-  created text not null, started text, finished text, error text, conflict text);
+  created text not null, started text, finished text, error text, conflict text, fork integer not null default 0);
 create index if not exists runs_project on runs(project_id, id);
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
@@ -223,6 +225,7 @@ create index if not exists jobs_status on jobs(status, id);
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
+  test_head text, test_by text, wait_head text, wait_check integer,
   primary key (project_id, pr));
 create table if not exists pulls (
   project_id integer not null references projects(id), pr integer not null,
@@ -296,7 +299,15 @@ export interface Hold {
   approved_head: string | null;
   /** gespann's one comment on this PR. */
   comment_id: number | null;
+  /** A fork PR's head a maintainer let gespann test with `/gespann test`, and who; a new push needs a new one. */
+  test_head: string | null;
+  test_by: string | null;
+  /** The head whose gespann check says it waits for a maintainer (or why forks are not tested), and that check. */
+  wait_head: string | null;
+  wait_check: number | null;
 }
+
+type HoldFields = "held" | "approved_by" | "approved_head" | "comment_id" | "test_head" | "test_by" | "wait_head" | "wait_check";
 
 export const now = () => new Date().toISOString();
 
@@ -392,10 +403,19 @@ export class Db {
     if (!rcols.has("progress")) this.sql.exec("alter table runs add column progress text");
     if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
     if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
+    if (!rcols.has("fork")) this.sql.exec("alter table runs add column fork integer not null default 0");
     const ucols = new Set((this.sql.prepare("pragma table_info(pulls)").all() as { name: string }[]).map((c) => c.name));
     if (!ucols.has("title")) this.sql.exec("alter table pulls add column title text");
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
     if (!hcols.has("comment_id")) this.sql.exec("alter table holds add column comment_id integer");
+    for (const [name, def] of [
+      ["test_head", "text"],
+      ["test_by", "text"],
+      ["wait_head", "text"],
+      ["wait_check", "integer"],
+    ] as const) {
+      if (!hcols.has(name)) this.sql.exec(`alter table holds add column ${name} ${def}`);
+    }
     const jcols = new Set((this.sql.prepare("pragma table_info(jobs)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
       ["restarts", "integer not null default 0"],
@@ -812,9 +832,9 @@ export class Db {
     this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${line}\n`, id);
   }
 
-  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string }): number {
+  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean }): number {
     return this.run(
-      "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+      "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
       r.project_id,
       r.pr,
       r.title,
@@ -823,6 +843,7 @@ export class Db {
       r.base_ref,
       r.token,
       now(),
+      r.fork ? 1 : 0,
     );
   }
 
@@ -889,17 +910,21 @@ export class Db {
     return this.one<Hold>("select * from holds where project_id = ? and pr = ?", projectId, pr);
   }
 
-  setHold(projectId: number, pr: number, fields: Partial<Pick<Hold, "held" | "approved_by" | "approved_head" | "comment_id">>): void {
-    const h = this.hold(projectId, pr) ?? { held: 0, approved_by: null, approved_head: null, comment_id: null };
+  setHold(projectId: number, pr: number, fields: Partial<Pick<Hold, HoldFields>>): void {
+    const h = this.hold(projectId, pr) ?? { held: 0, approved_by: null, approved_head: null, comment_id: null, test_head: null, test_by: null, wait_head: null, wait_check: null };
     const next = { ...h, ...fields };
     this.run(
-      "insert into holds (project_id, pr, held, approved_by, approved_head, comment_id, updated) values (?, ?, ?, ?, ?, ?, ?) on conflict (project_id, pr) do update set held = excluded.held, approved_by = excluded.approved_by, approved_head = excluded.approved_head, comment_id = excluded.comment_id, updated = excluded.updated",
+      "insert into holds (project_id, pr, held, approved_by, approved_head, comment_id, test_head, test_by, wait_head, wait_check, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (project_id, pr) do update set held = excluded.held, approved_by = excluded.approved_by, approved_head = excluded.approved_head, comment_id = excluded.comment_id, test_head = excluded.test_head, test_by = excluded.test_by, wait_head = excluded.wait_head, wait_check = excluded.wait_check, updated = excluded.updated",
       projectId,
       pr,
       next.held,
       next.approved_by,
       next.approved_head,
       next.comment_id,
+      next.test_head,
+      next.test_by,
+      next.wait_head,
+      next.wait_check,
       now(),
     );
   }

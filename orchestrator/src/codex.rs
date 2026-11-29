@@ -9,8 +9,8 @@
 //! `OPENROUTER_API_KEY` and deletes the file before Codex starts, and `shell_environment_policy.exclude`
 //! keeps the variable out of the commands Codex runs (Codex passes its whole environment to them
 //! otherwise). Like the Codex sign-in, the key is still within reach of code running as the sandbox's
-//! user while Codex runs (its process environment), which is why only branches of the repo itself are
-//! tested, never forks.
+//! user while Codex runs (its process environment), which is why a PR from a fork is tested only when
+//! its author has access to the repository or a maintainer approved its head (docs/access.md).
 
 use std::future::Future;
 use std::sync::{Mutex, OnceLock};

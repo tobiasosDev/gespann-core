@@ -188,6 +188,14 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
                     return Ok(Flow::Ended);
                 }
             }
+            // The UI starts no fork run on a host that does not keep projects apart; this holds when the
+            // operator changed the host or SSH_ALLOW_FORKS since.
+            if run.fork {
+                let spec = ctx.provider_for(p.owner_id, crate::sandbox::Platform::parse(&p.platform))?.map(|x| x.spec.clone()).unwrap_or_default();
+                if !ctx.cfg.forks_on(&spec) {
+                    return Err(anyhow!("not started: this instance does not test pull requests from forks on its {spec} sandbox host, which does not keep projects apart (SSH_ALLOW_FORKS)"));
+                }
+            }
             let refused = admit(cx).await.err();
             // Closed or superseded while GitHub (or the server module) answered.
             if !started && ctx.db.run(run.id)?.is_some_and(|r| r.status == "cancelled") {

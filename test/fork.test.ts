@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createApp } from "../src/server/app.ts";
+import { accessLines, renderComment } from "../src/server/comment.ts";
+import { loadConfig } from "../src/server/config.ts";
+import { Db } from "../src/server/db.ts";
+import type { Github, PullRequest } from "../src/server/github.ts";
+import type { OrchestratorProvider } from "../src/server/internal.ts";
+
+const RECIPE = `
+version: 1
+trigger:
+  paths: ["src/**"]
+  label: test-me
+env:
+  up: "true"
+  down: "true"
+  url: http://127.0.0.1:3000
+`;
+
+const HEAD = "a".repeat(40);
+const NEWER = "c".repeat(40);
+
+/** A PR from the fork `someone/r` into `o/r`. */
+function forkPr(author_association: string, sha = HEAD, over: Partial<PullRequest> = {}): PullRequest {
+  return {
+    number: 7,
+    node_id: "PR_7",
+    title: "t",
+    body: null,
+    draft: false,
+    state: "open",
+    head: { sha, ref: "patch-1", repo: { full_name: "someone/r" } },
+    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r" } },
+    labels: [],
+    html_url: "",
+    author_association,
+    ...over,
+  };
+}
+
+interface CheckUpdate {
+  id: number;
+  status?: string;
+  conclusion?: string;
+  title?: string;
+  summary?: string;
+  detailsUrl?: string;
+}
+
+class FakeGithub {
+  current = forkPr("CONTRIBUTOR");
+  created: { id: number; sha: string; url: string }[] = [];
+  updates: CheckUpdate[] = [];
+  comments: string[] = [];
+  async pull() {
+    return this.current;
+  }
+  async changedFiles() {
+    return ["src/app.ts"];
+  }
+  async createCheck(_i: number, _r: string, sha: string, url: string) {
+    const id = this.created.length + 1;
+    this.created.push({ id, sha, url });
+    return id;
+  }
+  async updateCheck(_i: number, _r: string, id: number, f: Omit<CheckUpdate, "id">) {
+    this.updates.push({ id, ...f });
+  }
+  async comment(_i: number, _r: string, _n: number, body: string) {
+    this.comments.push(body);
+    return 99;
+  }
+  async updateComment() {}
+  async setDraft() {}
+}
+
+const DOCKER: OrchestratorProvider = { spec: "docker", kind: "docker", parallel: 2, why: "", logins: [], default: true, platform: "linux", forks: true };
+
+function setup(providers: OrchestratorProvider[] = [DOCKER]) {
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-fork-")), ADMIN_TOKEN: "adm" });
+  const db = new Db(":memory:");
+  db.setSetting("github_app", JSON.stringify({ appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" }));
+  db.setSetting("orchestrator", JSON.stringify({ kind: providers[0]?.kind ?? null, parallel: 2, why: "", providers, instance: "i", beat: new Date().toISOString() }));
+  const u = db.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null });
+  db.setRepos(u.id, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }]);
+  const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
+  db.updateProject(id, { setup: "ready", active: 1, recipe: RECIPE });
+  const gh = new FakeGithub();
+  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true });
+  const send = async (event: string, payload: Record<string, unknown>) => {
+    const body = JSON.stringify({ repository: { id: 42 }, ...payload });
+    const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
+    assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": event, "x-hub-signature-256": sig } })).status, 202);
+    await new Promise((ok) => setTimeout(ok, 30)); // the handler runs after the 202
+  };
+  const pushed = (action = "opened") => send("pull_request", { action, pull_request: gh.current, sender: { login: "someone", type: "User" } });
+  const say = (body: string, author_association: string, sender = { login: "maint", type: "User" }) => send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body, author_association }, sender });
+  const start = () => server.request(`/ops/projects/${id}/runs`, { method: "POST", body: JSON.stringify({ pr: 7 }), headers: { Authorization: "Bearer adm", "content-type": "application/json" } });
+  let n = 0;
+  const mcp = async (name: string, args: Record<string, unknown>) => {
+    const { token } = db.createToken(u.id, `t${++n}`);
+    const res = await server.request("/mcp", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: n, method: "tools/call", params: { name, arguments: args } }) });
+    return ((await res.json()) as { result: { isError?: boolean; content: { text: string }[]; structuredContent?: Record<string, unknown> } }).result;
+  };
+  return { db, gh, pushed, say, start, mcp, runs: () => db.runsOfPr(id, 7, 50), hold: () => db.hold(id, 7) };
+}
+
+test("a fork PR by someone with access to the repository is tested on its own, like a branch", async () => {
+  for (const who of ["OWNER", "MEMBER", "COLLABORATOR"]) {
+    const { gh, pushed, runs } = setup();
+    gh.current = forkPr(who);
+    await pushed();
+    const [run] = runs();
+    assert.equal(run?.status, "queued", who);
+    assert.equal(run?.head, HEAD);
+    assert.equal(run?.fork, 1, "the run knows it comes from a fork: it gets no keys");
+    assert.equal(gh.created.length, 1);
+  }
+});
+
+test("a branch of the repository itself is no fork run", async () => {
+  const { gh, pushed, runs } = setup();
+  gh.current = forkPr("NONE", HEAD, { head: { sha: HEAD, ref: "f", repo: { full_name: "o/r" } } });
+  await pushed();
+  assert.equal(runs()[0]?.fork, 0);
+});
+
+test("anyone else's fork PR waits for a maintainer; a label does not start it", async () => {
+  const { gh, pushed, runs, hold } = setup();
+  await pushed();
+  assert.deepEqual(runs(), [], "not started");
+  assert.equal(gh.created.length, 1, "one gespann check on the head");
+  const wait = gh.updates.at(-1)!;
+  assert.equal(wait.status, "queued", "pending, so a required check does not let it merge untested");
+  assert.equal(wait.title, "Waiting for a maintainer: comment /gespann test");
+  assert.match(wait.summary ?? "", /comments `\/gespann test`/);
+  assert.equal(hold()?.wait_head, HEAD);
+
+  // The recipe's trigger label stays across pushes: it never approves fork code.
+  gh.current = forkPr("CONTRIBUTOR", HEAD, { labels: [{ name: "test-me" }] });
+  await pushed("labeled");
+  assert.deepEqual(runs(), []);
+  assert.equal(gh.created.length, 1, "the same head keeps its one waiting check");
+});
+
+test("/gespann test by a maintainer starts exactly the head the PR has then; a new push needs a new one", async () => {
+  const { gh, pushed, say, start, runs, hold } = setup();
+  await pushed();
+  await say("/gespann test", "MEMBER");
+  const [run] = runs();
+  assert.equal(run?.head, HEAD);
+  assert.equal(run?.status, "queued");
+  assert.equal(run?.fork, 1);
+  assert.equal(hold()?.test_head, HEAD);
+  assert.equal(hold()?.test_by, "maint");
+  assert.equal(gh.created.length, 1, "the waiting check becomes the run's check");
+  assert.equal(run?.check_run_id, 1);
+  assert.equal(gh.updates.at(-1)?.detailsUrl, `http://localhost:3000/runs/${run?.id}`);
+
+  // The fork pushes again: the approval held for the old head only.
+  gh.current = forkPr("CONTRIBUTOR", NEWER);
+  await pushed("synchronize");
+  assert.deepEqual(
+    runs().map((r) => [r.head, r.status]),
+    [[HEAD, "cancelled"]],
+    "the old head's test stops, the new head is not started",
+  );
+  const again = gh.updates.at(-1)!;
+  assert.equal(gh.created.at(-1)?.sha, NEWER);
+  assert.equal(again.title, "Waiting for a maintainer: comment /gespann test");
+  assert.match(again.summary ?? "", /this push needs a new `\/gespann test`/);
+  const refused = await start();
+  assert.equal(refused.status, 409, "the manual start route refuses the unapproved head");
+  assert.match(((await refused.json()) as { error: string }).error, /a maintainer reads the change and comments `\/gespann test`/);
+
+  await say("/gespann test", "OWNER");
+  assert.deepEqual(runs()[0] && [runs()[0]!.head, runs()[0]!.status], [NEWER, "queued"]);
+});
+
+test("a /gespann test by someone without access, by a bot, or other text starts nothing", async () => {
+  const { pushed, say, runs, hold } = setup();
+  await pushed();
+  await say("/gespann test", "CONTRIBUTOR");
+  await say("/gespann test", "NONE");
+  await say("/gespann test", "FIRST_TIME_CONTRIBUTOR");
+  await say("/gespann test", "OWNER", { login: "gespann-test[bot]", type: "Bot" });
+  await say("please /gespann test", "OWNER");
+  assert.deepEqual(runs(), []);
+  assert.equal(hold()?.test_head ?? null, null);
+});
+
+test("/gespann test on a branch of the repository starts or joins a run of its current head", async () => {
+  const { gh, say, runs } = setup();
+  gh.current = forkPr("NONE", HEAD, { head: { sha: HEAD, ref: "f", repo: { full_name: "o/r" } } });
+  await say("/gespann test", "COLLABORATOR");
+  await say("/gespann test", "COLLABORATOR");
+  assert.deepEqual(
+    runs().map((r) => [r.head, r.status, r.fork]),
+    [[HEAD, "queued", 0]],
+  );
+});
+
+test("MCP rerun refuses an unapproved fork head and says a maintainer must comment /gespann test", async () => {
+  const { gh, pushed, say, mcp, runs, db } = setup();
+  // An earlier head that a maintainer approved and gespann tested.
+  await pushed();
+  await say("/gespann test", "MEMBER");
+  db.updateRun(runs()[0]!.id, { status: "done", outcome: "FAIL" });
+  gh.current = forkPr("CONTRIBUTOR", NEWER);
+  await pushed("synchronize");
+  const r = await mcp("rerun", { repo: "o/r", pr: 7 });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0]!.text, /a maintainer reads the change and comments `\/gespann test`/);
+  assert.equal(runs().length, 1, "no run started");
+  // Approved: the agent may rerun that head.
+  await say("/gespann test", "MEMBER");
+  db.updateRun(runs()[0]!.id, { status: "done", outcome: "BLOCKED" });
+  assert.equal((await mcp("rerun", { repo: "o/r", pr: 7 })).structuredContent?.started, true);
+});
+
+test("on an ssh sandbox host fork PRs are not started, also not with /gespann test, unless the orchestrator allows it", async () => {
+  const ssh: OrchestratorProvider = { spec: "ssh", kind: "ssh", parallel: 2, why: "", logins: ["owner"], default: false, platform: "linux", forks: false };
+  const { gh, pushed, say, start, runs } = setup([DOCKER, ssh]);
+  gh.current = forkPr("MEMBER");
+  await pushed();
+  assert.deepEqual(runs(), [], "the project's owner is served by ssh: not even a trusted author's fork PR runs there");
+  const check = gh.updates.at(-1)!;
+  assert.equal(check.conclusion, "neutral");
+  assert.equal(check.title, "Not tested: this instance does not test pull requests from forks");
+  assert.match(check.summary ?? "", /sandbox host \(ssh\) does not keep projects apart.*SSH_ALLOW_FORKS=1/);
+  await say("/gespann test", "OWNER");
+  assert.deepEqual(runs(), []);
+  assert.match(gh.comments.at(-1) ?? "", /^@maint gespann did not start: this gespann instance does not test pull requests from forks/);
+  assert.equal((await start()).status, 409);
+
+  // SSH_ALLOW_FORKS=1 on the orchestrator: it says so per provider.
+  const allowed = setup([DOCKER, { ...ssh, forks: true }]);
+  allowed.gh.current = forkPr("MEMBER");
+  await allowed.pushed();
+  assert.equal(allowed.runs()[0]?.fork, 1);
+});
+
+test("without a word from the orchestrator about its sandbox host, fork PRs wait", async () => {
+  const { gh, pushed, runs } = setup([{ ...DOCKER, forks: undefined }]);
+  gh.current = forkPr("OWNER");
+  await pushed();
+  assert.deepEqual(runs(), []);
+  assert.match(gh.updates.at(-1)?.summary ?? "", /cannot tell yet whether this instance's sandbox host keeps projects apart/);
+});
+
+test("the PR comment of a fork run says its outside services were faked because the PR comes from a fork", () => {
+  const access = [{ name: "MAC_PROVIDER_TOKEN", about: "Mac sandbox provider", real: false, why: "the PR comes from a fork, which never gets the project's keys" }];
+  const [, line] = accessLines(access, true);
+  assert.match(line ?? "", /Tested against a fake:\*\* Mac sandbox provider, because the PR comes from a fork, and gespann never hands the project's keys to code from a fork/);
+  assert.doesNotMatch(line ?? "", /Setup page/, "a stored key would not help");
+  const body = renderComment({ outcome: "PASS", judged: { outcome: "PASS", problems: [], access, verdict: { verdict: "PASS", summary: "ok", checks: [], proof: [] } }, files: [], fileUrl: (f) => f, runUrl: "u", head: HEAD, baseRef: "main", fork: true });
+  assert.match(body, /because the PR comes from a fork/);
+});

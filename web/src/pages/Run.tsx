@@ -326,11 +326,17 @@ export function Run({ id }: { id: number }) {
                 .filter((a) => !a.real)
                 .map((a) => a.about)
                 .join(", ")}
-              . What the app does with the service was tested, not the real service.{" "}
-              <Link to={`/projects/${r.project.id}/setup?access=${r.verdict.access.find((a) => !a.real)?.name ?? ""}`} className="text-info hover:underline">
-                Store a key
-              </Link>{" "}
-              to test the real one on PRs that change its code.
+              {r.fork ? (
+                <>, because the PR comes from a fork: gespann never hands the project's keys to code from a fork. What the app does with the service was tested, not the real service.</>
+              ) : (
+                <>
+                  . What the app does with the service was tested, not the real service.{" "}
+                  <Link to={`/projects/${r.project.id}/setup?access=${r.verdict.access.find((a) => !a.real)?.name ?? ""}`} className="text-info hover:underline">
+                    Store a key
+                  </Link>{" "}
+                  to test the real one on PRs that change its code.
+                </>
+              )}
             </p>
           )}
           {r.verdict.access

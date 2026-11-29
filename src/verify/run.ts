@@ -109,10 +109,17 @@ export function changedFiles(root: string, base: string, head: string): string[]
   return r.status === 0 ? r.stdout.split("\0").filter(Boolean) : null;
 }
 
-/** Which services run for real: a key is stored and the PR changes a file of that service's code. */
-export function accessUses(access: Access[], keys: Record<string, string>, changed: string[] | null): AccessUse[] {
+/** Why a fork PR runs every service as a fake. */
+export const FORK_WHY = "the PR comes from a fork, which never gets the project's keys";
+
+/**
+ * Which services run for real: a key is stored and the PR changes a file of that service's code. Never
+ * for a PR from a fork: its code would run next to the key.
+ */
+export function accessUses(access: Access[], keys: Record<string, string>, changed: string[] | null, fork = false): AccessUse[] {
   return access.map((a) => {
     const use = { name: a.name, about: a.about };
+    if (fork) return { ...use, real: false, why: FORK_WHY };
     if (!keys[a.name]) return { ...use, real: false, why: "no key stored" };
     if (changed === null) return { ...use, real: false, why: "the PR's changed files could not be read" };
     const hits = changed.filter((f) => matchesAny(f, a.paths));
@@ -255,14 +262,19 @@ async function mirrorUp(ctx: RunContext, state: State, url: string, viewports: V
   return undefined;
 }
 
-export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] = [], keysFile?: string): Promise<Prepared> {
+/**
+ * Brings the copy up. `fork`: the PR comes from a fork, so no recipe command gets a key, whether from
+ * `keysFile` (still deleted at once) or from the environment.
+ */
+export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] = [], keysFile?: string, fork = false): Promise<Prepared> {
   mkdirSync(ctx.work, { recursive: true });
   mkdirSync(ctx.out, { recursive: true });
   // `gespann verify flag` runs recipe commands for this run later, from the work dir alone.
   writeFileSync(join(ctx.work, "context.json"), `${JSON.stringify(ctx)}\n`);
   const names = r.access.map((a) => a.name);
-  const keys = takeKeys(keysFile, names);
-  const uses = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : []);
+  const stored = takeKeys(keysFile, names);
+  const keys = fork ? {} : stored;
+  const uses = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
   writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(uses, null, 2)}\n`);
   for (const u of uses) log(ctx, `${u.real ? "real" : "fake"} ${u.about} (${u.name}): ${u.why}`);
   useAccess(ctx, r, keys);

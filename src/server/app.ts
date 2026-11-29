@@ -13,7 +13,8 @@ import { ACCESS_NAME_RE, parseRecipe, type Access } from "../verify/recipe.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
-import { AGENT_PROVIDERS, type Db, type Project, type Release, SIGN_IN_AGENTS, type User } from "./db.ts";
+import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
+import { type ForkGate, forkGate, hostRefusal, isFork, TEST, waitingCheck } from "./fork.ts";
 import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
 import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
@@ -1009,23 +1010,47 @@ export function createApp(d: AppDeps): Hono<Env> {
 
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
 
+const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
+  for (const old of runs) {
+    if (old.check_run_id) await d.github().updateCheck(p.installation_id, p.repo, old.check_run_id, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." }).catch((err: Error) => logError("cancel-check", err));
+  }
+};
+
 async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number> {
-  // PR code runs in the project's sandbox next to the Codex sign-in: only branches of the repo itself, never forks.
-  if (pr.head.repo?.full_name !== pr.base.repo.full_name) throw new HttpError(409, "pull requests from forks are not tested");
+  // PR code runs in the project's sandbox next to the agent's sign-in: a fork's head only when its author
+  // has access to the repository or a maintainer approved exactly this head (fork.ts).
+  const fork = forkGate(d.db, p, pr);
+  if (fork.refused) throw new HttpError(409, fork.refused);
   // All database changes happen before the first await, so a newer push cannot interleave.
   // A start for the head that is already queued or running joins that run: one test per head.
   const live = d.db.liveRunForHead(p.id, pr.number, pr.head.sha);
   if (live) return live.id;
   const superseded = d.db.supersedeRuns(p.id, pr.number);
   const token = randomBytes(16).toString("hex");
-  const runId = d.db.createRun({ project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token });
-  for (const old of superseded) {
-    if (old.check_run_id) await d.github().updateCheck(p.installation_id, p.repo, old.check_run_id, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." }).catch((err: Error) => logError("cancel-check", err));
-  }
-  const check = await d.github().createCheck(p.installation_id, p.repo, pr.head.sha, `${d.config.baseUrl}/runs/${runId}`).catch((err: Error) => {
-    logError("create-check", err);
-    return null;
-  });
+  const runId = d.db.createRun({ project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token, fork: fork.fork });
+  // The check that said this head waits for a maintainer becomes the run's check.
+  const hold = d.db.hold(p.id, pr.number);
+  const waiting = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
+  if (waiting) d.db.setHold(p.id, pr.number, { wait_head: null, wait_check: null });
+  await cancelChecks(d, p, superseded);
+  const details = `${d.config.baseUrl}/runs/${runId}`;
+  const check = waiting
+    ? await d
+        .github()
+        .updateCheck(p.installation_id, p.repo, waiting, { status: "queued", detailsUrl: details, title: "Queued", summary: `A maintainer let gespann test this head. Follow it at ${details}.` })
+        .then(() => waiting)
+        .catch((err: Error) => {
+          logError("reuse-check", err);
+          return d.github().createCheck(p.installation_id, p.repo, pr.head.sha, details);
+        })
+        .catch((err: Error) => {
+          logError("create-check", err);
+          return null;
+        })
+    : await d.github().createCheck(p.installation_id, p.repo, pr.head.sha, details).catch((err: Error) => {
+        logError("create-check", err);
+        return null;
+      });
   if (check) d.db.updateRun(runId, { check_run_id: check });
   // A head a person already approved keeps a neutral check; the test still runs and may turn it green.
   const approvedBy = d.db.hold(p.id, pr.number)?.approved_head === pr.head.sha ? d.db.hold(p.id, pr.number)?.approved_by : null;
@@ -1065,7 +1090,6 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     if (action === "closed") return;
   }
   if (!ACTIONS.has(action) || !event || event.state !== "open") return;
-  if (event.head.repo?.full_name !== event.base.repo.full_name) return;
   const p = d.db.projectByRepoId(repo.id);
   if (!p || !p.active || p.setup !== "ready" || !p.recipe) return;
   const trigger = parseRecipe(p.recipe).trigger;
@@ -1104,10 +1128,35 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
         return;
       }
     }
+    // A fork head gespann may not test on its own: its check says what it waits for. A label never
+    // approves fork code, since it stays on the PR across pushes.
+    const fork = forkGate(d.db, p, pr);
+    if (fork.refused) {
+      await waitForMaintainer(d, p, pr, fork, false);
+      await holdPr();
+      return;
+    }
     const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
     if (!known || known.status === "failed") await queueRun(d, p, pr);
     await holdPr();
   });
+}
+
+/**
+ * A fork head that waits gets a gespann check saying why and what starts it, once per head (or again
+ * when `force`, e.g. after a `/gespann test` the host refuses). A newer push supersedes the older head's
+ * test, as for any PR. Call inside withPrLock.
+ */
+async function waitForMaintainer(d: AppDeps, p: Project, pr: PullRequest, fork: ForkGate, force: boolean): Promise<void> {
+  const hold = d.db.hold(p.id, pr.number);
+  if (!force && hold?.wait_head === pr.head.sha && hold.wait_check) return;
+  await cancelChecks(d, p, d.db.supersedeRuns(p.id, pr.number));
+  const again = !!hold?.test_head && hold.test_head !== pr.head.sha;
+  const gh = d.github();
+  const existing = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
+  const check = existing ?? (await gh.createCheck(p.installation_id, p.repo, pr.head.sha, `${d.config.baseUrl}/projects/${p.id}`).catch((err: Error) => (logError("wait-check", err), null)));
+  d.db.setHold(p.id, pr.number, { wait_head: pr.head.sha, wait_check: check });
+  if (check) await gh.updateCheck(p.installation_id, p.repo, check, waitingCheck(fork, again)).catch((err: Error) => logError("wait-check", err));
 }
 
 async function onIssueComment(d: AppDeps, payload: Record<string, unknown>): Promise<void> {
@@ -1116,13 +1165,35 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>): Pro
   const sender = payload.sender as Sender | undefined;
   const repo = payload.repository as { id: number };
   if (payload.action !== "created" || !issue?.pull_request || !comment || !sender || sender.type === "Bot") return;
-  if (!APPROVE.test(comment.body ?? "") || !MAY_APPROVE.has(comment.author_association ?? "")) return;
+  const body = comment.body ?? "";
+  const command = APPROVE.test(body) ? "approve" : TEST.test(body) ? "test" : null;
+  if (!command || !MAY_APPROVE.has(comment.author_association ?? "")) return;
   const p = d.db.projectByRepoId(repo.id);
   if (!p) return;
   await withPrLock(p, issue.number, async () => {
     const pr = await d.github().pull(p.installation_id, p.repo, issue.number);
     // Any open PR: the approval ends its gespann check, so a required check lets it merge.
     if (pr.state !== "open") return;
-    await approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
+    if (command === "approve") return approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
+    await testOnRequest(d, p, pr, sender.login);
   });
+}
+
+/**
+ * `/gespann test` by someone with access to the repository: tests the PR's head as it is now, whatever
+ * the recipe's triggers say. On a fork PR it approves exactly that head; a later push needs a new one.
+ * Call inside withPrLock.
+ */
+async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: string): Promise<void> {
+  if (p.setup !== "ready" || !p.recipe) return;
+  if (isFork(pr)) {
+    const host = hostRefusal(d.db, p);
+    if (host) {
+      await waitForMaintainer(d, p, pr, { fork: true, refused: host, waits: "host" }, true);
+      await d.github().comment(p.installation_id, p.repo, pr.number, `@${login} gespann did not start: ${host}.`).catch((err: Error) => logError("test-reply", err));
+      return;
+    }
+    d.db.setHold(p.id, pr.number, { test_head: pr.head.sha, test_by: login });
+  }
+  await queueRun(d, p, pr).catch((err: Error) => logError("test", err));
 }

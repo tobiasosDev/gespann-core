@@ -50,6 +50,8 @@ export interface RunRow {
   error: string | null;
   /** JSON list of the files in conflict with the base: the PR was not tested. */
   conflict: string | null;
+  /** 1 when the PR comes from a fork: every outside service ran as a fake. */
+  fork?: number;
   /** The run has a video of just the change; set in a project's run list. */
   clip?: boolean;
 }

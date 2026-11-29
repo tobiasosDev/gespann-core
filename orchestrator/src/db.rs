@@ -51,6 +51,8 @@ pub struct Run {
     pub error: Option<String>,
     pub progress: Option<String>,
     pub conflict: Option<String>,
+    /// The PR comes from a fork: the run never gets the project's keys for outside services (docs/access.md).
+    pub fork: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -169,7 +171,7 @@ create table if not exists runs (
   status text not null, outcome text, verdict text, check_run_id integer, comment_id integer,
   token text not null, files text not null default '[]',
   created text not null, started text, finished text, error text, conflict text,
-  progress text, media_cleared text);
+  progress text, media_cleared text, fork integer not null default 0);
 create index if not exists runs_project on runs(project_id, id);
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
@@ -248,6 +250,8 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
         error: r.get("error")?,
         progress: r.get("progress")?,
         conflict: r.get("conflict")?,
+        // The UI adds the column; before it, no run came from a fork (the UI refused them).
+        fork: r.get::<_, Option<i64>>("fork").ok().flatten().unwrap_or(0) != 0,
     })
 }
 
@@ -786,6 +790,19 @@ mod tests {
 
     fn set(db: &Db, sql: &str, p: impl rusqlite::Params) {
         db.with(|c| c.execute(sql, p)).unwrap();
+    }
+
+    #[test]
+    fn a_run_says_whether_its_pr_comes_from_a_fork() {
+        let db = Db::memory().unwrap();
+        let (_, a, _) = owner(&db, 1, "t");
+        let insert = "insert into runs (project_id, pr, head, base, base_ref, status, token, created, fork) values (?, 7, 'h', 'b', 'main', 'queued', 't', '2026-01-01T00:00:00.000Z', ?)";
+        set(&db, insert, rusqlite::params![a, 0]);
+        let branch = db.with(|c| Ok(c.last_insert_rowid())).unwrap();
+        set(&db, insert, rusqlite::params![a, 1]);
+        let fork = db.with(|c| Ok(c.last_insert_rowid())).unwrap();
+        assert!(!db.run(branch).unwrap().unwrap().fork);
+        assert!(db.run(fork).unwrap().unwrap().fork);
     }
 
     #[test]

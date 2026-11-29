@@ -17,6 +17,8 @@ export interface CommentInput {
   gate?: string;
   /** Files in conflict when the head does not merge onto the base: the PR was not tested. */
   conflict?: string[] | null;
+  /** The PR comes from a fork: every outside service ran as a fake. */
+  fork?: boolean;
 }
 
 const ICON: Record<VerdictKind, string> = { PASS: "✅", FAIL: "❌", BLOCKED: "⛔", SKIP: "⏭️" };
@@ -133,13 +135,18 @@ function flagShots(v: Verdict, c: CommentInput): { lines: string[]; shown: Set<s
   return { lines, shown };
 }
 
+/** Why a fork run faked every outside service, for the PR comment, the run page and MCP. */
+export const FORK_FAKES = "the PR comes from a fork, and gespann never hands the project's keys to code from a fork";
+
 /** Which outside services the run faked and which it reached for real (docs/access.md). */
-export function accessLines(access: AccessUse[]): string[] {
+export function accessLines(access: AccessUse[], fork = false): string[] {
   const fakes = access.filter((a) => !a.real);
   const lines: string[] = [];
   if (fakes.length) {
     const one = fakes.length === 1;
-    lines.push("", `🎭 **Tested against a fake:** ${fakes.map((a) => a.about).join(", ")}. What the app does with ${one ? "this service" : "these services"} was tested, not the real ${one ? "one" : "ones"}; a key on the project's Setup page tests the real one on PRs that change its code.`);
+    const why = fork ? `, because ${FORK_FAKES}` : "";
+    const key = fork ? "" : `; a key on the project's Setup page tests the real one on PRs that change its code`;
+    lines.push("", `🎭 **Tested against a fake:** ${fakes.map((a) => a.about).join(", ")}${why}. What the app does with ${one ? "this service" : "these services"} was tested, not the real ${one ? "one" : "ones"}${key}.`);
   }
   for (const a of access.filter((x) => x.real)) lines.push("", `🔑 **Real ${a.about}** with the project's key: ${a.why}.`);
   return lines;
@@ -172,7 +179,7 @@ export function renderComment(c: CommentInput): string {
   if (v?.goals?.length) lines.push("", ...goalTable(v.goals));
   const sideBySide = v ? flagShots(v, c) : { lines: [], shown: new Set<string>() };
   if (v?.flags?.length) lines.push("", ...flagLines(v), ...sideBySide.lines);
-  if (v) lines.push(...accessLines(c.judged?.access ?? []));
+  if (v) lines.push(...accessLines(c.judged?.access ?? [], c.fork));
   if (open.length) lines.push("", ...table(open));
   if (onBase.length)
     lines.push(

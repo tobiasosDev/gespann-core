@@ -61,6 +61,8 @@ export interface PullRequest {
   base: { sha: string; ref: string; repo: { full_name: string } };
   labels: { name: string }[];
   html_url: string;
+  /** The PR author's relation to the base repository: OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ... */
+  author_association?: string;
 }
 
 export interface LinkedIssue {
@@ -332,10 +334,11 @@ export class Github {
     installationId: number,
     repo: string,
     checkId: number,
-    fields: { status?: "queued" | "in_progress" | "completed"; conclusion?: "success" | "failure" | "neutral" | "cancelled" | "skipped"; title?: string; summary?: string; text?: string },
+    fields: { status?: "queued" | "in_progress" | "completed"; conclusion?: "success" | "failure" | "neutral" | "cancelled" | "skipped"; title?: string; summary?: string; text?: string; detailsUrl?: string },
   ): Promise<void> {
     const body: Record<string, unknown> = {};
     if (fields.status) body.status = fields.status;
+    if (fields.detailsUrl) body.details_url = fields.detailsUrl;
     if (fields.conclusion) {
       body.conclusion = fields.conclusion;
       body.completed_at = new Date().toISOString();
