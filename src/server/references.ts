@@ -152,7 +152,7 @@ export async function readImage(raw: string, net: ImageNet = {}, tracker?: Track
  * it never becomes a run file, whose links in the PR comment anyone can open.
  */
 export async function saveImages(dir: string, links: ImageLink[], net: ImageNet = {}, skip: (url: URL) => boolean = () => false, publicRepo = false): Promise<{ images: SavedImage[]; failed: string[] }> {
-  const seen = new Set<string>();
+  const seen = new Map<string, ImageLink & { parsed: URL }>();
   const wanted: (ImageLink & { parsed: URL })[] = [];
   for (const l of links) {
     let parsed: URL;
@@ -161,9 +161,17 @@ export async function saveImages(dir: string, links: ImageLink[], net: ImageNet 
     } catch {
       continue;
     }
-    if (seen.has(parsed.toString()) || skip(parsed)) continue;
-    seen.add(parsed.toString());
-    wanted.push({ ...l, parsed });
+    const known = seen.get(parsed.toString());
+    // The same image in a GitHub issue and a tracker's issue: the tracker's privacy and credentials hold.
+    if (known) {
+      if (l.private) known.private = true;
+      known.tracker ??= l.tracker;
+      continue;
+    }
+    if (skip(parsed)) continue;
+    const entry = { ...l, parsed };
+    seen.set(parsed.toString(), entry);
+    wanted.push(entry);
   }
   const read = await Promise.all(
     wanted.slice(0, MAX_IMAGES).map((l) =>

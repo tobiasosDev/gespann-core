@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use futures::{stream, FutureExt, StreamExt};
 use rusqlite::types::Value as Sql;
 use serde::{Deserialize, Serialize};
@@ -585,13 +585,10 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             let local = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
             let mut given = vec![];
             for r in pr.references.iter().filter(|r| is_given(&r.file)) {
-                match std::fs::read(format!("{local}/{}", r.file)) {
-                    Ok(bytes) => {
-                        sb.write_file(&b.id, &format!("{dir}/work/references/{}", r.file), &bytes).await?;
-                        given.push(json!({ "file": r.file, "from": r.from, "alt": r.alt }));
-                    }
-                    Err(e) => cx.log(&format!("✗ could not hand {} to the tester: {e}", r.file)),
-                }
+                // A target the tester never sees cannot be checked: the attempt fails instead of passing without it.
+                let bytes = std::fs::read(format!("{local}/{}", r.file)).map_err(|e| anyhow!("could not hand {} to the tester: {e}", r.file))?;
+                sb.write_file(&b.id, &format!("{dir}/work/references/{}", r.file), &bytes).await?;
+                given.push(json!({ "file": r.file, "from": r.from, "alt": r.alt }));
             }
             if !given.is_empty() {
                 // finish reads the list to require one entry per image.
