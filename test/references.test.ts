@@ -55,8 +55,8 @@ test("Jira wiki images: attachments of this Jira by file name, external https im
   ];
   const text = 'Wow! Great! It should look like !target.png|width=600,alt="The target"! and !https://cdn.example/mock.png!, see !spec.pdf! and !elsewhere.png!';
   assert.deepEqual(jiraImages(a, text, attachments, "OPS-5"), [
-    { url: "https://acme.atlassian.net/rest/api/2/attachment/content/10001", alt: "The target", from: "OPS-5", tracker: true },
-    { url: "https://cdn.example/mock.png", alt: "https://cdn.example/mock.png", from: "OPS-5" },
+    { url: "https://acme.atlassian.net/rest/api/2/attachment/content/10001", alt: "The target", from: "OPS-5", tracker: "jira", private: true },
+    { url: "https://cdn.example/mock.png", alt: "https://cdn.example/mock.png", from: "OPS-5", private: true },
   ]);
 });
 
@@ -73,9 +73,9 @@ test("reading an image: credentials only for a tracker's own link and its scope,
     "https://cdn.example/big.png": image(Buffer.concat([PNG, Buffer.alloc(6 << 20)])),
   });
   // The Jira lives at /jira on its host: only URLs there get its credentials.
-  const auth = (u: URL) => (u.host === "acme.atlassian.net" && u.pathname.startsWith("/jira/") ? { Authorization: "Basic secret" } : undefined);
+  const auth = (u: URL, t: string) => (t === "jira" && u.host === "acme.atlassian.net" && u.pathname.startsWith("/jira/") ? { Authorization: "Basic secret" } : undefined);
   const net = { fetchImpl: w.fetchImpl, auth };
-  const r = await readImage("https://acme.atlassian.net/jira/rest/api/2/attachment/content/1", net, true);
+  const r = await readImage("https://acme.atlassian.net/jira/rest/api/2/attachment/content/1", net, "jira");
   assert.equal(r.type, "png");
   assert.equal(w.seen[0]?.headers.authorization, "Basic secret");
   assert.equal(w.seen[1]?.headers.authorization, undefined, "the signed redirect target gets no credentials");
@@ -83,11 +83,13 @@ test("reading an image: credentials only for a tracker's own link and its scope,
   // A link from the PR text never carries them, not even when it redirects to the tracker.
   w.seen.length = 0;
   await readImage("https://acme.atlassian.net/jira/rest/api/2/attachment/content/9", net);
-  await readImage("https://evil.example/a.png", net, true);
-  assert.deepEqual(w.seen.map((x) => x.headers.authorization), [undefined, undefined, undefined]);
+  await readImage("https://evil.example/a.png", net, "jira");
+  // Nor a Linear issue's link to the Jira.
+  await readImage("https://acme.atlassian.net/jira/rest/api/2/attachment/content/9", net, "linear");
+  assert.deepEqual(w.seen.map((x) => x.headers.authorization), [undefined, undefined, undefined, undefined]);
   // A redirect on the same host but out of the tracker's path loses them.
   w.seen.length = 0;
-  await readImage("https://acme.atlassian.net/jira/out", net, true);
+  await readImage("https://acme.atlassian.net/jira/out", net, "jira");
   assert.deepEqual(w.seen.map((x) => x.headers.authorization), ["Basic secret", undefined]);
 
   await assert.rejects(readImage("https://cdn.example/badge.svg", { fetchImpl: w.fetchImpl }), /not a PNG/);
@@ -95,6 +97,10 @@ test("reading an image: credentials only for a tracker's own link and its scope,
   await assert.rejects(readImage("https://cdn.example/big.png", { fetchImpl: w.fetchImpl }), /larger than 5 MB/);
   await assert.rejects(readImage("http://cdn.example/a.png", { fetchImpl: w.fetchImpl }), /no https/);
   await assert.rejects(readImage("https://169.254.169.254/latest/meta-data", { fetchImpl: w.fetchImpl }), /private network/);
+  // A self-hosted Jira's private network is open only to its own attachment links.
+  const privateOk = (u: URL, t: string) => t === "jira" && u.hostname === "10.0.0.5";
+  await assert.rejects(readImage("https://10.0.0.5/secure/attachment/1/a.png", { fetchImpl: w.fetchImpl, privateOk }), /private network/);
+  await assert.rejects(readImage("https://10.0.0.5/secure/attachment/1/a.png", { fetchImpl: w.fetchImpl, privateOk }, "linear"), /private network/);
   assert.ok(!w.seen.some((s) => s.url.includes("169.254")), "a private address is never called");
 });
 
@@ -117,7 +123,7 @@ test("saving images: each address once, own screenshots and non-pictures left ou
   assert.ok(!w.seen.some((s) => s.url.includes("gespann.example")));
 
   // On a public repository, a tracker's image reaches the tester but never becomes a public run file.
-  const pub = await saveImages(dir, [{ url: "https://cdn.example/n1.png", alt: "", from: "ENG-3", tracker: true }, { url: "https://cdn.example/n2.png", alt: "", from: "#4" }], { fetchImpl: w.fetchImpl }, () => false, true);
+  const pub = await saveImages(dir, [{ url: "https://cdn.example/n1.png", alt: "", from: "ENG-3", private: true }, { url: "https://cdn.example/n2.png", alt: "", from: "#4" }], { fetchImpl: w.fetchImpl }, () => false, true);
   assert.deepEqual(pub.images.map((i) => i.file), ["private-reference-1.png", "reference-2.png"]);
 
   const many = await saveImages(mkdtempSync(join(tmpdir(), "gespann-refs-")), Object.keys(pages).filter((u) => u.includes("/n")).map((url) => ({ url, alt: "", from: "PR" })), { fetchImpl: w.fetchImpl });
@@ -162,8 +168,17 @@ test("the tester's context: images of GitHub, Linear and Jira issues first, then
   const fetchImpl = (async () =>
     new Response(JSON.stringify({ key: "OPS-5", fields: { summary: "Export", description: "!t.png!", attachment: [{ filename: "t.png", content: "https://acme.atlassian.net/rest/api/2/attachment/content/1", mimeType: "image/png" }] } }))) as unknown as typeof fetch;
   const j = await prContext(withJira, p, 4, { jira }, { fetchImpl, lookup: async () => ["1.2.3.4"] });
-  assert.deepEqual(j.images, [{ url: "https://acme.atlassian.net/rest/api/2/attachment/content/1", alt: "t.png", from: "OPS-5", tracker: true }]);
+  assert.deepEqual(j.images, [{ url: "https://acme.atlassian.net/rest/api/2/attachment/content/1", alt: "t.png", from: "OPS-5", tracker: "jira", private: true }]);
   assert.equal("images" in (j.issues[0] ?? {}), false);
+
+  // A Linear issue: its own upload may carry the Linear key, a link elsewhere is read anonymously; both stay private.
+  const linearFetch = (async () =>
+    new Response(JSON.stringify({ data: { attachmentsForURL: { nodes: [] }, issues: { nodes: [{ identifier: "ENG-3", title: "List", description: "![target](https://uploads.linear.app/a/t.png) ![ref](https://acme.atlassian.net/secure/attachment/1/x.png)", url: "https://linear.app/acme/issue/ENG-3/x" }] } } }))) as unknown as typeof fetch;
+  const l = await prContext({ ...withJira, pull: async () => ({ title: "ENG-3 list", body: "", head: { ref: "b", sha: "h" }, html_url: "u" }) } as unknown as Github, p, 4, { linear: "lin_api_x" }, { fetchImpl: linearFetch });
+  assert.deepEqual(l.images, [
+    { url: "https://uploads.linear.app/a/t.png", alt: "target", from: "ENG-3", private: true, tracker: "linear" },
+    { url: "https://acme.atlassian.net/secure/attachment/1/x.png", alt: "ref", from: "ENG-3", private: true },
+  ]);
 });
 
 const recipe = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:1\n');

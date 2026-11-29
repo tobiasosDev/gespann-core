@@ -274,13 +274,13 @@ export function jiraImages(a: JiraAccess, description: string, attachments: Atta
     const alt = /alt="([^"]*)"/.exec(m[2] ?? "")?.[1] ?? name;
     if (/^https:\/\//i.test(name)) {
       // Somewhere else: read without the Jira credentials.
-      out.push({ url: name, alt, from });
+      out.push({ url: name, alt, from, private: true });
       continue;
     }
     const file = attachments.find((x) => x.filename === name && x.content && (!x.mimeType || x.mimeType.startsWith("image/")));
     if (!file?.content) continue;
     try {
-      if (onJira(a, new URL(file.content))) out.push({ url: file.content, alt, from, tracker: true });
+      if (onJira(a, new URL(file.content))) out.push({ url: file.content, alt, from, tracker: "jira", private: true });
     } catch {
       // No URL: no image.
     }

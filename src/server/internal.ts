@@ -131,8 +131,8 @@ function imageNet(d: AppDeps, linear: string | Error | null, jira: JiraAccess | 
   const site = jira && !(jira instanceof Error) ? jira : null;
   return {
     fetchImpl: d.fetch,
-    auth: (u) => (key && u.origin === "https://uploads.linear.app" ? { Authorization: key } : site && onJira(site, u) ? { Authorization: jiraAuth(site) } : undefined),
-    privateOk: (u) => !!site && !!d.config.jiraAllowPrivate && onJira(site, u),
+    auth: (u, tracker) => (tracker === "linear" ? (key && u.origin === "https://uploads.linear.app" ? { Authorization: key } : undefined) : site && onJira(site, u) ? { Authorization: jiraAuth(site) } : undefined),
+    privateOk: (u, tracker) => tracker === "jira" && !!site && !!d.config.jiraAllowPrivate && onJira(site, u),
   };
 }
 

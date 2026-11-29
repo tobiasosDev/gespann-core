@@ -16,11 +16,16 @@ export interface ImageLink {
   /** `PR`, or the issue's ref (`#12`, `ENG-123`). */
   from: string;
   /**
-   * Found in a Linear or Jira issue: only then may the tracker's credentials go with it. A link in the
-   * PR text or a GitHub issue is read anonymously, so a PR cannot point the owner's key at another file.
+   * The tracker whose own upload or attachment this is: only that tracker's credentials (and, for a
+   * self-hosted Jira, its private network) go with it. Any other link, also one in a tracker's issue,
+   * is read anonymously, so a PR cannot point the owner's key at another file.
    */
-  tracker?: boolean;
+  tracker?: Tracker;
+  /** From a Linear or Jira issue, which may be private: never published with the run of a public repository. */
+  private?: boolean;
 }
+
+export type Tracker = "linear" | "jira";
 
 /** A saved image, as the tester and the orchestrator get it. */
 export interface SavedImage {
@@ -33,10 +38,10 @@ export interface SavedImage {
 /** How images are read. */
 export interface ImageNet {
   fetchImpl?: typeof fetch | undefined;
-  /** Credentials for this URL only (a Linear upload, a Jira attachment); asked only for a tracker's own link. */
-  auth?: (url: URL) => Record<string, string> | undefined;
-  /** This URL may be in a private network (a self-hosted Jira with JIRA_ALLOW_PRIVATE=1). */
-  privateOk?: (url: URL) => boolean;
+  /** That tracker's credentials for this URL, when it is in their scope; asked only for the tracker's own link. */
+  auth?: (url: URL, tracker: Tracker) => Record<string, string> | undefined;
+  /** This URL of that tracker may be in a private network (a self-hosted Jira with JIRA_ALLOW_PRIVATE=1). */
+  privateOk?: (url: URL, tracker: Tracker) => boolean;
 }
 
 export const MAX_IMAGES = 8;
@@ -86,14 +91,16 @@ export function imageType(head: Uint8Array): "png" | "jpg" | "gif" | "webp" | nu
 
 /**
  * Reads one image: https only, public addresses only (unless `privateOk`), redirects checked hop by hop,
- * at most MAX_BYTES. With `withAuth` the credentials go along while the redirects stay on the same
- * origin and in the credentials' scope; after the first hop elsewhere (a signed download) never again.
+ * at most MAX_BYTES. For a `tracker`'s own link its credentials and network exception hold while the
+ * redirects stay on the same origin and in their scope; after the first hop elsewhere (a signed
+ * download) never again.
  */
-export async function readImage(raw: string, net: ImageNet = {}, withAuth = false): Promise<{ type: NonNullable<ReturnType<typeof imageType>>; data: Buffer }> {
+export async function readImage(raw: string, net: ImageNet = {}, tracker?: Tracker): Promise<{ type: NonNullable<ReturnType<typeof imageType>>; data: Buffer }> {
   let url = new URL(raw);
+  let source = tracker;
   for (let hop = 0; ; hop++) {
-    const headers = (withAuth && net.auth?.(url)) || {};
-    const privateOk = net.privateOk?.(url) ?? false;
+    const headers = (source && net.auth?.(url, source)) || {};
+    const privateOk = (source && net.privateOk?.(url, source)) || false;
     if (url.protocol !== "https:" && !(privateOk && url.protocol === "http:")) throw new Error(`${url.protocol} is no https address`);
     const host = url.hostname.replace(/^\[|\]$/g, "");
     // A name is checked when the connection resolves it (publicFetch); an address is checked here.
@@ -109,7 +116,7 @@ export async function readImage(raw: string, net: ImageNet = {}, withAuth = fals
       if (!next || hop >= MAX_HOPS) throw new Error(`${res.status} without a usable redirect`);
       const to = new URL(next, url);
       // A signed redirect target needs no credentials, and a host that redirects elsewhere gets none back.
-      if (to.origin !== url.origin) withAuth = false;
+      if (to.origin !== url.origin) source = undefined;
       url = to;
       continue;
     }
@@ -160,7 +167,7 @@ export async function saveImages(dir: string, links: ImageLink[], net: ImageNet 
   }
   const read = await Promise.all(
     wanted.slice(0, MAX_IMAGES).map((l) =>
-      readImage(l.parsed.toString(), net, l.tracker === true).then(
+      readImage(l.parsed.toString(), net, l.tracker).then(
         (r) => ({ l, r, err: null }),
         (err: Error) => ({ l, r: null, err }),
       ),
@@ -175,7 +182,7 @@ export async function saveImages(dir: string, links: ImageLink[], net: ImageNet 
       failed.push(`an image of ${l.from === "PR" ? "the PR text" : l.from} from ${l.parsed.host}: ${(err?.message ?? "").slice(0, 120)}`);
       continue;
     }
-    const file = `${l.tracker && publicRepo ? "private-" : ""}reference-${images.length + 1}.${r.type}`;
+    const file = `${l.private && publicRepo ? "private-" : ""}reference-${images.length + 1}.${r.type}`;
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, file), r.data);
     images.push({ file, from: l.from, alt: l.alt.replace(/\s+/g, " ").trim().slice(0, 200) });

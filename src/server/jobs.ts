@@ -68,6 +68,7 @@ export async function prContext(gh: Github, p: Project, pr: number, trackers: Tr
     return true;
   });
   const github = new Set((lists[0] ?? []).map((i) => i.ref));
+  const linear = new Set((lists[1] ?? []).map((i) => i.ref));
   const html = (n: number, from: string) =>
     gh.bodyHtml(p.installation_id, p.repo, n).then(
       (h) => imagesInHtml(h, from),
@@ -79,7 +80,12 @@ export async function prContext(gh: Github, p: Project, pr: number, trackers: Tr
   // Only a text with an image costs a request for its rendered form.
   const pictured = (text: string) => /<img\b|!\[/i.test(text);
   const found = await Promise.all([
-    ...issues.map((i) => (github.has(i.ref) ? (pictured(i.body) ? html(Number(i.ref.slice(1)), i.ref) : Promise.resolve([])) : Promise.resolve(i.images ?? imagesInMarkdown(i.body, i.ref).map((x) => ({ ...x, tracker: true }))))),
+    ...issues.map((i) => {
+      if (github.has(i.ref)) return pictured(i.body) ? html(Number(i.ref.slice(1)), i.ref) : Promise.resolve([]);
+      // A Linear upload is read with the Linear key; any other image of a tracker's issue anonymously.
+      if (linear.has(i.ref)) return Promise.resolve(imagesInMarkdown(i.body, i.ref).map((x): ImageLink => ({ ...x, private: true, ...(x.url.startsWith("https://uploads.linear.app/") ? { tracker: "linear" } : {}) })));
+      return Promise.resolve(i.images ?? []);
+    }),
     pictured(pull.body ?? "") ? html(pr, "PR") : Promise.resolve([]),
   ]);
   return { prText: `# ${pull.title}\n\n${pull.body ?? ""}\n`, issues: issues.map(({ images: _, ...i }) => i), images: found.flat(), unread: unread.join("; ") || null };
