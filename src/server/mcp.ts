@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
+import { sizeOfFile } from "../verify/sizes.ts";
 import { preExisting, type Judged } from "../verify/verdict.ts";
 import { CLIP, conflictNote } from "./comment.ts";
 import type { Db, Project, Run } from "./db.ts";
@@ -155,7 +156,8 @@ function showUser(d: McpDeps, run: Run, judged: Judged | null) {
     screenshots.push({ url: fileUrl(d, run, file), check: it.check, result: it.result, observed: it.observed });
     if (screenshots.length === SHOW_SCREENSHOTS) break;
   }
-  const videos = files.filter((f) => kindOf(f) === "video");
+  // A video cut to one screen size (`change.size-phone-s.mp4`) is not the run's video.
+  const videos = files.filter((f) => kindOf(f) === "video" && !sizeOfFile(f));
   const video = videos.includes(CLIP) ? CLIP : videos[0];
   return { screenshots, video: video && !run.media_cleared ? fileUrl(d, run, video) : null, run: runUrl(d, run) };
 }

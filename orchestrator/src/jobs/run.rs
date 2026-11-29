@@ -19,10 +19,10 @@ use super::{cut, never, tail, Cx};
 use crate::codex::with_agent;
 use crate::db::{now, opt_text, text, Db, Project, Run};
 use crate::journal::Long;
-use crate::sandbox::scripts::{clip_recording_script, finish_recording_script, q};
+use crate::sandbox::scripts::{clip_recording_script, crop_sizes_script, finish_recording_script, q};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{change_window, combine, flag_windows, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, start_stage, thumb_command, viewports_of, with_aliases, Progress, Stage, Viewport, FIRST};
+use crate::verify::{change_window, combine, flag_windows, size_file, video_crops, MIRROR_CROPS, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, start_stage, thumb_command, viewports_of, with_aliases, Progress, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -477,6 +477,23 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
                         Ok(())
                     })
                     .await;
+                // With the mirror, each screen size cut out on its own, for the run page and PR comment: from the
+                // clip of the change, which they lead with, else from the whole test.
+                let _ = cx
+                    .jr
+                    .step(&k("record.sizes"), || async move {
+                        let crops = video_crops(sb.read_file(&b.id, &format!("{dir}/work/{MIRROR_CROPS}")).await.ok().flatten().as_deref());
+                        if crops.is_empty() {
+                            return Ok(());
+                        }
+                        let clip = format!("{dir}/out/{CLIP}");
+                        let has_clip = sb.exec(&b.id, &format!("test -s {}", q(&clip)), 30).await.is_ok_and(|r| r.exit_code == Some(0));
+                        let (from, name) = if has_clip { (clip.as_str(), CLIP) } else { (rec.as_str(), "recording.mp4") };
+                        let outs: Vec<(String, u32, u32, u32, u32)> = crops.iter().map(|c| (format!("{dir}/out/{}", size_file(name, &c.id)), c.w, c.h, c.x, c.y)).collect();
+                        let _ = sb.exec(&b.id, &crop_sizes_script(from, &outs), 600).await;
+                        Ok(())
+                    })
+                    .await;
             }
         }
     );
@@ -692,6 +709,8 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
 }
 
 const MAX_FILE: u64 = 100 * 1024 * 1024;
+/// Files of a run kept at most. With the mirror, each screenshot and video comes with one cut-out per size.
+const MAX_FILES: usize = 120;
 
 /// The part of the recording that shows what the PR changes; the run page and PR comment lead with it.
 const CLIP: &str = "change.mp4";
@@ -750,7 +769,7 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, dedupe: bool) -> Re
     names.sort_by_key(|f| !is_video(f));
     let dir = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
     std::fs::create_dir_all(&dir)?;
-    let downloads: Vec<(String, Result<Vec<u8>>)> = stream::iter(names.iter().take(60).cloned())
+    let downloads: Vec<(String, Result<Vec<u8>>)> = stream::iter(names.iter().take(MAX_FILES).cloned())
         .map(|f| async move {
             let data = sb.download(&b.id, &format!("{out}/{f}")).await;
             (f, data)

@@ -334,6 +334,58 @@ pub fn parse_progress(raw: Option<&str>) -> Option<Progress> {
     serde_json::from_str(raw.filter(|r| !r.is_empty())?).ok()
 }
 
+// ---- sizes.ts
+
+/// Where `gespann shot` wrote the mirror's frames on the screen (`MIRROR_CROPS` in sizes.ts), in the run's work dir.
+pub const MIRROR_CROPS: &str = "mirror-crops.json";
+
+/// One size's frame on the screen, in screen pixels.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Crop {
+    pub id: String,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Deserialize)]
+struct CropScreen {
+    w: u32,
+    h: u32,
+}
+
+#[derive(Deserialize)]
+struct Crops {
+    screen: CropScreen,
+    frames: Vec<Crop>,
+}
+
+/// The mirror's frames as the recording can be cut: inside the recording (the screen at even size)
+/// and even, as yuv420p needs. Empty without the file or with one that does not parse.
+pub fn video_crops(raw: Option<&str>) -> Vec<Crop> {
+    let Some(c) = raw.and_then(|r| serde_json::from_str::<Crops>(r).ok()) else { return vec![] };
+    let (sw, sh) = (c.screen.w & !1, c.screen.h & !1);
+    c.frames
+        .into_iter()
+        .filter(|f| !f.id.is_empty() && f.id.len() <= 40 && f.id.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'))
+        .filter_map(|f| {
+            let (x, y) = (f.x & !1, f.y & !1);
+            let w = f.w.min(sw.saturating_sub(x)) & !1;
+            let h = f.h.min(sh.saturating_sub(y)) & !1;
+            (w >= 16 && h >= 16).then_some(Crop { id: f.id, x, y, w, h })
+        })
+        .collect()
+}
+
+/// `change.mp4` cut to the size `phone-s`: `change.size-phone-s.mp4` (`sizeFile` in sizes.ts).
+pub fn size_file(file: &str, id: &str) -> String {
+    match file.rfind('.') {
+        Some(dot) if dot > 0 => format!("{}.size-{id}{}", &file[..dot], &file[dot..]),
+        _ => format!("{file}.size-{id}"),
+    }
+}
+
 // ---- same-screen screenshots
 
 /// Side of the grey thumbnail two screenshots are compared on.
@@ -636,6 +688,17 @@ mod tests {
         // A state the copy could not switch to has no clip.
         let blocked = merge_tester(&p, Some(&plan("pass", "pass", "blocked")), &t(4, 20));
         assert_eq!(flag_windows(&blocked, 2.0), vec![("off", 54.0, 69.0)]);
+    }
+
+    #[test]
+    fn the_mirrors_frames_are_cut_even_and_inside_the_recording() {
+        let raw = r#"{"screen":{"w":2667,"h":1297},"frames":[{"id":"phone-s","x":27,"y":233,"w":375,"h":667},{"id":"desktop","x":1201,"y":233,"w":1500,"h":1100},{"id":"tiny","x":10,"y":10,"w":9,"h":40},{"id":"../x","x":0,"y":0,"w":100,"h":100}]}"#;
+        let c = video_crops(Some(raw));
+        assert_eq!(c, vec![Crop { id: "phone-s".into(), x: 26, y: 232, w: 374, h: 666 }, Crop { id: "desktop".into(), x: 1200, y: 232, w: 1466, h: 1064 }]);
+        assert!(video_crops(Some("{")).is_empty());
+        assert!(video_crops(None).is_empty());
+        assert_eq!(size_file("change.mp4", "phone-s"), "change.size-phone-s.mp4");
+        assert_eq!(size_file("recording.mp4", "desktop-l"), "recording.size-desktop-l.mp4");
     }
 
     #[test]

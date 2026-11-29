@@ -1,5 +1,6 @@
 import { Check, ChevronLeft, ChevronRight, ExternalLink, Maximize2, Minus, Scan, X } from "lucide-react";
 import { type ReactNode, useCallback, useRef, useState } from "react";
+import { aspect, type Size } from "../sizes.ts";
 import { cn } from "./ui.tsx";
 
 export type ShotResult = "pass" | "fail" | "blocked";
@@ -57,8 +58,65 @@ export function ShotList({ shots, className }: { shots: Shot[]; className?: stri
   );
 }
 
+export interface SizeRow {
+  caption: string;
+  result?: ShotResult;
+  /** The screenshot with every size, as the tester saw the mirror. */
+  whole: string;
+  /** The same moment cut to each size, smallest first. */
+  cuts: { size: Size; src: string }[];
+}
+
+/**
+ * One row per screenshot of the mirror, its sizes next to each other at the same height, so each size
+ * is large enough to judge and the sizes of one check sit side by side. Rows wrap on a narrow screen.
+ */
+export function SizeShots({ rows, className }: { rows: SizeRow[]; className?: string }) {
+  const [open, setOpen] = useState<number | null>(null);
+  const flat: Shot[] = rows.flatMap((r) => r.cuts.map((c) => ({ src: c.src, caption: `${c.size.name} ${c.size.width}x${c.size.height}: ${r.caption}`, ...(r.result ? { result: r.result } : {}) })));
+  const first = rows.map((_, i) => rows.slice(0, i).reduce((n, r) => n + r.cuts.length, 0));
+  return (
+    <>
+      <div className={cn("divide-y divide-border", className)}>
+        {rows.map((r, ri) => (
+          <section key={r.whole} className="px-4 py-4">
+            <h3 className="mb-3 flex gap-2 text-body leading-snug">
+              <ResultIcon result={r.result} />
+              <span className="min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]">{r.caption}</span>
+              <a href={r.whole} target="_blank" rel="noreferrer" title="The screenshot with every size, as the tester saw it" className="inline-flex shrink-0 items-center gap-1 text-small text-muted-foreground hover:text-foreground">
+                All sizes <ExternalLink className="size-3.5" />
+              </a>
+            </h3>
+            <div className="flex flex-wrap items-start gap-3">
+              {r.cuts.map((c, ci) => (
+                <figure key={c.src} className="min-w-0" style={{ flex: `${aspect(c.size)} 1 ${Math.round(aspect(c.size) * 180)}px` }}>
+                  <figcaption className="mb-1 truncate text-small text-muted-foreground">
+                    {c.size.name} <span className="font-mono">{`${c.size.width}x${c.size.height}`}</span>
+                  </figcaption>
+                  <button
+                    type="button"
+                    onClick={() => setOpen((first[ri] ?? 0) + ci)}
+                    aria-label={`View full screen: ${c.size.name}, ${r.caption}`}
+                    className="group relative block w-full cursor-zoom-in overflow-hidden rounded-md border border-border bg-background transition-colors hover:border-info/60"
+                  >
+                    <img src={c.src} alt={`${c.size.name}: ${r.caption}`} loading="lazy" className="block h-auto w-full" />
+                    <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
+                      <Maximize2 className="size-4" />
+                    </span>
+                  </button>
+                </figure>
+              ))}
+            </div>
+          </section>
+        ))}
+      </div>
+      {open !== null && <ShotViewer shots={flat} index={open} onIndex={setOpen} onClose={() => setOpen(null)} />}
+    </>
+  );
+}
+
 /** Full-screen viewer: fit to screen or actual size, arrow keys and swipe between shots. */
-function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; index: number; onIndex: (i: number) => void; onClose: () => void }) {
+export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; index: number; onIndex: (i: number) => void; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [actual, setActual] = useState(false);
   const swipe = useRef<{ x: number; y: number } | null>(null);

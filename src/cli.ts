@@ -131,7 +131,7 @@ function sizes(args: Args) {
 
 /** `gespann mirror`: the copy at every size side by side until stopped; prints and writes `{"url"}`. */
 async function cmdMirror(args: Args) {
-  const m = await startMirror({ target: need(str(args, "url"), "--url"), viewports: sizes(args), ...(str(args, "notes") ? { notes: str(args, "notes") as string } : {}), ...(str(args, "port") ? { port: Number(str(args, "port")) } : {}) });
+  const m = await startMirror({ target: need(str(args, "url"), "--url"), viewports: sizes(args), ...(str(args, "notes") ? { notes: str(args, "notes") as string } : {}), ...(str(args, "layout") ? { layout: str(args, "layout") as string } : {}), ...(str(args, "port") ? { port: Number(str(args, "port")) } : {}) });
   const line = JSON.stringify({ url: m.url });
   const out = str(args, "out");
   if (out) writeFileSync(out, `${line}\n`);
@@ -189,7 +189,7 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   verify flag <key> on|off --work dir    switch one feature flag on the running copy (for the tester)
   verify prompt <tester|setup|repair|suggest|release> --input f.json
                                          print an agent prompt (used by the orchestrator)
-  mirror --url u --sizes phone-s,desktop [--notes f] [--out f] [--port n]
+  mirror --url u --sizes phone-s,desktop [--notes f] [--layout f] [--out f] [--port n]
                                          show the copy at every size side by side; what you do in
                                          one size happens in all (until stopped)
   agent <claude|copilot|grok> --prompt f --last f --log f [--key-file f] [--model m] [--effort e]

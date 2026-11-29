@@ -1,4 +1,6 @@
+import { sizeFile, sizeOfFile } from "../verify/sizes.ts";
 import { preExisting, type AccessUse, type Check, type Goal, type Judged, type Verdict, type VerdictKind } from "../verify/verdict.ts";
+import { VIEWPORTS, type Viewport } from "../verify/viewports.ts";
 
 export interface CommentInput {
   outcome: VerdictKind;
@@ -99,6 +101,14 @@ export const CLIP = "change.mp4";
 export const FLAG_CLIP = { off: "change-flag-off.mp4", on: "change-flag-on.mp4" } as const;
 const CLIPS = new Set<string>([CLIP, ...Object.values(FLAG_CLIP)]);
 
+/** The kept cut-outs of `file`, one per screen size of the mirror, smallest size first (src/verify/sizes.ts). */
+export function sizeCuts(file: string, files: string[]): { size: Viewport; file: string }[] {
+  return VIEWPORTS.flatMap((size) => {
+    const cut = sizeFile(file, size.id);
+    return files.includes(cut) ? [{ size, file: cut }] : [];
+  });
+}
+
 /** The screenshots of a flag's checks in one state, kept files only, each once. */
 export function stateShots(checks: Check[], flag: string, state: "off" | "on", files: string[]): string[] {
   return [...new Set(checks.filter((x) => x.flag === flag && x.state === state).flatMap((x) => x.proof ?? []))].filter((f) => IMAGE.test(f) && files.includes(f));
@@ -178,7 +188,7 @@ export function renderComment(c: CommentInput): string {
   // GitHub plays no video from another site, so the recording is a link, above the screenshots.
   // change.mp4 is the part of the recording that shows what the PR changes; it leads when there is one.
   // With a feature flag, each state has a video of its own.
-  const videos = c.files.filter((f) => /\.(mp4|webm)$/i.test(f));
+  const videos = c.files.filter((f) => /\.(mp4|webm)$/i.test(f) && !sizeOfFile(f));
   const clip = videos.find((f) => f === CLIP);
   const whole = videos.find((f) => !CLIPS.has(f));
   const [off, on] = [FLAG_CLIP.off, FLAG_CLIP.on].map((f) => (videos.includes(f) ? f : undefined));
@@ -186,12 +196,31 @@ export function renderComment(c: CommentInput): string {
   if (clip) lines.push("", `🎬 **[Watch the change](${c.fileUrl(clip)})** in the tester's recording${states}${whole ? ` · [whole test](${c.fileUrl(whole)})` : ""}`);
   else if (off && on) lines.push("", `🎬 **Watch the change** with the flag [off](${c.fileUrl(off)}) and [on](${c.fileUrl(on)})${whole ? ` · [whole test](${c.fileUrl(whole)})` : ""}`);
   else if (whole) lines.push("", `🎬 **[Watch the recording](${c.fileUrl(whole)})** of the tester's screen`);
+  // With the mirror, the leading video comes cut to each screen size too.
+  const videoCuts = sizeCuts(clip ?? whole ?? "", c.files);
+  if (videoCuts.length > 1 && (clip || !(off && on))) lines.push("", `📐 **Each screen size on its own:** ${videoCuts.map((x) => `[${x.size.name}](${c.fileUrl(x.file)})`).join(" · ")}`);
 
   // Screenshots already side by side above are not repeated here.
-  const shown = [...new Set([...checks.flatMap((x) => x.proof ?? []), ...(v?.goals ?? []).flatMap((g) => g.proof ?? []), ...(v?.proof ?? [])])].filter((f) => IMAGE.test(f) && c.files.includes(f) && !sideBySide.shown.has(f));
+  const proofs = [...new Set([...checks.flatMap((x) => x.proof ?? []), ...(v?.goals ?? []).flatMap((g) => g.proof ?? []), ...(v?.proof ?? [])])].filter((f) => IMAGE.test(f) && c.files.includes(f) && !sideBySide.shown.has(f));
+  const caption = (f: string, max = 48) => esc(cell(checks.find((x) => x.proof?.includes(f))?.expect ?? v?.goals?.find((g) => g.proof?.includes(f))?.goal ?? f, max).replace(/\\\|/g, "|"));
+  // A screenshot of the mirror shows every size at once: its sizes go next to each other, each as wide as its shape needs.
+  const bySize = proofs.filter((f) => sizeCuts(f, c.files).length > 1);
+  if (bySize.length) {
+    const n = sizeCuts(bySize[0] as string, c.files).length;
+    lines.push("", `<details><summary>📐 ${bySize.length} ${bySize.length === 1 ? "screenshot" : "screenshots"} at ${n} screen sizes, each size on its own</summary>`, "", "<table>");
+    for (const f of bySize) {
+      const cuts = sizeCuts(f, c.files);
+      const total = cuts.reduce((t, x) => t + x.size.width / x.size.height, 0);
+      lines.push(`<tr><td colspan="${cuts.length}"><b>${caption(f, 120)}</b> · <a href="${esc(c.fileUrl(f))}">all sizes</a></td></tr>`);
+      lines.push(
+        `<tr>${cuts.map((x) => `<td width="${Math.round(((x.size.width / x.size.height) / total) * 100)}%" valign="top"><a href="${esc(c.fileUrl(x.file))}"><img src="${esc(c.fileUrl(x.file))}" width="100%" alt="${esc(x.size.name)}: ${caption(f)}"></a><br><sub>${esc(x.size.name)} ${x.size.width}x${x.size.height}</sub></td>`).join("")}</tr>`,
+      );
+    }
+    lines.push("</table>", "", "</details>");
+  }
+  const shown = proofs.filter((f) => !bySize.includes(f));
   if (shown.length) {
-    const caption = (f: string) => esc(cell(checks.find((x) => x.proof?.includes(f))?.expect ?? v?.goals?.find((g) => g.proof?.includes(f))?.goal ?? f, 48).replace(/\\\|/g, "|"));
-    lines.push("", `<details><summary>📸 ${shown.length} ${shown.length === 1 ? "screenshot" : "screenshots"}</summary>`, "", "<table>");
+    lines.push("", `<details><summary>📸 ${shown.length} ${bySize.length ? "other " : ""}${shown.length === 1 ? "screenshot" : "screenshots"}</summary>`, "", "<table>");
     for (let i = 0; i < shown.length; i += 3) {
       const row = shown.slice(i, i + 3).map((f) => `<td width="33%" valign="top"><a href="${esc(c.fileUrl(f))}"><img src="${esc(c.fileUrl(f))}" width="100%" alt="${caption(f)}"></a><br><sub>${caption(f)}</sub></td>`);
       lines.push(`<tr>${row.join("")}</tr>`);
