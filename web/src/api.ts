@@ -354,6 +354,18 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
   return json as T;
 }
 
+/**
+ * The answer of an action, or the server's message when it refused, to show next to the button: a start
+ * the server refuses (e.g. a fork PR that waits for a maintainer's `/gespann test`) must not look like nothing happened.
+ */
+export async function attempt<T>(call: Promise<T>): Promise<{ value: T; error?: undefined } | { value?: undefined; error: string }> {
+  try {
+    return { value: await call };
+  } catch (err) {
+    return { error: (err as Error).message };
+  }
+}
+
 export function ago(iso: string | null): string {
   if (!iso) return "–";
   const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));

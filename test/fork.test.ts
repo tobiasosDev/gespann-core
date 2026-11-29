@@ -10,6 +10,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
 import type { OrchestratorProvider } from "../src/server/internal.ts";
+import { api, attempt } from "../web/src/api.ts";
 
 const RECIPE = `
 version: 1
@@ -107,7 +108,16 @@ function setup(providers: OrchestratorProvider[] = [DOCKER]) {
     const res = await server.request("/mcp", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: n, method: "tools/call", params: { name, arguments: args } }) });
     return ((await res.json()) as { result: { isError?: boolean; content: { text: string }[]; structuredContent?: Record<string, unknown> } }).result;
   };
-  return { db, gh, pushed, say, start, mcp, runs: () => db.runsOfPr(id, 7, 50), hold: () => db.hold(id, 7) };
+  // The web app's own fetch calls, signed in as the owner, answered by this server.
+  db.createSession("s".repeat(64), u.id);
+  const browser = <T>(fn: () => Promise<T>): Promise<T> => {
+    const real = globalThis.fetch;
+    globalThis.fetch = ((url: string, init: RequestInit = {}) => server.request(url, { ...init, headers: { ...(init.headers as Record<string, string>), cookie: `gs=${"s".repeat(64)}` } })) as typeof fetch;
+    return fn().finally(() => {
+      globalThis.fetch = real;
+    });
+  };
+  return { db, gh, pushed, say, start, mcp, browser, projectId: id, runs: () => db.runsOfPr(id, 7, 50), hold: () => db.hold(id, 7) };
 }
 
 test("a fork PR by someone with access to the repository is tested on its own, like a branch", async () => {
@@ -243,6 +253,33 @@ test("on an ssh sandbox host fork PRs are not started, also not with /gespann te
   allowed.gh.current = forkPr("MEMBER");
   await allowed.pushed();
   assert.equal(allowed.runs()[0]?.fork, 1);
+});
+
+test("the Runs page's Test PR and the run page's Rerun show why the server did not start an unapproved fork PR", async () => {
+  const { gh, pushed, browser, projectId, runs, db } = setup();
+  await pushed();
+  const tested = await browser(() => attempt(api<{ runId?: number }>(`/projects/${projectId}/runs`, { pr: 7 })));
+  assert.equal(tested.value, undefined);
+  assert.match(tested.error ?? "", /a maintainer reads the change and comments `\/gespann test` on the PR to test head aaaaaaa/);
+  assert.deepEqual(runs(), [], "nothing started");
+
+  // An earlier run of the PR: Rerun on its page says the same.
+  const old = db.createRun({ project_id: projectId, pr: 7, title: "t", head: "9".repeat(40), base: "b".repeat(40), base_ref: "main", token: "4".repeat(32), fork: true });
+  db.updateRun(old, { status: "done", outcome: "PASS" });
+  const rerun = await browser(() => attempt(api<{ runId: number }>(`/runs/${old}/rerun`, {})));
+  assert.match(rerun.error ?? "", /comments `\/gespann test`/);
+
+  // On an ssh host the reason is the host.
+  const ssh = setup([{ ...DOCKER, spec: "ssh", kind: "ssh", forks: false }]);
+  await ssh.pushed();
+  const onSsh = await ssh.browser(() => attempt(api<{ runId?: number }>(`/projects/${ssh.projectId}/runs`, { pr: 7 })));
+  assert.match(onSsh.error ?? "", /does not test pull requests from forks: its sandbox host \(ssh\) does not keep projects apart/);
+
+  // A start the server takes still returns the run, with no error to show.
+  gh.current = forkPr("MEMBER");
+  const ok = await browser(() => attempt(api<{ runId?: number }>(`/projects/${projectId}/runs`, { pr: 7 })));
+  assert.equal(ok.error, undefined);
+  assert.equal(ok.value?.runId, runs()[0]?.id);
 });
 
 test("without a word from the orchestrator about its sandbox host, fork PRs wait", async () => {

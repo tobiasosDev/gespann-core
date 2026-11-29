@@ -1,6 +1,6 @@
 import { Check, Circle, ExternalLink, Loader2, Play, Sparkles, Wrench, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { ago, api, type ProjectDetail } from "../api.ts";
+import { ago, api, attempt, type ProjectDetail } from "../api.ts";
 import { AccessCard } from "../components/Access.tsx";
 import { PrRuns, RunsPanel } from "../components/PrRuns.tsx";
 import { ScreenSizes } from "../components/ScreenSizes.tsx";
@@ -43,6 +43,8 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
   const [editing, setEditing] = useState(false);
   const [pr, setPr] = useState("");
   const [busy, setBusy] = useState(false);
+  /** Why the server did not start the PR asked for with "Test PR". */
+  const [startError, setStartError] = useState<string | null>(null);
   /** Shown at once on a click; the server's list takes over again after the save. */
   const [sizes, setSizes] = useState<string[] | null>(null);
 
@@ -393,6 +395,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                 runs={p.runs}
                 closed={p.closed}
                 header={
+                  <>
                   <CardHeader
                     // Never broken over two lines: on a narrow phone the form wraps under the title instead.
                     title={<span className="whitespace-nowrap">Pull requests</span>}
@@ -406,8 +409,10 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                         className="flex items-center gap-2"
                         onSubmit={async (e) => {
                           e.preventDefault();
-                          const r = await post("/runs", { pr: Number(pr) });
-                          if (r.runId) navigate(`/runs/${r.runId}`);
+                          setStartError(null);
+                          const r = await attempt(post("/runs", { pr: Number(pr) }));
+                          if (r.error !== undefined) setStartError(r.error);
+                          else if (r.value.runId) navigate(`/runs/${r.value.runId}`);
                         }}
                       >
                         <Input value={pr} onChange={(e) => setPr(e.target.value.replace(/\D/g, ""))} placeholder="PR #" inputMode="numeric" aria-label="Pull request number" className="h-11 w-20 font-mono sm:h-9" disabled={setup !== "done"} />
@@ -417,6 +422,12 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                       </form>
                     }
                   />
+                  {startError && (
+                    <p role="alert" className="px-4 pb-3 text-body text-bad">
+                      {startError}
+                    </p>
+                  )}
+                  </>
                 }
               />
             </div>
