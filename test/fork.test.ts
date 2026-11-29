@@ -400,6 +400,7 @@ test("a malicious fork commit: the check and a comment name the lines, and only 
 
   await say("/gespann test anyway", "MEMBER");
   assert.deepEqual(runs(), [], "anyway without the commit approves nothing");
+  assert.ok((gh.comments.at(-1) ?? "").includes(`\`\`\`\n/gespann test ${HEAD} anyway\n\`\`\` Its scan says it looks malicious`), "the command to copy already carries anyway");
   await say(`/gespann test ${HEAD} anyway`, "CONTRIBUTOR");
   assert.deepEqual(runs(), [], "anyway still needs access to the repository");
   await say(`/gespann test ${HEAD} anyway`, "MEMBER");

@@ -1242,7 +1242,11 @@ async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: str
       if (sha !== pr.head.sha.toLowerCase()) {
         await waitForMaintainer(d, p, pr, { fork: true, refused: maintainerNeeded(pr), waits: "maintainer" }, true);
         const named = sha ? `Your comment names \`${sha.slice(0, 12)}\`, but the PR's head is now \`${pr.head.sha.slice(0, 12)}\`. ` : "";
-        await reply(`gespann did not start: a PR from a fork is approved per commit. ${named}To test the current head, comment:\n\n\`\`\`\n${testCommand(pr)}\n\`\`\``);
+        // The current head's scan (just made or read by waitForMaintainer) decides whether the command needs `anyway`.
+        const malicious = (await scanFork(d, p, pr)).scan?.level === "malicious";
+        const command = malicious ? `${testCommand(pr)} anyway` : testCommand(pr);
+        const why = malicious ? " Its scan says it looks malicious (see the check), so read it first; the command needs `anyway`." : "";
+        await reply(`gespann did not start: a PR from a fork is approved per commit. ${named}To test the current head, comment:\n\n\`\`\`\n${command}\n\`\`\`${why}`);
         return;
       }
       // A commit the scan calls malicious needs `anyway`: the maintainer saw the findings.
