@@ -294,85 +294,75 @@ pub fn keep(ctx: &Ctx, owner_id: i64, auth: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// The job tests a PR from a fork: whatever its sandbox hands back may have been written by the PR's code.
-pub fn fork_job(ctx: &Ctx, job_id: i64) -> bool {
-    ctx.db.job(job_id).ok().flatten().and_then(|j| j.run_id).and_then(|id| ctx.db.run(id).ok().flatten()).is_some_and(|r| r.fork)
-}
-
-const JWT: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::URL_SAFE, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
-
-/// The ChatGPT account a token's OpenAI claims name (`https://api.openai.com/auth`.`chatgpt_account_id`).
-/// Read without checking the signature: a real token of another account still names that account.
-fn jwt_account(token: &str) -> Option<String> {
-    let payload = JWT.decode(token.split('.').nth(1)?).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&payload).ok()?;
-    v.pointer("/https:~1~1api.openai.com~1auth/chatgpt_account_id").and_then(|a| a.as_str()).filter(|a| !a.is_empty()).map(str::to_string)
-}
-
-/// Why a Codex sign-in read back from a fork run's sandbox must not replace the stored one, or None
-/// when it may. The PR's code could have written that file: it is kept only when it is well-formed,
-/// names the stored account in `tokens.account_id` and in its tokens' own claims, and is not older.
-/// Codex may genuinely refresh during the run, and OpenAI takes each refresh token once, so a real
-/// refresh has to be kept rather than dropped.
-pub fn fork_refusal(stored: &str, returned: &str) -> Option<String> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(returned) else { return Some("it is not a well-formed sign-in (no JSON)".into()) };
-    let Some(tokens) = v.get("tokens").and_then(|t| t.as_object()) else { return Some("it is not a well-formed sign-in (no tokens)".into()) };
-    let field = |f: &str| tokens.get(f).and_then(|t| t.as_str()).filter(|t| !t.is_empty());
-    for f in ["id_token", "access_token", "refresh_token", "account_id"] {
-        if field(f).is_none() {
-            return Some(format!("it is not a well-formed sign-in (no {f})"));
-        }
-    }
-    if refreshed_at(returned) == 0 {
-        return Some("it is not a well-formed sign-in (no readable last_refresh)".into());
-    }
-    let account_id = field("account_id").unwrap_or_default();
-    match jwt_account(field("id_token").unwrap_or_default()) {
-        None => return Some("its id token names no ChatGPT account".into()),
-        Some(a) if a != account_id => return Some("its id token names another account than its account_id".into()),
-        Some(_) => {}
-    }
-    if jwt_account(field("access_token").unwrap_or_default()).is_some_and(|a| a != account_id) {
-        return Some("its access token names another account than its account_id".into());
-    }
-    let mine = account(stored);
-    if mine.is_empty() {
-        return Some("the stored sign-in names no account to compare it with".into());
-    }
-    if account_id != mine {
-        return Some("it belongs to another ChatGPT account".into());
-    }
-    if refreshed_at(returned) < refreshed_at(stored) {
-        return Some("it is older than the stored sign-in".into());
-    }
-    None
-}
-
-/// Keeps a sign-in the job's sandbox handed back (`keep`); from a fork run only past `fork_refusal`,
-/// otherwise the stored one stays and the job log says why. True when it was stored.
-fn keep_logged(ctx: &Ctx, j: &Journal, owner_id: i64, auth: &str) -> bool {
-    if fork_job(ctx, j.job_id) {
-        let stored = ctx.db.codex_auth(owner_id).ok().flatten().and_then(|s| open(&ctx.cfg.session_secret, &s).ok());
-        let refused = match &stored {
-            Some(s) if s == auth => return false,
-            Some(s) => fork_refusal(s, auth),
-            None => Some("there is no stored sign-in to compare it with".into()),
-        };
-        if let Some(why) = refused {
-            let _ = ctx.db.append_log(j.job_id, &format!("✗ kept the stored Codex sign-in: the one read back from this fork run's sandbox was not taken, {why}"));
-            crate::log("warn", &format!("job {}: a Codex sign-in read back from a fork run was refused: {why}", j.job_id));
-            return false;
-        }
-    }
+fn keep_logged(ctx: &Ctx, owner_id: i64, auth: &str) -> bool {
     keep(ctx, owner_id, auth).unwrap_or_else(|e| {
         crate::log("warn", &format!("could not keep the refreshed Codex sign-in of user {owner_id}: {e:#}"));
         false
     })
 }
 
+/// A fork run never keeps a sign-in its sandbox hands back: the PR's code could have swapped the
+/// refresh token inside a copy that otherwise looks genuine. So that Codex has no reason to refresh
+/// inside that sandbox (OpenAI takes each refresh token once), a sign-in older than this is refreshed
+/// first, outside it. Codex refreshes after 8 days; a day of margin covers the longest run.
+pub const FORK_REFRESH_AFTER_MS: i64 = 7 * 86_400_000;
+
+/// Codex refreshes a sign-in whose `last_refresh` is old enough; this copy says it is.
+fn backdated(auth: &str) -> Result<String> {
+    let mut v: serde_json::Value = serde_json::from_str(auth)?;
+    let o = v.as_object_mut().ok_or_else(|| anyhow!("the stored sign-in is not a JSON object"))?;
+    o.insert("last_refresh".into(), json!("2000-01-01T00:00:00Z"));
+    Ok(v.to_string())
+}
+
+/// Before a fork run's Codex step: refreshes the owner's sign-in when it is older than
+/// `FORK_REFRESH_AFTER_MS`, in a fresh sandbox that never sees PR code (like the sign-in sandbox).
+/// There Codex runs one tiny prompt on a copy marked as due, its refreshed sign-in is kept, and the
+/// sandbox is deleted. An error means the fork run must not start Codex.
+pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes) -> Result<()> {
+    let current = || -> Result<String> {
+        let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;
+        open(&ctx.cfg.session_secret, &sealed)
+    };
+    let fresh = |auth: &str| now_ms() - refreshed_at(auth) <= FORK_REFRESH_AFTER_MS;
+    if fresh(&current()?) {
+        return Ok(());
+    }
+    // One refresh per owner at a time, also against branch runs that refresh in their own sandboxes.
+    let _guard = ctx.locks.lock("codex-refresh", owner_id).await;
+    let before = current()?;
+    if fresh(&before) {
+        return Ok(());
+    }
+    let id = sb.create(CreateOpts { name: format!("gespann-refresh-{owner_id}"), purpose: Purpose::Login, labels: vec![("gespann_login".into(), owner_id.to_string())], ttl_seconds: Some(900) }).await?;
+    let refreshed = async {
+        sb.ensure_running(&id).await?;
+        let file = auth_file(sb, &id);
+        sb.exec(&id, "mkdir -p ~/.codex && umask 077 && : > ~/.codex/auth.json", 30).await?;
+        sb.write_file(&id, &file, backdated(&before)?.as_bytes()).await?;
+        let r = sb.exec(&id, "codex exec --json --skip-git-repo-check -c model_reasoning_effort=low 'Reply with OK.' < /dev/null > /dev/null 2>&1", 300).await?;
+        let after = sb.read_file(&id, &file).await?.unwrap_or_default();
+        if refreshed_at(&after) <= refreshed_at(&before) {
+            bail!("Codex did not refresh it (exit {})", r.exit_code.map_or_else(|| "none".into(), |c| c.to_string()));
+        }
+        // Another job may have stored a newer one meanwhile; then that one is fresh.
+        if !keep(ctx, owner_id, &after)? && !fresh(&current()?) {
+            bail!("the refreshed sign-in could not be stored");
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = sb.remove(&id).await {
+        crate::log("warn", &format!("could not delete the refresh sandbox {id}: {e:#}"));
+    }
+    refreshed.map_err(|e: anyhow::Error| anyhow!("the Codex sign-in is due for a refresh, which gespann does outside a fork PR's sandbox, and that failed: {e:#}. Run the test again, or sign in to Codex again in Settings."))
+}
+
 /// `withCodex`: the owner's sign-in in the sandbox while `f` runs, refreshed copies shared at once.
 /// Under the journal key `key`: on a takeover the sign-in is not written again (Codex may have
-/// refreshed the copy in the sandbox meanwhile), only watched and read back.
+/// refreshed the copy in the sandbox meanwhile), only watched and read back. In a fork run
+/// (`j.fork`) nothing is read back: the sign-in is refreshed beforehand if it could come due
+/// (`refresh_before_fork`), and whatever the sandbox holds afterwards is deleted, never kept.
 pub async fn with_codex<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
@@ -384,15 +374,19 @@ where
     if j.step_done(&done)? {
         return f().await;
     }
+    // Before the sign-in is written once: a takeover attaches to the Codex step already running.
+    if j.fork && !j.step_done(&format!("{key}.auth"))? {
+        refresh_before_fork(ctx, owner_id, sb).await?;
+    }
     let current = || -> Result<String> {
         let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;
         open(&ctx.cfg.session_secret, &sealed)
     };
     let mut before = current()?;
     // While a refresh is due, one job of the owner at a time starts Codex; the others wait until its
-    // Codex refreshed (or it ended), then start with the new sign-in.
+    // Codex refreshed (or it ended), then start with the new sign-in. A fork run refreshed it first.
     let refreshing = Mutex::new(None);
-    if refresh_due(&before, now_ms()) {
+    if !j.fork && refresh_due(&before, now_ms()) {
         let guard = ctx.locks.lock("codex-refresh", owner_id).await;
         before = current()?;
         if refresh_due(&before, now_ms()) {
@@ -402,8 +396,6 @@ where
     let release = || drop(refreshing.lock().expect("refresh guard").take());
     let file = auth_file(sb, sandbox_id);
     let before = before;
-    // The last copy looked at: the one written, then each one read back.
-    let seen = Mutex::new(before.clone());
     let outcome = async {
         j.step(&format!("{key}.auth"), || async {
             sb.exec(sandbox_id, "mkdir -p ~/.codex && umask 077 && : > ~/.codex/auth.json", 30).await?;
@@ -411,14 +403,15 @@ where
             Ok(true)
         })
         .await?;
+        if j.fork {
+            return f().await;
+        }
         // Shares a refresh while the job still runs, so jobs starting meanwhile get the new sign-in.
-        // Each copy is looked at once: a refused one is not refused (and logged) again every few seconds.
         let watcher = async {
             loop {
                 tokio::time::sleep(Duration::from_secs(WATCH_SECS)).await;
                 if let Ok(Some(now)) = sb.read_file(sandbox_id, &file).await {
-                    let new = { std::mem::replace(&mut *seen.lock().expect("seen"), now.clone()) != now };
-                    if new && keep_logged(ctx, j, owner_id, &now) {
+                    if now != before && keep_logged(ctx, owner_id, &now) {
                         release();
                     }
                 }
@@ -431,8 +424,10 @@ where
     }
     .await;
     if let Ok(Some(after)) = sb.read_file(sandbox_id, &file).await {
-        if after != *seen.lock().expect("seen") {
-            keep_logged(ctx, j, owner_id, &after);
+        if after != before && j.fork {
+            let _ = ctx.db.append_log(j.job_id, "the Codex sign-in in this fork run's sandbox changed; it is deleted, not kept: a fork run never hands a sign-in back");
+        } else if after != before {
+            keep_logged(ctx, owner_id, &after);
         }
     }
     release();
@@ -447,14 +442,17 @@ where
 /// copy Codex refreshed is kept, and auth.json leaves the sandbox, as `with_codex` would have done. No
 /// Codex step of the job runs any more, so whatever auth.json the sandbox has is the job's, also one
 /// written just before an orchestrator stopped. Scopes count as given back only once that worked.
+/// A fork run keeps nothing: its sign-ins only leave the sandbox.
 pub async fn give_back(ctx: &Ctx, j: &Journal, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str) -> Result<()> {
-    if let Some(now) = sb.read_file(sandbox_id, &auth_file(sb, sandbox_id)).await? {
-        keep_logged(ctx, j, owner_id, &now);
-    }
-    // Grok may have refreshed its sign-in too; xAI may hand out each refresh token once.
-    if let Some(now) = sb.read_file(sandbox_id, &format!("{}/{}", sb.home(sandbox_id), crate::agent_auth::GROK_AUTH_FILE)).await? {
-        if let Err(e) = crate::agent_auth::keep_grok_for(ctx, j, owner_id, &now) {
-            crate::log("warn", &format!("could not keep the refreshed Grok sign-in of user {owner_id}: {e:#}"));
+    if !j.fork {
+        if let Some(now) = sb.read_file(sandbox_id, &auth_file(sb, sandbox_id)).await? {
+            keep_logged(ctx, owner_id, &now);
+        }
+        // Grok may have refreshed its sign-in too; xAI may hand out each refresh token once.
+        if let Some(now) = sb.read_file(sandbox_id, &format!("{}/{}", sb.home(sandbox_id), crate::agent_auth::GROK_AUTH_FILE)).await? {
+            if let Err(e) = crate::agent_auth::keep_grok(ctx, owner_id, &now) {
+                crate::log("warn", &format!("could not keep the refreshed Grok sign-in of user {owner_id}: {e:#}"));
+            }
         }
     }
     let rm = sb.exec(sandbox_id, &format!("rm -f ~/.codex/auth.json ~/{OPENROUTER_KEY_FILE} ~/{AGENT_KEY_FILE} ~/{}", crate::agent_auth::GROK_AUTH_FILE), 30).await?;

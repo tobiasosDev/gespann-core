@@ -1017,6 +1017,9 @@ const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
 };
 
 async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number> {
+  // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
+  // only one of the project's own repository, by id, is tested.
+  if (!sameRepository(p, pr)) throw new HttpError(409, `${p.repo}#${pr.number} is not in the project's repository: it was renamed or replaced since gespann connected it`);
   // PR code runs in the project's sandbox next to the agent's sign-in: a fork's head only when its author
   // has access to the repository or a maintainer approved exactly this head (fork.ts).
   const fork = forkGate(d.db, p, pr);

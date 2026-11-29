@@ -96,7 +96,7 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
     if proof.await.is_err() {
         cx.log("no setup-proof.png");
     }
-    check_copy(cx, b, &k("check"), true).await?;
+    check_copy(cx, b, &k("check"), true, false).await?;
     cx.jr.step(&k("bundle"), || save_bundle(cx, p, b)).await?;
     // Codex's concrete checks become the project's checks unless the team wrote their own.
     let own = db.project(p.id)?.map(|p| p.criteria.trim().to_string()).unwrap_or_default();
@@ -121,11 +121,13 @@ struct Prepared {
 
 /// Independent check that the copy comes up from the recipe without Codex, answers, and goes down
 /// without teardown errors. Runs on whatever the checkout has at HEAD. `pre` keys its steps.
-pub(crate) async fn check_copy(cx: &Cx<'_>, b: &Sbx, pre: &str, cancellable: bool) -> Result<()> {
+/// `fork`: the check runs in a fork run's sandbox, so `prepare` gets `--fork` and hands no recipe
+/// command a key, also not one from the sandbox's environment.
+pub(crate) async fn check_copy(cx: &Cx<'_>, b: &Sbx, pre: &str, cancellable: bool, fork: bool) -> Result<()> {
     let k = |s: &str| format!("{pre}.{s}");
     cx.note(&k("log"), "checking the recipe without Codex: prepare, check that the copy answers, tear down").await;
     let cancelled = || cancellable && cx.stopped();
-    let prep = long(cx, b, &k("prepare"), &with_env(b, &format!("cd {} && gespann verify prepare --recipe {} --pr 0 --head HEAD --base HEAD", b.repo, b.recipe)), Duration::from_secs(60 * 60), &cancelled).await?;
+    let prep = long(cx, b, &k("prepare"), &with_env(b, &copy_check_command(b, fork)), Duration::from_secs(60 * 60), &cancelled).await?;
     let line = last_json::<Prepared>(&prep.tail);
     let up = async {
         if prep.timed_out {
@@ -159,6 +161,11 @@ pub(crate) async fn check_copy(cx: &Cx<'_>, b: &Sbx, pre: &str, cancellable: boo
     }
     cx.log(&format!("the copy came up at {url} (HTTP {http}) and went down cleanly"));
     Ok(())
+}
+
+/// The `prepare` of the recipe check, on the checkout as it is.
+fn copy_check_command(b: &Sbx, fork: bool) -> String {
+    format!("cd {} && gespann verify prepare --recipe {} --pr 0 --head HEAD --base HEAD{}", b.repo, b.recipe, if fork { " --fork" } else { "" })
 }
 
 /// An iOS app's copy: `env.url` names its bundle id on the booted simulator.

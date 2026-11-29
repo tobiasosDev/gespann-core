@@ -710,6 +710,17 @@ impl Db {
             Ok(())
         })
     }
+    /// Forgets a slot only while it still names this sandbox: a cleanup running at the same time, or a
+    /// slot id taken again since, is left alone. True when it was forgotten.
+    pub fn drop_slot_if(&self, id: i64, sandbox_id: &str) -> Result<bool> {
+        self.with(|c| {
+            let n = c.execute("delete from slots where id = ? and sandbox_id = ?", rusqlite::params![id, sandbox_id])?;
+            if n > 0 {
+                c.execute("update projects set sandbox_id = null where sandbox_id = ?", [sandbox_id])?;
+            }
+            Ok(n > 0)
+        })
+    }
     pub fn release_slots(&self, job_id: i64) -> Result<()> {
         self.with(|c| c.execute("update slots set job_id = null where job_id = ?", [job_id]).map(|_| ()))
     }

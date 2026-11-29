@@ -230,6 +230,24 @@ test("a comment or event whose PR, fetched by the stored name, is in another rep
   assert.deepEqual(gh.created, []);
 });
 
+test("Test PR, Rerun and MCP rerun refuse a PR that, fetched by the stored name, is in another repository", async () => {
+  const { gh, start, mcp, browser, projectId, runs, db } = setup();
+  // A branch PR by a member: everything else would let it run.
+  gh.current = forkPr("MEMBER", HEAD, { head: { sha: HEAD, ref: "f", repo: { full_name: "o/r" } }, base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r", id: 99 } } });
+  const manual = await start();
+  assert.equal(manual.status, 409);
+  assert.match(((await manual.json()) as { error: string }).error, /not in the project's repository/);
+  const old = db.createRun({ project_id: projectId, pr: 7, title: "t", head: "9".repeat(40), base: "b".repeat(40), base_ref: "main", token: "5".repeat(32) });
+  db.updateRun(old, { status: "done", outcome: "PASS" });
+  const rerun = await browser(() => attempt(api<{ runId: number }>(`/runs/${old}/rerun`, {})));
+  assert.match(rerun.error ?? "", /not in the project's repository/);
+  const viaMcp = await mcp("rerun", { repo: "o/r", pr: 7 });
+  assert.equal(viaMcp.isError, true);
+  assert.match(viaMcp.content[0]!.text, /not in the project's repository/);
+  assert.deepEqual(runs().map((r) => r.id), [old], "nothing started");
+  assert.deepEqual(gh.created, []);
+});
+
 test("a /gespann test by someone without access, by a bot, or other text starts nothing", async () => {
   const { pushed, say, runs, hold } = setup();
   await pushed();

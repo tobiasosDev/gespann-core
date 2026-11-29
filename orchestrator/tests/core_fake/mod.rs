@@ -26,6 +26,10 @@ pub struct Fake {
     pub removed: Mutex<Vec<String>>,
     pub files: Mutex<HashMap<String, String>>,
     pub capacity: Mutex<Option<(u32, f64)>>,
+    /// An `exec` whose command contains the key writes this (path, text): e.g. Codex refreshing its sign-in.
+    pub exec_writes: Mutex<HashMap<String, (String, String)>>,
+    /// The sandbox of each `exec`.
+    pub exec_ids: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -64,8 +68,13 @@ impl Sandboxes for Fake {
         self.removed.lock().unwrap().push(id.to_string());
         Ok(())
     }
-    async fn exec(&self, _: &str, command: &str, _: u64) -> Result<CommandResult> {
+    async fn exec(&self, id: &str, command: &str, _: u64) -> Result<CommandResult> {
         self.execs.lock().unwrap().push(command.to_string());
+        self.exec_ids.lock().unwrap().push(id.to_string());
+        let writes: Vec<(String, String)> = self.exec_writes.lock().unwrap().iter().filter(|(k, _)| command.contains(k.as_str())).map(|(_, v)| v.clone()).collect();
+        for (path, text) in writes {
+            self.set_file(&path, &text);
+        }
         if command.starts_with("rm -f ~/.codex/auth.json") {
             self.files.lock().unwrap().remove("/home/user/.codex/auth.json");
         }

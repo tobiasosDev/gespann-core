@@ -57,9 +57,9 @@ impl Cx<'_> {
     }
 
     /// The job tests a PR from a fork: it gets a fresh sandbox of its own, deleted when it ends, and
-    /// nothing it changes flows back to the project (boxes.rs, repair.rs).
+    /// nothing it changes flows back to the project (boxes.rs, repair.rs, codex.rs). Read once with the job.
     pub fn fork(&self) -> bool {
-        self.job.run_id.is_some_and(|id| self.ctx.db.run(id).ok().flatten().is_some_and(|r| r.fork))
+        self.jr.fork
     }
 
     /// The job was cancelled, or a newer push superseded its run: what it still runs stops, and it reports nothing.
@@ -118,7 +118,18 @@ pub async fn process(ctx: Arc<Ctx>, job: Job) {
             return;
         }
     };
-    let cx = Cx { ctx, jr: Journal::new(ctx.db.clone(), job.id), job: &job, sb };
+    // Whether the job's PR comes from a fork decides what its sandbox may hand back: read once, and a job
+    // that cannot tell does not run (it counts as a fork while it fails, so nothing is trusted).
+    let fork = match job.run_id.map(|id| ctx.db.run(id)) {
+        None => Ok(false),
+        Some(Ok(Some(run))) => Ok(run.fork),
+        Some(Ok(None)) => Err(anyhow!("run gone")),
+        Some(Err(e)) => Err(anyhow!("could not tell whether the run's pull request comes from a fork: {e:#}")),
+    };
+    let cx = Cx { ctx, jr: Journal::new(ctx.db.clone(), job.id).with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb };
+    if let Err(e) = fork {
+        return failed(&cx, &p, &format!("{e:#}")).await;
+    }
     match body(&cx, &p).await {
         Ok(Flow::Ended) => {}
         Ok(Flow::Done) => {
@@ -282,11 +293,13 @@ async fn release_slots(cx: &Cx<'_>) {
         let _ = cx.sb().stop(&s.sandbox_id).await;
         if s.fork {
             match cx.sb().remove(&s.sandbox_id).await {
-                Ok(()) => cx.log(&format!("deleted sandbox {}: it was this fork run's alone", s.sandbox_id)),
-                Err(e) => crate::log("warn", &format!("could not delete the fork sandbox {}: {e:#}", s.sandbox_id)),
+                Ok(()) => {
+                    let _ = db.drop_slot_if(s.id, &s.sandbox_id);
+                    cx.log(&format!("deleted sandbox {}: it was this fork run's alone", s.sandbox_id));
+                }
+                // Kept, marked as a fork's: never handed to another job, and deleted at the project's next job.
+                Err(e) => cx.log(&format!("✗ could not delete sandbox {} of this fork run yet; it is never reused and deleted at the project's next job: {e:#}", s.sandbox_id)),
             }
-            // Forgotten either way: a sandbox that could not be deleted is never handed to another job.
-            let _ = db.drop_slot(s.id);
         }
     }
     let _ = db.release_slots(cx.job.id);

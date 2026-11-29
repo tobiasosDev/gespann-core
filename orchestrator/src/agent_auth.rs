@@ -26,6 +26,19 @@ use crate::Ctx;
 pub const GROK_AUTH_FILE: &str = ".grok/auth.json";
 /// A Grok sign-in that runs out within this is refreshed before a step: longer than the longest step.
 pub const GROK_REFRESH_WITHIN_MS: i64 = 3 * 3_600_000;
+/// Before a fork run's step, earlier: its sandbox never hands a sign-in back, so the CLI must have no
+/// reason to refresh in there. An access token lasts 6 hours; one with less than 5 left is refreshed
+/// here at xAI, where no PR code runs.
+pub const GROK_FORK_REFRESH_WITHIN_MS: i64 = 5 * 3_600_000;
+
+/// How long before it runs out a Grok sign-in is refreshed before a step.
+pub fn grok_refresh_within(fork: bool) -> i64 {
+    if fork {
+        GROK_FORK_REFRESH_WITHIN_MS
+    } else {
+        GROK_REFRESH_WITHIN_MS
+    }
+}
 const XAI_TOKEN_ENDPOINT: &str = "https://auth.x.ai/oauth2/token";
 
 /// The users columns of a provider's sign-in: its state and the progress the UI shows.
@@ -125,7 +138,7 @@ pub async fn refresh_grok(endpoint: &str, auth: &str, now_ms: i64) -> Result<Str
 
 /// The owner's Grok sign-in, refreshed first when it would run out within a step. One refresh per
 /// owner at a time: xAI may hand out each refresh token once.
-pub async fn fresh_grok_auth(ctx: &Ctx, owner_id: i64) -> Result<String> {
+pub async fn fresh_grok_auth(ctx: &Ctx, owner_id: i64, within_ms: i64) -> Result<String> {
     let current = || -> Result<(String, String)> {
         let sealed = ctx.db.grok_auth(owner_id)?.ok_or_else(|| anyhow!("Sign in with xAI or add an xAI API key in Settings first: the tester runs in the Grok CLI on it."))?;
         let auth = open(&ctx.cfg.session_secret, &sealed)?;
@@ -133,14 +146,14 @@ pub async fn fresh_grok_auth(ctx: &Ctx, owner_id: i64) -> Result<String> {
     };
     let now = chrono::Utc::now().timestamp_millis();
     let (_, auth) = current()?;
-    if grok_expires_at(&auth) - now > GROK_REFRESH_WITHIN_MS {
+    if grok_expires_at(&auth) - now > within_ms {
         return Ok(auth);
     }
     let _guard = ctx.locks.lock("grok-refresh", owner_id).await;
     // Another job of the owner may have refreshed it meanwhile.
     let (sealed, auth) = current()?;
     let now = chrono::Utc::now().timestamp_millis();
-    if grok_expires_at(&auth) - now > GROK_REFRESH_WITHIN_MS {
+    if grok_expires_at(&auth) - now > within_ms {
         return Ok(auth);
     }
     let fresh = refresh_grok(XAI_TOKEN_ENDPOINT, &auth, now).await?;
@@ -167,49 +180,6 @@ pub fn keep_grok(ctx: &Ctx, owner_id: i64, auth: &str) -> Result<bool> {
     ctx.db.update_user_if(owner_id, &[("grok_auth", text(seal(&ctx.cfg.session_secret, auth)))], "grok_auth", Some(&sealed))
 }
 
-/// Why a Grok sign-in read back from a fork run's sandbox must not replace the stored one, or None.
-/// On top of `keep_grok`'s rules (same user id, newer): well-formed with an access token, and the
-/// same entry and email as the stored one, since the PR's code could have written the file.
-pub fn grok_fork_refusal(stored: &str, returned: &str) -> Option<String> {
-    let Some((k, e)) = grok_entry(returned) else { return Some("it is not a well-formed sign-in (no refresh token)".into()) };
-    if e.get("key").and_then(|t| t.as_str()).is_none_or(str::is_empty) {
-        return Some("it is not a well-formed sign-in (no access token)".into());
-    }
-    if grok_created_at(returned) == 0 {
-        return Some("it is not a well-formed sign-in (no readable create_time)".into());
-    }
-    let Some((sk, se)) = grok_entry(stored) else { return Some("the stored sign-in is not readable to compare it with".into()) };
-    let field = |m: &serde_json::Map<String, Json>, f: &str| m.get(f).and_then(|s| s.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
-    if field(&se, "user_id").is_none() {
-        return Some("the stored sign-in names no account to compare it with".into());
-    }
-    if k != sk || field(&e, "user_id") != field(&se, "user_id") || (field(&se, "email").is_some() && field(&e, "email") != field(&se, "email")) {
-        return Some("it belongs to another xAI account".into());
-    }
-    if grok_created_at(returned) < grok_created_at(stored) {
-        return Some("it is older than the stored sign-in".into());
-    }
-    None
-}
-
-/// `keep_grok` for a job: from a fork run only past `grok_fork_refusal`; a refused copy leaves the
-/// stored sign-in as it is and the job log says why.
-pub fn keep_grok_for(ctx: &Ctx, j: &Journal, owner_id: i64, auth: &str) -> Result<bool> {
-    if crate::codex::fork_job(ctx, j.job_id) {
-        let stored = ctx.db.grok_auth(owner_id)?.and_then(|s| open(&ctx.cfg.session_secret, &s).ok());
-        let refused = match &stored {
-            Some(s) if s == auth => return Ok(false),
-            Some(s) => grok_fork_refusal(s, auth),
-            None => Some("there is no stored sign-in to compare it with".into()),
-        };
-        if let Some(why) = refused {
-            let _ = ctx.db.append_log(j.job_id, &format!("✗ kept the stored Grok sign-in: the one read back from this fork run's sandbox was not taken, {why}"));
-            return Ok(false);
-        }
-    }
-    keep_grok(ctx, owner_id, auth)
-}
-
 fn auth_file(sb: &dyn Sandboxes, id: &str) -> String {
     format!("{}/{GROK_AUTH_FILE}", sb.home(id))
 }
@@ -228,7 +198,7 @@ where
     let file = auth_file(sb, sandbox_id);
     let outcome = async {
         j.step(&format!("{key}.grok"), || async {
-            let auth = fresh_grok_auth(ctx, owner_id).await?;
+            let auth = fresh_grok_auth(ctx, owner_id, grok_refresh_within(j.fork)).await?;
             sb.exec(sandbox_id, &format!("mkdir -p ~/.grok && umask 077 && : > {}", q(&file)), 30).await?;
             sb.write_file(sandbox_id, &file, auth.as_bytes()).await?;
             Ok(true)
@@ -237,8 +207,13 @@ where
         f().await
     }
     .await;
+    // A fork run never hands a sign-in back: it was refreshed at xAI beforehand if it could run out.
     if let Ok(Some(after)) = sb.read_file(sandbox_id, &file).await {
-        if let Err(e) = keep_grok_for(ctx, j, owner_id, &after) {
+        if j.fork {
+            if after != ctx.db.grok_auth(owner_id).ok().flatten().and_then(|s| open(&ctx.cfg.session_secret, &s).ok()).unwrap_or_default() {
+                let _ = ctx.db.append_log(j.job_id, "the Grok sign-in in this fork run's sandbox changed; it is deleted, not kept: a fork run never hands a sign-in back");
+            }
+        } else if let Err(e) = keep_grok(ctx, owner_id, &after) {
             crate::log("warn", &format!("could not keep the refreshed Grok sign-in of user {owner_id}: {e:#}"));
         }
     }

@@ -123,7 +123,7 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
         })
         .await?;
     cx.log(&format!("the fixed recipe has to work for every PR: checking it on {}", run.base_ref));
-    check_copy(cx, b, "repair.check", true).await?;
+    check_copy(cx, b, "repair.check", true, run.fork).await?;
     // A fix made while a PR from a fork ran next to it is that PR's to influence: it serves this run and
     // is deleted with the run's sandbox, never kept for the project.
     if !publishes(run) {

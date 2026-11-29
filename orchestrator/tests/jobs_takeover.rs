@@ -40,6 +40,8 @@ struct State {
     exec_ids: Vec<String>,
     /// The first test is blocked by a gap in the copy, so the run repairs it.
     gap: bool,
+    /// The provider fails to delete sandboxes.
+    fail_remove: bool,
 }
 
 #[derive(Default)]
@@ -93,6 +95,9 @@ impl Sandboxes for FakeSandboxes {
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
+        if self.state(|s| s.fail_remove) {
+            anyhow::bail!("the provider did not answer");
+        }
         self.state(|s| s.removes.push(id.into()));
         Ok(())
     }
@@ -413,6 +418,7 @@ async fn a_fork_run_gets_a_fresh_sandbox_of_its_own_keeps_its_repair_local_and_d
     // The repair ran and stayed in the run's sandbox.
     assert_eq!(w.sb.started("repair-prompt.txt"), 1, "the copy was repaired: {log}");
     assert!(log.contains("the copy is fixed for this run only"), "{log}");
+    assert_eq!(w.sb.started("--pr 0 --head HEAD --base HEAD --fork"), 1, "the repair's recipe check hands out no key either");
     assert_eq!(w.sb.executed("tar -czf"), 0, "no recipe was packed for the project");
     let (recipe, version): (String, i64) = w.ctx.db.with(|c| c.query_row("select recipe, bundle from projects where id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
     assert_eq!((recipe.as_str(), version), ("version: 1", 1), "the project's recipe and bundle are unchanged");
@@ -450,4 +456,49 @@ async fn a_cancelled_fork_run_still_deletes_its_sandbox_and_a_left_over_one_is_n
     assert_eq!(w.sb.state(|s| s.removes.clone()), vec!["/sb/left".to_string(), SB.to_string()], "the left-over one first, then this run's own");
     let left: i64 = w.ctx.db.with(|c| c.query_row("select count(*) from slots", [], |r| r.get(0))).unwrap();
     assert_eq!(left, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_and_is_deleted_by_the_next_job() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.fail_remove = true;
+    });
+    w.ctx.db.with(|c| c.execute("update runs set fork = 1 where id = 1", [])).unwrap();
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("could not delete sandbox /sb/1 of this fork run yet"), "{log}");
+    let fork_slots = || w.ctx.db.with(|c| c.query_row("select count(*) from slots where fork = 1", [], |r| r.get::<_, i64>(0))).unwrap();
+    assert_eq!(fork_slots(), 1, "kept, so the delete is tried again");
+    assert!(w.ctx.db.take_slot(1, 99).unwrap().is_none(), "and never handed to another job");
+    assert!(!w.ctx.db.drop_slot_if(1, "/sb/other").unwrap(), "a record is only forgotten for the sandbox it names");
+
+    // The project's next job (a branch run) deletes it first.
+    w.sb.state(|s| s.fail_remove = false);
+    w.ctx
+        .db
+        .with(|c| {
+            c.execute("insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) values (2, 1, 5, ?1, ?2, 'main', 'queued', 'abcdefabcdefabcdefabcdef', 'x')", [&"a".repeat(40), &"b".repeat(40)])?;
+            c.execute("insert into jobs (id, project_id, kind, status, run_id, created, started) values (2, 1, 'run', 'running', 2, 'x', 'x')", [])
+        })
+        .unwrap();
+    let job = w.ctx.db.job(2).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the next job ends");
+    assert_eq!(w.sb.state(|s| s.removes.first().cloned()), Some(SB.to_string()), "the left-over fork sandbox is deleted");
+    assert_eq!(fork_slots(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_job_that_cannot_tell_whether_its_pr_comes_from_a_fork_fails_without_a_sandbox() {
+    let w = world("run", None).await;
+    // The run cannot be read: the job must not run as if it came from a branch.
+    w.ctx.db.with(|c| c.execute_batch("alter table runs rename to runs_gone")).unwrap();
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    let error: Option<String> = w.ctx.db.with(|c| c.query_row("select error from jobs where id = 1", [], |r| r.get(0))).unwrap();
+    assert!(error.as_deref().unwrap_or("").contains("could not tell whether the run's pull request comes from a fork"), "{error:?}");
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
+    assert!(w.sb.state(|s| s.starts.is_empty() && s.execs.is_empty() && s.creates == 0), "no sandbox work");
 }

@@ -382,7 +382,7 @@ class FakeGithub {
     draft: false,
     state: "open",
     head: { sha: "f".repeat(40), ref: "checkout", repo: { full_name: "acme/shop" } },
-    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "acme/shop" } },
+    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "acme/shop", id: 1 } },
     labels: [],
     html_url: "",
   };

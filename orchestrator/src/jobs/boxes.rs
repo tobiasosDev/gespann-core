@@ -56,13 +56,16 @@ pub(crate) fn sbx(cx: &Cx<'_>, slot: Slot) -> Sbx {
 pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Result<Sbx> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let fork = cx.fork();
-    // Fork sandboxes a stopped job left behind go first; nothing ever reuses them.
+    // Fork sandboxes a stopped job left behind, or that could not be deleted then, go first; nothing ever
+    // reuses them. One that still cannot be deleted stays marked and is tried again next time.
     for s in db.orphan_fork_slots(p.id)? {
         let _ = sb.stop(&s.sandbox_id).await;
-        if let Err(e) = sb.remove(&s.sandbox_id).await {
-            crate::log("warn", &format!("could not delete the fork sandbox {}: {e:#}", s.sandbox_id));
+        match sb.remove(&s.sandbox_id).await {
+            Ok(()) => {
+                db.drop_slot_if(s.id, &s.sandbox_id)?;
+            }
+            Err(e) => crate::log("warn", &format!("could not delete the fork sandbox {} yet: {e:#}", s.sandbox_id)),
         }
-        db.drop_slot(s.id)?;
     }
     let take = || if fork { db.own_fork_slot(p.id, cx.job.id) } else { db.take_slot(p.id, cx.job.id) };
     let mut slot = take()?;
@@ -72,7 +75,7 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
             break;
         }
         cx.log(&format!("sandbox {} no longer exists on {}; creating a new one", s.sandbox_id, sb.kind()));
-        db.drop_slot(s.id)?;
+        db.drop_slot_if(s.id, &s.sandbox_id)?;
         slot = take()?;
     }
     let slot = match slot {
