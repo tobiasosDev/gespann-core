@@ -1,22 +1,25 @@
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
+import { parseRecipe } from "../verify/recipe.ts";
 import { preExisting, type Judged } from "../verify/verdict.ts";
 import { CLIP, conflictNote } from "./comment.ts";
-import type { Db, Project, Run } from "./db.ts";
+import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS } from "./db.ts";
 import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
 import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
 
 /**
  * MCP server (Streamable HTTP, stateless JSON responses) for coding agents: the status of a run, its
- * issues, the review text, the screenshots and the recording. The one tool that changes state,
- * rerun, tests a PR's current head again; nothing here cancels or approves. It also serves one agent
- * skill (skill.ts): wait for the result, fix what the tester found, show the user what it saw.
+ * issues, the review text, the screenshots and the recording. rerun tests a PR's current head again;
+ * nothing here cancels or approves. The setup tools take a new person from sign-in to tested PRs
+ * (GitHub App, tester sign-in, project, environment, PR testing) without secrets in the chat. It also
+ * serves one agent skill (skill.ts): wait for the result, fix what the tester found, show the user what it saw.
  */
 
 /** Who asks: a user sees the projects of repositories they can access; the operator sees all. */
-export type Viewer = { userId: number } | { operator: true };
+/** `setup`: the person agreed that this sign-in or token sets gespann up; older ones only read and rerun. */
+export type Viewer = { userId: number; setup?: boolean } | { operator: true };
 
 export interface McpDeps {
   db: Db;
@@ -25,6 +28,12 @@ export interface McpDeps {
   /** The PR as GitHub has it now, and queueing a run of it; absent when the instance has no GitHub App. */
   pull?: (p: Project, pr: number) => Promise<PullRequest>;
   queueRun?: (p: Project, pr: PullRequest) => Promise<number>;
+  /** Where a person installs the GitHub App on more repositories; null without a GitHub App. */
+  installUrl?: () => string | null;
+  /** The orchestrator runs: device sign-ins need it. */
+  orchestratorUp?: () => boolean;
+  /** How long connect_tester waits for the sign-in's link and code (default 20 s). */
+  signInWaitMs?: number;
 }
 
 const VERSION = "0.3.0";
@@ -41,7 +50,8 @@ const INSTRUCTIONS =
   "gespann tests pull requests in a production-near copy of the app and writes a verdict (PASS, FAIL, BLOCKED, SKIP) with checks, screenshots and a recording. " +
   `After you open or push to a pull request in a repository gespann tests, read the skill ${SKILL_URI} (resources/read) and follow it: wait for the result, fix what the tester found, then show the user the result with screenshots. ` +
   "Start with get_run (repo + pr gives the newest run of a PR); its `issues` list what failed or blocked. An issue of kind pre_existing failed the same way on the base branch: it did not fail the run and is no fault of the PR, so fix it only when the PR is meant to. An issue of kind merge_conflict means the PR was not tested because its branch conflicts with the base: update the branch and resolve the conflicts yourself, then push. Otherwise do not rebase or merge the base just to catch up: every run merges the PR into its base branch as it is when the run starts. When the base got changes after a PASS that may affect the PR, use rerun. get_review returns the PR comment, get_run_file a screenshot (as an image) or the recording (as a link), get_run_log the job log. rerun tests the PR's current head again, e.g. after a run failed on something outside the PR or after you pushed a fix that did not start a run; it does nothing while a run of the PR is queued or running, and stops after " +
-  `${MAX_RUNS_PER_HEAD} runs of the same head. No tool cancels or approves anything.`;
+  `${MAX_RUNS_PER_HEAD} runs of the same head. No tool cancels or approves anything. ` +
+  "To set gespann up for a person or a repository it does not test yet, call setup_status and follow its `next` one step at a time (list_repos, add_project, connect_tester, prepare_project, start_pr_testing). connect_tester returns a link and a code: show both to the person. Never ask the person for a key or token in the chat; keys are pasted only in gespann's Settings or on the project page.";
 
 class ToolError extends Error {}
 
@@ -50,7 +60,7 @@ interface Tool {
   title: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  /** Only rerun changes state; every other tool just reads. */
+  /** rerun and the setup tools that add, sign in, prepare or turn testing on change state; every other tool just reads. */
   writes?: true;
   call: (args: Record<string, unknown>, v: Viewer, d: McpDeps) => ToolResult | Promise<ToolResult>;
 }
@@ -167,6 +177,139 @@ function mergeGate(d: McpDeps, p: Project, run: Run) {
   if (!p.gate) return { on: false };
   const h = d.db.hold(p.id, run.pr);
   return { on: true, held_as_draft: h?.held === 1, approved_by: h?.approved_by ?? null, approved_head: h?.approved_head ?? null };
+}
+
+/*
+ * Setup: a new person gets from signing in to tested PRs through their coding agent, without the web
+ * app, as far as no secret is involved. Keys are pasted only in Settings, so they never pass through
+ * a chat; device sign-ins hand the agent a link and a code for the person instead.
+ */
+
+const SIGN_IN_TESTERS = ["codex", ...SIGN_IN_AGENTS] as const;
+type SignInTester = (typeof SIGN_IN_TESTERS)[number];
+const TESTER_NAMES: Record<AgentProvider, string> = { codex: "Codex (ChatGPT plan)", openrouter: "Codex on OpenRouter", claude: "Claude Code", copilot: "GitHub Copilot", grok: "Grok" };
+const REPOS_NOTE = "After the app is installed on more repositories, GitHub sends the person back to gespann, whose sign-in reads the repository list again; until then this list is from the last sign-in.";
+const SETUP_LOG_LINES = 60;
+
+/** The setup tools that change something need a sign-in or token the person allowed to do so. */
+function mayChange(v: Viewer): void {
+  if (!("operator" in v) && !v.setup)
+    throw new ToolError(
+      "this sign-in was allowed before agents could set gespann up, so it only reads runs and reruns. Sign in to gespann again to allow it (Claude Code: /mcp → gespann → Authenticate; Codex: codex mcp login gespann), or use a new token from Settings → Agent access",
+    );
+}
+
+function userOf(v: Viewer): number {
+  if ("operator" in v) throw new ToolError("the admin token belongs to no person: sign in as the person who sets gespann up (OAuth, or a token from Settings → Agent access)");
+  return v.userId;
+}
+
+const installOf = (d: McpDeps) => d.installUrl?.() ?? null;
+const projectUrl = (d: McpDeps, p: Project) => `${d.baseUrl}/projects/${p.id}`;
+
+function progressOf(raw: string | null): { url: string | null; code: string | null; lines: string } {
+  try {
+    return { url: null, code: null, lines: "", ...(JSON.parse(raw ?? "{}") as object) };
+  } catch {
+    return { url: null, code: null, lines: "" };
+  }
+}
+
+/** A device sign-in of one tester: none, pending (with link and code once the CLI printed them), failed or connected. */
+function signInOf(d: McpDeps, userId: number, who: SignInTester): { state: string; url: string | null; code: string | null; output: string } {
+  if (who === "codex") {
+    const c = d.db.codex(userId);
+    const p = progressOf(c?.codex_login ?? null);
+    return { state: c?.codex_state ?? "none", url: p.url, code: p.code, output: p.lines };
+  }
+  const k = d.db.agent(userId)?.[who];
+  if (k?.connected) return { state: "connected", url: null, code: null, output: "" };
+  return { state: k?.login?.state ?? "none", url: k?.login?.url ?? null, code: k?.login?.code ?? null, output: k?.login?.lines ?? "" };
+}
+
+function testerOf(d: McpDeps, userId: number) {
+  const a = d.db.agent(userId);
+  const provider = a?.agent ?? "codex";
+  const sign = (SIGN_IN_TESTERS as readonly string[]).includes(provider) ? signInOf(d, userId, provider as SignInTester) : null;
+  return {
+    tester: provider,
+    name: TESTER_NAMES[provider],
+    ready: a?.ready ?? false,
+    ...(sign && !a?.ready && sign.state !== "none" ? { sign_in: { state: sign.state, url: sign.url, code: sign.code } } : {}),
+    settings_url: `${d.baseUrl}/settings`,
+  };
+}
+
+/** The one next step for this person, optionally for one project they just touched. */
+function nextFor(d: McpDeps, userId: number, only?: Project): string {
+  if (!d.db.repos(userId).length)
+    return `install the gespann GitHub App on the repository${installOf(d) ? `: ${installOf(d)}` : ""}. ${REPOS_NOTE} Then call setup_status again.`;
+  const t = testerOf(d, userId);
+  const projects = only ? [only] : d.db.projects(userId);
+  // A teammate's project is prepared with its owner's tester; the person's own matters for their own projects and ones they may still add.
+  const ownNeeded = only ? only.owner_id === userId : projects.some((p) => p.owner_id === userId) || d.db.repos(userId).some((r) => !d.db.projectByRepoId(r.repo_id));
+  if (!t.ready && ownNeeded) {
+    if (t.tester === "openrouter" || t.tester === "claude")
+      return `the tester ${t.name} needs a key: the person pastes it in gespann's Settings (${t.settings_url}); never ask for it in the chat. Or call connect_tester to sign in Codex with a ChatGPT plan instead.`;
+    if (t.sign_in?.state === "pending" && t.sign_in.code) return `the person still has to open ${t.sign_in.url} and enter the code ${t.sign_in.code}; then call setup_status again`;
+    return "connect the tester agent that tests the PRs: call connect_tester and show the person the link and code it returns";
+  }
+  if (!projects.length) return "add the repository: call add_project (list_repos shows the ones you can add)";
+  const ownerless = projects.find((p) => (p.setup === "failed" || p.setup === "none") && !d.db.agentReady(p.owner_id));
+  if (ownerless) return `${ownerless.repo} is prepared with the tester of its owner (${d.db.user(ownerless.owner_id)?.login ?? "unknown"}), who has none connected: ask them to connect one in gespann's Settings`;
+  const failed = projects.find((p) => p.setup === "failed");
+  if (failed) return `preparing ${failed.repo} failed: read why with setup_status and repo ${failed.repo}, fix what the repository needs, then call prepare_project`;
+  const fresh = projects.find((p) => p.setup === "none");
+  if (fresh) return `prepare the copy of ${fresh.repo}: call prepare_project`;
+  const busy = projects.find((p) => p.setup === "queued" || p.setup === "running");
+  if (busy) return `gespann is preparing the copy of ${busy.repo} (${busy.setup}; several minutes). Call setup_status with repo ${busy.repo} later to follow it`;
+  const off = projects.find((p) => p.setup === "ready" && !p.active);
+  if (off) return `the copy of ${off.repo} is ready: call start_pr_testing so every PR is tested`;
+  const more = !only && d.db.repos(userId).some((r) => !d.db.projectByRepoId(r.repo_id)) ? " To test another repository, call add_project (list_repos shows them)." : "";
+  return `done: gespann tests every PR of ${projects.map((p) => p.repo).join(", ")}. After you open or push to a PR, follow the skill skill://gespann/SKILL.md.${more}`;
+}
+
+function overview(d: McpDeps, userId: number): ToolResult {
+  const projects = d.db.projects(userId);
+  return json({
+    github_app: { repositories: d.db.repos(userId).length, install_url: installOf(d) },
+    tester: testerOf(d, userId),
+    projects: projects.map((p) => ({ project_id: p.id, repo: p.repo, setup: p.setup, setup_error: p.setup_error, testing_prs: !!p.active, url: projectUrl(d, p) })),
+    next: nextFor(d, userId),
+  });
+}
+
+/** One project's environment: its state, why it failed, the end of the setup log, keys still missing, the setup screenshot. */
+function projectSetup(d: McpDeps, v: Viewer, p: Project): ToolResult {
+  const job = d.db.lastJob(p.id, "setup");
+  let listed: { name: string; about: string }[] = [];
+  try {
+    listed = p.recipe ? parseRecipe(p.recipe).access : [];
+  } catch {
+    // an unreadable recipe lists none
+  }
+  const stored = new Set(d.db.accessKeys(p.id).map((k) => k.name));
+  const missing = listed.filter((x) => !stored.has(x.name)).map((x) => ({ name: x.name, about: x.about }));
+  const owner = d.db.user(p.owner_id)?.login ?? null;
+  const proof = join(d.dataDir, "projects", String(p.id), "setup-proof.png");
+  const data = {
+    project_id: p.id,
+    repo: p.repo,
+    owner,
+    url: projectUrl(d, p),
+    setup: p.setup,
+    setup_error: p.setup_error,
+    testing_prs: !!p.active,
+    recipe: p.recipe ? "written (.gespann/verify.yml)" : null,
+    notes: p.notes ? p.notes.slice(0, 4000) : null,
+    setup_job: job ? { status: job.status, started: job.started, finished: job.finished, error: job.error, log_tail: job.log.split("\n").slice(-SETUP_LOG_LINES).join("\n") } : null,
+    ...(missing.length ? { keys_missing: { services: missing, how: `the recipe fakes these services; for real access the owner (${owner}) pastes each key on the project page (${projectUrl(d, p)}), never in the chat` } } : {}),
+    next: "operator" in v ? "" : nextFor(d, v.userId, p),
+  };
+  const out = json(data);
+  // The screenshot the setup took of the running copy: the person sees the copy works.
+  if (p.setup === "ready" && existsSync(proof) && statSync(proof).size <= MAX_INLINE_IMAGE) out.content.push({ type: "image", data: readFileSync(proof).toString("base64"), mimeType: "image/png" });
+  return out;
 }
 
 const TOOLS: Tool[] = [
@@ -349,6 +492,143 @@ const TOOLS: Tool[] = [
         const started = d.db.run_(id);
         return json({ started: true, run: started ? runRow(d, started) : { run_id: id, url: `${d.baseUrl}/runs/${id}` } });
       });
+    },
+  },
+  {
+    name: "setup_status",
+    title: "Setup status",
+    description:
+      "Where setting gespann up stands for you, and the one next step (`next`): the GitHub App on your repositories, your tester agent, your projects and whether their PRs are tested. With repo: that project's environment in detail (state, error, the end of the setup log, keys its outside services still need, the setup screenshot). Start here when a person wants gespann to test a repository, and call it again after every step.",
+    inputSchema: { type: "object", properties: { repo: { type: "string", description: "owner/repo or project id, for one project in detail" } }, additionalProperties: false },
+    call: (a, v, d) => (a.repo !== undefined ? projectSetup(d, v, projectOf(d, v, a.repo)) : overview(d, userOf(v))),
+  },
+  {
+    name: "list_repos",
+    title: "List repositories",
+    description: "The repositories you can add, as the gespann GitHub App sees them, with the project each already is, and the link that installs the app on more.",
+    inputSchema: { type: "object", properties: { filter: { type: "string", description: "part of owner/repo" } }, additionalProperties: false },
+    call: (a, v, d) => {
+      const user = userOf(v);
+      const filter = String(a.filter ?? "").toLowerCase();
+      const repos = d.db
+        .repos(user)
+        .filter((r) => r.full_name.toLowerCase().includes(filter))
+        .map((r) => {
+          const p = d.db.projectByRepoId(r.repo_id);
+          return { repo: r.full_name, private: !!r.private, project: p ? { project_id: p.id, setup: p.setup, testing_prs: !!p.active, url: projectUrl(d, p) } : null };
+        });
+      return json({ repos, install_url: installOf(d), note: REPOS_NOTE });
+    },
+  },
+  {
+    name: "add_project",
+    title: "Add project",
+    description:
+      "Adds a repository to gespann. When your tester agent is connected, gespann starts preparing the copy of the app at once (several minutes); follow it with setup_status and repo. A repository that already is a project is returned as it is.",
+    inputSchema: { type: "object", properties: { repo: { type: "string", description: "owner/repo, from list_repos" } }, required: ["repo"], additionalProperties: false },
+    writes: true,
+    call: (a, v, d) => {
+      mayChange(v);
+      const user = userOf(v);
+      const name = String(a.repo ?? "").trim().toLowerCase();
+      const repo = d.db.repos(user).find((r) => r.full_name.toLowerCase() === name);
+      if (!repo) throw new ToolError(`the gespann GitHub App cannot reach ${JSON.stringify(String(a.repo ?? ""))} for you. ${installOf(d) ? `Install it on the repository: ${installOf(d)}. ` : ""}${REPOS_NOTE}`);
+      const existing = d.db.projectByRepoId(repo.repo_id);
+      const id = existing?.id ?? d.db.createProject({ owner_id: user, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch });
+      if (!existing) d.db.autoSetup(user);
+      const p = d.db.project(id) as Project;
+      return json({ added: !existing, project_id: p.id, repo: p.repo, setup: p.setup, url: projectUrl(d, p), next: nextFor(d, user, p) });
+    },
+  },
+  {
+    name: "connect_tester",
+    title: "Connect tester",
+    description:
+      "Signs your tester agent in with a device code: Codex on your ChatGPT plan (default), GitHub Copilot or Grok. Returns a link and a code; show both to the person, who opens the link and enters the code. gespann then prepares your projects by itself. Keys (Claude Code, OpenRouter, API keys) are pasted only in gespann's Settings, never in a chat.",
+    inputSchema: { type: "object", properties: { tester: { type: "string", enum: [...SIGN_IN_TESTERS], description: "default codex" } }, additionalProperties: false },
+    writes: true,
+    call: async (a, v, d) => {
+      mayChange(v);
+      const user = userOf(v);
+      const who = SIGN_IN_TESTERS.find((t) => t === (a.tester ?? "codex"));
+      if (!who) throw new ToolError(`tester: ${SIGN_IN_TESTERS.join(", ")}; the others take a key in Settings (${d.baseUrl}/settings)`);
+      const agent = d.db.agent(user);
+      // The person's working choice stays; an agent that cannot run yet gives way to the one signing in.
+      const switched = !agent?.ready && agent?.agent !== who;
+      if (signInOf(d, user, who).state === "connected") {
+        if (switched) {
+          d.db.setAgent(user, { agent: who });
+          d.db.autoSetup(user);
+        }
+        return json({ tester: who, state: "connected", in_use: d.db.agent(user)?.agent === who, next: nextFor(d, user) });
+      }
+      if (!d.orchestratorUp?.()) throw new ToolError("gespann's job service is not running, and the sign-in needs it; try again in a minute");
+      if (switched) d.db.setAgent(user, { agent: who });
+      if (signInOf(d, user, who).state !== "pending") {
+        if (who === "codex") d.db.setCodex(user, { codex_state: "pending", codex_login: null });
+        else d.db.setKeyAgent(user, who, { login_state: "pending", login: null });
+      }
+      // The sign-in runs in a sandbox; its link and code appear after a few seconds.
+      const until = Date.now() + (d.signInWaitMs ?? 20_000);
+      let s = signInOf(d, user, who);
+      while (s.state === "pending" && !s.code && Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 500));
+        s = signInOf(d, user, who);
+      }
+      const inUse = d.db.agent(user)?.agent === who;
+      if (s.state === "failed") throw new ToolError(`the ${TESTER_NAMES[who]} sign-in failed; call connect_tester again. Its output:\n${s.output}`);
+      if (s.state === "connected") return json({ tester: who, state: "connected", in_use: inUse, next: nextFor(d, user) });
+      if (!s.code || !s.url) return json({ tester: who, state: "pending", in_use: inUse, next: "the sign-in is starting; call connect_tester again in a few seconds for the link and code" });
+      return json({
+        tester: who,
+        state: "pending",
+        in_use: inUse,
+        url: s.url,
+        code: s.code,
+        tell_user: `Open ${s.url}, sign in with your ${who === "codex" ? "ChatGPT" : who === "copilot" ? "GitHub account that has Copilot" : "xAI"} account and enter the code ${s.code}. The code is valid for 15 minutes.`,
+        next: inUse
+          ? "after the person confirms, call setup_status: the tester shows as ready and gespann starts preparing the projects"
+          : `after the person confirms, call connect_tester with tester ${who} again: it says whether this sign-in is connected`,
+        ...(inUse ? {} : { note: `your tester stays ${TESTER_NAMES[agent?.agent ?? "codex"]}; switch to ${TESTER_NAMES[who]} in Settings (${d.baseUrl}/settings) if you want it` }),
+      });
+    },
+  },
+  {
+    name: "prepare_project",
+    title: "Prepare project",
+    description:
+      "Prepares a project's copy of the app: the tester agent reads the repository, writes the recipe (.gespann/verify.yml) and checks the copy starts. For a project that was never prepared, or whose setup failed (once its cause is fixed). Takes several minutes; does nothing while one runs. A prepared project is set up again only by a person, on the project page.",
+    inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
+    writes: true,
+    call: (a, v, d) => {
+      mayChange(v);
+      const p = projectOf(d, v, a.project);
+      if (!d.db.agentReady(p.owner_id)) {
+        const own = !("operator" in v) && v.userId === p.owner_id;
+        throw new ToolError(own ? "connect your tester agent first: call connect_tester" : `the project's owner (${d.db.user(p.owner_id)?.login ?? "unknown"}) has no tester agent connected; their tester prepares the project`);
+      }
+      if (p.setup === "ready") throw new ToolError(`${p.repo} is already prepared; a person starts a new setup on the project page (${projectUrl(d, p)})`);
+      const busy = p.setup === "running" || p.setup === "queued";
+      if (!busy) {
+        d.db.updateProject(p.id, { setup: "queued", setup_error: null });
+        d.db.enqueue(p.id, "setup");
+      }
+      return json({ started: !busy, repo: p.repo, setup: busy ? p.setup : "queued", next: `the setup takes several minutes; follow it with setup_status and repo ${p.repo}` });
+    },
+  },
+  {
+    name: "start_pr_testing",
+    title: "Start PR testing",
+    description:
+      "Turns on testing of the project's pull requests; needs a prepared environment (setup ready). From then on every new PR and every push gets the check gespann/verify. Turning it off stays with a person, on the project page: the agent whose PRs are tested does not switch the test off.",
+    inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
+    writes: true,
+    call: (a, v, d) => {
+      mayChange(v);
+      const p = projectOf(d, v, a.project);
+      if (p.setup !== "ready") throw new ToolError(`${p.repo} has no prepared environment yet (setup: ${p.setup}); setup_status with repo says what is missing`);
+      d.db.updateProject(p.id, { active: 1 });
+      return json({ repo: p.repo, testing_prs: true, next: "done: open or push to a pull request and gespann tests it; read the skill skill://gespann/SKILL.md for what to do with the result" });
     },
   },
 ];

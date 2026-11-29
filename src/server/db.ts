@@ -382,6 +382,8 @@ export class Db {
       ["refresh_hash", "text"],
       ["expires", "text"],
       ["family", "text"],
+      // 1: made after agents could set gespann up, so its person agreed to that; older sign-ins and tokens only read and rerun.
+      ["setup", "integer not null default 0"],
     ] as const) {
       if (!tcols.has(name)) this.sql.exec(`alter table api_tokens add column ${name} ${def}`);
     }
@@ -781,6 +783,11 @@ export class Db {
     return Number(r.changes) > 0;
   }
 
+  /** The project's newest job of one kind. */
+  lastJob(projectId: number, kind: JobKind): Job | undefined {
+    return this.one<Job>("select * from jobs where project_id = ? and kind = ? order by id desc limit 1", projectId, kind);
+  }
+
   jobs(projectId: number, limit = 20): Job[] {
     return this.all<Job>("select * from jobs where project_id = ? order by id desc limit ?", projectId, limit);
   }
@@ -900,7 +907,7 @@ export class Db {
   /** Creates a token and returns it; it cannot be read again. */
   createToken(userId: number, name: string): { id: number; token: string } {
     const token = `gsp_${randomBytes(24).toString("hex")}`;
-    const id = this.run("insert into api_tokens (user_id, name, hash, hint, created) values (?, ?, ?, ?, ?)", userId, name, tokenHash(token), token.slice(-4), now());
+    const id = this.run("insert into api_tokens (user_id, name, hash, hint, created, setup) values (?, ?, ?, ?, ?, 1)", userId, name, tokenHash(token), token.slice(-4), now());
     return { id, token };
   }
 
@@ -919,7 +926,7 @@ export class Db {
     this.run("delete from api_tokens where user_id = ? and client is not null and expires < ?", userId, new Date(Date.now() - REFRESH_DAYS * 86_400_000).toISOString());
     const access = `gsp_${randomBytes(24).toString("hex")}`;
     const id = this.run(
-      "insert into api_tokens (user_id, name, hash, hint, created, client, expires) values (?, ?, ?, ?, ?, ?, ?)",
+      "insert into api_tokens (user_id, name, hash, hint, created, client, expires, setup) values (?, ?, ?, ?, ?, ?, ?, 1)",
       userId,
       name,
       tokenHash(access),
@@ -971,10 +978,11 @@ export class Db {
   }
 
   /** The user a token belongs to; notes when it was used. */
-  tokenUser(raw: string): User | undefined {
+  /** The token's person, and whether the token may set gespann up (`token_setup`). */
+  tokenUser(raw: string): (User & { token_setup: number }) | undefined {
     if (!raw.startsWith("gsp_")) return undefined;
     const hash = tokenHash(raw);
-    const user = this.one<User>("select u.* from api_tokens t join users u on u.id = t.user_id where t.hash = ? and (t.expires is null or t.expires > ?)", hash, now());
+    const user = this.one<User & { token_setup: number }>("select u.*, t.setup as token_setup from api_tokens t join users u on u.id = t.user_id where t.hash = ? and (t.expires is null or t.expires > ?)", hash, now());
     if (user) this.run("update api_tokens set last_used = ? where hash = ?", now(), hash);
     return user;
   }
