@@ -301,11 +301,39 @@ fn keep_logged(ctx: &Ctx, owner_id: i64, auth: &str) -> bool {
     })
 }
 
-/// A fork run never keeps a sign-in its sandbox hands back: the PR's code could have swapped the
-/// refresh token inside a copy that otherwise looks genuine. So that Codex has no reason to refresh
-/// inside that sandbox (OpenAI takes each refresh token once), a sign-in older than this is refreshed
-/// first, outside it. Codex refreshes after 8 days; a day of margin covers the longest run.
+/// A fork run's sandbox gets an access-only copy of the sign-in (`access_only`): no refresh token, so
+/// the PR's code can neither keep a durable credential nor spend the owner's one-time refresh token.
+/// That copy has to last the whole run, outside of which only it is refreshed. Codex refreshes a sign-in
+/// after 8 days (it could not without a refresh token); a day of margin covers the longest run.
 pub const FORK_REFRESH_AFTER_MS: i64 = 7 * 86_400_000;
+/// ... and its access token has to stay valid this long from the start of a fork run's Codex step: the
+/// longest step (a tester, a repair: an hour or so each) plus a wide margin.
+pub const FORK_ACCESS_VALID_MS: i64 = 12 * 3_600_000;
+
+const JWT: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::URL_SAFE, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
+
+/// When the sign-in's access token runs out (its JWT `exp`), in ms since the epoch; None when unreadable.
+pub fn access_expires_at(auth: &str) -> Option<i64> {
+    let v: serde_json::Value = serde_json::from_str(auth).ok()?;
+    let token = v.pointer("/tokens/access_token")?.as_str()?;
+    let claims: serde_json::Value = serde_json::from_slice(&JWT.decode(token.split('.').nth(1)?).ok()?).ok()?;
+    claims.get("exp")?.as_i64().map(|s| s * 1000)
+}
+
+/// The sign-in may go into a fork run's sandbox as it is: refreshed recently enough that Codex does not
+/// try to refresh, with an access token that lasts the run.
+pub fn fork_ready(auth: &str, now_ms: i64) -> bool {
+    now_ms - refreshed_at(auth) <= FORK_REFRESH_AFTER_MS && access_expires_at(auth).is_some_and(|exp| exp - now_ms >= FORK_ACCESS_VALID_MS)
+}
+
+/// The copy of a sign-in a fork run's sandbox gets: everything but the refresh token. Codex runs on it
+/// as long as its access token is valid and never needs to refresh.
+pub fn access_only(auth: &str) -> Result<String> {
+    let mut v: serde_json::Value = serde_json::from_str(auth)?;
+    let tokens = v.get_mut("tokens").and_then(|t| t.as_object_mut()).ok_or_else(|| anyhow!("the stored sign-in has no tokens"))?;
+    tokens.remove("refresh_token");
+    Ok(v.to_string())
+}
 
 /// Codex refreshes a sign-in whose `last_refresh` is old enough; this copy says it is.
 fn backdated(auth: &str) -> Result<String> {
@@ -315,16 +343,31 @@ fn backdated(auth: &str) -> Result<String> {
     Ok(v.to_string())
 }
 
-/// Before a fork run's Codex step: refreshes the owner's sign-in when it is older than
-/// `FORK_REFRESH_AFTER_MS`, in a fresh sandbox that never sees PR code (like the sign-in sandbox).
-/// There Codex runs one tiny prompt on a copy marked as due, its refreshed sign-in is kept, and the
-/// sandbox is deleted. An error means the fork run must not start Codex.
+/// Deletes refresh sandboxes whose delete failed before (`doomed_sandboxes`), with the provider that
+/// made them; one that still cannot be deleted stays listed for the next try, also across restarts.
+pub async fn sweep_doomed(ctx: &Ctx) {
+    let Ok(doomed) = ctx.db.doomed_sandboxes() else { return };
+    for (kind, id) in doomed {
+        let Some(p) = ctx.pool.providers().iter().find(|p| p.sb.kind() == kind) else { continue };
+        match p.sb.remove(&id).await {
+            Ok(()) => {
+                let _ = ctx.db.undoom_sandbox(&kind, &id);
+            }
+            Err(e) => crate::log("warn", &format!("could not delete the refresh sandbox {id} yet: {e:#}")),
+        }
+    }
+}
+
+/// Before a fork run's Codex step: refreshes the owner's sign-in unless it is `fork_ready`, in a fresh
+/// sandbox that never sees PR code (like the sign-in sandbox). There Codex runs one tiny prompt on a
+/// full copy marked as due, its refreshed sign-in is kept, and the sandbox is deleted; it is listed
+/// until the delete worked (`sweep_doomed`). An error means the fork run must not start Codex.
 pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes) -> Result<()> {
     let current = || -> Result<String> {
         let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;
         open(&ctx.cfg.session_secret, &sealed)
     };
-    let fresh = |auth: &str| now_ms() - refreshed_at(auth) <= FORK_REFRESH_AFTER_MS;
+    let fresh = |auth: &str| fork_ready(auth, now_ms());
     if fresh(&current()?) {
         return Ok(());
     }
@@ -335,6 +378,8 @@ pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes) -
         return Ok(());
     }
     let id = sb.create(CreateOpts { name: format!("gespann-refresh-{owner_id}"), purpose: Purpose::Login, labels: vec![("gespann_login".into(), owner_id.to_string())], ttl_seconds: Some(900) }).await?;
+    // Listed before anything secret goes in: forgotten only once it is deleted.
+    ctx.db.doom_sandbox(sb.kind(), &id)?;
     let refreshed = async {
         sb.ensure_running(&id).await?;
         let file = auth_file(sb, &id);
@@ -349,11 +394,17 @@ pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes) -
         if !keep(ctx, owner_id, &after)? && !fresh(&current()?) {
             bail!("the refreshed sign-in could not be stored");
         }
+        if !fresh(&current()?) {
+            bail!("its access token does not last the {} hours a fork run needs, or its expiry cannot be read", FORK_ACCESS_VALID_MS / 3_600_000);
+        }
         Ok(())
     }
     .await;
-    if let Err(e) = sb.remove(&id).await {
-        crate::log("warn", &format!("could not delete the refresh sandbox {id}: {e:#}"));
+    match sb.remove(&id).await {
+        Ok(()) => {
+            let _ = ctx.db.undoom_sandbox(sb.kind(), &id);
+        }
+        Err(e) => crate::log("warn", &format!("could not delete the refresh sandbox {id} yet; it is tried again: {e:#}")),
     }
     refreshed.map_err(|e: anyhow::Error| anyhow!("the Codex sign-in is due for a refresh, which gespann does outside a fork PR's sandbox, and that failed: {e:#}. Run the test again, or sign in to Codex again in Settings."))
 }
@@ -361,8 +412,8 @@ pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes) -
 /// `withCodex`: the owner's sign-in in the sandbox while `f` runs, refreshed copies shared at once.
 /// Under the journal key `key`: on a takeover the sign-in is not written again (Codex may have
 /// refreshed the copy in the sandbox meanwhile), only watched and read back. In a fork run
-/// (`j.fork`) nothing is read back: the sign-in is refreshed beforehand if it could come due
-/// (`refresh_before_fork`), and whatever the sandbox holds afterwards is deleted, never kept.
+/// (`j.fork`) the sandbox gets an access-only copy (`access_only`), refreshed beforehand unless it
+/// lasts the run (`refresh_before_fork`), and nothing is read back: the file is deleted, never kept.
 pub async fn with_codex<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
@@ -396,10 +447,12 @@ where
     let release = || drop(refreshing.lock().expect("refresh guard").take());
     let file = auth_file(sb, sandbox_id);
     let before = before;
+    // A fork run's sandbox never sees the refresh token.
+    let written = if j.fork { access_only(&before)? } else { before.clone() };
     let outcome = async {
         j.step(&format!("{key}.auth"), || async {
             sb.exec(sandbox_id, "mkdir -p ~/.codex && umask 077 && : > ~/.codex/auth.json", 30).await?;
-            sb.write_file(sandbox_id, &file, before.as_bytes()).await?;
+            sb.write_file(sandbox_id, &file, written.as_bytes()).await?;
             Ok(true)
         })
         .await?;
@@ -423,11 +476,12 @@ where
         }
     }
     .await;
-    if let Ok(Some(after)) = sb.read_file(sandbox_id, &file).await {
-        if after != before && j.fork {
-            let _ = ctx.db.append_log(j.job_id, "the Codex sign-in in this fork run's sandbox changed; it is deleted, not kept: a fork run never hands a sign-in back");
-        } else if after != before {
-            keep_logged(ctx, owner_id, &after);
+    // A fork run's sandbox file is not even read (its size is the PR's to choose): only deleted.
+    if !j.fork {
+        if let Ok(Some(after)) = sb.read_file(sandbox_id, &file).await {
+            if after != before {
+                keep_logged(ctx, owner_id, &after);
+            }
         }
     }
     release();

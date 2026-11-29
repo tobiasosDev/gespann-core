@@ -184,6 +184,16 @@ fn auth_file(sb: &dyn Sandboxes, id: &str) -> String {
     format!("{}/{GROK_AUTH_FILE}", sb.home(id))
 }
 
+/// The copy of a Grok sign-in a fork run's sandbox gets: without the refresh token, so the PR's code
+/// holds only the access token, which runs out within hours.
+pub fn grok_access_only(auth: &str) -> Result<String> {
+    let mut v: Json = serde_json::from_str(auth)?;
+    let (k, _) = grok_entry(auth).ok_or_else(|| anyhow!("not a Grok sign-in"))?;
+    let e = v.get_mut(&k).and_then(|e| e.as_object_mut()).ok_or_else(|| anyhow!("not a Grok sign-in"))?;
+    e.remove("refresh_token");
+    Ok(v.to_string())
+}
+
 /// Runs `f` (a Grok step) with the owner's Grok sign-in in the sandbox. Under the journal key `key`:
 /// written once per step, so a takeover attaches to the running step without writing it again.
 pub async fn with_grok_auth<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, f: F) -> Result<T>
@@ -199,6 +209,8 @@ where
     let outcome = async {
         j.step(&format!("{key}.grok"), || async {
             let auth = fresh_grok_auth(ctx, owner_id, grok_refresh_within(j.fork)).await?;
+            // A fork run's sandbox gets the access token only, refreshed at xAI beforehand to last the step.
+            let auth = if j.fork { grok_access_only(&auth)? } else { auth };
             sb.exec(sandbox_id, &format!("mkdir -p ~/.grok && umask 077 && : > {}", q(&file)), 30).await?;
             sb.write_file(sandbox_id, &file, auth.as_bytes()).await?;
             Ok(true)
@@ -207,14 +219,12 @@ where
         f().await
     }
     .await;
-    // A fork run never hands a sign-in back: it was refreshed at xAI beforehand if it could run out.
-    if let Ok(Some(after)) = sb.read_file(sandbox_id, &file).await {
-        if j.fork {
-            if after != ctx.db.grok_auth(owner_id).ok().flatten().and_then(|s| open(&ctx.cfg.session_secret, &s).ok()).unwrap_or_default() {
-                let _ = ctx.db.append_log(j.job_id, "the Grok sign-in in this fork run's sandbox changed; it is deleted, not kept: a fork run never hands a sign-in back");
+    // A fork run's file is not even read (its size is the PR's to choose): only deleted.
+    if !j.fork {
+        if let Ok(Some(after)) = sb.read_file(sandbox_id, &file).await {
+            if let Err(e) = keep_grok(ctx, owner_id, &after) {
+                crate::log("warn", &format!("could not keep the refreshed Grok sign-in of user {owner_id}: {e:#}"));
             }
-        } else if let Err(e) = keep_grok(ctx, owner_id, &after) {
-            crate::log("warn", &format!("could not keep the refreshed Grok sign-in of user {owner_id}: {e:#}"));
         }
     }
     let _ = sb.exec(sandbox_id, &format!("rm -f {}", q(&file)), 30).await;

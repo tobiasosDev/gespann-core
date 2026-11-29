@@ -124,10 +124,14 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
         async move {
             let mut every = tokio::time::interval(OUTBOX_EVERY);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Refresh sandboxes whose delete failed are tried again (codex.rs), from the start and then each minute.
+            let mut sweep = tokio::time::interval(Duration::from_secs(60));
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = every.tick() => deliver_outbox(&ctx, &shutdown).await,
+                    _ = sweep.tick() => crate::codex::sweep_doomed(&ctx).await,
                 }
             }
         }

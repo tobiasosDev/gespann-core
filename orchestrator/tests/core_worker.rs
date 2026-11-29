@@ -305,26 +305,32 @@ async fn grok_signed_in_with_xai_gets_its_auth_json_only_while_the_step_runs_and
     assert!(!c.db.agent(u).unwrap().unwrap().auth);
 }
 
-/// A Codex sign-in of `account`, refreshed at `at`, with refresh token `refresh`.
-fn codex_auth(account: &str, at: chrono::DateTime<chrono::Utc>, refresh: &str) -> String {
-    serde_json::json!({ "OPENAI_API_KEY": null, "tokens": { "id_token": "i", "access_token": "a", "refresh_token": refresh, "account_id": account }, "last_refresh": at.to_rfc3339() }).to_string()
+/// A JWT whose `exp` is `exp` (unsigned: gespann reads the claim, it does not verify).
+fn jwt_exp(exp: chrono::DateTime<chrono::Utc>) -> String {
+    use base64::Engine;
+    format!("e30.{}.sig", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::json!({ "exp": exp.timestamp() }).to_string()))
+}
+
+/// A Codex sign-in refreshed at `at`, whose access token runs out at `exp`, with refresh token `refresh`.
+fn codex_auth(at: chrono::DateTime<chrono::Utc>, exp: chrono::DateTime<chrono::Utc>, refresh: &str) -> String {
+    serde_json::json!({ "OPENAI_API_KEY": null, "tokens": { "id_token": "i", "access_token": jwt_exp(exp), "refresh_token": refresh, "account_id": "acc-owner" }, "last_refresh": at.to_rfc3339() }).to_string()
 }
 
 #[tokio::test]
-async fn a_fork_run_never_keeps_a_codex_sign_in_its_sandbox_hands_back() {
+async fn a_fork_run_gets_an_access_only_codex_sign_in_and_its_sandbox_file_is_never_read_back() {
     let sb = Arc::new(Fake::default());
     let c = ctx(sb.clone(), "http://127.0.0.1:1", None);
     let (u, _) = user(&c.db);
     let t0 = chrono::Utc::now();
-    let stored = codex_auth("acc-owner", t0, "r0");
+    let stored = codex_auth(t0, t0 + chrono::Duration::days(3), "r0");
     c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &stored)))]).unwrap();
     let file = "/home/user/.codex/auth.json";
-    // Same account, newer, well-formed: exactly what a genuine refresh looks like, but the PR's code
-    // could have swapped the refresh token in it.
-    let handed_back = codex_auth("acc-owner", t0 + chrono::Duration::seconds(5), "r-swapped");
-    let j = Journal::new(c.db.clone(), 9).with_fork(true);
-    with_codex(&c, &j, "a1.tester", u, sb.as_ref(), "box", || async {
-        assert_eq!(sb.file(file).as_deref(), Some(stored.as_str()), "the stored sign-in, fresh enough: no refresh first");
+    let handed_back = codex_auth(t0 + chrono::Duration::seconds(5), t0 + chrono::Duration::days(4), "r-swapped");
+    with_codex(&c, &Journal::new(c.db.clone(), 9).with_fork(true), "a1.tester", u, sb.as_ref(), "box", || async {
+        let inside: serde_json::Value = serde_json::from_str(&sb.file(file).unwrap()).unwrap();
+        assert!(inside["tokens"].get("refresh_token").is_none(), "no refresh token in a fork run's sandbox: {inside}");
+        assert_eq!(inside["tokens"]["access_token"], serde_json::from_str::<serde_json::Value>(&stored).unwrap()["tokens"]["access_token"], "the access token lasts the run: no refresh first");
+        assert_eq!(inside["tokens"]["account_id"], "acc-owner");
         sb.set_file(file, &handed_back);
         Ok(())
     })
@@ -332,14 +338,17 @@ async fn a_fork_run_never_keeps_a_codex_sign_in_its_sandbox_hands_back() {
     .unwrap();
     assert_eq!(open(SECRET, &c.db.codex_auth(u).unwrap().unwrap()).unwrap(), stored, "not kept");
     assert_eq!(sb.file(file), None, "deleted from the sandbox");
+    assert!(!sb.reads.lock().unwrap().iter().any(|p| p == file), "a fork run's auth file is never read");
     assert!(sb.removed.lock().unwrap().is_empty(), "no refresh sandbox was needed");
-    // give_back after a cancelled fork run keeps nothing either.
+    // give_back after a cancelled fork run reads nothing either.
     sb.set_file(file, &handed_back);
     give_back(&c, &Journal::new(c.db.clone(), 10).with_fork(true), u, sb.as_ref(), "box").await.unwrap();
     assert_eq!(open(SECRET, &c.db.codex_auth(u).unwrap().unwrap()).unwrap(), stored);
+    assert!(!sb.reads.lock().unwrap().iter().any(|p| p == file));
     assert_eq!(sb.file(file), None);
-    // A branch run keeps a refresh as before.
+    // A branch run gets the whole sign-in and keeps a refresh as before.
     with_codex(&c, &Journal::new(c.db.clone(), 11), "a1.tester", u, sb.as_ref(), "box", || async {
+        assert_eq!(sb.file(file).as_deref(), Some(stored.as_str()));
         sb.set_file(file, &handed_back);
         Ok(())
     })
@@ -349,52 +358,77 @@ async fn a_fork_run_never_keeps_a_codex_sign_in_its_sandbox_hands_back() {
 }
 
 #[tokio::test]
-async fn a_codex_sign_in_that_could_come_due_is_refreshed_outside_the_fork_run_first_or_the_run_does_not_start_codex() {
+async fn a_codex_sign_in_that_would_not_last_the_fork_run_is_refreshed_outside_it_first_or_codex_does_not_start() {
     let sb = Arc::new(Fake::default());
     let c = ctx(sb.clone(), "http://127.0.0.1:1", None);
     let (u, _) = user(&c.db);
     let now = chrono::Utc::now();
-    // 7.5 days old: Codex would refresh it after 8 days, maybe during the fork run.
-    let old = codex_auth("acc-owner", now - chrono::Duration::hours(180), "r0");
-    c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &old)))]).unwrap();
     let file = "/home/user/.codex/auth.json";
-    let refreshed = codex_auth("acc-owner", now, "r1");
+    let refreshed = codex_auth(now, now + chrono::Duration::days(10), "r1");
+    let refresh_box = format!("gespann-refresh-{u}-x1");
     // Codex in the refresh sandbox refreshes the copy it was given.
     sb.exec_writes.lock().unwrap().insert("codex exec --json --skip-git-repo-check".into(), (file.into(), refreshed.clone()));
-    let ran = std::sync::atomic::AtomicBool::new(false);
-    with_codex(&c, &Journal::new(c.db.clone(), 9).with_fork(true), "a1.tester", u, sb.as_ref(), "box", || async {
-        assert_eq!(sb.file(file).as_deref(), Some(refreshed.as_str()), "the fork run's Codex starts with the fresh copy");
-        ran.store(true, Ordering::SeqCst);
-        Ok(())
-    })
-    .await
-    .unwrap();
-    assert!(ran.load(Ordering::SeqCst));
-    assert_eq!(open(SECRET, &c.db.codex_auth(u).unwrap().unwrap()).unwrap(), refreshed, "the trusted refresh is kept");
-    let refresh_box = format!("gespann-refresh-{u}-x1");
-    assert_eq!(sb.removed.lock().unwrap().clone(), vec![refresh_box.clone()], "the refresh sandbox is deleted");
+    // Refreshed recently, but its access token runs out in 2 hours; and one 7.5 days old.
+    for (job, stale) in [(9, codex_auth(now - chrono::Duration::hours(1), now + chrono::Duration::hours(2), "r0")), (10, codex_auth(now - chrono::Duration::hours(180), now + chrono::Duration::days(3), "r0"))] {
+        c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &stale)))]).unwrap();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        with_codex(&c, &Journal::new(c.db.clone(), job).with_fork(true), "a1.tester", u, sb.as_ref(), "box", || async {
+            let inside = sb.file(file).unwrap();
+            assert_eq!(inside, gespann_orchestrator::codex::access_only(&refreshed).unwrap(), "the fork run's Codex starts with the fresh access-only copy");
+            ran.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(ran.load(Ordering::SeqCst));
+        assert_eq!(open(SECRET, &c.db.codex_auth(u).unwrap().unwrap()).unwrap(), refreshed, "the trusted refresh is kept");
+    }
+    assert_eq!(sb.removed.lock().unwrap().clone(), vec![refresh_box.clone(), refresh_box.clone()], "each refresh sandbox is deleted");
     let (execs, ids) = (sb.execs.lock().unwrap().clone(), sb.exec_ids.lock().unwrap().clone());
     let codex_at = execs.iter().position(|e| e.contains("codex exec")).unwrap();
     assert_eq!(ids[codex_at], refresh_box, "Codex refreshed in its own sandbox, not in the fork run's");
-    assert!(sb.writes.lock().unwrap().len() >= 2, "a copy marked as due went into the refresh sandbox, then the fresh one into the run's");
+    assert!(c.db.doomed_sandboxes().unwrap().is_empty());
 
     // Codex does not refresh: the fork run fails with the reason and never starts Codex.
+    let old = codex_auth(now - chrono::Duration::hours(180), now + chrono::Duration::days(3), "r0");
     c.db.set_codex(u, &[("codex_auth", text(seal(SECRET, &old)))]).unwrap();
     sb.exec_writes.lock().unwrap().clear();
-    let err = with_codex(&c, &Journal::new(c.db.clone(), 10).with_fork(true), "a1.tester", u, sb.as_ref(), "box", || async {
+    let never = || async {
         panic!("Codex must not start in the fork run");
         #[allow(unreachable_code)]
         Ok(())
-    })
-    .await
-    .unwrap_err();
+    };
+    let err = with_codex(&c, &Journal::new(c.db.clone(), 11).with_fork(true), "a1.tester", u, sb.as_ref(), "box", never).await.unwrap_err();
     assert!(err.to_string().contains("the Codex sign-in is due for a refresh, which gespann does outside a fork PR's sandbox, and that failed: Codex did not refresh it"), "{err}");
     assert_eq!(open(SECRET, &c.db.codex_auth(u).unwrap().unwrap()).unwrap(), old);
-    assert_eq!(sb.removed.lock().unwrap().len(), 2, "that refresh sandbox is deleted too");
+    // The refresh gives an access token that does not last 12 hours: the run does not start either.
+    sb.exec_writes.lock().unwrap().insert("codex exec --json --skip-git-repo-check".into(), (file.into(), codex_auth(now, now + chrono::Duration::hours(3), "r2")));
+    let err = with_codex(&c, &Journal::new(c.db.clone(), 12).with_fork(true), "a1.tester", u, sb.as_ref(), "box", never).await.unwrap_err();
+    assert!(err.to_string().contains("its access token does not last the 12 hours a fork run needs"), "{err}");
 }
 
 #[tokio::test]
-async fn a_fork_run_never_keeps_a_grok_sign_in_and_refreshes_it_at_xai_earlier() {
+async fn a_refresh_sandbox_whose_delete_fails_stays_listed_and_is_deleted_later() {
+    let sb = Arc::new(Fake::default());
+    let c = ctx(sb.clone(), "http://127.0.0.1:1", None);
+    let (u, _) = user(&c.db);
+    let now = chrono::Utc::now();
+    c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &codex_auth(now - chrono::Duration::hours(180), now + chrono::Duration::days(3), "r0"))))]).unwrap();
+    sb.exec_writes.lock().unwrap().insert("codex exec --json --skip-git-repo-check".into(), ("/home/user/.codex/auth.json".into(), codex_auth(now, now + chrono::Duration::days(10), "r1")));
+    sb.fail_remove.store(true, Ordering::SeqCst);
+    gespann_orchestrator::codex::refresh_before_fork(&c, u, sb.as_ref()).await.unwrap();
+    let refresh_box = format!("gespann-refresh-{u}-x1");
+    assert_eq!(c.db.doomed_sandboxes().unwrap(), vec![("fake".to_string(), refresh_box.clone())], "listed, also across restarts (it is in the database)");
+    gespann_orchestrator::codex::sweep_doomed(&c).await;
+    assert_eq!(c.db.doomed_sandboxes().unwrap().len(), 1, "still failing: still listed");
+    sb.fail_remove.store(false, Ordering::SeqCst);
+    gespann_orchestrator::codex::sweep_doomed(&c).await;
+    assert!(c.db.doomed_sandboxes().unwrap().is_empty());
+    assert_eq!(sb.removed.lock().unwrap().clone(), vec![refresh_box]);
+}
+
+#[tokio::test]
+async fn a_fork_run_gets_a_grok_sign_in_without_its_refresh_token_and_never_reads_it_back() {
     assert_eq!(gespann_orchestrator::agent_auth::grok_refresh_within(false), 3 * 3_600_000);
     assert_eq!(gespann_orchestrator::agent_auth::grok_refresh_within(true), 5 * 3_600_000, "a fork step starts with at least 5 of the token's 6 hours");
     let sb = Arc::new(Fake::default());
@@ -409,6 +443,9 @@ async fn a_fork_run_never_keeps_a_grok_sign_in_and_refreshes_it_at_xai_earlier()
     let file = "/home/user/.grok/auth.json";
     let handed_back = auth(now + 1000, "a2");
     with_agent(&c, &Journal::new(c.db.clone(), 9).with_fork(true), "a1.tester", u, sb.as_ref(), "box", &a, || async {
+        let inside: serde_json::Value = serde_json::from_str(&sb.file(file).unwrap()).unwrap();
+        assert!(inside["https://auth.x.ai::c"].get("refresh_token").is_none(), "no refresh token in a fork run's sandbox: {inside}");
+        assert_eq!(inside["https://auth.x.ai::c"]["key"], "a1", "the access token");
         sb.files.lock().unwrap().insert(file.to_string(), handed_back.clone());
         Ok(())
     })
@@ -416,9 +453,11 @@ async fn a_fork_run_never_keeps_a_grok_sign_in_and_refreshes_it_at_xai_earlier()
     .unwrap();
     assert_eq!(open(SECRET, &c.db.grok_auth(u).unwrap().unwrap()).unwrap(), stored, "not kept");
     assert_eq!(sb.file(file), None);
+    assert!(!sb.reads.lock().unwrap().iter().any(|p| p == file), "never read");
     sb.files.lock().unwrap().insert(file.to_string(), handed_back.clone());
     give_back(&c, &Journal::new(c.db.clone(), 10).with_fork(true), u, sb.as_ref(), "box").await.unwrap();
     assert_eq!(open(SECRET, &c.db.grok_auth(u).unwrap().unwrap()).unwrap(), stored, "give_back keeps nothing either");
+    assert!(!sb.reads.lock().unwrap().iter().any(|p| p == file));
 }
 
 #[test]

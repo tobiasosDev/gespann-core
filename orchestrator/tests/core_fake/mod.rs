@@ -30,6 +30,10 @@ pub struct Fake {
     pub exec_writes: Mutex<HashMap<String, (String, String)>>,
     /// The sandbox of each `exec`.
     pub exec_ids: Mutex<Vec<String>>,
+    /// Every path `read_file` was asked for.
+    pub reads: Mutex<Vec<String>>,
+    /// `remove` fails while this is set.
+    pub fail_remove: AtomicBool,
 }
 
 impl Fake {
@@ -65,6 +69,9 @@ impl Sandboxes for Fake {
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
+        if self.fail_remove.load(Ordering::SeqCst) {
+            anyhow::bail!("the provider did not answer");
+        }
         self.removed.lock().unwrap().push(id.to_string());
         Ok(())
     }
@@ -112,6 +119,7 @@ impl Sandboxes for Fake {
         Ok(())
     }
     async fn read_file(&self, _: &str, path: &str) -> Result<Option<String>> {
+        self.reads.lock().unwrap().push(path.to_string());
         Ok(self.file(path))
     }
     async fn write_file(&self, _: &str, path: &str, content: &[u8]) -> Result<()> {

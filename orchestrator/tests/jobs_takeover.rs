@@ -256,7 +256,13 @@ struct World {
 async fn world(kind: &str, refuse: Option<&'static str>) -> World {
     let (url, seen) = ui_stub(refuse).await;
     let db = Db::memory().unwrap();
-    let auth = serde_json::json!({ "last_refresh": chrono::Utc::now().to_rfc3339(), "tokens": {} }).to_string();
+    // Fresh, with an access token valid for days: a fork run needs no refresh first.
+    let access = {
+        use base64::Engine;
+        let exp = (chrono::Utc::now() + chrono::Duration::days(5)).timestamp();
+        format!("e30.{}.sig", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::json!({ "exp": exp }).to_string()))
+    };
+    let auth = serde_json::json!({ "last_refresh": chrono::Utc::now().to_rfc3339(), "tokens": { "access_token": access, "refresh_token": "r0", "id_token": "i", "account_id": "a" } }).to_string();
     let sealed = codex::seal(SECRET, &auth);
     let t = now();
     db.with(|c| {
@@ -419,6 +425,10 @@ async fn a_fork_run_gets_a_fresh_sandbox_of_its_own_keeps_its_repair_local_and_d
     assert_eq!(w.sb.started("repair-prompt.txt"), 1, "the copy was repaired: {log}");
     assert!(log.contains("the copy is fixed for this run only"), "{log}");
     assert_eq!(w.sb.started("--pr 0 --head HEAD --base HEAD --fork"), 1, "the repair's recipe check hands out no key either");
+    // Every Codex sign-in written into the fork run's sandbox lacked the refresh token.
+    let codex: Vec<String> = w.sb.state(|s| s.files.iter().filter(|(k, _)| k.ends_with(".codex/auth.json")).map(|(_, v)| String::from_utf8_lossy(v).into_owned()).collect());
+    assert!(codex.iter().all(|a| !a.contains("refresh_token")), "{codex:?}");
+    assert!(w.sb.executed("rm -f ~/.codex/auth.json") >= 1);
     assert_eq!(w.sb.executed("tar -czf"), 0, "no recipe was packed for the project");
     let (recipe, version): (String, i64) = w.ctx.db.with(|c| c.query_row("select recipe, bundle from projects where id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
     assert_eq!((recipe.as_str(), version), ("version: 1", 1), "the project's recipe and bundle are unchanged");
