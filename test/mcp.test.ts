@@ -571,6 +571,10 @@ test("MCP setup: a new person goes from no repository to tested PRs, one next st
   db.setCodex(mate.id, { codex_state: "connected" });
   assert.match((await call(mateToken, "setup_status", { repo: "acme/new" })).structuredContent.next, /tester of its owner \(neu\), who has none connected/);
   assert.match((await call(mateToken, "prepare_project", { project: "acme/new" })).content[0].text, /owner \(neu\) has no tester agent connected/);
+  db.setCodex(neu.id, { codex_state: "connected" });
+  db.setCodex(mate.id, { codex_state: "none" });
+  db.updateProject(p, { setup: "ready" });
+  assert.match((await call(mateToken, "setup_status")).structuredContent.next, /^done: gespann tests every PR of acme\/new, acme\/shop/, "a teammate who sees only others' projects needs no tester of their own");
 
   // Nobody sets up a project they cannot see, and the admin token belongs to no person.
   const { token: eveToken } = db.createToken(eve.id, "x");
@@ -613,4 +617,21 @@ test("MCP setup: a working tester stays when the person signs in another; key te
   const failed = await call(token, "connect_tester", { tester: "grok" });
   assert.ok(failed.isError);
   assert.match(failed.content[0].text, /sign-in failed.*\n.*network unreachable/s);
+});
+
+test("MCP setup: a sign-in or token from before the setup tools reads and reruns, but changes nothing until the person allows it again", async () => {
+  const { db, tobi, call } = setup(GH);
+  const { token } = db.createToken(tobi.id, "old");
+  db.sql.prepare("update api_tokens set setup = 0").run();
+  assert.equal((await call(token, "setup_status")).isError, undefined, "reading the setup is fine");
+  for (const [name, args] of [["add_project", { repo: "acme/shop" }], ["connect_tester", {}], ["prepare_project", { project: "acme/shop" }], ["start_pr_testing", { project: "acme/shop" }]] as const) {
+    const r = await call(token, name, args);
+    assert.ok(r.isError, name);
+    assert.match(r.content[0].text, /allowed before agents could set gespann up.*Sign in to gespann again/, name);
+  }
+  assert.equal(db.jobs(db.projectByRepoId(1)!.id).filter((j) => j.kind === "setup").length, 0);
+  // A new sign-in or token is allowed to.
+  const { token: fresh } = db.createToken(tobi.id, "new");
+  db.setCodex(tobi.id, { codex_state: "connected" });
+  assert.equal((await call(fresh, "prepare_project", { project: "acme/shop" })).structuredContent.started, true);
 });

@@ -18,7 +18,8 @@ import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
  */
 
 /** Who asks: a user sees the projects of repositories they can access; the operator sees all. */
-export type Viewer = { userId: number } | { operator: true };
+/** `setup`: the person agreed that this sign-in or token sets gespann up; older ones only read and rerun. */
+export type Viewer = { userId: number; setup?: boolean } | { operator: true };
 
 export interface McpDeps {
   db: Db;
@@ -190,6 +191,14 @@ const TESTER_NAMES: Record<AgentProvider, string> = { codex: "Codex (ChatGPT pla
 const REPOS_NOTE = "After the app is installed on more repositories, GitHub sends the person back to gespann, whose sign-in reads the repository list again; until then this list is from the last sign-in.";
 const SETUP_LOG_LINES = 60;
 
+/** The setup tools that change something need a sign-in or token the person allowed to do so. */
+function mayChange(v: Viewer): void {
+  if (!("operator" in v) && !v.setup)
+    throw new ToolError(
+      "this sign-in was allowed before agents could set gespann up, so it only reads runs and reruns. Sign in to gespann again to allow it (Claude Code: /mcp → gespann → Authenticate; Codex: codex mcp login gespann), or use a new token from Settings → Agent access",
+    );
+}
+
 function userOf(v: Viewer): number {
   if ("operator" in v) throw new ToolError("the admin token belongs to no person: sign in as the person who sets gespann up (OAuth, or a token from Settings → Agent access)");
   return v.userId;
@@ -236,14 +245,15 @@ function nextFor(d: McpDeps, userId: number, only?: Project): string {
   if (!d.db.repos(userId).length)
     return `install the gespann GitHub App on the repository${installOf(d) ? `: ${installOf(d)}` : ""}. ${REPOS_NOTE} Then call setup_status again.`;
   const t = testerOf(d, userId);
-  // A teammate's project is prepared with its owner's tester; the person's own matters for their own projects.
-  if (!t.ready && (!only || only.owner_id === userId)) {
+  const projects = only ? [only] : d.db.projects(userId);
+  // A teammate's project is prepared with its owner's tester; the person's own matters for their own projects and ones they may still add.
+  const ownNeeded = only ? only.owner_id === userId : projects.some((p) => p.owner_id === userId) || d.db.repos(userId).some((r) => !d.db.projectByRepoId(r.repo_id));
+  if (!t.ready && ownNeeded) {
     if (t.tester === "openrouter" || t.tester === "claude")
       return `the tester ${t.name} needs a key: the person pastes it in gespann's Settings (${t.settings_url}); never ask for it in the chat. Or call connect_tester to sign in Codex with a ChatGPT plan instead.`;
     if (t.sign_in?.state === "pending" && t.sign_in.code) return `the person still has to open ${t.sign_in.url} and enter the code ${t.sign_in.code}; then call setup_status again`;
     return "connect the tester agent that tests the PRs: call connect_tester and show the person the link and code it returns";
   }
-  const projects = only ? [only] : d.db.projects(userId);
   if (!projects.length) return "add the repository: call add_project (list_repos shows the ones you can add)";
   const ownerless = projects.find((p) => (p.setup === "failed" || p.setup === "none") && !d.db.agentReady(p.owner_id));
   if (ownerless) return `${ownerless.repo} is prepared with the tester of its owner (${d.db.user(ownerless.owner_id)?.login ?? "unknown"}), who has none connected: ask them to connect one in gespann's Settings`;
@@ -271,7 +281,7 @@ function overview(d: McpDeps, userId: number): ToolResult {
 
 /** One project's environment: its state, why it failed, the end of the setup log, keys still missing, the setup screenshot. */
 function projectSetup(d: McpDeps, v: Viewer, p: Project): ToolResult {
-  const job = d.db.jobs(p.id, 50).find((j) => j.kind === "setup");
+  const job = d.db.lastJob(p.id, "setup");
   let listed: { name: string; about: string }[] = [];
   try {
     listed = p.recipe ? parseRecipe(p.recipe).access : [];
@@ -518,6 +528,7 @@ const TOOLS: Tool[] = [
     inputSchema: { type: "object", properties: { repo: { type: "string", description: "owner/repo, from list_repos" } }, required: ["repo"], additionalProperties: false },
     writes: true,
     call: (a, v, d) => {
+      mayChange(v);
       const user = userOf(v);
       const name = String(a.repo ?? "").trim().toLowerCase();
       const repo = d.db.repos(user).find((r) => r.full_name.toLowerCase() === name);
@@ -537,6 +548,7 @@ const TOOLS: Tool[] = [
     inputSchema: { type: "object", properties: { tester: { type: "string", enum: [...SIGN_IN_TESTERS], description: "default codex" } }, additionalProperties: false },
     writes: true,
     call: async (a, v, d) => {
+      mayChange(v);
       const user = userOf(v);
       const who = SIGN_IN_TESTERS.find((t) => t === (a.tester ?? "codex"));
       if (!who) throw new ToolError(`tester: ${SIGN_IN_TESTERS.join(", ")}; the others take a key in Settings (${d.baseUrl}/settings)`);
@@ -589,6 +601,7 @@ const TOOLS: Tool[] = [
     inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
     writes: true,
     call: (a, v, d) => {
+      mayChange(v);
       const p = projectOf(d, v, a.project);
       if (!d.db.agentReady(p.owner_id)) {
         const own = !("operator" in v) && v.userId === p.owner_id;
@@ -611,6 +624,7 @@ const TOOLS: Tool[] = [
     inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
     writes: true,
     call: (a, v, d) => {
+      mayChange(v);
       const p = projectOf(d, v, a.project);
       if (p.setup !== "ready") throw new ToolError(`${p.repo} has no prepared environment yet (setup: ${p.setup}); setup_status with repo says what is missing`);
       d.db.updateProject(p.id, { active: 1 });

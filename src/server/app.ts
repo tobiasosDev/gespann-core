@@ -202,7 +202,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       const user = found && allowed(found.login) ? found : undefined;
       // Repository access is what GitHub reported at the last sign-in. Like a web session, a token
       // relies on it for at most 7 days, so someone removed from a repository loses it there too.
-      if (user && Date.parse(user.repos_synced ?? "") > Date.now() - SESSION_DAYS * 86_400_000) viewer = { userId: user.id };
+      if (user && Date.parse(user.repos_synced ?? "") > Date.now() - SESSION_DAYS * 86_400_000) viewer = { userId: user.id, setup: user.token_setup === 1 };
       else if (user) return mcpDenied(c, config.baseUrl, `sign in to gespann again (${config.baseUrl}): repository access is re-checked with GitHub every ${SESSION_DAYS} days`, true);
     }
     if (!viewer) return mcpDenied(c, config.baseUrl, "sign in with OAuth (your agent opens the browser) or send a token from Settings → Agent access", !!raw);
