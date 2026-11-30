@@ -1,4 +1,5 @@
 import type { Judged } from "../verify/verdict.ts";
+import { projectBranches, targetsBase } from "./branches.ts";
 import { renderComment } from "./comment.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { type Github, GithubError, type PullRequest } from "./github.ts";
@@ -24,10 +25,13 @@ export interface GateDeps {
   baseUrl: string;
 }
 
-/** The gate applies: switched on for the project, and the PR carries the label. */
-export const gated = (p: Pick<Project, "gate">, pr: Pick<PullRequest, "labels">) => p.gate === 1 && pr.labels.some((l) => l.name === GATE_LABEL);
+/** The PR goes into a branch the project's target branches leave out: gespann does not test it. */
+export const offTarget = (p: Pick<Project, "branches">, pr: Pick<PullRequest, "base">) => !targetsBase(projectBranches(p) ?? [], pr.base.ref);
 
-export function gateState(db: Db, p: Project, pr: Pick<PullRequest, "number" | "labels" | "head">): GateState {
+/** The gate applies: switched on for the project, the PR carries the label and goes into a target branch. */
+export const gated = (p: Pick<Project, "gate" | "branches">, pr: Pick<PullRequest, "labels" | "base">) => p.gate === 1 && pr.labels.some((l) => l.name === GATE_LABEL) && !offTarget(p, pr);
+
+export function gateState(db: Db, p: Project, pr: Pick<PullRequest, "number" | "labels" | "head" | "base">): GateState {
   if (!gated(p, pr)) return "off";
   if (db.hold(p.id, pr.number)?.approved_head === pr.head.sha) return "approved";
   const run = db.runForHead(p.id, pr.number, pr.head.sha);
@@ -181,12 +185,17 @@ export async function upsertComment(d: GateDeps, p: Project, pr: number, body: s
 }
 
 /**
- * Rewrites the PR's gespann comment with the gate's current state (after an approval or a removed
- * label). Without a result yet, the comment is just the gate line; the result replaces it later.
+ * Rewrites the PR's gespann comment with the gate's current state (after an approval, a removed label
+ * or changed target branches). Without a result yet, the comment is just the gate line; the result
+ * replaces it later.
  */
 export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest): Promise<void> {
   const state = gateState(d.db, p, pr);
-  const off = p.gate ? "🔓 The `gespann` label was removed: the PR is no longer held." : "🔓 The merge gate was switched off: the PR is no longer held.";
+  const off = !p.gate
+    ? "🔓 The merge gate was switched off: the PR is no longer held."
+    : offTarget(p, pr)
+      ? `🔓 gespann does not test pull requests into \`${pr.base.ref}\`: the PR is no longer held.`
+      : "🔓 The `gespann` label was removed: the PR is no longer held.";
   const line = state === "off" ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by);
   const commentId = d.db.prComment(p.id, pr.number);
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
@@ -197,11 +206,15 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest): 
   }
 }
 
-/** Switching the gate off releases every PR it holds. */
+/**
+ * Releases every held PR the gate no longer applies to: all of them when the gate is switched off,
+ * the ones into other branches when the target branches change.
+ */
 export async function releaseAll(d: GateDeps, p: Project): Promise<void> {
   for (const n of d.db.heldPrs(p.id)) {
     await withPrLock(p, n, async () => {
       const pr = await d.github().pull(p.installation_id, p.repo, n);
+      if (gated(p, pr)) return;
       await applyGate(d, p, pr);
       await refreshComment(d, p, pr);
     }).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "release", pr: n, message: err.message })));

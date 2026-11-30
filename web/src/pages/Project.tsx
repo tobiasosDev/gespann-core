@@ -5,6 +5,7 @@ import { AccessCard } from "../components/Access.tsx";
 import { PrRuns, RunsPanel } from "../components/PrRuns.tsx";
 import { ScreenSizes } from "../components/ScreenSizes.tsx";
 import { ShotList } from "../components/Shots.tsx";
+import { branchesSummary, TargetBranches } from "../components/TargetBranches.tsx";
 import { Button, Card, CardHeader, Input, Log, Mono, Textarea } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { JobStatus, ProjectStatus } from "../nav.tsx";
@@ -47,6 +48,8 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
   const [refused, setRefused] = useState<{ pr: string; why: string } | null>(null);
   /** Shown at once on a click; the server's list takes over again after the save. */
   const [sizes, setSizes] = useState<string[] | null>(null);
+  /** Target branches shown at once on a click, like the sizes; undefined: the server's. */
+  const [targets, setTargets] = useState<string[] | null | undefined>(undefined);
 
   if (error) return <p className="text-bad">{error}</p>;
   if (!p) return <p className="text-muted-foreground">Loading…</p>;
@@ -79,6 +82,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
   const chosen = sizes ?? p.viewports;
   /** The last numbered step before Environment: Screen sizes is only there for web apps. */
   const step = p.platform === "linux" ? 4 : 3;
+  const ownBranches = targets === undefined ? p.branches : targets;
 
   return (
     <>
@@ -263,8 +267,26 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
         </Step>
         )}
 
+        <Step n={step + 1} title="Target branches" state="done" summary={branchesSummary(ownBranches, p.recipe_branches)}>
+          <TargetBranches
+            projectId={p.id}
+            defaultBranch={p.default_branch}
+            own={ownBranches}
+            recipe={p.recipe_branches}
+            disabled={targets !== undefined}
+            onChange={async (next) => {
+              setTargets(next);
+              try {
+                await post("/branches", { branches: next });
+              } finally {
+                setTargets(undefined);
+              }
+            }}
+          />
+        </Step>
+
         <Step
-          n={step + 1}
+          n={step + 2}
           title="Environment"
           state={setup}
           summary={
@@ -316,7 +338,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
         </Step>
 
         <Step
-          n={step + 2}
+          n={step + 3}
           title="Test pull requests"
           state={start}
           summary={p.active ? "On: every matching PR gets the check gespann/verify and a comment." : "Off."}
@@ -328,7 +350,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
         />
 
         <Step
-          n={step + 3}
+          n={step + 4}
           title="Merge gate"
           state={p.gate ? "done" : "todo"}
           summary={p.gate ? "On: a FAIL fails the check gespann/verify, and PRs with the label gespann stay drafts until they pass." : "Off: results are reported, the check never fails, merging stays free."}
@@ -344,7 +366,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
         </Step>
 
         <Step
-          n={step + 4}
+          n={step + 5}
           title="Target images"
           state={p.target_images ? "done" : "todo"}
           summary={p.target_images ? "On: a mockup or design in the PR or its issues is compared with the copy, and a PR that looks different fails." : "Off: images in the PR and its issues are not read."}

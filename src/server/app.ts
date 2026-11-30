@@ -9,8 +9,9 @@ import { html } from "hono/html";
 import { triggered } from "../verify/plan.ts";
 import { parseProgress } from "../verify/progress.ts";
 import { DEFAULT_CHECKS } from "../verify/prompt.ts";
-import { ACCESS_NAME_RE, parseRecipe, type Access } from "../verify/recipe.ts";
+import { ACCESS_NAME_RE, parseRecipe, type Access, type Trigger } from "../verify/recipe.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
+import { BRANCH_RE, MAX_BRANCHES, projectBranches, storeBranches, targetBranches } from "./branches.ts";
 import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
@@ -654,6 +655,8 @@ export function createApp(d: AppDeps): Hono<Env> {
       platform: p.platform === "macos" ? "macos" : "linux",
       /** The instance runs macOS sandboxes (the orchestrator says so); without them a macOS project's jobs wait. */
       macos_available: servesMacos(orchestratorState(db)),
+      branches: projectBranches(p),
+      recipe_branches: recipeTrigger(p.recipe)?.branches ?? [],
       proof: existsSync(join(config.dataDir, "projects", String(p.id), "setup-proof.png")),
       access: accessOf(p),
       // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
@@ -729,6 +732,30 @@ export function createApp(d: AppDeps): Hono<Env> {
     const p = project(c);
     if (p.owner_id !== me(c).id) throw new HttpError(403, "only the project's owner removes keys");
     db.deleteAccessKey(p.id, c.req.param("name"));
+    return c.json({ ok: true });
+  });
+
+  // The repository's branches, offered when the user picks target branches.
+  app.get("/api/projects/:id/repo-branches", async (c) => {
+    const p = project(c);
+    const names = await d.github().branches(p.installation_id, p.repo);
+    // The default branch first, the rest as GitHub lists them (by name).
+    return c.json({ branches: [p.default_branch, ...names.filter((n) => n !== p.default_branch)] });
+  });
+
+  // Target branches: PRs into these are tested. null hands the choice back to the recipe; [] tests PRs into any branch.
+  app.post("/api/projects/:id/branches", async (c) => {
+    const p = project(c);
+    const body = await c.req.json<{ branches?: unknown }>();
+    const list = body.branches === null ? null : Array.isArray(body.branches) ? body.branches.map((b) => String(b).trim()).filter(Boolean) : undefined;
+    if (list === undefined) throw new HttpError(400, "branches: a list of branch names, or null to follow the recipe");
+    const bad = (list ?? []).filter((b) => !BRANCH_RE.test(b));
+    if (bad.length) throw new HttpError(400, `branches: not a branch name: ${bad.join(", ")}`);
+    if ((list?.length ?? 0) > MAX_BRANCHES) throw new HttpError(400, `branches: at most ${MAX_BRANCHES}`);
+    db.updateProject(p.id, { branches: storeBranches(list) });
+    // PRs the gate holds that now go into a branch outside the list are released.
+    const updated = db.project(p.id);
+    if (updated?.gate) void releaseAll({ db, github: d.github, baseUrl: config.baseUrl }, updated);
     return c.json({ ok: true });
   });
 
@@ -1079,7 +1106,17 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number
   return runId;
 }
 
-const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled"]);
+const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled", "edited"]);
+
+/** The recipe's trigger, or nothing while the project has no valid recipe. */
+function recipeTrigger(recipe: string | null): Trigger | null {
+  if (!recipe) return null;
+  try {
+    return parseRecipe(recipe).trigger;
+  } catch {
+    return null;
+  }
+}
 
 interface Sender {
   login: string;
@@ -1106,9 +1143,13 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     if (action === "closed") return;
   }
   if (!ACTIONS.has(action) || !event || event.state !== "open") return;
+  // Of the edits, only a new target branch matters: the PR may now go into a tested branch, or out of one.
+  if (action === "edited" && !(payload.changes as { base?: unknown } | undefined)?.base) return;
   const p = d.db.projectByRepoId(repo.id);
   if (!p || !p.active || p.setup !== "ready" || !p.recipe) return;
-  const trigger = parseRecipe(p.recipe).trigger;
+  const fromRecipe = parseRecipe(p.recipe).trigger;
+  // The target branches set on the project page take the place of the recipe's.
+  const trigger: Trigger = { ...fromRecipe, branches: targetBranches(p, fromRecipe.branches) };
   const label = (payload.label as { name?: string } | undefined)?.name;
   if ((action === "labeled" || action === "unlabeled") && label !== trigger.label && label !== GATE_LABEL) return;
   const deps = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
@@ -1125,14 +1166,13 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
       await approve(deps, p, pr, sender.login);
       return;
     }
-    // The label came off: release a held PR and say so, before any trigger logic can fail.
-    if (action === "unlabeled" && label === GATE_LABEL && !gated(p, pr)) {
-      if (hold?.held) {
-        await applyGate(deps, p, pr);
-        await refreshComment(deps, p, pr);
-      }
-      return;
+    // The gate no longer applies (the label came off, or the PR now goes into a branch gespann does
+    // not test): release a held PR and say so, before any trigger logic can fail.
+    if (hold?.held && !gated(p, pr)) {
+      await applyGate(deps, p, pr);
+      await refreshComment(deps, p, pr);
     }
+    if (action === "unlabeled" && label === GATE_LABEL && !gated(p, pr)) return;
     // Drafts are not tested, except the ones the gate holds: those wait for exactly this test.
     if (pr.draft && !hold?.held) return;
     // A hold GitHub refuses (e.g. the app lacks a permission) must not stop the test itself.
