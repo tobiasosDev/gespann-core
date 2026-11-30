@@ -193,6 +193,22 @@ test("internal API: a module's wait goes to the orchestrator; a job waiting for 
   assert.deepEqual(db.queuedJobs(db.project(p)!.owner_id), { sandbox: 1, checks: 0 });
 });
 
+test("internal API: a wait carries the priority from before the module decided, also when the owner paid while it answered", async () => {
+  let paid = false;
+  const module: ServerModule = {
+    name: "billing",
+    priority: () => (paid ? 1 : 0),
+    admit: async () => {
+      paid = true;
+      return { waitMs: 5000, reason: "busy" };
+    },
+  };
+  const { db, p, call } = setup({ module });
+  const job = db.enqueue(p, "suggest");
+  startJob(db, job);
+  assert.deepEqual((await call("POST", `/internal/jobs/${job}/admit`)).body, { refused: null, later: { waitMs: 5000, reason: "busy", priority: 0 } });
+});
+
 test("publishJobCaps writes the module's priority next to its cap; a rise lets module waits go, not CI waits", () => {
   const { db, p } = setup();
   const owner = db.project(p)!.owner_id;
