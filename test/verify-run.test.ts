@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { contextOf, expand, finish, prepare, readEnvFile, switchFlag, type RunContext } from "../src/verify/run.ts";
 import { judge } from "../src/verify/verdict.ts";
-import { testerPrompt } from "../src/verify/prompt.ts";
+import { DEFAULT_CHECKS, setupPrompt, suggestPrompt, testerPrompt } from "../src/verify/prompt.ts";
 
 function ctx(): RunContext {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-run-")));
@@ -151,6 +151,27 @@ replay: { misses: /tmp/misses }
   for (const want of ["Checkout completes", "http://127.0.0.1:3000/login", "dev@example.test / pw", "/w/flags.md", "http://127.0.0.1:3000/admin/flags", "paid: a paying user", "A replay miss is never a failed check", "/w/pr.md", "gespann shot /o/", "   Open the browser with the drive tool."]) {
     assert.ok(text.includes(want), want);
   }
+});
+
+test("the tester leaves sign-in and smoke tests the repo's CI covers out of its checks", () => {
+  const r = parseRecipe(`
+version: 1
+trigger: { paths: ["**"] }
+env: { up: x, down: y, url: "http://127.0.0.1:3000" }
+login: { path: /login, user: dev@example.test, password: pw }
+`);
+  const text = testerPrompt({ repo: "o/r", pr: 5, head: "h", base: "b", url: "http://127.0.0.1:3000", out: "/o", work: "/w", criteria: "Sign in lands on the dashboard\nCheckout completes", recipe: r });
+  assert.match(text, /Signing in is how you reach the checks, not a check of its own/);
+  assert.match(text, /only when the diff reaches that flow .* and no end-to-end test of the repo that CI runs on every PR already covers it/);
+  assert.match(text, /A test that runs only nightly or on main does not count/);
+  assert.match(text, /What the PR changes always gets its own checks, even when a CI test covers it too/);
+  assert.match(text, /End the summary with the lines above you left out and why/);
+  assert.match(text, /When a check needs a signed-in user, sign in through the normal login page/);
+  assert.doesNotMatch(DEFAULT_CHECKS, /sign in|smoke|main flow/i, "the default leaves sign-in and smoke tests to CI");
+  const setup = setupPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", criteria: "" });
+  assert.match(setup, /NOTES\.md: .* which user flows the repo's own end-to-end tests cover and whether CI runs them on every PR/);
+  assert.match(setup, /CHECKS\.md: .*Leave out sign-in on its own and smoke tests of flows the repo's own end-to-end tests already cover/);
+  assert.match(suggestPrompt("o/r", "/r", "/out", ""), /Leave out sign-in on its own/);
 });
 
 test("a check blocked by a gap in the copy carries the fix, and the repair prompt names it", async () => {

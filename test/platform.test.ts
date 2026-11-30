@@ -80,7 +80,7 @@ test("prompts: an iOS app is built with Xcode and driven in the iOS Simulator, n
   assert.match(ios, /runs in the booted iOS Simulator on this Mac: ios-simulator:\/\/com\.acme\.shop \(the app's bundle id after ios-simulator:\/\/\)\./);
   assert.match(ios, /in the iOS Simulator with the simulator tools \(look at the screen, tap, type, swipe\)/);
   assert.doesNotMatch(ios, /Chrome|browser_resize|mirror|screen sizes/, "screen sizes and the mirror are for browsers");
-  assert.match(ios, /Sign in through the normal login page with a@b\.test/, "no URL built from a simulator description");
+  assert.match(ios, /sign in through the normal login page with a@b\.test/, "no URL built from a simulator description");
   assert.match(testerPrompt({ ...base, url: "http://localhost:1", recipe: parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:1\n') }), /open http:\/\/localhost:1 in Chrome/);
 
   const setup = setupPrompt({ repo: "acme/shop", repoDir: "/r", projectDir: "/p", criteria: "", platform: "macos" });
