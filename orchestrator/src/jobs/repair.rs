@@ -148,10 +148,14 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
         .jr
         .step("repair.found", || async move {
             let data = sb.exec(&b.id, &format!("test -s {data_dir}/data.sh && test -s {data_dir}/data.json"), 30).await?.exit_code == Some(0);
-            let changed = sb.exec(&b.id, &format!("diff -rq {backup} {} >/dev/null 2>&1", b.project), 60).await?.exit_code != Some(0);
+            let changed = sb.exec(&b.id, &format!("diff -rq -x NOTES.md {backup} {} >/dev/null 2>&1", b.project), 60).await?.exit_code != Some(0);
             Ok(Found { data, changed })
         })
         .await?;
+    // A repair for data only must leave the recipe as it is: it serves every later PR.
+    if !wants_setup && found.changed {
+        bail!("{name} changed the recipe although only data for this run was asked for");
+    }
     let data = (wants_data && found.data).then(|| format!("{data_dir}/data.sh"));
     if wants_data && data.is_none() {
         if !wants_setup {

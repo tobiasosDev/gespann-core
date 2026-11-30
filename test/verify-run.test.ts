@@ -240,7 +240,7 @@ test("a data script that fails, or lists no state, keeps the copy from coming up
   const dir3 = join(partly.root, "run-data");
   mkdirSync(dir3);
   writeFileSync(join(dir3, "data.sh"), "true\n");
-  writeFileSync(join(dir3, "data.json"), JSON.stringify([{ what: "w", source: "s:1" }, { what: "no source" }]));
+  writeFileSync(join(dir3, "data.json"), JSON.stringify([{ what: "w", source: "s:1" }, { what: "no source" }, { what: {}, source: false }]));
   const s = await prepare(partly, r, [], undefined, false, join(dir3, "data.sh"));
   assert.match(s.error ?? "", /must list every data state/, "a state without its source would be set up but not reported");
 });

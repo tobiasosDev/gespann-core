@@ -382,7 +382,7 @@ export function readDataStates(file: string): DataState[] {
     const list = JSON.parse(readFileSync(file, "utf8")) as unknown;
     if (!Array.isArray(list)) return [];
     return list
-      .map((d) => ({ what: String(d?.what ?? "").trim(), source: String(d?.source ?? "").trim() }))
+      .map((d) => ({ what: typeof d?.what === "string" ? d.what.trim() : "", source: typeof d?.source === "string" ? d.source.trim() : "" }))
       .filter((d) => d.what && d.source);
   } catch {
     return [];
