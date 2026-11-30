@@ -34,8 +34,9 @@ pub fn prelude(home: &str) -> String {
     .join("\n")
 }
 
-/// Starts ffmpeg on the sandbox's screen in the background, writing an mp4 to `file`. Few frames and a
-/// high CRF: the screen mostly stands still, so a long test stays a small file. A keyframe every 5 s
+/// Starts ffmpeg on the sandbox's screen in the background, writing an mp4 to `file`. Few frames: the
+/// screen mostly stands still, so a long test stays a small file. CRF 26, not the 32 it was: at 32 small
+/// text smeared while a page scrolled, at 26 it stays readable for about 40 % more bytes. A keyframe every 5 s
 /// (`-g 25` at 5 fps): x264's default of one per 250 frames is one per 50 s, and a seek in the player
 /// decodes from the keyframe before it, so scrubbing a 2000-pixel recording froze the run page.
 pub fn record_script(file: &str, own_screen: bool) -> String {
@@ -53,7 +54,7 @@ pub fn record_script(file: &str, own_screen: bool) -> String {
     lines.push(format!(r#"mkdir -p "$(dirname {f})"; rm -f {f}"#));
     lines.push(r#"s="$(command -v setsid || true)""#.to_string());
     lines.push(format!(
-        r#"nohup $s ffmpeg -nostdin -loglevel error -y -f x11grab -draw_mouse 1 -framerate 5 -i "$DISPLAY" -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" -c:v libx264 -preset veryfast -crf 32 -g 25 -pix_fmt yuv420p {f} > "$p.log" 2>&1 < /dev/null &"#
+        r#"nohup $s ffmpeg -nostdin -loglevel error -y -f x11grab -draw_mouse 1 -framerate 5 -i "$DISPLAY" -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" -c:v libx264 -preset veryfast -crf 26 -g 25 -pix_fmt yuv420p {f} > "$p.log" 2>&1 < /dev/null &"#
     ));
     lines.push(r#"echo $! > "$p.pid""#.to_string());
     // ffmpeg fails at once when it cannot open the screen; give it that moment.
@@ -93,7 +94,7 @@ pub fn finish_recording_script(file: &str) -> String {
         r#"s=0; if [ -n "$b" ] && [ -n "$d" ] && awk -v b="$b" -v d="$d" 'BEGIN { exit !(b < d - 0.5) }'; then s="$b"; fi"#.to_string(),
         // Keyframes by time, not frame count: the hosted recorder's frame rate is not ours. veryfast,
         // because ultrafast makes the file about twice as large at that spacing.
-        format!(r#"{{ ffmpeg -nostdin -loglevel error -y -ss "$s" -i {f} -an -c:v libx264 -preset veryfast -crf 32 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart {tmp} && test -s {tmp}; }} ||"#),
+        format!(r#"{{ ffmpeg -nostdin -loglevel error -y -ss "$s" -i {f} -an -c:v libx264 -preset veryfast -crf 26 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart {tmp} && test -s {tmp}; }} ||"#),
         format!("  ffmpeg -nostdin -loglevel error -y -i {f} -c copy -movflags +faststart {tmp} ||"),
         // A failed ffmpeg may leave half a file: keep the original recording then.
         format!("  {{ rm -f {tmp}; exit 0; }}"),
@@ -115,7 +116,7 @@ pub fn clip_recording_script(file: &str, out: &str, start: f64, length: f64) -> 
         // A window past the end would give an mp4 without frames.
         format!(r#"d="$(ffmpeg -nostdin -hide_banner -i {f} 2>&1 | sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\).*/\1 \2 \3/p' | head -n 1 | awk '{{ print $1 * 3600 + $2 * 60 + $3 }}')""#),
         format!(r#"[ -n "$d" ] && awk -v s={start} -v d="$d" 'BEGIN {{ exit !(s < d) }}' || exit 0"#),
-        format!(r#"ffmpeg -nostdin -loglevel error -y -ss {start} -i {f} -t {length} -an -c:v libx264 -preset veryfast -crf 32 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart {tmp} && test -s {tmp} && mv {tmp} {o}"#),
+        format!(r#"ffmpeg -nostdin -loglevel error -y -ss {start} -i {f} -t {length} -an -c:v libx264 -preset veryfast -crf 26 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart {tmp} && test -s {tmp} && mv {tmp} {o}"#),
         format!("rm -f {tmp}"),
         "true".to_string(),
     ]
@@ -123,7 +124,7 @@ pub fn clip_recording_script(file: &str, out: &str, start: f64, length: f64) -> 
 }
 
 /// Cuts each size of the mirror out of a finished video in one pass: `(out, w, h, x, y)` per size, in
-/// screen pixels, even. Encoded like `clip_recording_script`, a little sharper: a phone's text is small.
+/// screen pixels, even. Encoded like `clip_recording_script`, sharper: a phone's text is small.
 /// Writes nothing when the video is missing or ffmpeg fails.
 pub fn crop_sizes_script(file: &str, crops: &[(String, u32, u32, u32, u32)]) -> String {
     let f = q(file);
@@ -137,7 +138,7 @@ pub fn crop_sizes_script(file: &str, crops: &[(String, u32, u32, u32, u32)]) -> 
     let outs: Vec<String> = crops
         .iter()
         .enumerate()
-        .map(|(i, (o, ..))| format!("-map '[c{i}]' -an -c:v libx264 -preset veryfast -crf 30 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart {}", tmp(o)))
+        .map(|(i, (o, ..))| format!("-map '[c{i}]' -an -c:v libx264 -preset veryfast -crf 24 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart {}", tmp(o)))
         .collect();
     let moves: Vec<String> = crops.iter().map(|(o, ..)| format!("  test -s {t} && mv {t} {}", q(o), t = tmp(o))).collect();
     let mut lines = vec![format!("test -s {f} || exit 0")];
@@ -188,7 +189,7 @@ pub fn brand_videos_script(out: &str, intro: &str, outro: &str) -> String {
         // Variable frame rate: the recording has 5 frames a second, the cards 25, and neither is resampled.
         // -fps_mode is ffmpeg 5.1 and later, -vsync the same option before it.
         format!(
-            r#"  e=; for m in "-fps_mode vfr" "-vsync vfr"; do o="$(ffmpeg -nostdin -loglevel error -y -i "$f" -loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} -filter_complex "{filter}" -map '[v]' -an $m -c:v libx264 -preset veryfast -crf 32 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -metadata comment={BRANDED} -movflags +faststart -f mp4 "$f.part" 2>&1)" && test -s "$f.part" && mv "$f.part" "$f" && {{ echo "branded $f"; e=; break; }}; e="$e${{e:+ / }}$m: $(printf '%s\n' "$o" | tail -n 1 | cut -c1-150)"; done"#
+            r#"  e=; for m in "-fps_mode vfr" "-vsync vfr"; do o="$(ffmpeg -nostdin -loglevel error -y -i "$f" -loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} -filter_complex "{filter}" -map '[v]' -an $m -c:v libx264 -preset veryfast -crf 26 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -metadata comment={BRANDED} -movflags +faststart -f mp4 "$f.part" 2>&1)" && test -s "$f.part" && mv "$f.part" "$f" && {{ echo "branded $f"; e=; break; }}; e="$e${{e:+ / }}$m: $(printf '%s\n' "$o" | tail -n 1 | cut -c1-150)"; done"#
         ),
         // The last line ffmpeg wrote with each option names the reason.
         r#"  [ -z "$e" ] || echo "not branded $f: $e""#.to_string(),
