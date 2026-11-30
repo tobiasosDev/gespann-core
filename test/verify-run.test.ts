@@ -162,7 +162,9 @@ login: { path: /login, user: dev@example.test, password: pw }
 `);
   const text = testerPrompt({ repo: "o/r", pr: 5, head: "h", base: "b", url: "http://127.0.0.1:3000", out: "/o", work: "/w", criteria: "Sign in lands on the dashboard\nCheckout completes", recipe: r });
   assert.match(text, /Signing in is how you reach the checks, not a check of its own/);
-  assert.match(text, /only when the diff reaches that flow .* and the repo's own end-to-end tests do not already cover it/);
+  assert.match(text, /only when the diff reaches that flow .* and no end-to-end test of the repo that CI runs on every PR already covers it/);
+  assert.match(text, /A test that runs only nightly or on main does not count/);
+  assert.match(text, /What the PR changes always gets its own checks, even when a CI test covers it too/);
   assert.match(text, /End the summary with the lines above you left out and why/);
   assert.match(text, /When a check needs a signed-in user, sign in through the normal login page/);
   assert.doesNotMatch(DEFAULT_CHECKS, /sign in|smoke|main flow/i, "the default leaves sign-in and smoke tests to CI");
