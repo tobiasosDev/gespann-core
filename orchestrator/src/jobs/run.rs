@@ -546,8 +546,25 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
                     .jr
                     .step(&k("record.brand"), || async move {
                         let (intro, outro) = (format!("{dir}/work/replay-intro.png"), format!("{dir}/work/replay-outro.png"));
-                        if sb.write_file(&b.id, &intro, REPLAY_INTRO).await.is_ok() && sb.write_file(&b.id, &outro, REPLAY_OUTRO).await.is_ok() {
-                            let _ = sb.exec(&b.id, &brand_videos_script(&format!("{dir}/out"), &intro, &outro), 900).await;
+                        let put = async { sb.write_file(&b.id, &intro, REPLAY_INTRO).await?; sb.write_file(&b.id, &outro, REPLAY_OUTRO).await };
+                        if let Err(e) = put.await {
+                            cx.log(&format!("✗ the videos have no gespann intro and outro: {e:#}"));
+                            return Ok(());
+                        }
+                        match sb.exec(&b.id, &brand_videos_script(&format!("{dir}/out"), &intro, &outro), 900).await {
+                            Ok(r) => {
+                                let branded = r.stdout.lines().filter(|l| l.starts_with("branded ")).count();
+                                if branded > 0 {
+                                    cx.log(&format!("{branded} videos open and end with the gespann intro and outro"));
+                                }
+                                for line in r.stdout.lines().filter(|l| l.starts_with("not branded ")) {
+                                    cx.log(&format!("✗ {}", cut(line, 300)));
+                                }
+                                if r.exit_code != Some(0) {
+                                    cx.log(&format!("✗ adding the gespann intro and outro stopped (exit {}): {}", js_code(r.exit_code), cut(r.stderr.trim(), 300)));
+                                }
+                            }
+                            Err(e) => cx.log(&format!("✗ the videos have no gespann intro and outro: {e:#}")),
                         }
                         Ok(())
                     })

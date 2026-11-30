@@ -158,6 +158,7 @@ const BRANDED: &str = "gespann-replay";
 /// are linked from public pull requests. Only gespann's own videos (the recording, the clips of the
 /// change and their size cut-outs), not a tester's. Run last, after the clips and size cut-outs are made
 /// from the plain recording. A video that is already branded, or that ffmpeg cannot brand, stays as it is.
+/// Prints `branded <file>` per video it branded and `not branded <file>: <reason>` per one it could not.
 pub fn brand_videos_script(out: &str, intro: &str, outro: &str) -> String {
     let (i, o) = (q(intro), q(outro));
     // Each card fits a box of the video ($iw x $ih, $ow x $oh): the intro logo is small, the outro has text to read.
@@ -170,23 +171,27 @@ pub fn brand_videos_script(out: &str, intro: &str, outro: &str) -> String {
     [
         format!("cd {} 2>/dev/null || exit 0", q(out)),
         format!("test -s {i} && test -s {o} || exit 0"),
+        // Read once first: ffmpeg loops a card that does not decode for ever.
+        format!(r#"for c in {i} {o}; do ffmpeg -nostdin -v error -i "$c" -f null - >/dev/null 2>&1 || {{ echo "not branded: ffmpeg cannot read $c"; exit 0; }}; done"#),
         r#"for f in recording.mp4 recording.size-*.mp4 change.mp4 change.size-*.mp4 change-flag-*.mp4; do"#.to_string(),
         // A link could point anywhere; collect() skips links too.
         r#"  [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] || continue"#.to_string(),
         r#"  info="$(ffmpeg -nostdin -hide_banner -i "$f" 2>&1)""#.to_string(),
         format!(r#"  printf '%s\n' "$info" | grep -q {BRANDED} && continue"#),
         r#"  s="$(printf '%s\n' "$info" | sed -n 's/.*Video: .*, \([0-9][0-9]*\)x\([0-9][0-9]*\)[] ,[].*/\1 \2/p' | head -n 1)""#.to_string(),
-        r#"  [ -n "$s" ] || continue"#.to_string(),
+        r#"  [ -n "$s" ] || { echo "not branded $f: ffmpeg names no video size"; continue; }"#.to_string(),
         r#"  w="${s% *}"; h="${s#* }""#.to_string(),
         // A `.part` left from before (or a link put there) goes first, so ffmpeg writes a new file.
-        r#"  rm -f "$f.part" || continue"#.to_string(),
+        r#"  rm -f "$f.part" || { echo "not branded $f: could not remove $f.part"; continue; }"#.to_string(),
         r#"  iw=$((w * 6 / 10)); ih=$((h * 3 / 10)); ow=$((w * 9 / 10)); oh=$((h * 6 / 10))"#.to_string(),
         // `.part`, not `.mp4`: a half file left by a timeout is never collected as a video.
         // Variable frame rate: the recording has 5 frames a second, the cards 25, and neither is resampled.
         // -fps_mode is ffmpeg 5.1 and later, -vsync the same option before it.
         format!(
-            r#"  for m in "-fps_mode vfr" "-vsync vfr"; do ffmpeg -nostdin -loglevel error -y -i "$f" -loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} -filter_complex "{filter}" -map '[v]' -an $m -c:v libx264 -preset veryfast -crf 32 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -metadata comment={BRANDED} -movflags +faststart -f mp4 "$f.part" 2>/dev/null && test -s "$f.part" && mv "$f.part" "$f" && break; done"#
+            r#"  e=; for m in "-fps_mode vfr" "-vsync vfr"; do o="$(ffmpeg -nostdin -loglevel error -y -i "$f" -loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} -filter_complex "{filter}" -map '[v]' -an $m -c:v libx264 -preset veryfast -crf 32 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -metadata comment={BRANDED} -movflags +faststart -f mp4 "$f.part" 2>&1)" && test -s "$f.part" && mv "$f.part" "$f" && {{ echo "branded $f"; e=; break; }}; e="$e${{e:+ / }}$m: $(printf '%s\n' "$o" | tail -n 1 | cut -c1-150)"; done"#
         ),
+        // The last line ffmpeg wrote with each option names the reason.
+        r#"  [ -z "$e" ] || echo "not branded $f: $e""#.to_string(),
         r#"  rm -f "$f.part""#.to_string(),
         "done".to_string(),
         "true".to_string(),

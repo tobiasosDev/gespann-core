@@ -194,7 +194,9 @@ fn every_video_opens_and_ends_with_the_gespann_cards() {
         let px = sh(&format!("ffmpeg -nostdin -loglevel error -ss {t} -i {} -frames:v 1 -vf crop=2:2:0:0,scale=1:1 -f rawvideo -pix_fmt rgb24 -", q(f))).stdout;
         px.len() == 3 && (px[0] as i32 - 0x3a).abs() < 12 && (px[1] as i32 - 0x27).abs() < 12 && (px[2] as i32 - 0xe8).abs() < 12
     };
-    assert!(sh(&brand_videos_script(o, &intro, &outro)).status.success());
+    let said = String::from_utf8_lossy(&sh(&brand_videos_script(o, &intro, &outro)).stdout).to_string();
+    assert!(said.contains("branded recording.mp4\n") && said.contains("branded change.size-phone.mp4\n"), "{said}");
+    assert!(said.contains("not branded change-flag-on.mp4: "), "the reason a video stayed plain: {said}");
     for (f, size) in [(&wide, "640,360"), (&phone, "120,200")] {
         let p = probe(f);
         let (dims, secs) = p.split_once(' ').unwrap_or_default();
@@ -215,5 +217,17 @@ fn every_video_opens_and_ends_with_the_gespann_cards() {
     assert!(!std::fs::symlink_metadata(&wide).unwrap().file_type().is_symlink(), "a link left as .part does not become the recording");
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 5, "no half files stay");
     assert!(sh(&brand_videos_script(&format!("{o}/missing"), &intro, &outro)).status.success(), "no videos: nothing to do");
+    // ffmpeg fails (an odd size, which yuv420p cannot hold): the video stays plain and the reason names both tries.
+    let fresh = format!("{o}/change.mp4");
+    std::fs::remove_file(&fresh).unwrap();
+    assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=121x201:rate=5 -t 2 -pix_fmt yuv444p {}", q(&fresh))).status.success());
+    let said = String::from_utf8_lossy(&sh(&brand_videos_script(o, &intro, &outro)).stdout).to_string();
+    assert!(said.contains("not branded change.mp4: -fps_mode vfr: ") && said.contains(" / -vsync vfr: "), "{said}");
+    assert!(probe(&fresh).starts_with("121,201 2") && !std::path::Path::new(&format!("{fresh}.part")).exists(), "{}", probe(&fresh));
+    // A card that does not decode (cut off on the way): nothing is tried, and ffmpeg does not loop it for ever.
+    let cut_card = format!("{}/cut.png", dir.display());
+    std::fs::write(&cut_card, &std::fs::read(&intro).unwrap()[..100]).unwrap();
+    let said = String::from_utf8_lossy(&sh(&brand_videos_script(o, &cut_card, &outro)).stdout).to_string();
+    assert_eq!(said.trim(), format!("not branded: ffmpeg cannot read {cut_card}"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
