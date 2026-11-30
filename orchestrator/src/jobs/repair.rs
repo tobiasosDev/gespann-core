@@ -152,9 +152,21 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
             Ok(Found { data, changed })
         })
         .await?;
-    // A repair for data only must leave the recipe as it is: it serves every later PR.
-    if !wants_setup && found.changed {
-        bail!("{name} changed the recipe although only data for this run was asked for");
+    // A repair for data only leaves the recipe as it was: it serves every later PR. Restored whatever the
+    // agent touched (contents, modes, files it added), so the second attempt runs the project's recipe.
+    if !wants_setup {
+        cx.jr
+            .step("repair.keep_recipe", || async move {
+                let back = sb.exec(&b.id, &format!("rm -rf {} && cp -a {backup} {} 2>&1", b.project, b.project), 120).await?;
+                if back.exit_code != Some(0) {
+                    bail!("could not put the recipe back: {}", tail(&back.stdout, 300));
+                }
+                Ok(())
+            })
+            .await?;
+        if found.changed {
+            cx.log(&format!("{name} changed the recipe; only data for this run was asked for, so the change is discarded"));
+        }
     }
     let data = (wants_data && found.data).then(|| format!("{data_dir}/data.sh"));
     if wants_data && data.is_none() {
@@ -163,7 +175,7 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
         }
         cx.log(&format!("✗ {name} wrote no data script; the checks that needed data stay blocked unless the recipe change covers them"));
     }
-    if !found.changed && data.is_some() {
+    if (!wants_setup || !found.changed) && data.is_some() {
         cx.log("the data for this test is set up for this run only; the recipe is unchanged; the test runs again");
         return Ok(Fixed { data });
     }
