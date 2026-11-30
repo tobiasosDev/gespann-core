@@ -13,6 +13,7 @@ use crate::codex::with_agent;
 use crate::db::{opt_text, text, Project};
 use rusqlite::types::Value;
 use crate::sandbox::scripts::q;
+use crate::sandbox::LongResult;
 
 /// Codex explores the repo and writes the recipe. `pre` keeps the journal keys apart when a PR run
 /// prepares the environment again (`again`): the project then stays ready, so PRs keep queueing.
@@ -135,7 +136,7 @@ pub(crate) async fn check_copy(cx: &Cx<'_>, b: &Sbx, pre: &str, cancellable: boo
         }
         let url = match &line {
             Some(Prepared { ok: true, url: Some(url), .. }) => url,
-            _ => bail!("the recipe did not bring the copy up: {}", line.as_ref().and_then(|l| l.error.clone()).unwrap_or_else(|| tail(&prep.tail, 800))),
+            _ => bail!("the recipe did not bring the copy up: {}", not_up(line.as_ref(), &prep)),
         };
         // Once: after a takeover past the teardown, the copy is down and would answer nothing.
         let http: String = cx
@@ -163,6 +164,22 @@ pub(crate) async fn check_copy(cx: &Cx<'_>, b: &Sbx, pre: &str, cancellable: boo
     Ok(())
 }
 
+/// Why `prepare` did not bring the copy up, never empty: its error, else the end of its output, else
+/// how its process ended (a process that printed nothing and has no exit code was lost with its sandbox).
+fn not_up(line: Option<&Prepared>, prep: &LongResult) -> String {
+    if let Some(e) = line.and_then(|l| l.error.as_deref()).map(str::trim).filter(|e| !e.is_empty()) {
+        return e.to_string();
+    }
+    let out = tail(prep.tail.trim(), 800);
+    if !out.is_empty() {
+        return out;
+    }
+    match prep.exit_code {
+        Some(code) => format!("prepare printed nothing and exited with code {code}"),
+        None => "prepare printed nothing and its process was lost (the sandbox stopped or the process was killed)".to_string(),
+    }
+}
+
 /// The `prepare` of the recipe check, on the checkout as it is.
 fn copy_check_command(b: &Sbx, fork: bool) -> String {
     format!("cd {} && gespann verify prepare --recipe {} --pr 0 --head HEAD --base HEAD{}", b.repo, b.recipe, if fork { " --fork" } else { "" })
@@ -182,7 +199,22 @@ fn probe_command(url: &str) -> String {
 
 #[cfg(test)]
 mod probe_tests {
-    use super::probe_command;
+    use super::{not_up, probe_command, Prepared};
+    use crate::sandbox::LongResult;
+
+    fn prep(tail: &str, exit_code: Option<i32>) -> LongResult {
+        LongResult { exit_code, tail: tail.to_string(), timed_out: false }
+    }
+
+    #[test]
+    fn a_copy_that_did_not_come_up_always_says_why() {
+        let failed = Prepared { ok: false, url: None, error: Some("env.up failed".into()), run: None };
+        assert_eq!(not_up(Some(&failed), &prep("noise", Some(1))), "env.up failed");
+        let blank = Prepared { ok: false, url: None, error: Some("  ".into()), run: None };
+        assert_eq!(not_up(Some(&blank), &prep("  boom\n", Some(1))), "boom");
+        assert_eq!(not_up(None, &prep("", Some(137))), "prepare printed nothing and exited with code 137");
+        assert!(not_up(None, &prep("\n", None)).contains("process was lost"));
+    }
 
     #[test]
     fn an_ios_app_is_checked_in_the_simulator_a_web_copy_over_http() {
