@@ -47,3 +47,41 @@ test("the PR comment shows a pre-existing failure as a note of its own, not as a
   assert.match(body, /\| 🔁 \| the citation expanded in the embed stays expanded \| .* \| CartBadge.tsx line 12/);
   assert.doesNotMatch(body, /❌/);
 });
+
+test("a focus check is never excused as already on the base: it tests what the PR changes", () => {
+  // Marked focus in verdict.json: the mark is dropped and the PASS over its failure is rejected.
+  const own = judged("PASS", [pass, { ...onBase, focus: true }]);
+  assert.equal(own.outcome, "FAIL");
+  assert.equal(own.verdict?.checks[1]?.pre_existing, undefined);
+  assert.equal(own.verdict?.checks[1]?.focus, true);
+  // Marked focus only in progress.json, there with a screen size in front.
+  const fromProgress = judge(verdict("FAIL", [pass, onBase]), () => true, [], [], [], ["[Small phone 375x667]  The citation expanded in the embed stays expanded"]);
+  assert.equal(fromProgress.outcome, "FAIL");
+  assert.equal(fromProgress.verdict?.checks[1]?.pre_existing, undefined);
+  // Another focus check leaves this one's mark alone.
+  assert.equal(judge(verdict("FAIL", [pass, onBase]), () => true, [], [], [], [pass.expect]).outcome, "PASS");
+});
+
+test("the base tester gets exactly the checks to run on the base branch", async () => {
+  const { promptFor } = await import("../src/verify/prompt.ts");
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "base-prompt-"));
+  const recipeFile = join(dir, "verify.yml");
+  writeFileSync(recipeFile, 'version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:3000\n');
+  const input = { repo: "o/r", pr: 7, head: "b".repeat(40), base: "a".repeat(40), url: "http://localhost:3000", out: join(dir, "out"), work: join(dir, "work"), criteria: "", recipeFile };
+  const text = promptFor("base", { ...input, claims: [{ expect: onBase.expect, observed: onBase.observed, pre_existing: onBase.pre_existing }] });
+  assert.match(text, new RegExp(`copy of the base branch at ${"a".repeat(40)}, without the PR`));
+  assert.match(text, /1\. Expected: the citation expanded in the embed stays expanded/);
+  assert.match(text, /Why it believes the base fails the same way: CartBadge\.tsx line 12/);
+  assert.match(text, /"same":true\|false/);
+  assert.throws(() => promptFor("base", { ...input, claims: [] }), /needs claims/);
+});
+
+test("the base tester's answer whether a check failed the same way survives the judge", () => {
+  const base = judge(verdict("FAIL", [{ expect: onBase.expect, observed: "the first reference is expanded here too", result: "fail", same: true, proof: ["a.png"] }]), () => true);
+  assert.equal(base.verdict?.checks[0]?.same, true);
+  assert.equal(judge(verdict("FAIL", [{ ...pass, result: "fail", same: false }]), () => true).verdict?.checks[0]?.same, false);
+  assert.equal(judge(verdict("PASS", [pass]), () => true).verdict?.checks[0]?.same, undefined);
+});

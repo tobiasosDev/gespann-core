@@ -42,6 +42,8 @@ struct State {
     gap: bool,
     /// The provider fails to delete sandboxes.
     fail_remove: bool,
+    /// The test puts a failed check down to the base branch; on the base it fails the same way (true) or passes (false).
+    claim: Option<bool>,
 }
 
 #[derive(Default)]
@@ -161,6 +163,25 @@ impl Sandboxes for FakeSandboxes {
                 "outcome": "BLOCKED", "problems": []
             });
             return Ok(Some(serde_json::json!({ "judged": judged, "outcome": "BLOCKED" }).to_string()));
+        }
+        if let (true, Some(same)) = (path.ends_with("/work/result.json"), self.state(|s| s.claim)) {
+            let judged = if path.contains("/runs/00000000ba5e/") {
+                let (result, observed) = if same { ("fail", "the total is off by one here too") } else { ("pass", "the total is right") };
+                serde_json::json!({
+                    "verdict": {"verdict": "FAIL", "summary": "on main", "checks": [{"expect": "the total is right", "observed": observed, "result": result, "same": same, "proof": ["total.png"]}], "proof": ["total.png"]},
+                    "outcome": "FAIL", "problems": []
+                })
+            } else {
+                serde_json::json!({
+                    "verdict": {"verdict": "PASS", "summary": "works", "checks": [
+                        {"expect": "e", "observed": "o", "result": "pass", "proof": ["a.png"]},
+                        {"expect": "the total is right", "observed": "off by one", "result": "fail", "pre_existing": "Total.tsx is unchanged", "proof": ["b.png"]}
+                    ], "proof": ["a.png", "b.png"]},
+                    "outcome": "PASS", "problems": []
+                })
+            };
+            let outcome = judged["outcome"].clone();
+            return Ok(Some(serde_json::json!({ "judged": judged, "outcome": outcome }).to_string()));
         }
         if path.ends_with("/work/result.json") {
             let judged = serde_json::json!({
@@ -518,4 +539,58 @@ async fn a_run_job_that_cannot_tell_whether_its_pr_comes_from_a_fork_fails_witho
     assert!(error.as_deref().unwrap_or("").contains("could not tell whether the run's pull request comes from a fork"), "{error:?}");
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
     assert!(w.sb.state(|s| s.starts.is_empty() && s.execs.is_empty() && s.creates == 0), "no sandbox work");
+}
+
+fn verdict_of(w: &World) -> serde_json::Value {
+    let raw: String = w.ctx.db.with(|c| c.query_row("select verdict from runs where id = 1", [], |r| r.get(0))).unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+/// A failed check the tester put down to main runs on a copy of main without the PR; `same`: it fails there the same way.
+async fn claimed_run(same: bool) -> World {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.claim = Some(same);
+        s.tester_done = true;
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    let main = "d".repeat(40);
+    assert_eq!(w.sb.executed(&format!("git checkout --quiet --force --detach '{main}' 2>&1 && git clean -fdq")), 1, "the checkout went back to main alone");
+    assert_eq!(w.sb.executed("gespann verify prompt base"), 1, "the base tester got its prompt once");
+    assert_eq!(w.sb.started("codex exec"), 2, "the PR's tester, then the base's");
+    assert_eq!(w.sb.started(&format!("verify prepare --recipe /sb/1/gespann/project/verify.yml --pr 4 --head {main} --base {main} --run 00000000ba5e ")), 1, "a copy of main came up");
+    assert_eq!(w.sb.state(|s| s.recordings), 1, "the base test is not recorded");
+    let prompt = w.sb.state(|s| s.files.iter().find(|(k, _)| k.contains("/runs/00000000ba5e/work/prompt.input.json")).map(|(_, v)| String::from_utf8_lossy(v).into_owned())).expect("the base prompt's input");
+    let input: serde_json::Value = serde_json::from_str(&prompt).unwrap();
+    assert_eq!(input["claims"], serde_json::json!([{"expect": "the total is right", "observed": "off by one", "pre_existing": "Total.tsx is unchanged"}]));
+    assert!(w.sb.executed("cp -f '/sb/1/gespann/runs/00000000ba5e/out/total.png' '/sb/1/gespann/runs/0123456789ab/out/base-total.png'") == 1, "the base screenshot sits next to the PR's");
+    let run = w.ctx.db.run(1).unwrap().unwrap();
+    assert_eq!(run.status, "done");
+    assert_eq!(run.error, None, "the base test leaves the run's error alone");
+    w
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_put_down_to_main_stays_excused_only_when_it_fails_the_same_way_there() {
+    let w = claimed_run(true).await;
+    let run = w.ctx.db.run(1).unwrap().unwrap();
+    assert_eq!(run.outcome.as_deref(), Some("PASS"));
+    let verdict = verdict_of(&w);
+    let c = &verdict["verdict"]["checks"][1];
+    assert_eq!(c["pre_existing"], "Ran on main at dddddddddddd without this PR and failed the same way: the total is off by one here too");
+    assert_eq!(c["proof"], serde_json::json!(["b.png", "base-total.png"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_put_down_to_main_that_passes_there_fails_the_run() {
+    let w = claimed_run(false).await;
+    let run = w.ctx.db.run(1).unwrap().unwrap();
+    assert_eq!(run.outcome.as_deref(), Some("FAIL"));
+    let verdict = verdict_of(&w);
+    let c = &verdict["verdict"]["checks"][1];
+    assert!(c.get("pre_existing").is_none(), "{c}");
+    assert_eq!(c["observed"], "off by one Not confirmed on main at dddddddddddd without this PR: it passed there: the total is right");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert_eq!(log.matches("verdict: FAIL, a failed check did not fail the same way on main at dddddddddddd").count(), 1, "{log}");
 }

@@ -423,6 +423,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
       issues.map((i) => i.ref),
       flagKeys(ctx),
       images.map((i) => i.file),
+      focusChecks(ctx.work),
     );
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {
@@ -498,6 +499,20 @@ export function switchFlag(ctx: RunContext, r: Recipe, key: string, state: "on" 
 }
 
 /** The feature flags found in the PR's diff (`flag-changes.json` in the work dir, written with the tester's prompt). */
+/** The checks the tester marked focus in progress.json: they show what the PR changes. */
+export function focusChecks(work: string): string[] {
+  try {
+    const p = JSON.parse(readFileSync(join(work, "progress.json"), "utf8")) as { checks?: unknown };
+    if (!Array.isArray(p.checks)) return [];
+    return p.checks.flatMap((c: unknown) => {
+      const e = c as { expect?: unknown; focus?: unknown } | null;
+      return e && e.focus === true && typeof e.expect === "string" ? [e.expect] : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
 function flagKeys(ctx: RunContext): string[] {
   const file = join(ctx.work, FLAG_CHANGES);
   if (!existsSync(file)) return [];

@@ -120,7 +120,7 @@ const conflictOf = (run: Run): string[] | null => (run.conflict ? (JSON.parse(ru
 
 /**
  * What a coding agent has to act on: merge conflicts with the base, gespann's own failure, a rejected verdict, every check that did not pass.
- * A failed check that fails the same way on the base branch is a `pre_existing` issue: noted, not the PR's fault, and never what failed the run.
+ * A failed check that failed the same way when gespann ran it on the base branch is a `pre_existing` issue: noted, not the PR's fault, and never what failed the run.
  */
 function issuesOf(run: Run, judged: Judged | null) {
   const issues: { kind: string; text: string; observed?: string; base?: string; fix?: string; proof?: string[] }[] = [];

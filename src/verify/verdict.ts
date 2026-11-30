@@ -17,10 +17,15 @@ export interface Check {
    */
   gap?: GapKind;
   /**
-   * For a failed check: how the tester confirmed that the base branch behaves the same. The failure
-   * is then already on the base branch, not caused by the PR, and does not count against it.
+   * For a failed check: why the tester believes the base branch fails the same way. The failure then
+   * does not count against the PR. The orchestrator runs every such check on the base branch and keeps
+   * the mark only when it fails there the same way (`base` in orchestrator/src/verify.rs).
    */
   pre_existing?: string;
+  /** The check shows what this PR changes (marked focus in progress.json). It is never pre_existing. */
+  focus?: boolean;
+  /** Written by the tester of the base branch (basePrompt): the check failed there the way the PR's tester saw it. */
+  same?: boolean;
   /** For a check of a feature flag the PR touches: the flag's key, and the state the copy ran it in. */
   flag?: string;
   state?: FlagState;
@@ -138,18 +143,23 @@ const GOALS = new Set(["met", "missed", "blocked"]);
 const STATES = new Set(["off", "on"]);
 const GAPS = new Set(["setup", "data"]);
 const sameRef = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+/** A check's text as progress.json and verdict.json may both write it: without a leading `[size]`, case or extra spaces. */
+export const sameCheck = (text: string) => text.replace(/^\s*\[[^\]]*\]\s*/, "").replace(/\s+/g, " ").trim().toLowerCase();
 
 /**
  * Validates `verdict.json`. A verdict that breaks its own rules (PASS without proof,
  * BLOCKED with a failed check, proof files that do not exist) counts as FAIL. `issues` are the
  * linked issues the tester was given: each needs a goal, and a missed goal fails the PR. A failed
- * check marked `pre_existing` behaves the same on the base branch: it never fails the PR. `flags` are
+ * check marked `pre_existing` behaves the same on the base branch: it never fails the PR, unless it is a
+ * focus check (`focus` there, or its text among `focus`, the focus checks of progress.json): a check of
+ * what the PR changes is the PR's to pass, whatever the base does. `flags` are
  * the feature flags found in the diff: each needs an entry, and a tested flag needs checks with it
  * off and on, with a screenshot in each state the copy could reach. `references` are the images of the
  * PR text and the issues the tester was given: each needs an entry, and a target the copy does not
  * match fails the PR like a missed goal.
  */
-export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = []): Judged {
+export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = []): Judged {
+  const focused = new Set(focus.map(sameCheck));
   if (raw === null) return { verdict: null, outcome: "FAIL", problems: ["the tester wrote no verdict.json"] };
   let v: Record<string, unknown>;
   try {
@@ -175,7 +185,8 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     const fix = result === "blocked" && typeof c.fix === "string" && c.fix.trim() ? c.fix.trim() : undefined;
     const gap = fix && c.gap !== undefined && c.gap !== null ? String(c.gap) : undefined;
     if (gap !== undefined && !GAPS.has(gap)) problems.push(`check gap ${JSON.stringify(gap)} is not setup or data`);
-    const base = result === "fail" && typeof c.pre_existing === "string" && c.pre_existing.trim() ? c.pre_existing.trim() : undefined;
+    const isFocus = c.focus === true || focused.has(sameCheck(String(c.expect ?? "")));
+    const base = result === "fail" && !isFocus && typeof c.pre_existing === "string" && c.pre_existing.trim() ? c.pre_existing.trim() : undefined;
     const flag = typeof c.flag === "string" && c.flag.trim() ? c.flag.trim() : undefined;
     const state = c.state === undefined || c.state === null ? undefined : String(c.state);
     if (state !== undefined && !STATES.has(state)) problems.push(`check state ${JSON.stringify(state)} is not off or on`);
@@ -188,6 +199,8 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
       ...(fix ? { fix } : {}),
       ...(gap && GAPS.has(gap) ? { gap: gap as GapKind } : {}),
       ...(base ? { pre_existing: base } : {}),
+      ...(isFocus ? { focus: true } : {}),
+      ...(typeof c.same === "boolean" ? { same: c.same } : {}),
       ...(flag && state && STATES.has(state) ? { flag, state: state as FlagState } : {}),
     });
   }
