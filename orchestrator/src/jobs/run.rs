@@ -631,12 +631,16 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         .jr
         .step(&k("screen"), || async move {
             let viewports = viewports_of(&web_viewports(&db.project(p.id)?.unwrap_or_else(|| p.clone())));
-            if let Some(screen) = screen_for(&viewports) {
-                // The browser window has to fit the largest size on the sandbox's screen, or screenshots cut it off.
-                // Before the copy comes up: a new screen ends whatever ran on the old one.
-                sb.write_file(&b.id, &format!("{}/.gespann-screen", sb.home(&b.id)), format!("{screen}\n").as_bytes()).await?;
-                sb.ensure_running(&b.id).await?;
+            // The browser window has to fit the largest size on the sandbox's screen, or screenshots cut it off.
+            // Before the copy comes up: a new screen ends whatever ran on the old one.
+            let file = format!("{}/.gespann-screen", sb.home(&b.id));
+            match screen_for(&viewports) {
+                Some(screen) => sb.write_file(&b.id, &file, format!("{screen}\n").as_bytes()).await?,
+                // A sandbox kept from an earlier job may still hold that job's size; without sizes the screen goes
+                // back to the sandbox's own (a hosted sandbox service sizes its screen from the file too).
+                None => sb.exec(&b.id, &format!("rm -f {}", q(&file)), 30).await.map(|_| ())?,
             }
+            sb.ensure_running(&b.id).await?;
             Ok(viewports)
         })
         .await?;

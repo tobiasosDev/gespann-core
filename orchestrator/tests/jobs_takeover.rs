@@ -327,6 +327,8 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     assert_eq!(w.sb.started("npm prefix -g"), 1, "gespann was installed once");
     assert_eq!(w.sb.executed(&format!("rm -rf {dir} && mkdir")), 1, "the attempt's dir was made once");
     assert_eq!(w.sb.executed("merge --quiet"), 1, "the PR was merged into the checkout once");
+    // No screen sizes: a size an earlier run left in the reused sandbox goes, so its screen is its own again.
+    assert_eq!(w.sb.executed(&format!("rm -f '{SB}/.gespann-screen'")), 1, "the screen size was reset once");
     assert_eq!(w.sb.executed("gespann verify prompt tester"), 1, "the prompt was written once");
     assert_eq!(w.sb.state(|s| s.recordings), 1, "one recording");
     assert_eq!(w.sb.executed("gespann-replay"), 1, "the videos got the gespann intro and outro once");
