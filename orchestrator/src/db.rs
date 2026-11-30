@@ -180,7 +180,7 @@ create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
   status text not null, run_id integer references runs(id),
   created text not null, started text, finished text, error text, log text not null default '',
-  restarts integer not null default 0, heartbeat text, procs text not null default '[]', ended_noted text, not_before text, waiting text);
+  restarts integer not null default 0, heartbeat text, procs text not null default '[]', ended_noted text, not_before text, waiting text, waiting_priority integer);
 create index if not exists jobs_status on jobs(status, id);
 create table if not exists slots (
   id integer primary key, project_id integer not null references projects(id), sandbox_id text not null,
@@ -593,22 +593,26 @@ impl Db {
         })?;
         Ok(())
     }
-    /// The server module said wait: the running job goes back into the queue for `wait_ms` with its
-    /// reason (`waiting`), its lease and journal cleared, in one transaction, so a crash in between cannot
-    /// leave a queued job with old decisions (its PR's checks) kept. The log says why once per reason.
-    pub fn wait_for_module(&self, id: i64, wait_ms: i64, reason: &str) -> Result<()> {
+    /// The server module said wait: the job this `owner` (lease) runs goes back into the queue for
+    /// `wait_ms` with its reason (`waiting`) and the owner's priority the module saw, its lease and
+    /// journal cleared, in one transaction, so a crash in between cannot leave a queued job with old
+    /// decisions (its PR's checks) kept. A job another orchestrator took over meanwhile is left alone.
+    /// The log says why once per reason.
+    pub fn wait_for_module(&self, id: i64, owner: Option<&str>, wait_ms: i64, reason: &str, priority: i64) -> Result<()> {
         let until = ts(chrono::Utc::now() + chrono::Duration::milliseconds(wait_ms));
         let line = format!("waits for a sandbox start: {reason}");
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
-        tx.execute(
-            "update jobs set status = 'queued', started = null, heartbeat = null, owner = null, not_before = ?1, waiting = ?2,
+        let moved = tx.execute(
+            "update jobs set status = 'queued', started = null, heartbeat = null, owner = null, not_before = ?1, waiting = ?2, waiting_priority = ?6,
                log = case when substr(log, -(length(?3) + 1)) = ?3 || char(10) then log else substr(log || ?4, -200000) end
-             where id = ?5 and status = 'running'",
-            rusqlite::params![until, reason, line, log_line(&line), id],
+             where id = ?5 and status = 'running' and owner is ?7",
+            rusqlite::params![until, reason, line, log_line(&line), id, priority, owner],
         )?;
-        tx.execute("delete from job_steps where job_id = ?", [id])?;
-        tx.execute("delete from job_procs where job_id = ?", [id])?;
+        if moved == 1 {
+            tx.execute("delete from job_steps where job_id = ?", [id])?;
+            tx.execute("delete from job_procs where job_id = ?", [id])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1034,8 +1038,8 @@ mod tests {
         let j = db.enqueue(a, "run", None).unwrap();
         assert!(db.claim_job(j, "me").unwrap());
         db.step_put(j, "checks", "\"go\"").unwrap();
-        db.wait_for_module(j, 60_000, "free starts are used").unwrap();
-        db.wait_for_module(j, 60_000, "free starts are used").unwrap();
+        db.wait_for_module(j, Some("me"), 60_000, "free starts are used", 0).unwrap();
+        db.wait_for_module(j, Some("me"), 60_000, "free starts are used", 0).unwrap();
         let job = db.job(j).unwrap().unwrap();
         assert_eq!((job.status.as_str(), job.owner), ("queued", None));
         assert!(db.step_get(j, "checks").unwrap().is_none(), "the PR's checks are asked again");
@@ -1046,9 +1050,16 @@ mod tests {
         // Asked again while running: the same reason is logged once.
         set(&db, "update jobs set not_before = null where id = ?", [j]);
         assert!(db.claim_job(j, "me").unwrap());
-        db.wait_for_module(j, 60_000, "free starts are used").unwrap();
+        db.wait_for_module(j, Some("me"), 60_000, "free starts are used", 0).unwrap();
         let log: String = db.with(|c| c.query_row("select log from jobs where id = ?", [j], |r| r.get(0))).unwrap();
         assert_eq!(log.matches("waits for a sandbox start").count(), 1);
+        // A stale orchestrator's wait leaves a job another one took over alone, journal included.
+        set(&db, "update jobs set not_before = null where id = ?", [j]);
+        assert!(db.claim_job(j, "new").unwrap());
+        db.step_put(j, "checks", "\"go\"").unwrap();
+        db.wait_for_module(j, Some("me"), 60_000, "free starts are used", 0).unwrap();
+        assert_eq!(db.job(j).unwrap().unwrap().status, "running");
+        assert!(db.step_get(j, "checks").unwrap().is_some());
     }
 
     #[test]

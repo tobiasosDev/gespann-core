@@ -5,7 +5,7 @@ import type { Judged } from "../verify/verdict.ts";
 import type { AppDeps, Env } from "./app.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { skipClosedRuns, withPrLock } from "./gate.ts";
-import { isWait } from "./extension.ts";
+import { isWait, priorityFor } from "./extension.ts";
 import { awaitChecks, ended, issuesText, pendingCheck, prContext, refusal, report } from "./jobs.ts";
 import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
 import { type ImageNet, saveImages } from "./references.ts";
@@ -174,8 +174,11 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     if (!found) return notFound(c, "job");
     try {
       const answer = await refusal(d, found.job, found.p);
-      // A wait: the orchestrator puts the job back into the queue itself, with its lease and journal, in one transaction.
-      return c.json(isWait(answer) ? { refused: null, later: answer } : { refused: answer });
+      if (!isWait(answer)) return c.json({ refused: answer });
+      // The orchestrator puts the job back into the queue itself, with its lease and journal, in one transaction. The
+      // owner's priority now goes with it: a wait set before a rise (a plan bought meanwhile) ends at the next publish.
+      const owner = { id: found.p.owner_id, login: db.user(found.p.owner_id)?.login ?? "" };
+      return c.json({ refused: null, later: { ...answer, priority: priorityFor(d.module, owner) } });
     } catch (err) {
       return c.json({ refused: (err as Error).message });
     }

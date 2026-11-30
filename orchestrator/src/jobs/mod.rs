@@ -281,8 +281,8 @@ async fn admit(cx: &Cx<'_>) -> Result<bool> {
             ctx.db.step_put(id, "admit", "null")?;
             Ok(true)
         }
-        Ok(Admission::Later { wait_ms, reason }) => {
-            ctx.db.wait_for_module(id, wait_ms, &cx.public(&reason))?;
+        Ok(Admission::Later { wait_ms, reason, priority }) => {
+            ctx.db.wait_for_module(id, cx.job.owner.as_deref(), wait_ms, &cx.public(&reason), priority)?;
             Ok(false)
         }
         Ok(Admission::Refused(refused)) => Err(anyhow!("not started: {refused}")),

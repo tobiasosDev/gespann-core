@@ -187,7 +187,7 @@ test("internal API: a module's wait goes to the orchestrator; a job waiting for 
   const { db, p, call } = setup({ module });
   const job = db.enqueue(p, "suggest");
   startJob(db, job);
-  assert.deepEqual((await call("POST", `/internal/jobs/${job}/admit`)).body, { refused: null, later: { waitMs: 60_000, reason: "the free tier's sandbox starts are used for this hour" } });
+  assert.deepEqual((await call("POST", `/internal/jobs/${job}/admit`)).body, { refused: null, later: { waitMs: 60_000, reason: "the free tier's sandbox starts are used for this hour", priority: 0 } });
   assert.equal(db.job(job)?.status, "running", "the orchestrator requeues it, with its lease and journal");
   db.sql.prepare("update jobs set status = 'queued', not_before = '2999-01-01T00:00:00.000Z', waiting = 'busy' where id = ?").run(job);
   assert.deepEqual(db.queuedJobs(db.project(p)!.owner_id), { sandbox: 1, checks: 0 });
@@ -204,10 +204,16 @@ test("publishJobCaps writes the module's priority next to its cap; a rise lets m
   const later = "2999-01-01T00:00:00.000Z";
   const waits = db.enqueue(p, "suggest");
   const ci = db.enqueue(p, "suggest");
+  const seen1 = db.enqueue(p, "suggest");
   db.sql.prepare("update jobs set not_before = ?, waiting = 'busy' where id = ?").run(later, waits);
   db.sql.prepare("update jobs set not_before = ? where id = ?").run(later, ci);
   db.publishJobCaps(() => null, () => 1);
-  assert.deepEqual([db.job(waits)?.not_before, db.job(ci)?.not_before], [null, later]);
+  // A wait stored after the rise was published, but set by the module before it (priority 0): it ends at the next publish.
+  db.sql.prepare("update jobs set not_before = ?, waiting = 'busy', waiting_priority = 0 where id = ?").run(later, seen1);
+  const set1 = db.enqueue(p, "suggest");
+  db.sql.prepare("update jobs set not_before = ?, waiting = 'busy', waiting_priority = 1 where id = ?").run(later, set1);
+  db.publishJobCaps(() => null, () => 1);
+  assert.deepEqual([db.job(waits)?.not_before, db.job(ci)?.not_before, db.job(seen1)?.not_before, db.job(set1)?.not_before], [null, later, null, later]);
 });
 
 test("internal API: admit asks the server module; ended tells it once per job", async () => {

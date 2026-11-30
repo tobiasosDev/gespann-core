@@ -99,8 +99,8 @@ async fn gives_up_when_patience_runs_out_and_reads_answers() {
 
 #[tokio::test]
 async fn admit_reads_wait_and_refusal() {
-    let (base, _, _) = server(vec![(200, r#"{"refused":null,"later":{"waitMs":61000,"reason":"busy"}}"#), (200, r#"{"refused":"no plan"}"#)]).await;
+    let (base, _, _) = server(vec![(200, r#"{"refused":null,"later":{"waitMs":61000,"reason":"busy","priority":1}}"#), (200, r#"{"refused":"no plan"}"#)]).await;
     let ui = Ui::new(&base, "dev-only-session-secret");
-    assert_eq!(ui.admit(5).await.unwrap(), Admission::Later { wait_ms: 61_000, reason: "busy".into() });
+    assert_eq!(ui.admit(5).await.unwrap(), Admission::Later { wait_ms: 61_000, reason: "busy".into(), priority: 1 });
     assert_eq!(ui.admit(5).await.unwrap(), Admission::Refused("no plan".into()));
 }

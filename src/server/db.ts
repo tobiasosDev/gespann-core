@@ -451,6 +451,7 @@ export class Db {
       ["not_before", "text"],
       ["ended_noted", "text"],
       ["waiting", "text"],
+      ["waiting_priority", "integer"],
     ] as const) {
       if (!jcols.has(name)) this.sql.exec(`alter table jobs add column ${name} ${def}`);
     }
@@ -772,12 +773,13 @@ export class Db {
       const c = cap(u);
       if (c !== u.job_cap) this.run("update users set job_cap = ? where id = ?", c, u.id);
       const p = priority(u) || null;
-      if (p === u.job_priority) continue;
-      this.run("update users set job_priority = ? where id = ?", p, u.id);
-      // An owner who now pays more (bought a plan) need not sit out a wait the server module set for the lower one.
-      if ((p ?? 0) > (u.job_priority ?? 0))
-        this.run("update jobs set not_before = null where status = 'queued' and waiting is not null and project_id in (select id from projects where owner_id = ?)", u.id);
+      if (p !== u.job_priority) this.run("update users set job_priority = ? where id = ?", p, u.id);
     }
+    // An owner whose priority rose since the server module set a wait (a plan bought) need not sit it out; CI waits keep theirs.
+    this.run(
+      `update jobs set not_before = null where status = 'queued' and waiting is not null and not_before is not null
+         and coalesce(waiting_priority, 0) < coalesce((select u.job_priority from users u join projects p on p.owner_id = u.id where p.id = jobs.project_id), 0)`,
+    );
   }
 
   /** The user's jobs that hold a sandbox now, oldest first. */
