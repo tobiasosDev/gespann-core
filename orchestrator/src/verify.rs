@@ -582,6 +582,108 @@ pub fn combine(first: &Value, second: &Value) -> Option<(Value, Vec<String>)> {
     Some((judged, carried))
 }
 
+/// Prefix of the base test's proof files next to the PR's.
+pub const BASE: &str = "base-";
+
+/// The same check by its text, the screen size in front included: only case and extra spaces may differ.
+fn same_check(a: &Value, b: &Value) -> bool {
+    let norm = |v: &Value| v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// The screen size a check names in front (`[Small phone 375x667] …`), if any.
+fn size_of(v: &Value) -> Option<String> {
+    let s = v.as_str().unwrap_or("").trim();
+    s.strip_prefix('[').and_then(|r| r.split_once(']')).map(|(size, _)| size.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+}
+
+fn is_claim(c: &Value) -> bool {
+    c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+}
+
+/// The failed checks the tester put down to the base branch (`pre_existing`), as the base tester gets
+/// them. Empty when there are none, or when the run fails anyway: then the mark changes nothing.
+pub fn base_claims(j: Option<&Value>) -> Vec<Value> {
+    let Some(j) = j.filter(|j| j["outcome"] != "FAIL") else { return vec![] };
+    j["verdict"]["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| is_claim(c))
+        .map(|c| serde_json::json!({ "expect": c["expect"], "observed": c["observed"], "pre_existing": c["pre_existing"] }))
+        .collect()
+}
+
+/// The PR's result once its `pre_existing` checks ran on a copy of the base without the PR (`base`, the
+/// base test's judged result; None when it produced none, `why` says why). A mark stays only when that
+/// check failed there the same way, with the base's observation and proof; every other one counts
+/// against the PR and the run fails. `on` names the base (`main at 0d742738`). The list names the base
+/// test's proof files to keep, renamed with `BASE`.
+pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str) -> (Value, Vec<String>) {
+    let mut judged = judged.clone();
+    let base_checks = base.and_then(|b| b["verdict"]["checks"].as_array().cloned()).unwrap_or_default();
+    let mut carried: Vec<String> = vec![];
+    let mut unconfirmed = 0;
+    let claims = judged["verdict"]["checks"].as_array().map_or(0, |c| c.iter().filter(|c| is_claim(c)).count());
+    // Each base answer goes to one claim only: by its text, else by its place when the base tester answered every claim.
+    let mut used = vec![false; base_checks.len()];
+    let mut i = 0;
+    if let Some(checks) = judged["verdict"]["checks"].as_array_mut() {
+        for c in checks.iter_mut().filter(|c| is_claim(c)) {
+            let by_text = base_checks.iter().enumerate().position(|(j, b)| !used[j] && same_check(&b["expect"], &c["expect"]));
+            // Never an answer for another screen size.
+            let other_size = base_checks.get(i).is_some_and(|b| matches!((size_of(&b["expect"]), size_of(&c["expect"])), (Some(x), Some(y)) if x != y));
+            let by_place = (base_checks.len() == claims && !used[i] && !other_size && !base_checks.iter().any(|b| same_check(&b["expect"], &c["expect"]))).then_some(i);
+            let found = by_text.or(by_place).map(|j| {
+                used[j] = true;
+                &base_checks[j]
+            });
+            i += 1;
+            let seen = found.and_then(|b| b["observed"].as_str()).unwrap_or("").trim().to_string();
+            let proof: Vec<String> = found.and_then(|b| b["proof"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+            for f in &proof {
+                if !carried.contains(f) {
+                    carried.push(f.clone());
+                }
+            }
+            if let Some(list) = c.get_mut("proof").and_then(Value::as_array_mut) {
+                list.extend(proof.iter().map(|f| Value::String(format!("{BASE}{f}"))));
+            } else if !proof.is_empty() {
+                c["proof"] = proof.iter().map(|f| Value::String(format!("{BASE}{f}"))).collect();
+            }
+            let result = found.and_then(|b| b["result"].as_str()).unwrap_or("");
+            if result == "fail" && found.is_some_and(|b| b["same"] == true) {
+                c["pre_existing"] = Value::String(format!("Ran on {on} without this PR and failed the same way: {seen}"));
+                continue;
+            }
+            unconfirmed += 1;
+            if let Some(o) = c.as_object_mut() {
+                o.remove("pre_existing");
+            }
+            let what = match (found, result) {
+                (None, _) => format!("it could not be run there ({why})"),
+                (_, "pass") => format!("it passed there: {seen}"),
+                (_, "fail") => format!("it failed there differently: {seen}"),
+                _ => format!("it could not be run there: {seen}"),
+            };
+            let observed = c["observed"].as_str().unwrap_or("").trim().to_string();
+            c["observed"] = Value::String(format!("{observed} Not confirmed on {on} without this PR: {what}"));
+        }
+    }
+    if unconfirmed > 0 {
+        judged["outcome"] = "FAIL".into();
+        judged["verdict"]["verdict"] = "FAIL".into();
+        let note = if unconfirmed == 1 {
+            format!("1 failed check the tester put down to the base branch did not fail the same way on {on}, so it counts against this PR.")
+        } else {
+            format!("{unconfirmed} failed checks the tester put down to the base branch did not fail the same way on {on}, so they count against this PR.")
+        };
+        let summary = judged["verdict"]["summary"].as_str().unwrap_or("").trim().to_string();
+        judged["verdict"]["summary"] = Value::String(if summary.is_empty() { note } else { format!("{note} {summary}") });
+    }
+    (judged, carried)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,5 +981,95 @@ mod tests {
         let mut tested = untested.clone();
         tested["verdict"]["flags"] = json!([{"flag": "new-cart", "tested": true, "how": "flags.switch"}]);
         assert_eq!(combine(&first, &tested).unwrap().0["verdict"]["flags"], json!([{"flag": "new-cart", "tested": true, "how": "flags.switch"}]));
+    }
+
+    fn claimed(outcome: &str) -> Value {
+        json!({
+            "outcome": outcome,
+            "problems": [],
+            "verdict": {
+                "verdict": outcome,
+                "summary": "It works.",
+                "checks": [
+                    {"expect": "Sign in works", "observed": "it does", "result": "pass", "proof": ["a.png"]},
+                    {"expect": "[Large desktop 1920x1080] The video is readable", "observed": "the right side is black", "result": "fail", "pre_existing": "capture.mjs clips it on main too", "proof": ["video.png"]}
+                ],
+                "proof": ["a.png", "video.png"]
+            }
+        })
+    }
+
+    fn on_base(result: &str, same: bool) -> Value {
+        json!({ "outcome": "FAIL", "problems": [], "verdict": { "verdict": "FAIL", "summary": "", "checks": [
+            {"expect": "the video is readable", "observed": "black on the right", "result": result, "same": same, "proof": ["video.png"]}
+        ], "proof": ["video.png"] } })
+    }
+
+    #[test]
+    fn only_a_run_that_would_not_fail_anyway_tests_its_claims_on_the_base() {
+        assert_eq!(base_claims(Some(&claimed("PASS"))), vec![json!({"expect": "[Large desktop 1920x1080] The video is readable", "observed": "the right side is black", "pre_existing": "capture.mjs clips it on main too"})]);
+        assert!(base_claims(Some(&claimed("FAIL"))).is_empty(), "the mark changes nothing on a FAIL");
+        let mut none = claimed("PASS");
+        none["verdict"]["checks"][1]["pre_existing"] = json!(" ");
+        assert!(base_claims(Some(&none)).is_empty());
+        assert!(base_claims(None).is_empty());
+    }
+
+    #[test]
+    fn a_claim_that_fails_the_same_way_on_the_base_stays_with_the_base_proof() {
+        let (j, carried) = confirm_on_base(&claimed("PASS"), Some(&on_base("fail", true)), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "PASS");
+        let c = &j["verdict"]["checks"][1];
+        assert_eq!(c["pre_existing"], "Ran on main at 0d742738 without this PR and failed the same way: black on the right");
+        assert_eq!(c["proof"], json!(["video.png", "base-video.png"]));
+        assert_eq!(carried, vec!["video.png".to_string()]);
+        assert_eq!(j["verdict"]["summary"], "It works.");
+    }
+
+    #[test]
+    fn a_claim_the_base_does_not_confirm_fails_the_run() {
+        for (base, what) in [
+            (Some(on_base("pass", false)), "it passed there: black on the right"),
+            (Some(on_base("fail", false)), "it failed there differently: black on the right"),
+            (Some(on_base("blocked", false)), "it could not be run there: black on the right"),
+            (None, "it could not be run there (the copy did not come up)"),
+        ] {
+            let (j, _) = confirm_on_base(&claimed("PASS"), base.as_ref(), "main at 0d742738", "the copy did not come up");
+            assert_eq!(j["outcome"], "FAIL", "{what}");
+            assert_eq!(j["verdict"]["verdict"], "FAIL");
+            let c = &j["verdict"]["checks"][1];
+            assert!(c.get("pre_existing").is_none());
+            assert_eq!(c["observed"], format!("the right side is black Not confirmed on main at 0d742738 without this PR: {what}"));
+            assert!(j["verdict"]["summary"].as_str().unwrap().starts_with("1 failed check the tester put down to the base branch did not fail the same way on main at 0d742738"));
+        }
+    }
+
+    #[test]
+    fn one_base_answer_never_confirms_two_claims_nor_another_size() {
+        let mut two = claimed("PASS");
+        let other = json!({"expect": "[Small phone 375x667] The video is readable", "observed": "cut off", "result": "fail", "pre_existing": "same capture", "proof": ["p.png"]});
+        two["verdict"]["checks"].as_array_mut().unwrap().push(other);
+        let mut base = on_base("fail", true);
+        base["verdict"]["checks"][0]["expect"] = json!("[Large desktop 1920x1080] The video is readable");
+        let (j, _) = confirm_on_base(&two, Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "FAIL", "the phone claim got no answer of its own");
+        assert!(j["verdict"]["checks"][1]["pre_existing"].as_str().unwrap().starts_with("Ran on main"));
+        assert!(j["verdict"]["checks"][2].get("pre_existing").is_none());
+    }
+
+    #[test]
+    fn an_answer_for_another_size_never_confirms_a_claim_by_its_place() {
+        let mut base = on_base("fail", true);
+        base["verdict"]["checks"][0]["expect"] = json!("[Small phone 375x667] The video is readable");
+        let (j, _) = confirm_on_base(&claimed("PASS"), Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "FAIL", "the desktop claim was not tested at its size");
+    }
+
+    #[test]
+    fn base_checks_match_by_position_when_reworded() {
+        let mut base = on_base("fail", true);
+        base["verdict"]["checks"][0]["expect"] = json!("Video readable at desktop size");
+        let (j, _) = confirm_on_base(&claimed("PASS"), Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "PASS");
     }
 }
