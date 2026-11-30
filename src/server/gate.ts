@@ -1,5 +1,5 @@
 import type { Judged } from "../verify/verdict.ts";
-import { projectBranches, targetsBase } from "./branches.ts";
+import { recipeTrigger, targetBranches, targetsBase } from "./branches.ts";
 import { renderComment } from "./comment.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { type Github, GithubError, type PullRequest } from "./github.ts";
@@ -25,17 +25,18 @@ export interface GateDeps {
   baseUrl: string;
 }
 
-/** The PR goes into a branch the project's target branches leave out: gespann does not test it. */
-export const offTarget = (p: Pick<Project, "branches">, pr: Pick<PullRequest, "base">) => !targetsBase(projectBranches(p) ?? [], pr.base.ref);
+/** The PR goes into a branch the target branches leave out (the project's, else the recipe's): gespann does not test it. */
+export const offTarget = (p: Pick<Project, "branches" | "recipe">, pr: Pick<PullRequest, "base">) => !targetsBase(targetBranches(p, recipeTrigger(p.recipe)?.branches ?? []), pr.base.ref);
 
 /** The gate applies: switched on for the project, the PR carries the label and goes into a target branch. */
-export const gated = (p: Pick<Project, "gate" | "branches">, pr: Pick<PullRequest, "labels" | "base">) => p.gate === 1 && pr.labels.some((l) => l.name === GATE_LABEL) && !offTarget(p, pr);
+export const gated = (p: Pick<Project, "gate" | "branches" | "recipe">, pr: Pick<PullRequest, "labels" | "base">) => p.gate === 1 && pr.labels.some((l) => l.name === GATE_LABEL) && !offTarget(p, pr);
 
 export function gateState(db: Db, p: Project, pr: Pick<PullRequest, "number" | "labels" | "head" | "base">): GateState {
   if (!gated(p, pr)) return "off";
   if (db.hold(p.id, pr.number)?.approved_head === pr.head.sha) return "approved";
   const run = db.runForHead(p.id, pr.number, pr.head.sha);
-  if (!run || run.status === "queued" || run.status === "running") return "testing";
+  // A result for another target branch (the PR was retargeted since) counts as not tested yet.
+  if (!run || run.status === "queued" || run.status === "running" || run.base_ref !== pr.base.ref) return "testing";
   if (run.status === "done" && run.outcome === "PASS") return "passed";
   // Nothing tested is not a pass: a person decides.
   return run.status === "done" && run.outcome === "SKIP" ? "skipped" : "failed";

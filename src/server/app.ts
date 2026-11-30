@@ -11,7 +11,7 @@ import { parseProgress } from "../verify/progress.ts";
 import { DEFAULT_CHECKS } from "../verify/prompt.ts";
 import { ACCESS_NAME_RE, parseRecipe, type Access, type Trigger } from "../verify/recipe.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
-import { BRANCH_RE, MAX_BRANCHES, projectBranches, storeBranches, targetBranches } from "./branches.ts";
+import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches } from "./branches.ts";
 import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
@@ -1064,9 +1064,10 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number
   const fork = forkGate(d.db, p, pr);
   if (fork.refused) throw new HttpError(409, fork.refused);
   // All database changes happen before the first await, so a newer push cannot interleave.
-  // A start for the head that is already queued or running joins that run: one test per head.
+  // A start for the head that is already queued or running joins that run: one test per head. A PR
+  // retargeted since keeps its head, but a test against the old branch is replaced.
   const live = d.db.liveRunForHead(p.id, pr.number, pr.head.sha);
-  if (live) return live.id;
+  if (live && live.base_ref === pr.base.ref) return live.id;
   const superseded = d.db.supersedeRuns(p.id, pr.number);
   const token = randomBytes(16).toString("hex");
   const runId = d.db.createRun({ project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token, fork: fork.fork });
@@ -1108,15 +1109,6 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number
 
 const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled", "edited"]);
 
-/** The recipe's trigger, or nothing while the project has no valid recipe. */
-function recipeTrigger(recipe: string | null): Trigger | null {
-  if (!recipe) return null;
-  try {
-    return parseRecipe(recipe).trigger;
-  } catch {
-    return null;
-  }
-}
 
 interface Sender {
   login: string;
@@ -1195,7 +1187,8 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
       return;
     }
     const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
-    if (!known || known.status === "failed") await queueRun(d, p, pr);
+    // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
+    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr);
     await holdPr();
   });
 }

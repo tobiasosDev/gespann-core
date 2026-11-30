@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { BRANCH_RE, projectBranches, storeBranches, targetBranches } from "../src/server/branches.ts";
+import { gateState } from "../src/server/gate.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
@@ -101,8 +102,8 @@ test("target branches: stored as names, null leaves them to the recipe, empty me
   assert.deepEqual(targetBranches({ branches: "" }, ["dev"]), [], "the project's choice wins over the recipe");
   assert.equal(storeBranches(["main", "main", "develop"]), "main,develop");
   assert.equal(storeBranches(null), null);
-  for (const ok of ["main", "develop", "release/2.0", "feat_x-1"]) assert.ok(BRANCH_RE.test(ok), ok);
-  for (const bad of ["", "a,b", "a b", "../x", "a..b", "/x", "x/", "x.", "a//b"]) assert.ok(!BRANCH_RE.test(bad), bad);
+  for (const ok of ["main", "develop", "release/2.0", "feat_x-1", "release/v2+hotfix", "ümlaut"]) assert.ok(BRANCH_RE.test(ok), ok);
+  for (const bad of ["", "a,b", "a b", "../x", "a..b", "/x", "x/", "x.", "a//b", "a~1", "a^", "a:b", "a?", "a*", "a[b", "a\\b", "a@{1}", "-x", "a/.b", "x.lock", ".hidden", "HEAD"]) assert.ok(!BRANCH_RE.test(bad), bad);
 });
 
 test("target branches: only PRs into the chosen branches are tested", async () => {
@@ -172,6 +173,49 @@ test("target branches: the merge gate holds only PRs into them, and releases the
   assert.equal(db.hold(id, 7)?.held, 0);
   assert.equal(gh.calls.at(-1), "ready");
   assert.match(gh.comments.at(-1) ?? "", /does not test pull requests into `main`/);
+});
+
+test("target branches: with no choice made, the recipe's branches also bound the merge gate", async () => {
+  const { db, send, gh, id } = setup(RECIPE("main"));
+  db.updateProject(id, { gate: 1 });
+  gh.current = pr("develop", { labels: [{ name: "gespann" }] });
+  await send({ action: "labeled", label: { name: "gespann" }, pull_request: gh.current });
+  assert.deepEqual(gh.calls, [], "the recipe tests only main: no hold and no run for develop");
+  gh.current = pr("main", { labels: [{ name: "gespann" }] });
+  await send({ action: "edited", changes: { base: { ref: { from: "develop" } } }, pull_request: gh.current });
+  assert.deepEqual(gh.calls, ["draft", "check"]);
+});
+
+test("target branches: a PR retargeted between two chosen branches is tested again against the new one", async () => {
+  const { db, api, send, runs, gh, id } = setup();
+  await api("/branches", { branches: ["main", "develop"] });
+  gh.current = pr("main");
+  await send({ action: "opened", pull_request: gh.current });
+  const first = db.runs(id)[0]!;
+  db.updateRun(first.id, { status: "done", outcome: "PASS" });
+  gh.current = pr("develop");
+  await send({ action: "edited", changes: { base: { ref: { from: "main" } } }, pull_request: gh.current });
+  assert.equal(runs(), 2, "the pass on main does not count for develop");
+  assert.equal(db.runs(id)[0]!.base_ref, "develop");
+
+  // Retargeted back while the develop test still waits: that test is replaced, not joined.
+  gh.current = pr("main");
+  await send({ action: "edited", changes: { base: { ref: { from: "develop" } } }, pull_request: gh.current });
+  const [latest, replaced] = db.runs(id);
+  assert.equal(latest!.base_ref, "main");
+  assert.equal(latest!.status, "queued");
+  assert.equal(replaced!.status, "cancelled");
+});
+
+test("target branches: a pass against the old target branch does not satisfy the gate after a retarget", () => {
+  const { db, id } = setup();
+  db.updateProject(id, { gate: 1 });
+  const p = db.project(id)!;
+  const run = db.createRun({ project_id: id, pr: 7, title: "t", head: "a".repeat(40), base: "b".repeat(40), base_ref: "main", token: "0".repeat(32) });
+  db.updateRun(run, { status: "done", outcome: "PASS" });
+  const labels = [{ name: "gespann" }];
+  assert.equal(gateState(db, p, pr("main", { labels })), "passed");
+  assert.equal(gateState(db, p, pr("develop", { labels })), "testing", "retargeted: held until develop is tested");
 });
 
 test("target branches: the setting refuses what is not a branch name", async () => {
