@@ -175,7 +175,8 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
         }
         cx.log(&format!("✗ {name} wrote no data script; the checks that needed data stay blocked unless the recipe change covers them"));
     }
-    if (!wants_setup || !found.changed) && data.is_some() {
+    // With a setup gap the recipe is always checked and kept, also when only a file mode changed.
+    if !wants_setup && data.is_some() {
         cx.log("the data for this test is set up for this run only; the recipe is unchanged; the test runs again");
         return Ok(Fixed { data });
     }
