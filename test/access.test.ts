@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
-import { accessLines } from "../src/server/comment.ts";
+import { accessLines, dataLines, renderComment } from "../src/server/comment.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { open } from "../src/server/openrouter.ts";
@@ -165,6 +165,17 @@ test("the PR comment names what was faked and what ran for real", () => {
   ]);
   assert.match(lines.join("\n"), /🎭 \*\*Tested against a fake:\*\* Mac sandbox provider\. What the app does with this service was tested, not the real one/);
   assert.match(lines.join("\n"), /🔑 \*\*Real Stripe test account\*\* with the project's key: the PR changes src\/pay\.ts\./);
+});
+
+test("the PR comment names the data the repair set up for the test, next to the fakes", () => {
+  assert.deepEqual(dataLines([]), []);
+  const data = [{ what: "a trial run's stored diagnosis with only a display gap", source: "lib/run-ops-diagnosis.ts:40" }];
+  const [, line] = dataLines(data);
+  assert.match(line ?? "", /🧪 \*\*Data set up for this test:\*\* a trial run's stored diagnosis with only a display gap \(`lib\/run-ops-diagnosis\.ts:40`\)\. gespann wrote this record straight into the copy/);
+  const body = renderComment({ outcome: "FAIL", judged: { outcome: "FAIL", problems: [], data, verdict: { verdict: "FAIL", summary: "s", checks: [], proof: [] } }, files: [], fileUrl: (f) => f, runUrl: "u", head: "a".repeat(40), baseRef: "main" });
+  assert.match(body, /Data set up for this test/);
+  const none = renderComment({ outcome: "PASS", judged: { outcome: "PASS", problems: [], verdict: { verdict: "PASS", summary: "s", checks: [], proof: [] } }, files: [], fileUrl: (f) => f, runUrl: "u", head: "a".repeat(40), baseRef: "main" });
+  assert.doesNotMatch(none, /Data set up/);
 });
 
 test("API: the owner stores a key sealed, the project shows only its end, and removes it; others cannot", async () => {

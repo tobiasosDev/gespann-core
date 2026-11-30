@@ -357,7 +357,7 @@ const TOOLS: Tool[] = [
     name: "get_run",
     title: "Get run",
     description:
-      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, the issues to act on, and show_user: up to three screenshot URLs with what the tester saw, the video and the run page, to show the user. Give run_id, or repo and pr for the newest run of that pull request.",
+      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, which records gespann's repair wrote straight into the copy for the test (data_set_up: what and where its shape comes from), the issues to act on, and show_user: up to three screenshot URLs with what the tester saw, the video and the run page, to show the user. Give run_id, or repo and pr for the newest run of that pull request.",
     inputSchema: {
       type: "object",
       properties: { run_id: { type: "integer" }, repo: { type: "string", description: "owner/repo or project id" }, pr: { type: "integer", minimum: 1 } },
@@ -380,6 +380,8 @@ const TOOLS: Tool[] = [
         references: judged?.verdict?.references ?? [],
         // Outside services the copy faked or reached with the project's key (docs/access.md).
         ...(judged?.access?.length ? { access: judged.access } : {}),
+        // Records the repair wrote straight into the copy for this test (docs/recipe.md): checks on them ran on set-up data.
+        ...(judged?.data?.length ? { data_set_up: judged.data } : {}),
         ...(run.fork ? { from_fork: `Every outside service ran as a fake: ${FORK_FAKES}.` } : {}),
         proof: judged?.verdict?.proof ?? [],
         files: files.map((f) => ({ name: f, kind: kindOf(f), url: fileUrl(d, run, f) })),

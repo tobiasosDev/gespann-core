@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, CircleDot, ExternalLink, Flag, Image, ListChecks, Play, Plug, RotateCw, SquareTerminal } from "lucide-react";
+import { ChevronLeft, ChevronRight, CircleDot, Database, ExternalLink, Flag, Image, ListChecks, Play, Plug, RotateCw, SquareTerminal } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
 import { ago, api, attempt, duration, type Check, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
 import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/Live.tsx";
@@ -571,6 +571,19 @@ export function Run({ id }: { id: number }) {
           {reals.map((a) => (
             <p key={a.name} className="pb-1 pl-[1.625rem] text-small text-muted-foreground">
               <span className="text-foreground">Real {a.about}</span> with the project's key: {a.why}.
+            </p>
+          ))}
+        </Section>
+      ) : null}
+
+      {r.verdict?.data?.length ? (
+        <Section icon={<Database className="size-4" />} title="Data set up for this test" count={r.verdict.data.length} tone="text-warn">
+          <p className="pb-1 pl-[1.625rem] text-small text-muted-foreground">
+            gespann wrote {r.verdict.data.length === 1 ? "this record" : "these records"} straight into the copy, because no user can create {r.verdict.data.length === 1 ? "it" : "them"} there during a test. Checks on {r.verdict.data.length === 1 ? "it" : "them"} show how the app treats such data, not how it comes about.
+          </p>
+          {r.verdict.data.map((d) => (
+            <p key={`${d.what}|${d.source}`} className="pb-1 pl-[1.625rem] text-small text-muted-foreground">
+              <span className="text-foreground">{d.what}</span> <span className="font-mono">{d.source}</span>
             </p>
           ))}
         </Section>
