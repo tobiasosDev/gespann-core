@@ -11,6 +11,12 @@ export interface Check {
   /** For a blocked check: what the copy lacks that it could have (an app not built, a fake missing). */
   fix?: string;
   /**
+   * For a blocked check with a fix: `data` when the copy lacks stored data only this PR needs and no
+   * user can create in the copy during the test (history, rows an older version wrote). gespann's
+   * repair then sets that data up for this run only. `setup` (the default) changes the recipe.
+   */
+  gap?: GapKind;
+  /**
    * For a failed check: how the tester confirmed that the base branch behaves the same. The failure
    * is then already on the base branch, not caused by the PR, and does not count against it.
    */
@@ -21,6 +27,7 @@ export interface Check {
 }
 
 export type FlagState = "off" | "on";
+export type GapKind = "setup" | "data";
 
 /**
  * A feature flag the PR touches, as the tester judged it. Tested: checks ran with the flag off
@@ -100,6 +107,18 @@ export interface AccessUse {
   why: string;
 }
 
+/**
+ * A data state gespann's repair set up in the copy for this run only, directly rather than through the
+ * app's pages. `prepare --data` copies the list next to the script to $GESPANN_WORK/data.json; `finish`
+ * adds it to the judged result, so the run page, the PR comment and MCP say what was set up.
+ */
+export interface DataState {
+  /** The state, in a few words: "an order placed under last year's tax rule". */
+  what: string;
+  /** Where its shape comes from: the code that writes it, a migration, a test (`file:line`). */
+  source: string;
+}
+
 export interface Judged {
   /** The verdict as written, when it was readable at all. */
   verdict: Verdict | null;
@@ -108,6 +127,8 @@ export interface Judged {
   problems: string[];
   /** The recipe's outside services as this run used them; absent when the recipe lists none. */
   access?: AccessUse[];
+  /** Data the repair set up for this run; absent when it set up none. */
+  data?: DataState[];
 }
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
@@ -115,6 +136,7 @@ const KINDS = new Set(["PASS", "FAIL", "BLOCKED", "SKIP"]);
 const RESULTS = new Set(["pass", "fail", "blocked"]);
 const GOALS = new Set(["met", "missed", "blocked"]);
 const STATES = new Set(["off", "on"]);
+const GAPS = new Set(["setup", "data"]);
 const sameRef = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 /**
@@ -151,6 +173,8 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (!RESULTS.has(result)) problems.push(`check result ${JSON.stringify(result)} is not pass, fail or blocked`);
     const proof = Array.isArray(c.proof) ? c.proof.map(String) : undefined;
     const fix = result === "blocked" && typeof c.fix === "string" && c.fix.trim() ? c.fix.trim() : undefined;
+    const gap = fix && c.gap !== undefined && c.gap !== null ? String(c.gap) : undefined;
+    if (gap !== undefined && !GAPS.has(gap)) problems.push(`check gap ${JSON.stringify(gap)} is not setup or data`);
     const base = result === "fail" && typeof c.pre_existing === "string" && c.pre_existing.trim() ? c.pre_existing.trim() : undefined;
     const flag = typeof c.flag === "string" && c.flag.trim() ? c.flag.trim() : undefined;
     const state = c.state === undefined || c.state === null ? undefined : String(c.state);
@@ -162,6 +186,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
       result: result as CheckResult,
       ...(proof ? { proof } : {}),
       ...(fix ? { fix } : {}),
+      ...(gap && GAPS.has(gap) ? { gap: gap as GapKind } : {}),
       ...(base ? { pre_existing: base } : {}),
       ...(flag && state && STATES.has(state) ? { flag, state: state as FlagState } : {}),
     });

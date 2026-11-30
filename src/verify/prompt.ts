@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { FLAG_CHANGES, flagChangesIn, type FlagChange } from "./flags.ts";
 import { loadRecipe, type Recipe } from "./recipe.ts";
 import { mirrorCanvas } from "./mirror.ts";
+import type { GapKind } from "./verdict.ts";
 import type { Viewport } from "./viewports.ts";
 
 /**
@@ -206,7 +207,7 @@ export function testerPrompt(t: TesterInput): string {
         : []),
     `4. Save one screenshot per check with \`gespann shot ${t.out}/<short-name>.png\`, at the moment that proves its result, with the changed part in view.${mirror ? " It shows the mirror with every size; scroll first so the part that proves the result is in view. When a size needs a step of its own, save that moment too." : sizes.length > 1 ? " Each check gets one screenshot per size, the size in the name (e.g. `checkout-small-phone.png`)." : ""} No screenshots of steps in between. Never save the same screen twice: when two checks end on the same screen (the same dialog with another option selected counts as the same screen), both name the same file in proof; a feature flag's off and on checks never share a file. A reviewer reads every picture, so fewer and clearer is better.`,
     `5. Write ${t.out}/verdict.json, exactly this shape:`,
-    `   {"verdict":"PASS"|"FAIL"|"BLOCKED"|"SKIP","summary":"one or two sentences","checks":[{"expect":"...","observed":"...","result":"pass"|"fail"|"blocked","proof":["file.png"],"fix":"only for blocked checks, see below","pre_existing":"only for failed checks that behave the same on the base, see below","flag":"only for checks of a feature flag: its key","state":"off"|"on"}],${issues.length ? '"goals":[{"issue":"#12","goal":"what the issue asks for, one sentence","observed":"what the PR achieves of it","result":"met"|"missed"|"blocked","proof":["file.png"]}],' : ""}${t.references?.length ? '"references":[{"image":"reference-1.png","target":true,"why":"what the image shows and why it is or is not the intended result","observed":"for a target: how the copy compares with it","result":"met"|"missed"|"blocked","proof":["file.png"]}],' : ""}"flags":[{"flag":"key","tested":true,"how":"how you switched it"},{"flag":"key","tested":false,"why":"why not"}],"proof":["file names in ${t.out}"]}`,
+    `   {"verdict":"PASS"|"FAIL"|"BLOCKED"|"SKIP","summary":"one or two sentences","checks":[{"expect":"...","observed":"...","result":"pass"|"fail"|"blocked","proof":["file.png"],"fix":"only for blocked checks, see below","gap":"only for blocked checks with a fix: setup or data, see below","pre_existing":"only for failed checks that behave the same on the base, see below","flag":"only for checks of a feature flag: its key","state":"off"|"on"}],${issues.length ? '"goals":[{"issue":"#12","goal":"what the issue asks for, one sentence","observed":"what the PR achieves of it","result":"met"|"missed"|"blocked","proof":["file.png"]}],' : ""}${t.references?.length ? '"references":[{"image":"reference-1.png","target":true,"why":"what the image shows and why it is or is not the intended result","observed":"for a target: how the copy compares with it","result":"met"|"missed"|"blocked","proof":["file.png"]}],' : ""}"flags":[{"flag":"key","tested":true,"how":"how you switched it"},{"flag":"key","tested":false,"why":"why not"}],"proof":["file names in ${t.out}"]}`,
     `   "flags" has exactly one entry per key: each feature flag the PR touches${t.flags?.length ? ` and each flag gespann listed above (${t.flags.map((f) => f.key).join(", ")}), also when you judged it no feature flag` : ""}; leave it out only when there is none.`,
     ...(issues.length
       ? [
@@ -226,6 +227,7 @@ export function testerPrompt(t: TesterInput): string {
     "   PASS only if every check passed (a failed check marked pre_existing does not count) and you saved proof. A check is blocked when the copy cannot produce the state it needs (no recorded answer, missing payment or webhook credentials, no device), with what it lacks as the observation. Any other check you could not run is a fail. BLOCKED when no check failed and at least one is blocked; FAIL when any check failed that is not pre_existing.",
     `   Tell a broken change from a bug that is already on the base. When a check fails, look at the base revision (\`git show ${t.base}:<file>\`, \`git diff ${t.base}...${t.head} -- <file>\`): the failure is already on ${t.base} only when the same user action reaches the same failing code there: the diff changes neither that code nor what leads to it (the callers, the data and the state it reads), and the PR does not set out to change that behaviour. Then keep the check's "result" "fail" and add \`pre_existing\`: in one sentence, why ${t.base} fails the same way (which file and line, and why the diff does not reach it). Such a check does not count against the PR: write the verdict as if it were not there, by the rules below for the other checks and goals. When you are not sure, leave it unmarked: a real failure of the PR must never be excused. Never mark a check pre_existing when the PR text or a linked issue says the PR fixes exactly that behaviour.`,
     "   Tell a broken change from an incomplete copy. When something is missing because the copy does not build or start it (a site or app of the repo not built, a worker not running, no seed data, no local fake for a payment, mail or webhook provider), that is not a fault of the change: the check is blocked, and `fix` says in one sentence what the copy has to add, e.g. \"build and serve the landing site from apps/landing\". gespann then fixes the copy and runs the test again. A missing outside account or machine counts too: gespann then adds a fake for it. Leave `fix` out only when not even a fake can stand in (physical hardware such as a camera).",
+    "   Say which kind of gap it is in `gap`. `data`: the check needs stored data that only this PR's test needs and that no user can create in the copy during the test, such as history, rows an older version of the app wrote, another account's records or time that has to pass; `fix` then names each state exactly (which records, with which values that matter), e.g. \"an order placed under last year's tax rule, with its old tax field set, and one under the current rule\". gespann sets that data up for this run only, without changing the copy for other pull requests, and tests again. `setup` for everything else: a missing site, worker, fake, login account or seed data every test needs. Do not create such data yourself, even when you could reach the database: you only test.",
     ...(t.recipe.access.length
       ? [
           `   Outside services the copy fakes (${t.work}/access.json says which of them run for real in this run, with the team's key): ${t.recipe.access.map((a) => `${a.about} (${a.name})`).join("; ")}. A check that goes through a fake passes when the app does the right thing with the fake's answers; never block it just because the service is a fake.`,
@@ -348,19 +350,66 @@ export interface RepairInput {
   repo: string;
   repoDir: string;
   projectDir: string;
-  /** What the tester could not test and what the copy lacks, one per gap. */
-  gaps: { expect: string; observed: string; fix: string }[];
+  /** What the tester could not test and what the copy lacks, one per gap. `data`: stored data only this PR's test needs. */
+  gaps: { expect: string; observed: string; fix: string; gap?: GapKind }[];
+  /** Where the data script for this run goes (`data.sh`, `data.json`), when a gap is `data`. */
+  dataDir?: string;
+  /** The base commit the PR was merged onto: stored data takes its shape from the code there. */
+  base?: string;
   testerNote?: string | undefined;
   platform?: Platform;
 }
 
 /** Codex fixes the copy after a tester was blocked by something the copy could have. */
 export function repairPrompt(r: RepairInput): string {
-  const gaps = r.gaps.map((g) => `- Check: ${g.expect}\n  Observed: ${g.observed}\n  The copy lacks: ${g.fix}`).join("\n");
+  const data = r.dataDir ? r.gaps.filter((g) => g.gap === "data") : [];
+  const setup = r.gaps.filter((g) => !data.includes(g));
+  if (r.dataDir && data.length) return dataRepairPrompt(r, r.dataDir, data, setup);
+  return setupRepairPrompt(r, setup);
+}
+
+const gapList = (gaps: RepairInput["gaps"]) => gaps.map((g) => `- Check: ${g.expect}\n  Observed: ${g.observed}\n  The copy lacks: ${g.fix}`).join("\n");
+
+/**
+ * Data only this PR's test needs: a script for this run sets it up on the running copy, the recipe stays
+ * as it is unless a setup gap needs changing too. The tester itself never writes data: it only tests.
+ */
+function dataRepairPrompt(r: RepairInput, dir: string, data: RepairInput["gaps"], setup: RepairInput["gaps"]): string {
+  const look = r.platform === "macos" ? `Look at the app in ${SIMULATOR}` : "Open it in Chrome with the computer tools";
+  return `You maintain the production-near copy that acceptance tests of ${r.repo} run on. The repository is checked out at ${r.repoDir}, as the pull request merged onto its base. The recipe and its scripts are in ${r.projectDir} (verify.yml, scripts, NOTES.md, CHECKS.md); the recipe format is in ${r.projectDir}/../core/docs/recipe.md.
+
+A tester just ran on this copy and could not test these checks, because the copy lacks stored data that only this pull request's test needs and no user can create through the app during the test:
+${gapList(data)}
+
+Set up exactly that data for this run, not for other pull requests: write ${dir}/data.sh, a bash script that puts these states into the running copy. gespann runs it in the repository checkout after the copy is up (\`gespann verify prepare --data ${dir}/data.sh\`), with the recipe's environment ($GESPANN_RUN, $GESPANN_WORK and the variables the recipe's steps wrote to $GESPANN_ENV) and without any service key. It may write straight into the copy's own database or storage, or call the copy's own pages and APIs; never anything outside the copy, and never a real outside service. It runs once per copy, on the copy as the recipe brings it up.
+- Build each record the way the app stores it: take its shape from the code that writes it on the base branch${r.base ? ` (\`git show ${r.base}:<file>\`)` : ""}, its migrations and its tests, never from the pull request's own changes and never from guesswork. Data that is already stored was written by the code before this pull request; shaped by the pull request, it would only show the change agreeing with itself. The pull request says which states to test, not what they look like. Set the values the check depends on exactly as the tester named them; everything else as the app would write it. Do not create records the app could never write: a state that cannot occur in production proves nothing.
+- Write ${dir}/data.json: [{"what": "the state in a few words, as a reviewer reads it", "source": "file:line of the code or test its shape comes from"}], one entry per state. The PR comment lists them, so a reviewer knows which checks ran on data the repair set up.
+- Do not change files in the repository${setup.length ? "" : ", and do not change the recipe: it serves every pull request"}.
+${
+  setup.length
+    ? `
+The tester also found gaps that every test has, so change the recipe for them as well (the recipe is checked on the base branch before it is kept; when the missing part is new in this pull request, make its step skip cleanly where the part does not exist; production build and settings, fakes instead of real services, invented fake secrets only; add the change to NOTES.md):
+${gapList(setup)}
+`
+    : ""
+}
+Prove it works before you stop:
+- \`gespann verify prepare --recipe ${r.projectDir}/verify.yml --pr 0 --head HEAD --base HEAD --data ${dir}/data.sh\` brings the copy up with the data. ${look} and confirm each state shows where the check looks for it.${r.testerNote ? ` ${r.testerNote}` : ""}
+- \`gespann verify finish --recipe ${r.projectDir}/verify.yml\` tears it down. Leave nothing running.
+
+${
+  setup.length
+    ? `If the data cannot be set up (it lives in an outside service the copy cannot fake) but the recipe gaps can be fixed, fix those, leave data.sh unwritten and say why. Start your reply with "cannot:" and the reason only when nothing at all can be fixed.`
+    : `Only if no script can set the data up (it lives in an outside service the copy cannot fake), write nothing and start your reply with "cannot:" and the reason.`
+} Otherwise reply with what you set up, in two or three sentences.
+`;
+}
+
+function setupRepairPrompt(r: RepairInput, gaps: RepairInput["gaps"]): string {
   return `You maintain the production-near copy that acceptance tests of ${r.repo} run on. The repository is checked out at ${r.repoDir}. The recipe and its scripts are in ${r.projectDir} (verify.yml, scripts, NOTES.md, CHECKS.md); the recipe format is in ${r.projectDir}/../core/docs/recipe.md.
 
 A tester just ran on this copy and could not test these checks, because the copy is incomplete:
-${gaps}
+${gapList(gaps)}
 
 Change the recipe and scripts in ${r.projectDir} so the copy provides what is missing: build and start the missing site or service, add the seed data, or add a local fake for the provider. The recipe serves every later pull request and is checked on the base branch too: when the missing part is new in this pull request, make its step skip cleanly where the part does not exist. Same standard as before: production build and settings, fakes instead of real services, invented fake secrets only. Do not change files in the repository. Add the change to NOTES.md.
 
