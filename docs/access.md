@@ -9,7 +9,7 @@ Some checks need something the copy does not have: a payment provider, a mail se
 
 When the tester is blocked because the copy lacks an outside service, it says so in the check's `fix`. gespann's repair then builds a fake for it, lists it in the recipe's `access` list and tests the PR again ([recipe.md](recipe.md)). The setup does the same for every provider it fakes from the start. A repair gives up (`cannot:`) only when not even a fake can stand in, such as physical hardware the app reads (a camera, a sensor).
 
-The run page, the PR comment and `get_run` over MCP name every service the run faked ("Tested against a fake: Mac sandbox provider") and every one it reached with the project's key.
+The run page (under *Outside services*), the PR comment and `get_run` over MCP name every service the run faked and every one it reached with the project's key.
 
 ## The recipe's `access` list
 
