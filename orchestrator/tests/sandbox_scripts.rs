@@ -163,3 +163,50 @@ fn each_size_of_the_mirror_is_cut_out_of_the_video() {
     assert!(sh(&crop_sizes_script(&format!("{rec}.missing"), &[(bad, 16, 16, 0, 0)])).status.success(), "no video: nothing to do");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Brands a landscape and a phone-sized video with the real cards when ffmpeg is installed (skipped without it).
+#[test]
+fn every_video_opens_and_ends_with_the_gespann_cards() {
+    let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
+    if !sh("command -v ffmpeg").status.success() {
+        eprintln!("ffmpeg is not installed: skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("gespann-brand-{}", std::process::id()));
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/replay");
+    let (intro, outro) = (format!("{assets}/replay-intro.png"), format!("{assets}/replay-outro.png"));
+    let o = out.to_str().unwrap();
+    let (wide, phone) = (format!("{o}/recording.mp4"), format!("{o}/change.size-phone.mp4"));
+    for (f, size) in [(&wide, "640x360"), (&phone, "120x200")] {
+        assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size={size}:rate=5 -t 10 -pix_fmt yuv420p {}", q(f))).status.success());
+    }
+    let broken = format!("{o}/broken.mp4");
+    std::fs::write(&broken, b"not a video").unwrap();
+    let probe = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -select_streams v:0 -show_entries stream=width,height -show_entries format=duration -of csv=p=0 {}", q(f))).stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+    // gespann's blue (0x3a27e8) fills the corner of the frame at `t`.
+    let blue_at = |f: &str, t: f64| {
+        let px = sh(&format!("ffmpeg -nostdin -loglevel error -ss {t} -i {} -frames:v 1 -vf crop=2:2:0:0,scale=1:1 -f rawvideo -pix_fmt rgb24 -", q(f))).stdout;
+        px.len() == 3 && (px[0] as i32 - 0x3a).abs() < 12 && (px[1] as i32 - 0x27).abs() < 12 && (px[2] as i32 - 0xe8).abs() < 12
+    };
+    assert!(sh(&brand_videos_script(o, &intro, &outro)).status.success());
+    for (f, size) in [(&wide, "640,360"), (&phone, "120,200")] {
+        let p = probe(f);
+        let (dims, secs) = p.split_once(' ').unwrap_or_default();
+        assert_eq!(dims, size, "{f}: the size stays");
+        let secs: f64 = secs.parse().unwrap_or(0.0);
+        assert!((secs - 14.4).abs() < 0.3, "{f}: 1.6 s intro + 10 s + 2.8 s outro, got {secs}");
+        assert!(blue_at(f, 0.8), "{f}: the intro");
+        assert!(!blue_at(f, 7.0), "{f}: the test itself");
+        assert!(blue_at(f, 13.5), "{f}: the outro");
+    }
+    // Run again (a replayed step): no second intro.
+    assert!(sh(&brand_videos_script(o, &intro, &outro)).status.success());
+    let again: f64 = probe(&wide).split_once(' ').and_then(|(_, s)| s.parse().ok()).unwrap_or(0.0);
+    assert!((again - 14.4).abs() < 0.3, "branded once, got {again}");
+    assert_eq!(std::fs::read(&broken).unwrap(), b"not a video", "a video ffmpeg cannot read stays as it is");
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3, "no half files stay");
+    assert!(sh(&brand_videos_script(&format!("{o}/missing"), &intro, &outro)).status.success(), "no videos: nothing to do");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

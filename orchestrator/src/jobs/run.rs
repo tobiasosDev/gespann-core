@@ -19,7 +19,7 @@ use super::{cut, never, tail, Cx};
 use crate::codex::with_agent_for;
 use crate::db::{now, opt_text, text, Db, Project, Run};
 use crate::journal::Long;
-use crate::sandbox::scripts::{clip_recording_script, crop_sizes_script, finish_recording_script, q};
+use crate::sandbox::scripts::{brand_videos_script, clip_recording_script, crop_sizes_script, finish_recording_script, q};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
 use crate::verify::{change_window, combine, flag_windows, size_file, video_crops, MIRROR_CROPS, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, start_stage, thumb_command, viewports_of, with_aliases, Progress, Stage, Viewport, FIRST};
@@ -541,6 +541,17 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
                         Ok(())
                     })
                     .await;
+                // Last, once every video is cut: the gespann intro and outro, since the videos are linked from public PRs.
+                let _ = cx
+                    .jr
+                    .step(&k("record.brand"), || async move {
+                        let (intro, outro) = (format!("{dir}/work/replay-intro.png"), format!("{dir}/work/replay-outro.png"));
+                        if sb.write_file(&b.id, &intro, REPLAY_INTRO).await.is_ok() && sb.write_file(&b.id, &outro, REPLAY_OUTRO).await.is_ok() {
+                            let _ = sb.exec(&b.id, &brand_videos_script(&format!("{dir}/out"), &intro, &outro), 900).await;
+                        }
+                        Ok(())
+                    })
+                    .await;
             }
         }
     );
@@ -776,6 +787,10 @@ const MAX_FILES: usize = 120;
 
 /// The part of the recording that shows what the PR changes; the run page and PR comment lead with it.
 const CLIP: &str = "change.mp4";
+
+/// The gespann cards each run video opens and ends with (assets/replay, render.sh makes them).
+const REPLAY_INTRO: &[u8] = include_bytes!("../../assets/replay/replay-intro.png");
+const REPLAY_OUTRO: &[u8] = include_bytes!("../../assets/replay/replay-outro.png");
 
 /// The verdict tested a feature flag off and on.
 fn tests_a_flag(judged: Option<&Value>) -> bool {

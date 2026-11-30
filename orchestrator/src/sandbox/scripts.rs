@@ -150,6 +150,46 @@ pub fn crop_sizes_script(file: &str, crops: &[(String, u32, u32, u32, u32)]) -> 
     lines.join("\n")
 }
 
+/// Marks a video that already has the gespann intro and outro, so a replayed step adds them once.
+const BRANDED: &str = "gespann-replay";
+
+/// Gives every finished video in `out` a short gespann intro (`intro`, the logo, fading in and out)
+/// and outro (`outro`, logo and gespann.app), on gespann's blue at the video's own size: the videos
+/// are linked from public pull requests. Run last, after the clips and size cut-outs are made from the
+/// plain recording. A video that is already branded, or that ffmpeg cannot brand, stays as it is.
+pub fn brand_videos_script(out: &str, intro: &str, outro: &str) -> String {
+    let (i, o) = (q(intro), q(outro));
+    // Each card fits a box of the video ($iw x $ih, $ow x $oh): the intro logo is small, the outro has text to read.
+    let card = |n: u32, bw: &str, bh: &str, fade: &str| {
+        format!("[{n}:v]scale=w={bw}:h={bh}:force_original_aspect_ratio=decrease,format=rgba,{fade}[l{n}];color=c=0x3a27e8:s=${{w}}x${{h}}:r=25[b{n}];[b{n}][l{n}]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuv420p,setsar=1[c{n}]")
+    };
+    let intro_card = card(1, "$iw", "$ih", "fade=t=in:st=0.1:d=0.5:alpha=1,fade=t=out:st=1.2:d=0.4:alpha=1");
+    let outro_card = card(2, "$ow", "$oh", "fade=t=in:st=0.1:d=0.5:alpha=1");
+    let filter = format!("{intro_card};{outro_card};[0:v]format=yuv420p,setsar=1[m];[c1][m][c2]concat=n=3:v=1:a=0[v]");
+    [
+        format!("cd {} 2>/dev/null || exit 0", q(out)),
+        format!("test -s {i} && test -s {o} || exit 0"),
+        r#"for f in *.mp4; do"#.to_string(),
+        r#"  case "$f" in *.tmp.mp4) continue ;; esac"#.to_string(),
+        r#"  test -s "$f" || continue"#.to_string(),
+        r#"  info="$(ffmpeg -nostdin -hide_banner -i "$f" 2>&1)""#.to_string(),
+        format!(r#"  printf '%s\n' "$info" | grep -q {BRANDED} && continue"#),
+        r#"  s="$(printf '%s\n' "$info" | sed -n 's/.*Video: .*, \([0-9][0-9]*\)x\([0-9][0-9]*\)[] ,[].*/\1 \2/p' | head -n 1)""#.to_string(),
+        r#"  [ -n "$s" ] || continue"#.to_string(),
+        r#"  w="${s% *}"; h="${s#* }""#.to_string(),
+        r#"  iw=$((w * 6 / 10)); ih=$((h * 3 / 10)); ow=$((w * 9 / 10)); oh=$((h * 6 / 10))"#.to_string(),
+        // Variable frame rate: the recording has 5 frames a second, the cards 25, and neither is resampled.
+        // -fps_mode is ffmpeg 5.1 and later, -vsync the same option before it.
+        format!(
+            r#"  for m in "-fps_mode vfr" "-vsync vfr"; do ffmpeg -nostdin -loglevel error -y -i "$f" -loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} -filter_complex "{filter}" -map '[v]' -an $m -c:v libx264 -preset veryfast -crf 32 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -metadata comment={BRANDED} -movflags +faststart "$f.tmp.mp4" 2>/dev/null && test -s "$f.tmp.mp4" && mv "$f.tmp.mp4" "$f" && break; done"#
+        ),
+        r#"  rm -f "$f.tmp.mp4""#.to_string(),
+        "done".to_string(),
+        "true".to_string(),
+    ]
+    .join("\n")
+}
+
 /// Starts a virtual screen for the sandbox at `dir` unless it has a live one, and writes its display to
 /// `dir/.gespann-display` (which `prelude` exports). Does nothing on a machine without `DISPLAY` or Xvfb.
 pub fn screen_script(dir: &str) -> String {
