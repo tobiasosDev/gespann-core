@@ -3,7 +3,6 @@ import { type ReactNode, useRef, useState } from "react";
 import { ago, api, attempt, duration, type Check, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
 import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/Live.tsx";
 import { type ProofShot, ProofShots, ProofStrip, sizeCell, thumbOf } from "../components/RunProof.tsx";
-import { ShotList } from "../components/Shots.tsx";
 import { navigate, useResource, useTick } from "../live.ts";
 import { cutsOf, sizeOfFile } from "../sizes.ts";
 import { Badge, Button, Card, CardHeader, Empty, LinkButton, Log, Mono } from "../components/ui.tsx";
@@ -357,15 +356,24 @@ export function Run({ id }: { id: number }) {
             </>,
             <p className="mt-1 text-body text-muted-foreground">The same app with the flag off, where nothing of this pull request may show, and on.</p>,
           )}
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:gap-6">
+          {/* Off above on, each at the full width of the pane, so every screen size stays large enough to compare. */}
+          <div className="mt-4 flex flex-col gap-6">
             {f?.states.map((st) => (
               <section key={st.state} className="min-w-0" aria-label={stateLabel(st.state)}>
-                <h4 className="mb-3 flex items-center gap-2 text-body font-medium">
+                <h4 className="mb-2 flex items-center gap-2 text-body font-medium">
                   {st.result && <span className="flex h-6 items-center">{RESULT_ICON[st.result]}</span>}
                   <span className="min-w-0">{stateLabel(st.state)}</span>
                 </h4>
                 {st.files.length ? (
-                  <ShotList shots={st.files.map((x) => ({ src: src(x), caption: checks.find((c) => c.proof?.includes(x))?.expect ?? x }))} />
+                  <ProofShots
+                    shots={st.files.map((x) => {
+                      const c = checks.find((k) => k.proof?.includes(x) && k.flag === it.flag && k.state === st.state);
+                      return { file: x, caption: c?.expect ?? x, ...(c ? { result: c.result } : {}) };
+                    })}
+                    files={r.files}
+                    src={src}
+                    label={(s) => <p className="mb-1.5 text-small text-muted-foreground">{s.caption}</p>}
+                  />
                 ) : (
                   <p className="text-body text-muted-foreground">No screenshot in this state.</p>
                 )}
