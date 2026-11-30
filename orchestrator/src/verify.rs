@@ -825,8 +825,8 @@ mod tests {
         assert_eq!(combine(&first, &faked).unwrap().0["access"][0]["name"], "ZOTERO_KEY");
         // So is the data the repair set up for the second test.
         let mut seeded = passed.clone();
-        seeded["data"] = json!([{"what": "a trial run's stored diagnosis", "source": "lib/run-ops-diagnosis.ts:40"}]);
-        assert_eq!(combine(&first, &seeded).unwrap().0["data"][0]["source"], "lib/run-ops-diagnosis.ts:40");
+        seeded["data"] = json!([{"what": "an order placed under last year's tax rule", "source": "src/orders/store.ts:40"}]);
+        assert_eq!(combine(&first, &seeded).unwrap().0["data"][0]["source"], "src/orders/store.ts:40");
         // A second FAIL, or a first test that was only blocked, is reported as the second test found it.
         let mut failed_again = passed.clone();
         failed_again["outcome"] = json!("FAIL");

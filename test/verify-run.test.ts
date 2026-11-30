@@ -171,7 +171,7 @@ test("a check blocked by a gap in the copy carries the fix, and the repair promp
 test("a blocked check says whether the copy lacks setup or data only this PR needs", () => {
   const verdict = (checks: object[]) => judge(JSON.stringify({ verdict: "BLOCKED", summary: "s", checks, proof: [] }), () => true);
   const j = verdict([
-    { expect: "insights hide trial gaps", observed: "no stored diagnoses", result: "blocked", fix: "a trial run's stored diagnosis", gap: "data" },
+    { expect: "old orders show their old tax", observed: "no stored old orders", result: "blocked", fix: "an order placed under last year's tax rule", gap: "data" },
     { expect: "landing", observed: "not built", result: "blocked", fix: "build apps/landing", gap: "setup" },
     { expect: "pay", observed: "no reader", result: "blocked", gap: "data" },
   ]);
@@ -184,7 +184,7 @@ test("a blocked check says whether the copy lacks setup or data only this PR nee
 
 test("the repair sets up data only this PR needs in a script for this run, not in the recipe", async () => {
   const { repairPrompt } = await import("../src/verify/prompt.ts");
-  const data = { expect: "insights hide trial gaps", observed: "no stored diagnoses", fix: "a trial run's stored diagnosis", gap: "data" as const };
+  const data = { expect: "old orders show their old tax", observed: "no stored old orders", fix: "an order placed under last year's tax rule", gap: "data" as const };
   const setup = { expect: "landing", observed: "not built", fix: "build apps/landing", gap: "setup" as const };
   const only = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", dataDir: "/g/run-data", base: "b".repeat(40), gaps: [data] });
   assert.match(only, new RegExp(`the code that writes it on the base branch \\(\`git show ${"b".repeat(40)}:<file>\`\\)`));
@@ -193,9 +193,11 @@ test("the repair sets up data only this PR needs in a script for this run, not i
   assert.match(only, /\/g\/run-data\/data\.json/);
   assert.match(only, /do not change the recipe/);
   assert.match(only, /--data \/g\/run-data\/data\.sh/);
-  assert.match(only, /The copy lacks: a trial run's stored diagnosis/);
+  assert.match(only, /The copy lacks: an order placed under last year's tax rule/);
   const both = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", dataDir: "/g/run-data", gaps: [data, setup] });
   assert.match(both, /change the recipe for them as well/);
+  assert.match(both, /fix those, leave data\.sh unwritten/, "a data gap that cannot be set up keeps the recipe fix");
+  assert.doesNotMatch(only, /fix those, leave data\.sh unwritten/);
   assert.match(both, /The copy lacks: build apps\/landing/);
   const none = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", gaps: [setup] });
   assert.doesNotMatch(none, /data\.sh/);
@@ -208,13 +210,13 @@ test("prepare --data sets up the repair's data on the running copy, and finish n
   const dir = join(c.root, "run-data");
   mkdirSync(dir);
   writeFileSync(join(dir, "data.sh"), 'echo "seeded $GESPANN_RUN on $PORT" > "$GESPANN_WORK/seeded.txt"\n');
-  writeFileSync(join(dir, "data.json"), JSON.stringify([{ what: "a trial run's stored diagnosis", source: "lib/run-ops-diagnosis.ts:40" }, { what: "no source" }]));
+  writeFileSync(join(dir, "data.json"), JSON.stringify([{ what: "an order placed under last year's tax rule", source: "src/orders/store.ts:40" }]));
   assert.ok((await prepare(c, r, [], undefined, false, join(dir, "data.sh"))).ok);
   assert.equal(readFileSync(join(c.work, "seeded.txt"), "utf8"), "seeded 0123456789ab on 4321\n");
   writeFileSync(join(c.out, "home.png"), Buffer.from("89504e470d0a1a0a0000000d", "hex"));
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass", proof: ["home.png"] }], proof: ["home.png"] }));
   const f = await finish(c, r, 10_000);
-  assert.deepEqual(f.judged.data, [{ what: "a trial run's stored diagnosis", source: "lib/run-ops-diagnosis.ts:40" }]);
+  assert.deepEqual(f.judged.data, [{ what: "an order placed under last year's tax rule", source: "src/orders/store.ts:40" }]);
 });
 
 test("a data script that fails, or lists no state, keeps the copy from coming up", async () => {
@@ -233,5 +235,12 @@ test("a data script that fails, or lists no state, keeps the copy from coming up
   mkdirSync(dir2);
   writeFileSync(join(dir2, "data.sh"), "true\n");
   const q = await prepare(unlisted, r, [], undefined, false, join(dir2, "data.sh"));
-  assert.match(q.error ?? "", /lists no data state with what and source/);
+  assert.match(q.error ?? "", /must list every data state, each with what and source/);
+  const partly = ctx();
+  const dir3 = join(partly.root, "run-data");
+  mkdirSync(dir3);
+  writeFileSync(join(dir3, "data.sh"), "true\n");
+  writeFileSync(join(dir3, "data.json"), JSON.stringify([{ what: "w", source: "s:1" }, { what: "no source" }]));
+  const s = await prepare(partly, r, [], undefined, false, join(dir3, "data.sh"));
+  assert.match(s.error ?? "", /must list every data state/, "a state without its source would be set up but not reported");
 });

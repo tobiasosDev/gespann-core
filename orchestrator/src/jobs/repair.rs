@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn only_a_gap_marked_data_is_a_data_gap() {
-        assert!(is_data_gap(&json!({"result": "blocked", "fix": "a stored trial diagnosis", "gap": "data"})));
+        assert!(is_data_gap(&json!({"result": "blocked", "fix": "an order placed under last year's tax rule", "gap": "data"})));
         assert!(!is_data_gap(&json!({"result": "blocked", "fix": "build apps/landing", "gap": "setup"})));
         assert!(!is_data_gap(&json!({"result": "blocked", "fix": "build apps/landing"})));
     }

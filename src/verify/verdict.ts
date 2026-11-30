@@ -113,7 +113,7 @@ export interface AccessUse {
  * adds it to the judged result, so the run page, the PR comment and MCP say what was set up.
  */
 export interface DataState {
-  /** The state, in a few words: "a trial run's stored diagnosis with only a display gap". */
+  /** The state, in a few words: "an order placed under last year's tax rule". */
   what: string;
   /** Where its shape comes from: the code that writes it, a migration, a test (`file:line`). */
   source: string;

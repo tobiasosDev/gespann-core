@@ -279,6 +279,8 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   const keys = fork ? {} : stored;
   const uses = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
   writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(uses, null, 2)}\n`);
+  // A work dir used again: data an earlier prepare set up is not this run's.
+  rmSync(join(ctx.work, DATA_FILE), { force: true });
   for (const u of uses) log(ctx, `${u.real ? "real" : "fake"} ${u.about} (${u.name}): ${u.why}`);
   useAccess(ctx, r, keys);
   const deadline = Date.now() + r.timeout * 60_000;
@@ -350,8 +352,9 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
 function loadData(ctx: RunContext, r: Recipe, script: string, timeoutMs: number): string | undefined {
   const file = resolve(script);
   if (!existsSync(file)) return `the data script ${file} does not exist`;
-  const states = readDataStates(join(dirname(file), DATA_FILE));
-  if (!states.length) return `${join(dirname(file), DATA_FILE)} lists no data state with what and source`;
+  const list = join(dirname(file), DATA_FILE);
+  const states = readDataStates(list);
+  if (!states.length || states.length !== entries(list)) return `${list} must list every data state, each with what and source`;
   const keyless = Object.fromEntries(r.access.map((a) => [a.name, undefined]));
   log(ctx, `▶ data for this test (${states.length} ${states.length === 1 ? "state" : "states"})`);
   const res = spawnSync("bash", [file], { cwd: ctx.root, env: { ...env(ctx), ...keyless }, encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 });
@@ -361,6 +364,16 @@ function loadData(ctx: RunContext, r: Recipe, script: string, timeoutMs: number)
   writeFileSync(join(ctx.work, DATA_FILE), `${JSON.stringify(states, null, 2)}\n`);
   for (const d of states) log(ctx, `✓ data: ${d.what} (${d.source})`);
   return undefined;
+}
+
+/** How many entries a `data.json` has, valid or not. */
+function entries(file: string): number {
+  try {
+    const list = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    return Array.isArray(list) ? list.length : 0;
+  } catch {
+    return 0;
+  }
 }
 
 /** The data states in a `data.json`, each with what and source; empty when it is missing or unreadable. */
