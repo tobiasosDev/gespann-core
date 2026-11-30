@@ -516,7 +516,6 @@ export function Run({ id }: { id: number }) {
           items.map((it) =>
             it.kind === "check" ? (
               <Row key={it.key} icon={RESULT_ICON[it.check.result]} {...rowOf(it)}>
-                {it.check.flag && <span className="mr-1.5 font-mono text-small text-muted-foreground">{`${it.check.flag} ${it.check.state ?? ""}`.trim()}</span>}
                 {it.check.expect}
                 {/* What went wrong stays visible; for a pass the expectation says enough. */}
                 {it.check.result !== "pass" && <span className="mt-0.5 block text-small text-muted-foreground">{it.check.observed}</span>}
