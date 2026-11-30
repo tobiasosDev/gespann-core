@@ -178,6 +178,8 @@ pub fn brand_videos_script(out: &str, intro: &str, outro: &str) -> String {
         r#"  s="$(printf '%s\n' "$info" | sed -n 's/.*Video: .*, \([0-9][0-9]*\)x\([0-9][0-9]*\)[] ,[].*/\1 \2/p' | head -n 1)""#.to_string(),
         r#"  [ -n "$s" ] || continue"#.to_string(),
         r#"  w="${s% *}"; h="${s#* }""#.to_string(),
+        // A `.part` left from before (or a link put there) goes first, so ffmpeg writes a new file.
+        r#"  rm -f "$f.part""#.to_string(),
         r#"  iw=$((w * 6 / 10)); ih=$((h * 3 / 10)); ow=$((w * 9 / 10)); oh=$((h * 6 / 10))"#.to_string(),
         // `.part`, not `.mp4`: a half file left by a timeout is never collected as a video.
         // Variable frame rate: the recording has 5 frames a second, the cards 25, and neither is resampled.

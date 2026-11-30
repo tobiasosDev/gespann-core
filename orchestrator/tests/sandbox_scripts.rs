@@ -187,6 +187,7 @@ fn every_video_opens_and_ends_with_the_gespann_cards() {
     std::fs::copy(&phone, &theirs).unwrap();
     std::fs::write(&broken, b"not a video").unwrap();
     std::os::unix::fs::symlink(&theirs, format!("{o}/change.mp4")).unwrap();
+    std::os::unix::fs::symlink(&theirs, format!("{wide}.part")).unwrap();
     let probe = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -select_streams v:0 -show_entries stream=width,height -show_entries format=duration -of csv=p=0 {}", q(f))).stdout).split_whitespace().collect::<Vec<_>>().join(" ");
     // gespann's blue (0x3a27e8) fills the corner of the frame at `t`.
     let blue_at = |f: &str, t: f64| {
@@ -211,6 +212,7 @@ fn every_video_opens_and_ends_with_the_gespann_cards() {
     assert_eq!(std::fs::read(&broken).unwrap(), b"not a video", "a video ffmpeg cannot read stays as it is");
     assert_eq!(probe(&theirs).split_once(' ').map(|(_, s)| s.parse::<f64>().unwrap_or(0.0).round()), Some(10.0), "the tester's video and the link stay");
     assert!(std::fs::symlink_metadata(format!("{o}/change.mp4")).unwrap().file_type().is_symlink());
+    assert!(!std::fs::symlink_metadata(&wide).unwrap().file_type().is_symlink(), "a link left as .part does not become the recording");
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 5, "no half files stay");
     assert!(sh(&brand_videos_script(&format!("{o}/missing"), &intro, &outro)).status.success(), "no videos: nothing to do");
     std::fs::remove_dir_all(&dir).unwrap();
