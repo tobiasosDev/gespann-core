@@ -591,12 +591,6 @@ fn same_check(a: &Value, b: &Value) -> bool {
     norm(a) == norm(b)
 }
 
-/// The screen size a check names in front (`[Small phone 375x667] …`), if any.
-fn size_of(v: &Value) -> Option<String> {
-    let s = v.as_str().unwrap_or("").trim();
-    s.strip_prefix('[').and_then(|r| r.split_once(']')).map(|(size, _)| size.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
-}
-
 fn is_claim(c: &Value) -> bool {
     c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
 }
@@ -624,21 +618,17 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
     let base_checks = base.and_then(|b| b["verdict"]["checks"].as_array().cloned()).unwrap_or_default();
     let mut carried: Vec<String> = vec![];
     let mut unconfirmed = 0;
-    let claims = judged["verdict"]["checks"].as_array().map_or(0, |c| c.iter().filter(|c| is_claim(c)).count());
-    // Each base answer goes to one claim only: by its text, else by its place when the base tester answered every claim.
+    // Each base answer goes to the one claim with its text, never by its place: an answer about another
+    // check (another heading, another screen size) must not confirm this one.
     let mut used = vec![false; base_checks.len()];
-    let mut i = 0;
+    // Why a claim without an answer of its own was not confirmed.
+    let why = if base.is_some() { "the test there gave no answer for this check" } else { why };
     if let Some(checks) = judged["verdict"]["checks"].as_array_mut() {
         for c in checks.iter_mut().filter(|c| is_claim(c)) {
-            let by_text = base_checks.iter().enumerate().position(|(j, b)| !used[j] && same_check(&b["expect"], &c["expect"]));
-            // Never an answer for another screen size.
-            let other_size = base_checks.get(i).is_some_and(|b| matches!((size_of(&b["expect"]), size_of(&c["expect"])), (Some(x), Some(y)) if x != y));
-            let by_place = (base_checks.len() == claims && !used[i] && !other_size && !base_checks.iter().any(|b| same_check(&b["expect"], &c["expect"]))).then_some(i);
-            let found = by_text.or(by_place).map(|j| {
+            let found = base_checks.iter().enumerate().position(|(j, b)| !used[j] && same_check(&b["expect"], &c["expect"])).map(|j| {
                 used[j] = true;
                 &base_checks[j]
             });
-            i += 1;
             let seen = found.and_then(|b| b["observed"].as_str()).unwrap_or("").trim().to_string();
             let proof: Vec<String> = found.and_then(|b| b["proof"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
             for f in &proof {
@@ -678,8 +668,8 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
         } else {
             format!("{unconfirmed} failed checks the tester put down to the base branch did not fail the same way on {on}, so they count against this PR.")
         };
-        let summary = judged["verdict"]["summary"].as_str().unwrap_or("").trim().to_string();
-        judged["verdict"]["summary"] = Value::String(if summary.is_empty() { note } else { format!("{note} {summary}") });
+        // The tester's own summary was written before this test and may say the opposite.
+        judged["verdict"]["summary"] = Value::String(note);
     }
     (judged, carried)
 }
@@ -1001,7 +991,7 @@ mod tests {
 
     fn on_base(result: &str, same: bool) -> Value {
         json!({ "outcome": "FAIL", "problems": [], "verdict": { "verdict": "FAIL", "summary": "", "checks": [
-            {"expect": "the video is readable", "observed": "black on the right", "result": result, "same": same, "proof": ["video.png"]}
+            {"expect": "[Large desktop 1920x1080] the video is  readable", "observed": "black on the right", "result": result, "same": same, "proof": ["video.png"]}
         ], "proof": ["video.png"] } })
     }
 
@@ -1040,7 +1030,7 @@ mod tests {
             let c = &j["verdict"]["checks"][1];
             assert!(c.get("pre_existing").is_none());
             assert_eq!(c["observed"], format!("the right side is black Not confirmed on main at 0d742738 without this PR: {what}"));
-            assert!(j["verdict"]["summary"].as_str().unwrap().starts_with("1 failed check the tester put down to the base branch did not fail the same way on main at 0d742738"));
+            assert_eq!(j["verdict"]["summary"], "1 failed check the tester put down to the base branch did not fail the same way on main at 0d742738, so it counts against this PR.", "the tester's summary said it was on main");
         }
     }
 
@@ -1066,10 +1056,13 @@ mod tests {
     }
 
     #[test]
-    fn base_checks_match_by_position_when_reworded() {
+    fn an_answer_about_another_check_never_confirms_a_claim() {
+        // Run 314: the only answer was about a missing heading on main, and it excused a failed checkout.
         let mut base = on_base("fail", true);
-        base["verdict"]["checks"][0]["expect"] = json!("Video readable at desktop size");
-        let (j, _) = confirm_on_base(&claimed("PASS"), Some(&base), "main at 0d742738", "");
-        assert_eq!(j["outcome"], "PASS");
+        base["verdict"]["checks"][0]["expect"] = json!("The PR heading shows");
+        let (j, carried) = confirm_on_base(&claimed("PASS"), Some(&base), "main at 0d742738", "unused");
+        assert_eq!(j["outcome"], "FAIL");
+        assert!(carried.is_empty(), "its screenshot is no proof for this check");
+        assert_eq!(j["verdict"]["checks"][1]["observed"], "the right side is black Not confirmed on main at 0d742738 without this PR: it could not be run there (the test there gave no answer for this check)");
     }
 }
