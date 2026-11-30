@@ -593,6 +593,25 @@ impl Db {
         })?;
         Ok(())
     }
+    /// The server module said wait: the running job goes back into the queue for `wait_ms` with its
+    /// reason (`waiting`), its lease and journal cleared, in one transaction, so a crash in between cannot
+    /// leave a queued job with old decisions (its PR's checks) kept. The log says why once per reason.
+    pub fn wait_for_module(&self, id: i64, wait_ms: i64, reason: &str) -> Result<()> {
+        let until = ts(chrono::Utc::now() + chrono::Duration::milliseconds(wait_ms));
+        let line = format!("waits for a sandbox start: {reason}");
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "update jobs set status = 'queued', started = null, heartbeat = null, owner = null, not_before = ?1, waiting = ?2,
+               log = case when substr(log, -(length(?3) + 1)) = ?3 || char(10) then log else substr(log || ?4, -200000) end
+             where id = ?5 and status = 'running'",
+            rusqlite::params![until, reason, line, log_line(&line), id],
+        )?;
+        tx.execute("delete from job_steps where job_id = ?", [id])?;
+        tx.execute("delete from job_procs where job_id = ?", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
     /// Takes a queued job for `owner`; false when someone else took it first.
     pub fn claim_job(&self, id: i64, owner: &str) -> Result<bool> {
         let at = now();
@@ -1006,6 +1025,30 @@ mod tests {
         assert!(db.claim_job(b2, "me").unwrap());
         assert_eq!(next(), Some(free), "the free job waits until no paying job is queued");
         assert_eq!(db.next_jobs(1, 10).unwrap().len(), 0, "pages by place");
+    }
+
+    #[test]
+    fn a_module_wait_requeues_the_job_with_its_reason_and_clears_lease_and_journal() {
+        let db = Db::memory().unwrap();
+        let (_, a, _) = owner(&db, 1, "tobi");
+        let j = db.enqueue(a, "run", None).unwrap();
+        assert!(db.claim_job(j, "me").unwrap());
+        db.step_put(j, "checks", "\"go\"").unwrap();
+        db.wait_for_module(j, 60_000, "free starts are used").unwrap();
+        db.wait_for_module(j, 60_000, "free starts are used").unwrap();
+        let job = db.job(j).unwrap().unwrap();
+        assert_eq!((job.status.as_str(), job.owner), ("queued", None));
+        assert!(db.step_get(j, "checks").unwrap().is_none(), "the PR's checks are asked again");
+        let (waiting, log): (String, String) = db.with(|c| c.query_row("select waiting, log from jobs where id = ?", [j], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+        assert_eq!(waiting, "free starts are used");
+        assert_eq!(log.matches("waits for a sandbox start: free starts are used").count(), 1, "the second wait found the job queued");
+        assert!(db.next_job().unwrap().is_none(), "it waits out not_before");
+        // Asked again while running: the same reason is logged once.
+        set(&db, "update jobs set not_before = null where id = ?", [j]);
+        assert!(db.claim_job(j, "me").unwrap());
+        db.wait_for_module(j, 60_000, "free starts are used").unwrap();
+        let log: String = db.with(|c| c.query_row("select log from jobs where id = ?", [j], |r| r.get(0))).unwrap();
+        assert_eq!(log.matches("waits for a sandbox start").count(), 1);
     }
 
     #[test]

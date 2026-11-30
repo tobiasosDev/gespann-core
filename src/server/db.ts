@@ -129,7 +129,7 @@ export interface Job {
   procs: string;
   /** Set while a run waits for its PR's other checks: not taken before then. Null: starts as soon as there is room. */
   not_before: string | null;
-  /** Why the server module put the job back into the queue until `not_before`; null while it waits for the PR's other checks. */
+  /** Why the server module put the job back into the queue until `not_before` (the orchestrator writes it); null while it waits for the PR's other checks. */
   waiting: string | null;
   /** When the server module heard that the job ended; set once, so a job is never billed twice. */
   ended_noted: string | null;
@@ -772,7 +772,11 @@ export class Db {
       const c = cap(u);
       if (c !== u.job_cap) this.run("update users set job_cap = ? where id = ?", c, u.id);
       const p = priority(u) || null;
-      if (p !== u.job_priority) this.run("update users set job_priority = ? where id = ?", p, u.id);
+      if (p === u.job_priority) continue;
+      this.run("update users set job_priority = ? where id = ?", p, u.id);
+      // An owner who now pays more (bought a plan) need not sit out a wait the server module set for the lower one.
+      if ((p ?? 0) > (u.job_priority ?? 0))
+        this.run("update jobs set not_before = null where status = 'queued' and waiting is not null and project_id in (select id from projects where owner_id = ?)", u.id);
     }
   }
 
@@ -860,12 +864,9 @@ export class Db {
     return new Set(this.all<{ run_id: number }>("select run_id from jobs where project_id = ? and status = 'queued' and run_id is not null and not_before is not null and waiting is null", projectId).map((j) => j.run_id));
   }
 
-  /**
-   * Puts a running job that has not touched a sandbox back into the queue until `until`; the wait is no sandbox
-   * time. `waiting` is the server module's reason; null while the job waits for the PR's other checks.
-   */
-  deferJob(id: number, until: string, waiting: string | null = null): void {
-    this.run("update jobs set status = 'queued', started = null, heartbeat = null, not_before = ?, waiting = ? where id = ? and status = 'running'", until, waiting, id);
+  /** Puts a running job that has not touched a sandbox back into the queue until `until`; the wait is no sandbox time. */
+  deferJob(id: number, until: string): void {
+    this.run("update jobs set status = 'queued', started = null, heartbeat = null, not_before = ?, waiting = null where id = ? and status = 'running'", until, id);
   }
 
   /** Marks the job's end as told to the server module; false when it already was. */

@@ -174,13 +174,8 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     if (!found) return notFound(c, "job");
     try {
       const answer = await refusal(d, found.job, found.p);
-      if (!isWait(answer)) return c.json({ refused: answer });
-      // Back into the queue, as while the PR's other checks run; the log says why once per reason.
-      const line = `waits for a sandbox start: ${answer.reason}`;
-      const last = db.job(found.job.id)?.log.trimEnd().split("\n").at(-1) ?? "";
-      if (!last.endsWith(line)) db.appendLog(found.job.id, line);
-      db.deferJob(found.job.id, new Date(Date.now() + answer.waitMs).toISOString(), answer.reason);
-      return c.json({ refused: null, later: true });
+      // A wait: the orchestrator puts the job back into the queue itself, with its lease and journal, in one transaction.
+      return c.json(isWait(answer) ? { refused: null, later: answer } : { refused: answer });
     } catch (err) {
       return c.json({ refused: (err as Error).message });
     }

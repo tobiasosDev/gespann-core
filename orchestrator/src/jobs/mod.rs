@@ -268,8 +268,8 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
     }
 }
 
-/// Whether the server module lets this job start now: true to go on, false when the UI put it back into
-/// the queue for later (the job's journal is cleared, so it starts over), an error when it refuses.
+/// Whether the server module lets this job start now: true to go on, false when it waits (the job goes
+/// back into the queue with its journal cleared, so it starts over), an error when it refuses.
 /// A yes is kept: a job that runs already is not asked again after a takeover. A "later" is not kept.
 async fn admit(cx: &Cx<'_>) -> Result<bool> {
     let (ctx, id) = (cx.ctx, cx.job.id);
@@ -281,8 +281,8 @@ async fn admit(cx: &Cx<'_>) -> Result<bool> {
             ctx.db.step_put(id, "admit", "null")?;
             Ok(true)
         }
-        Ok(Admission::Later) => {
-            ctx.db.forget_deferred(id)?;
+        Ok(Admission::Later { wait_ms, reason }) => {
+            ctx.db.wait_for_module(id, wait_ms, &cx.public(&reason))?;
             Ok(false)
         }
         Ok(Admission::Refused(refused)) => Err(anyhow!("not started: {refused}")),

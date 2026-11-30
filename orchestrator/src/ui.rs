@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, PartialEq)]
 pub enum Admission {
     Go,
-    /// Not yet: the UI put the job back into the queue until a set time.
-    Later,
+    /// Not yet: back into the queue for `wait_ms`, with the module's reason.
+    Later { wait_ms: i64, reason: String },
     Refused(String),
 }
 
@@ -150,7 +150,13 @@ impl Ui {
         if let Some(reason) = v.get("refused").and_then(Value::as_str) {
             return Ok(Admission::Refused(reason.to_string()));
         }
-        Ok(if v.get("later").and_then(Value::as_bool) == Some(true) { Admission::Later } else { Admission::Go })
+        Ok(match v.get("later") {
+            Some(l) if l.is_object() => Admission::Later {
+                wait_ms: l.get("waitMs").and_then(Value::as_f64).unwrap_or(60_000.0).max(1000.0) as i64,
+                reason: l.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
+            },
+            _ => Admission::Go,
+        })
     }
     pub async fn ended(&self, job_id: i64) -> Result<()> {
         self.post(&format!("/internal/jobs/{job_id}/ended"), json!({})).await.map(|_| ())
