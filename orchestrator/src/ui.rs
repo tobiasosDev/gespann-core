@@ -9,6 +9,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+/// What the server module said about a job that is about to take a sandbox.
+#[derive(Debug, PartialEq)]
+pub enum Admission {
+    Go,
+    /// Not yet: back into the queue for `wait_ms`, with the module's reason and the owner's priority it saw.
+    Later { wait_ms: i64, reason: String, priority: i64 },
+    Refused(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pull {
     /// "open" or "closed".
@@ -135,10 +144,20 @@ impl Ui {
         self.call(false, path, Value::Null, None).await
     }
 
-    /// The server module's answer: None lets the job start, Some(reason) refuses it.
-    pub async fn admit(&self, job_id: i64) -> Result<Option<String>> {
+    /// The server module's answer: start, wait (the UI put the job back into the queue), or refuse.
+    pub async fn admit(&self, job_id: i64) -> Result<Admission> {
         let v = self.post(&format!("/internal/jobs/{job_id}/admit"), json!({})).await?;
-        Ok(v.get("refused").and_then(Value::as_str).map(str::to_string))
+        if let Some(reason) = v.get("refused").and_then(Value::as_str) {
+            return Ok(Admission::Refused(reason.to_string()));
+        }
+        Ok(match v.get("later") {
+            Some(l) if l.is_object() => Admission::Later {
+                wait_ms: l.get("waitMs").and_then(Value::as_f64).unwrap_or(60_000.0).max(1000.0) as i64,
+                reason: l.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
+                priority: l.get("priority").and_then(Value::as_i64).unwrap_or(0),
+            },
+            _ => Admission::Go,
+        })
     }
     pub async fn ended(&self, job_id: i64) -> Result<()> {
         self.post(&format!("/internal/jobs/{job_id}/ended"), json!({})).await.map(|_| ())

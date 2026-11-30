@@ -2,7 +2,7 @@ import { serve as listen } from "@hono/node-server";
 import { createApp, githubApp } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { AGENT_READY, Db } from "./db.ts";
-import { capFor, loadServerModule } from "./extension.ts";
+import { capFor, loadServerModule, priorityFor } from "./extension.ts";
 import { Github } from "./github.ts";
 import { createMailer } from "./mail.ts";
 import { startPrSync } from "./pulls.ts";
@@ -30,8 +30,8 @@ export async function serve(): Promise<void> {
   console.log(JSON.stringify({ level: "info", message: config.mail.smtpUrl ? `mail: over ${new URL(config.mail.smtpUrl).hostname} from ${config.mail.from}` : "mail: off (no SMTP_URL), mails only go to this log" }));
   const app = createApp({ config, db, github, githubReady: () => !!githubApp(config, db), module: serverModule, mailer });
   startPrSync({ db, github });
-  // The orchestrator cannot ask the server module: the caps go into the database (every 10 s, plans change rarely).
-  const publish = () => db.publishJobCaps((owner) => capFor(serverModule, owner)?.jobs ?? null);
+  // The orchestrator cannot ask the server module: caps and priorities go into the database (every 10 s, plans change rarely).
+  const publish = () => db.publishJobCaps((owner) => capFor(serverModule, owner)?.jobs ?? null, (owner) => priorityFor(serverModule, owner));
   publish();
   setInterval(publish, 10_000).unref();
   startMediaSweep({ db, github, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });

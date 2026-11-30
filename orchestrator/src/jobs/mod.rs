@@ -19,6 +19,7 @@ use anyhow::{anyhow, Result};
 use crate::db::{self, Job, Project};
 use crate::journal::Journal;
 use crate::sandbox::Sandboxes;
+use crate::ui::Admission;
 use crate::{worker, Ctx};
 
 /// One job on its way: what every step needs.
@@ -149,17 +150,23 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
     match job.kind.as_str() {
         "login" => Err(anyhow!("Codex sign-in moved to Settings")),
         "setup" => {
-            admit(cx).await?;
+            if !admit(cx).await? {
+                return Ok(Flow::Ended);
+            }
             setup::setup(cx, p, "", false).await?;
             Ok(Flow::Done)
         }
         "suggest" => {
-            admit(cx).await?;
+            if !admit(cx).await? {
+                return Ok(Flow::Ended);
+            }
             suggest::suggest(cx, p).await?;
             Ok(Flow::Done)
         }
         "release" => {
-            admit(cx).await?;
+            if !admit(cx).await? {
+                return Ok(Flow::Ended);
+            }
             release::release(cx, p).await?;
             Ok(Flow::Done)
         }
@@ -213,14 +220,14 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
                     return Err(anyhow!("not started: this instance does not test pull requests from forks on its {spec} sandbox host, which does not keep projects apart (SSH_ALLOW_FORKS)"));
                 }
             }
-            let refused = admit(cx).await.err();
+            let admitted = admit(cx).await;
             // Closed or superseded while GitHub (or the server module) answered.
             if !started && ctx.db.run(run.id)?.is_some_and(|r| r.status == "cancelled") {
                 ctx.db.end_job(job.id, "cancelled", None)?;
                 return Ok(Flow::Ended);
             }
-            if let Some(err) = refused {
-                return Err(err);
+            if !admitted? {
+                return Ok(Flow::Ended);
             }
             run::verify_run(cx, p, &run).await?;
             Ok(Flow::Done)
@@ -261,19 +268,26 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
     }
 }
 
-/// Errors unless the server module lets this job start. Asked once per job: a job that runs already
-/// is not asked again after a takeover.
-async fn admit(cx: &Cx<'_>) -> Result<()> {
-    let (ui, id) = (&cx.ctx.ui, cx.job.id);
-    cx.jr
-        .step("admit", || async move {
-            match ui.admit(id).await {
-                Ok(None) => Ok(()),
-                Ok(Some(refused)) => Err(anyhow!("not started: {refused}")),
-                Err(e) => Err(anyhow!("could not check this job: {e:#}")),
-            }
-        })
-        .await
+/// Whether the server module lets this job start now: true to go on, false when it waits (the job goes
+/// back into the queue with its journal cleared, so it starts over), an error when it refuses.
+/// A yes is kept: a job that runs already is not asked again after a takeover. A "later" is not kept.
+async fn admit(cx: &Cx<'_>) -> Result<bool> {
+    let (ctx, id) = (cx.ctx, cx.job.id);
+    if ctx.db.step_get(id, "admit")?.is_some() {
+        return Ok(true);
+    }
+    match ctx.ui.admit(id).await {
+        Ok(Admission::Go) => {
+            ctx.db.step_put(id, "admit", "null")?;
+            Ok(true)
+        }
+        Ok(Admission::Later { wait_ms, reason, priority }) => {
+            ctx.db.wait_for_module(id, cx.job.owner.as_deref(), wait_ms, &cx.public(&reason), priority)?;
+            Ok(false)
+        }
+        Ok(Admission::Refused(refused)) => Err(anyhow!("not started: {refused}")),
+        Err(e) => Err(anyhow!("could not check this job: {e:#}")),
+    }
 }
 
 /// Ends the job and queues "ended" for the UI in one transaction, so the server module hears of every
