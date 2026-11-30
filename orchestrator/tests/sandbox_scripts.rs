@@ -182,8 +182,11 @@ fn every_video_opens_and_ends_with_the_gespann_cards() {
     for (f, size) in [(&wide, "640x360"), (&phone, "120x200")] {
         assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size={size}:rate=5 -t 10 -pix_fmt yuv420p {}", q(f))).status.success());
     }
-    let broken = format!("{o}/broken.mp4");
+    // A video gespann did not make, and one ffmpeg cannot read, stay as they are; so does a link.
+    let (theirs, broken) = (format!("{o}/tester.mp4"), format!("{o}/change-flag-on.mp4"));
+    std::fs::copy(&phone, &theirs).unwrap();
     std::fs::write(&broken, b"not a video").unwrap();
+    std::os::unix::fs::symlink(&theirs, format!("{o}/change.mp4")).unwrap();
     let probe = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -select_streams v:0 -show_entries stream=width,height -show_entries format=duration -of csv=p=0 {}", q(f))).stdout).split_whitespace().collect::<Vec<_>>().join(" ");
     // gespann's blue (0x3a27e8) fills the corner of the frame at `t`.
     let blue_at = |f: &str, t: f64| {
@@ -206,7 +209,9 @@ fn every_video_opens_and_ends_with_the_gespann_cards() {
     let again: f64 = probe(&wide).split_once(' ').and_then(|(_, s)| s.parse().ok()).unwrap_or(0.0);
     assert!((again - 14.4).abs() < 0.3, "branded once, got {again}");
     assert_eq!(std::fs::read(&broken).unwrap(), b"not a video", "a video ffmpeg cannot read stays as it is");
-    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3, "no half files stay");
+    assert_eq!(probe(&theirs).split_once(' ').map(|(_, s)| s.parse::<f64>().unwrap_or(0.0).round()), Some(10.0), "the tester's video and the link stay");
+    assert!(std::fs::symlink_metadata(format!("{o}/change.mp4")).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 5, "no half files stay");
     assert!(sh(&brand_videos_script(&format!("{o}/missing"), &intro, &outro)).status.success(), "no videos: nothing to do");
     std::fs::remove_dir_all(&dir).unwrap();
 }
