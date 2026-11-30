@@ -122,7 +122,7 @@ Every command runs with `sh -c` in the repo root. These variables are set:
 | `version` | yes | `1` |
 | `trigger.paths` | yes, or `label` | a changed file matching one of these starts a run |
 | `trigger.ignore` | | changed files matching these never start a run |
-| `trigger.branches` | | PR base branches; empty means any |
+| `trigger.branches` | | PR base branches; empty means any. *Target branches* on the project's setup page takes its place once set. |
 | `trigger.label` | | a PR with this label always runs (still only into `branches`) |
 | `timeout` | | minutes, default 25 |
 | `setup[]` | | `{name, run}` |

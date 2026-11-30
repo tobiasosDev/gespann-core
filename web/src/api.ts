@@ -259,6 +259,10 @@ export interface ProjectDetail extends ProjectRow {
   platform: "linux" | "macos";
   /** The instance runs macOS sandboxes. */
   macos_available: boolean;
+  /** Target branches set on the project page: PRs into these are tested; empty: any branch; null: the recipe decides. */
+  branches: string[] | null;
+  /** The recipe's `trigger.branches`; empty: any. */
+  recipe_branches: string[];
   suggestion: string | null;
   model: string | null;
   sandbox_id: string | null;

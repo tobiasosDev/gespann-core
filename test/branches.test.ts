@@ -1,0 +1,227 @@
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createApp } from "../src/server/app.ts";
+import { BRANCH_RE, projectBranches, storeBranches, targetBranches } from "../src/server/branches.ts";
+import { gateState } from "../src/server/gate.ts";
+import { loadConfig } from "../src/server/config.ts";
+import { Db } from "../src/server/db.ts";
+import type { Github, PullRequest } from "../src/server/github.ts";
+
+const RECIPE = (branches = "") => `
+version: 1
+trigger:
+  paths: ["src/**"]${branches ? `\n  branches: [${branches}]` : ""}
+env:
+  up: "true"
+  down: "true"
+  url: http://127.0.0.1:3000
+`;
+
+function pr(base: string, over: Partial<PullRequest> = {}): PullRequest {
+  return {
+    number: 7,
+    node_id: "PR_7",
+    title: "t",
+    body: null,
+    draft: false,
+    state: "open",
+    head: { sha: "a".repeat(40), ref: "f", repo: { full_name: "o/r" } },
+    base: { sha: "b".repeat(40), ref: base, repo: { full_name: "o/r", id: 42 } },
+    labels: [],
+    html_url: "",
+    ...over,
+  };
+}
+
+class FakeGithub {
+  calls: string[] = [];
+  current = pr("main");
+  comments: string[] = [];
+  async changedFiles() {
+    return ["src/app.ts"]; // matches the recipe's paths: only the target branch decides
+  }
+  async createCheck() {
+    this.calls.push("check");
+    return 1;
+  }
+  async updateCheck() {}
+  async setDraft(_i: number, _id: string, draft: boolean) {
+    this.calls.push(draft ? "draft" : "ready");
+    this.current = { ...this.current, draft };
+  }
+  async comment(_i: number, _r: string, _n: number, body: string) {
+    this.comments.push(body);
+    return 5;
+  }
+  async updateComment(_i: number, _r: string, _id: number, body: string) {
+    this.comments.push(body);
+  }
+  async pull() {
+    return this.current;
+  }
+  async branches() {
+    return ["develop", "main", "t3/some-agent-branch"];
+  }
+}
+
+function setup(recipe = RECIPE()) {
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-branches-")) });
+  const db = new Db(":memory:");
+  db.setSetting("github_app", JSON.stringify({ appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" }));
+  const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
+  const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
+  db.updateProject(id, { setup: "ready", active: 1, recipe });
+  db.setRepos(u.id, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: true, default_branch: "main" }]);
+  db.createSession("s".repeat(64), u.id);
+  const gh = new FakeGithub();
+  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true });
+  const headers = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1", "Content-Type": "application/json" };
+  const api = async (path: string, body?: unknown) => {
+    const res = await server.request(`/api/projects/${id}${path}`, body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) });
+    return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+  };
+  const send = async (payload: Record<string, unknown>) => {
+    const body = JSON.stringify({ repository: { id: 42 }, sender: { login: "tobi", type: "User" }, ...payload });
+    const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
+    assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "pull_request", "x-hub-signature-256": sig } })).status, 202);
+    await new Promise((ok) => setTimeout(ok, 30)); // the handler runs after the 202
+  };
+  const runs = () => db.runs(id).length;
+  return { db, gh, api, send, runs, id };
+}
+
+test("target branches: stored as names, null leaves them to the recipe, empty means any", () => {
+  assert.equal(projectBranches({ branches: null }), null);
+  assert.deepEqual(projectBranches({ branches: "" }), []);
+  assert.deepEqual(projectBranches({ branches: "main,develop" }), ["main", "develop"]);
+  assert.deepEqual(targetBranches({ branches: null }, ["dev"]), ["dev"]);
+  assert.deepEqual(targetBranches({ branches: "" }, ["dev"]), [], "the project's choice wins over the recipe");
+  assert.equal(storeBranches(["main", "main", "develop"]), "main,develop");
+  assert.equal(storeBranches(null), null);
+  for (const ok of ["main", "develop", "release/2.0", "feat_x-1", "release/v2+hotfix", "ümlaut"]) assert.ok(BRANCH_RE.test(ok), ok);
+  for (const bad of ["", "a,b", "a b", "../x", "a..b", "/x", "x/", "x.", "a//b", "a~1", "a^", "a:b", "a?", "a*", "a[b", "a\\b", "a@{1}", "-x", "a/.b", "x.lock", ".hidden", "HEAD"]) assert.ok(!BRANCH_RE.test(bad), bad);
+});
+
+test("target branches: only PRs into the chosen branches are tested", async () => {
+  const { api, send, runs, gh } = setup();
+  assert.deepEqual((await api("")).json.branches, null, "a new project follows the recipe");
+  assert.equal((await api("/branches", { branches: ["main"] })).status, 200);
+  assert.deepEqual((await api("")).json.branches, ["main"]);
+
+  gh.current = pr("develop");
+  await send({ action: "opened", pull_request: gh.current });
+  assert.equal(runs(), 0, "a PR into develop is left alone");
+
+  gh.current = pr("main");
+  await send({ action: "opened", pull_request: gh.current });
+  assert.equal(runs(), 1, "a PR into main is tested");
+
+  // main and develop: both are tested.
+  await api("/branches", { branches: ["main", "develop"] });
+  gh.current = pr("develop", { number: 8, head: { sha: "c".repeat(40), ref: "g", repo: { full_name: "o/r" } } });
+  await send({ action: "opened", pull_request: gh.current });
+  assert.equal(runs(), 2);
+});
+
+test("target branches: the project's choice takes the place of the recipe's trigger.branches", async () => {
+  const { api, send, runs, gh } = setup(RECIPE("main"));
+  assert.deepEqual((await api("")).json.recipe_branches, ["main"]);
+  gh.current = pr("develop");
+  await send({ action: "opened", pull_request: gh.current });
+  assert.equal(runs(), 0, "the recipe tests only main");
+  await api("/branches", { branches: [] });
+  await send({ action: "synchronize", pull_request: gh.current });
+  assert.equal(runs(), 1, "all branches: develop is tested too");
+  // Back to the recipe.
+  await api("/branches", { branches: null });
+  assert.deepEqual((await api("")).json.branches, null);
+});
+
+test("target branches: a PR retargeted into a chosen branch is tested; other edits start nothing", async () => {
+  const { api, send, runs, gh } = setup();
+  await api("/branches", { branches: ["main"] });
+  gh.current = pr("develop");
+  await send({ action: "opened", pull_request: gh.current });
+  gh.current = pr("main");
+  await send({ action: "edited", changes: { title: { from: "old" } }, pull_request: gh.current });
+  assert.equal(runs(), 0, "a title edit is not a reason to test");
+  await send({ action: "edited", changes: { base: { ref: { from: "develop" } } }, pull_request: gh.current });
+  assert.equal(runs(), 1);
+});
+
+test("target branches: the merge gate holds only PRs into them, and releases the ones a new choice leaves out", async () => {
+  const { db, api, send, gh, id } = setup();
+  db.updateProject(id, { gate: 1 });
+  await api("/branches", { branches: ["main"] });
+  gh.current = pr("develop", { labels: [{ name: "gespann" }] });
+  await send({ action: "labeled", label: { name: "gespann" }, pull_request: gh.current });
+  assert.deepEqual(gh.calls, [], "no hold and no run for a PR into develop, label or not");
+
+  gh.current = pr("main", { labels: [{ name: "gespann" }] });
+  await send({ action: "edited", changes: { base: { ref: { from: "develop" } } }, pull_request: gh.current });
+  assert.deepEqual(gh.calls, ["draft", "check"], "retargeted to main: held and tested");
+  assert.equal(db.hold(id, 7)?.held, 1);
+
+  // Only develop now: the held PR into main is released, and its gespann comment says why.
+  db.setHold(id, 7, { comment_id: 5 });
+  await api("/branches", { branches: ["develop"] });
+  await new Promise((ok) => setTimeout(ok, 30));
+  assert.equal(db.hold(id, 7)?.held, 0);
+  assert.equal(gh.calls.at(-1), "ready");
+  assert.match(gh.comments.at(-1) ?? "", /does not test pull requests into `main`/);
+});
+
+test("target branches: with no choice made, the recipe's branches also bound the merge gate", async () => {
+  const { db, send, gh, id } = setup(RECIPE("main"));
+  db.updateProject(id, { gate: 1 });
+  gh.current = pr("develop", { labels: [{ name: "gespann" }] });
+  await send({ action: "labeled", label: { name: "gespann" }, pull_request: gh.current });
+  assert.deepEqual(gh.calls, [], "the recipe tests only main: no hold and no run for develop");
+  gh.current = pr("main", { labels: [{ name: "gespann" }] });
+  await send({ action: "edited", changes: { base: { ref: { from: "develop" } } }, pull_request: gh.current });
+  assert.deepEqual(gh.calls, ["draft", "check"]);
+});
+
+test("target branches: a PR retargeted between two chosen branches is tested again against the new one", async () => {
+  const { db, api, send, runs, gh, id } = setup();
+  await api("/branches", { branches: ["main", "develop"] });
+  gh.current = pr("main");
+  await send({ action: "opened", pull_request: gh.current });
+  const first = db.runs(id)[0]!;
+  db.updateRun(first.id, { status: "done", outcome: "PASS" });
+  gh.current = pr("develop");
+  await send({ action: "edited", changes: { base: { ref: { from: "main" } } }, pull_request: gh.current });
+  assert.equal(runs(), 2, "the pass on main does not count for develop");
+  assert.equal(db.runs(id)[0]!.base_ref, "develop");
+
+  // Retargeted back while the develop test still waits: that test is replaced, not joined.
+  gh.current = pr("main");
+  await send({ action: "edited", changes: { base: { ref: { from: "develop" } } }, pull_request: gh.current });
+  const [latest, replaced] = db.runs(id);
+  assert.equal(latest!.base_ref, "main");
+  assert.equal(latest!.status, "queued");
+  assert.equal(replaced!.status, "cancelled");
+});
+
+test("target branches: a pass against the old target branch does not satisfy the gate after a retarget", () => {
+  const { db, id } = setup();
+  db.updateProject(id, { gate: 1 });
+  const p = db.project(id)!;
+  const run = db.createRun({ project_id: id, pr: 7, title: "t", head: "a".repeat(40), base: "b".repeat(40), base_ref: "main", token: "0".repeat(32) });
+  db.updateRun(run, { status: "done", outcome: "PASS" });
+  const labels = [{ name: "gespann" }];
+  assert.equal(gateState(db, p, pr("main", { labels })), "passed");
+  assert.equal(gateState(db, p, pr("develop", { labels })), "testing", "retargeted: held until develop is tested");
+});
+
+test("target branches: the setting refuses what is not a branch name", async () => {
+  const { api } = setup();
+  assert.equal((await api("/branches", { branches: ["a b"] })).status, 400);
+  assert.equal((await api("/branches", { branches: "main" })).status, 400);
+  assert.equal((await api("/branches", { branches: Array.from({ length: 31 }, (_, i) => `b${i}`) })).status, 400);
+  assert.deepEqual((await api("/repo-branches")).json.branches, ["main", "develop", "t3/some-agent-branch"], "the default branch first");
+});

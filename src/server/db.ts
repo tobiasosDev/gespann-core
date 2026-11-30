@@ -102,6 +102,8 @@ export interface Project {
   platform: Platform;
   /** 1 while the repository is private on GitHub, 0 while it is public, as last seen (a job's live check, a webhook, a sign-in). For display; `admit` reads GitHub. */
   private: number;
+  /** Target branches: PRs into these are tested, names joined with commas; empty: any branch; null: the recipe's `trigger.branches` decide. */
+  branches: string | null;
   created: string;
 }
 
@@ -393,6 +395,7 @@ export class Db {
     if (!pcols.has("platform")) this.sql.exec("alter table projects add column platform text not null default 'linux'");
     // Existing projects start private: stored repository lists may be old. The next job's live check, sign-in or webhook sets the real value.
     if (!pcols.has("private")) this.sql.exec("alter table projects add column private integer not null default 1");
+    if (!pcols.has("branches")) this.sql.exec("alter table projects add column branches text");
     if (!pcols.has("gate")) {
       // New projects start with the gate off; projects from before the setting keep the gate they had.
       this.sql.exec("alter table projects add column gate integer not null default 0");

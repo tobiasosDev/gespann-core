@@ -265,6 +265,17 @@ export class Github {
     return r.private;
   }
 
+  /** The repository's branch names, at most 1000 (repositories with agent branches have many). */
+  async branches(installationId: number, repo: string): Promise<string[]> {
+    const out: string[] = [];
+    for (let page = 1; page <= 10; page++) {
+      const r = await this.asInstallation<{ name: string }[]>(installationId, "GET", `/repos/${repo}/branches?per_page=100&page=${page}`);
+      out.push(...r.map((b) => b.name));
+      if (r.length < 100) break;
+    }
+    return out;
+  }
+
   async pull(installationId: number, repo: string, pr: number): Promise<PullRequest> {
     return this.asInstallation(installationId, "GET", `/repos/${repo}/pulls/${pr}`);
   }
