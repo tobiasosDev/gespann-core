@@ -14,7 +14,7 @@ import { Run } from "./pages/Run.tsx";
 import { SettingsPage } from "./pages/Settings.tsx";
 import "./index.css";
 
-/** `wide` lets a page use the width of a wide screen; forms and run reports keep a readable width. */
+/** `wide` lets a page use the width of a wide screen (the runs and a run, report beside its proof); forms keep a readable width. */
 function Shell({ me, section, projects, wide, children }: { me: Me; section: Section; projects: ProjectRow[] | null; wide?: boolean; children: React.ReactNode }) {
   return (
     <div className="min-h-screen">
@@ -103,13 +103,13 @@ function Signed({ me, path }: { me: Me; path: string }) {
     page = <Release key={m[1]} id={Number(m[1])} />;
   } else if ((m = path.match(/^\/runs\/(\d+)$/))) {
     section = runProject ? { kind: "project", id: runProject, tab: "runs" } : { kind: "projects" };
-    page = <Run id={Number(m[1])} />;
+    page = <Run key={m[1]} id={Number(m[1])} />;
   } else if (path === "/settings") {
     section = { kind: "settings" };
     page = <SettingsPage />;
   } else page = <Projects />;
   return (
-    <Shell me={me} section={section} projects={projects} wide={path.startsWith("/projects/") && section.kind === "project" && section.tab === "runs"}>
+    <Shell me={me} section={section} projects={projects} wide={(path.startsWith("/projects/") && section.kind === "project" && section.tab === "runs") || path.startsWith("/runs/")}>
       {page}
       {askEmail && <EmailDialog onDone={() => setAskEmail(false)} />}
     </Shell>
