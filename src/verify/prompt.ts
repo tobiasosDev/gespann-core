@@ -354,6 +354,8 @@ export interface RepairInput {
   gaps: { expect: string; observed: string; fix: string; gap?: GapKind }[];
   /** Where the data script for this run goes (`data.sh`, `data.json`), when a gap is `data`. */
   dataDir?: string;
+  /** The base commit the PR was merged onto: stored data takes its shape from the code there. */
+  base?: string;
   testerNote?: string | undefined;
   platform?: Platform;
 }
@@ -380,7 +382,7 @@ A tester just ran on this copy and could not test these checks, because the copy
 ${gapList(data)}
 
 Set up exactly that data for this run, not for other pull requests: write ${dir}/data.sh, a bash script that puts these states into the running copy. gespann runs it in the repository checkout after the copy is up (\`gespann verify prepare --data ${dir}/data.sh\`), with the recipe's environment ($GESPANN_RUN, $GESPANN_WORK and the variables the recipe's steps wrote to $GESPANN_ENV) and without any service key. It may write straight into the copy's own database or storage, or call the copy's own pages and APIs; never anything outside the copy, and never a real outside service. It runs once per copy, on the copy as the recipe brings it up.
-- Build each record the way the app stores it: take its shape from the code that writes it, the migrations and the pull request's own tests, never from guesswork. Set the values the check depends on exactly as the tester named them; everything else as the app would write it. Do not create records the app could never write: a state that cannot occur in production proves nothing.
+- Build each record the way the app stores it: take its shape from the code that writes it on the base branch${r.base ? ` (\`git show ${r.base}:<file>\`)` : ""}, its migrations and its tests, never from the pull request's own changes and never from guesswork. Data that is already stored was written by the code before this pull request; shaped by the pull request, it would only show the change agreeing with itself. The pull request says which states to test, not what they look like. Set the values the check depends on exactly as the tester named them; everything else as the app would write it. Do not create records the app could never write: a state that cannot occur in production proves nothing.
 - Write ${dir}/data.json: [{"what": "the state in a few words, as a reviewer reads it", "source": "file:line of the code or test its shape comes from"}], one entry per state. The PR comment lists them, so a reviewer knows which checks ran on data the repair set up.
 - Do not change files in the repository${setup.length ? "" : ", and do not change the recipe: it serves every pull request"}.
 ${

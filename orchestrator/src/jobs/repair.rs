@@ -110,6 +110,7 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
             let mut input = json!({ "repo": p.repo, "repoDir": b.repo, "projectDir": b.project, "gaps": gaps });
             if wants_data {
                 input["dataDir"] = json!(data_dir);
+                input["base"] = json!(run.base);
             }
             if crate::sandbox::Platform::parse(&p.platform) == crate::sandbox::Platform::Macos {
                 input["platform"] = json!("macos");

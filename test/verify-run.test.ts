@@ -186,7 +186,9 @@ test("the repair sets up data only this PR needs in a script for this run, not i
   const { repairPrompt } = await import("../src/verify/prompt.ts");
   const data = { expect: "insights hide trial gaps", observed: "no stored diagnoses", fix: "a trial run's stored diagnosis", gap: "data" as const };
   const setup = { expect: "landing", observed: "not built", fix: "build apps/landing", gap: "setup" as const };
-  const only = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", dataDir: "/g/run-data", gaps: [data] });
+  const only = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", dataDir: "/g/run-data", base: "b".repeat(40), gaps: [data] });
+  assert.match(only, new RegExp(`the code that writes it on the base branch \\(\`git show ${"b".repeat(40)}:<file>\`\\)`));
+  assert.match(only, /never from the pull request's own changes/);
   assert.match(only, /write \/g\/run-data\/data\.sh/);
   assert.match(only, /\/g\/run-data\/data\.json/);
   assert.match(only, /do not change the recipe/);
