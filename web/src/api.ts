@@ -227,6 +227,13 @@ export interface AccessEntry {
 }
 
 /** How a run used one outside service: the real one with the project's key, or the fake. */
+/** A record gespann's repair wrote straight into the copy for this run (docs/recipe.md). */
+export interface DataState {
+  what: string;
+  /** The code or test its shape comes from. */
+  source: string;
+}
+
 export interface AccessUse {
   name: string;
   about: string;
@@ -338,7 +345,7 @@ export interface RunDetail extends RunRow {
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string };
-  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; proof: string[] } | null; problems: string[]; access?: AccessUse[] } | null;
+  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; proof: string[] } | null; problems: string[]; access?: AccessUse[]; data?: DataState[] } | null;
   files: string[];
   token: string;
   progress: Progress | null;

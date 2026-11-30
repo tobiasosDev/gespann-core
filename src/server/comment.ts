@@ -1,5 +1,5 @@
 import { sizeFile, sizeOfFile } from "../verify/sizes.ts";
-import { preExisting, type AccessUse, type Check, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
+import { preExisting, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
 import { VIEWPORTS, type Viewport } from "../verify/viewports.ts";
 
 export interface CommentInput {
@@ -185,6 +185,16 @@ export function accessLines(access: AccessUse[], fork = false): string[] {
 }
 
 /**
+ * The data gespann's repair set up in the copy for this run (docs/recipe.md): a reviewer sees which
+ * checks ran on records written straight into the copy rather than created through the app.
+ */
+export function dataLines(data: DataState[]): string[] {
+  if (!data.length) return [];
+  const list = data.map((d) => `${cell(d.what, 160)} (\`${cell(d.source, 120)}\`)`).join("; ");
+  return ["", `🧪 **Data set up for this test:** ${list}. gespann wrote ${data.length === 1 ? "this record" : "these records"} straight into the copy, because no user can create ${data.length === 1 ? "it" : "them"} there during a test; checks on ${data.length === 1 ? "it" : "them"} show how the app treats such data, not how it comes about.`];
+}
+
+/**
  * The PR comment, short on purpose: outcome and count in the title, the summary, the merge gate,
  * the checks that need a person in the open, and passed checks and screenshots folded away.
  * gespann edits this one comment per PR.
@@ -213,7 +223,7 @@ export function renderComment(c: CommentInput): string {
   lines.push(...compared.lines);
   const sideBySide = v ? flagShots(v, c) : { lines: [], shown: new Set<string>() };
   if (v?.flags?.length) lines.push("", ...flagLines(v), ...sideBySide.lines);
-  if (v) lines.push(...accessLines(c.judged?.access ?? [], c.fork));
+  if (v) lines.push(...accessLines(c.judged?.access ?? [], c.fork), ...dataLines(c.judged?.data ?? []));
   if (open.length) lines.push("", ...table(open));
   if (onBase.length)
     lines.push(
