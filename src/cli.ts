@@ -145,7 +145,7 @@ async function cmdVerify(root: string, args: Args) {
   const sub = args._[1];
   if (sub === "prepare") {
     const ctx = runContext(root, args, true);
-    const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true);
+    const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true, str(args, "data"));
     say(JSON.stringify({ ...p, run: ctx.run, work: ctx.work, out: ctx.out }));
     if (!p.ok) process.exitCode = 1;
     return;
@@ -181,10 +181,11 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   recipe trigger --base b [--labels a,b] [--file f] < changed-files
                                          exit 0 when the PR runs, 1 when it does not
 
-  verify prepare [--recipe f] [--pr n --head sha --base sha] [--sizes phone-s,desktop] [--keys f] [--fork]
+  verify prepare [--recipe f] [--pr n --head sha --base sha] [--sizes phone-s,desktop] [--keys f] [--fork] [--data script]
                                          bring the copy up; prints {"ok","url","mirror","run","work","out"}
                                          (two sizes or more also start the mirror; --fork: a PR from a fork,
-                                         every outside service runs as a fake)
+                                         every outside service runs as a fake; --data: a script that sets up
+                                         data for this run on the running copy, data.json next to it)
   verify finish [--run id] [--wait s]    wait for alongside checks, judge verdict.json, tear down
   verify recipe --recipe f               check a recipe; prints {"ok","timeout","prompt"} or {"ok":false,"error"}
   verify flag <key> on|off --work dir    switch one feature flag on the running copy (for the tester)

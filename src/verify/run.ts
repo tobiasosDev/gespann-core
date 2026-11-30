@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { matchesAny } from "../glob.ts";
 import { FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
-import { judge, type AccessUse, type Judged } from "./verdict.ts";
+import { judge, type AccessUse, type DataState, type Judged } from "./verdict.ts";
 import type { Access, Recipe, Step } from "./recipe.ts";
 import { cutSizes, MIRROR_LAYOUT } from "./sizes.ts";
 import type { Viewport } from "./viewports.ts";
@@ -62,6 +62,8 @@ function log(ctx: RunContext, line: string): void {
 }
 
 export const ACCESS_FILE = "access.json";
+/** The data states `prepare --data` set up, read from `data.json` next to the script. */
+export const DATA_FILE = "data.json";
 
 /** The recipe's outside services, for this process. */
 let services: Access[] = [];
@@ -267,7 +269,7 @@ async function mirrorUp(ctx: RunContext, state: State, url: string, viewports: V
  * Brings the copy up. `fork`: the PR comes from a fork, so no recipe command gets a key, whether from
  * `keysFile` (still deleted at once) or from the environment.
  */
-export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] = [], keysFile?: string, fork = false): Promise<Prepared> {
+export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] = [], keysFile?: string, fork = false, data?: string): Promise<Prepared> {
   mkdirSync(ctx.work, { recursive: true });
   mkdirSync(ctx.out, { recursive: true });
   // `gespann verify flag` runs recipe commands for this run later, from the work dir alone.
@@ -322,6 +324,10 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   const url = expand(r.env.url, env(ctx));
   if (!isCopyUrl(url)) return fail(`env.url resolved to ${JSON.stringify(url)}, not a URL (http(s)://… or ios-simulator://<bundle id>)`);
   state.url = url;
+  if (data) {
+    const loaded = loadData(ctx, r, data, left());
+    if (loaded) return fail(loaded);
+  }
 
   for (const a of r.alongside) {
     const statusFile = join(ctx.work, `${a.name.replace(/[^A-Za-z0-9._-]+/g, "-")}.exit`);
@@ -334,6 +340,40 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   const prepared: Prepared = { ok: true, url, ...(mirror ? { mirror } : {}) };
   writeFileSync(join(ctx.work, "prepared.json"), `${JSON.stringify(prepared)}\n`);
   return prepared;
+}
+
+/**
+ * Runs the data script the repair wrote for this run (`prepare --data`) on the copy that is up, in the
+ * recipe's environment without any service key, and copies the states it lists (`data.json` next to
+ * it) to the work dir. Returns why it failed, or nothing.
+ */
+function loadData(ctx: RunContext, r: Recipe, script: string, timeoutMs: number): string | undefined {
+  const file = resolve(script);
+  if (!existsSync(file)) return `the data script ${file} does not exist`;
+  const states = readDataStates(join(dirname(file), DATA_FILE));
+  if (!states.length) return `${join(dirname(file), DATA_FILE)} lists no data state with what and source`;
+  const keyless = Object.fromEntries(r.access.map((a) => [a.name, undefined]));
+  log(ctx, `▶ data for this test (${states.length} ${states.length === 1 ? "state" : "states"})`);
+  const res = spawnSync("bash", [file], { cwd: ctx.root, env: { ...env(ctx), ...keyless }, encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 });
+  if (res.stdout) appendFileSync(logFile(ctx), scrub(res.stdout));
+  if (res.stderr) appendFileSync(logFile(ctx), scrub(res.stderr));
+  if (res.status !== 0) return `the data for this test did not load (exit ${res.status ?? res.signal ?? res.error?.message})`;
+  writeFileSync(join(ctx.work, DATA_FILE), `${JSON.stringify(states, null, 2)}\n`);
+  for (const d of states) log(ctx, `✓ data: ${d.what} (${d.source})`);
+  return undefined;
+}
+
+/** The data states in a `data.json`, each with what and source; empty when it is missing or unreadable. */
+export function readDataStates(file: string): DataState[] {
+  try {
+    const list = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    if (!Array.isArray(list)) return [];
+    return list
+      .map((d) => ({ what: String(d?.what ?? "").trim(), source: String(d?.source ?? "").trim() }))
+      .filter((d) => d.what && d.source);
+  } catch {
+    return [];
+  }
 }
 
 async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
@@ -391,6 +431,8 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   }
   const access = readAccess(ctx.work);
   if (access.length) judged.access = access;
+  const data = readDataStates(join(ctx.work, DATA_FILE));
+  if (data.length) judged.data = data;
   const result: Finished = { judged, alongside, outcome, teardownErrors };
   writeFileSync(join(ctx.work, "result.json"), `${JSON.stringify(result, null, 2)}\n`);
   return result;

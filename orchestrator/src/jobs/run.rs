@@ -216,7 +216,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     // False when the first test's proof could not be put next to the second's: then nothing is dropped.
     let mut kept = true;
     if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
-        a = attempt(cx, p, run, b, &first, &dir, pr, 1).await?;
+        a = attempt(cx, p, run, b, &first, &dir, pr, 1, None).await?;
         let gaps = copy_gaps(a.judged.as_ref());
         if !gaps.is_empty() && a.clean && !cancelled() {
             for g in &gaps {
@@ -229,7 +229,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                 match cx.jr.step("repair.sync", || sync_recipe(cx, p, b)).await {
                     Err(e) => {
                         cx.log(&format!("✗ could not take over the project's current recipe before the fix: {e:#}. The result of the first test stands."));
-                        false
+                        None
                     }
                     Ok(_) => {
                         let _ = cx
@@ -243,10 +243,10 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     }
                 }
             };
-            if fixed {
+            if fixed.is_some() {
                 check(cx, run, "check.again", "Testing the change again", "The copy was fixed; the agent tests this PR again.").await;
             }
-            if fixed && !cancelled() {
+            if fixed.is_some() && !cancelled() {
                 let again_dir = format!("{}/runs/{again}", b.gespann);
                 // Once: after a takeover in the second attempt, the error from before it is the first test's.
                 let before: Option<String> = cx
@@ -257,7 +257,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                         Ok(before)
                     })
                     .await?;
-                let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2).await?;
+                let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref())).await?;
                 if has_verdict(second.judged.as_ref()) {
                     // A failure the first test found stays in the result, with its screenshots.
                     let combined = a.judged.as_ref().zip(second.judged.as_ref()).and_then(|(f, s)| combine(f, s));
@@ -479,11 +479,12 @@ async fn read_tester(cx: &Cx<'_>, b: &Sbx, run_id: i64, file: &str) {
 
 /// Copy up, tester, then always finish: verdict and teardown, even when the copy or the tester failed.
 #[allow(clippy::too_many_arguments)]
-async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32) -> Result<Attempt> {
+/// `data`: the data script the repair wrote for this run, set up on the copy before the tester starts.
+async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>) -> Result<Attempt> {
     let sb = cx.sb();
     let k = |s: &str| format!("a{n}.{s}");
     let mut recording = false;
-    if let Err(e) = attempt_tester(cx, p, run, b, gid, dir, pr, n, &mut recording).await {
+    if let Err(e) = attempt_tester(cx, p, run, b, gid, dir, pr, n, data, &mut recording).await {
         cx.log(&format!("✗ {e:#}"));
         if !cx.stopped() {
             cx.ctx.db.update_run(run.id, &[("error", text(cut(&cx.public(&format!("{e:#}")), 4000)))])?;
@@ -566,7 +567,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
 
 /// The part of an attempt that may fail: the copy up, the prompt, the tester and its recording.
 #[allow(clippy::too_many_arguments)]
-async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, recording_out: &mut bool) -> Result<()> {
+async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, recording_out: &mut bool) -> Result<()> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let k = |s: &str| format!("a{n}.{s}");
     // Fresh each time: a run that starts again must not show a lost attempt's proof. Once per attempt:
@@ -639,7 +640,8 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         })
         .await?;
     let fork = if run.fork { " --fork" } else { "" };
-    let prepare = with_env(b, &format!("cd {} && gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
+    let data = data.map(|d| format!(" --data {}", q(d))).unwrap_or_default();
+    let prepare = with_env(b, &format!("cd {} && gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
     let prep = long(cx, b, &k("prepare"), &prepare, Duration::from_secs(60 * 60), &cancelled).await;
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;

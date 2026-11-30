@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -166,4 +166,70 @@ test("a check blocked by a gap in the copy carries the fix, and the repair promp
   const prompt = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", gaps: [{ expect: "e", observed: "o", fix: "build landing" }] });
   assert.match(prompt, /The copy lacks: build landing/);
   assert.match(prompt, /Do not change files in the repository/);
+});
+
+test("a blocked check says whether the copy lacks setup or data only this PR needs", () => {
+  const verdict = (checks: object[]) => judge(JSON.stringify({ verdict: "BLOCKED", summary: "s", checks, proof: [] }), () => true);
+  const j = verdict([
+    { expect: "insights hide trial gaps", observed: "no stored diagnoses", result: "blocked", fix: "a trial run's stored diagnosis", gap: "data" },
+    { expect: "landing", observed: "not built", result: "blocked", fix: "build apps/landing", gap: "setup" },
+    { expect: "pay", observed: "no reader", result: "blocked", gap: "data" },
+  ]);
+  assert.equal(j.outcome, "BLOCKED");
+  assert.deepEqual(j.verdict?.checks.map((c) => c.gap), ["data", "setup", undefined], "a gap without a fix is dropped");
+  const wrong = verdict([{ expect: "e", observed: "o", result: "blocked", fix: "f", gap: "seed" }]);
+  assert.equal(wrong.outcome, "FAIL");
+  assert.match(wrong.problems.join(), /check gap "seed" is not setup or data/);
+});
+
+test("the repair sets up data only this PR needs in a script for this run, not in the recipe", async () => {
+  const { repairPrompt } = await import("../src/verify/prompt.ts");
+  const data = { expect: "insights hide trial gaps", observed: "no stored diagnoses", fix: "a trial run's stored diagnosis", gap: "data" as const };
+  const setup = { expect: "landing", observed: "not built", fix: "build apps/landing", gap: "setup" as const };
+  const only = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", dataDir: "/g/run-data", gaps: [data] });
+  assert.match(only, /write \/g\/run-data\/data\.sh/);
+  assert.match(only, /\/g\/run-data\/data\.json/);
+  assert.match(only, /do not change the recipe/);
+  assert.match(only, /--data \/g\/run-data\/data\.sh/);
+  assert.match(only, /The copy lacks: a trial run's stored diagnosis/);
+  const both = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", dataDir: "/g/run-data", gaps: [data, setup] });
+  assert.match(both, /change the recipe for them as well/);
+  assert.match(both, /The copy lacks: build apps\/landing/);
+  const none = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", gaps: [setup] });
+  assert.doesNotMatch(none, /data\.sh/);
+  assert.match(none, /The copy lacks: build apps\/landing/);
+});
+
+test("prepare --data sets up the repair's data on the running copy, and finish names it", async () => {
+  const c = ctx();
+  const r = parseRecipe(RECIPE);
+  const dir = join(c.root, "run-data");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "data.sh"), 'echo "seeded $GESPANN_RUN on $PORT" > "$GESPANN_WORK/seeded.txt"\n');
+  writeFileSync(join(dir, "data.json"), JSON.stringify([{ what: "a trial run's stored diagnosis", source: "lib/run-ops-diagnosis.ts:40" }, { what: "no source" }]));
+  assert.ok((await prepare(c, r, [], undefined, false, join(dir, "data.sh"))).ok);
+  assert.equal(readFileSync(join(c.work, "seeded.txt"), "utf8"), "seeded 0123456789ab on 4321\n");
+  writeFileSync(join(c.out, "home.png"), Buffer.from("89504e470d0a1a0a0000000d", "hex"));
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass", proof: ["home.png"] }], proof: ["home.png"] }));
+  const f = await finish(c, r, 10_000);
+  assert.deepEqual(f.judged.data, [{ what: "a trial run's stored diagnosis", source: "lib/run-ops-diagnosis.ts:40" }]);
+});
+
+test("a data script that fails, or lists no state, keeps the copy from coming up", async () => {
+  const r = parseRecipe(RECIPE);
+  const failing = ctx();
+  const dir = join(failing.root, "run-data");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "data.sh"), "exit 3\n");
+  writeFileSync(join(dir, "data.json"), JSON.stringify([{ what: "w", source: "s:1" }]));
+  const p = await prepare(failing, r, [], undefined, false, join(dir, "data.sh"));
+  assert.equal(p.ok, false);
+  assert.match(p.error ?? "", /the data for this test did not load \(exit 3\)/);
+  assert.equal(readFileSync(join(failing.work, "order"), "utf8"), "up\ndown\ncleanup\n", "torn down");
+  const unlisted = ctx();
+  const dir2 = join(unlisted.root, "run-data");
+  mkdirSync(dir2);
+  writeFileSync(join(dir2, "data.sh"), "true\n");
+  const q = await prepare(unlisted, r, [], undefined, false, join(dir2, "data.sh"));
+  assert.match(q.error ?? "", /lists no data state with what and source/);
 });

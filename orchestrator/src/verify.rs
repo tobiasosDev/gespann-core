@@ -575,6 +575,10 @@ pub fn combine(first: &Value, second: &Value) -> Option<(Value, Vec<String>)> {
     if let Some(access) = second.get("access").filter(|a| a.is_array()) {
         judged["access"] = access.clone();
     }
+    // So do the data the repair set up for it.
+    if let Some(data) = second.get("data").filter(|d| d.is_array()) {
+        judged["data"] = data.clone();
+    }
     Some((judged, carried))
 }
 
@@ -819,6 +823,10 @@ mod tests {
         let mut faked = passed.clone();
         faked["access"] = json!([{"name": "ZOTERO_KEY", "about": "Zotero account", "real": false, "why": "no key stored"}]);
         assert_eq!(combine(&first, &faked).unwrap().0["access"][0]["name"], "ZOTERO_KEY");
+        // So is the data the repair set up for the second test.
+        let mut seeded = passed.clone();
+        seeded["data"] = json!([{"what": "a trial run's stored diagnosis", "source": "lib/run-ops-diagnosis.ts:40"}]);
+        assert_eq!(combine(&first, &seeded).unwrap().0["data"][0]["source"], "lib/run-ops-diagnosis.ts:40");
         // A second FAIL, or a first test that was only blocked, is reported as the second test found it.
         let mut failed_again = passed.clone();
         failed_again["outcome"] = json!("FAIL");

@@ -78,13 +78,22 @@ Then a run executes the recipe in this order. Steps marked *always* run even whe
 1. `setup`, in order
 2. `services` start; each waits for its `ready` command
 3. `flags`
-4. `env.up`
+4. `env.up`, then the repair's data script for this run (`--data`, second attempt only)
 5. `alongside` checks start in the background
 6. the tester works against `env.url`
 7. the run waits for the `alongside` checks
 8. `verdict.json` is validated. When the PR resolves GitHub issues (`Fixes #12`, or linked in the PR sidebar) or, with Linear or Jira connected in Settings, Linear or Jira issues (`ENG-123` in the branch or title, `Fixes ENG-123` in the description, or for Linear the PR attached in Linear), the server writes their title and description to `$GESPANN_WORK/issues.md` and their refs to `issues.json`; the tester then judges each issue's goal (`goals` in `verdict.json`: met, missed or blocked), and a missed goal fails the run
    Images in the PR text and in those issues' descriptions (PNG, JPEG, GIF or WebP, at most 8 per run, 5 MB each) are saved to `$GESPANN_WORK/references/` and listed in `references.json`. GitHub's come from its rendered text, so uploads to a private repository are readable; a Linear upload in a Linear issue is read with the Linear key and a Jira attachment of a Jira issue with the Jira credentials (never an image from the PR text or after a redirect to another host); any other image only anonymously, over https from a public address. On a public repository, images of Linear and Jira issues reach the tester but are not kept with the run, so the PR comment cannot expose them. The tester decides for each image whether it shows the intended result and judges it in `references` (`target`, `why`, and for a target `result`: met, missed or blocked, with the screenshot it compared in `proof`); a missed target fails the run like a missed goal. *Target images* on the project page (on by default) turns this off: then no image is read and the tester gets none.
 9. *always:* `env.down`, the services stop, `cleanup` in order
+
+## When the copy lacks something
+
+A check the copy cannot show is blocked, with what the copy lacks in its `fix`. gespann's repair then adds it and tests the PR a second time. The tester names the kind of gap in `gap`:
+
+- `setup` (the default): something every test needs, such as a site that is not built, a worker that does not run, a fake for an outside service or seed data. The repair changes the recipe and its scripts, checks the recipe on the base branch and keeps it for later PRs.
+- `data`: stored data only this PR's test needs and no user can create in the copy during the test, such as history, rows an older version of the app wrote or another account's records. The repair leaves the recipe alone and writes a script for this run only (`data.sh`, with `data.json` listing each state with `what` and `source`, the code or test its shape comes from). The second attempt runs it with `gespann verify prepare --data <script>` after `env.up`, in the recipe's environment and without any service key, and the result names every state it set up. A script that fails keeps the copy from coming up; the first test's result then stands.
+
+The tester never creates such data itself: it only tests, so a check it ran shows what a user sees.
 
 ## Feature flags
 
