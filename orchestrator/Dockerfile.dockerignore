@@ -3,3 +3,4 @@
 !orchestrator/Cargo.toml
 !orchestrator/Cargo.lock
 !orchestrator/src
+!orchestrator/assets/replay/*.png

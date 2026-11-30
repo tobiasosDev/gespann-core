@@ -329,6 +329,11 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     assert_eq!(w.sb.executed("merge --quiet"), 1, "the PR was merged into the checkout once");
     assert_eq!(w.sb.executed("gespann verify prompt tester"), 1, "the prompt was written once");
     assert_eq!(w.sb.state(|s| s.recordings), 1, "one recording");
+    assert_eq!(w.sb.executed("gespann-replay"), 1, "the videos got the gespann intro and outro once");
+    let order = |needle: &str| w.sb.state(|s| s.execs.iter().position(|c| c.contains(needle))).unwrap_or_else(|| panic!("no {needle}"));
+    assert!(order("blackdetect") < order("gespann-replay"), "after the recording is finished, not before");
+    let card = w.sb.state(|s| s.files.get(&format!("{dir}/work/replay-intro.png")).map(|f| f.starts_with(b"\x89PNG")));
+    assert_eq!(card, Some(true), "the intro card was put in the sandbox");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(log.matches("installing gespann").count(), 1, "the log does not claim a second install: {log}");
     assert_eq!(log.matches("the tester finished").count(), 1);
