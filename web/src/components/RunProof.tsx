@@ -1,4 +1,4 @@
-import { Maximize2 } from "lucide-react";
+import { ExternalLink, Maximize2 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useState } from "react";
 import { aspect, cutsOf, type Size } from "../sizes.ts";
 import { type Shot, type ShotResult, ShotViewer } from "./Shots.tsx";
@@ -53,7 +53,18 @@ export function ProofShots({ shots, files, src, label }: { shots: ProofShot[]; f
             n += ordered.length;
             return (
               <div key={shot.file}>
-                {heading}
+                <div className="flex items-end gap-3">
+                  <div className="min-w-0 flex-1">{heading}</div>
+                  <a
+                    href={src(shot.file)}
+                    target="_blank"
+                    rel="noreferrer"
+                    title="The screenshot with every size, as the tester saw it"
+                    className="mb-1.5 inline-flex shrink-0 items-center gap-1 text-small text-muted-foreground hover:text-foreground"
+                  >
+                    All sizes <ExternalLink className="size-3.5" />
+                  </a>
+                </div>
                 <div className="flex flex-wrap items-start gap-3 sm:flex-nowrap">
                   {ordered.map((c, i) => (
                     <figure key={c.file} {...sizeCell(c.size)}>

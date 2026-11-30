@@ -225,7 +225,7 @@ export function Run({ id }: { id: number }) {
     const shot = (file: string, caption: string, result?: Check["result"]): ProofShot => ({ file, caption, ...(result ? { result } : {}) });
     if (it.kind === "check") return (it.check.proof ?? []).filter(isImage).map((f) => shot(f, it.check.expect, it.check.result));
     if (it.kind === "goal") return (it.goal.proof ?? []).filter(isImage).map((f) => shot(f, it.goal.goal, GOAL_RESULT[it.goal.result]));
-    if (it.kind === "target") return (it.ref.proof ?? []).filter(isImage).slice(0, 1).map((f) => shot(f, "The copy", it.ref.result ? GOAL_RESULT[it.ref.result] : undefined));
+    if (it.kind === "target") return (it.ref.proof ?? []).filter(isImage).map((f) => shot(f, "The copy", it.ref.result ? GOAL_RESULT[it.ref.result] : undefined));
     if (it.kind === "shot") return [shot(it.file, it.file)];
     return [];
   };
@@ -250,10 +250,10 @@ export function Run({ id }: { id: number }) {
     const result = resultOf(it);
     return t ? [{ key: it.key, label: it.of > 1 ? `${KIND[it.kind]} ${it.n}` : KIND[it.kind], thumb: src(t), icon: result ? RESULT_ICON[result] : undefined }] : [];
   });
-  // Without a choice, the pane opens on what needs a look: a failure the PR caused, a blocked check, else the target.
+  // Without a choice, the pane opens on what needs a look: a failure the PR caused, then a blocked row, else the target.
   const firstLook =
-    items.find((it) => it.kind === "check" && it.check.result === "fail" && !it.check.pre_existing) ??
-    items.find((it) => resultOf(it) === "blocked" || (it.kind !== "check" && resultOf(it) === "fail")) ??
+    items.find((it) => resultOf(it) === "fail" && !(it.kind === "check" && it.check.pre_existing)) ??
+    items.find((it) => resultOf(it) === "blocked") ??
     items.find((it) => it.kind === "target") ??
     items.find((it) => thumbFile(it)) ??
     items[0];

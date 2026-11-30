@@ -103,7 +103,7 @@ function Signed({ me, path }: { me: Me; path: string }) {
     page = <Release key={m[1]} id={Number(m[1])} />;
   } else if ((m = path.match(/^\/runs\/(\d+)$/))) {
     section = runProject ? { kind: "project", id: runProject, tab: "runs" } : { kind: "projects" };
-    page = <Run id={Number(m[1])} />;
+    page = <Run key={m[1]} id={Number(m[1])} />;
   } else if (path === "/settings") {
     section = { kind: "settings" };
     page = <SettingsPage />;
