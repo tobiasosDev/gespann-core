@@ -46,7 +46,7 @@ The orchestrator calls `UI_URL` (default `BASE_URL`) and retries with backoff wh
 
 | Call | Body | Answer | Does |
 |---|---|---|---|
-| `POST /internal/jobs/:id/admit` | – | `{ "refused": string \| null }` | The server module's `admit` (null without one). A module error answers `{ "refused": "<name> could not check this job: <message>" }`. |
+| `POST /internal/jobs/:id/admit` | – | `{ "refused": string \| null, "later"?: true }` | The server module's `admit` (null without one). `later`: the module said wait; the UI already put the job back into the queue (`not_before`, `waiting`), and the orchestrator ends its pass on it without keeping the answer. A module error answers `{ "refused": "<name> could not check this job: <message>" }`. |
 | `POST /internal/jobs/:id/ended` | – | `{}` or 503 | The server module's `jobEnded`, once per job: `jobs.ended_noted` is set after it went through, so a second call does nothing; 503 when it failed (the orchestrator sends it again). |
 | `GET /internal/runs/:id/pull` | – | `{ "pull": { "state": "open"\|"closed", "merged": bool, "head": sha } \| null }` | The run's PR on GitHub; null when GitHub does not answer. |
 | `POST /internal/runs/:id/skip-closed` | – | `{ "skipped": bool }` | Under the PR lock: `skipClosedRuns` for this run when the PR is still merged or closed; `false` when it reopened or GitHub did not answer (the run goes ahead). |
@@ -68,7 +68,8 @@ younger than 60 s.
 
 The server module's per-owner cap (`jobCap`, e.g. a plan's parallel tests) cannot be asked from the
 orchestrator: the UI writes it to `users.job_cap` every 10 s, and the orchestrator starts no job of an
-owner who already runs that many.
+owner who already runs that many. Its `priority` goes to `users.job_priority` the same way. The orchestrator
+takes queued jobs by priority (higher first), then the owner with fewer running jobs, then the oldest.
 
 Agent provider: `users.agent` is `codex` (the ChatGPT plan), `openrouter`, `claude`, `copilot` or `grok`. The UI checks an OpenRouter key with
 OpenRouter and stores it sealed in `users.openrouter_key` (same scheme as `codex_auth`), with `openrouter_model` and its

@@ -2,7 +2,7 @@ import { alertJobEnded } from "./alerts.ts";
 import { conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import type { Db, Job, Project, Run } from "./db.ts";
-import type { ServerModule } from "./extension.ts";
+import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
 import { applyGate, approvedHead, gated, gateLine, gateState, type GateState, runComment, upsertComment, withPrLock } from "./gate.ts";
 import type { Github, LinkedIssue, OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
@@ -307,11 +307,13 @@ async function livePrivate(d: ModuleDeps, p: Project): Promise<boolean> {
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-/** The server module's reason not to start this job, or null. Throws when the module fails. */
-export async function refusal(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project): Promise<string | null> {
+/** The server module's reason not to start this job, how long it waits first, or null. Throws when the module fails. */
+export async function refusal(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project): Promise<string | AdmitWait | null> {
   if (!d.module?.admit) return null;
   try {
-    return (await d.module.admit(moduleJob(d, job, p, await livePrivate(d, p)))) ?? null;
+    const a = await d.module.admit(moduleJob(d, job, p, await livePrivate(d, p)));
+    if (isWait(a)) return { waitMs: Math.max(1000, Math.round(a.waitMs)), reason: String(a.reason ?? "") };
+    return typeof a === "string" ? a : null;
   } catch (err) {
     throw new Error(`${d.module.name} could not check this job: ${errText(err)}`);
   }

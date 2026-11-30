@@ -806,7 +806,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!run) throw new HttpError(404, "run not found");
     const p = project(c, String(run.project_id));
     const job = db.jobs(p.id, 500).find((j) => j.run_id === run.id);
-    return c.json({ ...run, project: { id: p.id, repo: p.repo }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), progress: parseProgress(run.progress), log: job?.log ?? "", waitingForChecks: run.status === "queued" && !!job?.not_before });
+    return c.json({ ...run, project: { id: p.id, repo: p.repo }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), progress: parseProgress(run.progress), log: job?.log ?? "", waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {

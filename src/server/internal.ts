@@ -5,6 +5,7 @@ import type { Judged } from "../verify/verdict.ts";
 import type { AppDeps, Env } from "./app.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { skipClosedRuns, withPrLock } from "./gate.ts";
+import { isWait } from "./extension.ts";
 import { awaitChecks, ended, issuesText, pendingCheck, prContext, refusal, report } from "./jobs.ts";
 import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
 import { type ImageNet, saveImages } from "./references.ts";
@@ -172,7 +173,14 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = jobOf(c);
     if (!found) return notFound(c, "job");
     try {
-      return c.json({ refused: await refusal(d, found.job, found.p) });
+      const answer = await refusal(d, found.job, found.p);
+      if (!isWait(answer)) return c.json({ refused: answer });
+      // Back into the queue, as while the PR's other checks run; the log says why once per reason.
+      const line = `waits for a sandbox start: ${answer.reason}`;
+      const last = db.job(found.job.id)?.log.trimEnd().split("\n").at(-1) ?? "";
+      if (!last.endsWith(line)) db.appendLog(found.job.id, line);
+      db.deferJob(found.job.id, new Date(Date.now() + answer.waitMs).toISOString(), answer.reason);
+      return c.json({ refused: null, later: true });
     } catch (err) {
       return c.json({ refused: (err as Error).message });
     }

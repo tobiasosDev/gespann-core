@@ -154,7 +154,7 @@ create table if not exists users (
   id integer primary key, github_id integer unique not null, login text not null,
   name text, avatar text, created text not null,
   codex_state text not null default 'none', codex_login text, codex_auth text, codex_account text, codex_model text,
-  repos_synced text, max_jobs integer, job_cap integer,
+  repos_synced text, max_jobs integer, job_cap integer, job_priority integer,
   agent text not null default 'codex', openrouter_key text, openrouter_label text, openrouter_model text, openrouter_context integer,
   claude_key text, claude_label text, claude_model text, copilot_key text, copilot_label text, copilot_model text, grok_key text, grok_label text, grok_model text,
   copilot_login_state text, copilot_login text, grok_login_state text, grok_login text, grok_auth text);
@@ -180,7 +180,7 @@ create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
   status text not null, run_id integer references runs(id),
   created text not null, started text, finished text, error text, log text not null default '',
-  restarts integer not null default 0, heartbeat text, procs text not null default '[]', ended_noted text, not_before text);
+  restarts integer not null default 0, heartbeat text, procs text not null default '[]', ended_noted text, not_before text, waiting text);
 create index if not exists jobs_status on jobs(status, id);
 create table if not exists slots (
   id integer primary key, project_id integer not null references projects(id), sandbox_id text not null,
@@ -312,7 +312,7 @@ fn ensure_own(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         }
     }
     // The UI adds these users columns too; an orchestrator that opens the file first must not fail on them.
-    for col in ["job_cap integer", "codex_model text", "agent text not null default 'codex'", "openrouter_key text", "openrouter_label text", "openrouter_model text", "openrouter_context integer"].into_iter().chain(AGENT_COLUMNS) {
+    for col in ["job_cap integer", "job_priority integer", "codex_model text", "agent text not null default 'codex'", "openrouter_key text", "openrouter_label text", "openrouter_model text", "openrouter_context integer"].into_iter().chain(AGENT_COLUMNS) {
         if let Err(e) = conn.execute_batch(&format!("alter table users add column {col}")) {
             if !e.to_string().contains("duplicate column") {
                 return Err(e);
@@ -552,24 +552,29 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
-    /// The oldest queued job that may start now, by the rules of `nextJob` in TypeScript.
+    /// The queued job that may start first now, by the order of `next_jobs`.
     pub fn next_job(&self) -> Result<Option<Job>> {
         Ok(self.next_jobs(0, 1)?.into_iter().next().map(|(j, _)| j))
     }
-    /// Up to `limit` queued jobs after job `after` that may start now, oldest first, each with its
-    /// project's owner: the worker pages through them for the first whose owner's provider has room.
-    pub fn next_jobs(&self, after: i64, limit: u32) -> Result<Vec<(Job, i64)>> {
+    /// Up to `limit` queued jobs that may start now, from place `skip` on, each with its project's owner:
+    /// the worker pages through them for the first whose owner's provider has room. In turn: owners with
+    /// a higher priority from the server module first (`users.job_priority`), then the owner with fewer
+    /// running jobs, so one owner's many jobs do not hold up everyone else's, then the oldest job.
+    pub fn next_jobs(&self, skip: u32, limit: u32) -> Result<Vec<(Job, i64)>> {
         self.with(|c| {
             let mut st = c.prepare(
-                "select j.*, p.owner_id as gespann_owner from jobs j join projects p on p.id = j.project_id join users u on u.id = p.owner_id where j.status = 'queued' and j.id > ?3
+                "select j.*, p.owner_id as gespann_owner from jobs j join projects p on p.id = j.project_id join users u on u.id = p.owner_id where j.status = 'queued'
          and (j.not_before is null or j.not_before <= ?1)
          and not exists (select 1 from jobs r where r.project_id = j.project_id and r.status = 'running' and (r.kind = 'setup' or j.kind = 'setup'))
          and not exists (select 1 from jobs s where s.project_id = j.project_id and s.kind = 'setup' and s.status = 'queued' and s.id < j.id)
          and (u.max_jobs is null or (select count(*) from jobs o join projects op on op.id = o.project_id where o.status = 'running' and op.owner_id = u.id) < u.max_jobs)
          and (u.job_cap is null or (select count(*) from jobs o join projects op on op.id = o.project_id where o.status = 'running' and op.owner_id = u.id) < u.job_cap)
-       order by j.id limit ?2",
+ order by coalesce(u.job_priority, 0) desc,
+         (select count(*) from jobs o join projects op on op.id = o.project_id where o.status = 'running' and op.owner_id = u.id),
+         j.id
+       limit ?2 offset ?3",
             )?;
-            let rows = st.query_map(rusqlite::params![now(), limit, after], |r| Ok((job_row(r)?, r.get::<_, i64>("gespann_owner")?)))?;
+            let rows = st.query_map(rusqlite::params![now(), limit, skip], |r| Ok((job_row(r)?, r.get::<_, i64>("gespann_owner")?)))?;
             rows.collect()
         })
     }
@@ -978,6 +983,29 @@ mod tests {
         assert_eq!(next(), None, "tobi's second job waits");
         db.end_job(j1, "done", None).unwrap();
         assert_eq!(next(), Some(j2));
+    }
+
+    #[test]
+    fn next_job_takes_higher_priority_owners_first_then_owners_in_turn() {
+        let db = Db::memory().unwrap();
+        let (_, fa, _) = owner(&db, 1, "free");
+        let (busy, ba, bb) = owner(&db, 2, "busy");
+        let (paid, pa, _) = owner(&db, 3, "paid");
+        set(&db, "update users set job_priority = 1 where id = ?", [busy]);
+        set(&db, "update users set job_priority = 1 where id = ?", [paid]);
+        let free = db.enqueue(fa, "suggest", None).unwrap();
+        let b1 = db.enqueue(ba, "suggest", None).unwrap();
+        let b2 = db.enqueue(bb, "suggest", None).unwrap();
+        let p1 = db.enqueue(pa, "suggest", None).unwrap();
+        let next = || db.next_job().unwrap().map(|j| j.id);
+        assert_eq!(next(), Some(b1), "a paying owner's job goes before an older free one");
+        assert!(db.claim_job(b1, "me").unwrap());
+        assert_eq!(next(), Some(p1), "busy runs one already: the other paying owner's newer job goes first");
+        assert!(db.claim_job(p1, "me").unwrap());
+        assert_eq!(next(), Some(b2));
+        assert!(db.claim_job(b2, "me").unwrap());
+        assert_eq!(next(), Some(free), "the free job waits until no paying job is queued");
+        assert_eq!(db.next_jobs(1, 10).unwrap().len(), 0, "pages by place");
     }
 
     #[test]

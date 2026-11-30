@@ -235,11 +235,13 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
     // One at a time: each start can change which jobs may go next (a setup runs alone, owner limits).
     // Paged, so jobs waiting for a full provider never hide the jobs of another one behind them.
     'claim: loop {
-        let mut after = 0;
+        let mut skip = 0;
         loop {
-            let page = ctx.db.next_jobs(after, CANDIDATES)?;
-            let Some((last, _)) = page.last() else { break 'claim };
-            after = last.id;
+            let page = ctx.db.next_jobs(skip, CANDIDATES)?;
+            if page.is_empty() {
+                break 'claim;
+            }
+            skip += CANDIDATES;
             for (job, _owner) in page {
                 if running.has(job.id) {
                     continue;

@@ -182,6 +182,33 @@ test("internal API: report completes the check and comments from the run as the 
   assert.match(db.job(job)?.log ?? "", /the PR has a newer push: its comment stays with the newer run/);
 });
 
+test("internal API: a module's wait puts the job back into the queue with its reason, not as waiting for CI", async () => {
+  const module: ServerModule = { name: "billing", admit: () => ({ waitMs: 60_000, reason: "the free tier's sandbox starts are used for this hour" }) };
+  const { db, p, call } = setup({ module });
+  const job = db.enqueue(p, "suggest");
+  startJob(db, job);
+  const before = Date.now();
+  assert.deepEqual((await call("POST", `/internal/jobs/${job}/admit`)).body, { refused: null, later: true });
+  const j = db.job(job);
+  assert.equal(j?.status, "queued");
+  assert.equal(j?.waiting, "the free tier's sandbox starts are used for this hour");
+  assert.ok(Date.parse(j?.not_before ?? "") >= before + 59_000);
+  assert.deepEqual(db.queuedJobs(db.project(p)!.owner_id), { sandbox: 1, checks: 0 }, "it waits for a sandbox, not for CI");
+  // Asked again while it still waits: the log says it once.
+  startJob(db, job);
+  await call("POST", `/internal/jobs/${job}/admit`);
+  assert.equal(db.job(job)?.log.match(/waits for a sandbox start/g)?.length, 1);
+});
+
+test("publishJobCaps writes the module's priority next to its cap", () => {
+  const { db, p } = setup();
+  const owner = db.project(p)!.owner_id;
+  db.publishJobCaps(() => 2, () => 1);
+  assert.deepEqual({ ...(db.sql.prepare("select job_cap, job_priority from users where id = ?").get(owner) as object) }, { job_cap: 2, job_priority: 1 });
+  db.publishJobCaps(() => null);
+  assert.deepEqual({ ...(db.sql.prepare("select job_cap, job_priority from users where id = ?").get(owner) as object) }, { job_cap: null, job_priority: null });
+});
+
 test("internal API: admit asks the server module; ended tells it once per job", async () => {
   const ends: ModuleJobEnd[] = [];
   let answer: () => string | null = () => null;

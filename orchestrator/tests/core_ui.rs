@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gespann_orchestrator::ui::{internal_token, Ui};
+use gespann_orchestrator::ui::{internal_token, Admission, Ui};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -57,7 +57,7 @@ fn token_matches_typescript() {
 async fn retries_while_the_ui_is_down() {
     let (base, n, seen) = server(vec![(503, "down"), (503, "down"), (200, r#"{"refused":null}"#)]).await;
     let ui = Ui::new(&base, "dev-only-session-secret").with_patience(Duration::from_secs(20));
-    assert_eq!(ui.admit(5).await.unwrap(), None);
+    assert_eq!(ui.admit(5).await.unwrap(), Admission::Go);
     assert_eq!(n.load(Ordering::SeqCst), 3);
     let head = seen.lock().unwrap()[2].clone();
     assert!(head.starts_with("POST /internal/jobs/5/admit "), "{head}");
@@ -95,4 +95,12 @@ async fn gives_up_when_patience_runs_out_and_reads_answers() {
     ui.report(9, 4, None, &["a.png".to_string()]).await.unwrap();
     let req = seen.lock().unwrap()[2].clone();
     assert!(req.contains(r#""jobId":4"#) && req.contains(r#""judged":null"#) && req.contains(r#""files":["a.png"]"#), "{req}");
+}
+
+#[tokio::test]
+async fn admit_reads_wait_and_refusal() {
+    let (base, _, _) = server(vec![(200, r#"{"refused":null,"later":true}"#), (200, r#"{"refused":"no plan"}"#)]).await;
+    let ui = Ui::new(&base, "dev-only-session-secret");
+    assert_eq!(ui.admit(5).await.unwrap(), Admission::Later);
+    assert_eq!(ui.admit(5).await.unwrap(), Admission::Refused("no plan".into()));
 }

@@ -116,8 +116,11 @@ export interface ServerModule {
   settings?(user: ModuleUser): Promise<SettingsSection[]> | SettingsSection[];
   /** Ways to sign in next to GitHub, as buttons on the sign-in page. */
   readonly signIn?: SignInMethod[];
-  /** Before a job takes a sandbox. A string is the reason it does not start; it fails with that reason. */
-  admit?(job: ModuleJob): Promise<string | null> | string | null;
+  /**
+   * Before a job takes a sandbox. A string is the reason it does not start; it fails with that reason. A wait
+   * puts the job back into the queue for `ms` (no sandbox time); it is asked again when it comes up next.
+   */
+  admit?(job: ModuleJob): Promise<string | AdmitWait | null> | string | AdmitWait | null;
   /** After a job ended and gave its sandbox back. Errors are logged, never fail the job. */
   jobEnded?(end: ModuleJobEnd): Promise<void> | void;
   /**
@@ -125,6 +128,34 @@ export interface ServerModule {
    * picks the next job, so it must answer right away (no network). A job over the cap waits in the queue.
    */
   jobCap?(owner: ModuleUser): JobCap | null;
+  /**
+   * Queued jobs of owners with a higher number start first (default 0); among equals, the owner with fewer
+   * running jobs goes first, then the oldest job. Asked like `jobCap`: right away, no network.
+   */
+  priority?(owner: ModuleUser): number;
+}
+
+/** `admit`'s answer for a job that may start, but not yet. */
+export interface AdmitWait {
+  /** How long the job stays back in the queue, at least a second. */
+  waitMs: number;
+  /** One line for the job log, e.g. "the free tier's sandbox starts are used for this hour". */
+  reason: string;
+}
+
+export const isWait = (a: unknown): a is AdmitWait =>
+  !!a && typeof a === "object" && Number.isFinite((a as AdmitWait).waitMs) && (a as AdmitWait).waitMs > 0;
+
+/** The module's priority for an owner; 0 when it has none or answers with something unusable. */
+export function priorityFor(module: ServerModule | null | undefined, owner: ModuleUser): number {
+  if (!module?.priority) return 0;
+  try {
+    const p = module.priority(owner);
+    return Number.isInteger(p) ? p : 0;
+  } catch (err) {
+    console.error(JSON.stringify({ level: "error", at: `${module.name} priority`, owner: owner.login, message: err instanceof Error ? err.message : String(err) }));
+    return 0;
+  }
 }
 
 export interface JobCap {

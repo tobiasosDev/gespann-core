@@ -9,6 +9,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+/// What the server module said about a job that is about to take a sandbox.
+#[derive(Debug, PartialEq)]
+pub enum Admission {
+    Go,
+    /// Not yet: the UI put the job back into the queue until a set time.
+    Later,
+    Refused(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pull {
     /// "open" or "closed".
@@ -135,10 +144,13 @@ impl Ui {
         self.call(false, path, Value::Null, None).await
     }
 
-    /// The server module's answer: None lets the job start, Some(reason) refuses it.
-    pub async fn admit(&self, job_id: i64) -> Result<Option<String>> {
+    /// The server module's answer: start, wait (the UI put the job back into the queue), or refuse.
+    pub async fn admit(&self, job_id: i64) -> Result<Admission> {
         let v = self.post(&format!("/internal/jobs/{job_id}/admit"), json!({})).await?;
-        Ok(v.get("refused").and_then(Value::as_str).map(str::to_string))
+        if let Some(reason) = v.get("refused").and_then(Value::as_str) {
+            return Ok(Admission::Refused(reason.to_string()));
+        }
+        Ok(if v.get("later").and_then(Value::as_bool) == Some(true) { Admission::Later } else { Admission::Go })
     }
     pub async fn ended(&self, job_id: i64) -> Result<()> {
         self.post(&format!("/internal/jobs/{job_id}/ended"), json!({})).await.map(|_| ())
