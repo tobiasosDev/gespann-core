@@ -169,9 +169,9 @@ test("the PR comment names what was faked and what ran for real", () => {
 
 test("the PR comment names the data the repair set up for the test, next to the fakes", () => {
   assert.deepEqual(dataLines([]), []);
-  const data = [{ what: "a trial run's stored diagnosis with only a display gap", source: "lib/run-ops-diagnosis.ts:40" }];
+  const data = [{ what: "an order placed under last year's tax rule", source: "src/orders/store.ts:40" }];
   const [, line] = dataLines(data);
-  assert.match(line ?? "", /🧪 \*\*Data set up for this test:\*\* a trial run's stored diagnosis with only a display gap \(`lib\/run-ops-diagnosis\.ts:40`\)\. gespann wrote this record straight into the copy/);
+  assert.match(line ?? "", /🧪 \*\*Data set up for this test:\*\* an order placed under last year's tax rule \(`src\/orders\/store\.ts:40`\)\. gespann wrote this record straight into the copy/);
   const body = renderComment({ outcome: "FAIL", judged: { outcome: "FAIL", problems: [], data, verdict: { verdict: "FAIL", summary: "s", checks: [], proof: [] } }, files: [], fileUrl: (f) => f, runUrl: "u", head: "a".repeat(40), baseRef: "main" });
   assert.match(body, /Data set up for this test/);
   const none = renderComment({ outcome: "PASS", judged: { outcome: "PASS", problems: [], verdict: { verdict: "PASS", summary: "s", checks: [], proof: [] } }, files: [], fileUrl: (f) => f, runUrl: "u", head: "a".repeat(40), baseRef: "main" });
