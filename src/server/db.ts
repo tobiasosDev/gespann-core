@@ -94,6 +94,8 @@ export interface Project {
   active: number;
   /** Merge gate on: PRs with the gespann label are held as drafts until they pass. */
   gate: number;
+  /** 1: images of the intended result in the PR text or its issues are compared with the copy (references.ts); 0: images are not read. */
+  target_images: number;
   /** Screen sizes the tester checks every PR at, preset ids joined with commas (`phone-s,desktop`); empty: the browser's own size. */
   viewports: string;
   /** What the project's sandboxes run on: `linux` (web apps, servers) or `macos` (iOS apps, built with Xcode). */
@@ -396,6 +398,7 @@ export class Db {
       this.sql.exec("alter table projects add column gate integer not null default 0");
       this.sql.exec("update projects set gate = 1");
     }
+    if (!pcols.has("target_images")) this.sql.exec("alter table projects add column target_images integer not null default 1");
     const tcols = new Set((this.sql.prepare("pragma table_info(api_tokens)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
       ["client", "text"],

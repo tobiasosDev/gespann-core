@@ -156,6 +156,12 @@ test("the tester's context: images of GitHub, Linear and Jira issues first, then
   ]);
   assert.equal(ctx.unread, null);
 
+  // A project that switched target images off reads no image at all.
+  asked.length = 0;
+  const off = await prContext(gh, { installation_id: 9, repo: "acme/shop", target_images: 0 } as never, 4);
+  assert.deepEqual([asked, off.images, off.unread], [[], [], null]);
+  assert.equal(off.issues.length, 2, "the issue goals still count");
+
   const failing = { ...gh, bodyHtml: async () => Promise.reject(new Error("GitHub 502")) } as unknown as Github;
   const down = await prContext(failing, p, 4);
   assert.deepEqual(down.images, []);

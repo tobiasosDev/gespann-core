@@ -750,6 +750,13 @@ export function createApp(d: AppDeps): Hono<Env> {
     return c.json({ ok: true });
   });
 
+  app.post("/api/projects/:id/target-images", async (c) => {
+    const p = project(c);
+    const { on } = await c.req.json<{ on: boolean }>();
+    db.updateProject(p.id, { target_images: on ? 1 : 0 });
+    return c.json({ ok: true });
+  });
+
   app.post("/api/projects/:id/gate", async (c) => {
     const p = project(c);
     const { gate } = await c.req.json<{ gate: boolean }>();

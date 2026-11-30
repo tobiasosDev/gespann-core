@@ -79,7 +79,8 @@ export async function prContext(gh: Github, p: Project, pr: number, trackers: Tr
     );
   // Only a text with an image costs a request for its rendered form.
   const pictured = (text: string) => /<img\b|!\[/i.test(text);
-  const found = await Promise.all([
+  // A project that switched target images off: no image is read, the tester gets none.
+  const found = p.target_images === 0 ? [] : await Promise.all([
     ...issues.map((i) => {
       if (github.has(i.ref)) return pictured(i.body) ? html(Number(i.ref.slice(1)), i.ref) : Promise.resolve([]);
       // A Linear upload is read with the Linear key; any other image of a tracker's issue anonymously.

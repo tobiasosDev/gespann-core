@@ -237,6 +237,8 @@ export interface AccessUse {
 export interface ProjectDetail extends ProjectRow {
   /** Merge gate: a FAIL fails the check, and PRs with the label gespann stay drafts until they pass. */
   gate: number;
+  /** Target images: images of the intended result in the PR or its issues are compared with the copy. */
+  target_images: number;
   /** Codex sign-in of the project's owner (Settings). */
   codex: CodexState;
   codex_account: string | null;

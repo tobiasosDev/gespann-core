@@ -342,6 +342,22 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
             A PR with the label <Mono>gespann</Mono> stays a draft, which GitHub cannot merge, until its current commit passes. To merge anyway, comment <Mono>/gespann approve</Mono>, click Ready for review, or remove the label. Turning the gate off releases every PR it holds.
           </p>
         </Step>
+
+        <Step
+          n={step + 4}
+          title="Target images"
+          state={p.target_images ? "done" : "todo"}
+          summary={p.target_images ? "On: a mockup or design in the PR or its issues is compared with the copy, and a PR that looks different fails." : "Off: images in the PR and its issues are not read."}
+          action={
+            <Button size="sm" variant={p.target_images ? "outline" : "default"} disabled={busy} onClick={() => post("/target-images", { on: !p.target_images })}>
+              {p.target_images ? "Turn off" : "Turn on"}
+            </Button>
+          }
+        >
+          <p className="mt-2 text-body text-muted-foreground">
+            The tester reads the images in the PR text and in linked GitHub, Linear and Jira issues, decides which ones show how the result should look, and checks the copy against them. A screenshot of a bug or of the author's own result does not count. Applies from the next run.
+          </p>
+        </Step>
       </Card>
 
       <AccessCard projectId={p.id} entries={p.access} own={p.own} focus={new URLSearchParams(location.search).get("access")} onChange={reload} />
