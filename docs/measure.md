@@ -38,9 +38,9 @@ A project's **Weekly report** (its page in the app, and a mail to its owner ever
 - **Runs** that ended in the week, by when they ended: verdicts (PASS, FAIL, BLOCKED, SKIP), runs that could not test (no verdict: sandbox, agent or plan stopped them; counted apart, as in the run list's *error*), and runs that tested nothing because of a merge conflict. Runs = verdicts + could not test + conflicts. Superseded runs do not count.
 - **PRs tested**: PRs with at least one verdict in the week.
 - **Cause** of each FAIL and BLOCKED verdict, the first that applies:
-  1. *real bug*: a failed check (not one that fails the same way on the base branch), a missed issue goal or a missed target image, and a later commit of the PR passed (PASS or SKIP), while the same head never passed;
+  1. *real bug*: a failed check (not one that fails the same way on the base branch), a missed issue goal or a missed target image, and a later commit of the PR passed (PASS; a SKIP shows nothing), while the same head never passed;
   2. *environment gap*: a blocked check or issue goal;
-  3. *false alarm*: a failed check, and a rerun of the same head passed;
+  3. *false alarm*: a failed check, and a rerun of the same head passed (PASS);
   4. *other*: no valid verdict (none written, or rejected: the run's problems);
   5. *not clear yet*: none of these, e.g. no later run yet, or the PR was merged without one.
 

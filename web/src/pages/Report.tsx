@@ -71,7 +71,7 @@ export function Report({ id, week }: { id: number; week: string | null }) {
 
       {r.runs === 0 ? (
         <Card>
-          <Empty>No test ended this week.</Empty>
+          <Empty>No test ended this week.{r.merged ? ` ${r.merged} ${r.merged === 1 ? "PR was" : "PRs were"} merged.` : ""}</Empty>
         </Card>
       ) : (
         <>

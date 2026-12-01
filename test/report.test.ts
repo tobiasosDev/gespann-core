@@ -68,8 +68,9 @@ function seed(w: ReturnType<typeof world>) {
   run(7, "g1", IN(3, 14), { judged: pass });
   // The run broke: no verdict.
   run(8, "h1", IN(4), { judged: broken });
-  // No evidence yet.
+  // No evidence yet: a later SKIP shows nothing about the failed flow.
   run(9, "i1", IN(5), { judged: fail });
+  run(9, "i2", IN(8), { judged: { ...pass, outcome: "SKIP", verdict: { ...pass.verdict, verdict: "SKIP" } } });
   // A failure only on the base branch does not count; the blocked check makes it a gap.
   run(10, "j1", IN(5), { judged: preExisting, steps: ["repair.stage", "a2.reset"] });
   // Not verdicts: could not test, a merge conflict, a cancelled run, and runs outside the week.
@@ -113,7 +114,7 @@ test("the weekly report counts every run that ended in the week once, and every 
   assert.match(r.items.find((i) => i.pr === 7)?.evidence ?? "", /same head passed on a rerun/);
   assert.match(r.items.find((i) => i.pr === 4)?.evidence ?? "", /a fake mail provider/);
   assert.equal(r.items.find((i) => i.pr === 8)?.cause, "other");
-  assert.equal(r.items.find((i) => i.pr === 9)?.cause, "unclear");
+  assert.equal(r.items.find((i) => i.pr === 9)?.cause, "unclear", "a later SKIP is no fix");
 });
 
 test("a week that is still running says so; an empty week has zeros", () => {
@@ -158,11 +159,21 @@ test("the weekly mail goes out once per project and week, for the week that ende
   assert.match(mailer.sent[0]?.subject ?? "", /2026-11-23 to 2026-11-29/);
   // The next week had runs only on Monday 2026-11-30 (PR 3's second commit, PR 14's): its mail comes on 2026-12-07.
   assert.deepEqual(await sendWeeklyReports({ ...d, now: at("2026-12-07T01:00:00Z") }), [w.p]);
-  assert.match(mailer.sent[1]?.text ?? "", /Verdicts: 2 \(PASS 2/);
+  assert.match(mailer.sent[1]?.text ?? "", /Verdicts: 3 \(PASS 2, FAIL 0, BLOCKED 0, SKIP 1\)/);
   // Turned off in Settings → Mail.
   w.db.setAlertRule(w.u.id, { category: "weekly", on: 0, after: 1 });
   w.run(20, "z1", "2026-12-08T10:00:00.000Z", { judged: pass });
   assert.deepEqual(await sendWeeklyReports({ ...d, now: at("2026-12-14T01:00:00Z") }), []);
+});
+
+test("without a mail server nothing is marked, so the mail goes out once one is set up", async () => {
+  const w = world();
+  seed(w);
+  w.db.offerEmail(w.u.id, "tobi@example.com", "github");
+  const now = () => Date.parse("2026-11-30T02:00:00Z");
+  const off: Mailer & { sent: Mail[] } = { ...fakeMailer(), sends: false };
+  assert.deepEqual(await sendWeeklyReports({ db: w.db, baseUrl: BASE, mailer: off, now }), []);
+  assert.deepEqual(await sendWeeklyReports({ db: w.db, baseUrl: BASE, mailer: fakeMailer(), now }), [w.p]);
 });
 
 test("a failed send is tried again on the next call", async () => {

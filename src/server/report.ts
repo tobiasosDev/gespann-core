@@ -88,7 +88,8 @@ function endedAs(r: Pick<Run, "status" | "outcome" | "conflict">): Outcome | "er
   return "error";
 }
 
-const passed = (r: Run) => endedAs(r) === "PASS" || endedAs(r) === "SKIP";
+/** A SKIP says nothing observable changed: it never shows that a failed flow works. */
+const passed = (r: Run) => endedAs(r) === "PASS";
 
 /**
  * The cause of one FAIL or BLOCKED verdict, from what gespann knows: its checks and the PR's later runs.
@@ -228,9 +229,11 @@ export interface WeeklyDeps {
 /**
  * Mails each owner the report of the week that ended last, once per project and week, for projects
  * with a run that ended in it. An owner without an address or with the mail turned off gets none; a
- * failed send is tried again on the next call. Returns the project ids it mailed.
+ * failed send is tried again on the next call. Without a mail server nothing is marked, so the mail
+ * still goes out once one is set up that week. Returns the project ids it mailed.
  */
 export async function sendWeeklyReports(d: WeeklyDeps): Promise<number[]> {
+  if (!d.mailer.sends) return [];
   const now = (d.now ?? Date.now)();
   const thisWeek = Date.parse(`${weekOf(now)}T00:00:00Z`);
   const week = day(thisWeek - 7 * DAY);
