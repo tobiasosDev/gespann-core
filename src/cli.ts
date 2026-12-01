@@ -142,6 +142,11 @@ async function cmdMirror(args: Args) {
   process.once("SIGINT", stop);
 }
 
+/** Ends the process once stdout has its last line, whatever else still holds the event loop. */
+function exitAfterOutput(code: number): Promise<never> {
+  return new Promise(() => process.stdout.write("", () => process.exit(code)));
+}
+
 async function readStdin(): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const c of process.stdin) chunks.push(c as Buffer);
@@ -195,8 +200,9 @@ async function cmdVerify(root: string, args: Args) {
     const ctx = runContext(root, args, true);
     const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true, str(args, "data"));
     say(JSON.stringify({ ...p, run: ctx.run, work: ctx.work, out: ctx.out }));
-    if (!p.ok) process.exitCode = 1;
-    return;
+    // The copy runs on without this process: a handle a recipe's daemon left open must not keep the
+    // command running, or the orchestrator waits for it until its timeout.
+    return exitAfterOutput(p.ok ? 0 : 1);
   }
   if (sub === "finish") {
     const ctx = runContext(root, args, false);
@@ -210,7 +216,7 @@ async function cmdVerify(root: string, args: Args) {
     const [key, state] = [args._[2], args._[3]];
     if (!key || (state !== "on" && state !== "off")) throw new Error("usage: gespann verify flag <key> on|off --work <work dir>");
     const ctx = contextOf(need(str(args, "work"), "--work"));
-    const f = switchFlag(ctx, loadRecipe(ctx.recipeFile), key, state);
+    const f = await switchFlag(ctx, loadRecipe(ctx.recipeFile), key, state);
     if (f.output) process.stdout.write(f.output);
     say(f.ok ? `flag ${key} is ${state} on the copy` : `could not switch flag ${key} ${state}`);
     if (!f.ok) process.exitCode = 1;

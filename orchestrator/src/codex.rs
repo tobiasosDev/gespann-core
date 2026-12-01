@@ -662,7 +662,7 @@ async fn login(ctx: &Ctx, sb: &dyn Sandboxes, user_id: i64, id_out: &mut Option<
         })
     };
     let never = || false;
-    let opts = WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::minutes(15), cancelled: &never, on_tick: Some(&tick), poll: Duration::from_secs(2) };
+    let opts = WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::minutes(15), cancelled: &never, on_tick: Some(&tick), poll: Duration::from_secs(2), done: None };
     let result = run_long(sb, &id, "codex login --device-auth 2>&1", opts).await?;
     let auth = if result.exit_code == Some(0) { sb.read_file(&id, &auth_file(sb, &id)).await? } else { None };
     let Some(auth) = auth.filter(|a| !a.is_empty()) else {

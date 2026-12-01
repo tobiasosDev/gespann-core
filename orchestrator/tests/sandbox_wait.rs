@@ -105,7 +105,7 @@ fn never() -> bool {
 }
 
 fn opts(cancelled: &(dyn Fn() -> bool + Send + Sync), secs: i64) -> WaitOpts<'_> {
-    WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::seconds(secs), cancelled, on_tick: None, poll: Duration::from_millis(5) }
+    WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::seconds(secs), cancelled, on_tick: None, poll: Duration::from_millis(5), done: None }
 }
 
 #[tokio::test]
@@ -173,4 +173,17 @@ async fn run_long_does_not_start_when_cancelled() {
     let r = run_long(&fake, "box", "true", opts(&yes, 60)).await.unwrap();
     assert!(r.timed_out);
     assert_eq!(*fake.calls.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_result_in_the_output_ends_the_wait_without_killing_what_still_runs() {
+    // prepare printed its line, but a daemon an env.up started keeps the process alive.
+    let fake = Fake::new(vec![st(ProcState::Running, None, "building", ""), st(ProcState::Running, None, "building\n{\"ok\":true,\"run\":\"r\"}", "")]);
+    let done = |t: &str| t.contains("\"ok\"");
+    let mut o = opts(&never, 60);
+    o.done = Some(&done);
+    let r = wait_long(&fake, "box", 7, o).await.unwrap();
+    assert_eq!(r, LongResult { exit_code: None, tail: "building\n{\"ok\":true,\"run\":\"r\"}".into(), timed_out: false });
+    assert_eq!(*fake.calls.lock().unwrap(), 2);
+    assert!(fake.killed().is_empty(), "the copy it started stays up");
 }

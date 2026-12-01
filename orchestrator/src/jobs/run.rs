@@ -8,23 +8,23 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use futures::{stream, FutureExt, StreamExt};
 use rusqlite::types::Value as Sql;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, git, js_code, js_num, last_json, long, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
-use super::repair::repair;
+use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
+use super::repair::{keep_fixed, repair};
 use super::setup::{setup, Finished};
 use super::{cut, never, tail, Cx};
 use crate::codex::with_agent_for;
 use crate::db::{now, opt_text, text, Db, Project, Run};
 use crate::journal::Long;
-use crate::sandbox::scripts::{brand_videos_script, clip_recording_script, crop_sizes_script, finish_recording_script, gif_script, q, GIF};
+use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, video_crops, MIRROR_CROPS, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, start_stage, thumb_command, viewports_of, with_aliases, Progress, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, video_crops, MIRROR_CROPS, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -65,9 +65,19 @@ const ON_BASE: u32 = 3;
 
 /// Copies another test's screenshots that the combined result keeps (the first test's, or the base
 /// test's) next to this test's proof, renamed with `prefix`, and writes the combined verdict there.
-/// False when that failed: the sandbox then keeps every attempt's proof instead of dropping it after collection.
+/// Fails when either did not happen: the published verdict.json and its files must match the reported
+/// result, so the step is not journaled and the run does not report a verdict naming missing files.
 #[allow(clippy::too_many_arguments)]
-async fn keep_first(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, carried: &[String], judged: &Value) -> bool {
+async fn keep_first(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, carried: &[String], judged: &Value) -> Result<()> {
+    if !copy_proof(cx, b, from, to, prefix, carried).await {
+        bail!("the screenshots of another test the combined result names did not come over");
+    }
+    cx.sb().write_file(&b.id, &format!("{to}/verdict.json"), format!("{:#}\n", judged["verdict"]).as_bytes()).await.context("could not write the combined verdict.json")
+}
+
+/// Copies another test's proof files from `from` to `to`, renamed with `prefix`, with their cut-outs per
+/// screen size. False when any did not come over.
+async fn copy_proof(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, carried: &[String]) -> bool {
     let sb = cx.sb();
     let safe = |f: &&String| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     let mut ok = carried.iter().all(|f| safe(&f));
@@ -99,11 +109,49 @@ async fn keep_first(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, ca
             }
         }
     }
-    if let Err(e) = sb.write_file(&b.id, &format!("{to}/verdict.json"), format!("{:#}\n", judged["verdict"]).as_bytes()).await {
-        cx.log(&format!("✗ could not write the combined verdict.json: {e:#}"));
-        ok = false;
-    }
     ok
+}
+
+/// Puts what the first test settled next to the second test's work: its proof files in the second's out
+/// dir, renamed with `FIRST` (and their cut-outs per screen size), and the settled verdict as
+/// `work/settled.json`, which finish adds to the second test's verdict. False when any of it failed.
+async fn carry_settled(cx: &Cx<'_>, b: &Sbx, s: &Settled, from: &str, dir: &str) -> bool {
+    let sb = cx.sb();
+    if !copy_proof(cx, b, &format!("{from}/out"), &format!("{dir}/out"), FIRST, &s.files).await {
+        return false;
+    }
+    match sb.write_file(&b.id, &format!("{dir}/work/settled.json"), format!("{:#}\n", s.verdict).as_bytes()).await {
+        Ok(()) => true,
+        Err(e) => {
+            cx.log(&format!("✗ could not hand the first test's result to the second: {e:#}"));
+            false
+        }
+    }
+}
+
+/// The first test's videos of the change, when the second test made none of its own: a second test of
+/// only the checks the copy blocked often runs none of the focus checks, and the run page and the PR
+/// comment lead with the video of the change. They are already cut and branded. Fails when one that
+/// should come over did not.
+fn first_videos_command(from: &str, to: &str) -> String {
+    format!(
+        "f={}; t={}; fail=0; if [ ! -e \"$t/{CLIP}\" ]; then for v in \"$f\"/change.mp4 \"$f\"/change.size-*.mp4; do [ -f \"$v\" ] && [ ! -L \"$v\" ] || continue; cp -f \"$v\" \"$t/\" 2>&1 || fail=1; done; fi; for v in \"$f\"/change-flag-*.mp4; do [ -f \"$v\" ] && [ ! -L \"$v\" ] && [ ! -e \"$t/${{v##*/}}\" ] || continue; cp -f \"$v\" \"$t/\" 2>&1 || fail=1; done; exit $fail",
+        q(from),
+        q(to)
+    )
+}
+
+/// Makes the second test's out dir show the result that counts: the merged verdict as its verdict.json,
+/// which the run page and the PR link, and the first test's videos of the change when it made none.
+/// Fails when either did not happen, so the run never reports a result its published files contradict.
+async fn publish_merged(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, verdict: &Value) -> Result<()> {
+    let sb = cx.sb();
+    sb.write_file(&b.id, &format!("{to}/verdict.json"), format!("{verdict:#}\n").as_bytes()).await.context("could not write the combined verdict.json")?;
+    let r = sb.exec(&b.id, &first_videos_command(from, to), 120).await.context("the first test's video of the change did not come over")?;
+    if r.exit_code != Some(0) {
+        bail!("the first test's video of the change did not come over: {}", cut(r.stdout.trim(), 300));
+    }
+    Ok(())
 }
 
 pub(crate) struct Attempt {
@@ -113,11 +161,13 @@ pub(crate) struct Attempt {
     clean: bool,
     /// Why the test on the base branch did not get to a verdict; that test leaves the run's error alone.
     error: Option<String>,
+    /// A second test of only what the copy blocked: the first test's settled result is next to its own.
+    retest: bool,
 }
 
 impl Attempt {
     fn failed(clean: bool) -> Attempt {
-        Attempt { judged: None, outcome: "FAIL".into(), clean, error: None }
+        Attempt { judged: None, outcome: "FAIL".into(), clean, error: None, retest: false }
     }
 }
 
@@ -227,19 +277,22 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     let (first, again) = gespann_ids(run);
     let mut dir = format!("{}/runs/{first}", b.gespann);
     let mut a = Attempt::failed(true);
-    // False when the first test's proof could not be put next to the second's: then nothing is dropped.
-    let mut kept = true;
     // The data the repair set up for the attempt whose result stands; the base test gets it too.
     let mut data: Option<String> = None;
+    // The repair changed the recipe for the project: checked on the base branch and kept after the result
+    // is reported, when the project's recipe is still the version it started from.
+    let mut keep: Option<i64> = None;
     if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
-        a = attempt(cx, p, run, b, &first, &dir, pr, 1, None, None).await?;
+        a = attempt(cx, p, run, b, &first, &dir, pr, 1, None, None, None).await?;
         let gaps = copy_gaps(a.judged.as_ref());
         if !gaps.is_empty() && a.clean && !cancelled() {
             for g in &gaps {
                 cx.log(&format!("blocked by the copy, not the change: {} → {}", g["expect"].as_str().unwrap_or(""), g["fix"].as_str().unwrap_or("")));
             }
             check(cx, run, "check.fixing", "Fixing the test environment", "The copy lacked something the test needs. The agent adds it, then the test runs again.").await;
-            // One fix at a time per project, each on the recipe the fix before it saved, so none is lost.
+            // One repair at a time per project, each on the recipe saved before it. Held for the repair only:
+            // the fix is kept apart (`repair.snapshot`) and saved after the report, and only when no other
+            // run saved a newer recipe meanwhile (`keep_fixed`).
             let fixed = {
                 let _held = ctx.locks.lock("repairing", p.id).await;
                 match cx.jr.step("repair.sync", || sync_recipe(cx, p, b)).await {
@@ -259,6 +312,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     }
                 }
             };
+            keep = fixed.as_ref().filter(|f| f.keep).map(|f| f.base);
             if fixed.is_some() {
                 check(cx, run, "check.again", "Testing the change again", "The copy was fixed; the agent tests this PR again.").await;
             }
@@ -273,17 +327,41 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                         Ok(before)
                     })
                     .await?;
-                let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None).await?;
+                // Only what the copy blocked is tested again; every check that passed or failed stands. Kept with
+                // the step: after a takeover the merge works from the same first result.
+                let first_judged = a.judged.as_ref();
+                let settled: Option<Settled> = cx.jr.step("a2.settle", || async move { Ok(first_judged.and_then(settle)) }).await?;
+                if let Some(s) = &settled {
+                    let n = s.retest["checks"].as_array().map_or(0, Vec::len);
+                    cx.note("a2.log.retest", &format!("the second test runs the {n} blocked {} again; the first test's other {} stand", if n == 1 { "check" } else { "checks" }, s.retest["settled"].as_array().map_or(0, Vec::len))).await;
+                }
+                let first_dir = dir.clone();
+                let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str()))).await?;
                 if has_verdict(second.judged.as_ref()) {
-                    // A failure the first test found stays in the result, with its screenshots.
-                    let combined = a.judged.as_ref().zip(second.judged.as_ref()).and_then(|(f, s)| combine(f, s));
-                    a = second;
-                    if let Some((judged, carried)) = combined {
-                        cx.log(&format!("verdict: FAIL, the second test ended {} but the first one found a fault in the change", a.outcome));
-                        let (from, to, files, verdict) = (&format!("{dir}/out"), &format!("{again_dir}/out"), &carried, &judged);
-                        // Once: after a takeover the sandbox's proof may already be gone.
-                        kept = cx.jr.step("a2.keep", || async move { Ok(keep_first(cx, b, from, to, FIRST, files, verdict).await) }).await?;
-                        a = Attempt { judged: Some(judged), outcome: "FAIL".into(), clean: a.clean, error: None };
+                    match (settled.as_ref().filter(|_| second.retest), second.judged.as_ref()) {
+                        // The second test ran only what the copy blocked: the result is both tests' together.
+                        (Some(s), Some(judged)) => {
+                            let merged = merge_settled(&s.verdict, judged);
+                            let outcome = merged["outcome"].as_str().unwrap_or("FAIL").to_string();
+                            cx.note("a2.log.merged", &format!("verdict: {outcome}, both tests together")).await;
+                            let (from, to, verdict) = (&format!("{first_dir}/out"), &format!("{again_dir}/out"), &merged["verdict"]);
+                            // The published verdict.json is the one that counts; the change's video comes from the first
+                            // test when the second made none.
+                            cx.jr.step("a2.merged", || publish_merged(cx, b, from, to, verdict)).await?;
+                            a = Attempt { judged: Some(merged), outcome, ..second };
+                        }
+                        _ => {
+                            // A failure the first test found stays in the result, with its screenshots.
+                            let combined = a.judged.as_ref().zip(second.judged.as_ref()).and_then(|(f, s)| combine(f, s));
+                            a = second;
+                            if let Some((judged, carried)) = combined {
+                                cx.log(&format!("verdict: FAIL, the second test ended {} but the first one found a fault in the change", a.outcome));
+                                let (from, to, files, verdict) = (&format!("{dir}/out"), &format!("{again_dir}/out"), &carried, &judged);
+                                // Once: after a takeover the sandbox's proof may already be gone.
+                                cx.jr.step("a2.keep", || keep_first(cx, b, from, to, FIRST, files, verdict)).await?;
+                                a = Attempt { judged: Some(judged), outcome: "FAIL".into(), clean: a.clean, error: None, retest: false };
+                            }
+                        }
                     }
                     dir = again_dir;
                     data = fixed.as_ref().and_then(|f| f.data.clone());
@@ -297,9 +375,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         }
     }
     if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
-        let (checked, base_kept) = on_base(cx, p, run, b, &dir, pr, data.as_deref(), a).await?;
-        a = checked;
-        kept = kept && base_kept;
+        a = on_base(cx, p, run, b, &dir, pr, data.as_deref(), a).await?;
     }
     if cancelled() {
         return stop(cx, b, run).await;
@@ -316,7 +392,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     if cancelled() {
         return stop(cx, b, run).await;
     }
-    if col.complete && kept {
+    if col.complete {
         drop_proof(cx, b, run).await?;
     }
     let judged = a.judged.map(|j| with_aliases(&j, &col.alias));
@@ -343,7 +419,10 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
             Ok(())
         })
         .await?;
-    stop_sandbox(cx, b).await;
+    // Without a recipe to keep, the sandbox goes before the report: the next job may want it.
+    if keep.is_none() {
+        stop_sandbox(cx, b).await;
+    }
     cx.jr
         .step("report", || async move {
             if let Err(e) = ctx.ui.report(run.id, cx.job.id, judged.as_ref(), files).await {
@@ -351,18 +430,25 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
             }
             Ok(())
         })
-        .await
+        .await?;
+    // The PR has its result; the fixed recipe is checked on the base branch and kept after it.
+    if let Some(base) = keep {
+        if !cancelled() {
+            keep_fixed(cx, p, run, b, base).await?;
+        }
+        stop_sandbox(cx, b).await;
+    }
+    Ok(())
 }
 
 /// A failed check the tester put down to the base branch (`pre_existing`) is believed only after it ran
 /// there: the base without the PR comes up as a copy, a tester runs just those checks, and a mark stays
-/// only when its check failed the same way (`confirm_on_base`). Skipped when the run fails anyway. The
-/// second value is false when the base test's proof could not be put next to the PR's.
+/// only when its check failed the same way (`confirm_on_base`). Skipped when the run fails anyway.
 #[allow(clippy::too_many_arguments)]
-async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &Context, data: Option<&str>, a: Attempt) -> Result<(Attempt, bool)> {
+async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &Context, data: Option<&str>, a: Attempt) -> Result<Attempt> {
     // A required alongside check can fail the run while the verdict itself passed: it fails anyway.
     let claims = if a.outcome == "FAIL" { vec![] } else { base_claims(a.judged.as_ref()) };
-    let Some(judged) = a.judged.as_ref().filter(|_| !claims.is_empty()) else { return Ok((a, true)) };
+    let Some(judged) = a.judged.as_ref().filter(|_| !claims.is_empty()) else { return Ok(a) };
     let sb = cx.sb();
     let on = format!("{} at {}", run.base_ref, cut(&run.base, 12));
     let on = &on;
@@ -384,11 +470,11 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     // prepare and finish see the base as head too: nothing in the copy is the PR's.
     let base_run = Run { head: run.base.clone(), ..run.clone() };
     let tested = match &checkout {
-        None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some(&claims)).await?),
+        None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some(&claims), None).await?),
         Some(_) => None,
     };
     if cx.stopped() {
-        return Ok((a, true));
+        return Ok(a);
     }
     let base = tested.as_ref().and_then(|t| t.judged.as_ref()).filter(|j| has_verdict(Some(j)));
     let why = checkout.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
@@ -400,8 +486,8 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     )
     .await;
     let (from, to, files, verdict) = (&format!("{bdir}/out"), &format!("{dir}/out"), &carried, &judged);
-    let kept = cx.jr.step("base.keep", || async move { Ok(keep_first(cx, b, from, to, BASE, files, verdict).await) }).await?;
-    Ok((Attempt { judged: Some(judged), outcome, clean: a.clean, error: None }, kept))
+    cx.jr.step("base.keep", || keep_first(cx, b, from, to, BASE, files, verdict)).await?;
+    Ok(Attempt { judged: Some(judged), outcome, clean: a.clean, error: None, retest: a.retest })
 }
 
 /// The newer push's run reports; this one only frees its sandbox. A run superseded while no
@@ -555,12 +641,13 @@ async fn read_tester(cx: &Cx<'_>, b: &Sbx, run_id: i64, file: &str) {
 #[allow(clippy::too_many_arguments)]
 /// `data`: the data script the repair wrote for this run, set up on the copy before the tester starts.
 /// `claims`: the test on the base branch, of these checks only (`on_base`); it leaves the run's progress alone.
-async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<&[Value]>) -> Result<Attempt> {
+/// `settled`: what the first test settled and its dir, for a second test that runs only what the copy blocked (`settle`).
+async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<&[Value]>, settled: Option<(&Settled, &str)>) -> Result<Attempt> {
     let sb = cx.sb();
     let k = |s: &str| format!("a{n}.{s}");
-    let mut recording = false;
+    let (mut recording, mut retest) = (false, false);
     let mut error = None;
-    if let Err(e) = attempt_tester(cx, p, run, b, gid, dir, pr, n, data, claims, &mut recording).await {
+    if let Err(e) = attempt_tester(cx, p, run, b, gid, dir, pr, n, data, claims, settled, &mut recording, &mut retest).await {
         cx.log(&format!("✗ {e:#}"));
         let e = cut(&cx.public(&format!("{e:#}")), 4000);
         // The test on the base branch only says why it could not confirm a mark; the run's error stays the PR's.
@@ -576,107 +663,25 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     }
     let wait = if cx.stopped() { 0 } else { 600 };
     let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}", b.repo, b.recipe, run.pr, run.head, run.base));
-    let rec = format!("{dir}/out/recording.mp4");
-    let rec = &rec;
-    // The recording is already closed; trimming leading black frames runs alongside copy teardown.
-    let (fin, _) = tokio::join!(
-        async { long(cx, b, &k("finish"), &command, Duration::from_secs(30 * 60), &never).await.unwrap_or_else(|e| LongResult { exit_code: None, tail: format!("{e:#}"), timed_out: false }) },
+    let cancelled = || cx.stopped();
+    // The recording is already closed: its videos are made while the copy goes down and the verdict is judged.
+    let ((fin, verdict_secs), videos_secs) = tokio::join!(
         async {
-            if recording {
-                // First the short video of the change, from the untrimmed recording the window counts from.
-                let db = &cx.ctx.db;
-                let _ = cx
-                    .jr
-                    .step(&k("record.clip"), || async move {
-                        let progress = db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref()));
-                        let poll = sb.min_poll().max(Duration::from_secs(2)).as_secs_f64();
-                        if let Some((start, length)) = progress.as_ref().and_then(|p| change_window(p, poll)) {
-                            let _ = sb.exec(&b.id, &clip_recording_script(rec, &format!("{dir}/out/{CLIP}"), start, length), 300).await;
-                        }
-                        // With a feature flag, one clip per state, shown side by side: off as on the base, on with the change.
-                        for (state, start, length) in progress.as_ref().map(|p| flag_windows(p, poll)).unwrap_or_default() {
-                            let _ = sb.exec(&b.id, &clip_recording_script(rec, &format!("{dir}/out/{}", flag_clip(state)), start, length), 300).await;
-                        }
-                        Ok(())
-                    })
-                    .await;
-                let _ = cx
-                    .jr
-                    .step(&k("record.finish"), || async move {
-                        let _ = sb.exec(&b.id, &finish_recording_script(rec), 300).await;
-                        Ok(())
-                    })
-                    .await;
-                // With the mirror, each screen size cut out on its own, for the run page and PR comment: from the
-                // clip of the change, which they lead with, else from the whole test.
-                let _ = cx
-                    .jr
-                    .step(&k("record.sizes"), || async move {
-                        let crops = video_crops(sb.read_file(&b.id, &format!("{dir}/work/{MIRROR_CROPS}")).await.ok().flatten().as_deref());
-                        if crops.is_empty() {
-                            return Ok(());
-                        }
-                        let clip = format!("{dir}/out/{CLIP}");
-                        let has_clip = sb.exec(&b.id, &format!("test -s {}", q(&clip)), 30).await.is_ok_and(|r| r.exit_code == Some(0));
-                        let (from, name) = if has_clip { (clip.as_str(), CLIP) } else { (rec.as_str(), "recording.mp4") };
-                        let outs: Vec<(String, u32, u32, u32, u32)> = crops.iter().map(|c| (format!("{dir}/out/{}", size_file(name, &c.id)), c.w, c.h, c.x, c.y)).collect();
-                        let _ = sb.exec(&b.id, &crop_sizes_script(from, &outs), 600).await;
-                        Ok(())
-                    })
-                    .await;
-                // The PR comment's GIF of the tester's path, from the plain clip before it gets the cards. Without one the comment stays as it was.
-                let _ = cx
-                    .jr
-                    .step(&k("record.gif"), || async move {
-                        match sb.exec(&b.id, &gif_script(&format!("{dir}/out")), 300).await {
-                            Ok(r) => {
-                                if let Some(line) = r.stdout.lines().find(|l| l.starts_with("gif ")) {
-                                    let w: Vec<&str> = line.split(' ').collect();
-                                    if let [_, from, speed, width, bytes] = w[..] {
-                                        let kb = bytes.parse::<f64>().unwrap_or(0.0) / 1024.0;
-                                        cx.log(&format!("the PR comment shows {from} as a GIF: {speed}x speed, {width} px wide, {} KB", js_num(kb.round())));
-                                    }
-                                }
-                                for why in r.stdout.lines().filter_map(|l| l.strip_prefix("no gif: ")) {
-                                    cx.log(&format!("✗ the PR comment has no GIF: {}", cut(why, 300)));
-                                }
-                            }
-                            Err(e) => cx.log(&format!("✗ the PR comment has no GIF: {e:#}")),
-                        }
-                        Ok(())
-                    })
-                    .await;
-                // Last, once every video is cut: the gespann intro and outro, since the videos are linked from public PRs.
-                let _ = cx
-                    .jr
-                    .step(&k("record.brand"), || async move {
-                        let (intro, outro) = (format!("{dir}/work/replay-intro.png"), format!("{dir}/work/replay-outro.png"));
-                        let put = async { sb.write_file(&b.id, &intro, REPLAY_INTRO).await?; sb.write_file(&b.id, &outro, REPLAY_OUTRO).await };
-                        if let Err(e) = put.await {
-                            cx.log(&format!("✗ the videos have no gespann intro and outro: {e:#}"));
-                            return Ok(());
-                        }
-                        match sb.exec(&b.id, &brand_videos_script(&format!("{dir}/out"), &intro, &outro), 900).await {
-                            Ok(r) => {
-                                let branded = r.stdout.lines().filter(|l| l.starts_with("branded ")).count();
-                                if branded > 0 {
-                                    cx.log(&format!("{branded} videos open and end with the gespann intro and outro"));
-                                }
-                                for line in r.stdout.lines().filter(|l| l.starts_with("not branded ")) {
-                                    cx.log(&format!("✗ {}", cut(line, 300)));
-                                }
-                                if r.exit_code != Some(0) {
-                                    cx.log(&format!("✗ adding the gespann intro and outro stopped (exit {}): {}", js_code(r.exit_code), cut(r.stderr.trim(), 300)));
-                                }
-                            }
-                            Err(e) => cx.log(&format!("✗ the videos have no gespann intro and outro: {e:#}")),
-                        }
-                        Ok(())
-                    })
-                    .await;
+            let t = std::time::Instant::now();
+            let fin = long(cx, b, &k("finish"), &command, Duration::from_secs(30 * 60), &never).await.unwrap_or_else(|e| LongResult { exit_code: None, tail: format!("{e:#}"), timed_out: false });
+            (fin, t.elapsed().as_secs())
+        },
+        async {
+            let t = std::time::Instant::now();
+            if recording && !cancelled() {
+                make_videos(cx, b, run, dir, n, &cancelled).await;
             }
+            t.elapsed().as_secs()
         }
     );
+    if recording {
+        cx.log(&format!("verdict judged and copy down after {verdict_secs} s; the videos took {videos_secs} s alongside"));
+    }
     let result = sb.read_file(&b.id, &format!("{dir}/work/result.json")).await.ok().flatten();
     let teardown = last_json::<Finished>(&fin.tail).unwrap_or_default().teardown_errors;
     if !teardown.is_empty() {
@@ -694,12 +699,71 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let r: Value = serde_json::from_str(&result)?;
     let outcome = r["outcome"].as_str().unwrap_or("FAIL").to_string();
     cx.note(&k("log.verdict"), &format!("verdict: {outcome}")).await;
-    Ok(Attempt { judged: Some(r["judged"].clone()).filter(|j| !j.is_null()), outcome, clean, error })
+    Ok(Attempt { judged: Some(r["judged"].clone()).filter(|j| !j.is_null()), outcome, clean, error, retest })
+}
+
+/// Every video of attempt `n` from its recording, once: the clip of the change, one per feature-flag
+/// state, each screen size of the mirror and the recording itself, each encoded once with the gespann
+/// intro and outro (`videos_script`). A process, not one command: a hosted sandbox ends a command after
+/// 10 minutes. A cancelled run stops it.
+async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, cancelled: &(dyn Fn() -> bool + Send + Sync)) {
+    let (db, sb) = (&cx.ctx.db, cx.sb());
+    let _ = cx
+        .jr
+        .step(&format!("a{n}.record.videos"), || async move {
+            let progress = db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref()));
+            let poll = sb.min_poll().max(Duration::from_secs(2)).as_secs_f64();
+            // The windows count from the untrimmed recording, which the script cuts them from.
+            let change = progress.as_ref().and_then(|p| change_window(p, poll)).map(|(start, length)| Cut { name: CLIP.into(), start, length });
+            // With a feature flag, one clip per state, shown side by side: off as on the base, on with the change.
+            let flags: Vec<Cut> = progress.as_ref().map(|p| flag_windows(p, poll)).unwrap_or_default().into_iter().map(|(state, start, length)| Cut { name: flag_clip(state), start, length }).collect();
+            // With the mirror, each screen size cut out on its own, for the run page and PR comment.
+            let crops = video_crops(sb.read_file(&b.id, &format!("{dir}/work/{MIRROR_CROPS}")).await.ok().flatten().as_deref());
+            let sizes: Vec<SizeCut> = crops.iter().map(|c| SizeCut { change: size_file(CLIP, &c.id), whole: size_file("recording.mp4", &c.id), w: c.w, h: c.h, x: c.x, y: c.y }).collect();
+            // The gespann intro and outro, since the videos are linked from public PRs. Without them the
+            // videos are still made, plain.
+            let (intro, outro) = (format!("{dir}/work/replay-intro.png"), format!("{dir}/work/replay-outro.png"));
+            let put = async { sb.write_file(&b.id, &intro, REPLAY_INTRO).await?; sb.write_file(&b.id, &outro, REPLAY_OUTRO).await };
+            if let Err(e) = put.await {
+                cx.log(&format!("✗ the videos have no gespann intro and outro: {e:#}"));
+            }
+            let script = videos_script(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes);
+            match long(cx, b, &format!("a{n}.record.videos.run"), &script, Duration::from_secs(20 * 60), cancelled).await {
+                Ok(r) => {
+                    let branded = r.tail.lines().filter(|l| l.starts_with("branded ")).count();
+                    if branded > 0 {
+                        cx.log(&format!("{branded} videos open and end with the gespann intro and outro"));
+                    }
+                    for line in r.tail.lines().filter(|l| l.starts_with("not branded")) {
+                        cx.log(&format!("✗ {}", cut(line, 300)));
+                    }
+                    // The PR comment's GIF of the tester's path. Without one the comment stays as it was.
+                    if let Some(line) = r.tail.lines().find(|l| l.starts_with("gif ")) {
+                        if let [_, from, speed, width, bytes] = line.split(' ').collect::<Vec<_>>()[..] {
+                            let kb = bytes.parse::<f64>().unwrap_or(0.0) / 1024.0;
+                            cx.log(&format!("the PR comment shows {from} as a GIF: {speed}x speed, {width} px wide, {} KB", js_num(kb.round())));
+                        }
+                    }
+                    for why in r.tail.lines().filter_map(|l| l.strip_prefix("no gif: ")) {
+                        cx.log(&format!("✗ the PR comment has no GIF: {}", cut(why, 300)));
+                    }
+                    if r.timed_out {
+                        cx.log(if cancelled() { "the videos were stopped with the run" } else { "✗ making the videos took longer than 20 minutes" });
+                    } else if r.exit_code != Some(0) {
+                        let why = r.tail.lines().filter(|l| !["branded ", "not branded", "gif ", "no gif: "].iter().any(|p| l.starts_with(p))).collect::<Vec<_>>().join("\n");
+                        cx.log(&format!("✗ making the videos stopped (exit {}): {}", js_code(r.exit_code), cut(why.trim(), 300)));
+                    }
+                }
+                Err(e) => cx.log(&format!("✗ the videos were not made: {e:#}")),
+            }
+            Ok(())
+        })
+        .await;
 }
 
 /// The part of an attempt that may fail: the copy up, the prompt, the tester and its recording.
 #[allow(clippy::too_many_arguments)]
-async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<&[Value]>, recording_out: &mut bool) -> Result<()> {
+async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<&[Value]>, settled: Option<(&Settled, &str)>, recording_out: &mut bool, retest_out: &mut bool) -> Result<()> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let k = |s: &str| format!("a{n}.{s}");
     // Fresh each time: a run that starts again must not show a lost attempt's proof. Once per attempt:
@@ -734,6 +798,14 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             Ok(())
         })
         .await?;
+    // A second test of only what the copy blocked: the first test's settled proof comes over, renamed, and
+    // finish adds its settled checks to the new verdict. Once: after a takeover the tester may be running.
+    // False when the proof could not come over: the second test then runs in full.
+    let retest: bool = match settled {
+        None => false,
+        Some((s, from)) => cx.jr.step(&k("settled"), || async move { Ok(carry_settled(cx, b, s, from, dir).await) }).await?,
+    };
+    *retest_out = retest;
     // The sizes are kept with the step: a change on the Setup page mid-run must not resize the running screen.
     let viewports: Vec<Viewport> = cx
         .jr
@@ -784,7 +856,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let fork = if run.fork { " --fork" } else { "" };
     let data = data.map(|d| format!(" --data {}", q(d))).unwrap_or_default();
     let prepare = with_env(b, &format!("cd {} && gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
-    let prep = long(cx, b, &k("prepare"), &prepare, Duration::from_secs(60 * 60), &cancelled).await;
+    let prep = long_prepare(cx, b, &k("prepare"), &prepare, gid, &cancelled).await;
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
     let prep = prep?;
@@ -856,6 +928,9 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             if let Some(claims) = claims {
                 input["claims"] = json!(claims);
             }
+            if let Some((s, _)) = settled.filter(|_| retest) {
+                input["retest"] = s.retest.clone();
+            }
             write_prompt(cx, b, if claims.is_some() { "base" } else { "tester" }, &input, &format!("{dir}/work/prompt.txt")).await?;
             Ok(minutes)
         })
@@ -895,7 +970,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let tester_key = k("tester");
     // The tester's limit grows with the screen sizes: in a fork run its access-only sign-in has to outlast it.
     let tester = with_agent_for(cx.ctx, &cx.jr, &k("signin"), p.owner_id, cx.sb(), &b.id, &agent, (minutes * 60_000.0).ceil() as i64, &tester_key, || {
-        cx.jr.long(sb, &b.id, &tester_key, &command, Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: if claims.is_some() { None } else { Some(&tick) } })
+        cx.jr.long(sb, &b.id, &tester_key, &command, Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: if claims.is_some() { None } else { Some(&tick) }, done: None })
     })
     .await;
     if tester.is_ok() && claims.is_none() {
@@ -1012,6 +1087,8 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, dedupe: bool) -> Re
         .await;
     let mut saved = vec![];
     for (f, res) in downloads {
+        // The downloadable verdict.json names the kept screenshots, as the reported verdict does.
+        let res = res.map(|bytes| if f == "verdict.json" { aliased_verdict(&bytes, &alias).unwrap_or(bytes) } else { bytes });
         match res.and_then(|bytes| Ok(std::fs::write(format!("{dir}/{f}"), bytes)?)) {
             Ok(()) => saved.push(f),
             Err(e) => cx.log(&format!("could not copy {f}: {e:#}")),

@@ -289,7 +289,7 @@ async fn login(ctx: &Ctx, sb: &dyn Sandboxes, user_id: i64, provider: Provider, 
         })
     };
     let never = || false;
-    let opts = WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::minutes(15), cancelled: &never, on_tick: Some(&tick), poll: Duration::from_secs(2) };
+    let opts = WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::minutes(15), cancelled: &never, on_tick: Some(&tick), poll: Duration::from_secs(2), done: None };
     let result = run_long(sb, &id, login_command(provider), opts).await?;
     if result.exit_code != Some(0) {
         if result.timed_out {

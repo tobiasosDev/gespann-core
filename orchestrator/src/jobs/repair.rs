@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::boxes::{agent_for, agent_exec, js_code, long, recipe_check, save_bundle, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_exec, js_code, long, recipe_check, save_bundle_if, write_prompt, Sbx};
 use super::setup::{check_copy, tear_down};
 use super::{cut, tail, Cx};
 use crate::codex::with_agent_for;
@@ -18,11 +18,22 @@ async fn checkout(cx: &Cx<'_>, b: &Sbx, sha: &str) -> Result<CommandResult> {
     cx.sb().exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {sha} && git clean -fdq 2>&1", b.repo), 120).await
 }
 
+/// How long the agent may work on a repair.
+const REPAIR_LIMIT: Duration = Duration::from_secs(20 * 60);
+
 /// What a repair left for the second attempt.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Fixed {
     /// The data script the second attempt's `prepare --data` runs; none when only the recipe changed.
     pub data: Option<String>,
+    /// The recipe changed and is to be kept for the project: `keep_fixed` checks it on the base branch
+    /// and saves it once the second test is done, off the path to the PR's result.
+    #[serde(default)]
+    pub keep: bool,
+    /// The project's recipe version (`bundle`) the repair started from: the fix is kept only while it is
+    /// still the project's, so it never replaces a fix another run saved in the meantime.
+    #[serde(default)]
+    pub base: i64,
 }
 
 /// A blocked check that needs data only this PR's test needs (`"gap": "data"`), not a recipe change.
@@ -31,8 +42,9 @@ pub(crate) fn is_data_gap(g: &Value) -> bool {
 }
 
 /// The recipe serves every later PR, so it is checked without Codex on the base branch before it is
-/// kept. Data only this PR's test needs goes into a script for this run instead, and the recipe is
-/// checked only when the repair changed it too. When anything fails, the previous recipe comes back, so a bad fix never breaks later runs.
+/// kept (`keep_fixed`, after the second test: the PR's result does not wait for it). Data only this PR's
+/// test needs goes into a script for this run instead, and the recipe is checked only when the repair
+/// changed it too. When anything fails, the previous recipe comes back, so a bad fix never breaks later runs.
 /// Leaves the checkout at the PR merge. Every step that changes the sandbox runs once: after a
 /// takeover in the second attempt, none of them may touch its copy or checkout again.
 pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value]) -> Result<Option<Fixed>> {
@@ -97,6 +109,17 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
         })
         .await?;
     *saved = true;
+    // From here on the agent changes this sandbox's recipe: until a fix is kept, it is no saved one, and a
+    // job that takes the sandbox over after this run was cut off takes the project's recipe over again.
+    // Kept with the step: the version this repair started from.
+    let base: i64 = cx
+        .jr
+        .step("repair.dirty", || async move {
+            let base = db.slot(b.slot.id)?.map_or(b.slot.bundle, |s| s.bundle);
+            db.set_slot_bundle(b.slot.id, 0)?;
+            Ok(base)
+        })
+        .await?;
     let prompt_file = format!("{}/repair-prompt.txt", b.gespann);
     let last_file = format!("{}/repair-last.txt", b.gespann);
     let (prompt_file, last_file) = (&prompt_file, &last_file);
@@ -125,8 +148,10 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
     let name = agent.provider.agent_name();
     cx.note("repair.log.codex", &format!("{name} fixes the copy")).await;
     let cancelled = || cx.stopped();
-    let command = agent_exec(b, prompt_file, last_file, &format!("{}/repair.jsonl", b.gespann), &agent, "high");
-    let limit = Duration::from_secs(60 * 60);
+    // Medium effort and 20 minutes: a repair adds one missing part and proves it with prepare and an HTTP
+    // or data check; the tester then walks through the fixed copy in the same run.
+    let command = agent_exec(b, prompt_file, last_file, &format!("{}/repair.jsonl", b.gespann), &agent, "medium");
+    let limit = REPAIR_LIMIT;
     let r = with_agent_for(cx.ctx, &cx.jr, "repair.signin", p.owner_id, cx.sb(), &b.id, &agent, limit.as_millis() as i64, "repair.codex", || long(cx, b, "repair.codex", &command, limit, &cancelled)).await?;
     // Codex may have left its own copy up; it may also have touched the checkout.
     tear_down(cx, b, "repair.teardown", None).await?;
@@ -141,7 +166,7 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
         bail!("the copy cannot provide it");
     }
     if r.exit_code != Some(0) {
-        bail!("{}", if r.timed_out { "the fix took longer than an hour".to_string() } else { format!("{name} exited {}: {}", js_code(r.exit_code), tail(&r.tail, 500)) });
+        bail!("{}", if r.timed_out { format!("the fix took longer than {} minutes", REPAIR_LIMIT.as_secs() / 60) } else { format!("{name} exited {}: {}", js_code(r.exit_code), tail(&r.tail, 500)) });
     }
     // Read once, before any checkout: whether a data script is there and whether the recipe changed.
     let found: Found = cx
@@ -178,39 +203,99 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
     // With a setup gap the recipe is always checked and kept, also when only a file mode changed.
     if !wants_setup && data.is_some() {
         cx.log("the data for this test is set up for this run only; the recipe is unchanged; the test runs again");
-        return Ok(Fixed { data });
+        return Ok(Fixed { data, keep: false, base });
     }
-    let recipe = sb.read_file(&b.id, &b.recipe).await?.unwrap_or_default();
     recipe_check(cx, b, &b.recipe).await?;
-    cx.jr
-        .step("repair.base", || async move {
-            let co = checkout(cx, b, &run.base).await?;
-            if co.exit_code != Some(0) {
-                bail!("checkout of {} failed: {}", run.base_ref, tail(&co.stdout, 300));
-            }
-            Ok(())
-        })
-        .await?;
-    cx.log(&format!("the fixed recipe has to work for every PR: checking it on {}", run.base_ref));
-    check_copy(cx, b, "repair.check", true, run.fork).await?;
     // A fix made while a PR from a fork ran next to it is that PR's to influence: it serves this run and
     // is deleted with the run's sandbox, never kept for the project.
     if !publishes(run) {
         cx.note("repair.local", "the copy is fixed for this run only: a fix made while testing a PR from a fork is never kept for the project; the test runs again").await;
-        return Ok(Fixed { data });
+        return Ok(Fixed { data, keep: false, base });
     }
-    // The project's other sandboxes take the fixed recipe over before their next job.
-    let recipe = &recipe;
+    // The fix as it is now, apart from the copy the tests run on: what is checked on the base branch and
+    // kept later is exactly this, whatever runs in the sandbox until then.
+    let snap = candidate_dir(b);
+    let snap = &snap;
     cx.jr
-        .step("repair.save", || async move {
-            save_bundle(cx, p, b).await?;
-            let notes = sb.read_file(&b.id, &format!("{}/NOTES.md", b.project)).await?;
-            db.update_project(p.id, &[("recipe", text(recipe.clone())), ("notes", opt_text(notes))])?;
+        .step("repair.snapshot", || async move {
+            let r = sb.exec(&b.id, &format!("rm -rf {snap} && mkdir -p {snap} && cp -a {} {snap}/project 2>&1", b.project), 120).await?;
+            if r.exit_code != Some(0) {
+                bail!("could not keep the fixed recipe apart: {}", tail(&r.stdout, 300));
+            }
             Ok(())
         })
         .await?;
-    cx.log("the copy is fixed; the test runs again");
-    Ok(Fixed { data })
+    cx.log(&format!("the copy is fixed; the test runs again, then the fixed recipe is checked on {} before it is kept", run.base_ref));
+    Ok(Fixed { data, keep: true, base })
+}
+
+/// Where the repair keeps its fixed recipe (`<dir>/project`) until `keep_fixed` checks and saves it.
+fn candidate_dir(b: &Sbx) -> String {
+    format!("{}/project.repaired", b.gespann)
+}
+
+/// After the second test and the report: the fixed recipe (as `repair` kept it apart) has to work for
+/// every PR, so it runs on the base branch without Codex before it becomes the project's. It becomes the
+/// project's only while the project's recipe is still the one the repair started from (`Fixed::base`): a
+/// newer one, saved by another run meanwhile, is never replaced, also not by this job resumed after a
+/// takeover. When the check fails, the recipe from before the repair comes back, also in this sandbox;
+/// the second test's result stands either way: it ran on this PR. No lock is held while it checks.
+pub(crate) async fn keep_fixed(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, base: i64) -> Result<()> {
+    let (db, sb) = (&cx.ctx.db, cx.sb());
+    let backup = format!("{}/project.before-repair", b.gespann);
+    let backup = &backup;
+    let snap = candidate_dir(b);
+    let snap = &snap;
+    let checked = async {
+        cx.jr
+            .step("repair.base", || async move {
+                let co = checkout(cx, b, &run.base).await?;
+                if co.exit_code != Some(0) {
+                    bail!("checkout of {} failed: {}", run.base_ref, tail(&co.stdout, 300));
+                }
+                // The check runs the fix as the repair left it.
+                let back = sb.exec(&b.id, &format!("rm -rf {} && cp -a {snap}/project {} 2>&1", b.project, b.project), 120).await?;
+                if back.exit_code != Some(0) {
+                    bail!("could not take the fixed recipe back: {}", tail(&back.stdout, 300));
+                }
+                Ok(())
+            })
+            .await?;
+        cx.log(&format!("the fixed recipe has to work for every PR: checking it on {}", run.base_ref));
+        check_copy(cx, b, "repair.check", true, run.fork).await?;
+        // The project's other sandboxes take the fixed recipe over before their next job.
+        cx.jr
+            .step("repair.save", || async move {
+                let recipe = sb.read_file(&b.id, &format!("{snap}/project/{}", recipe_name(b))).await?.unwrap_or_default();
+                let notes = sb.read_file(&b.id, &format!("{snap}/project/NOTES.md")).await?;
+                let _one = cx.ctx.locks.lock("publishing", p.id).await;
+                // The recipe and notes are saved before the staged copy goes (`save_bundle_if`).
+                save_bundle_if(cx, p, b, snap, base, || db.update_project(p.id, &[("recipe", text(recipe)), ("notes", opt_text(notes))])).await
+            })
+            .await
+    }
+    .await;
+    match checked {
+        Ok(true) => cx.log(&format!("the fixed recipe works on {} too and is kept for the project", run.base_ref)),
+        Ok(false) => cx.log("the fixed recipe is not kept: another run saved a newer recipe for the project meanwhile, and the next run takes that one. This run's result stands."),
+        Err(e) => {
+            cx.log(&format!("✗ the fixed recipe is not kept for the project: {e:#}. This run's result stands."));
+            let _ = tear_down(cx, b, "repair.undo.teardown", None).await;
+            let _ = cx
+                .jr
+                .step("repair.restore", || async move {
+                    let _ = sb.exec(&b.id, &format!("rm -rf {} && cp -a {backup} {}", b.project, b.project), 120).await;
+                    Ok(())
+                })
+                .await;
+        }
+    }
+    Ok(())
+}
+
+/// The recipe file's name in the recipe dir.
+fn recipe_name(b: &Sbx) -> &str {
+    b.recipe.rsplit('/').next().unwrap_or("verify.yml")
 }
 
 #[derive(Debug, Serialize, Deserialize)]

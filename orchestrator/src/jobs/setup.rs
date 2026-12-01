@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, git, last_json, long, recipe_check, save_bundle, stop_sandbox, with_env, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, git, last_json, long, long_prepare, recipe_check, save_bundle, stop_sandbox, with_env, write_prompt, Sbx};
 use super::{cut, tail, Cx};
 use crate::codex::with_agent;
 use crate::db::{opt_text, text, Project};
@@ -128,11 +128,12 @@ pub(crate) async fn check_copy(cx: &Cx<'_>, b: &Sbx, pre: &str, cancellable: boo
     let k = |s: &str| format!("{pre}.{s}");
     cx.note(&k("log"), "checking the recipe without Codex: prepare, check that the copy answers, tear down").await;
     let cancelled = || cancellable && cx.stopped();
-    let prep = long(cx, b, &k("prepare"), &with_env(b, &copy_check_command(b, fork)), Duration::from_secs(60 * 60), &cancelled).await?;
+    let id = check_id(cx.job.id, pre);
+    let prep = long_prepare(cx, b, &k("prepare"), &with_env(b, &copy_check_command(b, fork, &id)), &id, &cancelled).await?;
     let line = last_json::<Prepared>(&prep.tail);
     let up = async {
         if prep.timed_out {
-            bail!("{}", if cancelled() { "cancelled" } else { "the copy took longer than an hour to come up" });
+            bail!("{}", if cancelled() { "cancelled" } else { "the copy did not come up within twice the recipe's time" });
         }
         let url = match &line {
             Some(Prepared { ok: true, url: Some(url), .. }) => url,
@@ -181,8 +182,16 @@ fn not_up(line: Option<&Prepared>, prep: &LongResult) -> String {
 }
 
 /// The `prepare` of the recipe check, on the checkout as it is.
-fn copy_check_command(b: &Sbx, fork: bool) -> String {
-    format!("cd {} && gespann verify prepare --recipe {} --pr 0 --head HEAD --base HEAD{}", b.repo, b.recipe, if fork { " --fork" } else { "" })
+fn copy_check_command(b: &Sbx, fork: bool, run: &str) -> String {
+    format!("cd {} && gespann verify prepare --recipe {} --pr 0 --head HEAD --base HEAD{} --run {run}", b.repo, b.recipe, if fork { " --fork" } else { "" })
+}
+
+/// The run id of a recipe check (12 hex characters, as `--run` takes them): the same for the same job and
+/// step after a takeover, so the wait knows the check's own result line.
+fn check_id(job_id: i64, pre: &str) -> String {
+    // FNV-1a: stable across builds, unlike the standard hasher.
+    let h = format!("{job_id}/{pre}").bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3));
+    format!("{:012x}", h & 0xffff_ffff_ffff)
 }
 
 /// An iOS app's copy: `env.url` names its bundle id on the booted simulator.

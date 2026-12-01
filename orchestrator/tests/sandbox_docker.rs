@@ -68,7 +68,7 @@ async fn round_trip(sb: &Docker, id: &str) -> anyhow::Result<()> {
 
     // A background command that finishes.
     let pid = sb.start(id, "echo out; echo err >&2; exit 5").await?;
-    let opts = |cancelled| WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::seconds(30), cancelled, on_tick: None, poll: Duration::from_millis(200) };
+    let opts = |cancelled| WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::seconds(30), cancelled, on_tick: None, poll: Duration::from_millis(200), done: None };
     let never = || false;
     let r = wait_long(sb, id, pid, opts(&never)).await?;
     assert_eq!(r, LongResult { exit_code: Some(5), tail: "out\n\nerr\n".into(), timed_out: false });

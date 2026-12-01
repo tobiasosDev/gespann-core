@@ -12,7 +12,7 @@ use anyhow::Result;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::db::{Db, Proc};
-use crate::sandbox::{wait_long, LongResult, Sandboxes, Tick, WaitOpts};
+use crate::sandbox::{wait_long, Done, LongResult, Sandboxes, Tick, WaitOpts};
 
 #[derive(Clone)]
 pub struct Journal {
@@ -29,6 +29,8 @@ pub struct Long<'a> {
     pub timeout: Duration,
     pub cancelled: &'a (dyn Fn() -> bool + Send + Sync),
     pub on_tick: Option<Tick<'a>>,
+    /// See `WaitOpts::done`.
+    pub done: Option<Done<'a>>,
 }
 
 impl Journal {
@@ -97,7 +99,7 @@ impl Journal {
             }
         };
         let deadline = deadline_of(&proc, opts.timeout);
-        let r = wait_long(sb, &proc.sandbox_id, proc.pid, WaitOpts { deadline, cancelled: opts.cancelled, on_tick: opts.on_tick, poll: self.poll.max(sb.min_poll()) }).await?;
+        let r = wait_long(sb, &proc.sandbox_id, proc.pid, WaitOpts { deadline, cancelled: opts.cancelled, on_tick: opts.on_tick, poll: self.poll.max(sb.min_poll()), done: opts.done }).await?;
         self.db.step_put(self.job_id, key, &serde_json::to_string(&r)?)?;
         Ok(r)
     }

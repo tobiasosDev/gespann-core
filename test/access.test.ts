@@ -97,8 +97,8 @@ test("a PR that changes the service's code runs against the real service; the ke
   assert.equal(readFileSync(join(c.work, "flags.md"), "utf8"), "flags with [key]\n", "the flag sheet the tester reads has no key");
   // A later process (a flag switch, finish) has no key file: there the key is gone, and the result says
   // that checks after the switch may have used the fake.
-  assert.match(switchFlag(c, r, "x", "on").output, /switch saw nothing/);
-  switchFlag(c, r, "x", "off");
+  assert.match((await switchFlag(c, r, "x", "on")).output, /switch saw nothing/);
+  await switchFlag(c, r, "x", "off");
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
   const f = await finish(c, r, 1000);
   assert.deepEqual(f.judged.access, [{ name: "MAC_PROVIDER_TOKEN", about: "Mac sandbox provider", real: true, why: "the PR changes orchestrator/src/sandbox/macos.rs; a feature-flag switch ran without the key, so checks after it may have used the fake" }]);

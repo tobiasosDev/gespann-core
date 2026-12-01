@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseRecipe } from "../src/verify/recipe.ts";
-import { contextOf, expand, finish, prepare, readEnvFile, switchFlag, type RunContext } from "../src/verify/run.ts";
-import { judge } from "../src/verify/verdict.ts";
+import { contextOf, expand, finish, prepare, readEnvFile, runCaptured, switchFlag, withSettled, type RunContext } from "../src/verify/run.ts";
+import { judge, mergeSettled } from "../src/verify/verdict.ts";
 import { DEFAULT_CHECKS, setupPrompt, suggestPrompt, testerPrompt } from "../src/verify/prompt.ts";
 
 function ctx(): RunContext {
@@ -34,6 +34,24 @@ alongside:
 cleanup:
   - { name: bye, run: 'echo cleanup >> "$GESPANN_WORK/order"' }
 `;
+
+test("a ready check that ignores SIGTERM cannot hang prepare", async () => {
+  const c = ctx();
+  const r = parseRecipe(RECIPE.replace(`ready: 'test -f "$GESPANN_WORK/svc.txt"'`, `ready: "trap '' TERM; while true; do sleep 0.05; done"`).replace("readyTimeout: 10", "readyTimeout: 1"));
+  const t = Date.now();
+  const p = await prepare(c, r);
+  assert.equal(p.ok, false);
+  assert.match(String(p.error), /not ready within 1 s/);
+  assert.ok(Date.now() - t < 10_000, `prepare took ${Date.now() - t} ms`);
+});
+
+test("a ready check that the timeout ends and that exits 0 on SIGTERM is not ready", async () => {
+  const c = ctx();
+  const r = parseRecipe(RECIPE.replace(`ready: 'test -f "$GESPANN_WORK/svc.txt"'`, `ready: "trap 'exit 0' TERM; while true; do sleep 0.05; done"`).replace("readyTimeout: 10", "readyTimeout: 1"));
+  const p = await prepare(c, r);
+  assert.equal(p.ok, false);
+  assert.match(String(p.error), /not ready within 1 s/);
+});
 
 test("prepare brings the copy up, passes values through GESPANN_ENV, finish tears down", async () => {
   const c = ctx();
@@ -69,9 +87,9 @@ test("the tester switches a flag with the recipe's command, in the run's environ
   assert.ok((await prepare(c, r)).ok);
   const again = contextOf(c.work);
   assert.deepEqual(again, c);
-  assert.equal(switchFlag(again, r, "new-cart", "off").ok, true);
+  assert.equal((await switchFlag(again, r, "new-cart", "off")).ok, true);
   assert.equal(readFileSync(join(c.work, "flag.txt"), "utf8"), `new-cart=off 4321 ${c.root}\n`);
-  assert.equal(switchFlag(again, parseRecipe(RECIPE), "new-cart", "on").ok, false, "no switch command in the recipe");
+  assert.equal((await switchFlag(again, parseRecipe(RECIPE), "new-cart", "on")).ok, false, "no switch command in the recipe");
   await finish(c, r, 10_000);
 });
 
@@ -271,4 +289,218 @@ test("a data script that fails, or lists no state, keeps the copy from coming up
   writeFileSync(join(dir4, "data.json"), JSON.stringify([{ what: "w", source: "s:1" }, { what: {}, source: false }]));
   const t = await prepare(typed, r, [], undefined, false, join(dir4, "data.sh"));
   assert.match(t.error ?? "", /must list every data state/, "what and source must be text, not anything that turns into one");
+});
+
+const PNG = Buffer.from("89504e470d0a1a0a0000000d", "hex");
+
+test("a second test of only the blocked checks keeps the first test's failure and its proof", async () => {
+  const c = ctx();
+  const r = parseRecipe(RECIPE);
+  assert.ok((await prepare(c, r)).ok);
+  // What the orchestrator settled from the first test (settle in orchestrator/src/verify.rs).
+  writeFileSync(
+    join(c.work, "settled.json"),
+    JSON.stringify({
+      summary: "the report breaks",
+      checks: [
+        { expect: "sign in", observed: "ok", result: "pass", proof: ["first-login.png"] },
+        { expect: "open the report", observed: "In the first test, before the copy was fixed: React error #185", result: "fail", proof: ["first-report.png"], focus: true },
+      ],
+      proof: ["first-login.png", "first-report.png"],
+    }),
+  );
+  for (const f of ["first-login.png", "first-report.png", "zotero.png"]) writeFileSync(join(c.out, f), PNG);
+  // The second tester ran only the check the copy blocked, and says PASS for it.
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "Zotero pairs.", checks: [{ expect: "pair Zotero", observed: "paired", result: "pass", proof: ["zotero.png"] }], proof: ["zotero.png"] }));
+  const f = await finish(c, r, 10_000);
+  assert.equal(f.outcome, "FAIL", "the first test's failure still fails the PR");
+  assert.deepEqual(f.judged.problems, []);
+  assert.deepEqual(
+    f.judged.verdict?.checks.map((x) => [x.expect, x.result]),
+    [["sign in", "pass"], ["open the report", "fail"], ["pair Zotero", "pass"]],
+  );
+  assert.deepEqual(f.judged.verdict?.proof, ["first-login.png", "first-report.png", "zotero.png"]);
+  assert.equal(f.judged.verdict?.summary, "the report breaks After the copy was fixed, the checks it had blocked were tested again: Zotero pairs.");
+});
+
+test("a second test that passes what the copy blocked passes the PR when the first test's checks passed", () => {
+  const settled = { summary: "", checks: [{ expect: "sign in", observed: "ok", result: "pass", proof: ["first-a.png"] }], goals: [{ issue: "#7", goal: "g", observed: "ok", result: "met", proof: ["first-a.png"] }], flags: [{ flag: "x", tested: true, how: "switch" }], proof: ["first-a.png"] };
+  const second = { verdict: "PASS", summary: "s", checks: [{ expect: "Sign  in", observed: "ok again", result: "pass" }, { expect: "pay", observed: "paid", result: "pass", proof: ["b.png"] }], goals: [{ issue: "#8", goal: "h", observed: "ok", result: "met" }], flags: [{ flag: "x", tested: false, why: "not reached" }], proof: ["b.png"] };
+  const m = mergeSettled(settled, second);
+  assert.equal(m.verdict, "PASS");
+  assert.deepEqual((m.checks as { expect: string }[]).map((x) => x.expect), ["sign in", "pay"], "a settled check run again with the same result counts once");
+  assert.deepEqual((m.goals as { issue: string }[]).map((g) => g.issue), ["#7", "#8"]);
+  assert.deepEqual(m.flags, [{ flag: "x", tested: true, how: "switch" }], "a flag only the first test tested stays tested");
+  // A second test may find a settled goal missed after all; a settled failure it can never undo.
+  const missed = mergeSettled(settled, { ...second, goals: [{ issue: "#7", goal: "g", observed: "gone", result: "missed" }] });
+  assert.equal(missed.verdict, "FAIL");
+  const failed = { ...settled, checks: [{ expect: "sign in", observed: "broken", result: "fail" }] };
+  const undo = mergeSettled(failed, { verdict: "PASS", summary: "", checks: [{ expect: "sign in", observed: "fine now", result: "pass" }], proof: [] });
+  assert.equal(undo.verdict, "FAIL");
+  assert.deepEqual((undo.checks as { result: string }[]).map((x) => x.result), ["fail", "pass"]);
+  // Something still blocked keeps the run BLOCKED.
+  assert.equal(mergeSettled(settled, { verdict: "BLOCKED", checks: [{ expect: "pay", observed: "no card", result: "blocked" }] }).verdict, "BLOCKED");
+  assert.equal(withSettled(ctx().work, null), null, "no verdict.json stays none");
+});
+
+test("a pass and a block on the same check merge alike in either order", () => {
+  const pass = { expect: "pay", observed: "paid on desktop", result: "pass" };
+  const block = { expect: "pay", observed: "no card", result: "blocked" };
+  const second = { verdict: "PASS", summary: "", checks: [{ expect: "pay", observed: "paid", result: "pass" }], proof: [] };
+  for (const checks of [[pass, block], [block, pass]]) {
+    const settled = { summary: "", checks, proof: [] };
+    const m = mergeSettled(settled, second);
+    assert.equal(m.verdict, "PASS", JSON.stringify(checks.map((c) => c.result)));
+    assert.equal((m.checks as unknown[]).length, 2);
+    assert.deepEqual(mergeSettled(settled, m).checks, m.checks, "merging the merged result again changes nothing");
+  }
+});
+
+test("two blocked checks of one key stay two when the merged result is merged again", () => {
+  const block = { expect: "pay", observed: "no card", result: "blocked" };
+  const settled = { summary: "", checks: [block, { ...block }], proof: [] };
+  const once = mergeSettled(settled, { verdict: "PASS", summary: "", checks: [{ expect: "pay", observed: "paid", result: "pass" }], proof: [] });
+  const twice = mergeSettled(settled, once);
+  assert.deepEqual((once.checks as Array<{ result: string }>).map((c) => c.result), ["pass", "blocked"]);
+  assert.deepEqual(twice.checks, once.checks);
+  assert.equal((twice.checks as unknown[]).length, 2);
+});
+
+test("a rerun that reads exactly like the settled pass answers the blocked check", () => {
+  const pass = { expect: "pay", observed: "ok", result: "pass" };
+  const block = { expect: "pay", observed: "no card", result: "blocked" };
+  const second = { verdict: "PASS", summary: "", checks: [{ ...pass }], proof: [] };
+  for (const checks of [[pass, block], [block, pass]]) {
+    const settled = { summary: "", checks, proof: [] };
+    const m = mergeSettled(settled, second);
+    assert.equal(m.verdict, "PASS", JSON.stringify(checks.map((c) => c.result)));
+    assert.equal((m.checks as unknown[]).length, 2);
+    assert.deepEqual(mergeSettled(settled, m).checks, m.checks, "merging the merged result again changes nothing");
+  }
+});
+
+test("a blocked check the second test left out stays blocked, so a SKIP never passes it", async () => {
+  // Astra's case: the first test passed A and was blocked on B; the second wrote SKIP without checks.
+  const c = ctx();
+  const r = parseRecipe(RECIPE);
+  assert.ok((await prepare(c, r)).ok);
+  writeFileSync(
+    join(c.work, "settled.json"),
+    JSON.stringify({
+      summary: "B needs mail",
+      checks: [
+        { expect: "A", observed: "ok", result: "pass", proof: ["first-a.png"] },
+        { expect: "B", observed: "no mail service", result: "blocked", fix: "fake the mail service" },
+      ],
+      proof: ["first-a.png"],
+    }),
+  );
+  writeFileSync(join(c.out, "first-a.png"), PNG);
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
+  const f = await finish(c, r, 10_000);
+  assert.equal(f.outcome, "BLOCKED");
+  assert.deepEqual(f.judged.problems, []);
+  assert.deepEqual(f.judged.verdict?.checks.map((x) => [x.expect, x.result]), [["A", "pass"], ["B", "blocked"]]);
+  assert.match(f.judged.verdict?.checks[1]?.observed ?? "", /^The second test did not test this again/);
+});
+
+test("the same text in two flag states stays two checks", () => {
+  const off = { expect: "[cart off] the cart opens", observed: "old", result: "pass", flag: "cart", state: "off", proof: ["first-off.png"] };
+  const settled = { summary: "", checks: [off, { expect: "[cart on] the cart opens", observed: "cannot switch", result: "blocked", flag: "cart", state: "on", fix: "flags.switch" }], flags: [{ flag: "cart", tested: true, how: "admin" }], proof: ["first-off.png"] };
+  // The second tester ran the off state again too: counted once; the on state takes its result.
+  const both = mergeSettled(settled, { verdict: "PASS", summary: "", checks: [{ ...off, proof: ["off2.png"] }, { expect: "[cart on] the cart opens", observed: "new", result: "pass", flag: "cart", state: "on", proof: ["on.png"] }], proof: ["on.png"] });
+  assert.deepEqual((both.checks as { state: string; result: string }[]).map((x) => [x.state, x.result]), [["off", "pass"], ["on", "pass"]]);
+  assert.equal(both.verdict, "PASS");
+  // Only the off state again: the on state stays blocked instead of collapsing into the off pass.
+  const offOnly = mergeSettled(settled, { verdict: "PASS", summary: "", checks: [{ ...off, proof: ["off2.png"] }], proof: [] });
+  assert.equal(offOnly.verdict, "BLOCKED");
+  assert.equal((offOnly.checks as unknown[]).length, 2);
+  // Merging the merged result again changes nothing.
+  assert.deepEqual(mergeSettled(settled, both), both);
+});
+
+test("a desktop pass never answers a check the copy blocked on the phone, in any order", () => {
+  const desktop = { expect: "[desktop] the cart opens", observed: "ok", result: "pass", proof: ["first-d.png"] };
+  const phone = { expect: "[phone-s] the cart opens", observed: "no touch", result: "blocked", fix: "f" };
+  for (const checks of [[desktop, phone], [phone, desktop]]) {
+    const settled = { summary: "", checks, proof: ["first-d.png"] };
+    const m = mergeSettled(settled, { verdict: "PASS", summary: "", checks: [{ expect: "[desktop]  The cart opens", observed: "ok", result: "pass", proof: ["d2.png"] }], proof: ["d2.png"] });
+    assert.equal(m.verdict, "BLOCKED");
+    assert.equal((m.checks as { expect: string; result: string }[]).find((c) => c.expect.startsWith("[phone-s]"))?.result, "blocked");
+    assert.equal((m.checks as unknown[]).length, 2);
+    assert.deepEqual(mergeSettled(settled, m), m);
+  }
+});
+
+test("a blocked target image is answered only by a comparison with it as a target", () => {
+  const settled = { summary: "", checks: [{ expect: "B", observed: "no data", result: "blocked", fix: "f" }], references: [{ image: "reference-1.png", target: true, why: "mockup", observed: "needs data", result: "blocked" }], proof: [] };
+  const checks = [{ expect: "B", observed: "ok", result: "pass", proof: ["b.png"] }];
+  const m = mergeSettled(settled, { verdict: "PASS", summary: "", checks, references: [{ image: "reference-1.png", target: false, why: "old screen", observed: "" }], proof: ["b.png"] });
+  assert.equal(m.verdict, "BLOCKED");
+  assert.equal((m.references as { target: boolean }[])[0]?.target, true);
+  const met = mergeSettled(settled, { verdict: "PASS", summary: "", checks, references: [{ image: "reference-1.png", target: true, why: "mockup", observed: "matches", result: "met" }], proof: ["b.png"] });
+  assert.equal(met.verdict, "PASS");
+});
+
+test("the second tester tests only what the copy blocked", () => {
+  const p = testerPrompt({
+    repo: "o/r", pr: 1, head: "h", base: "b", url: "http://x", out: "/o", work: "/w", criteria: "", recipe: parseRecipe(RECIPE), issues: ["#7", "#8"],
+    retest: { checks: [{ expect: "pair Zotero", observed: "no Zotero client", fix: "a Zotero test client" }], settled: [{ expect: "open the report", result: "fail" }], goals: ["#8"], references: [] },
+  });
+  assert.match(p, /This is the second test of this PR/);
+  assert.match(p, /- open the report \(fail\)/);
+  assert.match(p, /- pair Zotero\. Before: no Zotero client The copy lacked: a Zotero test client/);
+  assert.match(p, /judge only #8/);
+  assert.doesNotMatch(testerPrompt({ repo: "o/r", pr: 1, head: "h", base: "b", url: "http://x", out: "/o", work: "/w", criteria: "", recipe: parseRecipe(RECIPE) }), /second test/);
+});
+
+test("a step's captured output is cut to its end as it arrives and leaves no file behind", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-captured-"));
+  const r = await runCaptured("bash", ["-c", "head -c 5000 /dev/zero | tr '\\0' a; echo END; echo oops >&2"], { cwd: dir, env: process.env, timeout: 10_000, max: 100 });
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout.length, 100);
+  assert.ok(r.stdout.endsWith("aEND\n"), "the end is kept: it says why a step failed");
+  assert.equal(r.stderr, "oops\n");
+  // 200 MB of output: only the end is kept, in memory, and nothing reaches the disk.
+  const big = await runCaptured("bash", ["-c", "head -c 200000000 /dev/zero; echo LAST"], { cwd: dir, env: process.env, timeout: 60_000, max: 1000 });
+  assert.equal(big.status, 0);
+  assert.equal(big.stdout.length, 1000);
+  assert.ok(big.stdout.endsWith("\0LAST\n"));
+  assert.deepEqual(readdirSync(dir), [], "no capture file");
+});
+
+test("a step that ignores SIGTERM ends by SIGKILL soon after its timeout", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-stubborn-"));
+  const t0 = Date.now();
+  const r = await runCaptured("bash", ["-c", "trap '' TERM; echo stubborn; while true; do sleep 0.05; done"], { cwd: dir, env: process.env, timeout: 300, killGrace: 300 });
+  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+  assert.equal(r.signal, "SIGKILL");
+  assert.equal((r.error as NodeJS.ErrnoException | undefined)?.code, "ETIMEDOUT");
+  assert.match(r.stdout, /stubborn/);
+});
+
+test("a daemon a step leaves behind neither holds the step nor dies of its closed pipe", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-daemon-"));
+  const t0 = Date.now();
+  const r = await runCaptured("bash", ["-c", "(while true; do echo spam; sleep 0.01; done) & echo $!; echo started"], { cwd: dir, env: process.env, timeout: 30_000, max: 1000 });
+  const pid = Number(r.stdout.split("\n")[0]);
+  try {
+    assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+    assert.equal(r.status, 0);
+    assert.match(r.stdout, /started/);
+    await new Promise((d) => setTimeout(d, 500));
+    assert.doesNotThrow(() => process.kill(pid, 0), "the daemon still writes, into /dev/null");
+    assert.deepEqual(readdirSync(dir), [], "nothing it writes is kept");
+  } finally {
+    process.kill(pid, "SIGKILL");
+  }
+});
+
+test("prepare returns as soon as env.up has started a daemon that keeps running", async () => {
+  const c = ctx();
+  const r = parseRecipe(RECIPE.replace(`up: 'echo up >> "$GESPANN_WORK/order"'`, `up: 'sleep 30 & echo up >> "$GESPANN_WORK/order"'`));
+  const t0 = Date.now();
+  assert.ok((await prepare(c, r)).ok);
+  assert.ok(Date.now() - t0 < 10_000, `prepare took ${Date.now() - t0} ms`);
+  await finish(c, r, 1000);
 });

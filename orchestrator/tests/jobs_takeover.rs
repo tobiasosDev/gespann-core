@@ -40,10 +40,22 @@ struct State {
     exec_ids: Vec<String>,
     /// The first test is blocked by a gap in the copy, so the run repairs it.
     gap: bool,
+    /// With `gap`: the first test also passed one check and failed another.
+    mixed: bool,
     /// The provider fails to delete sandboxes.
     fail_remove: bool,
     /// The test puts a failed check down to the base branch; on the base it fails the same way (true) or passes (false).
     claim: Option<bool>,
+    /// The second test's tester runs until this is unset.
+    hold_second: bool,
+    /// What the first test's result is (`judged`), instead of the one `gap` and `mixed` give.
+    first: Option<serde_json::Value>,
+    /// What the second test's result is (`judged`), instead of a PASS.
+    second: Option<serde_json::Value>,
+    /// The database, to see what the job wrote while a command starts.
+    db: Option<Db>,
+    /// The bundle of each of the project's sandboxes when the repair agent started.
+    agent_bundles: Vec<i64>,
 }
 
 #[derive(Default)]
@@ -125,6 +137,11 @@ impl Sandboxes for FakeSandboxes {
     }
     async fn start(&self, _id: &str, command: &str) -> Result<u64> {
         Ok(self.state(|s| {
+            if command.contains("repair-prompt.txt") {
+                if let Some(db) = &s.db {
+                    s.agent_bundles = db.slots(1).unwrap().iter().map(|x| x.bundle).collect();
+                }
+            }
             s.next_pid += 1;
             s.starts.push((s.next_pid, command.into()));
             s.next_pid
@@ -136,7 +153,7 @@ impl Sandboxes for FakeSandboxes {
             let command = s.starts.iter().find(|(p, _)| *p == pid).map(|(_, c)| c.clone()).unwrap_or_default();
             Ok(if is_tester(&command) {
                 s.tester_polls += 1;
-                if s.tester_done {
+                if s.tester_done && !(s.hold_second && command.contains("cdef01234567")) {
                     exited("")
                 } else {
                     ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
@@ -157,6 +174,22 @@ impl Sandboxes for FakeSandboxes {
         Ok(())
     }
     async fn read_file(&self, _id: &str, path: &str) -> Result<Option<String>> {
+        let given = if path.ends_with("0123456789ab/work/result.json") { self.state(|s| s.first.clone()) } else if path.ends_with("cdef01234567/work/result.json") { self.state(|s| s.second.clone()) } else { None };
+        if let Some(judged) = given {
+            let outcome = judged["outcome"].clone();
+            return Ok(Some(serde_json::json!({ "judged": judged, "outcome": outcome }).to_string()));
+        }
+        if path.ends_with("0123456789ab/work/result.json") && self.state(|s| s.gap && s.mixed) {
+            let judged = serde_json::json!({
+                "verdict": {"verdict": "FAIL", "summary": "the cart breaks", "checks": [
+                    {"expect": "sign in", "observed": "ok", "result": "pass", "proof": ["login.png"]},
+                    {"expect": "the cart opens", "observed": "error 500", "result": "fail", "proof": ["cart.png"]},
+                    {"expect": "a mail is sent", "observed": "no mail service", "result": "blocked", "fix": "fake the mail service"}
+                ], "proof": ["login.png", "cart.png"]},
+                "outcome": "FAIL", "problems": []
+            });
+            return Ok(Some(serde_json::json!({ "judged": judged, "outcome": "FAIL" }).to_string()));
+        }
         if path.ends_with("0123456789ab/work/result.json") && self.state(|s| s.gap) {
             let judged = serde_json::json!({
                 "verdict": {"verdict": "BLOCKED", "summary": "no mail fake", "checks": [{"expect": "a mail is sent", "observed": "no mail service", "result": "blocked", "fix": "fake the mail service"}], "proof": []},
@@ -352,9 +385,11 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     assert_eq!(w.sb.executed(&format!("rm -f '{SB}/.gespann-screen'")), 1, "the screen size was reset once");
     assert_eq!(w.sb.executed("gespann verify prompt tester"), 1, "the prompt was written once");
     assert_eq!(w.sb.state(|s| s.recordings), 1, "one recording");
-    assert_eq!(w.sb.executed("gespann-replay"), 1, "the videos got the gespann intro and outro once");
-    let order = |needle: &str| w.sb.state(|s| s.execs.iter().position(|c| c.contains(needle))).unwrap_or_else(|| panic!("no {needle}"));
-    assert!(order("blackdetect") < order("gespann-replay"), "after the recording is finished, not before");
+    // One process makes every video, each encoded once with the intro and outro: a hosted sandbox ends a
+    // single command after 10 minutes.
+    assert_eq!(w.sb.started("gespann-replay"), 1, "the videos got the gespann intro and outro once");
+    assert_eq!(w.sb.started("blackdetect"), 1, "trimmed in the same process");
+    assert_eq!(w.sb.executed("gespann-replay") + w.sb.executed("blackdetect"), 0, "no second pass over the videos");
     let card = w.sb.state(|s| s.files.get(&format!("{dir}/work/replay-intro.png")).map(|f| f.starts_with(b"\x89PNG")));
     assert_eq!(card, Some(true), "the intro card was put in the sandbox");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
@@ -452,7 +487,8 @@ async fn a_fork_run_gets_a_fresh_sandbox_of_its_own_keeps_its_repair_local_and_d
     // The repair ran and stayed in the run's sandbox.
     assert_eq!(w.sb.started("repair-prompt.txt"), 1, "the copy was repaired: {log}");
     assert!(log.contains("the copy is fixed for this run only"), "{log}");
-    assert_eq!(w.sb.started("--pr 0 --head HEAD --base HEAD --fork"), 1, "the repair's recipe check hands out no key either");
+    // The fix is never kept for the project, so it is not checked on the base branch either.
+    assert_eq!(w.sb.started("--pr 0 --head HEAD --base HEAD"), 0, "no recipe check for a fix that is never kept");
     // Every Codex sign-in written into the fork run's sandbox lacked the refresh token.
     let codex: Vec<String> = w.sb.state(|s| s.files.iter().filter(|(k, _)| k.ends_with(".codex/auth.json")).map(|(_, v)| String::from_utf8_lossy(v).into_owned()).collect());
     assert!(codex.iter().all(|a| !a.contains(r#""refresh_token":"r0""#) && a.contains(r#""refresh_token":"""#)), "{codex:?}");
@@ -593,4 +629,114 @@ async fn a_check_put_down_to_main_that_passes_there_fails_the_run() {
     assert_eq!(c["observed"], "off by one Not confirmed on main at dddddddddddd without this PR: it passed there: the total is right");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(log.matches("verdict: FAIL, a failed check did not fail the same way on main at dddddddddddd").count(), 1, "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixed_recipe_is_kept_after_the_report() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.gap = true;
+        s.mixed = true;
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
+    assert_eq!(w.sb.started("repair-prompt.txt"), 1, "the copy was repaired: {log}");
+    assert!(w.sb.started("repair-prompt.txt") == w.sb.started("model_reasoning_effort=medium -o '/sb/1/gespann/repair-last.txt'"), "the repair thinks at medium effort");
+    assert!(log.contains("the second test runs the 1 blocked check again; the first test's other 2 stand"), "{log}");
+    // The second tester gets only the blocked check; the first test's pass and failure stand, with their proof.
+    let again = format!("{SB}/gespann/runs/cdef01234567");
+    let input = w.sb.state(|s| s.files.get(&format!("{again}/work/prompt.input.json")).map(|b| String::from_utf8_lossy(b).into_owned())).expect("the second prompt's input");
+    let input: serde_json::Value = serde_json::from_str(&input).unwrap();
+    assert_eq!(input["retest"]["checks"][0]["expect"], "a mail is sent");
+    assert_eq!(input["retest"]["settled"], serde_json::json!([{"expect": "sign in", "result": "pass"}, {"expect": "the cart opens", "result": "fail"}]));
+    let settled = w.sb.state(|s| s.files.get(&format!("{again}/work/settled.json")).map(|b| String::from_utf8_lossy(b).into_owned())).expect("settled.json");
+    let settled: serde_json::Value = serde_json::from_str(&settled).unwrap();
+    assert_eq!(settled["checks"][1]["result"], "fail", "the first test's failure is never dropped");
+    assert_eq!(settled["checks"][1]["proof"], serde_json::json!(["first-cart.png"]));
+    assert_eq!(w.sb.executed(&format!("'{SB}/gespann/runs/0123456789ab/out/cart.png' '{again}/out/first-cart.png'")), 1, "its screenshot came along");
+    // The fixed recipe is checked on the base branch after the second test, then kept.
+    let pos = |needle: &str| w.sb.state(|s| s.starts.iter().position(|(_, c)| c.contains(needle))).unwrap_or_else(|| panic!("no {needle}"));
+    assert!(pos("--pr 0 --head HEAD --base HEAD") > pos(&format!("--run cdef01234567 --dir {again} --wait")), "the recipe check waits for the second test's finish");
+    assert_eq!(w.sb.executed("-C /sb/1/gespann/project.repaired project"), 1, "the fix as the repair left it is saved for the project: {log}");
+    assert!(log.contains("is kept for the project"), "{log}");
+    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 2, "one version on from the one the repair started from");
+    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
+    // The second tester tested something else and never the blocked check: it stays blocked, the failure stands.
+    let (outcome, verdict) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("FAIL"));
+    let results: Vec<(&str, &str)> = verdict["verdict"]["checks"].as_array().unwrap().iter().map(|c| (c["expect"].as_str().unwrap(), c["result"].as_str().unwrap())).collect();
+    assert_eq!(results, [("sign in", "pass"), ("the cart opens", "fail"), ("a mail is sent", "blocked"), ("e", "pass")]);
+    // The published verdict.json is the one that counts.
+    let published = w.sb.state(|s| s.files.get(&format!("{again}/out/verdict.json")).map(|b| String::from_utf8_lossy(b).into_owned())).expect("verdict.json");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&published).unwrap(), verdict["verdict"]);
+}
+
+/// The run's outcome and judged verdict as the job stored them.
+fn result_of(w: &World) -> (Option<String>, serde_json::Value) {
+    let (outcome, verdict): (Option<String>, Option<String>) = w.ctx.db.with(|c| c.query_row("select outcome, verdict from runs where id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+    (outcome, serde_json::from_str(verdict.as_deref().unwrap_or("null")).unwrap())
+}
+
+/// A first test with a passed and a blocked check whose fix is kept; `second` is the second test's result.
+async fn repaired_world(second: Option<serde_json::Value>) -> World {
+    let w = world("run", None).await;
+    let db = w.ctx.db.clone();
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.gap = true;
+        s.mixed = true;
+        s.second = second;
+        s.db = Some(db);
+    });
+    w
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_test_that_skips_leaves_the_blocked_check_blocked_never_passed() {
+    // Astra's case: the first test passed one check and was blocked on another; the second wrote SKIP without checks.
+    let w = repaired_world(Some(serde_json::json!({"verdict": {"verdict": "SKIP", "summary": "nothing observable", "checks": [], "proof": []}, "outcome": "SKIP", "problems": []}))).await;
+    w.sb.state(|s| {
+        s.first = Some(serde_json::json!({
+            "verdict": {"verdict": "BLOCKED", "summary": "no mail fake", "checks": [
+                {"expect": "sign in", "observed": "ok", "result": "pass", "proof": ["login.png"]},
+                {"expect": "a mail is sent", "observed": "no mail service", "result": "blocked", "fix": "fake the mail service"}
+            ], "proof": ["login.png"]},
+            "outcome": "BLOCKED", "problems": []
+        }));
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("the second test runs the 1 blocked check again; the first test's other 1 stand"), "{log}");
+    let (outcome, verdict) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("BLOCKED"), "never PASS: {log}");
+    let results: Vec<(&str, &str)> = verdict["verdict"]["checks"].as_array().unwrap().iter().map(|c| (c["expect"].as_str().unwrap(), c["result"].as_str().unwrap())).collect();
+    assert_eq!(results, [("sign in", "pass"), ("a mail is sent", "blocked")]);
+    assert_eq!(verdict["verdict"]["proof"], serde_json::json!(["first-login.png"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_marks_its_sandbox_unsaved_first_holds_no_lock_while_testing_and_never_replaces_a_newer_recipe() {
+    let w = repaired_world(None).await;
+    w.sb.state(|s| s.hold_second = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let task = tokio::spawn(jobs::process(w.ctx.clone(), job));
+    let started_second = || w.sb.state(|s| s.starts.iter().any(|(_, c)| is_tester(c) && c.contains("cdef01234567")));
+    until("the second tester runs", 30, started_second).await;
+    assert_eq!(w.sb.state(|s| s.agent_bundles.clone()), [0], "the sandbox was marked unsaved before the agent changed it");
+    // While the second test runs, another run can repair the project, and saves a newer recipe.
+    let other = tokio::time::timeout(Duration::from_secs(2), w.ctx.locks.lock("repairing", 1)).await.expect("no lock is held across the second test");
+    w.ctx.db.update_project(1, &[("bundle", gespann_orchestrator::db::int(7))]).unwrap();
+    drop(other);
+    w.sb.state(|s| s.hold_second = false);
+    tokio::time::timeout(Duration::from_secs(60), task).await.expect("the job ends").unwrap();
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
+    assert!(log.contains("another run saved a newer recipe for the project meanwhile"), "{log}");
+    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 7, "the newer recipe stays the project's");
+    assert_eq!(w.sb.executed("-C /sb/1/gespann/project.repaired project"), 0, "nothing was packed over it");
+    assert_eq!(w.ctx.db.slots(1).unwrap().iter().map(|s| s.bundle).collect::<Vec<_>>(), [0], "this sandbox takes the newer recipe over in its next job");
 }
