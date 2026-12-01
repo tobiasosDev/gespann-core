@@ -4,12 +4,13 @@ import type { Me, ProjectRow, ReleaseDetail, RunDetail } from "./api.ts";
 import { EmailDialog } from "./components/EmailDialog.tsx";
 import { type Section, Sidebar } from "./components/Sidebar.tsx";
 import { LinkButton } from "./components/ui.tsx";
-import { usePath, useResource } from "./live.ts";
+import { usePath, useResource, useSearch } from "./live.ts";
 import { landing, Lockup, projectsBusy } from "./nav.tsx";
 import { NewProject } from "./pages/NewProject.tsx";
 import { Project } from "./pages/Project.tsx";
 import { Projects } from "./pages/Projects.tsx";
 import { Release, Releases } from "./pages/Releases.tsx";
+import { Report } from "./pages/Report.tsx";
 import { Run } from "./pages/Run.tsx";
 import { SettingsPage } from "./pages/Settings.tsx";
 import "./index.css";
@@ -72,6 +73,7 @@ function SignIn({ me }: { me: Me }) {
 
 function Signed({ me, path }: { me: Me; path: string }) {
   const [askEmail, setAskEmail] = useState(!!me.askEmail);
+  const search = useSearch();
   const { data, error, reload } = useResource<{ projects: ProjectRow[] }>("/projects", projectsBusy);
   const projects = data?.projects ?? null;
   // The run page and the sidebar share this request; the sidebar only needs the run's project.
@@ -98,6 +100,10 @@ function Signed({ me, path }: { me: Me; path: string }) {
     const id = Number(m[1]);
     section = { kind: "project", id, tab: "releases" };
     page = <Releases key={id} id={id} />;
+  } else if ((m = path.match(/^\/projects\/(\d+)\/report$/))) {
+    const id = Number(m[1]);
+    section = { kind: "project", id, tab: "report" };
+    page = <Report key={id} id={id} week={new URLSearchParams(search).get("week")} />;
   } else if ((m = path.match(/^\/releases\/(\d+)$/))) {
     section = releaseProject ? { kind: "project", id: releaseProject, tab: "releases" } : { kind: "projects" };
     page = <Release key={m[1]} id={Number(m[1])} />;

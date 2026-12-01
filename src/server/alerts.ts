@@ -9,15 +9,17 @@ import type { Mail, Mailer } from "./mail.ts";
  * a job of that group ended otherwise and the trouble came back.
  */
 
-export type AlertCategory = "error" | "setup" | "fail" | "blocked";
+export type AlertCategory = "error" | "setup" | "fail" | "blocked" | "weekly";
+/** The kinds that count a streak of ended jobs; the weekly report has none. */
+type StreakCategory = Exclude<AlertCategory, "weekly">;
 
 export interface AlertKind {
   id: AlertCategory;
   /** In Settings, next to the switch. */
   label: string;
   description: string;
-  /** Kinds of the same group break each other's streaks: a FAIL ends a streak of runs that could not test. */
-  group: "run" | "setup";
+  /** Kinds of the same group break each other's streaks: a FAIL ends a streak of runs that could not test. `report`: no streak, a mail per week (report.ts). */
+  group: "run" | "setup" | "report";
   on: boolean;
   after: number;
 }
@@ -27,6 +29,7 @@ export const ALERT_KINDS: readonly AlertKind[] = [
   { id: "setup", label: "The copy of your app could not be built", description: "A project's setup failed, so its PRs cannot be tested until it is fixed.", group: "setup", on: true, after: 1 },
   { id: "fail", label: "A PR failed its test", description: "The tester found a problem. The PR's check and comment on GitHub say the same.", group: "run", on: false, after: 1 },
   { id: "blocked", label: "A test was blocked", description: "The tester could not check everything, usually because the copy lacks a service or data.", group: "run", on: false, after: 3 },
+  { id: "weekly", label: "Weekly report", description: "Every Monday, per project that ran tests last week: PRs tested, verdicts, and why tests failed or were blocked.", group: "report", on: true, after: 1 },
 ];
 
 export const ALERT_MAX_AFTER = 20;
@@ -41,7 +44,7 @@ export function alertRules(db: Db, userId: number): { id: AlertCategory; on: boo
 }
 
 /** What an ended job says: a kind of trouble, or that its group went fine; null when it says nothing (cancelled, skipped, conflict). */
-export function classify(job: Pick<Job, "kind" | "status">, run: Pick<Run, "status" | "outcome" | "conflict"> | null): { hit: AlertCategory | null; group: AlertKind["group"] } | null {
+export function classify(job: Pick<Job, "kind" | "status">, run: Pick<Run, "status" | "outcome" | "conflict"> | null): { hit: StreakCategory | null; group: AlertKind["group"] } | null {
   if (job.status === "cancelled") return null;
   if (job.kind === "setup") return { hit: job.status === "failed" ? "setup" : null, group: "setup" };
   if (job.kind !== "run" || !run) return null;
@@ -101,7 +104,7 @@ function summaryOf(run: Run | null): string {
   }
 }
 
-export function alertMail(baseUrl: string, category: AlertCategory, count: number, p: Project, job: Job, run: Run | null, owner: User): Mail {
+export function alertMail(baseUrl: string, category: StreakCategory, count: number, p: Project, job: Job, run: Run | null, owner: User): Mail {
   const repo = p.repo;
   const times = count > 1 ? ` ${count} times in a row` : "";
   const ref = run ? `PR #${run.pr}` : "a PR";

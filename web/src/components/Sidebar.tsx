@@ -1,4 +1,4 @@
-import { BookOpen, Check, ChevronRight, FolderGit2, History, Link2, LogOut, Megaphone, Menu, Plus, Settings, Wrench, X } from "lucide-react";
+import { BookOpen, ChartColumn, Check, ChevronRight, FolderGit2, History, Link2, LogOut, Megaphone, Menu, Plus, Settings, Wrench, X } from "lucide-react";
 import { Fragment, useState, type ReactNode } from "react";
 import { api, type Me, type ProjectRow } from "../api.ts";
 import { usePath } from "../live.ts";
@@ -68,7 +68,7 @@ function SetupMark({ p }: { p: Pick<ProjectRow, "active" | "setup"> }) {
   return <StatusDot tone={tone === "ok" ? "warn" : tone} label="needs attention" />;
 }
 
-export type Section = { kind: "projects" } | { kind: "new" } | { kind: "settings" } | { kind: "project"; id: number; tab: "runs" | "setup" | "releases" | null };
+export type Section = { kind: "projects" } | { kind: "new" } | { kind: "settings" } | { kind: "project"; id: number; tab: "runs" | "setup" | "releases" | "report" | null };
 
 export function Sidebar({ me, section, projects }: { me: Me; section: Section; projects: ProjectRow[] | null }) {
   const current = section.kind === "project" ? section.id : null;
@@ -137,6 +137,9 @@ export function Sidebar({ me, section, projects }: { me: Me; section: Section; p
                     </Item>
                     <Item indent to={`/projects/${p.id}/setup`} active={tab === "setup"} icon={<Wrench className="size-3.5" />} trailing={<SetupMark p={p} />}>
                       Setup
+                    </Item>
+                    <Item indent to={`/projects/${p.id}/report`} active={tab === "report"} icon={<ChartColumn className="size-3.5" />}>
+                      Weekly report
                     </Item>
                     <Item indent to={`/projects/${p.id}/releases`} active={tab === "releases"} icon={<Megaphone className="size-3.5" />}>
                       Release notes
@@ -239,6 +242,9 @@ function Rail({ me, section, projects }: { me: Me; section: Section; projects: P
                   </Link>
                   <Link to={`/projects/${p.id}/setup`} className={railClass(tab === "setup")} title="Setup" aria-label="Setup" aria-current={tab === "setup" ? "page" : undefined}>
                     <Wrench className="size-4" />
+                  </Link>
+                  <Link to={`/projects/${p.id}/report`} className={railClass(tab === "report")} title="Weekly report" aria-label="Weekly report" aria-current={tab === "report" ? "page" : undefined}>
+                    <ChartColumn className="size-4" />
                   </Link>
                   <Link to={`/projects/${p.id}/releases`} className={railClass(tab === "releases")} title="Release notes" aria-label="Release notes" aria-current={tab === "releases" ? "page" : undefined}>
                     <Megaphone className="size-4" />

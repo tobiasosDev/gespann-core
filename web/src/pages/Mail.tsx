@@ -19,22 +19,24 @@ function KindRow({ k, max, busy, save }: { k: MailKind; max: number; busy: boole
           <span className="block text-small text-muted-foreground">{k.description}</span>
         </span>
       </label>
-      <form
-        className="flex items-center gap-2 pl-6.5 text-body sm:pl-0"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (valid) save({ ...k, after: n });
-        }}
-      >
-        <span className="text-muted-foreground">after</span>
-        <Input className="w-16 text-center tabular-nums" type="number" min={1} max={max} value={after} disabled={busy || !k.on} onChange={(e) => setAfter(e.target.value)} aria-label={`${k.label}: mail after how many in a row`} />
-        <span className="text-muted-foreground">in a row</span>
-        {valid && n !== k.after && (
-          <Button size="sm" type="submit" disabled={busy}>
-            Save
-          </Button>
-        )}
-      </form>
+      {k.streak && (
+        <form
+          className="flex items-center gap-2 pl-6.5 text-body sm:pl-0"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (valid) save({ ...k, after: n });
+          }}
+        >
+          <span className="text-muted-foreground">after</span>
+          <Input className="w-16 text-center tabular-nums" type="number" min={1} max={max} value={after} disabled={busy || !k.on} onChange={(e) => setAfter(e.target.value)} aria-label={`${k.label}: mail after how many in a row`} />
+          <span className="text-muted-foreground">in a row</span>
+          {valid && n !== k.after && (
+            <Button size="sm" type="submit" disabled={busy}>
+              Save
+            </Button>
+          )}
+        </form>
+      )}
     </div>
   );
 }
@@ -67,7 +69,7 @@ export function MailSection() {
   return (
     <SettingsPane
       title="Mail"
-      lead="gespann mails you when your projects' tests keep going wrong. One mail per streak: the next comes only after a test went otherwise and the trouble came back."
+      lead="gespann mails you when your projects' tests keep going wrong, and once a week what it did. One mail per streak: the next comes only after a test went otherwise and the trouble came back."
       action={!data.sends ? <Badge tone="warn">off on this instance</Badge> : undefined}
     >
       {!data.sends && <p className="text-body text-muted-foreground">This instance has no mail server (SMTP_URL), so it sends nothing. Mails go to its log instead.</p>}

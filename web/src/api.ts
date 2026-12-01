@@ -18,8 +18,30 @@ export interface MailKind {
   label: string;
   description: string;
   defaultAfter: number;
+  /** False for a mail without a streak (the weekly report): no "after … in a row". */
+  streak: boolean;
   on: boolean;
   after: number;
+}
+
+export type Cause = "real_bug" | "environment_gap" | "false_alarm" | "other" | "unclear";
+
+/** A project's weekly report (src/server/report.ts). */
+export interface WeeklyReport {
+  project: { id: number; repo: string };
+  week: string;
+  end: string;
+  partial: boolean;
+  runs: number;
+  prs: number;
+  verdicts: Record<Outcome, number> & { total: number };
+  errors: number;
+  conflicts: number;
+  causes: Record<Cause, number>;
+  healed: { tried: number; fixed: number; data: number; after: Record<Outcome | "error", number> };
+  merged: number;
+  acceptance: null;
+  items: { run: number; pr: number; title: string | null; head: string; outcome: "FAIL" | "BLOCKED"; cause: Cause; evidence: string; by?: number }[];
 }
 
 export interface MailSettings {
