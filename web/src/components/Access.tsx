@@ -12,7 +12,7 @@ export function AccessCard({ projectId, entries, own, focus, onChange }: { proje
     <Card id="access" className="mb-6 scroll-mt-6">
       <CardHeader
         title="Outside services"
-        description="The copy fakes every service it cannot reach, so PRs are tested without real accounts. Store a key to test the real service on PRs that change its code; every other PR keeps the fake."
+        description="The copy fakes every service it cannot reach, so PRs are tested without real accounts. Store a key to test the real service on PRs that change its code; every other PR keeps the fake. A service behind the recording proxy replays recorded answers instead; its row says when its key is used."
       />
       {entries.length === 0 ? (
         <Empty>None yet. When a test needs an outside service, gespann builds a fake for it and lists it here.</Empty>
@@ -21,6 +21,14 @@ export function AccessCard({ projectId, entries, own, focus, onChange }: { proje
       )}
     </Card>
   );
+}
+
+/** What a service behind the recording proxy does on which PR (docs/access.md). */
+function proxyText(entry: AccessEntry): string {
+  const paths = entry.paths.join(", ");
+  if (!entry.key) return ` · every PR replays recorded answers; a call without one blocks the check. With a key, PRs that change ${paths} call the real service.`;
+  if (entry.proxy?.live === "never") return ` · real for PRs that change ${paths}; all others replay recorded answers only.`;
+  return ` · real for PRs that change ${paths}. All others replay recorded answers, and a call without one goes to the real service, up to ${entry.proxy?.budget ?? 0} per run.`;
 }
 
 function AccessRow({ projectId, entry, own, focused, onChange }: { projectId: number; entry: AccessEntry; own: boolean; focused: boolean; onChange: () => Promise<void> }) {
@@ -64,7 +72,9 @@ function AccessRow({ projectId, entry, own, focused, onChange }: { projectId: nu
           <p className="mt-1 text-body text-muted-foreground">
             <Mono>{entry.name}</Mono>
             {entry.listed
-              ? entry.key
+              ? entry.proxy
+                ? proxyText(entry)
+                : entry.key
                 ? ` · real for PRs that change ${entry.paths.join(", ")}; fake for all others.`
                 : ` · every PR runs against the fake. With a key, PRs that change ${entry.paths.join(", ")} test the real service.`
               : " · the recipe no longer lists this service, so no run uses the key."}

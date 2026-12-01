@@ -138,12 +138,12 @@ Every command runs with `sh -c` in the repo root. These variables are set:
 | `services[]` | | `{name, run, ready?, readyTimeout?}`: background processes for the whole run. `ready` is polled every second until it exits 0 (default 60 s). |
 | `flags` | | `{run, admin?, switch?}`: `run` prints the flag state the tester judges against; `admin` is the page where it switches a flag; `switch` is a command that switches one flag on the running copy, with `GESPANN_FLAG` (the key) and `GESPANN_FLAG_STATE` (`on` or `off`), and exits 0 once the copy runs in that state. See [Feature flags](#feature-flags). |
 | `env` | yes | `{up, down, url}`: `url` is where the tester finds the copy, `http(s)://…`, or for an iOS app in a macOS sandbox `ios-simulator://<bundle id>` (the app on the booted simulator) |
-| `replay.misses` | | directory where your replay layer writes one file per request it had no recording for. A replay miss is never a failed check. |
+| `replay.misses` | | directory where your own replay layer writes one file per request it had no recording for. A replay miss is never a failed check. gespann's own proxy (`access[].proxy`) needs no such entry. |
 | `alongside[]` | | `{name, run, output?, required?}`: scripted checks beside the tester. `output` is a file in `GESPANN_WORK` the tester reads. With `required` (default true) a non-zero exit fails the run. |
 | `login` | | `{user, password, path?, note?}`: an account that exists only on the copy. Never a real credential. |
 | `seeds[]` | | `{name, run, about}`: data states the tester may load |
 | `prompt` | | repo-relative file appended to the generic tester prompt: domain knowledge, fixtures, what to ignore |
-| `access[]` | | `{name, about, paths}`: an outside service the copy fakes. `name` is the environment variable that carries the key (upper case, not `GESPANN_…`), `about` names the service, `paths` are the globs of the code that talks to it. The scripts use the real service when the variable is set; gespann sets it only when the project stored a key and the PR changes a file in `paths`. See [access.md](access.md). |
+| `access[]` | | `{name, about, paths}`: an outside service the copy fakes. `name` is the environment variable that carries the key (upper case, not `GESPANN_…`), `about` names the service, `paths` are the globs of the code that talks to it. The scripts use the real service when the variable is set; gespann sets it only when the project stored a key and the PR changes a file in `paths`. With `proxy` (a preset such as `anthropic`, or `{upstream, url, auth, recordings?, budget?, live?, ignore?}`), gespann's recording proxy stands in for an HTTP API: recorded answers first, the real one with the key for a call without one. See [access.md](access.md). |
 | `cleanup[]` | | `{name, run}`, always run |
 
 Unknown fields are errors, so a typo never drops a setting silently.

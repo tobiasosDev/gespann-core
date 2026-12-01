@@ -212,4 +212,7 @@ test("API: the owner stores a key sealed, the project shows only its end, and re
   assert.equal((await post(`/projects/${p}/access/MAC_PROVIDER_TOKEN/remove`, {}, "m")).status, 403);
   assert.equal((await post(`/projects/${p}/access/MAC_PROVIDER_TOKEN/remove`, {})).status, 200);
   assert.deepEqual((await detail()).access, []);
+  // A service behind the recording proxy: the page says when its key reaches the real service.
+  db.updateProject(p, { recipe: recipe(`${ACCESS}    proxy: { preset: anthropic, budget: 7 }\n`) });
+  assert.deepEqual(((await detail()).access[0] as { proxy: unknown }).proxy, { live: "miss", budget: 7 });
 });

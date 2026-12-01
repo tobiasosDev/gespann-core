@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingHttpHeaders } from "node:http";
+import { connect, type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { accessLines } from "../src/server/comment.ts";
+import { setupPrompt } from "../src/verify/prompt.ts";
+import { callKey, PLACEHOLDER, startProxy, type ProxyConfig } from "../src/verify/proxy.ts";
+import { parseRecipe, RecipeError } from "../src/verify/recipe.ts";
+import { finish, prepare, type RunContext } from "../src/verify/run.ts";
+
+const KEY = "sk-test-proxy-key-0123456789";
+
+/** A stand-in for the provider: answers every call with what it got, and counts the calls. */
+async function provider() {
+  const calls: { path: string; headers: IncomingHttpHeaders; body: string }[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      calls.push({ path: req.url ?? "", headers: req.headers, body });
+      res.writeHead(200, { "content-type": "application/json", "set-cookie": "s=1" });
+      res.end(JSON.stringify({ answer: `call ${calls.length}`, path: req.url }));
+    });
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return { url, calls, close: () => new Promise<void>((ok) => server.close(() => ok())) };
+}
+
+/**
+ * The provider in a process of its own: prepare runs the recipe's commands synchronously, so a provider
+ * inside the test process could not answer them. Calls land in `calls.jsonl`.
+ */
+async function providerProcess() {
+  const d = dir();
+  const log = join(d, "calls.jsonl");
+  const script = `
+    const http = require("node:http"); const fs = require("node:fs");
+    let n = 0;
+    const s = http.createServer((req, res) => { const c = []; req.on("data", (x) => c.push(x)); req.on("end", () => {
+      n++; fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ path: req.url, headers: req.headers }) + "\\n");
+      res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ answer: "call " + n, path: req.url }));
+    }); });
+    s.listen(0, "127.0.0.1", () => process.stdout.write(s.address().port + "\\n"));`;
+  const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "inherit"] });
+  const port = await new Promise<string>((ok) => child.stdout.once("data", (b: Buffer) => ok(b.toString().trim())));
+  const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { path: string; headers: IncomingHttpHeaders }) : []);
+  return { url: `http://127.0.0.1:${port}`, calls, close: async () => void child.kill() };
+}
+
+const dir = () => realpathSync(mkdtempSync(join(tmpdir(), "gespann-proxy-")));
+
+function config(upstream: string, d: string, over: Partial<ProxyConfig> = {}): ProxyConfig {
+  return { name: "Anthropic", upstream, auth: "x-api-key", live: "miss", budget: 10, ignore: [], read: [join(d, "rec")], write: join(d, "rec"), misses: join(d, "misses"), stats: join(d, "stats.json"), ...over };
+}
+
+const post = (url: string, body: unknown, headers: Record<string, string> = {}) => fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-api-key": PLACEHOLDER, ...headers }, body: JSON.stringify(body) });
+
+test("recipe: a proxy is a preset or a mapping, checked like every other field", () => {
+  const base = (access: string) => `version: 1\ntrigger: { paths: ["**"] }\nenv: { up: "true", down: "true", url: "http://127.0.0.1:1/" }\naccess:\n${access}`;
+  const r = parseRecipe(base(`  - { name: ANTHROPIC_API_KEY, about: Anthropic, paths: ["lib/ai/**"], proxy: anthropic }\n`));
+  assert.deepEqual(r.access[0]?.proxy, { upstream: "https://api.anthropic.com", url: "ANTHROPIC_BASE_URL", auth: "x-api-key", live: "miss", budget: 50, ignore: [] });
+  const m = parseRecipe(base(`  - name: OPENAI_API_KEY\n    about: OpenAI\n    paths: ["lib/**"]\n    proxy: { preset: openai, url: AI_URL, recordings: .gespann/recordings/openai, budget: 5, live: never, ignore: [user] }\n`));
+  assert.deepEqual(m.access[0]?.proxy, { upstream: "https://api.openai.com/v1", url: "AI_URL", auth: "bearer", recordings: ".gespann/recordings/openai", live: "never", budget: 5, ignore: ["user"] });
+  const problems = (access: string) => {
+    try {
+      parseRecipe(base(access));
+      return "";
+    } catch (err) {
+      return (err as RecipeError).problems.join("\n");
+    }
+  };
+  assert.match(problems("  - { name: X_KEY, about: X, paths: [a], proxy: nope }\n"), /unknown preset "nope"; known: anthropic/);
+  assert.match(problems("  - { name: X_KEY, about: X, paths: [a], proxy: { url: X_URL, auth: bearer } }\n"), /proxy\.upstream: required/);
+  assert.match(problems("  - { name: X_KEY, about: X, paths: [a], proxy: { upstream: api.x.test, url: X_URL, auth: bearer } }\n"), /proxy\.upstream: an http\(s\):\/\/ address/);
+  assert.match(problems("  - { name: X_KEY, about: X, paths: [a], proxy: { preset: openai, live: always } }\n"), /proxy\.live: miss or never/);
+  assert.match(problems("  - { name: X_KEY, about: X, paths: [a], proxy: { preset: openai, recordings: /tmp/x } }\n"), /recordings: a repo-relative directory/);
+  assert.match(problems("  - { name: X_KEY, about: X, paths: [a], proxy: anthropic }\n  - { name: Y_KEY, about: Y, paths: [b], proxy: anthropic }\n"), /proxy url "ANTHROPIC_BASE_URL" is used by two services/);
+  assert.match(problems("  - { name: X_KEY, about: X, paths: [a], proxy: }\n"), /proxy: empty/);
+  assert.match(problems("  - { name: X_KEY, about: X, paths: [a], proxy: { preset: openai, url: X_KEY } }\n"), /proxy url "X_KEY" is also the name of a key/);
+});
+
+test("a call without a recording goes to the provider with the key, is recorded without it, and replays next time", async () => {
+  const p = await provider();
+  const d = dir();
+  try {
+    const first = await startProxy(config(p.url, d), KEY);
+    const res = await post(`${first.url}/v1/messages`, { model: "m", messages: ["hi"] }, { authorization: "Bearer from-the-app" });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { answer: "call 1", path: "/v1/messages" });
+    assert.equal(res.headers.get("set-cookie"), null);
+    assert.equal(p.calls.length, 1);
+    assert.equal(p.calls[0]?.headers["x-api-key"], KEY, "the proxy puts the key in");
+    assert.equal(p.calls[0]?.headers.authorization, undefined, "the app's own credentials never reach the provider");
+    await first.close();
+    const files = readdirSync(join(d, "rec"));
+    assert.equal(files.length, 1);
+    assert.equal(readFileSync(join(d, "rec", files[0] as string), "utf8").includes(KEY), false, "no recording holds the key");
+    assert.deepEqual(first.stats, { replayed: 0, live: 1, missed: 0, overBudget: 0 });
+
+    // Another run, without a key: the same call (keys in another order) replays, the provider sees nothing.
+    const second = await startProxy(config(p.url, d, { live: "none" }), "");
+    const again = await post(`${second.url}/v1/messages`, { messages: ["hi"], model: "m" });
+    assert.deepEqual(await again.json(), { answer: "call 1", path: "/v1/messages" });
+    assert.equal(p.calls.length, 1);
+    // A new call misses: 400, so no SDK retries it, and its request is left for the tester.
+    const miss = await post(`${second.url}/v1/messages`, { model: "m", messages: ["other"] });
+    assert.equal(miss.status, 400);
+    assert.equal(((await miss.json()) as { error: { type: string } }).error.type, "gespann_replay_miss");
+    assert.equal(readdirSync(join(d, "misses")).length, 1);
+    assert.deepEqual(second.stats, { replayed: 1, live: 0, missed: 1, overBudget: 0 });
+    assert.deepEqual(JSON.parse(readFileSync(join(d, "stats.json"), "utf8")), second.stats);
+    await second.close();
+  } finally {
+    await p.close();
+  }
+});
+
+test("a request for another host never gets the key", async () => {
+  const p = await provider();
+  const d = dir();
+  try {
+    const proxy = await startProxy(config(p.url, d), KEY);
+    const port = new URL(proxy.url).port;
+    for (const target of [`http://127.0.0.1:${new URL(p.url).port}/v1/messages`, "@example.com/v1/messages"]) {
+      const head = await new Promise<string>((ok) => {
+        const s = connect(Number(port), "127.0.0.1", () => s.end(`POST ${target} HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`));
+        let got = "";
+        s.on("data", (b: Buffer) => (got += b.toString()));
+        s.on("close", () => ok(got));
+      });
+      assert.match(head, /^HTTP\/1\.1 400/, target);
+    }
+    assert.equal(p.calls.length, 0);
+    await proxy.close();
+  } finally {
+    await p.close();
+  }
+});
+
+test("the budget caps real calls; ignored fields and the base path behave like the provider's", async () => {
+  const p = await provider();
+  const d = dir();
+  try {
+    const proxy = await startProxy(config(`${p.url}/api/v1`, d, { auth: "bearer", budget: 1, ignore: ["metadata.user_id"] }), KEY);
+    assert.ok(proxy.url.endsWith("/api/v1"), "the app's base address keeps the provider's path");
+    await (await post(`${proxy.url}/chat`, { q: 1, metadata: { user_id: "a" } })).text();
+    assert.equal(p.calls[0]?.path, "/api/v1/chat");
+    assert.equal(p.calls[0]?.headers.authorization, `Bearer ${KEY}`);
+    const same = await post(`${proxy.url}/chat`, { q: 1, metadata: { user_id: "b" } });
+    assert.equal(same.status, 200, "a call that differs only in an ignored field replays");
+    const over = await post(`${proxy.url}/chat`, { q: 2 });
+    assert.equal(((await over.json()) as { error: { type: string } }).error.type, "gespann_budget");
+    assert.deepEqual(proxy.stats, { replayed: 1, live: 1, missed: 1, overBudget: 1 });
+    await proxy.close();
+  } finally {
+    await p.close();
+  }
+  assert.equal(callKey("POST", "/x", Buffer.from('{"a":1,"b":2}')), callKey("post", "/x", Buffer.from('{"b":2,"a":1}')));
+  assert.notEqual(callKey("POST", "/x", Buffer.from("{}")), callKey("POST", "/y", Buffer.from("{}")));
+});
+
+const git = (d: string, ...args: string[]) => {
+  const r = spawnSync("git", ["-C", d, "-c", "user.email=t@example.test", "-c", "user.name=t", ...args], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+};
+
+function repo(file: string): RunContext {
+  const d = dir();
+  git(d, "init", "-q", "-b", "main");
+  writeFileSync(join(d, "README.md"), "base\n");
+  git(d, "add", "-A");
+  git(d, "commit", "-qm", "base");
+  const base = git(d, "rev-parse", "HEAD");
+  mkdirSync(join(d, file, ".."), { recursive: true });
+  writeFileSync(join(d, file), "change\n");
+  git(d, "add", "-A");
+  git(d, "commit", "-qm", "pr");
+  return { root: d, recipeFile: join(d, "verify.yml"), pr: "7", head: git(d, "rev-parse", "HEAD"), base, run: "0123456789ab", work: join(d, "run", "work"), out: join(d, "run", "out") };
+}
+
+const recipe = (upstream: string) => `
+version: 1
+trigger: { paths: ["**"] }
+env:
+  up: |
+    echo "$AI_URL $AI_KEY" > "$GESPANN_WORK/seen"
+    curl -s -X POST -H "x-api-key: $AI_KEY" -d '{"q":1}' "$AI_URL/v1/ask" > "$GESPANN_WORK/answer"
+  down: "true"
+  url: http://127.0.0.1:4321/
+access:
+  - name: AI_KEY
+    about: AI provider
+    paths: ["lib/ai/**"]
+    proxy: { upstream: "${upstream}", url: AI_URL, auth: x-api-key, budget: 3 }
+`;
+
+test("prepare: the app gets the proxy's address and a placeholder, never the key; the result counts the calls", async () => {
+  const p = await providerProcess();
+  try {
+    const c = repo("web/page.tsx");
+    const r = parseRecipe(recipe(p.url));
+    const keys = join(c.root, "keys.json");
+    writeFileSync(keys, JSON.stringify({ AI_KEY: KEY }));
+    const prepared = await prepare(c, r, [], keys);
+    assert.ok(prepared.ok, prepared.error);
+    const [url, shown] = readFileSync(join(c.work, "seen"), "utf8").trim().split(" ");
+    assert.match(url as string, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.equal(shown, PLACEHOLDER);
+    assert.deepEqual(JSON.parse(readFileSync(join(c.work, "answer"), "utf8")), { answer: "call 1", path: "/v1/ask" });
+    assert.equal(p.calls()[0]?.headers["x-api-key"], KEY);
+    for (const f of ["env", "state.json", "context.json", "access.json", "run.log", "proxy-AI_KEY.config.json"]) assert.equal(readFileSync(join(c.work, f), "utf8").includes(KEY), false, f);
+    assert.ok(existsSync(join(c.out, "recordings", "AI_KEY")), "the run keeps what it recorded");
+    writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
+    const f = await finish(c, r, 1000);
+    assert.deepEqual(f.judged.access, [{ name: "AI_KEY", about: "AI provider", real: true, recorded: true, why: "recorded answers first; a call without one may go to the real service (up to 3) · 0 replayed, 1 real, 0 without an answer" }]);
+  } finally {
+    await p.close();
+  }
+});
+
+test("prepare: a PR from a fork gets recordings only, whatever key is stored", async () => {
+  const p = await providerProcess();
+  try {
+    const c = repo("lib/ai/client.ts");
+    const r = parseRecipe(recipe(p.url));
+    const keys = join(c.root, "keys.json");
+    writeFileSync(keys, JSON.stringify({ AI_KEY: KEY }));
+    assert.ok((await prepare(c, r, [], keys, true)).ok);
+    assert.equal(p.calls().length, 0, "a fork's call never reaches the provider");
+    assert.match(readFileSync(join(c.work, "answer"), "utf8"), /gespann_replay_miss/);
+    writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
+    const f = await finish(c, r, 1000);
+    assert.equal(f.judged.access?.[0]?.real, false);
+    assert.match(f.judged.access?.[0]?.why ?? "", /^recorded answers only: the PR comes from a fork.* · 0 replayed, 0 real, 1 without an answer$/);
+    assert.equal(f.judged.access?.[0]?.recorded, true, "recorded answers, not a fake");
+    const comment = accessLines(f.judged.access ?? [], true).join("\n");
+    assert.match(comment, /📼 \*\*Recorded answers of AI provider\*\*, replayed by gespann's recording proxy: recorded answers only: .* · 0 replayed, 0 real, 1 without an answer\./);
+    assert.doesNotMatch(comment, /Tested against a fake/);
+  } finally {
+    await p.close();
+  }
+});
+
+test("gespann proxy refuses a --budget without a whole number", () => {
+  for (const budget of [["--budget"], ["--budget", ""], ["--budget", " "], ["--budget", "ten"]]) {
+    const r = spawnSync(process.execPath, ["src/bin.ts", "proxy", "anthropic", "--recordings", dir(), ...budget], { encoding: "utf8", timeout: 20000 });
+    assert.notEqual(r.status, 0, budget.join(" "));
+    assert.match(r.stderr, /--budget: a whole number/);
+  }
+});
+
+test("setup and repair learn to put an HTTP API behind the proxy", () => {
+  const text = setupPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", criteria: "" });
+  assert.match(text, /give the entry a `proxy`/);
+  assert.match(text, /presets: anthropic, openai, openrouter, mistral/);
+});

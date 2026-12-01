@@ -108,6 +108,8 @@ export interface AccessUse {
   name: string;
   about: string;
   real: boolean;
+  /** Not real and not a fake: answers recorded from the real service, replayed by gespann's recording proxy. */
+  recorded?: boolean;
   /** Why, in a few words: the files the PR changes, or why the fake ran. */
   why: string;
 }

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { parse } from "yaml";
+import { PRESETS, type ProxySpec } from "./proxy.ts";
 
 /**
  * `.gespann/verify.yml`: how to bring up a production-near copy of one PR and what the
@@ -52,6 +53,13 @@ export interface Access {
   about: string;
   /** Repo-relative globs of the code that talks to the service. */
   paths: string[];
+  /**
+   * For an HTTP API: gespann's recording proxy stands in for the service instead of a fake of the
+   * project's own. It replays recorded answers and asks the real service, with the stored key, for a
+   * call it has none for (src/verify/proxy.ts). The app gets the proxy's address in `proxy.url` and a
+   * placeholder in `name`, never the key.
+   */
+  proxy?: ProxySpec;
 }
 
 /** An access name: an environment variable of upper-case letters, digits and `_`, not one of gespann's own. */
@@ -190,6 +198,10 @@ class Reader {
     return v as string[];
   }
 
+  value(k: string): unknown {
+    return this.o[k];
+  }
+
   obj(k: string, required = false): Reader | undefined {
     const v = this.o[k];
     if (v === undefined || v === null) {
@@ -227,6 +239,54 @@ class Reader {
 function step(r: Reader, extra: string[] = []): Step {
   r.fields(["name", "run", ...extra]);
   return { name: r.str("name", true), run: r.str("run", true) };
+}
+
+/**
+ * `proxy: anthropic` (a preset) or a mapping: `upstream`, `url` and `auth`, or a `preset` that fills
+ * them, plus `recordings`, `live`, `budget`, `ignore`.
+ */
+function proxySpec(a: Reader, problems: string[]): ProxySpec | undefined {
+  const at = a.path("proxy");
+  const v = a.value("proxy");
+  if (v === undefined) return undefined;
+  if (v === null || v === "") {
+    problems.push(`${at}: empty; a preset such as anthropic, or a mapping`);
+    return undefined;
+  }
+  const known = Object.keys(PRESETS).join(", ");
+  if (typeof v === "string") {
+    const p = PRESETS[v];
+    if (!p) problems.push(`${at}: unknown preset "${v}"; known: ${known}`);
+    return p ? { ...p, live: "miss", budget: 50, ignore: [] } : undefined;
+  }
+  const r = a.obj("proxy");
+  if (!r) return undefined;
+  r.fields(["preset", "upstream", "url", "auth", "recordings", "live", "budget", "ignore"]);
+  const presetName = r.str("preset");
+  const preset = presetName ? PRESETS[presetName] : undefined;
+  if (presetName && !preset) problems.push(`${at}.preset: unknown preset "${presetName}"; known: ${known}`);
+  const upstream = r.str("upstream") ?? preset?.upstream;
+  const url = r.str("url") ?? preset?.url;
+  const auth = r.str("auth") ?? preset?.auth;
+  if (!upstream) problems.push(`${at}.upstream: required (the provider's base address), or a preset`);
+  else if (!/^https?:\/\/[^/\s]+/.test(upstream)) problems.push(`${at}.upstream: an http(s):// address`);
+  if (!url) problems.push(`${at}.url: required (the variable the app reads for the provider's address), or a preset`);
+  else if (!ACCESS_NAME_RE.test(url) || url.startsWith("GESPANN_")) problems.push(`${at}.url: an environment variable in upper case, not starting with GESPANN_`);
+  if (!auth) problems.push(`${at}.auth: required (bearer, or the header that carries the key), or a preset`);
+  else if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(auth)) problems.push(`${at}.auth: bearer, or a header name such as x-api-key`);
+  const recordings = r.str("recordings");
+  if (recordings && (recordings.startsWith("/") || recordings.split("/").includes(".."))) problems.push(`${at}.recordings: a repo-relative directory`);
+  const live = r.str("live") ?? "miss";
+  if (live !== "miss" && live !== "never") problems.push(`${at}.live: miss or never`);
+  return {
+    upstream: upstream ?? "",
+    url: url ?? "",
+    auth: auth ?? "",
+    ...(recordings ? { recordings } : {}),
+    live: live === "never" ? "never" : "miss",
+    budget: Math.floor(r.num("budget", 50)),
+    ignore: r.strings("ignore"),
+  };
 }
 
 export function parseRecipe(text: string): Recipe {
@@ -280,17 +340,21 @@ export function parseRecipe(text: string): Recipe {
     alongside,
     seeds,
     access: top.list("access").map((a) => {
-      a.fields(["name", "about", "paths"]);
+      a.fields(["name", "about", "paths", "proxy"]);
       const name = a.str("name", true);
       if (name && (!ACCESS_NAME_RE.test(name) || name.startsWith("GESPANN_"))) problems.push(`${a.path("name")}: an environment variable in upper case (A-Z, 0-9, _), not starting with GESPANN_`);
       const paths = a.strings("paths");
       if (!paths.length) problems.push(`${a.path("paths")}: needs the files of the code that talks to the service, or no PR would get the key`);
-      return { name, about: a.str("about", true), paths };
+      const proxy = proxySpec(a, problems);
+      return { name, about: a.str("about", true), paths, ...(proxy ? { proxy } : {}) };
     }),
     cleanup: top.list("cleanup").map((s) => step(s)),
   };
   const access = recipe.access.map((a) => a.name).filter(Boolean);
   for (const n of new Set(access.filter((n, i) => access.indexOf(n) !== i))) problems.push(`access "${n}" is listed twice`);
+  const urls = recipe.access.flatMap((a) => (a.proxy?.url ? [a.proxy.url] : []));
+  for (const n of new Set(urls.filter((n, i) => urls.indexOf(n) !== i))) problems.push(`proxy url "${n}" is used by two services`);
+  for (const n of new Set(urls.filter((n) => access.includes(n)))) problems.push(`proxy url "${n}" is also the name of a key`);
 
   const f = top.obj("flags")?.fields(["run", "admin", "switch"]);
   if (f) {
