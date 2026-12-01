@@ -172,7 +172,7 @@ export const FORK_FAKES = "the PR comes from a fork, and gespann never hands the
 
 /** Which outside services the run faked and which it reached for real (docs/access.md). */
 export function accessLines(access: AccessUse[], fork = false): string[] {
-  const fakes = access.filter((a) => !a.real);
+  const fakes = access.filter((a) => !a.real && !a.recorded);
   const lines: string[] = [];
   if (fakes.length) {
     const one = fakes.length === 1;
@@ -180,6 +180,7 @@ export function accessLines(access: AccessUse[], fork = false): string[] {
     const key = fork ? "" : `; a key on the project's Setup page tests the real one on PRs that change its code`;
     lines.push("", `🎭 **Tested against a fake:** ${fakes.map((a) => a.about).join(", ")}${why}. What the app does with ${one ? "this service" : "these services"} was tested, not the real ${one ? "one" : "ones"}${key}.`);
   }
+  for (const a of access.filter((x) => !x.real && x.recorded)) lines.push("", `📼 **Recorded answers of ${a.about}**, replayed by gespann's recording proxy: ${a.why}.`);
   for (const a of access.filter((x) => x.real)) lines.push("", `🔑 **Real ${a.about}** with the project's key: ${a.why}.`);
   return lines;
 }

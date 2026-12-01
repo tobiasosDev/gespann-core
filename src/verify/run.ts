@@ -157,7 +157,7 @@ function proxyWhy(a: Access, use: AccessUse, mode: ProxyConfig["live"]): AccessU
   const budget = a.proxy?.budget ?? 0;
   if (mode === "all") return { ...use, real: true, why: `${use.why}; every call went to the real service (up to ${budget})` };
   if (mode === "miss") return { ...use, real: true, why: `recorded answers first; a call without one went to the real service (up to ${budget})` };
-  return { ...use, real: false, why: `recorded answers only: ${use.why}` };
+  return { ...use, real: false, recorded: true, why: `recorded answers only: ${use.why}` };
 }
 
 const proxyFile = (ctx: RunContext, a: Access, ext: string) => join(ctx.work, `proxy-${a.name}.${ext}`);

@@ -240,6 +240,8 @@ export interface AccessUse {
   name: string;
   about: string;
   real: boolean;
+  /** Answers recorded from the real service, replayed by gespann's recording proxy. */
+  recorded?: boolean;
   why: string;
 }
 

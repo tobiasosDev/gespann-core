@@ -433,7 +433,8 @@ export function Run({ id }: { id: number }) {
     );
   };
 
-  const fakes = r.verdict?.access?.filter((a) => !a.real) ?? [];
+  const fakes = r.verdict?.access?.filter((a) => !a.real && !a.recorded) ?? [];
+  const replays = r.verdict?.access?.filter((a) => !a.real && a.recorded) ?? [];
   const reals = r.verdict?.access?.filter((a) => a.real) ?? [];
   const failed = checks.filter((c) => c.result === "fail" && !c.pre_existing).length;
   const onBase = checks.filter((c) => c.result === "fail" && c.pre_existing).length;
@@ -552,7 +553,7 @@ export function Run({ id }: { id: number }) {
       )}
 
       {r.verdict?.access?.length ? (
-        <Section icon={<Plug className="size-4" />} title="Outside services" count={fakes.length ? `${fakes.length} of ${r.verdict.access.length} faked` : "all real"} tone={fakes.length ? "text-warn" : "text-ok"}>
+        <Section icon={<Plug className="size-4" />} title="Outside services" count={fakes.length ? `${fakes.length} of ${r.verdict.access.length} faked` : replays.length ? "none faked" : "all real"} tone={fakes.length ? "text-warn" : "text-ok"}>
           {fakes.length > 0 && (
             <p className="pb-1 pl-[1.625rem] text-small text-muted-foreground">
               {fakes.map((a) => a.about).join(", ")}.{" "}
@@ -568,6 +569,11 @@ export function Run({ id }: { id: number }) {
               )}
             </p>
           )}
+          {replays.map((a) => (
+            <p key={a.name} className="pb-1 pl-[1.625rem] text-small text-muted-foreground">
+              <span className="text-foreground">Recorded answers of {a.about}</span>, replayed by gespann's recording proxy: {a.why}.
+            </p>
+          ))}
           {reals.map((a) => (
             <p key={a.name} className="pb-1 pl-[1.625rem] text-small text-muted-foreground">
               <span className="text-foreground">Real {a.about}</span> with the project's key: {a.why}.

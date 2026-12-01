@@ -6,6 +6,7 @@ import { connect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { accessLines } from "../src/server/comment.ts";
 import { setupPrompt } from "../src/verify/prompt.ts";
 import { callKey, PLACEHOLDER, startProxy, type ProxyConfig } from "../src/verify/proxy.ts";
 import { parseRecipe, RecipeError } from "../src/verify/recipe.ts";
@@ -238,6 +239,10 @@ test("prepare: a PR from a fork gets recordings only, whatever key is stored", a
     const f = await finish(c, r, 1000);
     assert.equal(f.judged.access?.[0]?.real, false);
     assert.match(f.judged.access?.[0]?.why ?? "", /^recorded answers only: the PR comes from a fork.* · 0 replayed, 0 real, 1 without an answer$/);
+    assert.equal(f.judged.access?.[0]?.recorded, true, "recorded answers, not a fake");
+    const comment = accessLines(f.judged.access ?? [], true).join("\n");
+    assert.match(comment, /📼 \*\*Recorded answers of AI provider\*\*, replayed by gespann's recording proxy: recorded answers only: .* · 0 replayed, 0 real, 1 without an answer\./);
+    assert.doesNotMatch(comment, /Tested against a fake/);
   } finally {
     await p.close();
   }
