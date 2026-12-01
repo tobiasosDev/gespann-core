@@ -224,6 +224,8 @@ export interface AccessEntry {
   /** False for a key stored for a service the recipe no longer lists. */
   listed: boolean;
   key: { hint: string; updated: string } | null;
+  /** Behind gespann's recording proxy: recorded answers first; with a key, a call without one may reach the real service. */
+  proxy?: { live: "miss" | "never"; budget: number };
 }
 
 /** How a run used one outside service: the real one with the project's key, or the fake. */
