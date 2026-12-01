@@ -357,7 +357,7 @@ test("the PR comment of a fork run says its outside services were faked because 
   const [, line] = accessLines(access, true);
   assert.match(line ?? "", /Tested against a fake:\*\* Mac sandbox provider, because the PR comes from a fork, and gespann never hands the project's keys to code from a fork/);
   assert.doesNotMatch(line ?? "", /Setup page/, "a stored key would not help");
-  const body = renderComment({ outcome: "PASS", judged: { outcome: "PASS", problems: [], access, verdict: { verdict: "PASS", summary: "ok", checks: [], proof: [] } }, files: [], fileUrl: (f) => f, runUrl: "u", head: HEAD, baseRef: "main", fork: true });
+  const body = renderComment({ outcome: "PASS", judged: { outcome: "PASS", problems: [], access, verdict: { verdict: "PASS", summary: "ok", checks: [], proof: [] } }, files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: HEAD, baseRef: "main", fork: true });
   assert.match(body, /because the PR comes from a fork/);
 });
 

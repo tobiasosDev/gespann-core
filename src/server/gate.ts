@@ -136,15 +136,15 @@ export function gateLine(state: GateState, approvedBy?: string | null): string {
   const release = "To merge anyway, comment `/gespann approve`, click *Ready for review*, or remove the `gespann` label.";
   switch (state) {
     case "failed":
-      return `🔒 **Held as draft** until the test passes. ${release}`;
+      return `**Held as draft** until the test passes. ${release}`;
     case "skipped":
-      return `🔒 **Held as draft**: gespann found nothing to test in this change. ${release}`;
+      return `**Held as draft**: gespann found nothing to test in this change. ${release}`;
     case "testing":
-      return "🔒 **Held as draft** while gespann tests the new head.";
+      return "**Held as draft** while gespann tests the new head.";
     case "passed":
-      return "🔓 Test passed: the PR is ready for review and merge.";
+      return "**Test passed:** the PR is ready for review and merge.";
     case "approved":
-      return `🔓 Released by @${approvedBy ?? "someone"} without a passing test.`;
+      return `**Released** by @${approvedBy ?? "someone"} without a passing test.`;
     default:
       return "";
   }
@@ -159,6 +159,7 @@ export function runComment(baseUrl: string, run: Run, judged: Judged | null, fil
     files,
     fileUrl: (f) => `${baseUrl}/proof/${run.token}/${encodeURIComponent(f)}`,
     runUrl: `${baseUrl}/runs/${run.id}`,
+    baseUrl,
     head: run.head,
     baseRef: run.base_ref,
     gate,
@@ -193,10 +194,10 @@ export async function upsertComment(d: GateDeps, p: Project, pr: number, body: s
 export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest): Promise<void> {
   const state = gateState(d.db, p, pr);
   const off = !p.gate
-    ? "🔓 The merge gate was switched off: the PR is no longer held."
+    ? "The merge gate was switched off: the PR is no longer held."
     : offTarget(p, pr)
-      ? `🔓 gespann does not test pull requests into \`${pr.base.ref}\`: the PR is no longer held.`
-      : "🔓 The `gespann` label was removed: the PR is no longer held.";
+      ? `gespann does not test pull requests into \`${pr.base.ref}\`: the PR is no longer held.`
+      : "The `gespann` label was removed: the PR is no longer held.";
   const line = state === "off" ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by);
   const commentId = d.db.prComment(p.id, pr.number);
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;

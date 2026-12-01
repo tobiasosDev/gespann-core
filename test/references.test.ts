@@ -253,11 +253,11 @@ test("the PR comment puts each target image next to the copy, and names the imag
   const judged = judge(verdict("FAIL", [{ ...target, result: "missed", observed: "the button is on the left" }, other]), () => true, [], [], both);
   for (const r of judged.verdict?.references ?? []) r.from = r.image === "reference-1.png" ? "#12" : "PR";
   const files = ["cart.png", "reference-1.png", "reference-2.png"];
-  const body = renderComment({ outcome: judged.outcome, judged, files, fileUrl: (f) => `https://x/${f}`, runUrl: "u", head: "abcdef1", baseRef: "main" });
+  const body = renderComment({ outcome: judged.outcome, judged, files, fileUrl: (f) => `https://x/${f}`, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" });
   const open = body.slice(0, body.indexOf("<details>") < 0 ? undefined : body.indexOf("<details>"));
   assert.match(open, /<tr><th>Target image<\/th><th>The copy<\/th><\/tr>/);
   assert.match(open, /<img src="https:\/\/x\/reference-1\.png"[^>]*alt="Target from #12">.*<img src="https:\/\/x\/cart\.png"/);
-  assert.match(open, /❌ missed · from #12 · the button is on the left/);
-  assert.match(open, /🖼️ One image in the PR or its issues is no target: the author's own screenshot of the result \(the PR text\)\./);
-  assert.doesNotMatch(body, /📸/, "the compared screenshot is not repeated below");
+  assert.match(open, /alt="Missed"> Missed · from #12 · the button is on the left/);
+  assert.match(open, /One image in the PR or its issues is no target: the author's own screenshot of the result \(the PR text\)\./);
+  assert.doesNotMatch(body, /screenshots?<\/summary>/, "the compared screenshot is not repeated below");
 });

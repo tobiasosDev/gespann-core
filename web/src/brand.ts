@@ -34,3 +34,47 @@ export function lockupSvg(color = "currentColor"): string {
 export function faviconSvg(): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#ffffff"/><path d="${MARK_PATH}" transform="translate(6.4 6.4) scale(0.8)" fill="#0a0a0a"/></svg>\n`;
 }
+
+/**
+ * The PR comment's buttons and status icons, served from `/badges/<name>.svg` (src/server/comment.ts).
+ * A button has a `-dark` twin that GitHub shows in its dark theme. Text in the buttons uses the
+ * reader's system font; `textLength` keeps it inside the button whatever font that is.
+ */
+const FONT = 'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13" font-weight="600"';
+
+function button(width: number, label: string, fill: string, stroke: string, text: string, icon: string): string {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="28" viewBox="0 0 ${width} 28"><title>${label}</title><rect x=".5" y=".5" width="${width - 1}" height="27" rx="6" fill="${fill}" stroke="${stroke}"/>${icon}<text x="32" y="18.5" ${FONT} fill="${text}" textLength="${width - 44}" lengthAdjust="spacing">${label}</text></svg>\n`;
+}
+
+const badgeMark = (color: string) => `<path d="${MARK_PATH}" transform="translate(10 6) scale(0.25)" fill="${color}"/>`;
+const play = (color: string) => `<path d="M13 8.5v11l9-5.5z" fill="${color}"/>`;
+
+function statusIcon(color: string, glyph: string): string {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="10" r="10" fill="${color}"/>${glyph}</svg>\n`;
+}
+
+const stroke = (d: string) => `<path d="${d}" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`;
+
+export function commentBadges(): Record<string, string> {
+  const light = { fill: "#ffffff", stroke: "#d0d7de", text: "#1f2328" };
+  const dark = { fill: "#21262d", stroke: "#3d444d", text: "#f0f6fc" };
+  const video = (label: string, width: number) => ({
+    light: button(width, label, light.fill, light.stroke, light.text, play(light.text)),
+    dark: button(width, label, dark.fill, dark.stroke, dark.text, play(dark.text)),
+  });
+  const change = video("Watch the change", 156);
+  const recording = video("Watch recording", 148);
+  return {
+    view: button(142, "View in gespann", "#0a0a0a", "#0a0a0a", "#fafafa", badgeMark("#fafafa")),
+    "view-dark": button(142, "View in gespann", "#ededed", "#ededed", "#0a0a0a", badgeMark("#0a0a0a")),
+    change: change.light,
+    "change-dark": change.dark,
+    recording: recording.light,
+    "recording-dark": recording.dark,
+    pass: statusIcon("#1a7f37", stroke("M6 10.5l2.7 2.7L14.2 7.5")),
+    fail: statusIcon("#cf222e", stroke("M7 7l6 6M13 7l-6 6")),
+    blocked: statusIcon("#bf8700", stroke("M6.5 10h7")),
+    skip: statusIcon("#6e7781", stroke("M7 6.5l4 3.5-4 3.5M12.5 6.5v7")),
+    same: statusIcon("#6e7781", stroke("M6.5 8h7M6.5 12h7")),
+  };
+}

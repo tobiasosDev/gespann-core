@@ -234,6 +234,6 @@ test("a goal from a self-hosted Jira over http keeps its link on the run and in 
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "s", checks: [check], goals: [goal("FIX-42"), goal("X-1")], proof: ["a.png"] }));
   const f = await finish(c, r, 1000);
   assert.deepEqual(f.judged.verdict?.goals?.map((g) => g.url), ["http://jira.internal:8080/browse/FIX-42", undefined], "http and https links only");
-  const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["a.png"], fileUrl: (x) => `https://x/${x}`, runUrl: "u", head: "abcdef1", baseRef: "main" });
+  const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["a.png"], fileUrl: (x) => `https://x/${x}`, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" });
   assert.match(body, /\| \[FIX-42\]\(http:\/\/jira\.internal:8080\/browse\/FIX-42\) \| it works/);
 });

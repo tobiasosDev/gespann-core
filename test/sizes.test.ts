@@ -67,13 +67,14 @@ test("the PR comment shows each screenshot of the mirror cut to its sizes, and l
   const verdict = { verdict: "PASS", summary: "Works at every size.", checks: [{ expect: "Order a plan", observed: "ordered", result: "pass", proof: ["order.png"] }, { expect: "Sign in", observed: "in", result: "pass", proof: ["login.png"] }], proof: ["order.png", "login.png"] };
   const j = judge(JSON.stringify(verdict), () => true);
   const files = ["change.mp4", "change.size-phone-s.mp4", "change.size-desktop.mp4", "recording.mp4", "order.png", "order.size-phone-s.png", "order.size-desktop.png", "login.png"];
-  const body = renderComment({ outcome: j.outcome, judged: j, files, fileUrl: (f) => `/p/${f}`, runUrl: "u", head: "abcdef123", baseRef: "main" });
-  assert.match(body, /\[Watch the change\]\(\/p\/change\.mp4\)\*\* in the tester's recording · \[whole test\]\(\/p\/recording\.mp4\)/, "the whole test is the recording, not a cut-out");
-  assert.match(body, /📐 \*\*Each screen size on its own:\*\* \[Small phone\]\(\/p\/change\.size-phone-s\.mp4\) · \[Desktop\]\(\/p\/change\.size-desktop\.mp4\)/);
-  assert.match(body, /📐 1 screenshot at 2 screen sizes, each size on its own/);
+  const body = renderComment({ outcome: j.outcome, judged: j, files, fileUrl: (f) => `/p/${f}`, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
+  assert.match(body, /<a href="\/p\/change\.mp4"><picture>/);
+  assert.match(body, /\*\*More videos:\*\* \[whole test\]\(\/p\/recording\.mp4\)/, "the whole test is the recording, not a cut-out");
+  assert.match(body, /\*\*Each screen size on its own:\*\* \[Small phone\]\(\/p\/change\.size-phone-s\.mp4\) · \[Desktop\]\(\/p\/change\.size-desktop\.mp4\)/);
+  assert.match(body, /<summary>1 screenshot at 2 screen sizes, each size on its own/);
   assert.match(body, /<b>Order a plan<\/b> · <a href="\/p\/order\.png">all sizes<\/a>/);
   // Same height for both: the phone gets the narrow share of the row.
   assert.match(body, /<td width="26%" valign="top"><a href="\/p\/order\.size-phone-s\.png">.*<sub>Small phone 375x667<\/sub><\/td><td width="74%" valign="top"><a href="\/p\/order\.size-desktop\.png">/);
-  assert.match(body, /📸 1 other screenshot/);
+  assert.match(body, /<summary>1 other screenshot<\/summary>/);
   assert.doesNotMatch(body, /<img src="\/p\/order\.png"/, "the screenshot with every size is linked, not shown again");
 });
