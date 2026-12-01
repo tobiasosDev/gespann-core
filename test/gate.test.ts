@@ -316,6 +316,8 @@ test("the PR comment shows what needs a person and folds the rest away", () => {
   assert.equal(gif.match(/change\.gif/g)?.length, 1, "the GIF is no screenshot");
   const gifOnly = renderComment({ outcome: judged.outcome, judged, files: ["change.gif", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
   assert.match(gifOnly, /<a href="https:\/\/x\/recording\.mp4"><img src="https:\/\/x\/change\.gif"/, "without the clip, the GIF links the whole test");
+  const flagOn = renderComment({ outcome: judged.outcome, judged, files: ["change.gif", "change-flag-on.mp4", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
+  assert.match(flagOn, /<a href="https:\/\/x\/change-flag-on\.mp4"><img src="https:\/\/x\/change\.gif"/, "the GIF links the video it was made from");
   const none = renderComment({ outcome: "FAIL", judged: null, error: "sandbox 502", files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "h", baseRef: "main" });
   assert.match(none, /could not test this PR[\s\S]*sandbox 502/);
 });
