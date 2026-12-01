@@ -261,6 +261,7 @@ test("first sign-in without an address: asked once, the typed address counts aft
       ["setup", true, 1],
       ["fail", false, 1],
       ["blocked", false, 3],
+      ["weekly", true, 1],
     ],
   );
 });

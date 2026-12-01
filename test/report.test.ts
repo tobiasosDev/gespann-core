@@ -1,0 +1,212 @@
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createApp } from "../src/server/app.ts";
+import { loadConfig } from "../src/server/config.ts";
+import { Db, type Run } from "../src/server/db.ts";
+import type { Github } from "../src/server/github.ts";
+import type { Mail, Mailer } from "../src/server/mail.ts";
+import { reportMail, sendWeeklyReports, validWeek, weeklyReport, weekOf } from "../src/server/report.ts";
+
+const BASE = "https://gespann.example.com";
+/** Monday 2026-11-23 to Sunday 2026-11-29 (UTC). */
+const WEEK = "2026-11-23";
+const IN = (dayOfWeek: number, hour = 12) => new Date(Date.parse(`${WEEK}T00:00:00Z`) + dayOfWeek * 86_400_000 + hour * 3_600_000).toISOString();
+
+function fakeMailer(fail = false): Mailer & { sent: Mail[] } {
+  const sent: Mail[] = [];
+  return {
+    sends: true,
+    sent,
+    send: async (m) => {
+      if (fail) throw new Error("smtp down");
+      sent.push(m);
+    },
+  };
+}
+
+const pass = { verdict: { verdict: "PASS", summary: "", checks: [{ expect: "a", observed: "ok", result: "pass" }], proof: ["a.png"] }, outcome: "PASS", problems: [] };
+const fail = { verdict: { verdict: "FAIL", summary: "", checks: [{ expect: "total", observed: "wrong total", result: "fail" }], proof: [] }, outcome: "FAIL", problems: [] };
+const blocked = { verdict: { verdict: "BLOCKED", summary: "", checks: [{ expect: "invoice", observed: "no SMTP", result: "blocked", fix: "a fake mail provider" }], proof: [] }, outcome: "BLOCKED", problems: [] };
+const broken = { verdict: null, outcome: "FAIL", problems: ["the tester wrote no verdict.json"] };
+const preExisting = { verdict: { verdict: "FAIL", summary: "", checks: [{ expect: "x", observed: "y", result: "fail", pre_existing: "main too" }, { expect: "z", observed: "z", result: "blocked", fix: "seed data" }], proof: [] }, outcome: "BLOCKED", problems: [] };
+
+function world() {
+  const db = new Db(":memory:");
+  // The orchestrator's journal table, as orchestrator/src/db.rs creates it.
+  db.sql.exec("create table if not exists job_steps (job_id integer not null, key text not null, result text not null, primary key (job_id, key))");
+  const u = db.upsertUser({ github_id: 1, login: "tobi", name: "Tobi", avatar: null });
+  const p = db.createProject({ owner_id: u.id, installation_id: 1, repo: "acme/shop", repo_id: 1, default_branch: "main" });
+  const run = (pr: number, head: string, finished: string, fields: Partial<Run> & { judged?: unknown; steps?: string[] } = {}) => {
+    const { judged, steps, ...rest } = fields;
+    const id = db.createRun({ project_id: p, pr, title: `Change ${pr}`, head, base: "b", base_ref: "main", token: "t".repeat(32) });
+    db.updateRun(id, { status: "done", finished, ...(judged ? { outcome: (judged as { outcome: Run["outcome"] }).outcome, verdict: JSON.stringify(judged) } : {}), ...rest });
+    const job = db.enqueue(p, "run", id);
+    for (const k of steps ?? []) db.sql.prepare("insert into job_steps (job_id, key, result) values (?, ?, 'null')").run(job, k);
+    return id;
+  };
+  return { db, u, p, run };
+}
+
+/** One of every kind of run, so each count is known. */
+function seed(w: ReturnType<typeof world>) {
+  const { run } = w;
+  run(1, "a1", IN(0), { judged: pass });
+  run(2, "b1", IN(0), { judged: { ...pass, outcome: "SKIP", verdict: { ...pass.verdict, verdict: "SKIP" } } });
+  // A real bug: the next commit of the PR passed, after the week.
+  const bug = run(3, "c1", IN(1), { judged: fail });
+  run(3, "c2", IN(8), { judged: pass });
+  // An environment gap; the repair fixed it and the second attempt passed.
+  run(4, "d1", IN(1), { judged: blocked });
+  run(5, "e1", IN(2), { judged: pass, steps: ["repair.stage", "a2.reset"] });
+  // A repair that tried and failed: the first result (BLOCKED) stands.
+  run(6, "f1", IN(2), { judged: blocked, steps: ["repair.stage"] });
+  // A false alarm: the same head passed on a rerun.
+  run(7, "g1", IN(3), { judged: fail });
+  run(7, "g1", IN(3, 14), { judged: pass });
+  // The run broke: no verdict.
+  run(8, "h1", IN(4), { judged: broken });
+  // No evidence yet: a later SKIP shows nothing about the failed flow.
+  run(9, "i1", IN(5), { judged: fail });
+  run(9, "i2", IN(8), { judged: { ...pass, outcome: "SKIP", verdict: { ...pass.verdict, verdict: "SKIP" } } });
+  // A failure only on the base branch does not count; the blocked check makes it a gap.
+  run(10, "j1", IN(5), { judged: preExisting, steps: ["repair.stage", "a2.reset"] });
+  // Not verdicts: could not test, a merge conflict, a cancelled run, and runs outside the week.
+  run(11, "k1", IN(6), { status: "failed", outcome: "FAIL", error: "sandbox did not start" });
+  run(12, "l1", IN(6), { conflict: '["a.ts"]' });
+  run(13, "m1", IN(6), { status: "cancelled" });
+  run(14, "n1", IN(-1), { judged: fail });
+  run(14, "n2", IN(7), { judged: pass });
+  w.db.setPrClosed(w.p, 1, { at: IN(2), merged: true });
+  w.db.setPrClosed(w.p, 3, { at: IN(9), merged: true });
+  return { bug };
+}
+
+test("weeks start on Monday (UTC), and a week parameter must be a real date", () => {
+  assert.equal(weekOf(Date.parse("2026-11-29T23:59:59Z")), "2026-11-23", "Sunday belongs to the week before");
+  assert.equal(weekOf(Date.parse("2026-11-30T00:00:00Z")), "2026-11-30");
+  assert.equal(weekOf(Date.parse("2026-12-03T10:00:00Z")), "2026-11-30");
+  assert.ok(validWeek("2026-11-23"));
+  assert.ok(!validWeek("2026-02-30"));
+  assert.ok(!validWeek("23.11.2026"));
+  assert.ok(!validWeek(undefined));
+});
+
+test("the weekly report counts every run that ended in the week once, and every FAIL and BLOCKED gets one cause", () => {
+  const w = world();
+  const { bug } = seed(w);
+  const r = weeklyReport(w.db, { id: w.p, repo: "acme/shop" }, "2026-11-25", Date.parse("2026-12-01T00:00:00Z"));
+  assert.deepEqual([r.week, r.end, r.partial], ["2026-11-23", "2026-11-29", false]);
+  assert.deepEqual(r.verdicts, { PASS: 3, FAIL: 4, BLOCKED: 3, SKIP: 1, total: 11 });
+  assert.equal(r.errors, 1);
+  assert.equal(r.conflicts, 1);
+  assert.equal(r.runs, r.verdicts.total + r.errors + r.conflicts, "runs = verdicts + could not test + conflicts");
+  assert.equal(r.prs, 10, "PRs 1 to 10 have a verdict; 11 and 12 were not tested");
+  assert.deepEqual(r.causes, { real_bug: 1, environment_gap: 3, false_alarm: 1, other: 1, unclear: 1 });
+  assert.equal(Object.values(r.causes).reduce((a, b) => a + b, 0), r.verdicts.FAIL + r.verdicts.BLOCKED, "causes sum to FAIL + BLOCKED");
+  assert.deepEqual(r.healed, { tried: 3, fixed: 2, data: 0, after: { PASS: 1, FAIL: 0, BLOCKED: 1, SKIP: 0, error: 0 } });
+  assert.equal(r.merged, 1, "PR 1 merged in the week, PR 3 after it");
+  const real = r.items.find((i) => i.run === bug);
+  assert.equal(real?.cause, "real_bug");
+  assert.match(real?.evidence ?? "", /c2 passed in run #\d+/);
+  assert.match(r.items.find((i) => i.pr === 7)?.evidence ?? "", /same head passed on a rerun/);
+  assert.match(r.items.find((i) => i.pr === 4)?.evidence ?? "", /a fake mail provider/);
+  assert.equal(r.items.find((i) => i.pr === 8)?.cause, "other");
+  assert.equal(r.items.find((i) => i.pr === 9)?.cause, "unclear", "a later SKIP is no fix");
+});
+
+test("a week that is still running says so; an empty week has zeros", () => {
+  const w = world();
+  seed(w);
+  assert.equal(weeklyReport(w.db, { id: w.p, repo: "acme/shop" }, WEEK, Date.parse("2026-11-27T00:00:00Z")).partial, true);
+  const empty = weeklyReport(w.db, { id: w.p, repo: "acme/shop" }, "2026-11-02", Date.parse("2026-12-01T00:00:00Z"));
+  assert.deepEqual([empty.runs, empty.prs, empty.verdicts.total, empty.items.length], [0, 0, 0, 0]);
+});
+
+test("without the orchestrator's journal table, no repair is counted", () => {
+  const db = new Db(":memory:");
+  assert.equal(db.repairSteps([1, 2]).size, 0);
+});
+
+test("the mail lists the same numbers as the page, each share with its total", () => {
+  const w = world();
+  seed(w);
+  const r = weeklyReport(w.db, { id: w.p, repo: "acme/shop" }, WEEK, Date.parse("2026-12-01T00:00:00Z"));
+  const m = reportMail(BASE, r, { ...(w.db.user(w.u.id) as NonNullable<ReturnType<Db["user"]>>), email: "tobi@example.com" });
+  assert.equal(m.subject, "gespann weekly report for acme/shop: 10 PRs tested, 2026-11-23 to 2026-11-29");
+  assert.match(m.text, /Verdicts: 11 \(PASS 3, FAIL 4, BLOCKED 3, SKIP 1\)/);
+  assert.match(m.text, /Not tested: 1 could not test, 1 merge conflict/);
+  assert.match(m.text, /Why the 7 FAIL and BLOCKED verdicts happened:/);
+  assert.match(m.text, /- Real bugs: 1 \/ 7\n- Environment gaps: 3 \/ 7\n- False alarms: 1 \/ 7\n- Run broke: 1 \/ 7\n- Not clear yet: 1 \/ 7/);
+  assert.match(m.text, /Gaps gespann fixed itself: 2 of 3 tries\./);
+  assert.match(m.text, /After the fix: PASS 1, FAIL 0, BLOCKED 1, SKIP 0, could not test 0\./);
+  assert.match(m.text, /Details: https:\/\/gespann\.example\.com\/projects\/1\/report\?week=2026-11-23/);
+});
+
+test("the weekly mail goes out once per project and week, for the week that ended last, to an owner who wants it", async () => {
+  const w = world();
+  seed(w);
+  const mailer = fakeMailer();
+  const at = (iso: string) => () => Date.parse(iso);
+  const d = { db: w.db, baseUrl: BASE, mailer };
+  assert.deepEqual(await sendWeeklyReports({ ...d, now: at("2026-11-30T01:00:00Z") }), [], "no address, no mail");
+  w.db.offerEmail(w.u.id, "tobi@example.com", "github");
+  assert.deepEqual(await sendWeeklyReports({ ...d, now: at("2026-11-30T02:00:00Z") }), [w.p]);
+  assert.deepEqual(await sendWeeklyReports({ ...d, now: at("2026-12-01T09:00:00Z") }), [], "once per week");
+  assert.equal(mailer.sent.length, 1);
+  assert.match(mailer.sent[0]?.subject ?? "", /2026-11-23 to 2026-11-29/);
+  // The next week had runs only on Monday 2026-11-30 (PR 3's second commit, PR 14's): its mail comes on 2026-12-07.
+  assert.deepEqual(await sendWeeklyReports({ ...d, now: at("2026-12-07T01:00:00Z") }), [w.p]);
+  assert.match(mailer.sent[1]?.text ?? "", /Verdicts: 3 \(PASS 2, FAIL 0, BLOCKED 0, SKIP 1\)/);
+  // A week with merges and no test: the mail says so.
+  w.db.setPrClosed(w.p, 30, { at: "2026-12-09T10:00:00.000Z", merged: true });
+  assert.deepEqual(await sendWeeklyReports({ ...d, now: at("2026-12-14T01:00:00Z") }), [w.p]);
+  assert.match(mailer.sent[2]?.text ?? "", /PRs tested: 0\nVerdicts: 0 \(PASS 0, FAIL 0, BLOCKED 0, SKIP 0\)/);
+  assert.match(mailer.sent[2]?.text ?? "", /Merged PRs: 1/);
+  // Turned off in Settings → Mail.
+  w.db.setAlertRule(w.u.id, { category: "weekly", on: 0, after: 1 });
+  w.run(20, "z1", "2026-12-15T10:00:00.000Z", { judged: pass });
+  assert.deepEqual(await sendWeeklyReports({ ...d, now: at("2026-12-21T01:00:00Z") }), []);
+});
+
+test("without a mail server nothing is marked, so the mail goes out once one is set up", async () => {
+  const w = world();
+  seed(w);
+  w.db.offerEmail(w.u.id, "tobi@example.com", "github");
+  const now = () => Date.parse("2026-11-30T02:00:00Z");
+  const off: Mailer & { sent: Mail[] } = { ...fakeMailer(), sends: false };
+  assert.deepEqual(await sendWeeklyReports({ db: w.db, baseUrl: BASE, mailer: off, now }), []);
+  assert.deepEqual(await sendWeeklyReports({ db: w.db, baseUrl: BASE, mailer: fakeMailer(), now }), [w.p]);
+});
+
+test("a failed send is tried again on the next call", async () => {
+  const w = world();
+  seed(w);
+  w.db.offerEmail(w.u.id, "tobi@example.com", "github");
+  const now = () => Date.parse("2026-11-30T02:00:00Z");
+  assert.deepEqual(await sendWeeklyReports({ db: w.db, baseUrl: BASE, mailer: fakeMailer(true), now }), []);
+  const ok = fakeMailer();
+  assert.deepEqual(await sendWeeklyReports({ db: w.db, baseUrl: BASE, mailer: ok, now }), [w.p]);
+  assert.equal(ok.sent.length, 1);
+});
+
+test("GET /api/projects/:id/report: the project's report for a week, only for those who see the project", async () => {
+  const w = world();
+  seed(w);
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-report-")), SESSION_SECRET: "report-test-secret-report-test-secret", BASE_URL: BASE });
+  w.db.setRepos(w.u.id, [{ repo_id: 1, installation_id: 1, account: "acme", full_name: "acme/shop", private: 1, default_branch: "main" }]);
+  w.db.createSession("s".repeat(64), w.u.id);
+  const other = w.db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
+  w.db.createSession("e".repeat(64), other.id);
+  const server = createApp({ config, db: w.db, github: () => ({}) as Github, githubReady: () => false, mailer: fakeMailer() });
+  const get = (path: string, sid = "s") => server.request(path, { headers: { Cookie: `gs=${sid.repeat(64)}` } });
+  const res = await get(`/api/projects/${w.p}/report?week=2026-11-26`);
+  assert.equal(res.status, 200);
+  const r = (await res.json()) as { week: string; verdicts: { total: number } };
+  assert.deepEqual([r.week, r.verdicts.total], ["2026-11-23", 11]);
+  assert.equal((await get(`/api/projects/${w.p}/report?week=nope`)).status, 400);
+  assert.equal((await get(`/api/projects/${w.p}/report`, "e")).status, 404, "another user's project");
+  assert.equal((await server.request(`/api/projects/${w.p}/report`)).status, 401);
+});

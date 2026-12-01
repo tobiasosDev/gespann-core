@@ -264,6 +264,8 @@ create table if not exists releases (
   start_day text not null, end_day text not null, instructions text not null default '', content text not null,
   job_id integer, published text, created text not null, updated text not null);
 create index if not exists releases_project on releases(project_id, id);
+create table if not exists report_mails (
+  project_id integer not null references projects(id), week text not null, sent text not null, primary key (project_id, week));
 `;
 
 /** A key stored for one of a project's outside services: never the key, only its last characters. */
@@ -1111,6 +1113,59 @@ export class Db {
   /** The project's PRs merged in [from, to), oldest first, as far as gespann heard. */
   mergedPrs(projectId: number, from: string, to: string): { pr: number; closed: string; title: string | null }[] {
     return this.all("select pr, closed, title from pulls where project_id = ? and merged = 1 and closed >= ? and closed < ? order by closed, pr", projectId, from, to);
+  }
+
+  /** Runs of the project that ended (with a verdict or without) in [from, to), oldest first. */
+  endedRuns(projectId: number, from: string, to: string): Run[] {
+    return this.all<Run>("select * from runs where project_id = ? and status in ('done', 'failed') and finished >= ? and finished < ? order by id", projectId, from, to);
+  }
+
+  /** Every run of these PRs, oldest first. */
+  runsOfPrs(projectId: number, prs: number[]): Run[] {
+    if (!prs.length) return [];
+    return this.all<Run>(`select * from runs where project_id = ? and pr in (${prs.map(() => "?").join(", ")}) order by id`, projectId, ...prs);
+  }
+
+  /** Projects with a run that ended or a PR merged in [from, to). */
+  projectsActiveIn(from: string, to: string): number[] {
+    return this.all<{ project_id: number }>(
+      "select project_id from runs where status in ('done', 'failed') and finished >= ? and finished < ? union select project_id from pulls where merged = 1 and closed >= ? and closed < ? order by project_id",
+      from,
+      to,
+      from,
+      to,
+    ).map((r) => r.project_id);
+  }
+
+  /**
+   * Whether the repair ran in each run (`repair.stage` in its job's journal) and fixed the copy so the
+   * test ran again (`a2.reset`). The orchestrator writes the journal (`job_steps`); without that table, none.
+   */
+  repairSteps(runIds: number[]): Map<number, { tried: boolean; fixed: boolean }> {
+    const out = new Map<number, { tried: boolean; fixed: boolean }>();
+    if (!runIds.length || !this.one("select 1 from sqlite_master where type = 'table' and name = 'job_steps'")) return out;
+    const rows = this.all<{ run_id: number; key: string }>(
+      `select j.run_id, s.key from jobs j join job_steps s on s.job_id = j.id where j.run_id in (${runIds.map(() => "?").join(", ")}) and s.key in ('repair.stage', 'a2.reset')`,
+      ...runIds,
+    );
+    for (const r of rows) {
+      const s = out.get(r.run_id) ?? { tried: false, fixed: false };
+      if (r.key === "repair.stage") s.tried = true;
+      else s.fixed = true;
+      out.set(r.run_id, s);
+    }
+    // A second attempt only starts after a repair.
+    for (const s of out.values()) s.tried ||= s.fixed;
+    return out;
+  }
+
+  /** Notes the week's report of the project as mailed; false when it already was. */
+  markReportMailed(projectId: number, week: string): boolean {
+    return Number(this.sql.prepare("insert or ignore into report_mails (project_id, week, sent) values (?, ?, ?)").run(projectId, week, now()).changes) > 0;
+  }
+
+  unmarkReportMailed(projectId: number, week: string): void {
+    this.run("delete from report_mails where project_id = ? and week = ?", projectId, week);
   }
 
   createRelease(r: { project_id: number; token: string; start_day: string; end_day: string; instructions: string; content: string }): number {

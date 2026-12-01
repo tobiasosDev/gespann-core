@@ -114,6 +114,11 @@ export function usePath(): string {
   return useSyncExternalStore(onPathChange, () => location.pathname);
 }
 
+/** The query string, which navigate() changes as it changes the path. */
+export function useSearch(): string {
+  return useSyncExternalStore(onPathChange, () => location.search);
+}
+
 /** The fragment changes on a hash link (hashchange) and on navigate() or Back to another path (popstate). */
 function onHashChange(notify: () => void): () => void {
   window.addEventListener("hashchange", notify);

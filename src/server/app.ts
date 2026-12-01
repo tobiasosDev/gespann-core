@@ -29,6 +29,7 @@ import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INF
 import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
 import { recordPrState } from "./pulls.ts";
+import { validWeek, weekOf, weeklyReport } from "./report.ts";
 import { applyEdit, copyMedia, LIMITS, mediaOf, periodOf, planRelease, releaseDir, releaseMarkdown, releasePage, removeMedia, type ReleaseContent, validDate } from "./releases.ts";
 import { afterGithub, landingAfterSignIn, linkTag, mountSignIn, signInMethods, syncRepos } from "./signin.ts";
 
@@ -311,7 +312,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       source: u.email_source ?? null,
       pending: u.email_pending ?? null,
       maxAfter: ALERT_MAX_AFTER,
-      kinds: ALERT_KINDS.map((k) => ({ id: k.id, label: k.label, description: k.description, defaultAfter: k.after, ...rules.find((r) => r.id === k.id) })),
+      kinds: ALERT_KINDS.map((k) => ({ id: k.id, label: k.label, description: k.description, defaultAfter: k.after, streak: k.group !== "report", ...rules.find((r) => r.id === k.id) })),
     });
   });
 
@@ -664,6 +665,14 @@ export function createApp(d: AppDeps): Hono<Env> {
       closed: db.closedPrs(p.id),
       jobs: db.jobs(p.id, 30).map((j) => ({ ...j, log: j.kind === "run" ? "" : j.log })),
     });
+  });
+
+  // The weekly report (report.ts): `week` is any day of the week, default the current one.
+  app.get("/api/projects/:id/report", (c) => {
+    const p = project(c);
+    const week = c.req.query("week") ?? weekOf(Date.now());
+    if (!validWeek(week)) throw new HttpError(400, "week must be a date (YYYY-MM-DD)");
+    return c.json(weeklyReport(db, p, week));
   });
 
   app.get("/api/projects/:id/setup-proof.png", (c) => sendFile(c, join(config.dataDir, "projects", String(project(c).id), "setup-proof.png"), "private, max-age=60"));
