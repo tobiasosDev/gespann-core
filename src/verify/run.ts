@@ -7,6 +7,7 @@ import { FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
 import { judge, type AccessUse, type DataState, type Judged } from "./verdict.ts";
 import type { Access, Recipe, Step } from "./recipe.ts";
+import { PLACEHOLDER, type ProxyConfig, readStats } from "./proxy.ts";
 import { cutSizes, MIRROR_LAYOUT } from "./sizes.ts";
 import type { Viewport } from "./viewports.ts";
 
@@ -140,7 +141,86 @@ export function accessUses(access: Access[], keys: Record<string, string>, chang
 function useAccess(ctx: RunContext, r: Recipe, keys: Record<string, string>): void {
   services = r.access;
   const real = new Set(readAccess(ctx.work).filter((a) => a.real).map((a) => a.name));
-  keyEnv = Object.fromEntries(Object.entries(keys).filter(([n]) => real.has(n)));
+  const proxied = new Set(r.access.filter((a) => a.proxy).map((a) => a.name));
+  keyEnv = Object.fromEntries(Object.entries(keys).filter(([n]) => real.has(n) && !proxied.has(n)));
+}
+
+/** What a service's proxy does in this run: every call real, only calls without a recording, or none. */
+export function proxyMode(a: Access, use: AccessUse, keys: Record<string, string>, fork: boolean): ProxyConfig["live"] {
+  if (!a.proxy || fork || !keys[a.name]) return "none";
+  if (use.real) return "all";
+  return a.proxy.live === "miss" ? "miss" : "none";
+}
+
+/** Why a proxied service ran as it did, before any call. */
+function proxyWhy(a: Access, use: AccessUse, mode: ProxyConfig["live"]): AccessUse {
+  const budget = a.proxy?.budget ?? 0;
+  if (mode === "all") return { ...use, real: true, why: `${use.why}; every call went to the real service (up to ${budget})` };
+  if (mode === "miss") return { ...use, real: true, why: `recorded answers first; a call without one went to the real service (up to ${budget})` };
+  return { ...use, real: false, why: `recorded answers only: ${use.why}` };
+}
+
+const proxyFile = (ctx: RunContext, a: Access, ext: string) => join(ctx.work, `proxy-${a.name}.${ext}`);
+
+/**
+ * Starts gespann's recording proxy for each service that has one (`gespann verify proxy`), hands it
+ * the key over stdin (never an argument, a file or the environment of a recipe command), and adds the
+ * proxy's address to $GESPANN_ENV under the variable the app reads. Returns why one did not start.
+ */
+async function proxiesUp(ctx: RunContext, r: Recipe, state: State, keys: Record<string, string>, modes: Map<string, ProxyConfig["live"]>): Promise<string | undefined> {
+  const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
+  for (const a of r.access) {
+    if (!a.proxy) continue;
+    const mode = modes.get(a.name) ?? "none";
+    const cfg: ProxyConfig = {
+      name: a.about,
+      upstream: a.proxy.upstream,
+      auth: a.proxy.auth,
+      live: mode,
+      budget: a.proxy.budget,
+      ignore: a.proxy.ignore,
+      read: [...(a.proxy.recordings ? [join(ctx.root, a.proxy.recordings)] : []), join(ctx.out, "recordings", a.name)],
+      write: join(ctx.out, "recordings", a.name),
+      misses: join(ctx.work, "misses", a.name),
+      stats: proxyFile(ctx, a, "stats.json"),
+    };
+    const config = proxyFile(ctx, a, "config.json");
+    const urlFile = proxyFile(ctx, a, "url");
+    writeFileSync(config, `${JSON.stringify(cfg, null, 2)}\n`);
+    rmSync(urlFile, { force: true });
+    const fd = openSync(proxyFile(ctx, a, "log"), "a");
+    // Not even a CI runner's own copy of a key lands in the proxy's environment: it comes over stdin.
+    const quiet = { ...process.env, ...Object.fromEntries(r.access.map((x) => [x.name, undefined])) };
+    const child = spawn(process.execPath, [bin, "verify", "proxy", "--config", config, "--url-file", urlFile], { cwd: ctx.root, env: quiet, detached: true, stdio: ["pipe", fd, fd] });
+    closeSync(fd);
+    child.stdin?.end(mode === "none" ? "" : (keys[a.name] ?? ""));
+    child.unref();
+    state.services.push({ name: `proxy ${a.name}`, pid: child.pid as number });
+    save(ctx, state);
+    let url = "";
+    for (const until = Date.now() + 15_000; Date.now() < until && !url && alive(child.pid as number); await sleep(100)) {
+      if (existsSync(urlFile)) url = readFileSync(urlFile, "utf8").trim();
+    }
+    if (!url) return `the recording proxy for ${a.about} did not start (log: ${proxyFile(ctx, a, "log")})`;
+    appendFileSync(envFile(ctx), `${a.proxy.url}=${url}\n`);
+    log(ctx, `✓ recording proxy for ${a.about} at ${url} (${mode === "none" ? "recordings only" : mode === "all" ? "every call real" : "real on a miss"})`);
+  }
+  return undefined;
+}
+
+/** Adds what each proxy did to the run's access.json: answers replayed, real calls, misses. */
+function proxyCounts(ctx: RunContext, r: Recipe): void {
+  const uses = readAccess(ctx.work);
+  let changed = false;
+  const next = uses.map((u) => {
+    const a = r.access.find((x) => x.name === u.name);
+    if (!a?.proxy || !existsSync(proxyFile(ctx, a, "stats.json")) || / · \d+ replayed/.test(u.why)) return u;
+    const s = readStats(proxyFile(ctx, a, "stats.json"));
+    changed = true;
+    const parts = [`${s.replayed} replayed`, `${s.live} real`, `${s.missed} without an answer${s.overBudget ? ` (${s.overBudget} over budget)` : ""}`];
+    return { ...u, real: s.live > 0, why: `${u.why} · ${parts.join(", ")}` };
+  });
+  if (changed) writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(next, null, 2)}\n`);
 }
 
 /** The services as the run ran them, from $GESPANN_WORK/access.json; empty before prepare or without any. */
@@ -170,7 +250,8 @@ export function expand(text: string, env: Record<string, string | undefined>): s
 
 function env(ctx: RunContext): NodeJS.ProcessEnv {
   // A service without a key handed out sees no variable, whatever the machine's environment holds: it runs the fake.
-  const unset = Object.fromEntries(services.map((a) => [a.name, undefined]));
+  // A service behind gespann's proxy gets a placeholder: its SDK starts, and the proxy holds the key.
+  const unset = Object.fromEntries(services.map((a) => [a.name, a.proxy ? PLACEHOLDER : undefined]));
   return {
     ...process.env,
     GESPANN_PR: ctx.pr,
@@ -277,7 +358,9 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   const names = r.access.map((a) => a.name);
   const stored = takeKeys(keysFile, names);
   const keys = fork ? {} : stored;
-  const uses = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
+  const plain = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
+  const modes = new Map(r.access.map((a, i) => [a.name, proxyMode(a, plain[i] as AccessUse, keys, fork)]));
+  const uses = plain.map((u, i) => (r.access[i]?.proxy ? proxyWhy(r.access[i] as Access, u, modes.get(u.name) ?? "none") : u));
   writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(uses, null, 2)}\n`);
   // A work dir used again: data an earlier prepare set up is not this run's.
   rmSync(join(ctx.work, DATA_FILE), { force: true });
@@ -292,6 +375,9 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     await teardown(ctx, r);
     return { ok: false, error };
   };
+
+  const proxyError = await proxiesUp(ctx, r, state, keys, modes);
+  if (proxyError) return fail(proxyError);
 
   for (const s of r.setup) if (!runStep(ctx, s, left()).ok) return fail(`setup step "${s.name}" failed`);
 
@@ -443,6 +529,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
     outcome = "FAIL";
     judged.problems.push(...failedRequired.map((a) => `alongside check "${a.name}" ${a.exit === null ? "did not finish" : `exited ${a.exit}`}`));
   }
+  proxyCounts(ctx, r);
   const access = readAccess(ctx.work);
   if (access.length) judged.access = access;
   const data = readDataStates(join(ctx.work, DATA_FILE));
@@ -484,9 +571,11 @@ export function switchFlag(ctx: RunContext, r: Recipe, key: string, state: "on" 
   // The orchestrator's keys went with prepare: a switch that restarts the app restarts it on the fake.
   // The copy came up real; the result says once that what follows a switch may not have been.
   const NOTE = "; a feature-flag switch ran without the key, so checks after it may have used the fake";
+  // A proxied service keeps its key in the proxy, which a restart of the app does not touch.
+  const lost = (u: AccessUse) => u.real && !keyEnv[u.name] && !u.why.endsWith(NOTE) && !r.access.some((a) => a.name === u.name && a.proxy);
   const uses = readAccess(ctx.work);
-  if (uses.some((u) => u.real && !keyEnv[u.name] && !u.why.endsWith(NOTE))) {
-    const noted = uses.map((u) => (u.real && !keyEnv[u.name] && !u.why.endsWith(NOTE) ? { ...u, why: `${u.why}${NOTE}` } : u));
+  if (uses.some(lost)) {
+    const noted = uses.map((u) => (lost(u) ? { ...u, why: `${u.why}${NOTE}` } : u));
     writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(noted, null, 2)}\n`);
   }
   log(ctx, `▶ flag ${key} ${state}`);

@@ -13,6 +13,7 @@ import { renderPlan, triggered } from "./verify/plan.ts";
 import { PROMPT_KINDS, type PromptKind, promptFor } from "./verify/prompt.ts";
 import { loadRecipe, RECIPE_PATH, recipeLine } from "./verify/recipe.ts";
 import { startMirror } from "./verify/mirror.ts";
+import { PRESETS, type ProxyConfig, startProxy } from "./verify/proxy.ts";
 import { contextOf, finish, prepare, type RunContext, screenshot, switchFlag } from "./verify/run.ts";
 import { VIEWPORTS, viewportsOf } from "./verify/viewports.ts";
 
@@ -141,6 +142,53 @@ async function cmdMirror(args: Args) {
   process.once("SIGINT", stop);
 }
 
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) chunks.push(c as Buffer);
+  return Buffer.concat(chunks).toString("utf8").trim();
+}
+
+/**
+ * `gespann verify proxy --config f --url-file f`: one service's recording proxy for a run, key on stdin
+ * (started by prepare). `gespann proxy <preset> --recordings dir [--key-env NAME]`: the same by hand, to
+ * record answers into the repo while the app runs against it.
+ */
+async function cmdProxy(args: Args, internal: boolean) {
+  let cfg: ProxyConfig;
+  let secret: string;
+  if (internal) {
+    cfg = JSON.parse(readFileSync(need(str(args, "config"), "--config"), "utf8")) as ProxyConfig;
+    secret = await readStdin();
+  } else {
+    const preset = args._[1] ? PRESETS[args._[1]] : undefined;
+    if (args._[1] && !preset) throw new Error(`unknown preset ${args._[1]}; known: ${Object.keys(PRESETS).join(", ")}`);
+    const dir = need(str(args, "recordings"), "--recordings");
+    const keyEnv = str(args, "key-env");
+    secret = keyEnv ? (process.env[keyEnv] ?? "") : "";
+    if (keyEnv && !secret) throw new Error(`${keyEnv} is not set`);
+    cfg = {
+      name: args._[1] ?? "service",
+      upstream: str(args, "upstream") ?? need(preset?.upstream, "--upstream"),
+      auth: str(args, "auth") ?? need(preset?.auth, "--auth"),
+      live: secret ? "miss" : "none",
+      budget: args.flags.budget === undefined ? 1000 : Number(str(args, "budget")?.trim() || NaN),
+      ignore: (str(args, "ignore") ?? "").split(",").filter(Boolean),
+      read: [resolve(dir)],
+      write: resolve(dir),
+      ...(str(args, "port") ? { port: Number(str(args, "port")) } : {}),
+    };
+  }
+  if (!Number.isInteger(cfg.budget) || cfg.budget < 0) throw new Error("--budget: a whole number of real calls");
+  const p = await startProxy(cfg, secret);
+  const urlFile = str(args, "url-file");
+  if (urlFile) writeFileSync(urlFile, `${p.url}\n`);
+  say(JSON.stringify({ url: p.url, live: cfg.live }));
+  // Recordings are written synchronously, so nothing is lost; a call still waiting on the provider ends with the run.
+  const stop = () => process.exit(0);
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+}
+
 async function cmdVerify(root: string, args: Args) {
   const sub = args._[1];
   if (sub === "prepare") {
@@ -191,6 +239,12 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   verify flag <key> on|off --work dir    switch one feature flag on the running copy (for the tester)
   verify prompt <tester|base|setup|repair|suggest|release> --input f.json
                                          print an agent prompt (used by the orchestrator)
+  verify proxy --config f --url-file f   one outside service's recording proxy for a run, key on stdin
+                                         (started by verify prepare)
+  proxy <anthropic|openai|openrouter|mistral> --recordings dir [--key-env NAME] [--budget n] [--port n]
+  proxy --upstream u --auth bearer|<header> --recordings dir [--key-env NAME]
+                                         answer an HTTP API from recordings in dir; with --key-env, a call
+                                         without one goes to the real API and is recorded (until stopped)
   mirror --url u --sizes phone-s,desktop [--notes f] [--layout f] [--out f] [--port n]
                                          show the copy at every size side by side; what you do in
                                          one size happens in all (until stopped)
@@ -214,6 +268,8 @@ export async function main(argv: string[]): Promise<void> {
   }
   if (cmd === "serve") return (await import("./server/main.ts")).serve();
   if (cmd === "mirror") return cmdMirror(args);
+  if (cmd === "proxy") return cmdProxy(args, false);
+  if (cmd === "verify" && args._[1] === "proxy") return cmdProxy(args, true);
   if (cmd === "verify" && (args._[1] === "recipe" || args._[1] === "prompt")) return cmdVerifyTool(args);
   if (cmd === "agent") {
     const agent = need(args._[1], `agent (${TESTER_AGENTS.join(", ")})`);

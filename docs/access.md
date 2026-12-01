@@ -28,6 +28,49 @@ The scripts use the real service when `$MAC_PROVIDER_TOKEN` is set and the fake 
 
 Otherwise the variable is unset for every recipe command, even when the sandbox's own environment has it, so the fake runs.
 
+## Recorded answers: gespann's proxy for HTTP APIs
+
+A fake is easy for a payment or mail provider: the app needs an answer of the right shape. It is not for an API whose answer the app's behaviour depends on, such as an LLM, OCR or a search API. For those, give the `access` entry a `proxy`. gespann then starts a recording proxy for the service, and the app sends its calls there instead of to the provider:
+
+1. A call with a recorded answer gets that answer. Recordings come from the repo (`recordings`) and from earlier calls in the same run.
+2. A call without one goes to the real provider with the project's key, while the run's `budget` lasts. Its answer is recorded, so the run keeps it (`$GESPANN_OUT/recordings/<name>/`) and a later run can replay it.
+3. Without a key, past the budget, or for a PR from a fork, the call fails with an error of type `gespann_replay_miss` or `gespann_budget` (HTTP 400, so no SDK retries it). Its request is left in `$GESPANN_WORK/misses/<name>/`, and the tester marks a check that depends on it blocked, not failed.
+
+A PR that changes the service's code (`paths`) sends every call to the real provider, as without a proxy.
+
+```yaml
+access:
+  - name: ANTHROPIC_API_KEY            # the key's variable; the app gets a placeholder in it
+    about: Anthropic (AI answers)
+    paths: ["lib/ai/**"]
+    proxy: anthropic                   # a preset: anthropic, openai, openrouter, mistral
+
+  - name: SEARCH_API_KEY
+    about: Search API
+    paths: ["lib/search/**"]
+    proxy:
+      upstream: https://api.search.example/v2   # the provider's base address
+      url: SEARCH_BASE_URL             # the variable the app reads for that address
+      auth: bearer                     # bearer, or the header that carries the key (x-api-key)
+      recordings: .gespann/recordings/search    # answers kept in the repo, replayed first
+      budget: 50                       # real calls per run at most (default 50)
+      live: miss                       # never: recordings only, even with a key
+      ignore: [metadata.request_id]    # JSON body fields that differ between equal calls
+```
+
+The app reads the provider's address from `url` and its key from `name`. gespann sets `url` to the proxy (`http://127.0.0.1:<port>` plus the provider's path) and `name` to a placeholder, for every recipe command. The key goes to the proxy over a pipe and stays in its process: no recipe command, file or log gets it, and the proxy removes it from every recording. Code that runs as the same user could still read the proxy's memory, so the fork rules below stay as they are.
+
+Two calls match when their method, path and body are the same; JSON bodies are compared with their keys sorted and without the `ignore` fields. The n-th identical call in a run gets the n-th recorded answer, or the last one.
+
+### Setting it up (for agents)
+
+1. Find the HTTP APIs the app calls whose answers shape what a user sees. Check that the app reads each one's base address from an environment variable; most SDKs do (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`). If not, make the address configurable, with the provider's address as the default, so production does not change.
+2. Add the `access` entry with a `proxy` as above, and pass `url` and `name` through to the app in `env.up` (for Docker Compose, in the service's `environment`). The proxy listens on 127.0.0.1; a container reaches it with `network_mode: host`.
+3. Record a starting set: run the app locally against `gespann proxy anthropic --recordings .gespann/recordings/anthropic --key-env ANTHROPIC_API_KEY`, click through the main flows, and commit the directory. Check it first: a recording holds the request and the answer, so leave out any call with personal data.
+4. Store a test key with a small budget on the project's Setup page. Without one, the run replays and misses.
+
+The run page, the PR comment and `get_run` show for each proxied service how many calls it replayed, sent to the real provider and could not answer.
+
 ## Storing a key
 
 On the project's **Setup** page, **Outside services** lists every service of the recipe. The owner pastes a key with **Store key** (at least 8 characters). gespann keeps it encrypted with `SESSION_SECRET`, the way it keeps agent keys, and never shows it again (only its last four characters, for keys of 16 characters or more). **Remove key** forgets it. The run page's link "Store a key" leads to the service's row.
