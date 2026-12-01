@@ -228,7 +228,7 @@ export interface WeeklyDeps {
 
 /**
  * Mails each owner the report of the week that ended last, once per project and week, for projects
- * with a run that ended in it. An owner without an address or with the mail turned off gets none; a
+ * with a run that ended or a PR merged in it (merged PRs gespann did not test are worth knowing). An owner without an address or with the mail turned off gets none; a
  * failed send is tried again on the next call. Without a mail server nothing is marked, so the mail
  * still goes out once one is set up that week. Returns the project ids it mailed.
  */
@@ -240,7 +240,7 @@ export async function sendWeeklyReports(d: WeeklyDeps): Promise<number[]> {
   const from = new Date(thisWeek - 7 * DAY).toISOString();
   const to = new Date(thisWeek).toISOString();
   const mailed: number[] = [];
-  for (const id of d.db.projectsWithEndedRuns(from, to)) {
+  for (const id of d.db.projectsActiveIn(from, to)) {
     const p = d.db.project(id);
     const owner = p ? d.db.user(p.owner_id) : undefined;
     if (!p || !owner?.email) continue;

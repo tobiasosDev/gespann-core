@@ -301,7 +301,7 @@ gespann mails a project's owner when its jobs keep going wrong. Each user picks 
 | The copy of your app could not be built | on, after 1 | failed setups |
 | A PR failed its test | off | runs with the verdict FAIL (the PR's check and comment say it already) |
 | A test was blocked | off | runs with the verdict BLOCKED |
-| Weekly report | on | every Monday (UTC), per project with a run that ended in the week before: the project's [weekly report](measure.md#counted-by-gespann) |
+| Weekly report | on | every Monday (UTC), per project with a run that ended or a PR merged in the week before: the project's [weekly report](measure.md#counted-by-gespann) |
 
 The weekly report has no streak: the UI looks every hour and mails each project's report for the week that ended last, once (`report_mails`); a failed send is tried again an hour later. Each other kind counts the project's ended jobs in a row. Once the count reaches the user's number, one mail goes out; the next only after a job of the same group (runs, or setups) ended otherwise and the trouble started again. Cancelled runs, skipped runs and runs with merge conflicts neither count nor break a streak. The mail names the repository, the last PR, the reason and a link to the run.
 

@@ -29,7 +29,7 @@ export const ALERT_KINDS: readonly AlertKind[] = [
   { id: "setup", label: "The copy of your app could not be built", description: "A project's setup failed, so its PRs cannot be tested until it is fixed.", group: "setup", on: true, after: 1 },
   { id: "fail", label: "A PR failed its test", description: "The tester found a problem. The PR's check and comment on GitHub say the same.", group: "run", on: false, after: 1 },
   { id: "blocked", label: "A test was blocked", description: "The tester could not check everything, usually because the copy lacks a service or data.", group: "run", on: false, after: 3 },
-  { id: "weekly", label: "Weekly report", description: "Every Monday, per project that ran tests last week: PRs tested, verdicts, and why tests failed or were blocked.", group: "report", on: true, after: 1 },
+  { id: "weekly", label: "Weekly report", description: "Every Monday, per project with tests or merged PRs last week: PRs tested, verdicts, and why tests failed or were blocked.", group: "report", on: true, after: 1 },
 ];
 
 export const ALERT_MAX_AFTER = 20;

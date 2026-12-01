@@ -1126,9 +1126,15 @@ export class Db {
     return this.all<Run>(`select * from runs where project_id = ? and pr in (${prs.map(() => "?").join(", ")}) order by id`, projectId, ...prs);
   }
 
-  /** Projects with a run that ended in [from, to). */
-  projectsWithEndedRuns(from: string, to: string): number[] {
-    return this.all<{ project_id: number }>("select distinct project_id from runs where status in ('done', 'failed') and finished >= ? and finished < ? order by project_id", from, to).map((r) => r.project_id);
+  /** Projects with a run that ended or a PR merged in [from, to). */
+  projectsActiveIn(from: string, to: string): number[] {
+    return this.all<{ project_id: number }>(
+      "select project_id from runs where status in ('done', 'failed') and finished >= ? and finished < ? union select project_id from pulls where merged = 1 and closed >= ? and closed < ? order by project_id",
+      from,
+      to,
+      from,
+      to,
+    ).map((r) => r.project_id);
   }
 
   /**

@@ -160,10 +160,15 @@ test("the weekly mail goes out once per project and week, for the week that ende
   // The next week had runs only on Monday 2026-11-30 (PR 3's second commit, PR 14's): its mail comes on 2026-12-07.
   assert.deepEqual(await sendWeeklyReports({ ...d, now: at("2026-12-07T01:00:00Z") }), [w.p]);
   assert.match(mailer.sent[1]?.text ?? "", /Verdicts: 3 \(PASS 2, FAIL 0, BLOCKED 0, SKIP 1\)/);
+  // A week with merges and no test: the mail says so.
+  w.db.setPrClosed(w.p, 30, { at: "2026-12-09T10:00:00.000Z", merged: true });
+  assert.deepEqual(await sendWeeklyReports({ ...d, now: at("2026-12-14T01:00:00Z") }), [w.p]);
+  assert.match(mailer.sent[2]?.text ?? "", /PRs tested: 0\nVerdicts: 0 \(PASS 0, FAIL 0, BLOCKED 0, SKIP 0\)/);
+  assert.match(mailer.sent[2]?.text ?? "", /Merged PRs: 1/);
   // Turned off in Settings → Mail.
   w.db.setAlertRule(w.u.id, { category: "weekly", on: 0, after: 1 });
-  w.run(20, "z1", "2026-12-08T10:00:00.000Z", { judged: pass });
-  assert.deepEqual(await sendWeeklyReports({ ...d, now: at("2026-12-14T01:00:00Z") }), []);
+  w.run(20, "z1", "2026-12-15T10:00:00.000Z", { judged: pass });
+  assert.deepEqual(await sendWeeklyReports({ ...d, now: at("2026-12-21T01:00:00Z") }), []);
 });
 
 test("without a mail server nothing is marked, so the mail goes out once one is set up", async () => {
