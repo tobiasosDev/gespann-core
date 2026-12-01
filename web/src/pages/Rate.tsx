@@ -152,19 +152,22 @@ function Deck({ run, left, onDone }: { run: RateRun; left: number; onDone: () =>
             {pending && <span className={cn("absolute top-3 rounded-md border-2 bg-card px-2 py-0.5 font-semibold", STAMP[pending])}>{LABEL[pending]}</span>}
             <p className="text-muted-foreground">Did the tester need to check this?</p>
             <p className="mt-2 text-title font-semibold break-words">{card.expect}</p>
-            <div className="mt-4 flex items-start gap-3 rounded-md border border-border p-3">
-              {card.proof && (
-                <MediaFrame as="a" href={proof(card.proof)} target="_blank" rel="noreferrer" className="shrink-0" title="Open the screenshot">
-                  <MediaImage src={proof(card.proof)} alt="The check's screenshot" className="h-18 w-24 object-cover object-top-left" draggable={false} />
-                </MediaFrame>
-              )}
-              <div className="min-w-0 text-small">
-                <span className="inline-flex items-center gap-1 font-semibold">
-                  {RESULT_ICON[card.result]} {RESULT_WORD[card.result]}
-                </span>
-                <p className="mt-0.5 break-words text-muted-foreground">{card.observed}</p>
+            {/* A plan from an eval round has no result yet: only the check. */}
+            {(card.observed || card.proof) && (
+              <div className="mt-4 flex items-start gap-3 rounded-md border border-border p-3">
+                {card.proof && (
+                  <MediaFrame as="a" href={proof(card.proof)} target="_blank" rel="noreferrer" className="shrink-0" title="Open the screenshot">
+                    <MediaImage src={proof(card.proof)} alt="The check's screenshot" className="h-18 w-24 object-cover object-top-left" draggable={false} />
+                  </MediaFrame>
+                )}
+                <div className="min-w-0 text-small">
+                  <span className="inline-flex items-center gap-1 font-semibold">
+                    {RESULT_ICON[card.result]} {RESULT_WORD[card.result]}
+                  </span>
+                  <p className="mt-0.5 break-words text-muted-foreground">{card.observed}</p>
+                </div>
               </div>
-            </div>
+            )}
           </Card>
 
           <div className="grid grid-cols-3 gap-2">
