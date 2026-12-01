@@ -259,7 +259,7 @@ export function renderComment(c: CommentInput): string {
   }
   if (c.gate) lines.push("", c.gate);
   // GitHub plays no video in a comment but shows a GIF: the tester's path at the top, linked to the video it was made from.
-  const full = clip ?? (videos.includes(FLAG_CLIP.on) ? FLAG_CLIP.on : whole);
+  const full = [CLIP, FLAG_CLIP.on, "recording.mp4"].find((f) => videos.includes(f)) ?? whole;
   if (c.files.includes(GIF) && !c.conflict?.length) lines.push("", `<a href="${esc(full ? c.fileUrl(full) : c.runUrl)}"><img src="${esc(c.fileUrl(GIF))}" alt="The tester's path, sped up"></a>`);
   for (const p of c.judged?.problems ?? []) if (v) lines.push("", `**Verdict rejected:** ${cell(p, 200)}`);
   if (v?.goals?.length) lines.push("", "<h3>Issue goals</h3>", "", ...goalTable(base, v.goals));

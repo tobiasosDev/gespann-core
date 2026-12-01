@@ -314,7 +314,7 @@ test("the PR comment shows what needs a person and folds the rest away", () => {
   assert.match(gif, /Held as draft[^\n]*\n\n<a href="https:\/\/x\/change\.mp4"><img src="https:\/\/x\/change\.gif" alt="The tester's path, sped up"><\/a>\n\n<h3>Open checks/);
   assert.match(gif, /alt="Watch the change"/);
   assert.equal(gif.match(/change\.gif/g)?.length, 1, "the GIF is no screenshot");
-  const gifOnly = renderComment({ outcome: judged.outcome, judged, files: ["change.gif", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
+  const gifOnly = renderComment({ outcome: judged.outcome, judged, files: ["change.gif", "demo.webm", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
   assert.match(gifOnly, /<a href="https:\/\/x\/recording\.mp4"><img src="https:\/\/x\/change\.gif"/, "without the clip, the GIF links the whole test");
   const flagOn = renderComment({ outcome: judged.outcome, judged, files: ["change.gif", "change-flag-on.mp4", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
   assert.match(flagOn, /<a href="https:\/\/x\/change-flag-on\.mp4"><img src="https:\/\/x\/change\.gif"/, "the GIF links the video it was made from");
