@@ -164,6 +164,46 @@ fn each_size_of_the_mirror_is_cut_out_of_the_video() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Makes the PR comment's GIF from a real 60 s clip when ffmpeg is installed (skipped without it).
+#[test]
+fn the_comment_gets_a_short_gif_of_the_change() {
+    let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
+    if !sh("command -v ffmpeg").status.success() {
+        eprintln!("ffmpeg is not installed: skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("gespann-gif-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let o = dir.to_str().unwrap();
+    let (gif, clip, rec) = (format!("{o}/{GIF}"), format!("{o}/change.mp4"), format!("{o}/recording.mp4"));
+    // A screen that mostly stands still, like a tester's: a page, and a box that moves now and then.
+    let screen = |f: &str, secs: u32| format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i color=c=white:size=1440x900:rate=5 -f lavfi -i testsrc=size=320x200:rate=5 -filter_complex \"[0][1]overlay=x='200+100*floor(t/6)':y=300\" -t {secs} -pix_fmt yuv420p {}", q(f));
+    assert!(sh(&screen(&rec, 90)).status.success());
+    assert!(sh(&screen(&clip, 60)).status.success());
+    // A GIF the tester wrote there goes.
+    std::fs::write(&gif, b"theirs").unwrap();
+    let said = String::from_utf8_lossy(&sh(&gif_script(o)).stdout).to_string();
+    assert!(said.starts_with("gif change.mp4 3.75 720 "), "from the clip, 60 s at 3.75x: {said}");
+    let probe = String::from_utf8_lossy(&sh(&format!("ffprobe -v error -select_streams v:0 -show_entries stream=width,height -show_entries format=duration -of csv=p=0 {}", q(&gif))).stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut p = probe.split([',', ' ']);
+    let (w, h, secs): (u32, u32, f64) = (p.next().unwrap().parse().unwrap(), p.next().unwrap().parse().unwrap(), p.next().unwrap().parse().unwrap());
+    assert_eq!((w, h), (720, 450), "{probe}");
+    assert!((secs - 16.0).abs() < 1.0, "about 16 s: {probe}");
+    let size = std::fs::metadata(&gif).unwrap().len();
+    assert!(size > 1000 && size <= GIF_MAX, "{size} bytes");
+    // Without the clip, the whole test; a video ffmpeg cannot read leaves no GIF and no half file.
+    std::fs::remove_file(&clip).unwrap();
+    assert!(String::from_utf8_lossy(&sh(&gif_script(o)).stdout).starts_with("gif recording.mp4 5.62 720 "));
+    std::fs::write(&rec, b"not a video").unwrap();
+    let said = String::from_utf8_lossy(&sh(&gif_script(o)).stdout).to_string();
+    assert!(said.starts_with("no gif: "), "{said}");
+    assert!(!std::path::Path::new(&gif).exists() && !std::path::Path::new(&format!("{gif}.part")).exists());
+    std::fs::remove_file(&rec).unwrap();
+    assert!(sh(&gif_script(o)).status.success(), "no video: nothing to do");
+    assert!(sh(&gif_script(&format!("{o}/missing"))).status.success());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Brands a landscape and a phone-sized video with the real cards when ffmpeg is installed (skipped without it).
 #[test]
 fn every_video_opens_and_ends_with_the_gespann_cards() {

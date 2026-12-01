@@ -175,7 +175,8 @@ export function Run({ id }: { id: number }) {
   // The images of the PR and its issues (`reference-1.png`) show as targets, not among the tester's screenshots.
   const references = v?.references ?? [];
   const targets = references.filter((x) => x.target);
-  const images = r.files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f) && !sizeOfFile(f) && !/^(private-)?reference-\d+\./.test(f));
+  // change.gif is the PR comment's sped-up GIF of the video, no screenshot.
+  const images = r.files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f) && f !== "change.gif" && !sizeOfFile(f) && !/^(private-)?reference-\d+\./.test(f));
   const isImage = (f: string) => images.includes(f);
   const videos = r.files.filter((f) => /\.(mp4|webm)$/i.test(f) && !sizeOfFile(f));
   // change.mp4 is the part of the recording that shows what the PR changes (orchestrator/src/jobs/run.rs).
