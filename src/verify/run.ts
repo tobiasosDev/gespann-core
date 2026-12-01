@@ -155,8 +155,9 @@ export function proxyMode(a: Access, use: AccessUse, keys: Record<string, string
 /** Why a proxied service ran as it did, before any call. */
 function proxyWhy(a: Access, use: AccessUse, mode: ProxyConfig["live"]): AccessUse {
   const budget = a.proxy?.budget ?? 0;
-  if (mode === "all") return { ...use, real: true, why: `${use.why}; every call went to the real service (up to ${budget})` };
-  if (mode === "miss") return { ...use, real: true, why: `recorded answers first; a call without one went to the real service (up to ${budget})` };
+  // `recorded` on every proxied service: a run whose calls all replayed stays "recorded", not a fake.
+  if (mode === "all") return { ...use, real: true, recorded: true, why: `${use.why}; every call went to the real service (up to ${budget})` };
+  if (mode === "miss") return { ...use, real: true, recorded: true, why: `recorded answers first; a call without one may go to the real service (up to ${budget})` };
   return { ...use, real: false, recorded: true, why: `recorded answers only: ${use.why}` };
 }
 

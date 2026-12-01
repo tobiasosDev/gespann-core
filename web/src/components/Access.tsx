@@ -12,7 +12,7 @@ export function AccessCard({ projectId, entries, own, focus, onChange }: { proje
     <Card id="access" className="mb-6 scroll-mt-6">
       <CardHeader
         title="Outside services"
-        description="The copy fakes every service it cannot reach, so PRs are tested without real accounts. Store a key to test the real service on PRs that change its code; every other PR keeps the fake, or the recorded answers of a service behind the recording proxy."
+        description="The copy fakes every service it cannot reach, so PRs are tested without real accounts. Store a key to test the real service on PRs that change its code; every other PR keeps the fake. A service behind the recording proxy replays recorded answers instead; its row says when its key is used."
       />
       {entries.length === 0 ? (
         <Empty>None yet. When a test needs an outside service, gespann builds a fake for it and lists it here.</Empty>
