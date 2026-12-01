@@ -21,7 +21,7 @@ use super::{cut, never, tail, Cx};
 use crate::codex::with_agent_for;
 use crate::db::{now, opt_text, text, Db, Project, Run};
 use crate::journal::Long;
-use crate::sandbox::scripts::{brand_videos_script, clip_recording_script, crop_sizes_script, finish_recording_script, q};
+use crate::sandbox::scripts::{brand_videos_script, clip_recording_script, crop_sizes_script, finish_recording_script, gif_script, q, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
 use crate::verify::{base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, video_crops, MIRROR_CROPS, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, start_stage, thumb_command, viewports_of, with_aliases, Progress, Stage, Viewport, FIRST};
@@ -624,6 +624,28 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
                         Ok(())
                     })
                     .await;
+                // The PR comment's GIF of the tester's path, from the plain clip before it gets the cards. Without one the comment stays as it was.
+                let _ = cx
+                    .jr
+                    .step(&k("record.gif"), || async move {
+                        match sb.exec(&b.id, &gif_script(&format!("{dir}/out")), 300).await {
+                            Ok(r) => {
+                                if let Some(line) = r.stdout.lines().find(|l| l.starts_with("gif ")) {
+                                    let w: Vec<&str> = line.split(' ').collect();
+                                    if let [_, from, speed, width, bytes] = w[..] {
+                                        let kb = bytes.parse::<f64>().unwrap_or(0.0) / 1024.0;
+                                        cx.log(&format!("the PR comment shows {from} as a GIF: {speed}x speed, {width} px wide, {} KB", js_num(kb.round())));
+                                    }
+                                }
+                                for why in r.stdout.lines().filter_map(|l| l.strip_prefix("no gif: ")) {
+                                    cx.log(&format!("✗ the PR comment has no GIF: {}", cut(why, 300)));
+                                }
+                            }
+                            Err(e) => cx.log(&format!("✗ the PR comment has no GIF: {e:#}")),
+                        }
+                        Ok(())
+                    })
+                    .await;
                 // Last, once every video is cut: the gespann intro and outro, since the videos are linked from public PRs.
                 let _ = cx
                     .jr
@@ -968,15 +990,16 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, dedupe: bool) -> Re
     let valid = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     // A tester's file must not replace an image of the PR or its issues on the server.
     let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json")).collect();
-    let images: Vec<String> = all.iter().filter(|f| is_image(f)).cloned().collect();
+    // The GIF of the tester's path is no screenshot: it never stands in for one.
+    let images: Vec<String> = all.iter().filter(|f| is_image(f) && *f != GIF).cloned().collect();
     let thumbs = if dedupe && !images.is_empty() { sb.exec(&b.id, &format!("cd {} && {{ {}; }}", q(out), thumb_command(&images)), 120).await.ok() } else { None };
     let alias = same_screens(&parse_thumbs(thumbs.as_ref().map_or("", |t| t.stdout.as_str())));
     if !alias.is_empty() {
         cx.log(&format!("{} of {} screenshots show the same screen as another one; kept one of each", alias.len(), images.len()));
     }
-    // The recording first: it is the run's main proof and must not fall behind a long list of screenshots.
+    // The recording first, then its GIF: the run's main proof must not fall behind a long list of screenshots.
     let mut names: Vec<String> = all.into_iter().filter(|f| !alias.contains_key(f)).collect();
-    names.sort_by_key(|f| !is_video(f));
+    names.sort_by_key(|f| (!is_video(f), f != GIF));
     let dir = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
     std::fs::create_dir_all(&dir)?;
     let downloads: Vec<(String, Result<Vec<u8>>)> = stream::iter(names.iter().take(MAX_FILES).cloned())

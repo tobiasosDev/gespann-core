@@ -151,6 +151,8 @@ function flagLines(base: string, v: Verdict): string[] {
 export const CLIP = "change.mp4";
 export const FLAG_CLIP = { off: "change-flag-off.mp4", on: "change-flag-on.mp4" } as const;
 const CLIPS = new Set<string>([CLIP, ...Object.values(FLAG_CLIP)]);
+/** A short sped-up GIF of the tester's path, made from the leading video (`gif_script` in orchestrator/src/sandbox/scripts.rs). */
+export const GIF = "change.gif";
 
 /** The kept cut-outs of `file`, one per screen size of the mirror, smallest size first (src/verify/sizes.ts). */
 export function sizeCuts(file: string, files: string[]): { size: Viewport; file: string }[] {
@@ -219,7 +221,7 @@ function title(base: string, status: Status, text: string, buttons: string): str
 
 /**
  * The PR comment, short on purpose and in the style of the review bots next to it: a title with the
- * outcome and buttons to the run and its video, one sentence of verdict, the merge gate, the checks
+ * outcome and buttons to the run and its video, one sentence of verdict, the merge gate, a GIF of the tester's path, the checks
  * that need a person in the open, and passed checks and screenshots folded away. Status icons and
  * buttons are images served by gespann (web/src/brand.ts), not emoji. gespann edits this one comment per PR.
  */
@@ -256,6 +258,9 @@ export function renderComment(c: CommentInput): string {
     if (v.summary.trim()) lines.push("", `**[${status[1]}]** ${sentences(v.summary, 260)}`);
   }
   if (c.gate) lines.push("", c.gate);
+  // GitHub plays no video in a comment but shows a GIF: the tester's path at the top, linked to the full video.
+  const full = lead ?? whole;
+  if (c.files.includes(GIF) && !c.conflict?.length) lines.push("", `<a href="${esc(full ? c.fileUrl(full) : c.runUrl)}"><img src="${esc(c.fileUrl(GIF))}" alt="The tester's path, sped up"></a>`);
   for (const p of c.judged?.problems ?? []) if (v) lines.push("", `**Verdict rejected:** ${cell(p, 200)}`);
   if (v?.goals?.length) lines.push("", "<h3>Issue goals</h3>", "", ...goalTable(base, v.goals));
   const compared = v ? referenceLines(v, c) : { lines: [], shown: new Set<string>() };

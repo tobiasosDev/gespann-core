@@ -308,6 +308,14 @@ test("the PR comment shows what needs a person and folds the rest away", () => {
   assert.match(clipped, /<a href="https:\/\/x\/change\.mp4"><picture>.*alt="Watch the change"/, "the short video of the change leads");
   assert.match(clipped, /\*\*More videos:\*\* \[whole test\]\(https:\/\/x\/recording\.mp4\)/, "the whole test follows");
   assert.ok(!body.includes("A third sentence"), "the summary keeps whole sentences that fit");
+  assert.doesNotMatch(clipped, /change\.gif/, "no GIF, no image");
+  // With the GIF, the tester's path plays at the top, before the checks, linked to the full video; the button stays.
+  const gif = renderComment({ outcome: judged.outcome, judged, files: ["a.png", "change.gif", "change.mp4", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main", gate: gateLine("failed") });
+  assert.match(gif, /Held as draft[^\n]*\n\n<a href="https:\/\/x\/change\.mp4"><img src="https:\/\/x\/change\.gif" alt="The tester's path, sped up"><\/a>\n\n<h3>Open checks/);
+  assert.match(gif, /alt="Watch the change"/);
+  assert.equal(gif.match(/change\.gif/g)?.length, 1, "the GIF is no screenshot");
+  const gifOnly = renderComment({ outcome: judged.outcome, judged, files: ["change.gif", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
+  assert.match(gifOnly, /<a href="https:\/\/x\/recording\.mp4"><img src="https:\/\/x\/change\.gif"/, "without the clip, the GIF links the whole test");
   const none = renderComment({ outcome: "FAIL", judged: null, error: "sandbox 502", files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "h", baseRef: "main" });
   assert.match(none, /could not test this PR[\s\S]*sandbox 502/);
 });

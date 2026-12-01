@@ -200,6 +200,40 @@ pub fn brand_videos_script(out: &str, intro: &str, outro: &str) -> String {
     .join("\n")
 }
 
+/// The short animated GIF of the tester's path that the PR comment shows at its top (`GIF` in
+/// src/server/comment.ts): GitHub plays no video in a comment, but it shows a GIF.
+pub const GIF: &str = "change.gif";
+/// GitHub shows a larger image from another site only as a link; the GIF stays well below.
+pub const GIF_MAX: u64 = 4 * 1024 * 1024;
+
+/// Makes `GIF` in `out` from the clip of the change (else the flag's on state, else the whole test),
+/// sped up to about 16 s (at least 2x; a long test becomes a time-lapse, since a tester's screen mostly stands still), at most 720 pixels wide. A GIF
+/// over `GIF_MAX` is made again narrower and with fewer frames; when none fits, or ffmpeg fails, there
+/// is none and the PR comment stays as it was. Run before `brand_videos_script`: the GIF shows the test,
+/// not the cards. Prints `gif <source> <speed> <width> <bytes>` or `no gif: <reason>`.
+pub fn gif_script(out: &str) -> String {
+    [
+        format!("cd {} 2>/dev/null || exit 0", q(out)),
+        // A GIF the tester left there is not gespann's.
+        format!("rm -f {GIF} {GIF}.part"),
+        r#"f=; for c in change.mp4 change-flag-on.mp4 recording.mp4; do [ -f "$c" ] && [ ! -L "$c" ] && [ -s "$c" ] && { f="$c"; break; }; done"#.to_string(),
+        r#"[ -n "$f" ] || exit 0"#.to_string(),
+        r#"d="$(ffmpeg -nostdin -hide_banner -i "$f" 2>&1 | sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\).*/\1 \2 \3/p' | head -n 1 | awk '{ print $1 * 3600 + $2 * 60 + $3 }')""#.to_string(),
+        r#"[ -n "$d" ] || { echo "no gif: ffmpeg names no length for $f"; exit 0; }"#.to_string(),
+        r#"x="$(awk -v d="$d" 'BEGIN { x = d / 16; if (x < 2) x = 2; printf "%.2f", x }')""#.to_string(),
+        // A screen mostly stands still: the palette counts only what changes, and only changed rectangles are stored.
+        r#"for a in "720 8" "560 6" "400 5"; do"#.to_string(),
+        r#"  w="${a% *}"; r="${a#* }""#.to_string(),
+        format!(r#"  ffmpeg -nostdin -loglevel error -y -i "$f" -an -vf "setpts=PTS/$x,fps=$r,scale=w='min($w,iw)':h=-2:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle" -t 20 -loop 0 -f gif {GIF}.part || {{ rm -f {GIF}.part; echo "no gif: ffmpeg could not make one from $f"; exit 0; }}"#),
+        format!(r#"  s="$(wc -c < {GIF}.part | tr -d ' ')""#),
+        format!(r#"  if [ -n "$s" ] && [ "$s" -gt 0 ] && [ "$s" -le {GIF_MAX} ]; then mv {GIF}.part {GIF} && echo "gif $f $x $w $s"; exit 0; fi"#),
+        "done".to_string(),
+        format!("rm -f {GIF}.part"),
+        format!(r#"echo "no gif: larger than {GIF_MAX} bytes even at 400 pixels""#),
+    ]
+    .join("\n")
+}
+
 /// Starts a virtual screen for the sandbox at `dir` unless it has a live one, and writes its display to
 /// `dir/.gespann-display` (which `prelude` exports). Does nothing on a machine without `DISPLAY` or Xvfb.
 pub fn screen_script(dir: &str) -> String {
