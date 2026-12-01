@@ -45,7 +45,7 @@ async function providerProcess() {
       n++; fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ path: req.url, headers: req.headers }) + "\\n");
       res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ answer: "call " + n, path: req.url }));
     }); });
-    s.listen(0, "127.0.0.1", () => console.log(s.address().port));`;
+    s.listen(0, "127.0.0.1", () => process.stdout.write(s.address().port + "\\n"));`;
   const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "inherit"] });
   const port = await new Promise<string>((ok) => child.stdout.once("data", (b: Buffer) => ok(b.toString().trim())));
   const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { path: string; headers: IncomingHttpHeaders }) : []);
