@@ -170,7 +170,7 @@ test("merge gate: a person releases a held PR by comment, by Ready for review, o
   assert.deepEqual(gh.calls, ["draft", "check"]);
   await say("/gespann approve", "OWNER");
   assert.equal(gh.calls[2], "ready");
-  assert.match(gh.calls[3] ?? "", /^comment:🔓 Released by @tobi/);
+  assert.match(gh.calls[3] ?? "", /^comment:\*\*Released\*\* by @/);
   assert.equal(db.hold(project().id, 7)?.approved_head, gh.current.head.sha);
   assert.deepEqual(gh.checks.at(-1), { id: 1, conclusion: "neutral", title: "Approved by @tobi without a passing test" }, "a required check lets it merge");
 
@@ -287,22 +287,28 @@ test("the PR comment shows what needs a person and folds the rest away", () => {
     }),
     () => true,
   );
-  const body = renderComment({ outcome: judged.outcome, judged, files: ["a.png", "b.png", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", head: "abcdef123", baseRef: "main", gate: gateLine("failed") });
-  assert.match(body, /^### ⛔ gespann: BLOCKED · 1\/2 checks passed/);
+  const body = renderComment({ outcome: judged.outcome, judged, files: ["a.png", "b.png", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main", gate: gateLine("failed") });
+  assert.match(body, /^<h2>.*<img src="https:\/\/x\/badges\/blocked\.svg"[^>]*alt="Blocked"> Blocked · 1\/2 checks passed<\/h2>/);
+  assert.match(body, /\*\*\[Blocked\]\*\* Most flows work\./);
   assert.match(body, /Held as draft/);
   // The blocked check is in the open, the passed one inside <details>.
   const open = body.slice(0, body.indexOf("<details>"));
-  assert.match(open, /\| ⛔ \| Pricing \\\| shows the new plan \| Landing not built \|/);
+  assert.match(open, /\| <img [^|]*alt="Blocked"> \| Pricing \\\| shows the new plan \| Landing not built \|/);
   assert.doesNotMatch(open, /Sign in works/);
-  assert.match(body, /<summary>✅ 1 passed check<\/summary>/);
-  assert.match(body, /<summary>📸 2 screenshots<\/summary>/);
+  assert.match(body, /<summary>1 passed check<\/summary>/);
+  assert.match(body, /<summary>2 screenshots<\/summary>/);
   // The recording link comes before the screenshots.
-  assert.match(body, /🎬 \*\*\[Watch the recording\]\(https:\/\/x\/recording\.mp4\)\*\*/);
-  assert.ok(body.indexOf("Watch the recording") < body.indexOf("📸"), "recording above the screenshots");
-  const clipped = renderComment({ outcome: judged.outcome, judged, files: ["a.png", "change.mp4", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", head: "abcdef123", baseRef: "main", gate: gateLine("failed") });
-  assert.match(clipped, /🎬 \*\*\[Watch the change\]\(https:\/\/x\/change\.mp4\)\*\* in the tester's recording · \[whole test\]\(https:\/\/x\/recording\.mp4\)/, "the short video of the change leads, the whole test follows");
+  // The run and the video are buttons in the title; GitHub's dark theme gets their dark twins.
+  const title = body.slice(0, body.indexOf("</h2>"));
+  assert.match(title, /<a href="https:\/\/x\/runs\/1"><picture><source media="\(prefers-color-scheme: dark\)" srcset="https:\/\/x\/badges\/view-dark\.svg"><img alt="View in gespann" src="https:\/\/x\/badges\/view\.svg"/);
+  assert.match(title, /<a href="https:\/\/x\/recording\.mp4"><picture>.*alt="Watch recording"/);
+  assert.match(body, /\[Tested by gespann\]\(https:\/\/gespann\.app\//);
+  assert.doesNotMatch(body, /\p{Extended_Pictographic}/u, "icons are images, not emoji");
+  const clipped = renderComment({ outcome: judged.outcome, judged, files: ["a.png", "change.mp4", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main", gate: gateLine("failed") });
+  assert.match(clipped, /<a href="https:\/\/x\/change\.mp4"><picture>.*alt="Watch the change"/, "the short video of the change leads");
+  assert.match(clipped, /\*\*More videos:\*\* \[whole test\]\(https:\/\/x\/recording\.mp4\)/, "the whole test follows");
   assert.ok(!body.includes("A third sentence"), "the summary keeps whole sentences that fit");
-  const none = renderComment({ outcome: "FAIL", judged: null, error: "sandbox 502", files: [], fileUrl: (f) => f, runUrl: "u", head: "h", baseRef: "main" });
+  const none = renderComment({ outcome: "FAIL", judged: null, error: "sandbox 502", files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "h", baseRef: "main" });
   assert.match(none, /could not test this PR[\s\S]*sandbox 502/);
 });
 

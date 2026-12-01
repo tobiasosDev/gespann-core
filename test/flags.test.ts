@@ -213,10 +213,10 @@ test("a difference with the flag off fails the PR, and the comment shows both st
   const off = { ...offCheck, observed: "the old cart button is gone", result: "fail" };
   const j = judged("FAIL", [off, onCheck], tested);
   assert.equal(j.outcome, "FAIL");
-  const body = renderComment({ outcome: j.outcome, judged: j, files: ["off.png", "on.png"], fileUrl: (f) => f, runUrl: "u", head: "abcdef123", baseRef: "main" });
-  assert.match(body, /- Feature flag `new-cart`: off ❌ behaves as before the PR · on ✅ the change works/);
+  const body = renderComment({ outcome: j.outcome, judged: j, files: ["off.png", "on.png"], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
+  assert.match(body, /- Feature flag `new-cart`: off <img [^>]*alt="Failed"> behaves as before the PR · on <img [^>]*alt="Passed"> the change works/);
   const skipped = judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false, why: "the PR removes it" }]);
-  assert.match(renderComment({ outcome: skipped.outcome, judged: skipped, files: [], fileUrl: (f) => f, runUrl: "u", head: "abcdef123", baseRef: "main" }), /Feature flag `new-cart`: not tested, the PR removes it/);
+  assert.match(renderComment({ outcome: skipped.outcome, judged: skipped, files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" }), /Feature flag `new-cart`: not tested, the PR removes it/);
 });
 
 test("a tested flag needs a screenshot in each state the copy reached", () => {
@@ -233,15 +233,17 @@ test("the comment puts the screenshots and videos of both flag states side by si
   const smoke = { expect: "Sign in", observed: "fine", result: "pass", proof: ["signin.png"] };
   const j = judged("PASS", [smoke, offCheck, onCheck], tested);
   const files = ["recording.mp4", "change.mp4", "change-flag-off.mp4", "change-flag-on.mp4", "signin.png", "off.png", "on.png"];
-  const body = renderComment({ outcome: j.outcome, judged: j, files, fileUrl: (f) => `https://x/${f}`, runUrl: "u", head: "abcdef123", baseRef: "main" });
+  const body = renderComment({ outcome: j.outcome, judged: j, files, fileUrl: (f) => `https://x/${f}`, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
   assert.match(body, /<tr><th>new-cart off: as on main<\/th><th>new-cart on: with the change<\/th><\/tr>/);
   assert.match(body, /<tr><td width="50%" valign="top"><a href="https:\/\/x\/off.png">.*<\/td><td width="50%" valign="top"><a href="https:\/\/x\/on.png">/);
-  assert.match(body, /\[Watch the change\]\(https:\/\/x\/change.mp4\)\*\* in the tester's recording · flag \[off\]\(https:\/\/x\/change-flag-off.mp4\) and \[on\]\(https:\/\/x\/change-flag-on.mp4\) · \[whole test\]\(https:\/\/x\/recording.mp4\)/);
+  assert.match(body, /<a href="https:\/\/x\/change.mp4"><picture>.*alt="Watch the change"/, "the change leads, as the button in the title");
+  assert.match(body, /\*\*More videos:\*\* flag \[off\]\(https:\/\/x\/change-flag-off.mp4\) and \[on\]\(https:\/\/x\/change-flag-on.mp4\) · \[whole test\]\(https:\/\/x\/recording.mp4\)/);
   // The folded screenshots keep only what is not side by side already.
-  assert.match(body, /📸 1 screenshot<\/summary>/);
+  assert.match(body, /<summary>1 screenshot<\/summary>/);
   // Without the clip of the change, the two flag clips lead; a flag clip is never taken for the whole test.
-  const noClip = renderComment({ outcome: j.outcome, judged: j, files: files.filter((f) => f !== "change.mp4"), fileUrl: (f) => f, runUrl: "u", head: "abcdef123", baseRef: "main" });
-  assert.match(noClip, /🎬 \*\*Watch the change\*\* with the flag \[off\]\(change-flag-off.mp4\) and \[on\]\(change-flag-on.mp4\) · \[whole test\]\(recording.mp4\)/);
+  const noClip = renderComment({ outcome: j.outcome, judged: j, files: files.filter((f) => f !== "change.mp4"), fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
+  assert.match(noClip, /<a href="change-flag-on.mp4"><picture>.*alt="Watch the change"/, "without a clip, the flag on shows the change");
+  assert.match(noClip, /\*\*More videos:\*\* flag \[off\]\(change-flag-off.mp4\) · \[whole test\]\(recording.mp4\)/);
 });
 
 // Cut from a PR that refuses forks on a shared sandbox host unless the operator opts in: no feature flag.

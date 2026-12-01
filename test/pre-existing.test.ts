@@ -41,11 +41,11 @@ test("pre_existing never hides a failure of the PR", () => {
 
 test("the PR comment shows a pre-existing failure as a note of its own, not as an open check", () => {
   const j = judged("FAIL", [pass, onBase]);
-  const body = renderComment({ outcome: j.outcome, judged: j, files: ["a.png"], fileUrl: (f) => f, runUrl: "u", head: "abcdef123", baseRef: "main" });
-  assert.match(body, /### ✅ gespann: PASS · 1\/2 checks passed · 1 already on `main`/);
+  const body = renderComment({ outcome: j.outcome, judged: j, files: ["a.png"], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
+  assert.match(body, /alt="Passed"> Passed · 1\/2 checks passed · 1 already on <code>main<\/code><\/h2>/);
   assert.match(body, /\*\*Already on `main`\*\*: this check fails on the base branch the same way/);
-  assert.match(body, /\| 🔁 \| the citation expanded in the embed stays expanded \| .* \| CartBadge.tsx line 12/);
-  assert.doesNotMatch(body, /❌/);
+  assert.match(body, /\| <img [^|]*alt="Same on the base"> \| the citation expanded in the embed stays expanded \| .* \| CartBadge.tsx line 12/);
+  assert.doesNotMatch(body, /alt="Failed"/);
 });
 
 test("a focus check is never excused as already on the base: it tests what the PR changes", () => {

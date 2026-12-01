@@ -393,7 +393,7 @@ const TOOLS: Tool[] = [
   {
     name: "get_review",
     title: "Get review",
-    description: "The review of this run as gespann posts it on the pull request, in Markdown (summary, open checks, passed checks, screenshot links). The merge gate's state is in get_run.",
+    description: "The review of this run as gespann posts it on the pull request, in Markdown (title with the outcome and buttons, summary, open checks, passed checks, screenshots). The merge gate's state is in get_run.",
     inputSchema: { type: "object", properties: { run_id: { type: "integer" }, repo: { type: "string" }, pr: { type: "integer", minimum: 1 } }, additionalProperties: false },
     call: (a, v, d) => {
       const { run } = runOf(d, v, a);
