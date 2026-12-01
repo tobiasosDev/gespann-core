@@ -729,6 +729,12 @@ impl Db {
             Ok(all)
         })
     }
+    /// Moves the project's bundle version from `from` to `from + 1`, only when it is still `from`. False
+    /// when another save moved it first.
+    pub fn bump_bundle(&self, project_id: i64, from: i64) -> Result<bool> {
+        self.with(|c| c.execute("update projects set bundle = ? where id = ? and bundle = ?", [from + 1, project_id, from]).map(|n| n == 1))
+    }
+
     pub fn set_slot_bundle(&self, id: i64, bundle: i64) -> Result<()> {
         self.with(|c| c.execute("update slots set bundle = ? where id = ?", [bundle, id]).map(|_| ()))
     }

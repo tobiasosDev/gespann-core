@@ -76,91 +76,49 @@ pub fn stop_record_script() -> String {
     .join("\n")
 }
 
-/// Readies a finished recording for the run page: the video starts at the first frame that is not black
-/// (the screen stays black until the tester opens its browser), has a keyframe every 5 s, and the index
-/// goes to the front. Always re-encoded: hosted sandboxes record with their own recorder, whose
-/// keyframes are 50 s apart, and a seek in the player decodes from the keyframe before it, so scrubbing
-/// a 2000-pixel recording froze the run page. Three minutes take about 4 s on two cores.
-pub fn finish_recording_script(file: &str) -> String {
-    let f = q(file);
-    let tmp = q(&format!("{file}.tmp.mp4"));
-    [
-        format!("test -s {f} || exit 0"),
-        // Black means the empty screen: nearly every pixel at zero. A dark page is not black and stays.
-        format!(r#"o="$(ffmpeg -nostdin -hide_banner -i {f} -vf blackdetect=d=1:pix_th=0.02:pic_th=0.999 -an -f null - 2>&1)""#),
-        r#"b="$(printf '%s\n' "$o" | grep -o 'black_start:0 black_end:[0-9.]*' | head -n 1 | cut -d: -f3)""#.to_string(),
-        r#"d="$(printf '%s\n' "$o" | sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\).*/\1 \2 \3/p' | head -n 1 | awk '{ print $1 * 3600 + $2 * 60 + $3 }')""#.to_string(),
-        // A video that is black throughout keeps its start.
-        r#"s=0; if [ -n "$b" ] && [ -n "$d" ] && awk -v b="$b" -v d="$d" 'BEGIN { exit !(b < d - 0.5) }'; then s="$b"; fi"#.to_string(),
-        // Keyframes by time, not frame count: the hosted recorder's frame rate is not ours. veryfast,
-        // because ultrafast makes the file about twice as large at that spacing.
-        format!(r#"{{ ffmpeg -nostdin -loglevel error -y -ss "$s" -i {f} -an -c:v libx264 -preset veryfast -crf 26 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart {tmp} && test -s {tmp}; }} ||"#),
-        format!("  ffmpeg -nostdin -loglevel error -y -i {f} -c copy -movflags +faststart {tmp} ||"),
-        // A failed ffmpeg may leave half a file: keep the original recording then.
-        format!("  {{ rm -f {tmp}; exit 0; }}"),
-        format!("test -s {tmp} && mv {tmp} {f}"),
-        format!("rm -f {tmp}"),
-    ]
-    .join("\n")
-}
-
-/// Cuts the part of a finished recording that shows the PR's change to `out`: `length` seconds from
-/// `start`, encoded like `finish_recording_script`. Run before that script, which trims the start of
-/// `file`. Writes nothing when the cut fails or starts past the end.
-pub fn clip_recording_script(file: &str, out: &str, start: f64, length: f64) -> String {
-    let (f, o) = (q(file), q(out));
-    let tmp = q(&format!("{out}.tmp.mp4"));
-    [
-        format!("rm -f {o} {tmp}"),
-        format!("test -s {f} || exit 0"),
-        // A window past the end would give an mp4 without frames.
-        format!(r#"d="$(ffmpeg -nostdin -hide_banner -i {f} 2>&1 | sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\).*/\1 \2 \3/p' | head -n 1 | awk '{{ print $1 * 3600 + $2 * 60 + $3 }}')""#),
-        format!(r#"[ -n "$d" ] && awk -v s={start} -v d="$d" 'BEGIN {{ exit !(s < d) }}' || exit 0"#),
-        format!(r#"ffmpeg -nostdin -loglevel error -y -ss {start} -i {f} -t {length} -an -c:v libx264 -preset veryfast -crf 26 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart {tmp} && test -s {tmp} && mv {tmp} {o}"#),
-        format!("rm -f {tmp}"),
-        "true".to_string(),
-    ]
-    .join("\n")
-}
-
-/// Cuts each size of the mirror out of a finished video in one pass: `(out, w, h, x, y)` per size, in
-/// screen pixels, even. Encoded like `clip_recording_script`, sharper: a phone's text is small.
-/// Writes nothing when the video is missing or ffmpeg fails.
-pub fn crop_sizes_script(file: &str, crops: &[(String, u32, u32, u32, u32)]) -> String {
-    let f = q(file);
-    if crops.is_empty() {
-        return "true".to_string();
-    }
-    let tmp = |o: &str| q(&format!("{o}.tmp.mp4"));
-    let split: String = (0..crops.len()).map(|i| format!("[s{i}]")).collect();
-    let cuts: Vec<String> = crops.iter().enumerate().map(|(i, (_, w, h, x, y))| format!("[s{i}]crop={w}:{h}:{x}:{y}[c{i}]")).collect();
-    let filter = format!("[0:v]split={}{split};{}", crops.len(), cuts.join(";"));
-    let outs: Vec<String> = crops
-        .iter()
-        .enumerate()
-        .map(|(i, (o, ..))| format!("-map '[c{i}]' -an -c:v libx264 -preset veryfast -crf 24 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart {}", tmp(o)))
-        .collect();
-    let moves: Vec<String> = crops.iter().map(|(o, ..)| format!("  test -s {t} && mv {t} {}", q(o), t = tmp(o))).collect();
-    let mut lines = vec![format!("test -s {f} || exit 0")];
-    lines.extend(crops.iter().map(|(o, ..)| format!("rm -f {} {}", q(o), tmp(o))));
-    lines.push(format!("if ffmpeg -nostdin -loglevel error -y -i {f} -filter_complex {} {}; then", q(&filter), outs.join(" ")));
-    lines.extend(moves);
-    lines.push("fi".to_string());
-    lines.extend(crops.iter().map(|(o, ..)| format!("rm -f {}", tmp(o))));
-    lines.push("true".to_string());
-    lines.join("\n")
-}
-
-/// Marks a video that already has the gespann intro and outro, so a replayed step adds them once.
+/// Marks a video that has the gespann intro and outro.
 const BRANDED: &str = "gespann-replay";
 
-/// Gives every finished video in `out` a short gespann intro (`intro`, the logo, fading in and out)
-/// and outro (`outro`, logo and gespann.app), on gespann's blue at the video's own size: the videos
-/// are linked from public pull requests. Only gespann's own videos (the recording, the clips of the
-/// change and their size cut-outs), not a tester's. Run last, after the clips and size cut-outs are made
-/// from the plain recording. A video that is already branded, or that ffmpeg cannot brand, stays as it is.
-/// Prints `branded <file>` per video it branded and `not branded <file>: <reason>` per one it could not.
-pub fn brand_videos_script(out: &str, intro: &str, outro: &str) -> String {
+/// A part of the recording that becomes a video of its own: `length` seconds from `start`, counted from
+/// the recording's first frame (before any black start is trimmed).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cut {
+    pub name: String,
+    pub start: f64,
+    pub length: f64,
+}
+
+/// One screen size of the mirror, in screen pixels (even): cut out of the video of the change as
+/// `change`, or, when the run has none, out of the whole recording as `whole`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SizeCut {
+    pub change: String,
+    pub whole: String,
+    pub w: u32,
+    pub h: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+/// Makes every video of a run from its recording in `out`, each encoded once: the clip of the change
+/// (`change`), one per feature-flag state (`flags`), each mirror size cut out (`sizes`) and the recording
+/// itself from its first frame that is not black (the screen stays black until the tester opens its
+/// browser). Each gets the gespann intro (`intro`, the logo fading in and out) and outro (`outro`, logo
+/// and gespann.app) on gespann's blue at its own size in the same encode: the videos are linked from
+/// public pull requests. Before, every video was encoded twice, once cut and once more with the cards.
+///
+/// Every video has a keyframe every 5 s by time (the hosted recorder's keyframes are 50 s apart, and a
+/// seek decodes from the keyframe before it, so scrubbing a 2000-pixel recording froze the run page) and
+/// its index in front. veryfast, because ultrafast makes the files about twice as large at that spacing.
+///
+/// The recording moves to `work` while the videos are cut from it, so a run of the script that was cut
+/// off starts again from the original; `work/videos.done` makes a finished one a no-op. A video whose
+/// cards fail is encoded without them; a recording that cannot be encoded at all stays as it was.
+/// Prints `branded <file>` per video with the cards and `not branded <file>: <reason>` per one without.
+///
+/// Also makes the PR comment's `GIF` (see `gif_fn`), cut from the raw recording, so it shows the test
+/// and not the cards.
+pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Option<&Cut>, flags: &[Cut], sizes: &[SizeCut]) -> String {
     let (i, o) = (q(intro), q(outro));
     // Each card fits a box of the video ($iw x $ih, $ow x $oh): the intro logo is small, the outro has text to read.
     let card = |n: u32, bw: &str, bh: &str, fade: &str| {
@@ -168,36 +126,76 @@ pub fn brand_videos_script(out: &str, intro: &str, outro: &str) -> String {
     };
     let intro_card = card(1, "$iw", "$ih", "fade=t=in:st=0.1:d=0.5:alpha=1,fade=t=out:st=1.2:d=0.4:alpha=1");
     let outro_card = card(2, "$ow", "$oh", "fade=t=in:st=0.1:d=0.5:alpha=1");
-    let filter = format!("{intro_card};{outro_card};[0:v]format=yuv420p,setsar=1[m];[c1][m][c2]concat=n=3:v=1:a=0[v]");
-    [
+    let filter = format!("{intro_card};{outro_card};[0:v]${{pre}}format=yuv420p,setsar=1[m];[c1][m][c2]concat=n=3:v=1:a=0[v]");
+    let x264 = "-c:v libx264 -preset veryfast -crf \"$crf\" -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart -f mp4";
+    let mut lines = vec![
         format!("cd {} 2>/dev/null || exit 0", q(out)),
-        format!("test -s {i} && test -s {o} || exit 0"),
-        // Read once first: ffmpeg loops a card that does not decode for ever.
-        format!(r#"for c in {i} {o}; do ffmpeg -nostdin -v error -i "$c" -f null - >/dev/null 2>&1 || {{ echo "not branded: ffmpeg cannot read $c"; exit 0; }}; done"#),
-        r#"for f in recording.mp4 recording.size-*.mp4 change.mp4 change.size-*.mp4 change-flag-*.mp4; do"#.to_string(),
+        format!("raw={}; done={}", q(&format!("{work}/recording.raw.mp4")), q(&format!("{work}/videos.done"))),
+        r#"[ -e "$done" ] && exit 0"#.to_string(),
+        // A GIF the tester left there is not gespann's.
+        format!("rm -f {GIF} {GIF}.part"),
         // A link could point anywhere; collect() skips links too.
-        r#"  [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] || continue"#.to_string(),
-        r#"  info="$(ffmpeg -nostdin -hide_banner -i "$f" 2>&1)""#.to_string(),
-        format!(r#"  printf '%s\n' "$info" | grep -q {BRANDED} && continue"#),
-        r#"  s="$(printf '%s\n' "$info" | sed -n 's/.*Video: .*, \([0-9][0-9]*\)x\([0-9][0-9]*\)[] ,[].*/\1 \2/p' | head -n 1)""#.to_string(),
-        r#"  [ -n "$s" ] || { echo "not branded $f: ffmpeg names no video size"; continue; }"#.to_string(),
-        r#"  w="${s% *}"; h="${s#* }""#.to_string(),
-        // A `.part` left from before (or a link put there) goes first, so ffmpeg writes a new file.
-        r#"  rm -f "$f.part" || { echo "not branded $f: could not remove $f.part"; continue; }"#.to_string(),
-        r#"  iw=$((w * 6 / 10)); ih=$((h * 3 / 10)); ow=$((w * 9 / 10)); oh=$((h * 6 / 10))"#.to_string(),
-        // `.part`, not `.mp4`: a half file left by a timeout is never collected as a video.
+        r#"if [ ! -s "$raw" ]; then { [ -f recording.mp4 ] && [ ! -L recording.mp4 ] && [ -s recording.mp4 ]; } || exit 0; mv -f recording.mp4 "$raw" || exit 0; fi"#.to_string(),
+        // One decode for the black start, the length and the size. Black means the empty screen: nearly
+        // every pixel at zero. A dark page is not black and stays.
+        r#"info="$(ffmpeg -nostdin -hide_banner -i "$raw" -vf blackdetect=d=1:pix_th=0.02:pic_th=0.999 -an -f null - 2>&1)""#.to_string(),
+        r#"b="$(printf '%s\n' "$info" | grep -o 'black_start:0 black_end:[0-9.]*' | head -n 1 | cut -d: -f3)""#.to_string(),
+        r#"d="$(printf '%s\n' "$info" | sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\).*/\1 \2 \3/p' | head -n 1 | awk '{ print $1 * 3600 + $2 * 60 + $3 }')""#.to_string(),
+        // A video that is black throughout keeps its start.
+        r#"s=0; if [ -n "$b" ] && [ -n "$d" ] && awk -v b="$b" -v d="$d" 'BEGIN { exit !(b < d - 0.5) }'; then s="$b"; fi"#.to_string(),
+        r#"wh="$(printf '%s\n' "$info" | sed -n 's/.*Video: .*, \([0-9][0-9]*\)x\([0-9][0-9]*\)[] ,[].*/\1 \2/p' | head -n 1)"; W=; H=; [ -n "$wh" ] && { W="${wh% *}"; H="${wh#* }"; }"#.to_string(),
+        // Read once first: ffmpeg loops a card that does not decode for ever.
+        format!(r#"brand=0; if test -s {i} && test -s {o}; then brand=1; for c in {i} {o}; do ffmpeg -nostdin -v error -i "$c" -f null - >/dev/null 2>&1 || {{ echo "not branded: ffmpeg cannot read $c"; brand=0; break; }}; done; fi"#),
+        r#"within() { [ -n "$d" ] && awk -v s="$1" -v d="$d" 'BEGIN { exit !(s < d) }'; }"#.to_string(),
+        // enc <file> <from> <seconds or -> <w> <h> <crop w:h:x:y or -> <crf>: one encode of part of the
+        // recording, with the cards when they work. `.part`, not `.mp4`: a half file is never collected.
+        r#"enc() {"#.to_string(),
+        r#"  f="$1"; ss="$2"; len=; [ "$3" = - ] || len="-t $3"; w="$4"; h="$5"; pre=; [ "$6" = - ] || pre="crop=$6,"; crf="$7""#.to_string(),
+        r#"  rm -f "$f" "$f.part""#.to_string(),
+        r#"  if [ "$brand" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then"#.to_string(),
+        r#"    iw=$((w * 6 / 10)); ih=$((h * 3 / 10)); ow=$((w * 9 / 10)); oh=$((h * 6 / 10))"#.to_string(),
         // Variable frame rate: the recording has 5 frames a second, the cards 25, and neither is resampled.
         // -fps_mode is ffmpeg 5.1 and later, -vsync the same option before it.
         format!(
-            r#"  e=; for m in "-fps_mode vfr" "-vsync vfr"; do o="$(ffmpeg -nostdin -loglevel error -y -i "$f" -loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} -filter_complex "{filter}" -map '[v]' -an $m -c:v libx264 -preset veryfast -crf 26 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -metadata comment={BRANDED} -movflags +faststart -f mp4 "$f.part" 2>&1)" && test -s "$f.part" && mv "$f.part" "$f" && {{ echo "branded $f"; e=; break; }}; e="$e${{e:+ / }}$m: $(printf '%s\n' "$o" | tail -n 1 | cut -c1-150)"; done"#
+            r#"    e=; for m in "-fps_mode vfr" "-vsync vfr"; do r="$(ffmpeg -nostdin -loglevel error -y -ss "$ss" $len -i "$raw" -loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} -filter_complex "{filter}" -map '[v]' -an $m {x264} -metadata comment={BRANDED} "$f.part" 2>&1)" && test -s "$f.part" && mv "$f.part" "$f" && {{ echo "branded $f"; return 0; }}; e="$e${{e:+ / }}$m: $(printf '%s\n' "$r" | tail -n 1 | cut -c1-150)"; done"#
         ),
         // The last line ffmpeg wrote with each option names the reason.
-        r#"  [ -z "$e" ] || echo "not branded $f: $e""#.to_string(),
-        r#"  rm -f "$f.part""#.to_string(),
-        "done".to_string(),
+        r#"    echo "not branded $f: $e""#.to_string(),
+        r#"  elif [ "$brand" = 1 ]; then echo "not branded $f: ffmpeg names no video size"; fi"#.to_string(),
+        format!(r#"  ffmpeg -nostdin -loglevel error -y -ss "$ss" $len -i "$raw" -vf "${{pre}}format=yuv420p" -an {x264} "$f.part" && test -s "$f.part" && mv "$f.part" "$f" && return 0"#),
+        r#"  rm -f "$f.part"; return 1"#.to_string(),
+        "}".to_string(),
+    ];
+    lines.extend(gif_fn());
+    // The clips count from the recording's first frame: cut from it before its black start is trimmed.
+    let clip = |c: &Cut, extra: &str| format!("if within {s}; then enc {} {s} {} \"$W\" \"$H\" - 26{extra}; fi", q(&c.name), c.length, s = c.start);
+    // The GIF shows the clip of the change, else the flag's on state, else the whole test: the first of them made.
+    let gif_from = |c: &Cut| format!("[ -n \"${{g:-}}\" ] || g={}", q(&format!("{} {} {}", c.name, c.start, c.length)));
+    if let Some(c) = change {
+        lines.push(clip(c, &format!(" && {{ changed=1; {}; }}", gif_from(c))));
+    }
+    for c in flags {
+        lines.push(clip(c, &if c.name == FLAG_ON { format!(" && {{ {}; }}", gif_from(c)) } else { String::new() }));
+    }
+    // Each size from the change's own part of the recording when it has a clip, else from the whole test.
+    if !sizes.is_empty() {
+        let (start, length) = change.map_or((0.0, 0.0), |c| (c.start, c.length));
+        lines.push("if [ -n \"${changed:-}\" ]; then".to_string());
+        lines.extend(sizes.iter().map(|z| format!("  enc {} {start} {length} {} {} {}:{}:{}:{} 24", q(&z.change), z.w, z.h, z.w, z.h, z.x, z.y)));
+        lines.push("else".to_string());
+        lines.extend(sizes.iter().map(|z| format!("  enc {} \"$s\" - {} {} {}:{}:{}:{} 24", q(&z.whole), z.w, z.h, z.w, z.h, z.x, z.y)));
+        lines.push("fi".to_string());
+    }
+    // From the raw recording before it is encoded: the GIF has no cards.
+    lines.push(r#"if [ -n "${g:-}" ]; then gif $g; else gif recording.mp4 "$s" -; fi"#.to_string());
+    lines.extend([
+        // Last, from the black start. When ffmpeg cannot encode it, its index still goes to the front, or
+        // it stays as it was recorded.
+        r#"enc recording.mp4 "$s" - "$W" "$H" - 26 || { ffmpeg -nostdin -loglevel error -y -i "$raw" -c copy -movflags +faststart -f mp4 recording.mp4.part && test -s recording.mp4.part && mv recording.mp4.part recording.mp4; } || mv -f "$raw" recording.mp4"#.to_string(),
+        r#"rm -f recording.mp4.part; [ -s recording.mp4 ] && rm -f "$raw"; : > "$done""#.to_string(),
         "true".to_string(),
-    ]
-    .join("\n")
+    ]);
+    lines.join("\n")
 }
 
 /// The short animated GIF of the tester's path that the PR comment shows at its top (`GIF` in
@@ -205,33 +203,31 @@ pub fn brand_videos_script(out: &str, intro: &str, outro: &str) -> String {
 pub const GIF: &str = "change.gif";
 /// GitHub shows a larger image from another site only as a link; the GIF stays well below.
 pub const GIF_MAX: u64 = 4 * 1024 * 1024;
+/// The flag's on state, which the GIF shows when the run has no clip of the change.
+const FLAG_ON: &str = "change-flag-on.mp4";
 
-/// Makes `GIF` in `out` from the clip of the change (else the flag's on state, else the whole test),
-/// sped up to about 16 s (at least 2x; a long test becomes a time-lapse, since a tester's screen mostly stands still), at most 720 pixels wide. A GIF
-/// over `GIF_MAX` is made again narrower and with fewer frames; when none fits, or ffmpeg fails, there
-/// is none and the PR comment stays as it was. Run before `brand_videos_script`: the GIF shows the test,
-/// not the cards. Prints `gif <source> <speed> <width> <bytes>` or `no gif: <reason>`.
-pub fn gif_script(out: &str) -> String {
-    [
-        format!("cd {} 2>/dev/null || exit 0", q(out)),
-        // A GIF the tester left there is not gespann's.
-        format!("rm -f {GIF} {GIF}.part"),
-        r#"f=; for c in change.mp4 change-flag-on.mp4 recording.mp4; do [ -f "$c" ] && [ ! -L "$c" ] && [ -s "$c" ] && { f="$c"; break; }; done"#.to_string(),
-        r#"[ -n "$f" ] || exit 0"#.to_string(),
-        r#"d="$(ffmpeg -nostdin -hide_banner -i "$f" 2>&1 | sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\).*/\1 \2 \3/p' | head -n 1 | awk '{ print $1 * 3600 + $2 * 60 + $3 }')""#.to_string(),
-        r#"[ -n "$d" ] || { echo "no gif: ffmpeg names no length for $f"; exit 0; }"#.to_string(),
-        r#"x="$(awk -v d="$d" 'BEGIN { x = d / 16; if (x < 2) x = 2; printf "%.2f", x }')""#.to_string(),
+/// `gif <name> <from> <seconds or ->`: makes `GIF` from that part of the raw recording `$raw` (length
+/// `$d`), the part the video `<name>` shows, without the cards. Sped up to about 16 s (at least 2x; a long
+/// test becomes a time-lapse, since a tester's screen mostly stands still), at most 720 pixels wide. A GIF
+/// over `GIF_MAX` is made again narrower and with fewer frames; when none fits, or ffmpeg fails, there is
+/// none and the PR comment stays as it was. Prints `gif <name> <speed> <width> <bytes>` or `no gif: <reason>`.
+fn gif_fn() -> Vec<String> {
+    vec![
+        "gif() {".to_string(),
+        r#"  gn="$1"; gs="$2"; gt=; [ "$3" = - ] || gt="-t $3""#.to_string(),
+        r#"  [ -n "$d" ] || { echo "no gif: ffmpeg names no length for $gn"; return 0; }"#.to_string(),
+        r#"  gx="$(awk -v d="$d" -v s="$gs" -v l="$3" 'BEGIN { e = d - s; if (l != "-" && l + 0 < e) e = l + 0; x = e / 16; if (x < 2) x = 2; printf "%.2f", x }')""#.to_string(),
         // A screen mostly stands still: the palette counts only what changes, and only changed rectangles are stored.
-        r#"for a in "720 8" "560 6" "400 5"; do"#.to_string(),
-        r#"  w="${a% *}"; r="${a#* }""#.to_string(),
-        format!(r#"  ffmpeg -nostdin -loglevel error -y -i "$f" -an -vf "setpts=PTS/$x,fps=$r,scale=w='min($w,iw)':h=-2:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle" -t 20 -loop 0 -f gif {GIF}.part || {{ rm -f {GIF}.part; echo "no gif: ffmpeg could not make one from $f"; exit 0; }}"#),
-        format!(r#"  s="$(wc -c < {GIF}.part | tr -d ' ')""#),
-        format!(r#"  if [ -n "$s" ] && [ "$s" -gt 0 ] && [ "$s" -le {GIF_MAX} ]; then mv {GIF}.part {GIF} && echo "gif $f $x $w $s"; exit 0; fi"#),
-        "done".to_string(),
-        format!("rm -f {GIF}.part"),
-        format!(r#"echo "no gif: larger than {GIF_MAX} bytes even at 400 pixels""#),
+        r#"  for a in "720 8" "560 6" "400 5"; do"#.to_string(),
+        r#"    gw="${a% *}"; gr="${a#* }""#.to_string(),
+        format!(r#"    ffmpeg -nostdin -loglevel error -y -ss "$gs" $gt -i "$raw" -an -vf "setpts=PTS/$gx,fps=$gr,scale=w='min($gw,iw)':h=-2:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle" -t 20 -loop 0 -f gif {GIF}.part || {{ rm -f {GIF}.part; echo "no gif: ffmpeg could not make one from $gn"; return 0; }}"#),
+        format!(r#"    gb="$(wc -c < {GIF}.part | tr -d ' ')""#),
+        format!(r#"    if [ -n "$gb" ] && [ "$gb" -gt 0 ] && [ "$gb" -le {GIF_MAX} ]; then mv {GIF}.part {GIF} && echo "gif $gn $gx $gw $gb"; return 0; fi"#),
+        "  done".to_string(),
+        format!("  rm -f {GIF}.part"),
+        format!(r#"  echo "no gif: larger than {GIF_MAX} bytes even at 400 pixels""#),
+        "}".to_string(),
     ]
-    .join("\n")
 }
 
 /// Starts a virtual screen for the sandbox at `dir` unless it has a live one, and writes its display to

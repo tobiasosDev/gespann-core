@@ -14,7 +14,7 @@ import type { Viewport } from "./viewports.ts";
  * flows for the repo (CHECKS.md).
  */
 export const DEFAULT_CHECKS = `What the PR changes works as the diff intends, for a normal user, and for an admin when it touches admin pages.
-One neighbouring flow the change could break, and that the repo's own end-to-end tests do not cover, still works.
+When the diff touches code other flows share (a shared component, layout, routing, the data model, an API several pages use), one neighbouring flow the change could break, and that the repo's own end-to-end tests do not cover, still works.
 When the diff reaches what only a production-near copy shows (the production build, its settings and assets, links between the sites the repo deploys), that works on the copy.
 When the change adds or changes a feature flag, the app with the flag off behaves as before the PR, and with it on the change works.`;
 
@@ -57,6 +57,34 @@ export interface TesterInput {
   flags?: FlagChange[];
   /** `macos`: an iOS app in a macOS sandbox, driven in the iOS Simulator instead of Chrome. */
   platform?: Platform;
+  /** A second test after the copy was fixed: only what the copy blocked before is tested again. */
+  retest?: Retest;
+}
+
+/**
+ * What the second test runs, from the first (`settle` in orchestrator/src/verify.rs): the checks the copy
+ * blocked, the issues and target images it could not judge, and the checks that stand as they are.
+ */
+export interface Retest {
+  checks: { expect: string; observed: string; fix?: string | null; flag?: string | null; state?: string | null }[];
+  settled: { expect: string; result: string }[];
+  goals: string[];
+  references: string[];
+}
+
+/** The part of the prompt that narrows a second test to what the copy blocked in the first. */
+function retestRules(t: TesterInput, r: Retest): string[] {
+  return [
+    ...(r.settled.length
+      ? ["This is the second test of this PR. The first test ran on the copy before gespann fixed it. These checks it settled stand as they are, with their proof; do not run them again:", ...r.settled.map((c) => `- ${c.expect} (${c.result})`)]
+      : ["This is the second test of this PR. The first test ran on the copy before gespann fixed it; the copy blocked every check it planned."]),
+    "The copy blocked these checks, and gespann has fixed it for them. Test only these, each with the same text in expect and the same flag and state:",
+    ...r.checks.map((c) => `- ${c.expect}${c.flag && c.state ? ` (flag ${c.flag}, ${c.state})` : ""}. Before: ${c.observed}${c.fix ? ` The copy lacked: ${c.fix}` : ""}`),
+    ...(r.goals.length ? [`Of the issue goals, judge only ${r.goals.join(", ")}; the first test judged the others.`] : t.issues?.length ? ["The first test judged every issue goal: write no goals."] : []),
+    ...(r.references.length ? [`Of the images, compare only ${r.references.join(", ")}; the first test judged the others.`] : t.references?.length ? ["The first test judged every image: write no references."] : []),
+    `Your plan in progress.json and the checks in verdict.json are these checks only; "flags" lists only the flags of these checks. gespann adds what the first test settled to your verdict and works out the result from both. Steps 1 and 2 below shrink to reading the diff once and planning these checks.`,
+    "",
+  ];
 }
 
 /** What the project's sandbox runs on; `macos` means an iOS app built with Xcode, tested in the iOS Simulator. */
@@ -95,7 +123,7 @@ function flagRules(t: TesterInput, site: string): string[] {
     'An operator setting is no feature flag, even when it is an environment variable: a value only whoever runs an installation sets in its environment or config, such as an opt-in for something risky (`ALLOW_SIGNUPS=1`), a provider, a limit or an address. Its default is the behaviour the PR intends, often a new safe default, so with it unset the app may well differ from the base: that difference is the change under test, never a failed check. Test an operator setting like any other change: the default as the diff and the PR text intend it, and the opted-in state too when the recipe sets it or you can set it on the copy. When you cannot reach the opted-in state, it gets no check; say so in the summary. When the copy cannot show the default, that check is blocked like any other. Its checks carry no "flag" and no "state". Tell the two apart by who sets it, not by its name: a PR text or comment calling it an operator or admin setting settles it.',
     "Test each confirmed flag on this copy twice, off first. With several flags, test all of them off first, then switch them on and test all of them on:",
     `- Off, before you switch it on for the first time, so nothing the new feature writes exists yet: the app must behave exactly as on ${t.base}. Check the screens and flows the flag guards against the base code (\`git show ${t.base}:<file>\`): the old behaviour, nothing of the new feature visible, no new errors. Anything a user can notice is a failed check: with the flag off the PR must not affect any user.`,
-    "- On: the change works as the diff intends, plus the neighbouring flow it could break.",
+    "- On: the change works as the diff intends, plus the neighbouring flow it could break when the diff touches code other flows share.",
     `Switch the flag ${ways.length ? ways.join(", or ") : "the way the app does it (its admin page, its flag settings)"}. When you cannot switch it on the copy, the checks of the state you cannot reach are blocked, with \`fix\` saying what the copy needs, e.g. "a flags.switch command in the recipe that switches <key> on the copy".`,
     `Run the checks of one state one after the other, and mark them "state" in ${t.work}/progress.json too: each state gets a short video of its own, and the run page and the PR comment show off and on side by side. Every state you can reach gets at least one screenshot in the proof of its checks, at best of the same screen in both states (e.g. \`cart-off.png\` and \`cart-on.png\`), so a reviewer compares the two pictures; off and on are always two files, even when they look alike.`,
     'Each of these checks carries "flag" (the key) and "state" ("off" or "on"), and its expect starts with the flag and state, e.g. "[<key> off] ...". A flag gespann listed that is no feature flag (an operator setting, for instance), never reaches a user, or that the PR removes gets "tested": false and "why"; test what the PR leaves instead like any other change. An operator setting gespann did not list gets no entry in "flags".',
@@ -194,6 +222,7 @@ export function testerPrompt(t: TesterInput): string {
     ...CI_RULE(t.work),
     ...flagRules(t, site),
     ...referenceRules(t),
+    ...(t.retest ? retestRules(t, t.retest) : []),
     "Steps:",
     `1. Read the PR text in ${t.work}/pr.md${issues.length ? `, ${t.work}/issues.md,` : ""} and the change with \`git diff ${t.base}...${t.head}\` in one command. Decide which behaviour a user can observe. If nothing observable changed (CI, tests, tooling, docs only), write the verdict SKIP and stop after step 5.`,
     ...(issues.length
@@ -201,12 +230,12 @@ export function testerPrompt(t: TesterInput): string {
           `   This PR says it resolves ${issues.length === 1 ? "the issue" : "the issues"} ${issues.join(", ")}. Read ${t.work}/issues.md: title and description of each. The description says what the change has to achieve; that is the goal, not what the PR text claims. Write down each issue's goal in one sentence. A SKIP needs every goal met as well, judged from the diff.`,
         ]
       : []),
-    `2. Write a short test plan from the diff and the criteria above${issues.length ? ", and at least one check per issue goal" : ""}${t.references?.length ? ", and one check per target image" : ""}, not from the PR text alone: the checks that matter, usually 4 to 8, not every variant. Do not read unrelated source files once the diff is clear. Before each action, state the result you expect.`,
+    `2. Write a short test plan from the diff and the criteria above${issues.length ? ", and at least one check per issue goal" : ""}${t.references?.length ? ", and one check per target image" : ""}, not from the PR text alone: the checks that matter, usually 3 to 5 and at most 5 focus checks, not every variant. Do not read unrelated source files once the diff is clear, and do not explore pages or flows the diff does not reach. Before each action, state the result you expect.`,
     `   People watch the run live. As soon as the plan stands, write it to ${t.work}/progress.json, exactly this shape: {"checks":[{"expect":"...","result":null,"focus":true,"state":"only for checks of a feature flag: off or on"}],"now":"what you are doing, in a few plain words"}. Update the file only when a check starts ("result": "running", updating "now") and when a check finishes ("result": "pass" | "fail" | "blocked", with a short "observed"), not between individual clicks; when a check finishes, combine taking its screenshot and updating progress.json in one shell command. It only shows progress; verdict.json stays the result.`,
     `   Add "focus": true to the checks that show what this PR changes, not to a smoke test or the neighbouring flow. The run page and the PR comment lead with a short video of the recording from the first of them to the last, so a reviewer sees only the change: run the focus checks one after the other. Before you set a focus check "running", do what only leads to it (sign in, load seed data, open the page where the change starts), so that video starts where the change does; when the PR changes sign-in or setup itself, that is part of the check.`,
     ios
-      ? `3. Drive the change in the app the way a user would, in ${SIMULATOR}: look, tap, type, look again. Move between screens through the app's own navigation. Check the changed behaviour and one neighbouring flow it could break that the repo's own tests do not cover.`
-      : `3. Drive the change in the copy the way a user would, with the computer tools: open ${mirror ?? t.url} in Chrome, look, click, type, look again. Move between pages through the app's own links and menus. Check the changed behaviour and one neighbouring flow it could break that the repo's own tests do not cover.`,
+      ? `3. Drive the change in the app the way a user would, in ${SIMULATOR}: look, tap, type, look again. Move between screens through the app's own navigation. Check the changed behaviour. Add one neighbouring flow it could break that the repo's own tests do not cover only when the diff touches code other flows share (a shared component, layout, routing, the data model, an API several pages use); a change that stays on its own page gets no such check.`
+      : `3. Drive the change in the copy the way a user would, with the computer tools: open ${mirror ?? t.url} in Chrome, look, click, type, look again. Move between pages through the app's own links and menus. Check the changed behaviour. Add one neighbouring flow it could break that the repo's own tests do not cover only when the diff touches code other flows share (a shared component, layout, routing, the data model, an API several pages use); a change that stays on its own page gets no such check.`,
     ...(t.testerNote ? [`   ${t.testerNote}`] : []),
     ...(mirror && canvas
       ? [
@@ -454,6 +483,16 @@ export function repairPrompt(r: RepairInput): string {
   return setupRepairPrompt(r, setup);
 }
 
+/**
+ * How a repair proves its fix: on a web copy without a browser (HTTP and data checks take seconds, a
+ * walkthrough in Chrome minutes, and the tester walks through the fixed copy in the same run anyway); an
+ * iOS app has no URL to ask, so it is looked at in the simulator.
+ */
+function repairProof(r: RepairInput, what: string): string {
+  if (r.platform === "macos") return `Look at the app in ${SIMULATOR} and confirm ${what}.${r.testerNote ? ` ${r.testerNote}` : ""}`;
+  return `Confirm ${what} without a browser: \`curl\` the page, route or API the check needs (its status and a telling piece of its content), or query the service, fake or database behind it. Do not click through the app in Chrome: the tester does that next, on the fixed copy, in the same run.`;
+}
+
 const gapList = (gaps: RepairInput["gaps"]) => gaps.map((g) => `- Check: ${g.expect}\n  Observed: ${g.observed}\n  The copy lacks: ${g.fix}`).join("\n");
 
 /**
@@ -461,7 +500,6 @@ const gapList = (gaps: RepairInput["gaps"]) => gaps.map((g) => `- Check: ${g.exp
  * as it is unless a setup gap needs changing too. The tester itself never writes data: it only tests.
  */
 function dataRepairPrompt(r: RepairInput, dir: string, data: RepairInput["gaps"], setup: RepairInput["gaps"]): string {
-  const look = r.platform === "macos" ? `Look at the app in ${SIMULATOR}` : "Open it in Chrome with the computer tools";
   return `You maintain the production-near copy that acceptance tests of ${r.repo} run on. The repository is checked out at ${r.repoDir}, as the pull request merged onto its base. The recipe and its scripts are in ${r.projectDir} (verify.yml, scripts, NOTES.md, CHECKS.md); the recipe format is in ${r.projectDir}/../core/docs/recipe.md.
 
 A tester just ran on this copy and could not test these checks, because the copy lacks stored data that only this pull request's test needs and no user can create through the app during the test:
@@ -480,7 +518,7 @@ ${gapList(setup)}
     : ""
 }
 Prove it works before you stop:
-- \`gespann verify prepare --recipe ${r.projectDir}/verify.yml --pr 0 --head HEAD --base HEAD --data ${dir}/data.sh\` brings the copy up with the data. ${look} and confirm each state shows where the check looks for it.${r.testerNote ? ` ${r.testerNote}` : ""}
+- \`gespann verify prepare --recipe ${r.projectDir}/verify.yml --pr 0 --head HEAD --base HEAD --data ${dir}/data.sh\` brings the copy up with the data. ${repairProof(r, "each state is there where the check looks for it")}
 - \`gespann verify finish --recipe ${r.projectDir}/verify.yml\` tears it down. Leave nothing running.
 
 ${
@@ -503,7 +541,7 @@ When the copy lacks a real outside account or machine (a provider account, a Mac
 
 Prove it works before you stop:
 - \`gespann recipe --file ${r.projectDir}/verify.yml\` validates.
-- \`gespann verify prepare --recipe ${r.projectDir}/verify.yml --pr 0 --head HEAD --base HEAD\` brings the copy up. ${r.platform === "macos" ? `Look at the app in ${SIMULATOR}` : "Open it in Chrome with the computer tools"} and confirm the missing part now works.${r.testerNote ? ` ${r.testerNote}` : ""}
+- \`gespann verify prepare --recipe ${r.projectDir}/verify.yml --pr 0 --head HEAD --base HEAD\` brings the copy up. ${repairProof(r, "the missing part now works")}
 - \`gespann verify finish --recipe ${r.projectDir}/verify.yml\` tears it down. Leave nothing running.
 
 Only if not even a fake can stand in (physical hardware the app reads, such as a camera or a sensor), change nothing and start your reply with "cannot:" and the reason. Otherwise reply with what you changed, in two or three sentences.

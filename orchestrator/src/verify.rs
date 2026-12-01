@@ -444,6 +444,18 @@ pub fn same_screens(thumbs: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Stri
     alias
 }
 
+/// The published verdict.json with its proof pointed at the kept screenshots (`with_aliases`), so the
+/// downloadable file names only files the run kept. `None` leaves the file as it is: no screenshot was
+/// left out, or it is no verdict object.
+pub fn aliased_verdict(raw: &[u8], alias: &BTreeMap<String, String>) -> Option<Vec<u8>> {
+    if alias.is_empty() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(raw).ok().filter(Value::is_object)?;
+    let aliased = with_aliases(&serde_json::json!({ "verdict": v }), alias);
+    Some(format!("{:#}\n", aliased["verdict"]).into_bytes())
+}
+
 /// Points the verdict's proof at the kept screenshots, each listed once.
 pub fn with_aliases(j: &Value, alias: &BTreeMap<String, String>) -> Value {
     if alias.is_empty() || !j.get("verdict").is_some_and(Value::is_object) {
@@ -580,6 +592,271 @@ pub fn combine(first: &Value, second: &Value) -> Option<(Value, Vec<String>)> {
         judged["data"] = data.clone();
     }
     Some((judged, carried))
+}
+
+/// What the first test settled, for a second test that runs only what the copy blocked before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Settled {
+    /// The first test's whole verdict, its proof renamed with `FIRST`: what passed or failed stands, and
+    /// each blocked entry waits for the second test's result (`merge_settled`). `finish` of the second test
+    /// adds what it tests to it before judging (`work/settled.json`, `mergeSettled` in verdict.ts); the
+    /// orchestrator's own `merge_settled` is the result that counts.
+    pub verdict: Value,
+    /// The first test's proof files the verdict names, its top-level proof included, as they are named
+    /// in its out dir.
+    pub files: Vec<String>,
+    /// What the second tester gets: the blocked checks to test again, the settled ones it leaves alone,
+    /// and the issues and images whose result the copy blocked (`retest` in the tester prompt).
+    pub retest: Value,
+}
+
+fn is_blocked(e: &Value) -> bool {
+    e["result"] == "blocked"
+}
+
+/// A target image whose comparison the copy blocked; any other image's entry stands as it is.
+fn open_reference(r: &Value) -> bool {
+    r["target"] == true && is_blocked(r)
+}
+
+/// How the first test's failures read next to checks of the fixed copy.
+const BEFORE_FIX: &str = "In the first test, before the copy was fixed: ";
+/// How a blocked entry reads that the second test left out: it stays blocked.
+const NOT_AGAIN: &str = "The second test did not test this again after the copy was fixed. Before: ";
+/// Starts the summary's part about the second test.
+const AFTER_FIX: &str = "After the copy was fixed, the checks it had blocked were tested again";
+
+/// `observed` with `prefix` in front, once.
+fn noted(e: &Value, prefix: &str) -> Value {
+    let mut e = e.clone();
+    let o = e["observed"].as_str().unwrap_or("");
+    if !o.starts_with(prefix) {
+        e["observed"] = Value::String(format!("{prefix}{o}"));
+    }
+    e
+}
+
+/// The first test's result split into what stands and what the second test runs again: every check, goal
+/// and target image that passed or failed stands, with its proof (a real failure is never tested away),
+/// and only the blocked ones are tested again. `None` when the first test has no clean verdict, blocked no
+/// check, or nothing of it stands: the second test then runs in full.
+pub fn settle(first: &Value) -> Option<Settled> {
+    if !clean(first) {
+        return None;
+    }
+    let v = &first["verdict"];
+    let list = |key: &str| v.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+    let (checks, goals, refs) = (list("checks"), list("goals"), list("references"));
+    let open_checks: Vec<&Value> = checks.iter().filter(|c| is_blocked(c)).collect();
+    // A screenshot the first test took stands too, even when the copy blocked every check: the second
+    // test then runs them all, and the screenshot stays in the result.
+    let shot = v.get("proof").and_then(Value::as_array).is_some_and(|p| p.iter().any(|f| f.as_str().is_some_and(|f| !f.trim().is_empty())));
+    let stands = checks.iter().any(|c| !is_blocked(c)) || goals.iter().any(|g| !is_blocked(g)) || refs.iter().any(|r| r["target"] == true && !is_blocked(r)) || shot;
+    if open_checks.is_empty() || !stands {
+        return None;
+    }
+    let mut files: Vec<String> = vec![];
+    let mut add = |names: &[String]| {
+        for f in names {
+            if !files.contains(f) {
+                files.push(f.clone());
+            }
+        }
+    };
+    let names = |e: &Value, key: &str| -> Vec<String> { e.get(key).and_then(Value::as_array).map(|p| p.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default() };
+    let renamed = |names: &[String]| -> Value { names.iter().map(|f| Value::String(format!("{FIRST}{f}"))).collect() };
+    let moved = |e: &Value, add: &mut dyn FnMut(&[String])| {
+        let mut e = e.clone();
+        if e.get("proof").is_some_and(Value::is_array) {
+            let n = names(&e, "proof");
+            add(&n);
+            e["proof"] = renamed(&n);
+        }
+        e
+    };
+    let kept_checks: Vec<Value> = checks.iter().map(|c| moved(&if c["result"] == "fail" { noted(c, BEFORE_FIX) } else { c.clone() }, &mut add)).collect();
+    let kept_goals: Vec<Value> = goals.iter().map(|g| moved(g, &mut add)).collect();
+    let kept_refs: Vec<Value> = refs.iter().map(|r| moved(r, &mut add)).collect();
+    // A screenshot only the top-level proof names comes along too.
+    add(&names(v, "proof"));
+    let mut verdict = serde_json::json!({ "summary": v["summary"].as_str().unwrap_or(""), "checks": kept_checks, "proof": renamed(&files) });
+    if v.get("goals").is_some_and(Value::is_array) {
+        verdict["goals"] = Value::Array(kept_goals);
+    }
+    if v.get("references").is_some_and(Value::is_array) {
+        verdict["references"] = Value::Array(kept_refs);
+    }
+    if let Some(flags) = v.get("flags").filter(|f| f.is_array()) {
+        verdict["flags"] = flags.clone();
+    }
+    let short = |c: &Value| serde_json::json!({ "expect": c["expect"], "result": c["result"] });
+    let retest = serde_json::json!({
+        "checks": open_checks.iter().map(|c| serde_json::json!({ "expect": c["expect"], "observed": c["observed"], "fix": c.get("fix").cloned().unwrap_or(Value::Null), "flag": c.get("flag").cloned().unwrap_or(Value::Null), "state": c.get("state").cloned().unwrap_or(Value::Null) })).collect::<Vec<_>>(),
+        "settled": checks.iter().filter(|c| !is_blocked(c)).map(short).collect::<Vec<_>>(),
+        "goals": goals.iter().filter(|g| is_blocked(g)).map(|g| g["issue"].clone()).collect::<Vec<_>>(),
+        "references": refs.iter().filter(|r| open_reference(r)).map(|r| r["image"].clone()).collect::<Vec<_>>(),
+    });
+    Some(Settled { verdict, files, retest })
+}
+
+/// A check as the first and the second test both name it: its whole text, a leading `[size]` or
+/// `[flag state]` included, without case or extra spaces (`checkKey` in verdict.ts), and its flag and
+/// state. The same text at two screen sizes or in two flag states stays two checks: a desktop pass never
+/// answers a check the copy blocked on the phone.
+fn check_key(c: &Value) -> (String, String, String) {
+    let t = c["expect"].as_str().unwrap_or("");
+    let part = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    (t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(), part("flag"), part("state"))
+}
+
+fn same_ref(a: &Value, b: &Value) -> bool {
+    a.as_str().unwrap_or("").trim().to_lowercase() == b.as_str().unwrap_or("").trim().to_lowercase()
+}
+
+/// Goals or target images of both tests, by `id`: an entry the copy blocked takes the second test's
+/// entry, or stays blocked when it has none; an entry the first test judged stands, unless the second
+/// test found it missed. `open` says which entries the second test was to judge again; `fits` which of
+/// the second test's entries can answer one: a blocked target image only a comparison with it as a target,
+/// never an entry that calls it no target and compares nothing.
+fn merge_by(first: &[Value], next: &[Value], id: &str, open: fn(&Value) -> bool, fits: fn(&Value) -> bool) -> Vec<Value> {
+    let mut out: Vec<Value> = first
+        .iter()
+        .map(|f| match next.iter().find(|n| same_ref(&n[id], &f[id])) {
+            Some(n) if fits(n) && (open(f) || n["result"] == "missed") => n.clone(),
+            Some(_) if open(f) => noted(f, NOT_AGAIN),
+            Some(_) => f.clone(),
+            None if open(f) => noted(f, NOT_AGAIN),
+            None => f.clone(),
+        })
+        .collect();
+    out.extend(next.iter().filter(|n| !first.iter().any(|f| same_ref(&f[id], &n[id]))).cloned());
+    out
+}
+
+/// The run's result after a second test of only what the copy blocked: the first test's settled verdict
+/// (`Settled::verdict`) with the second test's judged result (`second`) added. Every check that passed or
+/// failed stays as it was, a failure included: the second test never replaces it; one it ran again with the
+/// same result counts once. Every blocked check, goal and target image takes the second test's result for
+/// it, and stays blocked when the second test has none (a second test that skipped or wrote no checks
+/// leaves them blocked, never passed). The verdict and outcome follow from all entries together. The
+/// result is the same whether or not the second test's `finish` already merged them (`mergeSettled` in
+/// verdict.ts), and whatever the sandbox's CLI did: this is the result that counts.
+pub fn merge_settled(settled: &Value, second: &Value) -> Value {
+    let list = |v: &Value, key: &str| v.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+    let sv = &second["verdict"];
+    let (first_checks, next_checks) = (list(settled, "checks"), list(sv, "checks"));
+    let mut used = vec![false; next_checks.len()];
+    // Independent of the order of the first test's entries (`mergeSettled` in verdict.ts): a settled check first
+    // sets aside its own unchanged copy (a second test that already merged), then blocked checks take the rest of
+    // their key. A blocked check that finds nothing else takes a set-aside copy: a rerun that happens to read exactly
+    // like a settled pass answers it. Only then does a settled check absorb a rerun with its result. A pass never
+    // eats the rerun a blocked check needs.
+    let mut copy = vec![false; next_checks.len()];
+    for f in first_checks.iter().filter(|f| !is_blocked(f)) {
+        if let Some(i) = (0..next_checks.len()).find(|&i| !used[i] && next_checks[i] == *f) {
+            used[i] = true;
+            copy[i] = true;
+        }
+    }
+    // A blocked check's own left-over copy (a second test that already merged and left it blocked) answers nothing:
+    // the check writes it again itself when nothing else answers it, so two blocked checks of one key never grow by one.
+    for f in first_checks.iter().filter(|f| is_blocked(f)) {
+        let left = noted(f, NOT_AGAIN);
+        if let Some(i) = (0..next_checks.len()).find(|&i| !used[i] && next_checks[i] == left) {
+            used[i] = true;
+        }
+    }
+    let mut checks: Vec<Value> = vec![];
+    for f in &first_checks {
+        if !is_blocked(f) {
+            checks.push(f.clone());
+            continue;
+        }
+        let key = check_key(f);
+        let mut found: Vec<usize> = (0..next_checks.len()).filter(|&i| !used[i] && check_key(&next_checks[i]) == key).collect();
+        if found.is_empty() {
+            found.extend((0..next_checks.len()).find(|&i| copy[i] && check_key(&next_checks[i]) == key));
+        }
+        for &i in &found {
+            used[i] = true;
+            copy[i] = false;
+            checks.push(next_checks[i].clone());
+        }
+        if found.is_empty() {
+            checks.push(noted(f, NOT_AGAIN));
+        }
+    }
+    for f in first_checks.iter().filter(|f| !is_blocked(f)) {
+        let key = check_key(f);
+        for (i, n) in next_checks.iter().enumerate() {
+            if !used[i] && check_key(n) == key && n["result"] == f["result"] {
+                used[i] = true;
+            }
+        }
+    }
+    checks.extend(next_checks.iter().zip(&used).filter(|(_, u)| !**u).map(|(n, _)| n.clone()));
+    let has = |v: &Value, key: &str| v.get(key).is_some_and(Value::is_array);
+    let goals = (has(settled, "goals") || has(sv, "goals")).then(|| merge_by(&list(settled, "goals"), &list(sv, "goals"), "issue", is_blocked, |_| true));
+    let references = (has(settled, "references") || has(sv, "references")).then(|| merge_by(&list(settled, "references"), &list(sv, "references"), "image", open_reference, |n| n["target"] == true));
+    let flags = (has(settled, "flags") || has(sv, "flags")).then(|| {
+        let (first, next) = (list(settled, "flags"), list(sv, "flags"));
+        let mut out: Vec<Value> = first.iter().map(|f| next.iter().find(|n| n["flag"] == f["flag"]).filter(|n| !(f["tested"] == true && n["tested"] != true)).unwrap_or(f).clone()).collect();
+        out.extend(next.iter().filter(|n| !first.iter().any(|f| f["flag"] == n["flag"])).cloned());
+        out
+    });
+    let mut proof: Vec<Value> = vec![];
+    for p in list(settled, "proof").into_iter().chain(list(sv, "proof")) {
+        if !proof.contains(&p) {
+            proof.push(p);
+        }
+    }
+    let targets: Vec<&Value> = references.iter().flatten().filter(|r| r["target"] == true).collect();
+    let goals_all: Vec<&Value> = goals.iter().flatten().collect();
+    let missed = goals_all.iter().chain(&targets).any(|e| e["result"] == "missed");
+    let blocked = checks.iter().chain(goals_all.iter().copied()).chain(targets.iter().copied()).any(is_blocked);
+    let written = if missed || checks.iter().any(|c| c["result"] == "fail") { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
+    // A failure marked as already on the base branch is not the PR's (`judge` in verdict.ts); the base test checks the mark later.
+    let failed = checks.iter().any(|c| c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()));
+    let mut problems: Vec<Value> = list(second, "problems");
+    let mut outcome = if missed || failed { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
+    if outcome == "PASS" {
+        let image = |f: &Value| f.as_str().is_some_and(|f| [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| f.to_ascii_lowercase().ends_with(e)));
+        let mut problem = |p: &str| {
+            if !problems.iter().any(|x| x == p) {
+                problems.push(Value::String(p.into()));
+            }
+        };
+        if checks.is_empty() {
+            problem("PASS without checks");
+        }
+        if !proof.iter().any(image) {
+            problem("PASS without a screenshot in proof");
+        }
+    }
+    if !problems.is_empty() {
+        outcome = "FAIL";
+    }
+    let s2 = sv["summary"].as_str().unwrap_or("").trim();
+    let summary = if s2.contains(AFTER_FIX) {
+        s2.to_string()
+    } else {
+        [settled["summary"].as_str().unwrap_or("").trim().to_string(), if s2.is_empty() { format!("{AFTER_FIX}.") } else { format!("{AFTER_FIX}: {s2}") }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+    };
+    let mut verdict = serde_json::json!({ "verdict": written, "summary": summary, "checks": checks, "proof": proof });
+    if let Some(g) = goals {
+        verdict["goals"] = Value::Array(g);
+    }
+    if let Some(r) = references {
+        verdict["references"] = Value::Array(r);
+    }
+    if let Some(f) = flags {
+        verdict["flags"] = Value::Array(f);
+    }
+    let mut judged = second.clone();
+    judged["verdict"] = verdict;
+    judged["outcome"] = Value::String(outcome.into());
+    judged["problems"] = Value::Array(problems);
+    judged
 }
 
 /// Prefix of the base test's proof files next to the PR's.
@@ -971,6 +1248,256 @@ mod tests {
         let mut tested = untested.clone();
         tested["verdict"]["flags"] = json!([{"flag": "new-cart", "tested": true, "how": "flags.switch"}]);
         assert_eq!(combine(&first, &tested).unwrap().0["verdict"]["flags"], json!([{"flag": "new-cart", "tested": true, "how": "flags.switch"}]));
+    }
+
+    #[test]
+    fn the_second_test_runs_only_what_the_copy_blocked_and_a_first_failure_stands() {
+        // Run 314: a real failure of the first test must never be tested away by the second.
+        let first = json!({
+            "outcome": "FAIL", "problems": [],
+            "verdict": {"verdict": "FAIL", "summary": "the report breaks", "proof": ["login.png", "report-error.png", "zotero.png", "overview.png"], "checks": [
+                {"expect": "sign in", "observed": "ok", "result": "pass", "proof": ["login.png"]},
+                {"expect": "open the report", "observed": "React error #185", "result": "fail", "proof": ["report-error.png"], "focus": true},
+                {"expect": "pair Zotero", "observed": "no Zotero client", "result": "blocked", "fix": "provide a Zotero test client", "gap": "setup", "proof": ["zotero.png"]}
+            ],
+            "goals": [{"issue": "#7", "goal": "g", "observed": "report breaks", "result": "missed", "proof": ["report-error.png"]}, {"issue": "#8", "goal": "h", "observed": "needs Zotero", "result": "blocked"}],
+            "references": [{"image": "reference-1.png", "target": true, "why": "mockup", "observed": "needs Zotero", "result": "blocked"}, {"image": "reference-2.png", "target": false, "why": "old screen", "observed": ""}],
+            "flags": [{"flag": "new-report", "tested": false, "why": "operator setting"}]}
+        });
+        let s = settle(&first).expect("the passed and failed checks stand");
+        let checks: Vec<(&str, &str)> = s.verdict["checks"].as_array().unwrap().iter().map(|c| (c["expect"].as_str().unwrap(), c["result"].as_str().unwrap())).collect();
+        assert_eq!(checks, [("sign in", "pass"), ("open the report", "fail"), ("pair Zotero", "blocked")], "the blocked check waits for the second test's result");
+        assert_eq!(s.verdict["checks"][1]["proof"], json!(["first-report-error.png"]));
+        assert!(s.verdict["checks"][1]["observed"].as_str().unwrap().starts_with("In the first test, before the copy was fixed: React error #185"));
+        assert_eq!(s.verdict["checks"][0]["observed"], "ok", "a pass reads as it was");
+        // Every screenshot comes along, also one only the top-level proof names.
+        assert_eq!(s.files, ["login.png", "report-error.png", "zotero.png", "overview.png"]);
+        assert_eq!(s.verdict["proof"], json!(["first-login.png", "first-report-error.png", "first-zotero.png", "first-overview.png"]));
+        assert_eq!(s.verdict["goals"][0], json!({"issue": "#7", "goal": "g", "observed": "report breaks", "result": "missed", "proof": ["first-report-error.png"]}));
+        assert_eq!(s.verdict["goals"][1]["result"], "blocked");
+        assert_eq!(s.verdict["references"].as_array().unwrap().len(), 2);
+        assert_eq!(s.verdict["flags"], first["verdict"]["flags"]);
+        assert!(s.verdict.get("verdict").is_none(), "the merge works the verdict out from both tests");
+        assert_eq!(s.retest["checks"], json!([{"expect": "pair Zotero", "observed": "no Zotero client", "fix": "provide a Zotero test client", "flag": null, "state": null}]));
+        assert_eq!(s.retest["settled"], json!([{"expect": "sign in", "result": "pass"}, {"expect": "open the report", "result": "fail"}]));
+        assert_eq!(s.retest["goals"], json!(["#8"]));
+        assert_eq!(s.retest["references"], json!(["reference-1.png"]));
+    }
+
+    #[test]
+    fn a_second_test_runs_in_full_when_nothing_of_the_first_stands() {
+        let all_blocked = json!({"outcome": "BLOCKED", "problems": [], "verdict": {"verdict": "BLOCKED", "summary": "", "proof": [], "checks": [{"expect": "a", "observed": "o", "result": "blocked", "fix": "f"}]}});
+        assert!(settle(&all_blocked).is_none());
+        // Every check blocked, but the first test judged an issue goal: that goal stands.
+        let mut judged_goal = all_blocked.clone();
+        judged_goal["verdict"]["goals"] = json!([{"issue": "#7", "goal": "g", "observed": "the text is there", "result": "met", "proof": ["text.png"]}]);
+        let s = settle(&judged_goal).expect("the judged goal stands");
+        assert_eq!(s.verdict["goals"][0]["result"], "met");
+        assert_eq!(s.files, ["text.png"]);
+        assert_eq!(s.retest["settled"], json!([]));
+        let mut broken = all_blocked.clone();
+        broken["verdict"]["checks"].as_array_mut().unwrap().push(json!({"expect": "b", "observed": "o", "result": "pass"}));
+        assert!(settle(&broken).is_some());
+        broken["problems"] = json!(["proof files missing: x.png"]);
+        assert!(settle(&broken).is_none(), "a verdict with problems is no ground to stand on");
+        assert!(settle(&json!({"outcome": "FAIL", "problems": [], "verdict": null})).is_none());
+    }
+
+    fn judged_of(verdict: Value) -> Value {
+        json!({ "verdict": verdict, "outcome": verdict["verdict"], "problems": [] })
+    }
+
+    fn results(j: &Value) -> Vec<(String, String)> {
+        j["verdict"]["checks"].as_array().unwrap().iter().map(|c| (c["expect"].as_str().unwrap().to_string(), c["result"].as_str().unwrap().to_string())).collect()
+    }
+
+    #[test]
+    fn a_blocked_check_the_second_test_left_out_stays_blocked_and_never_passes() {
+        // Astra's case: the first test passed A and was blocked on B; the second wrote SKIP without checks.
+        let first = judged_of(json!({"verdict": "BLOCKED", "summary": "B needs mail", "proof": ["a.png"], "checks": [
+            {"expect": "A", "observed": "ok", "result": "pass", "proof": ["a.png"]},
+            {"expect": "B", "observed": "no mail service", "result": "blocked", "fix": "fake the mail service"}
+        ]}));
+        let s = settle(&first).unwrap();
+        let skip = judged_of(json!({"verdict": "SKIP", "summary": "nothing to test", "checks": [], "proof": []}));
+        let m = merge_settled(&s.verdict, &skip);
+        assert_eq!(m["outcome"], "BLOCKED", "never PASS: B has no result");
+        assert_eq!(m["verdict"]["verdict"], "BLOCKED");
+        assert_eq!(results(&m), [("A".into(), "pass".into()), ("B".into(), "blocked".into())]);
+        assert!(m["verdict"]["checks"][1]["observed"].as_str().unwrap().starts_with("The second test did not test this again"));
+        // No verdict entries at all: the same.
+        assert_eq!(merge_settled(&s.verdict, &json!({"verdict": {"verdict": "PASS", "summary": ""}, "outcome": "PASS", "problems": []}))["outcome"], "BLOCKED");
+        // B tested and passed: PASS, with the first test's screenshot.
+        let passed = judged_of(json!({"verdict": "PASS", "summary": "mail sent", "checks": [{"expect": "B", "observed": "sent", "result": "pass", "proof": ["b.png"]}], "proof": ["b.png"]}));
+        let m = merge_settled(&s.verdict, &passed);
+        assert_eq!((m["outcome"].as_str(), m["verdict"]["verdict"].as_str()), (Some("PASS"), Some("PASS")));
+        assert_eq!(m["verdict"]["proof"], json!(["first-a.png", "b.png"]));
+        assert_eq!(m["verdict"]["summary"], "B needs mail After the copy was fixed, the checks it had blocked were tested again: mail sent");
+    }
+
+    #[test]
+    fn the_first_tests_failure_stands_whatever_the_second_test_says() {
+        let first = judged_of(json!({"verdict": "FAIL", "summary": "", "proof": ["r.png"], "checks": [
+            {"expect": "open the report", "observed": "error", "result": "fail", "proof": ["r.png"]},
+            {"expect": "pay", "observed": "no card", "result": "blocked", "fix": "a test card"}
+        ]}));
+        let s = settle(&first).unwrap();
+        let second = judged_of(json!({"verdict": "PASS", "summary": "", "checks": [{"expect": "Open  the report", "observed": "fine now", "result": "pass", "proof": ["x.png"]}, {"expect": "pay", "observed": "paid", "result": "pass", "proof": ["p.png"]}], "proof": ["x.png", "p.png"]}));
+        let m = merge_settled(&s.verdict, &second);
+        assert_eq!(m["outcome"], "FAIL");
+        assert_eq!(results(&m), [("open the report".into(), "fail".into()), ("pay".into(), "pass".into()), ("Open  the report".into(), "pass".into())]);
+        // A failure marked as already on the base branch is not the PR's; the base test checks the mark.
+        let mut marked = first.clone();
+        marked["verdict"]["checks"][0]["pre_existing"] = json!("main shows it too");
+        let m = merge_settled(&settle(&marked).unwrap().verdict, &second);
+        assert_eq!((m["outcome"].as_str(), m["verdict"]["verdict"].as_str()), (Some("PASS"), Some("FAIL")));
+    }
+
+    #[test]
+    fn the_same_text_in_two_flag_states_stays_two_checks() {
+        let first = judged_of(json!({"verdict": "BLOCKED", "summary": "", "proof": ["off.png"], "checks": [
+            {"expect": "[cart off] the cart opens", "observed": "old cart", "result": "pass", "flag": "cart", "state": "off", "proof": ["off.png"]},
+            {"expect": "[cart on] the cart opens", "observed": "cannot switch", "result": "blocked", "flag": "cart", "state": "on", "fix": "flags.switch"}
+        ], "flags": [{"flag": "cart", "tested": true, "how": "admin"}]}));
+        let s = settle(&first).unwrap();
+        // The second tester ran the off state again too, with the same result: counted once.
+        let second = judged_of(json!({"verdict": "PASS", "summary": "", "checks": [
+            {"expect": "[cart off] the cart opens", "observed": "old cart", "result": "pass", "flag": "cart", "state": "off", "proof": ["off2.png"]},
+            {"expect": "[cart on] the cart opens", "observed": "new cart", "result": "pass", "flag": "cart", "state": "on", "proof": ["on.png"]}
+        ], "flags": [{"flag": "cart", "tested": true, "how": "flags.switch"}], "proof": ["on.png"]}));
+        let m = merge_settled(&s.verdict, &second);
+        let states: Vec<(&str, &str)> = m["verdict"]["checks"].as_array().unwrap().iter().map(|c| (c["state"].as_str().unwrap(), c["result"].as_str().unwrap())).collect();
+        assert_eq!(states, [("off", "pass"), ("on", "pass")]);
+        assert_eq!(m["outcome"], "PASS");
+        // Only the off state in the second test: the on state stays blocked, not collapsed into the off pass.
+        let off_only = judged_of(json!({"verdict": "PASS", "summary": "", "checks": [second["verdict"]["checks"][0].clone()], "proof": ["off2.png"]}));
+        let m = merge_settled(&s.verdict, &off_only);
+        assert_eq!(m["outcome"], "BLOCKED");
+        assert_eq!(m["verdict"]["checks"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn merging_what_finish_already_merged_changes_nothing() {
+        let first = judged_of(json!({"verdict": "FAIL", "summary": "s1", "proof": ["a.png", "r.png"], "checks": [
+            {"expect": "A", "observed": "ok", "result": "pass", "proof": ["a.png"]},
+            {"expect": "R", "observed": "broken", "result": "fail", "proof": ["r.png"]},
+            {"expect": "B", "observed": "no mail", "result": "blocked", "fix": "f"},
+            {"expect": "C", "observed": "no card", "result": "blocked", "fix": "g"}
+        ], "goals": [{"issue": "#7", "goal": "g", "observed": "needs mail", "result": "blocked"}]}));
+        let s = settle(&first).unwrap();
+        let second = judged_of(json!({"verdict": "PASS", "summary": "s2", "checks": [{"expect": "B", "observed": "sent", "result": "pass", "proof": ["b.png"]}], "goals": [{"issue": "#7", "goal": "g", "observed": "sent", "result": "met", "proof": ["b.png"]}], "proof": ["b.png"]}));
+        let once = merge_settled(&s.verdict, &second);
+        // An older sandbox CLI leaves finish's result unmerged; a newer one merged it already: both count the same.
+        let twice = merge_settled(&s.verdict, &once);
+        assert_eq!(once["outcome"], "FAIL");
+        assert_eq!(twice, once);
+        assert_eq!(results(&once), [("A".into(), "pass".into()), ("R".into(), "fail".into()), ("B".into(), "pass".into()), ("C".into(), "blocked".into())]);
+        assert_eq!(once["verdict"]["goals"][0]["result"], "met");
+    }
+
+    #[test]
+    fn two_blocked_checks_of_one_key_stay_two_when_merged_again() {
+        let first = judged_of(json!({"verdict": "BLOCKED", "summary": "", "proof": ["home.png"], "checks": [
+            {"expect": "pay", "observed": "no card", "result": "blocked", "fix": "f"},
+            {"expect": "pay", "observed": "no card", "result": "blocked", "fix": "f"}
+        ]}));
+        let s = settle(&first).unwrap();
+        let second = judged_of(json!({"verdict": "PASS", "summary": "", "checks": [{"expect": "pay", "observed": "paid", "result": "pass"}]}));
+        let once = merge_settled(&s.verdict, &second);
+        let twice = merge_settled(&s.verdict, &once);
+        assert_eq!(results(&once), [("pay".into(), "pass".into()), ("pay".into(), "blocked".into())]);
+        assert_eq!(twice, once);
+    }
+
+    #[test]
+    fn a_desktop_pass_never_answers_a_check_the_copy_blocked_on_the_phone_in_any_order() {
+        let desktop = json!({"expect": "[desktop] the cart opens", "observed": "ok", "result": "pass", "proof": ["d.png"]});
+        let phone = json!({"expect": "[phone-s] the cart opens", "observed": "no touch emulation", "result": "blocked", "fix": "f"});
+        let again = json!({"expect": "[desktop]  The cart opens", "observed": "ok", "result": "pass", "proof": ["d2.png"]});
+        for checks in [json!([desktop.clone(), phone.clone()]), json!([phone.clone(), desktop.clone()])] {
+            let s = settle(&judged_of(json!({"verdict": "BLOCKED", "summary": "", "proof": ["d.png"], "checks": checks}))).unwrap();
+            let second = judged_of(json!({"verdict": "PASS", "summary": "", "checks": [again.clone()], "proof": ["d2.png"]}));
+            let m = merge_settled(&s.verdict, &second);
+            assert_eq!(m["outcome"], "BLOCKED", "the phone check was never tested: {m}");
+            let phone_result = m["verdict"]["checks"].as_array().unwrap().iter().find(|c| c["expect"].as_str().unwrap().starts_with("[phone-s]")).unwrap()["result"].clone();
+            assert_eq!(phone_result, "blocked");
+            assert_eq!(m["verdict"]["checks"].as_array().unwrap().len(), 2, "the desktop rerun counts once");
+            // Merging again changes nothing.
+            assert_eq!(merge_settled(&s.verdict, &m), m);
+        }
+    }
+
+    #[test]
+    fn a_pass_and_a_block_on_the_same_check_merge_alike_in_either_order() {
+        let pass = json!({"expect": "pay", "observed": "paid on desktop", "result": "pass", "proof": ["a.png"]});
+        let block = json!({"expect": "pay", "observed": "no card", "result": "blocked", "fix": "f"});
+        let again = json!({"expect": "pay", "observed": "paid", "result": "pass", "proof": ["b.png"]});
+        for checks in [json!([pass.clone(), block.clone()]), json!([block.clone(), pass.clone()])] {
+            let s = settle(&judged_of(json!({"verdict": "BLOCKED", "summary": "", "proof": ["a.png"], "checks": checks}))).unwrap();
+            let second = judged_of(json!({"verdict": "PASS", "summary": "", "checks": [again.clone()], "proof": ["b.png"]}));
+            let m = merge_settled(&s.verdict, &second);
+            assert_eq!(m["outcome"], "PASS", "the rerun answers the blocked check: {m}");
+            assert_eq!(m["verdict"]["checks"].as_array().unwrap().len(), 2);
+            assert_eq!(merge_settled(&s.verdict, &m), m, "merging again changes nothing");
+        }
+    }
+
+    #[test]
+    fn a_rerun_that_reads_exactly_like_the_settled_pass_answers_the_blocked_check() {
+        let pass = json!({"expect": "pay", "observed": "ok", "result": "pass", "proof": ["a.png"]});
+        let block = json!({"expect": "pay", "observed": "no card", "result": "blocked", "fix": "f"});
+        for checks in [json!([pass.clone(), block.clone()]), json!([block.clone(), pass.clone()])] {
+            let s = settle(&judged_of(json!({"verdict": "BLOCKED", "summary": "", "proof": ["a.png"], "checks": checks}))).unwrap();
+            let second = judged_of(json!({"verdict": "PASS", "summary": "", "checks": [pass.clone()], "proof": ["a.png"]}));
+            let m = merge_settled(&s.verdict, &second);
+            assert_eq!(m["outcome"], "PASS", "the rerun answers the blocked check: {m}");
+            assert_eq!(m["verdict"]["checks"].as_array().unwrap().len(), 2);
+            assert_eq!(merge_settled(&s.verdict, &m), m, "merging again changes nothing");
+        }
+    }
+
+    #[test]
+    fn a_blocked_target_image_is_answered_only_by_a_comparison_with_it_as_a_target() {
+        let first = judged_of(json!({"verdict": "BLOCKED", "summary": "", "proof": ["a.png"], "checks": [
+            {"expect": "A", "observed": "ok", "result": "pass", "proof": ["a.png"]},
+            {"expect": "B", "observed": "no data", "result": "blocked", "fix": "f"}
+        ], "references": [{"image": "reference-1.png", "target": true, "why": "mockup", "observed": "needs data", "result": "blocked"}]}));
+        let s = settle(&first).unwrap();
+        let checks = json!([{"expect": "B", "observed": "ok", "result": "pass", "proof": ["b.png"]}]);
+        let not_target = judged_of(json!({"verdict": "PASS", "summary": "", "checks": checks, "proof": ["b.png"], "references": [{"image": "reference-1.png", "target": false, "why": "just the old screen", "observed": ""}]}));
+        let m = merge_settled(&s.verdict, &not_target);
+        assert_eq!(m["outcome"], "BLOCKED", "the target was never compared: {m}");
+        assert_eq!(m["verdict"]["references"][0]["target"], true);
+        assert!(m["verdict"]["references"][0]["observed"].as_str().unwrap().starts_with("The second test did not test this again"));
+        assert_eq!(m["verdict"]["references"].as_array().unwrap().len(), 1);
+        let compared = judged_of(json!({"verdict": "PASS", "summary": "", "checks": checks, "proof": ["b.png"], "references": [{"image": "reference-1.png", "target": true, "why": "mockup", "observed": "matches", "result": "met", "proof": ["b.png"]}]}));
+        assert_eq!(merge_settled(&s.verdict, &compared)["outcome"], "PASS");
+    }
+
+    #[test]
+    fn a_screenshot_of_a_test_the_copy_blocked_entirely_comes_along() {
+        let all_blocked = json!({"outcome": "BLOCKED", "problems": [], "verdict": {"verdict": "BLOCKED", "summary": "", "proof": ["login-wall.png"], "checks": [{"expect": "a", "observed": "o", "result": "blocked", "fix": "f"}]}});
+        let s = settle(&all_blocked).expect("the screenshot stands");
+        assert_eq!(s.files, ["login-wall.png"]);
+        assert_eq!(s.verdict["proof"], json!(["first-login-wall.png"]));
+        assert_eq!(s.retest["settled"], json!([]));
+        assert_eq!(s.retest["checks"][0]["expect"], "a");
+        let passed = judged_of(json!({"verdict": "PASS", "summary": "", "checks": [{"expect": "a", "observed": "ok", "result": "pass", "proof": ["a.png"]}], "proof": ["a.png"]}));
+        let m = merge_settled(&s.verdict, &passed);
+        assert_eq!(m["outcome"], "PASS");
+        assert_eq!(m["verdict"]["proof"], json!(["first-login-wall.png", "a.png"]));
+    }
+
+    #[test]
+    fn the_downloadable_verdict_names_only_the_kept_screenshots() {
+        let alias: BTreeMap<String, String> = [("b.png".to_string(), "a.png".to_string())].into();
+        let raw = serde_json::to_vec(&json!({"verdict": "PASS", "summary": "s", "proof": ["a.png", "b.png"], "checks": [{"expect": "x", "observed": "o", "result": "pass", "proof": ["b.png"]}]})).unwrap();
+        let out: Value = serde_json::from_slice(&aliased_verdict(&raw, &alias).unwrap()).unwrap();
+        assert_eq!(out["proof"], json!(["a.png"]));
+        assert_eq!(out["checks"][0]["proof"], json!(["a.png"]));
+        assert_eq!(out["summary"], "s");
+        assert!(aliased_verdict(&raw, &BTreeMap::new()).is_none(), "nothing left out: the file stays as it is");
+        assert!(aliased_verdict(b"not json", &alias).is_none());
     }
 
     fn claimed(outcome: &str) -> Value {

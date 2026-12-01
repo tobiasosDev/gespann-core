@@ -1,6 +1,6 @@
 #!/bin/sh
 # Renders intro.html and outro.html to the transparent images the run videos open and end with
-# (orchestrator/src/jobs/run.rs, brand_videos_script). Needs Chrome or Chromium; pass its path as $CHROME.
+# (orchestrator/src/sandbox/scripts.rs, videos_script). Needs Chrome or Chromium; pass its path as $CHROME.
 set -eu
 cd "$(dirname "$0")"
 chrome="${CHROME:-google-chrome}"

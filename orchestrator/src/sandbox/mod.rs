@@ -247,7 +247,13 @@ pub struct WaitOpts<'a> {
     pub on_tick: Option<Tick<'a>>,
     /// Default 2 s.
     pub poll: Duration,
+    /// True for an output tail that already holds the command's result: the wait ends there although the
+    /// process still runs (it is left alone, never killed: what it started may be the copy itself).
+    pub done: Option<Done<'a>>,
 }
+
+/// See `WaitOpts::done`.
+pub type Done<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
 
 /// Waits for a background command started earlier (possibly by an orchestrator before a restart), as
 /// the loop of `runLong` does: poll, tick, keep the sandbox alive every 10 minutes, kill on deadline
@@ -270,6 +276,9 @@ pub async fn wait_long(sb: &dyn Sandboxes, id: &str, pid: u64, opts: WaitOpts<'_
                 }
                 if s.state != ProcState::Running {
                     return Ok(LongResult { exit_code: s.exit_code, tail, timed_out: false });
+                }
+                if opts.done.is_some_and(|done| done(&tail)) {
+                    return Ok(LongResult { exit_code: None, tail, timed_out: false });
                 }
             }
             // An ssh hiccup must not end a test that runs on: the process keeps going on the machine.

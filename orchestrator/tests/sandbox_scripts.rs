@@ -49,9 +49,6 @@ fn recording_scripts_match() {
         assert_eq!(record_script(s(&row[0]), true), s(&row[2]));
     }
     assert_eq!(stop_record_script(), s(&f["stopRecord"]));
-    for row in rows(&f, "finishRecording") {
-        assert_eq!(finish_recording_script(s(&row[0])), s(&row[1]));
-    }
 }
 
 #[test]
@@ -110,57 +107,88 @@ fn screen_script_starts_keeps_and_resizes_the_screen() {
     run(stop_screen_script(&d));
 }
 
-/// Runs the clip script on a real 60 s video when ffmpeg is installed (skipped without it).
-#[test]
-fn the_clip_of_the_change_is_cut_from_the_recording() {
-    let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
-    if !sh("command -v ffmpeg").status.success() {
-        eprintln!("ffmpeg is not installed: skipped");
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!("gespann-clip-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (rec, clip) = (dir.join("recording.mp4"), dir.join("change.mp4"));
-    let (rec, clip) = (rec.to_str().unwrap(), clip.to_str().unwrap());
-    assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=320x240:rate=5 -t 60 -pix_fmt yuv420p {}", q(rec))).status.success());
-    let seconds = |f: &str| -> f64 {
-        let o = sh(&format!("ffprobe -v error -show_entries format=duration -of csv=p=0 {}", q(f)));
-        String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0.0)
-    };
-    assert!(sh(&clip_recording_script(rec, clip, 20.0, 12.5)).status.success());
-    assert!((seconds(clip) - 12.5).abs() < 0.5, "12.5 s from 0:20, got {}", seconds(clip));
-    assert!((seconds(rec) - 60.0).abs() < 0.5, "the recording stays whole");
-    // A window past the end: no file, and a clip from before stays gone.
-    assert!(sh(&clip_recording_script(rec, clip, 70.0, 5.0)).status.success());
-    assert!(!std::path::Path::new(clip).exists());
-    assert!(sh(&clip_recording_script(&format!("{rec}.missing"), clip, 1.0, 5.0)).status.success(), "no recording: nothing to do");
-    std::fs::remove_dir_all(&dir).unwrap();
-}
 
-/// Cuts two sizes out of a real 10 s video when ffmpeg is installed (skipped without it).
+/// Makes every video of a run in one encode each, from a real 60 s recording that starts black, when
+/// ffmpeg is installed (skipped without it).
 #[test]
-fn each_size_of_the_mirror_is_cut_out_of_the_video() {
+fn each_video_is_cut_and_branded_in_one_encode() {
     let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
     if !sh("command -v ffmpeg").status.success() {
         eprintln!("ffmpeg is not installed: skipped");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("gespann-sizes-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let rec = dir.join("change.mp4");
-    let rec = rec.to_str().unwrap();
-    assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=640x360:rate=5 -t 10 -pix_fmt yuv420p {}", q(rec))).status.success());
-    let (phone, desk) = (format!("{rec}.phone.mp4"), format!("{rec}.desk.mp4"));
-    assert!(sh(&crop_sizes_script(rec, &[(phone.clone(), 120, 200, 10, 20), (desk.clone(), 400, 240, 200, 100)])).status.success());
+    let dir = std::env::temp_dir().join(format!("gespann-videos-{}", std::process::id()));
+    let (out, work) = (dir.join("out"), dir.join("work"));
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let (o, w) = (out.to_str().unwrap().to_string(), work.to_str().unwrap().to_string());
+    let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/replay");
+    let (intro, outro) = (format!("{assets}/replay-intro.png"), format!("{assets}/replay-outro.png"));
+    let rec = format!("{o}/recording.mp4");
+    let record = || assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i color=black:size=640x360:rate=5:d=8 -f lavfi -i testsrc=size=640x360:rate=5:d=52 -filter_complex '[0:v][1:v]concat=n=2:v=1[v]' -map '[v]' -pix_fmt yuv420p {}", q(&rec))).status.success());
+    record();
     let probe = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -select_streams v:0 -show_entries stream=width,height -show_entries format=duration -of csv=p=0 {}", q(f))).stdout).split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(probe(&phone).starts_with("120,200 10"), "phone: {}", probe(&phone));
-    assert!(probe(&desk).starts_with("400,240 10"), "desktop: {}", probe(&desk));
-    // A video ffmpeg cannot read: nothing is written, and no half file stays.
-    let (broken, bad) = (format!("{rec}.broken.mp4"), format!("{rec}.bad.mp4"));
-    std::fs::write(&broken, b"not a video").unwrap();
-    assert!(sh(&crop_sizes_script(&broken, &[(bad.clone(), 64, 64, 0, 0)])).status.success());
-    assert!(!std::path::Path::new(&bad).exists() && !std::path::Path::new(&format!("{bad}.tmp.mp4")).exists());
-    assert!(sh(&crop_sizes_script(&format!("{rec}.missing"), &[(bad, 16, 16, 0, 0)])).status.success(), "no video: nothing to do");
+    let secs = |f: &str| probe(f).split_once(' ').and_then(|(_, s)| s.parse::<f64>().ok()).unwrap_or(0.0);
+    // gespann's blue (0x3a27e8) fills the corner of the frame at `t`.
+    let blue_at = |f: &str, t: f64| {
+        let px = sh(&format!("ffmpeg -nostdin -loglevel error -ss {t} -i {} -frames:v 1 -vf crop=2:2:0:0,scale=1:1 -f rawvideo -pix_fmt rgb24 -", q(f))).stdout;
+        px.len() == 3 && (px[0] as i32 - 0x3a).abs() < 12 && (px[1] as i32 - 0x27).abs() < 12 && (px[2] as i32 - 0xe8).abs() < 12
+    };
+    let encodes = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -show_entries format_tags=comment -of csv=p=0 {}", q(f))).stdout).trim().to_string();
+    let change = Cut { name: "change.mp4".into(), start: 20.0, length: 12.5 };
+    let flags = [Cut { name: "change-flag-on.mp4".into(), start: 40.0, length: 5.0 }, Cut { name: "change-flag-off.mp4".into(), start: 70.0, length: 5.0 }];
+    let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, x: 10, y: 20 }];
+    let script = videos_script(&o, &w, &intro, &outro, Some(&change), &flags, &sizes);
+    let said = String::from_utf8_lossy(&sh(&script).stdout).to_string();
+    for f in ["recording.mp4", "change.mp4", "change-flag-on.mp4", "change.size-phone.mp4"] {
+        assert!(said.contains(&format!("branded {f}\n")), "{f}: {said}");
+        assert_eq!(encodes(&format!("{o}/{f}")), "gespann-replay", "{f}: branded in its one encode");
+        assert!(blue_at(&format!("{o}/{f}"), 0.8), "{f}: the intro");
+    }
+    // 1.6 s intro and 2.8 s outro around each part.
+    assert!((secs(&rec) - 56.4).abs() < 0.5, "the black start is trimmed: {}", secs(&rec));
+    assert!((secs(&format!("{o}/change.mp4")) - 16.9).abs() < 0.5, "12.5 s from 0:20: {}", secs(&format!("{o}/change.mp4")));
+    assert!(probe(&format!("{o}/change.size-phone.mp4")).starts_with("120,200 "), "{}", probe(&format!("{o}/change.size-phone.mp4")));
+    assert!(probe(&rec).starts_with("640,360 "));
+    assert!(!blue_at(&rec, 3.0), "the test itself, not a black screen, follows the intro");
+    assert!(!std::path::Path::new(&format!("{o}/change-flag-off.mp4")).exists(), "a window past the end gives no video");
+    assert!(!std::path::Path::new(&format!("{o}/recording.size-phone.mp4")).exists(), "with a clip of the change, the sizes come from it");
+    assert!(!std::path::Path::new(&format!("{w}/recording.raw.mp4")).exists());
+    let names = |d: &str| {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    assert!(said.contains("gif change.mp4 2.00 720 "), "the GIF shows the change, plain: {said}");
+    assert!(!blue_at(&format!("{o}/{GIF}"), 0.0), "the GIF has no cards");
+    assert_eq!(names(&o), ["change-flag-on.mp4", "change.gif", "change.mp4", "change.size-phone.mp4", "recording.mp4"], "no half files stay");
+    // Run again (a replayed step): nothing changes.
+    let before = secs(&rec);
+    assert!(sh(&script).stdout.is_empty());
+    assert!((secs(&rec) - before).abs() < 0.01, "branded and trimmed once");
+
+    // Without a clip of the change the sizes come from the whole test; cards ffmpeg cannot read leave the
+    // videos plain, and nothing loops for ever.
+    std::fs::remove_dir_all(&out).unwrap();
+    std::fs::remove_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    record();
+    let cut_card = format!("{}/cut.png", dir.display());
+    std::fs::write(&cut_card, &std::fs::read(&intro).unwrap()[..100]).unwrap();
+    let said = String::from_utf8_lossy(&sh(&videos_script(&o, &w, &cut_card, &outro, None, &[], &sizes)).stdout).to_string();
+    assert!(said.starts_with(&format!("not branded: ffmpeg cannot read {cut_card}\ngif recording.mp4 3.25 720 ")), "{said}");
+    assert_eq!(names(&o), ["change.gif", "recording.mp4", "recording.size-phone.mp4"]);
+    assert!((secs(&rec) - 52.0).abs() < 0.5, "trimmed, no cards: {}", secs(&rec));
+    assert!(probe(&format!("{o}/recording.size-phone.mp4")).starts_with("120,200 52"));
+
+    // A recording ffmpeg cannot read stays as it was; no recording: nothing to do.
+    std::fs::remove_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(&rec, b"not a video").unwrap();
+    assert!(sh(&videos_script(&o, &w, &intro, &outro, Some(&change), &[], &[])).status.success());
+    assert_eq!(std::fs::read(&rec).unwrap(), b"not a video");
+    assert!(sh(&videos_script(&format!("{o}/missing"), &w, &intro, &outro, None, &[], &[])).status.success());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -173,101 +201,39 @@ fn the_comment_gets_a_short_gif_of_the_change() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("gespann-gif-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let o = dir.to_str().unwrap();
-    let (gif, clip, rec) = (format!("{o}/{GIF}"), format!("{o}/change.mp4"), format!("{o}/recording.mp4"));
+    let (out, work) = (dir.join("out"), dir.join("work"));
+    let (o, w) = (out.to_str().unwrap().to_string(), work.to_str().unwrap().to_string());
+    let (gif, rec) = (format!("{o}/{GIF}"), format!("{o}/recording.mp4"));
+    let fresh = || {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+    };
     // A screen that mostly stands still, like a tester's: a page, and a box that moves now and then.
-    let screen = |f: &str, secs: u32| format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i color=c=white:size=1440x900:rate=5 -f lavfi -i testsrc=size=320x200:rate=5 -filter_complex \"[0][1]overlay=x='200+100*floor(t/6)':y=300\" -t {secs} -pix_fmt yuv420p {}", q(f));
-    assert!(sh(&screen(&rec, 90)).status.success());
-    assert!(sh(&screen(&clip, 60)).status.success());
+    let screen = format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i color=c=white:size=1440x900:rate=5 -f lavfi -i testsrc=size=320x200:rate=5 -filter_complex \"[0][1]overlay=x='200+100*floor(t/6)':y=300\" -t 90 -pix_fmt yuv420p {}", q(&rec));
+    // Plain videos (no cards): the GIF is the subject here.
+    let videos = |change: Option<&Cut>| String::from_utf8_lossy(&sh(&videos_script(&o, &w, "/no/intro.png", "/no/outro.png", change, &[], &[])).stdout).to_string();
+    fresh();
+    assert!(sh(&screen).status.success());
     // A GIF the tester wrote there goes.
     std::fs::write(&gif, b"theirs").unwrap();
-    let said = String::from_utf8_lossy(&sh(&gif_script(o)).stdout).to_string();
+    let said = videos(Some(&Cut { name: "change.mp4".into(), start: 10.0, length: 60.0 }));
     assert!(said.starts_with("gif change.mp4 3.75 720 "), "from the clip, 60 s at 3.75x: {said}");
     let probe = String::from_utf8_lossy(&sh(&format!("ffprobe -v error -select_streams v:0 -show_entries stream=width,height -show_entries format=duration -of csv=p=0 {}", q(&gif))).stdout).split_whitespace().collect::<Vec<_>>().join(" ");
     let mut p = probe.split([',', ' ']);
-    let (w, h, secs): (u32, u32, f64) = (p.next().unwrap().parse().unwrap(), p.next().unwrap().parse().unwrap(), p.next().unwrap().parse().unwrap());
-    assert_eq!((w, h), (720, 450), "{probe}");
+    let (gw, gh, secs): (u32, u32, f64) = (p.next().unwrap().parse().unwrap(), p.next().unwrap().parse().unwrap(), p.next().unwrap().parse().unwrap());
+    assert_eq!((gw, gh), (720, 450), "{probe}");
     assert!((secs - 16.0).abs() < 1.0, "about 16 s: {probe}");
     let size = std::fs::metadata(&gif).unwrap().len();
     assert!(size > 1000 && size <= GIF_MAX, "{size} bytes");
-    // Without the clip, the whole test; a video ffmpeg cannot read leaves no GIF and no half file.
-    std::fs::remove_file(&clip).unwrap();
-    assert!(String::from_utf8_lossy(&sh(&gif_script(o)).stdout).starts_with("gif recording.mp4 5.62 720 "));
+    // Without the clip, the whole test; a recording ffmpeg cannot read leaves no GIF and no half file.
+    fresh();
+    assert!(sh(&screen).status.success());
+    assert!(videos(None).starts_with("gif recording.mp4 5.62 720 "));
+    fresh();
     std::fs::write(&rec, b"not a video").unwrap();
-    let said = String::from_utf8_lossy(&sh(&gif_script(o)).stdout).to_string();
+    let said = videos(None);
     assert!(said.starts_with("no gif: "), "{said}");
     assert!(!std::path::Path::new(&gif).exists() && !std::path::Path::new(&format!("{gif}.part")).exists());
-    std::fs::remove_file(&rec).unwrap();
-    assert!(sh(&gif_script(o)).status.success(), "no video: nothing to do");
-    assert!(sh(&gif_script(&format!("{o}/missing"))).status.success());
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// Brands a landscape and a phone-sized video with the real cards when ffmpeg is installed (skipped without it).
-#[test]
-fn every_video_opens_and_ends_with_the_gespann_cards() {
-    let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
-    if !sh("command -v ffmpeg").status.success() {
-        eprintln!("ffmpeg is not installed: skipped");
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!("gespann-brand-{}", std::process::id()));
-    let out = dir.join("out");
-    std::fs::create_dir_all(&out).unwrap();
-    let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/replay");
-    let (intro, outro) = (format!("{assets}/replay-intro.png"), format!("{assets}/replay-outro.png"));
-    let o = out.to_str().unwrap();
-    let (wide, phone) = (format!("{o}/recording.mp4"), format!("{o}/change.size-phone.mp4"));
-    for (f, size) in [(&wide, "640x360"), (&phone, "120x200")] {
-        assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size={size}:rate=5 -t 10 -pix_fmt yuv420p {}", q(f))).status.success());
-    }
-    // A video gespann did not make, and one ffmpeg cannot read, stay as they are; so does a link.
-    let (theirs, broken) = (format!("{o}/tester.mp4"), format!("{o}/change-flag-on.mp4"));
-    std::fs::copy(&phone, &theirs).unwrap();
-    std::fs::write(&broken, b"not a video").unwrap();
-    std::os::unix::fs::symlink(&theirs, format!("{o}/change.mp4")).unwrap();
-    std::os::unix::fs::symlink(&theirs, format!("{wide}.part")).unwrap();
-    let probe = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -select_streams v:0 -show_entries stream=width,height -show_entries format=duration -of csv=p=0 {}", q(f))).stdout).split_whitespace().collect::<Vec<_>>().join(" ");
-    // gespann's blue (0x3a27e8) fills the corner of the frame at `t`.
-    let blue_at = |f: &str, t: f64| {
-        let px = sh(&format!("ffmpeg -nostdin -loglevel error -ss {t} -i {} -frames:v 1 -vf crop=2:2:0:0,scale=1:1 -f rawvideo -pix_fmt rgb24 -", q(f))).stdout;
-        px.len() == 3 && (px[0] as i32 - 0x3a).abs() < 12 && (px[1] as i32 - 0x27).abs() < 12 && (px[2] as i32 - 0xe8).abs() < 12
-    };
-    let said = String::from_utf8_lossy(&sh(&brand_videos_script(o, &intro, &outro)).stdout).to_string();
-    assert!(said.contains("branded recording.mp4\n") && said.contains("branded change.size-phone.mp4\n"), "{said}");
-    assert!(said.contains("not branded change-flag-on.mp4: "), "the reason a video stayed plain: {said}");
-    for (f, size) in [(&wide, "640,360"), (&phone, "120,200")] {
-        let p = probe(f);
-        let (dims, secs) = p.split_once(' ').unwrap_or_default();
-        assert_eq!(dims, size, "{f}: the size stays");
-        let secs: f64 = secs.parse().unwrap_or(0.0);
-        assert!((secs - 14.4).abs() < 0.3, "{f}: 1.6 s intro + 10 s + 2.8 s outro, got {secs}");
-        assert!(blue_at(f, 0.8), "{f}: the intro");
-        assert!(!blue_at(f, 7.0), "{f}: the test itself");
-        assert!(blue_at(f, 13.5), "{f}: the outro");
-    }
-    // Run again (a replayed step): no second intro.
-    assert!(sh(&brand_videos_script(o, &intro, &outro)).status.success());
-    let again: f64 = probe(&wide).split_once(' ').and_then(|(_, s)| s.parse().ok()).unwrap_or(0.0);
-    assert!((again - 14.4).abs() < 0.3, "branded once, got {again}");
-    assert_eq!(std::fs::read(&broken).unwrap(), b"not a video", "a video ffmpeg cannot read stays as it is");
-    assert_eq!(probe(&theirs).split_once(' ').map(|(_, s)| s.parse::<f64>().unwrap_or(0.0).round()), Some(10.0), "the tester's video and the link stay");
-    assert!(std::fs::symlink_metadata(format!("{o}/change.mp4")).unwrap().file_type().is_symlink());
-    assert!(!std::fs::symlink_metadata(&wide).unwrap().file_type().is_symlink(), "a link left as .part does not become the recording");
-    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 5, "no half files stay");
-    assert!(sh(&brand_videos_script(&format!("{o}/missing"), &intro, &outro)).status.success(), "no videos: nothing to do");
-    // ffmpeg fails (an odd size, which yuv420p cannot hold): the video stays plain and the reason names both tries.
-    let fresh = format!("{o}/change.mp4");
-    std::fs::remove_file(&fresh).unwrap();
-    assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=121x201:rate=5 -t 2 -pix_fmt yuv444p {}", q(&fresh))).status.success());
-    let said = String::from_utf8_lossy(&sh(&brand_videos_script(o, &intro, &outro)).stdout).to_string();
-    assert!(said.contains("not branded change.mp4: -fps_mode vfr: ") && said.contains(" / -vsync vfr: "), "{said}");
-    assert!(probe(&fresh).starts_with("121,201 2") && !std::path::Path::new(&format!("{fresh}.part")).exists(), "{}", probe(&fresh));
-    // A card that does not decode (cut off on the way): nothing is tried, and ffmpeg does not loop it for ever.
-    let cut_card = format!("{}/cut.png", dir.display());
-    std::fs::write(&cut_card, &std::fs::read(&intro).unwrap()[..100]).unwrap();
-    let said = String::from_utf8_lossy(&sh(&brand_videos_script(o, &cut_card, &outro)).stdout).to_string();
-    assert_eq!(said.trim(), format!("not branded: ffmpeg cannot read {cut_card}"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

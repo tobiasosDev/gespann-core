@@ -151,7 +151,7 @@ function flagLines(base: string, v: Verdict): string[] {
 export const CLIP = "change.mp4";
 export const FLAG_CLIP = { off: "change-flag-off.mp4", on: "change-flag-on.mp4" } as const;
 const CLIPS = new Set<string>([CLIP, ...Object.values(FLAG_CLIP)]);
-/** A short sped-up GIF of the tester's path, made from the leading video (`gif_script` in orchestrator/src/sandbox/scripts.rs). */
+/** A short sped-up GIF of the tester's path, made from the leading video (`gif_fn` in orchestrator/src/sandbox/scripts.rs). */
 export const GIF = "change.gif";
 
 /** The kept cut-outs of `file`, one per screen size of the mirror, smallest size first (src/verify/sizes.ts). */

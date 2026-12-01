@@ -328,7 +328,7 @@ export function Run({ id }: { id: number }) {
       <div className="p-4">
         {/* Asks the browser to buffer the whole recording up front (7 minutes are about 1.5 MB): with only the
             metadata it fetches each spot on a seek. Smooth scrubbing also needs the keyframe every 5 s that
-            finish_recording_script (orchestrator/src/sandbox/scripts.rs) gives the recording. */}
+            videos_script (orchestrator/src/sandbox/scripts.rs) gives the recording. */}
         {playVideo(video, "max-h-[70vh] w-full rounded-md border border-border bg-black object-contain")}
       </div>
     ) : null;

@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::{cut, never, tail, Cx};
 use crate::codex::{Agent, Provider};
-use crate::db::{AgentRow, Project, Slot};
+use crate::db::{AgentRow, Db, Project, Slot};
 use crate::journal::Long;
 use crate::sandbox::scripts::{install_script, q};
 use crate::sandbox::{CreateOpts, LongResult, Purpose};
@@ -160,7 +160,38 @@ async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
 
 /// A long command under the journal: started once under `key`, attached to after a takeover.
 pub(crate) async fn long(cx: &Cx<'_>, b: &Sbx, key: &str, command: &str, timeout: Duration, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<LongResult> {
-    cx.jr.long(cx.sb(), &b.id, key, command, Long { timeout, cancelled, on_tick: None }).await
+    cx.jr.long(cx.sb(), &b.id, key, command, Long { timeout, cancelled, on_tick: None, done: None }).await
+}
+
+/// The line `gespann verify prepare` prints last, as far as the wait needs it.
+#[derive(Deserialize)]
+struct PreparedLine {
+    #[allow(dead_code)]
+    ok: bool,
+    run: String,
+}
+
+/// `prepare` of run `run` printed its result: the copy is up (or it failed and tore down). The process may
+/// still run on, held by something a recipe command started; the wait does not wait for it. A line of
+/// another run (a recipe step that printed one) is no result.
+pub(crate) fn prepared(tail: &str, run: &str) -> bool {
+    last_json::<PreparedLine>(tail).is_some_and(|l| l.run == run)
+}
+
+/// How long a `prepare` may take: twice the recipe's time (its steps share that time, readiness checks
+/// come on top), at least 15 minutes and never more than an hour. A broken recipe no longer holds the
+/// project's sandbox for an hour.
+pub(crate) fn prepare_limit(recipe_minutes: f64) -> Duration {
+    let minutes = if recipe_minutes.is_finite() && recipe_minutes > 0.0 { (2.0 * recipe_minutes).clamp(15.0, 60.0) } else { 60.0 };
+    Duration::from_secs_f64(minutes * 60.0)
+}
+
+/// Runs `gespann verify prepare --run <run>` under `key`: done once it printed its result for `run`, within
+/// `prepare_limit` of the recipe at `b.recipe` (an hour when the recipe cannot be read; prepare then says why).
+pub(crate) async fn long_prepare(cx: &Cx<'_>, b: &Sbx, key: &str, command: &str, run: &str, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<LongResult> {
+    let timeout = recipe_check(cx, b, &b.recipe).await.map_or(Duration::from_secs(60 * 60), |r| prepare_limit(r.timeout));
+    let done = |tail: &str| prepared(tail, run);
+    cx.jr.long(cx.sb(), &b.id, key, command, Long { timeout, cancelled, on_tick: None, done: Some(&done) }).await
 }
 
 /// Sourced before every recipe and Codex command: the provider's job script may set variables there.
@@ -265,34 +296,134 @@ pub(crate) async fn stop_sandbox(cx: &Cx<'_>, b: &Sbx) {
     let _ = cx.sb().stop(&b.id).await;
 }
 
-pub(crate) fn bundle_file(cx: &Cx<'_>, project_id: i64) -> String {
-    format!("{}/projects/{project_id}/recipe.tgz", cx.ctx.cfg.data_dir)
+/// The folder of the project's recipe bundles on the server.
+fn bundle_dir(data_dir: &str, project_id: i64) -> String {
+    format!("{data_dir}/projects/{project_id}")
 }
 
-/// Keeps the sandbox's recipe dir (recipe, scripts, notes) as the project's current bundle on the
-/// server, so the project's other sandboxes take it over. Called after a setup or repair passed.
-pub(crate) async fn save_bundle(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<()> {
-    let (db, sb) = (&cx.ctx.db, cx.sb());
-    if b.slot.fork {
-        bail!("a fork run's sandbox never becomes the project's recipe");
+/// The archive of bundle version `version`. Each version has a file of its own, written before the
+/// database names that version: a crash in between never leaves the new version pointing at the old
+/// archive. A server from before versioned files has one `recipe.tgz` for whatever version it stores.
+pub(crate) fn bundle_path(data_dir: &str, project_id: i64, version: i64) -> String {
+    let dir = bundle_dir(data_dir, project_id);
+    let versioned = format!("{dir}/recipe-{version}.tgz");
+    if Path::new(&versioned).exists() {
+        versioned
+    } else {
+        format!("{dir}/recipe.tgz")
     }
+}
+
+/// Writes `data` as bundle version `version`'s archive, atomically (a temp file renamed over it), before
+/// any database names that version. Also keeps a copy as `<job>`'s staged one, so the job, resumed after a
+/// crash, can tell whether the version the database names now is the one it wrote (`staged_is_current`).
+pub(crate) fn stage_bundle(data_dir: &str, project_id: i64, version: i64, job: i64, data: &[u8]) -> Result<()> {
+    let dir = bundle_dir(data_dir, project_id);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(format!("{dir}/recipe-{version}.job-{job}.staged"), data)?;
+    let tmp = format!("{dir}/recipe-{version}.job-{job}.tmp");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, format!("{dir}/recipe-{version}.tgz"))?;
+    Ok(())
+}
+
+/// True when the project's bundle is at `version` and its archive is the one `job` staged: the job bumped
+/// the version itself and stopped before it could say so.
+pub(crate) fn staged_is_current(db: &Db, data_dir: &str, project_id: i64, version: i64, job: i64) -> Result<bool> {
+    if db.project(project_id)?.map_or(0, |p| p.bundle) != version {
+        return Ok(false);
+    }
+    let dir = bundle_dir(data_dir, project_id);
+    let (Ok(staged), Ok(current)) = (std::fs::read(format!("{dir}/recipe-{version}.job-{job}.staged")), std::fs::read(format!("{dir}/recipe-{version}.tgz"))) else { return Ok(false) };
+    Ok(staged == current)
+}
+
+/// Drops `job`'s staged copy of `version` and the archives of versions older than the one before
+/// `current`: a sandbox that takes the bundle over reads the current one.
+fn tidy_bundles(data_dir: &str, project_id: i64, version: i64, job: i64, current: i64) {
+    let dir = bundle_dir(data_dir, project_id);
+    let _ = std::fs::remove_file(format!("{dir}/recipe-{version}.job-{job}.staged"));
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let old = name.strip_prefix("recipe-").and_then(|r| r.strip_suffix(".tgz")).and_then(|v| v.parse::<i64>().ok()).is_some_and(|v| v < current - 1);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Packs `<dir>/project` in the sandbox and downloads it.
+async fn pack(cx: &Cx<'_>, b: &Sbx, dir: &str) -> Result<Vec<u8>> {
+    let sb = cx.sb();
     let tgz = format!("{}/project.tgz", b.gespann);
-    let r = sb.exec(&b.id, &format!("tar -czf {tgz} -C {} project 2>&1", b.gespann), 120).await?;
+    let r = sb.exec(&b.id, &format!("tar -czf {tgz} -C {dir} project 2>&1"), 120).await?;
     if r.exit_code != Some(0) {
         bail!("could not pack the recipe: {}", tail(&r.stdout, 300));
     }
     let data = sb.download(&b.id, &tgz).await?;
     let _ = sb.exec(&b.id, &format!("rm -f {tgz}"), 30).await;
-    let file = bundle_file(cx, p.id);
-    if let Some(dir) = Path::new(&file).parent() {
-        std::fs::create_dir_all(dir)?;
+    Ok(data)
+}
+
+/// Keeps the sandbox's recipe dir (recipe, scripts, notes) as the project's current bundle on the
+/// server, so the project's other sandboxes take it over. Called after a setup passed. The archive of
+/// the new version is in place before the database names it.
+pub(crate) async fn save_bundle(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<()> {
+    let db = &cx.ctx.db;
+    if b.slot.fork {
+        bail!("a fork run's sandbox never becomes the project's recipe");
     }
-    std::fs::write(format!("{file}.tmp"), data)?;
-    std::fs::rename(format!("{file}.tmp"), &file)?;
-    let version = db.project(p.id)?.map_or(0, |p| p.bundle) + 1;
-    db.update_project(p.id, &[("bundle", crate::db::int(version))])?;
+    let data = pack(cx, b, &b.gespann).await?;
+    let _one = cx.ctx.locks.lock("publishing", p.id).await;
+    let data_dir = &cx.ctx.cfg.data_dir;
+    let current = db.project(p.id)?.map_or(0, |p| p.bundle);
+    let version = current + 1;
+    stage_bundle(data_dir, p.id, version, cx.job.id, &data)?;
+    if !db.bump_bundle(p.id, current)? {
+        bail!("another save moved the project's recipe on meanwhile");
+    }
     db.set_slot_bundle(b.slot.id, version)?;
+    tidy_bundles(data_dir, p.id, version, cx.job.id, version);
     Ok(())
+}
+
+/// Keeps `<dir>/project` in the sandbox as the project's bundle, as `save_bundle` does, but only while the
+/// project's bundle is still `expected`: a newer one another run saved stays. False when it was newer.
+/// The sandbox's own recipe stays unsaved (`slot.bundle` 0): its next job takes the bundle over again.
+/// The caller holds the project's "publishing" lock. The new version's archive is written first and the
+/// version moves after it, so a crash in between leaves the old version with its own archive; this job,
+/// resumed after a crash that came after the move, finds its archive current and counts it as kept.
+/// `keep` saves what goes with the new version (the recipe and notes the project shows) before the job's
+/// staged copy goes: a crash in between leaves the staged copy, so the resumed job saves them again.
+pub(crate) async fn save_bundle_if(cx: &Cx<'_>, p: &Project, b: &Sbx, dir: &str, expected: i64, keep: impl FnOnce() -> Result<()>) -> Result<bool> {
+    let db = &cx.ctx.db;
+    if b.slot.fork {
+        bail!("a fork run's sandbox never becomes the project's recipe");
+    }
+    let (data_dir, version, job) = (&cx.ctx.cfg.data_dir, expected + 1, cx.job.id);
+    if staged_is_current(db, data_dir, p.id, version, job)? {
+        return kept(data_dir, p.id, version, job, keep);
+    }
+    if db.project(p.id)?.map_or(0, |p| p.bundle) != expected {
+        tidy_bundles(data_dir, p.id, version, job, 0);
+        return Ok(false);
+    }
+    let data = pack(cx, b, dir).await?;
+    stage_bundle(data_dir, p.id, version, job, &data)?;
+    if !db.bump_bundle(p.id, expected)? {
+        tidy_bundles(data_dir, p.id, version, job, 0);
+        return Ok(false);
+    }
+    kept(data_dir, p.id, version, job, keep)
+}
+
+/// Saves what goes with bundle `version` (`keep`), and only then drops `job`'s staged copy, the mark by
+/// which the job, resumed after a crash, finds the version its own and saves them again.
+fn kept(data_dir: &str, project_id: i64, version: i64, job: i64, keep: impl FnOnce() -> Result<()>) -> Result<bool> {
+    keep()?;
+    tidy_bundles(data_dir, project_id, version, job, version);
+    Ok(true)
 }
 
 async fn has_recipe(cx: &Cx<'_>, b: &Sbx) -> Result<bool> {
@@ -303,8 +434,8 @@ async fn has_recipe(cx: &Cx<'_>, b: &Sbx) -> Result<bool> {
 /// from before bundles get theirs from a sandbox that has a recipe. True when the sandbox has a recipe.
 pub(crate) async fn sync_recipe(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<bool> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
-    let file = bundle_file(cx, p.id);
-    let saved = || db.project(p.id).ok().flatten().is_some_and(|p| p.bundle != 0) && Path::new(&file).exists();
+    let data_dir = &cx.ctx.cfg.data_dir;
+    let saved = || db.project(p.id).ok().flatten().is_some_and(|p| p.bundle != 0 && Path::new(&bundle_path(data_dir, p.id, p.bundle)).exists());
     if !saved() {
         // One job at a time makes the first bundle; the others wait and take it over.
         let _held = cx.ctx.locks.lock("bootstrapping", p.id).await;
@@ -325,6 +456,7 @@ pub(crate) async fn sync_recipe(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<boo
     }
     let mine = db.slot(b.slot.id)?.map_or(b.slot.bundle, |s| s.bundle);
     let version = db.project(p.id)?.map_or(0, |p| p.bundle);
+    let file = bundle_path(data_dir, p.id, version);
     if version != 0 && mine != version && Path::new(&file).exists() {
         let data = std::fs::read(&file)?;
         let tgz = format!("{}/project.tgz", b.gespann);
@@ -405,6 +537,83 @@ pub(crate) fn js_code(c: Option<i32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crash_around_the_version_bump_never_serves_the_old_archive_as_the_new_version() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().to_str().unwrap();
+        let db = Db::memory().unwrap();
+        db.with(|c| c.execute("insert into users (id, github_id, login, created) values (1, 1, 'u', 'now')", [])).unwrap();
+        db.with(|c| c.execute("insert into projects (id, owner_id, installation_id, repo, repo_id, default_branch, bundle, created) values (1, 1, 9, 'o/a', 1, 'main', 3, 'now')", [])).unwrap();
+        let served = || std::fs::read(bundle_path(dir, 1, db.project(1).unwrap().unwrap().bundle)).unwrap();
+        // A server from before versioned archives: its one file stands for whatever version it stores.
+        std::fs::create_dir_all(format!("{dir}/projects/1")).unwrap();
+        std::fs::write(format!("{dir}/projects/1/recipe.tgz"), b"v3").unwrap();
+        assert_eq!(served(), b"v3");
+        // Job 5 stages version 4 and crashes before the bump: version 3 and its archive stand.
+        stage_bundle(dir, 1, 4, 5, b"v4 of job 5").unwrap();
+        assert_eq!(served(), b"v3");
+        assert!(!staged_is_current(&db, dir, 1, 4, 5).unwrap(), "the version never moved: nothing was kept");
+        // Resumed, it stages again and bumps; then it crashes before it could say so. Version 4 is its archive.
+        stage_bundle(dir, 1, 4, 5, b"v4 of job 5").unwrap();
+        assert!(db.bump_bundle(1, 3).unwrap());
+        assert_eq!(served(), b"v4 of job 5");
+        assert!(staged_is_current(&db, dir, 1, 4, 5).unwrap(), "resumed again, the job finds its own archive current and counts it as kept");
+        tidy_bundles(dir, 1, 4, 5, 4);
+        assert!(!staged_is_current(&db, dir, 1, 4, 5).unwrap(), "its staged copy is gone once it counted");
+        // Another job staged version 5 but a third bumped first with its own: the loser never counts as kept.
+        stage_bundle(dir, 1, 5, 6, b"v5 of job 6").unwrap();
+        stage_bundle(dir, 1, 5, 7, b"v5 of job 7").unwrap();
+        assert!(db.bump_bundle(1, 4).unwrap());
+        assert!(staged_is_current(&db, dir, 1, 5, 7).unwrap());
+        assert!(!staged_is_current(&db, dir, 1, 5, 6).unwrap(), "job 6's archive was replaced before the bump");
+        assert_eq!(served(), b"v5 of job 7");
+        // Old versions go, the one before the current stays.
+        tidy_bundles(dir, 1, 5, 7, 5);
+        assert!(std::path::Path::new(&format!("{dir}/projects/1/recipe-4.tgz")).exists());
+        stage_bundle(dir, 1, 6, 8, b"v6").unwrap();
+        assert!(db.bump_bundle(1, 5).unwrap());
+        tidy_bundles(dir, 1, 6, 8, 6);
+        assert!(!std::path::Path::new(&format!("{dir}/projects/1/recipe-4.tgz")).exists());
+        assert_eq!(served(), b"v6");
+    }
+
+    #[test]
+    fn a_crash_before_the_recipe_is_saved_leaves_the_mark_so_the_resumed_job_saves_it() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().to_str().unwrap();
+        let db = Db::memory().unwrap();
+        db.with(|c| c.execute("insert into users (id, github_id, login, created) values (1, 1, 'u', 'now')", [])).unwrap();
+        db.with(|c| c.execute("insert into projects (id, owner_id, installation_id, repo, repo_id, default_branch, bundle, created) values (1, 1, 9, 'o/a', 1, 'main', 3, 'now')", [])).unwrap();
+        stage_bundle(dir, 1, 4, 5, b"v4").unwrap();
+        assert!(db.bump_bundle(1, 3).unwrap());
+        // The job dies while it saves the recipe: its staged copy stays.
+        assert!(kept(dir, 1, 4, 5, || Err(anyhow!("crash"))).is_err());
+        assert!(staged_is_current(&db, dir, 1, 4, 5).unwrap(), "resumed, the job still finds the version its own");
+        let mut saved = false;
+        assert!(kept(dir, 1, 4, 5, || {
+            saved = true;
+            Ok(())
+        })
+        .unwrap());
+        assert!(saved, "the resumed job saves the recipe again");
+        assert!(!staged_is_current(&db, dir, 1, 4, 5).unwrap(), "only then is its mark gone");
+    }
+
+    #[test]
+    fn a_prepare_is_done_once_it_printed_its_result_and_never_takes_longer_than_an_hour() {
+        let run = "0123456789ab";
+        assert!(prepared("building...\n{\"ok\":true,\"url\":\"http://127.0.0.1:3000/\",\"run\":\"0123456789ab\",\"work\":\"/w\",\"out\":\"/o\"}\n", run));
+        assert!(prepared(r#"{"ok":false,"error":"env.up failed","run":"0123456789ab"}"#, run), "a failed prepare has torn down: done too");
+        assert!(!prepared("building...\n{\"ok\":true,\"url\":", run), "half a line is no result");
+        assert!(!prepared(r#"{"progress":"building"}"#, run), "a JSON line of a recipe step is no result");
+        assert!(!prepared(r#"{"ok":true,"run":"ffffffffffff"}"#, run), "another run's line is no result");
+        assert_eq!(prepare_limit(30.0), Duration::from_secs(60 * 60));
+        assert_eq!(prepare_limit(10.0), Duration::from_secs(20 * 60));
+        assert_eq!(prepare_limit(5.0), Duration::from_secs(15 * 60), "at least 15 minutes");
+        assert_eq!(prepare_limit(45.0), Duration::from_secs(60 * 60), "never longer than before");
+        assert_eq!(prepare_limit(f64::NAN), Duration::from_secs(60 * 60));
+    }
 
     #[test]
     fn sandbox_names_replace_every_run_of_other_characters_with_one_dash() {
