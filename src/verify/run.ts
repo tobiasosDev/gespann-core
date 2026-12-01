@@ -362,13 +362,17 @@ export function runCaptured(file: string, args: string[], opts: { cwd: string; e
   });
 }
 
-/** Gives the pipes a daemon still holds to a detached `cat` into /dev/null, which ends when the last writer closes them. */
+/**
+ * Gives each pipe a daemon still holds to its own detached `cat` into /dev/null, which ends when the last writer
+ * closes it. The pipe must be the `cat`'s stdin: Node's pipe is a non-blocking socket, and libuv makes it blocking
+ * in the child only for fds 0-2. Handed over as fd 3, `cat` on Linux reads EAGAIN at once and exits, and the
+ * daemon dies of SIGPIPE on its next write.
+ */
 function handOff(...pipes: Readable[]): void {
-  const open = pipes.filter((p) => !p.readableEnded && !p.destroyed);
-  if (open.length) {
-    const sink = open.map((_, i) => `cat <&${i + 3} >/dev/null &`).join(" ");
+  for (const p of pipes) {
+    if (p.readableEnded || p.destroyed) continue;
     try {
-      spawn("sh", ["-c", `${sink} wait`], { detached: true, stdio: ["ignore", "ignore", "ignore", ...open] }).unref();
+      spawn("cat", [], { detached: true, stdio: [p, "ignore", "ignore"] }).unref();
     } catch {
       // No sink: a daemon that writes again ends on the closed pipe, as it would have before.
     }
