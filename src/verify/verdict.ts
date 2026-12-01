@@ -132,6 +132,8 @@ export interface Reference {
 export interface Verdict {
   verdict: VerdictKind;
   summary: string;
+  /** What a user can observe that the diff changes, 2 to 4 short lines; absent in older verdicts. Data for plan evals (src/server/ratings.ts). */
+  changes?: string[];
   checks: Check[];
   /** One per issue the PR resolves; absent when it links none. */
   goals?: Goal[];
@@ -498,7 +500,8 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   // A FAIL whose only failures are already on the base branch is what the other checks make it; the verdict keeps what the tester wrote.
   const kind = adjustedKind(written, checks, missed, blockedGoal);
   const untested = untestedFlags(flagged);
-  const verdict: Verdict = { verdict: written as VerdictKind, summary: string(entries.summary), checks, ...(goals.length ? { goals } : {}), ...(refs.length ? { references: refs } : {}), ...(flagged.length ? { flags: flagged } : {}), untestedFlags: untested, proof };
+  const changes = listOf(entries.changes).map((c) => string(c).trim()).filter(Boolean);
+  const verdict: Verdict = { verdict: written as VerdictKind, summary: string(entries.summary), ...(changes.length ? { changes } : {}), checks, ...(goals.length ? { goals } : {}), ...(refs.length ? { references: refs } : {}), ...(flagged.length ? { flags: flagged } : {}), untestedFlags: untested, proof };
 
   if (kind === "PASS") {
     if (!checks.some((c) => c.result !== "not_applicable")) problems.push("PASS without checks that ran. Use SKIP when there is nothing to test.");
@@ -632,5 +635,7 @@ export function mergeSettled(settled: Entry, second: Entry): Entry {
   const verdict = all.some((e) => e.result === "fail" || e.result === "missed") ? "FAIL" : all.some(blocked) ? "BLOCKED" : "PASS";
   const s2 = String(second.summary ?? "").trim();
   const summary = s2.includes(AFTER_FIX) ? s2 : [String(settled.summary ?? "").trim(), s2 ? `${AFTER_FIX}: ${s2}` : `${AFTER_FIX}.`].filter(Boolean).join(" ");
-  return { verdict, summary, checks, ...(goals ? { goals } : {}), ...(references ? { references } : {}), ...(flags ? { flags } : {}), proof };
+  // Both attempts read the same diff; the first one's list stands unless it wrote none.
+  const changes = listOf(settled.changes).length ? settled.changes : second.changes;
+  return { verdict, summary, ...(changes === undefined ? {} : { changes }), checks, ...(goals ? { goals } : {}), ...(references ? { references } : {}), ...(flags ? { flags } : {}), proof };
 }

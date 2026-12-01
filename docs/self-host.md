@@ -593,6 +593,7 @@ Coding agents read runs over MCP at `<BASE_URL>/mcp` (Streamable HTTP, JSON resp
 | `get_review` | the PR comment as Markdown |
 | `get_run_file` | a screenshot as an image; the recording as a link (MCP has no video content); `verdict.json` as text |
 | `get_run_log` | the end of the job log |
+| `list_ratings` | how people rated the tester's checks on **Rate checks** (good, bad, neutral, plus notes on what was missing), each with the check and what the diff changed: data for evals of the test plan. Yours, or everyone's with `ADMIN_TOKEN` |
 | `rerun` | starts a new run of the PR at its current head on its base branch as it is now, like *Rerun* on the run page (an agent uses it instead of a rebase when the base changed after a PASS); returns the queued or running run instead of starting one, refuses closed PRs and fork heads nobody approved with `/gespann test <SHA>`, and stops after 3 runs of the same head |
 
 ```bash

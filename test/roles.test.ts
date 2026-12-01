@@ -22,8 +22,9 @@ const projectWrites = {
 // Only the project owner: tracker access, and the approved key list (#221, `managesAccess`).
 const ownerWrites = ["/api/projects/:id/tracker-policy", "/api/projects/:id/access-approve"];
 
+// A rating is the person's own data about a run they can read (src/server/ratings.ts).
 const personalWrites = [
-  "/api/logout", "/api/boxes/limit", "/api/tokens", "/api/tokens/:tid/revoke",
+  "/api/logout", "/api/boxes/limit", "/api/tokens", "/api/tokens/:tid/revoke", "/api/rate",
   ...["email", "email/cancel", "alerts", "linear", "linear/disconnect", "jira", "jira/disconnect", "codex/login", "codex/logout", "codex/model", "agent", "openrouter/key", "openrouter/logout", "openrouter/model", "agents/:agent/key", "agents/:agent/logout", "agents/:agent/login", "agents/:agent/model"].map((action) => `/api/settings/${action}`),
 ];
 

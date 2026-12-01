@@ -322,6 +322,16 @@ export interface OrchestratorBeat {
   latest: number;
 }
 
+export interface Rated {
+  user_id: number;
+  login: string;
+  run_id: number;
+  item: string;
+  rating: string | null;
+  note: string | null;
+  updated: string;
+}
+
 const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
 create table if not exists github_ci_backoff (
@@ -411,6 +421,10 @@ create index if not exists sandbox_intervals_job on sandbox_intervals(job_id);
 create table if not exists slots (
   id integer primary key, project_id integer not null references projects(id), sandbox_id text not null,
   job_id integer, bundle integer not null default 0, fork integer not null default 0);
+create table if not exists ratings (
+  user_id integer not null references users(id), run_id integer not null references runs(id), item text not null,
+  rating text, note text, updated text not null,
+  primary key (user_id, run_id, item));
 create table if not exists api_tokens (
   id integer primary key, user_id integer not null references users(id), name text not null,
   hash text not null unique, hint text not null, created text not null, last_used text);
@@ -2305,6 +2319,25 @@ export class Db {
 
   deleteRelease(id: number): void {
     this.run("delete from releases where id = ?", id);
+  }
+
+  /** One person's rating of one part of a run (see ratings.ts); a second rating of the same part replaces the first. */
+  rate(userId: number, runId: number, item: string, rating: string | null, note: string | null): void {
+    this.run(
+      "insert into ratings (user_id, run_id, item, rating, note, updated) values (?, ?, ?, ?, ?, ?) on conflict (user_id, run_id, item) do update set rating = excluded.rating, note = excluded.note, updated = excluded.updated",
+      userId,
+      runId,
+      item,
+      rating,
+      note,
+      now(),
+    );
+  }
+
+  /** Ratings, oldest first; without userId everyone's. */
+  ratings(userId?: number): Rated[] {
+    const q = "select r.*, u.login from ratings r join users u on u.id = r.user_id";
+    return userId === undefined ? this.all<Rated>(`${q} order by r.updated`) : this.all<Rated>(`${q} where r.user_id = ? order by r.updated`, userId);
   }
 
   runs(projectId: number, limit = 50): Run[] {
