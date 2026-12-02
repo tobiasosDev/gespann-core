@@ -704,7 +704,8 @@ const TOOLS: Tool[] = [
       if (!lite.codexReady(existing?.owner_id ?? owner)) throw new ToolError(`Codex is not connected: sign in with your ChatGPT plan at ${d.baseUrl}/settings, or start gespann lite with CODEX_BASE_URL set`);
       const project = existing ?? liteProject(d.db, owner, t);
       const pr = d.db.prForBranch(project.id, t.branch);
-      if (!d.db.liveRunForHead(project.id, pr, t.head)) capRuns(d, project, pr, t.head, t.branch);
+      // Capped unless this call joins a live run, which needs the same base too (queueLite).
+      if (d.db.liveRunForHead(project.id, pr, t.head)?.base_ref !== t.baseRef) capRuns(d, project, pr, t.head, t.branch);
       const { run, joined } = queueLite(d.db, project, t, summary);
       return json({
         started: !joined,
@@ -797,16 +798,17 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
       });
     // The agent skill, as the MCP skills extension serves it and as a plain resource for other clients.
     case "resources/list":
-      return reply(msg.id, { resources: [SKILL_RESOURCE] });
+      return reply(msg.id, { resources: d.lite ? [] : [SKILL_RESOURCE] });
     case "resources/templates/list":
       return reply(msg.id, { resourceTemplates: [] });
     case "resources/read":
-      if (msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, `unknown resource ${JSON.stringify(msg.params?.uri)}`);
+      if (d.lite || msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, `unknown resource ${JSON.stringify(msg.params?.uri)}`);
       return reply(msg.id, { contents: [{ uri: SKILL_URI, mimeType: "text/markdown", text: SKILL_MD }] });
     case "skills/list":
-      return reply(msg.id, { resultType: "complete", skills: [SKILL_ENTRY], ttlMs: 300_000, cacheScope: "public" });
+      // The hosted skill waits for a GitHub check, which lite has none of.
+      return reply(msg.id, { resultType: "complete", skills: d.lite ? [] : [SKILL_ENTRY], ttlMs: 300_000, cacheScope: "public" });
     case "skills/get":
-      if (msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, `unknown skill ${JSON.stringify(msg.params?.uri)}`);
+      if (d.lite || msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, `unknown skill ${JSON.stringify(msg.params?.uri)}`);
       return reply(msg.id, { resultType: "complete", skill: SKILL_ENTRY, ttlMs: 300_000, cacheScope: "public" });
     case "tools/call": {
       const tool = offered(d).find((t) => t.name === msg.params?.name);

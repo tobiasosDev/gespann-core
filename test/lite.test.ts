@@ -71,6 +71,7 @@ test("lite config: LITE=1 allows an http BASE_URL in production; LITE_ROOT and C
   assert.equal(c.codexEndpoint, true);
   assert.equal(loadConfig({ ...env, LITE: "1" }).liteRoot, "/", "default root");
   assert.equal(loadConfig({ ...env, LITE: "1" }).codexEndpoint, false);
+  assert.equal(loadConfig({ CODEX_BASE_URL: "https://llm.example.com/v1" }).codexEndpoint, false, "lite only: hosted runs stay on the owner's sign-in");
   assert.throws(() => loadConfig({ ...env, LITE: "1", SESSION_SECRET: "short" }), /SESSION_SECRET/, "the secret is still required");
   assert.throws(() => loadConfig({ ...env, LITE: "1", LITE_ROOT: "repos" }), /absolute/);
 });
@@ -91,6 +92,9 @@ test("lite auth: every web and MCP request is the local user, without sign-in or
   assert.ok(tools.includes("verify"));
   for (const github of ["setup_status", "list_repos", "add_project", "connect_tester", "prepare_project", "start_pr_testing"]) assert.ok(!tools.includes(github), `${github} needs the GitHub App`);
   assert.match((await rpc("initialize", { protocolVersion: "2025-06-18" })).body.result.instructions, /call verify/);
+  // The hosted skill waits for a GitHub check: lite does not offer it.
+  assert.deepEqual((await rpc("resources/list")).body.result.resources, []);
+  assert.deepEqual((await rpc("skills/list")).body.result.skills, []);
   assert.equal((await rpc("ping", undefined, { Origin: "https://evil.example" })).status, 403);
   // A web page that points its own name at 127.0.0.1 (DNS rebinding) gets nothing.
   assert.equal((await server.request("http://evil.example/api/me")).status, 403);

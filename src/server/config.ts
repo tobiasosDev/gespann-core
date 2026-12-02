@@ -82,7 +82,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     mail: mailSettings(env),
     lite,
     liteRoot: resolve(liteRoot),
-    codexEndpoint: !!env.CODEX_BASE_URL?.trim(),
+    // Lite only, as in the orchestrator: a hosted instance keeps every run on its owner's sign-in.
+    codexEndpoint: lite && !!env.CODEX_BASE_URL?.trim(),
     github,
   };
 }

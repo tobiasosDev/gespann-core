@@ -146,7 +146,8 @@ impl Config {
             other => bail!("SANDBOX_PROVIDER_MACOS {other} is not ssh or remote"),
         }
         let nonempty = |k: &str| env(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        let codex_api = match nonempty("CODEX_BASE_URL") {
+        // Lite only: a hosted instance keeps every run on its owner's sign-in (fork runs never see a shared key).
+        let codex_api = match nonempty("CODEX_BASE_URL").filter(|_| env("LITE").as_deref() == Some("1")) {
             None => None,
             // It ends up in a TOML string on Codex's command line; anything but a plain URL is a mistake.
             Some(url) if !(url.starts_with("http://") || url.starts_with("https://")) || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\') => {
@@ -322,11 +323,12 @@ mod tests {
     #[test]
     fn codex_endpoint_from_env() {
         assert!(cfg(&[]).unwrap().codex_api.is_none(), "the ChatGPT sign-in by default");
-        let api = cfg(&[("CODEX_BASE_URL", "http://host.docker.internal:11434/v1/"), ("CODEX_API_KEY", "sk-1"), ("CODEX_MODEL", " ")]).unwrap().codex_api.unwrap();
+        assert!(cfg(&[("CODEX_BASE_URL", "https://llm.example.com/v1")]).unwrap().codex_api.is_none(), "lite only");
+        let api = cfg(&[("LITE", "1"), ("CODEX_BASE_URL", "http://host.docker.internal:11434/v1/"), ("CODEX_API_KEY", "sk-1"), ("CODEX_MODEL", " ")]).unwrap().codex_api.unwrap();
         assert_eq!((api.base_url.as_str(), api.key.as_deref(), api.model.as_deref()), ("http://host.docker.internal:11434/v1", Some("sk-1"), None));
         assert!(!format!("{api:?}").contains("sk-1"), "the key stays out of logs");
         for bad in ["llm.local/v1", "http://a\"b", "https://a b"] {
-            assert!(cfg(&[("CODEX_BASE_URL", bad)]).is_err(), "{bad}");
+            assert!(cfg(&[("LITE", "1"), ("CODEX_BASE_URL", bad)]).is_err(), "{bad}");
         }
     }
 }
