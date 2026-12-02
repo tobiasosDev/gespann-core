@@ -37,6 +37,8 @@ pub struct Project {
     /// Lite projects: the absolute path of the git repository on the host, which the UI bundles for the
     /// sandbox (`POST /internal/projects/:id/bundle`). None: a GitHub project.
     pub source: Option<String>,
+    /// Building blocks the team chose on the Setup page, JSON `{"postgres":"use"}`; empty: the setup decides.
+    pub kits: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -170,7 +172,7 @@ create table if not exists projects (
   active integer not null default 0, created text not null,
   suggestion text, bundle integer not null default 0, viewports text not null default '', gate integer not null default 0,
   platform text not null default 'linux', target_images integer not null default 1,
-  branches text, source text);
+  branches text, source text, kits text not null default '');
 create table if not exists runs (
   id integer primary key, project_id integer not null references projects(id), pr integer not null, title text,
   head text not null, base text not null, base_ref text not null,
@@ -242,6 +244,8 @@ fn project_row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
         // The UI adds the column; an orchestrator that runs before it reads every project as Linux.
         platform: r.get("platform").unwrap_or_default(),
         source: r.get("source")?,
+        // The UI adds the column; before it, no project has chosen a block.
+        kits: r.get("kits").unwrap_or_default(),
     })
 }
 

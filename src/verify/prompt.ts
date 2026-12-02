@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FLAG_CHANGES, flagChangesIn, type FlagChange } from "./flags.ts";
+import { catalog, KITS, KITS_FILE } from "./kits.ts";
 import { loadRecipe, type Recipe } from "./recipe.ts";
 import { mirrorCanvas } from "./mirror.ts";
 import type { GapKind } from "./verdict.ts";
@@ -94,6 +95,25 @@ export type Platform = "linux" | "macos";
  * How setup and repair stand in for an outside service: a fake by default, declared in the recipe's
  * `access` list so the project can store a key for the real one (docs/access.md).
  */
+/**
+ * How setup picks building blocks (src/verify/kits.ts): the team's choice on the Setup page first, then
+ * the catalog before a script of its own.
+ */
+export type KitChoice = "use" | "own";
+function kitRule(chosen: Record<string, KitChoice> = {}): string {
+  const list = catalog()
+    .map((k) => `- ${k.name}: ${k.about}; sets ${k.provides.join(", ")}${k.options.length ? `; options: ${k.options.map((o) => `${o.name} (${o.about}${o.default ? `, default ${o.default}` : ""})`).join(", ")}` : ""}`)
+    .join("\n");
+  const use = Object.keys(chosen).filter((k) => chosen[k] === "use" && KITS[k]);
+  const own = Object.keys(chosen).filter((k) => chosen[k] === "own" && KITS[k]);
+  return [
+    "gespann's catalog has building blocks a copy often needs. Each runs as a Docker container on this machine, starts before `setup`, writes its addresses to the variables it sets and is removed after the run. List one in the recipe's `uses` (`- postgres`, or `- postgres: { version: \"15\", seed: \"$GESPANN_PROJECT/seed.sql\" }`) instead of starting that service yourself, and pass its variables to the app (the blocks listen on 127.0.0.1 only, so an app container reaches them with `network_mode: host`). Write a script of your own only for what no block covers, or when the app needs something a block cannot do (an extension, a version it has no image for).",
+    list,
+    ...(use.length ? [`The team chose these blocks on the Setup page; use them: ${use.join(", ")}.`] : []),
+    ...(own.length ? [`The team wants its own setup instead of these blocks; do not list them in \`uses\`: ${own.join(", ")}.`] : []),
+  ].join("\n");
+}
+
 const ACCESS_RULE = `For every outside service the copy fakes instead of reaching it (a payment, mail, LLM or storage provider, a third-party account, a machine the copy does not have), add an entry to the recipe's \`access\` list: \`name\` is an environment variable in upper case (e.g. STRIPE_SECRET_KEY, MAC_PROVIDER_TOKEN), \`about\` names the service in a few words, \`paths\` are repo-relative globs of the code that talks to it. Make the scripts use the real service when that variable is set and the fake when it is not; gespann sets it only for PRs that change those paths and only when the team stored a key, so the fake is what almost every PR runs against. For an HTTP API whose answers the app's behaviour depends on (an LLM, OCR, search or lookup API) and whose address the app reads from an environment variable, give the entry a \`proxy\` instead of writing a fake: gespann's recording proxy replays recorded answers and asks the real API with the team's key for a call it has none for, within a budget. \`proxy: anthropic\` (presets: ${Object.keys(PRESETS).join(", ")}) or a mapping with \`upstream\` (the API's base address), \`url\` (the variable the app reads for that address), \`auth\` (bearer, or the header that carries the key), and optionally \`recordings\` (a repo directory of recorded answers), \`budget\` (real calls per run, default 50) and \`ignore\` (JSON body fields that differ between equal calls). If the app has no such variable yet, make the address configurable in the app's code with the provider's address as the default, so production stays unchanged. Make every recipe command that starts the app pass that variable and \`name\` through (gespann sets \`name\` to a placeholder; the proxy holds the key).`;
 
 /** How the agent reaches the copy, in each prompt's words. */
@@ -201,6 +221,7 @@ export function testerPrompt(t: TesterInput): string {
     const where = r.login.path && !ios ? ` at ${new URL(r.login.path, site).toString()}` : "";
     parts.push(`When a check needs a signed-in user, sign in through the normal login page${where} with ${r.login.user} / ${r.login.password}. This account exists only on the copy.${r.login.note ? ` ${r.login.note}` : ""}`);
   }
+  if (r.uses.length) parts.push(`The copy runs these building blocks from gespann's catalog; ${t.work}/${KITS_FILE} says where each one is and how to use it: ${r.uses.map((u) => `${u.kit} (${u.about})`).join(", ")}.`);
   if (r.flags) parts.push(`${t.work}/flags.md says which feature flags the copy runs. Judge the app in that state, apart from the flags the PR touches (below).`);
   if (r.seeds.length) {
     parts.push("You may load these data states into the copy before a check, by running the command in the repo checkout:");
@@ -363,6 +384,8 @@ export interface SetupInput {
   criteria: string;
   testerNote?: string | undefined;
   platform?: Platform;
+  /** Building blocks the team chose on the Setup page: use it, or set it up its own way. */
+  kits?: Record<string, KitChoice>;
 }
 
 /** The one-time setup: Codex writes the recipe and scripts that start a production-near copy fast. */
@@ -377,6 +400,7 @@ Write these files into ${s.projectDir} (not into the repository):
 
 1. ${s.projectDir}/verify.yml, a gespann recipe. Read the format reference in ${s.projectDir}/../core/docs/recipe.md. Every command runs with bash in the repo checkout; scripts you write live in ${s.projectDir} and are called as "$GESPANN_PROJECT/<script>". If the repo already has .gespann/verify.yml, start from it.
 2. The scripts the recipe calls: build or pull images, start the app with its database and workers as close to production as possible (production build, production settings), including every site the repo deploys that users pass through (landing page, app, admin), so links between them work on the copy, seed one login account for the tester, and replace external providers (payment, mail, LLM, OCR, storage) with local fakes so nothing reaches a real service and no real secret is needed. ${ACCESS_RULE} Skip edge cases; the copy has to start reliably, not cover everything. Builds must be fast for every PR: Docker builds keep a BuildKit cache between runs, so keep \`--mount=type=cache\` for package managers and compilers; a rebuild then redoes only the steps whose inputs changed.
+   ${kitRule(s.kits)}
    If the app has feature flags, add \`flags\` to the recipe: \`run\` prints which flags the copy runs, \`admin\` the page where an admin switches them (if the app has one), and \`switch\`: a command that switches one flag on the running copy, given GESPANN_FLAG (its key) and GESPANN_FLAG_STATE (on or off), restarting what reads the flag. The tester tests every flag a PR touches off and on with it.
 3. ${s.projectDir}/NOTES.md: what the copy contains, what is faked, the login, which flows cannot work on the copy and why, and ${COVERED_NOTE}. The tester reads it.
 4. ${s.projectDir}/CHECKS.md: the checks above made concrete for this app, one per line, 2 to 6 lines, in plain words a tester can follow (name the real pages and flows, e.g. "Change the currency on /settings, the cart shows its prices in it"). Only flows that work on the copy. ${CHECKS_SCOPE}
@@ -474,6 +498,8 @@ export interface RepairInput {
   base?: string;
   testerNote?: string | undefined;
   platform?: Platform;
+  /** Building blocks the team chose on the Setup page: use it, or set it up its own way. */
+  kits?: Record<string, KitChoice>;
 }
 
 /** Codex fixes the copy after a tester was blocked by something the copy could have. */

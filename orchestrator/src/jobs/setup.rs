@@ -69,6 +69,9 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
             if let Some(note) = sb.tester_note() {
                 input["testerNote"] = json!(note);
             }
+            if let Ok(kits @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(&p.kits) {
+                input["kits"] = kits;
+            }
             write_prompt(cx, b, "setup", &input, &prompt_file).await
         })
         .await?;

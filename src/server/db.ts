@@ -106,6 +106,8 @@ export interface Project {
   branches: string | null;
   /** Lite (docs/lite.md): the absolute path of the git repository on this machine; null for a GitHub repository. */
   source: string | null;
+  /** Building blocks the team chose on the Setup page, JSON `{"postgres":"use","mail":"own"}`; empty: the setup decides (docs/kits.md). */
+  kits: string;
   created: string;
 }
 
@@ -417,6 +419,7 @@ export class Db {
       this.sql.exec("update projects set gate = 1");
     }
     if (!pcols.has("target_images")) this.sql.exec("alter table projects add column target_images integer not null default 1");
+    if (!pcols.has("kits")) this.sql.exec("alter table projects add column kits text not null default ''");
     const tcols = new Set((this.sql.prepare("pragma table_info(api_tokens)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
       ["client", "text"],
