@@ -67,7 +67,7 @@ async fn write_release(cx: &Cx<'_>, p: &Project, b: &Sbx, r: &Release) -> Result
     let agent = agent_for(cx, p).await?;
     let name = agent.provider.agent_name();
     cx.note("release.log.agent", &format!("{name} writes the release notes")).await;
-    let command = agent_exec(b, &prompt_file, &format!("{}/release-last.txt", b.gespann), &format!("{}/release.jsonl", b.gespann), &agent, "medium");
+    let command = agent_exec(b, &prompt_file, &format!("{}/release-last.txt", b.gespann), &format!("{}/release.jsonl", b.gespann), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
     let res = with_agent(cx.ctx, &cx.jr, "release.signin", p.owner_id, cx.sb(), &b.id, &agent, || long(cx, b, "release.agent", &command, Duration::from_secs(15 * 60), &never)).await?;
     let Some(written) = sb.read_file(&b.id, &out).await? else {
         bail!("{}", if res.timed_out { format!("{name} took longer than 15 minutes") } else { format!("{name} wrote no release notes (exit {}): {}", js_code(res.exit_code), tail(&res.tail, 500)) });

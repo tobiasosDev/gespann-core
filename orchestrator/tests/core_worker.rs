@@ -10,7 +10,7 @@ use std::time::Duration;
 use core_fake::Fake;
 use gespann_orchestrator::agent_auth::keep_grok;
 use gespann_orchestrator::codex::{give_back, open, seal, with_agent, with_codex, with_codex_for, Agent, Provider};
-use gespann_orchestrator::config::Config;
+use gespann_orchestrator::config::{CodexApi, Config};
 use gespann_orchestrator::db::{now, text, Db};
 use gespann_orchestrator::journal::Journal;
 use gespann_orchestrator::sandbox::pool::Pool;
@@ -651,3 +651,27 @@ fn copilot_and_grok_sign_ins_wait_for_the_orchestrator() {
     assert_eq!(db.pending_agent_logins().unwrap(), vec![(u, Provider::Grok)]);
 }
 
+
+#[tokio::test]
+async fn with_codex_on_the_own_endpoint_needs_no_sign_in_and_keeps_the_key_off_command_lines() {
+    let sb = Arc::new(Fake::default());
+    let api = CodexApi { base_url: "http://llm.local/v1".into(), key: Some("sk-local-1".into()), model: None };
+    let cfg = Config { session_secret: SECRET.into(), codex_api: Some(api), ..Default::default() };
+    let pool = Pool::single(sb.clone(), worker::Parallel { jobs: 0, why: "test".into() });
+    let c = Arc::new(Ctx { db: Db::memory().unwrap(), pool, ui: Ui::new("http://127.0.0.1:1", SECRET), cfg, locks: Locks::default() });
+    let (u, _) = user(&c.db);
+    let env = "/home/user/gespann/env.sh";
+    sb.set_file(env, "export FROM_PROVIDER=1\n");
+    let j = Journal::new(c.db.clone(), 9);
+    // No sign-in in the database: the endpoint replaces it.
+    with_codex(&c, &j, "a1.tester", u, sb.as_ref(), "box", || async {
+        assert_eq!(sb.file(env).as_deref(), Some("export FROM_PROVIDER=1\nexport GESPANN_CODEX_KEY='sk-local-1'\n"), "the key is in env.sh while Codex runs");
+        assert_eq!(sb.file("/home/user/.codex/auth.json"), None, "no ChatGPT sign-in");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(sb.file(env).as_deref(), Some("export FROM_PROVIDER=1\n"), "the key leaves with the step");
+    let execs = sb.execs.lock().unwrap().join("\n");
+    assert!(execs.contains("chmod 600") && !execs.contains("sk-local-1"), "{execs}");
+}

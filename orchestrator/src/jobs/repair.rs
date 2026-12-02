@@ -150,7 +150,7 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
     let cancelled = || cx.stopped();
     // Medium effort and 20 minutes: a repair adds one missing part and proves it with prepare and an HTTP
     // or data check; the tester then walks through the fixed copy in the same run.
-    let command = agent_exec(b, prompt_file, last_file, &format!("{}/repair.jsonl", b.gespann), &agent, "medium");
+    let command = agent_exec(b, prompt_file, last_file, &format!("{}/repair.jsonl", b.gespann), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
     let limit = REPAIR_LIMIT;
     let r = with_agent_for(cx.ctx, &cx.jr, "repair.signin", p.owner_id, cx.sb(), &b.id, &agent, limit.as_millis() as i64, "repair.codex", || long(cx, b, "repair.codex", &command, limit, &cancelled)).await?;
     // Codex may have left its own copy up; it may also have touched the checkout.

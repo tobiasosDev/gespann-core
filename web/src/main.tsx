@@ -6,7 +6,7 @@ import { type Section, Sidebar } from "./components/Sidebar.tsx";
 import { LinkButton } from "./components/ui.tsx";
 import { usePath, useResource, useSearch } from "./live.ts";
 import { landing, Lockup, projectsBusy } from "./nav.tsx";
-import { NewProject } from "./pages/NewProject.tsx";
+import { LiteNewProject, NewProject } from "./pages/NewProject.tsx";
 import { Project } from "./pages/Project.tsx";
 import { Projects } from "./pages/Projects.tsx";
 import { Release, Releases } from "./pages/Releases.tsx";
@@ -87,7 +87,7 @@ function Signed({ me, path }: { me: Me; path: string }) {
   let page: React.ReactNode;
   if (path === "/projects/new") {
     section = { kind: "new" };
-    page = <NewProject installUrl={me.installUrl} />;
+    page = me.lite ? <LiteNewProject /> : <NewProject installUrl={me.installUrl} />;
   } else if ((m = path.match(/^\/projects\/(\d+)(?:\/(runs|setup))?$/))) {
     const id = Number(m[1]);
     const known = projects?.find((p) => p.id === id);

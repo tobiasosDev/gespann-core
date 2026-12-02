@@ -55,6 +55,7 @@ The orchestrator calls `UI_URL` (default `BASE_URL`) and retries with backoff wh
 | `POST /internal/projects/:id/git-token` | – | `{ "token" }` | A short-lived installation token that may read the repo. |
 | `GET /internal/runs/:id/context` | – | `{ "prText", "issues": [{ref,title,url,body}], "issuesMd", "unread": string \| null }` | PR title and body as the tester reads them (`# title\n\nbody\n`), the issues it resolves, `issuesText(issues)`, and the note when GitHub did not list them. |
 | `POST /internal/runs/:id/report` | `{ "jobId", "judged": Judged \| null, "files": string[] }` | `{}` | Gate, check and PR comment for the run as the database has it now (outcome, error, conflict). Lines for the job log go into `jobId`'s log. |
+| `POST /internal/projects/:id/bundle` | – | `{ "file" }` | Lite only: `git -C <source> bundle create <DATA_DIR>/projects/<id>/source.bundle --branches` (written under a temporary name, then renamed), the file's absolute path. 409 for a GitHub project, 502 `{ "error" }` when git fails. |
 
 The orchestrator also writes `settings.orchestrator` = `{"kind","parallel","why","providers","instance","beat"}`
 every 10 s. `kind`, `parallel` and `why` are the default provider's (`SANDBOX_PROVIDER`); `providers` lists
@@ -87,6 +88,27 @@ Codex sign-in: the UI only sets the user's `codex_state` to `pending` (`codex_lo
 orchestrator runs the sign-in for every pending user and writes `codex_login`, then `codex_auth`
 (AES-256-GCM with a key from `SESSION_SECRET`, see `orchestrator/src/codex.rs`) or `failed`. The UI does
 not fail pending sign-ins when it starts.
+
+### Lite projects
+
+A lite project ([lite.md](lite.md)) is a git repository on the host: `projects.source` is its absolute
+path (null for a GitHub repository), `installation_id` and `repo_id` are 0, `repo` is `local/<folder>`.
+Its runs test a branch: `runs.branch` names it, `runs.pr` is a stable number per branch, `runs.summary`
+holds the calling agent's summary (the PR text), `check_run_id` stays null. The orchestrator never asks
+for a git token for them: it asks for the bundle, copies the file into the sandbox and fetches
+`+refs/heads/*:refs/remotes/origin/*` from it. A lite project gets no separate setup job: its first run
+prepares the environment (`auto_setup` skips projects with a `source`). The UI answers the other calls without GitHub:
+
+| Call | Lite answer |
+|---|---|
+| `GET /internal/runs/:id/pull` | `{ "pull": null }` |
+| `POST /internal/runs/:id/skip-closed` | `{ "skipped": false }` |
+| `POST /internal/runs/:id/await-checks` | `{ "step": "go" }` |
+| `POST /internal/runs/:id/check` | `{}`, nothing sent |
+| `GET /internal/runs/:id/context` | `{ "prText": "# <title>\n\n<summary>\n", "issues": [], "issuesMd": "", "references": [], "unread": null }` |
+| `POST /internal/runs/:id/report` | `{}`: no check, no comment, no gate |
+| `POST /internal/projects/:id/git-token` | 409 |
+| `POST /internal/jobs/:id/admit` | as for any job; a server module's `admit` sees the repository as private, without asking GitHub |
 
 ## In-sandbox CLI used by the orchestrator
 

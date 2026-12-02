@@ -8,6 +8,7 @@ import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS } f
 import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
 import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
+import { LiteError, liteProject, queueLite, readTarget, rereadTarget } from "./local.ts";
 
 /**
  * MCP server (Streamable HTTP, stateless JSON responses) for coding agents: the status of a run, its
@@ -15,6 +16,7 @@ import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
  * nothing here cancels or approves. The setup tools take a new person from sign-in to tested PRs
  * (GitHub App, tester sign-in, project, environment, PR testing) without secrets in the chat. It also
  * serves one agent skill (skill.ts): wait for the result, fix what the tester found, show the user what it saw.
+ * gespann lite (docs/lite.md) offers verify instead of the setup tools: it tests a local branch.
  */
 
 /** Who asks: a user sees the projects of repositories they can access; the operator sees all. */
@@ -34,6 +36,17 @@ export interface McpDeps {
   orchestratorUp?: () => boolean;
   /** How long connect_tester waits for the sign-in's link and code (default 20 s). */
   signInWaitMs?: number;
+  /** gespann lite (docs/lite.md): local repositories, tested through verify. */
+  lite?: LiteDeps;
+}
+
+export interface LiteDeps {
+  /** `LITE_ROOT`: verify accepts only repositories under it. */
+  root: string;
+  /** The lite user, who owns every lite project. */
+  ownerId: number;
+  /** The user's tester can run: Codex on an own endpoint, or the agent chosen in Settings. */
+  codexReady: (userId: number) => boolean;
 }
 
 const VERSION = "0.3.1";
@@ -53,6 +66,13 @@ const INSTRUCTIONS =
   `${MAX_RUNS_PER_HEAD} runs of the same head. A pull request from a fork by someone without access to the repository is tested only after a maintainer comments \`/gespann test <full commit SHA of its head>\` on it, once per pushed head (the gespann/verify check names the exact command); rerun cannot start it, so tell the user instead. No tool cancels or approves anything. ` +
   "To set gespann up for a person or a repository it does not test yet, call setup_status and follow its `next` one step at a time (list_repos, add_project, connect_tester, prepare_project, start_pr_testing). connect_tester returns a link and a code: show both to the person. Never ask the person for a key or token in the chat; keys are pasted only in gespann's Settings or on the project page.";
 
+const LITE_INSTRUCTIONS =
+  "gespann lite tests a branch of a git repository on this machine in a production-near copy of the app and writes a verdict (PASS, FAIL, BLOCKED, SKIP) with checks, screenshots and a recording. " +
+  "Commit your change on a branch, then call verify with the repository path, the branch and a short summary of what changed and how to see it (the tester reads it as the PR text). Only commits are tested, never uncommitted files. " +
+  "verify answers a run_id: follow it with get_run until its status is done or failed (the first run of a repository also prepares the environment, which can take an hour). Its `issues` list what failed or blocked; get_review returns the review, get_run_file a screenshot (as an image) or the recording (as a link), get_run_log the job log. " +
+  "After a fix, commit and call verify again. rerun tests the run's branch again as it is now, e.g. after a run failed on something outside the change. " +
+  `verify and rerun stop after ${MAX_RUNS_PER_HEAD} runs of the same commit. No tool cancels or approves anything.`;
+
 class ToolError extends Error {}
 
 interface Tool {
@@ -60,8 +80,12 @@ interface Tool {
   title: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  /** rerun and the setup tools that add, sign in, prepare or turn testing on change state; every other tool just reads. */
+  /** rerun, verify (lite) and the setup tools that add, sign in, prepare or turn testing on change state; every other tool just reads. */
   writes?: true;
+  /** Offered only by gespann lite. */
+  lite?: true;
+  /** Needs the GitHub App (the setup tools): not offered by gespann lite, whose projects come from verify. */
+  github?: true;
   call: (args: Record<string, unknown>, v: Viewer, d: McpDeps) => ToolResult | Promise<ToolResult>;
 }
 
@@ -85,7 +109,7 @@ function visible(d: McpDeps, v: Viewer): Project[] {
 function projectOf(d: McpDeps, v: Viewer, ref: unknown): Project {
   const s = String(ref ?? "").trim();
   if (!s) throw new ToolError("give a project: its id or owner/repo");
-  const p = visible(d, v).find((x) => String(x.id) === s || x.repo.toLowerCase() === s.toLowerCase());
+  const p = visible(d, v).find((x) => String(x.id) === s || x.repo.toLowerCase() === s.toLowerCase() || (x.source !== null && x.source === s));
   if (!p) throw new ToolError(`no project ${JSON.stringify(s)} that you can see; list_projects shows yours`);
   return p;
 }
@@ -113,7 +137,7 @@ const filesOf = (run: Run): string[] => JSON.parse(run.files) as string[];
 const kindOf = (file: string) => (IMAGE_TYPES[extname(file).toLowerCase()] ? "image" : VIDEO_TYPES[extname(file).toLowerCase()] ? "video" : "data");
 
 function runRow(d: McpDeps, run: Run) {
-  return { run_id: run.id, pr: run.pr, title: run.title, head: run.head, base_ref: run.base_ref, status: run.status, outcome: run.outcome, created: run.created, finished: run.finished, error: run.error, conflict: conflictOf(run), url: runUrl(d, run) };
+  return { run_id: run.id, pr: run.pr, ...(run.branch ? { branch: run.branch } : {}), title: run.title, head: run.head, base_ref: run.base_ref, status: run.status, outcome: run.outcome, created: run.created, finished: run.finished, error: run.error, conflict: conflictOf(run), url: runUrl(d, run) };
 }
 
 const conflictOf = (run: Run): string[] | null => (run.conflict ? (JSON.parse(run.conflict) as string[]) : null);
@@ -180,7 +204,7 @@ function showUser(d: McpDeps, run: Run, judged: Judged | null) {
 
 /** The merge gate for this run's PR, from gespann's own memory (no GitHub call). */
 function mergeGate(d: McpDeps, p: Project, run: Run) {
-  if (!p.gate) return { on: false };
+  if (!p.gate || p.source) return { on: false };
   const h = d.db.hold(p.id, run.pr);
   return { on: true, held_as_draft: h?.held === 1, approved_by: h?.approved_by ?? null, approved_head: h?.approved_head ?? null };
 }
@@ -328,6 +352,7 @@ const TOOLS: Tool[] = [
       json({
         projects: visible(d, v).map((p) => {
           const last = d.db.runs(p.id, 1)[0];
+          if (p.source) return { project_id: p.id, repo: p.repo, source: p.source, setup: p.setup, last_run: last ? runRow(d, last) : null };
           return { project_id: p.id, repo: p.repo, setup: p.setup, testing_prs: !!p.active, merge_gate: !!p.gate, last_run: last ? runRow(d, last) : null };
         }),
       }),
@@ -396,12 +421,12 @@ const TOOLS: Tool[] = [
     description: "The review of this run as gespann posts it on the pull request, in Markdown (title with the outcome and buttons, summary, open checks, passed checks, screenshots). The merge gate's state is in get_run.",
     inputSchema: { type: "object", properties: { run_id: { type: "integer" }, repo: { type: "string" }, pr: { type: "integer", minimum: 1 } }, additionalProperties: false },
     call: (a, v, d) => {
-      const { run } = runOf(d, v, a);
+      const { run, project } = runOf(d, v, a);
       if (run.status === "queued" || run.status === "running") return { content: [{ type: "text", text: `Run ${run.id} is ${run.status}; the review is written when it ends.` }] };
       if (run.status === "cancelled") return { content: [{ type: "text", text: `Run ${run.id} was cancelled (${run.error ?? "superseded"}); it has no review.` }] };
       const review = runComment(d.baseUrl, run, judgedOf(run), filesOf(run), "");
       // gespann comments only when there is something to read (not for an ungated SKIP), and a post can fail.
-      const note = run.comment_id ? "" : `Not posted on the pull request: gespann wrote no comment for run ${run.id} (outcome ${run.outcome ?? "none"}). This is the review as gespann renders it.\n\n`;
+      const note = run.comment_id || project.source ? "" : `Not posted on the pull request: gespann wrote no comment for run ${run.id} (outcome ${run.outcome ?? "none"}). This is the review as gespann renders it.\n\n`;
       return { content: [{ type: "text", text: note + review }] };
     },
   },
@@ -469,6 +494,7 @@ const TOOLS: Tool[] = [
     writes: true,
     call: async (a, v, d) => {
       const { run, project } = runOf(d, v, a);
+      if (project.source) return rerunLite(d, project, run);
       const { pull, queueRun } = d;
       if (!pull || !queueRun) throw new ToolError("this gespann instance cannot start runs: it has no GitHub App");
       if (project.setup !== "ready") throw new ToolError(`${project.repo} has no prepared environment yet (setup: ${project.setup}); prepare it on the project page first`);
@@ -507,6 +533,7 @@ const TOOLS: Tool[] = [
   {
     name: "setup_status",
     title: "Setup status",
+    github: true,
     description:
       "Where setting gespann up stands for you, and the one next step (`next`): the GitHub App on your repositories, your tester agent, your projects and whether their PRs are tested. With repo: that project's environment in detail (state, error, the end of the setup log, keys its outside services still need, the setup screenshot). Start here when a person wants gespann to test a repository, and call it again after every step.",
     inputSchema: { type: "object", properties: { repo: { type: "string", description: "owner/repo or project id, for one project in detail" } }, additionalProperties: false },
@@ -515,6 +542,7 @@ const TOOLS: Tool[] = [
   {
     name: "list_repos",
     title: "List repositories",
+    github: true,
     description: "The repositories you can add, as the gespann GitHub App sees them, with the project each already is, and the link that installs the app on more.",
     inputSchema: { type: "object", properties: { filter: { type: "string", description: "part of owner/repo" } }, additionalProperties: false },
     call: (a, v, d) => {
@@ -533,6 +561,7 @@ const TOOLS: Tool[] = [
   {
     name: "add_project",
     title: "Add project",
+    github: true,
     description:
       "Adds a repository to gespann. When your tester agent is connected, gespann starts preparing the copy of the app at once (several minutes); follow it with setup_status and repo. A repository that already is a project is returned as it is.",
     inputSchema: { type: "object", properties: { repo: { type: "string", description: "owner/repo, from list_repos" } }, required: ["repo"], additionalProperties: false },
@@ -553,6 +582,7 @@ const TOOLS: Tool[] = [
   {
     name: "connect_tester",
     title: "Connect tester",
+    github: true,
     description:
       "Signs your tester agent in with a device code: Codex on your ChatGPT plan (default), GitHub Copilot or Grok. Returns a link and a code; show both to the person, who opens the link and enters the code. gespann then prepares your projects by itself. Keys (Claude Code, OpenRouter, API keys) are pasted only in gespann's Settings, never in a chat.",
     inputSchema: { type: "object", properties: { tester: { type: "string", enum: [...SIGN_IN_TESTERS], description: "default codex" } }, additionalProperties: false },
@@ -606,6 +636,7 @@ const TOOLS: Tool[] = [
   {
     name: "prepare_project",
     title: "Prepare project",
+    github: true,
     description:
       "Prepares a project's copy of the app: the tester agent reads the repository, writes the recipe (.gespann/verify.yml) and checks the copy starts. For a project that was never prepared, or whose setup failed (once its cause is fixed). Takes several minutes; does nothing while one runs. A prepared project is set up again only by a person, on the project page.",
     inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
@@ -629,6 +660,7 @@ const TOOLS: Tool[] = [
   {
     name: "start_pr_testing",
     title: "Start PR testing",
+    github: true,
     description:
       "Turns on testing of the project's pull requests; needs a prepared environment (setup ready). From then on every new PR and every push gets the check gespann/verify. Turning it off stays with a person, on the project page: the agent whose PRs are tested does not switch the test off.",
     inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
@@ -641,7 +673,96 @@ const TOOLS: Tool[] = [
       return json({ repo: p.repo, testing_prs: true, next: "done: open or push to a pull request and gespann tests it; read the skill skill://gespann/SKILL.md for what to do with the result" });
     },
   },
+  {
+    name: "verify",
+    title: "Verify a branch",
+    description:
+      "Tests the newest commit of a branch of a git repository on this machine, merged onto its base branch, in a production-near copy of the app: an agent clicks through the change and writes a verdict with checks, screenshots and a recording. Commit first: only commits are tested. " +
+      "path: absolute path of the repository. branch: default the checked-out branch. base: the branch the change goes into, default origin's default branch, else main, else master. summary: what changed and how a person would see it, like a PR description (first line = title). " +
+      `A call for a commit that is already queued or running joins that run. Answers run_id; follow it with get_run. Stops after ${MAX_RUNS_PER_HEAD} runs of the same commit.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "absolute path of the git repository" },
+        branch: { type: "string", description: "default: the checked-out branch" },
+        base: { type: "string", description: "default: origin's default branch, else main, else master" },
+        summary: { type: "string", description: "what changed and how to see it; the first line is the title" },
+      },
+      required: ["path", "summary"],
+      additionalProperties: false,
+    },
+    writes: true,
+    lite: true,
+    call: async (a, v, d) => {
+      const lite = d.lite as LiteDeps;
+      const summary = typeof a.summary === "string" ? a.summary.trim().slice(0, 20_000) : "";
+      if (!summary) throw new ToolError("summary: say in a few lines what changed and how a person would see it");
+      const owner = "userId" in v ? v.userId : lite.ownerId;
+      const t = await liteCall(() => readTarget(lite.root, a));
+      const existing = d.db.projectBySource(t.source);
+      if (existing && !visible(d, v).some((p) => p.id === existing.id)) throw new ToolError(`${t.source} belongs to another user`);
+      if (!lite.codexReady(existing?.owner_id ?? owner)) throw new ToolError(`Codex is not connected: sign in with your ChatGPT plan at ${d.baseUrl}/settings, or start gespann lite with CODEX_BASE_URL set`);
+      const project = existing ?? liteProject(d.db, owner, t);
+      const pr = d.db.prForBranch(project.id, t.branch);
+      // Capped unless this call joins a live run, which needs the same base too (queueLite).
+      if (d.db.liveRunForHead(project.id, pr, t.head)?.base_ref !== t.baseRef) capRuns(d, project, pr, t.head, t.branch);
+      const { run, joined } = queueLite(d.db, project, t, summary);
+      return json({
+        started: !joined,
+        ...(joined ? { reason: `run ${run.id} already tests ${t.head.slice(0, 12)}; follow it with get_run` } : {}),
+        run: runRow(d, run),
+        project: { project_id: project.id, repo: project.repo, source: project.source, setup: project.setup },
+        branch: t.branch,
+        base: t.baseRef,
+        head: t.head,
+        uncommitted: uncommittedNote(t),
+        next: nextSteps(d, project, run),
+      });
+    },
+  },
 ];
+
+/** Agents should not loop on a test that cannot pass: at most this many runs of one commit. */
+function capRuns(d: McpDeps, project: Project, pr: number, head: string, branch: string): void {
+  const n = d.db.runsAtHead(project.id, pr, head);
+  if (n >= MAX_RUNS_PER_HEAD) throw new ToolError(`${branch} was already tested ${n} times at ${head.slice(0, 12)}; commit a change first, or ask a person to use Rerun on the run page`);
+}
+
+/** Only commits are tested: say so when the work tree has more. */
+function uncommittedNote(t: { uncommitted: number; checkedOut: string | null; branch: string }): string | null {
+  if (!t.uncommitted) return null;
+  const where = t.checkedOut === t.branch ? "" : ` (on ${t.checkedOut ?? "a detached HEAD"}, not on ${t.branch})`;
+  return `The work tree has ${t.uncommitted} uncommitted or untracked file(s)${where}. They are not tested: only commits are. Commit them and call verify again if they belong to the change.`;
+}
+
+function nextSteps(d: McpDeps, p: Project, run: Run): string {
+  const first = p.setup !== "ready" ? " This is the first run of the repository: it prepares the environment first, which can take an hour." : "";
+  const waiting = d.orchestratorUp && !d.orchestratorUp() ? " The orchestrator is not running right now: the run waits in the queue until it is (gespann lite status)." : "";
+  return `Call get_run with run_id ${run.id} every few minutes until status is done or failed, then act on its issues.${first}${waiting} Run page: ${runUrl(d, run)}`;
+}
+
+/** Errors from reading the repository are the calling agent's to fix. */
+async function liteCall<T>(f: () => Promise<T>): Promise<T> {
+  try {
+    return await f();
+  } catch (err) {
+    if (err instanceof LiteError) throw new ToolError(err.message);
+    throw err;
+  }
+}
+
+/** rerun for a lite run: the branch as it is in the repository now, onto its base as it is now. */
+async function rerunLite(d: McpDeps, project: Project, run: Run): Promise<ToolResult> {
+  const live = d.db.runsOfPr(project.id, run.pr, 1)[0];
+  if (live && (live.status === "queued" || live.status === "running")) return json({ started: false, reason: `run ${live.id} of this branch is already ${live.status}; follow it with get_run`, run: runRow(d, live) });
+  if (d.lite && !d.lite.codexReady(project.owner_id)) throw new ToolError(`Codex is not connected: sign in at ${d.baseUrl}/settings, or start gespann lite with CODEX_BASE_URL set`);
+  const t = await liteCall(() => rereadTarget(project, run));
+  capRuns(d, project, run.pr, t.head, t.branch);
+  const queued = queueLite(d.db, project, t, run.summary ?? run.title ?? "");
+  return json({ started: !queued.joined, run: runRow(d, queued.run), next: nextSteps(d, project, queued.run) });
+}
+
+const offered = (d: McpDeps) => TOOLS.filter((t) => (d.lite ? !t.github : !t.lite));
 
 export const TOOL_NAMES = TOOLS.map((t) => t.name);
 
@@ -666,30 +787,31 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
         protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
         capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, extensions: { "io.modelcontextprotocol/skills": {} } },
         serverInfo: { name: "gespann", title: "gespann", version: VERSION },
-        instructions: INSTRUCTIONS,
+        instructions: d.lite ? LITE_INSTRUCTIONS : INSTRUCTIONS,
       });
     }
     case "ping":
       return reply(msg.id, {});
     case "tools/list":
       return reply(msg.id, {
-        tools: TOOLS.map((t) => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: { title: t.title, readOnlyHint: !t.writes, destructiveHint: false, idempotentHint: !t.writes, openWorldHint: !!t.writes } })),
+        tools: offered(d).map((t) => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: { title: t.title, readOnlyHint: !t.writes, destructiveHint: false, idempotentHint: !t.writes, openWorldHint: !!t.writes } })),
       });
     // The agent skill, as the MCP skills extension serves it and as a plain resource for other clients.
     case "resources/list":
-      return reply(msg.id, { resources: [SKILL_RESOURCE] });
+      return reply(msg.id, { resources: d.lite ? [] : [SKILL_RESOURCE] });
     case "resources/templates/list":
       return reply(msg.id, { resourceTemplates: [] });
     case "resources/read":
-      if (msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, `unknown resource ${JSON.stringify(msg.params?.uri)}`);
+      if (d.lite || msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, `unknown resource ${JSON.stringify(msg.params?.uri)}`);
       return reply(msg.id, { contents: [{ uri: SKILL_URI, mimeType: "text/markdown", text: SKILL_MD }] });
     case "skills/list":
-      return reply(msg.id, { resultType: "complete", skills: [SKILL_ENTRY], ttlMs: 300_000, cacheScope: "public" });
+      // The hosted skill waits for a GitHub check, which lite has none of.
+      return reply(msg.id, { resultType: "complete", skills: d.lite ? [] : [SKILL_ENTRY], ttlMs: 300_000, cacheScope: "public" });
     case "skills/get":
-      if (msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, `unknown skill ${JSON.stringify(msg.params?.uri)}`);
+      if (d.lite || msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, `unknown skill ${JSON.stringify(msg.params?.uri)}`);
       return reply(msg.id, { resultType: "complete", skill: SKILL_ENTRY, ttlMs: 300_000, cacheScope: "public" });
     case "tools/call": {
-      const tool = TOOLS.find((t) => t.name === msg.params?.name);
+      const tool = offered(d).find((t) => t.name === msg.params?.name);
       if (!tool) return fail(msg.id, -32602, `unknown tool ${JSON.stringify(msg.params?.name)}`);
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       try {

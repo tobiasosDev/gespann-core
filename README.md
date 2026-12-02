@@ -27,6 +27,15 @@ Acceptance testing for pull requests. For every PR, gespann starts a production-
 
 All of gespann's source is public under the Functional Source License (FSL-1.1-ALv2): use, change and self-host it freely, but don't offer it as a competing service. Each version becomes Apache-2.0 two years after its release. Versions up to v0.2.0 remain Apache-2.0.
 
+## Lite: local, for individuals
+
+No GitHub App allowed, or everything should stay on your laptop? `gespann lite start` runs gespann on your machine with only Docker. Your coding agent commits a change and calls the MCP tool `verify` with the repository path, branch and a short summary; gespann tests the branch merged onto its base in a local sandbox, same tester, recipe, screenshots and recording, and the agent reads the verdict over MCP. One user, one test at a time, no PR check or comment: [docs/lite.md](docs/lite.md).
+
+```bash
+gespann lite start
+claude mcp add --transport http gespann http://localhost:3737/mcp
+```
+
 ## CLI
 
 ```bash

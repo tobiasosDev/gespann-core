@@ -1,6 +1,6 @@
 import { ChevronRight, Clapperboard, ExternalLink } from "lucide-react";
 import type { ReactNode } from "react";
-import { ago, duration, type RunRow } from "../api.ts";
+import { ago, changeLabel, duration, type RunRow } from "../api.ts";
 import { navigate } from "../live.ts";
 import { Link, RunStatus } from "../nav.tsx";
 import { type ClosedPr, counts, groupByPr, type PrGroup, type PrState, result, type RunResult, usualSeconds } from "../runs.ts";
@@ -94,8 +94,8 @@ function Section({ state, groups }: { state: PrState; groups: PrGroup<RunRow>[] 
           </td>
           <td className="w-full max-w-0 truncate px-4 py-2.5">
             {/* The title is the row's link, so keyboard users reach every row. */}
-            <Link to={`/runs/${g.latest.id}`} className="hover:underline" aria-label={`#${g.pr} ${g.title ?? ""}, open the latest run`}>
-              <Mono className="text-muted-foreground">#{g.pr}</Mono> {g.title}
+            <Link to={`/runs/${g.latest.id}`} className="hover:underline" aria-label={`${changeLabel(g.latest)} ${g.title ?? ""}, open the latest run`}>
+              <Mono className="text-muted-foreground">{changeLabel(g.latest)}</Mono> {g.title}
             </Link>
             {g.latest.clip && (
               <span className="ml-2 text-muted-foreground" role="img" aria-label="Has a video of just the change" title="Has a video of just the change">
@@ -141,7 +141,7 @@ export function PrRuns({ runs, closed, header }: { runs: RunRow[]; closed: Close
             <div key={r.id} className="hidden grid-cols-[auto_1fr_auto] items-center gap-x-4 gap-y-2 border-b border-border px-4 py-3 sm:grid panel:hidden md:grid-cols-[auto_minmax(0,1fr)_16rem_auto]">
               <RunStatus run={r} />
               <Link to={`/runs/${r.id}`} className="truncate hover:underline">
-                <Mono className="text-muted-foreground">#{r.pr}</Mono> {r.title}
+                <Mono className="text-muted-foreground">{changeLabel(r)}</Mono> {r.title}
               </Link>
               <div className="order-last col-span-3 md:order-none md:col-span-1">
                 <Progress run={r} usual={usual} />
@@ -157,7 +157,7 @@ export function PrRuns({ runs, closed, header }: { runs: RunRow[]; closed: Close
               <thead className="text-left text-small whitespace-nowrap text-muted-foreground">
                 <tr className="border-b border-border">
                   <th className="w-28 px-4 py-2 font-medium">Latest</th>
-                  <th className="px-4 py-2 font-medium">Pull request</th>
+                  <th className="px-4 py-2 font-medium">{runs.some((r) => r.branch) ? "Branch" : "Pull request"}</th>
                   <th className="w-36 px-4 py-2 font-medium">Runs, oldest first</th>
                   <th className="hidden w-24 px-4 py-2 font-medium 2xl:table-cell">Commit</th>
                   <th className="hidden w-24 px-4 py-2 text-right font-medium md:table-cell">Took</th>
@@ -211,7 +211,7 @@ function PhoneRow({ run, group, usual, commit }: { run: RunRow; group: PrGroup<R
   const done = !!group?.closed && res !== "running" && res !== "queued";
   // The group keeps a title an earlier run knew, so prefer it.
   const named = group?.title || run.title || null;
-  const title = named ?? `Pull request #${run.pr}`;
+  const title = named ?? (run.branch ? `Branch ${run.branch}` : `Pull request #${run.pr}`);
   const live = res === "running" || res === "queued";
   const when = ago(run.started ?? run.created);
   // Running rows skip the squares: the other live run of the PR is the row next to it.
@@ -228,7 +228,7 @@ function PhoneRow({ run, group, usual, commit }: { run: RunRow; group: PrGroup<R
         aria-label={[
           title,
           look.word,
-          named && `#${run.pr}`,
+          named && changeLabel(run),
           commit && `commit ${run.head.slice(0, 7)}`,
           runs && `${plural(runs.length, "run")}: ${history.map((r) => PHONE[result(r)].word).join(", then ")}`,
           run.clip && "has a video of just the change",
@@ -244,7 +244,7 @@ function PhoneRow({ run, group, usual, commit }: { run: RunRow; group: PrGroup<R
           <span className={cn("block leading-snug [overflow-wrap:anywhere]", done && "text-muted-foreground")}>{title}</span>
           <span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-small whitespace-nowrap text-muted-foreground">
             <span className={cn("font-medium", done ? "text-muted-foreground" : look.text)}>{look.word}</span>
-            {named && <span className="tabular-nums">#{run.pr}</span>}
+            {named && <span className="tabular-nums">{changeLabel(run)}</span>}
             {run.clip && <Clapperboard aria-hidden="true" className="size-3.5" />}
             {/* Two live runs of one PR: the commit tells the two pushes apart. */}
             {commit && <Mono>{run.head.slice(0, 7)}</Mono>}
@@ -331,7 +331,7 @@ export function RunsPanel({ runs, repo }: { runs: RunRow[]; repo: string }) {
           {live.map((r) => (
             <div key={r.id} className="mt-3 border-t border-border pt-3 first-of-type:border-0 first-of-type:pt-0">
               <p className="text-body leading-snug">
-                <Mono className="text-muted-foreground">#{r.pr}</Mono> {r.title}
+                <Mono className="text-muted-foreground">{changeLabel(r)}</Mono> {r.title}
               </p>
               <div className="mt-3">
                 <Progress run={r} usual={usual} />
@@ -340,9 +340,11 @@ export function RunsPanel({ runs, repo }: { runs: RunRow[]; repo: string }) {
                 <Button size="sm" onClick={() => navigate(`/runs/${r.id}`)}>
                   Open run
                 </Button>
-                <LinkButton size="sm" variant="outline" href={`https://github.com/${repo}/pull/${r.pr}`} target="_blank" rel="noreferrer">
-                  Pull request <ExternalLink className="size-3.5" />
-                </LinkButton>
+                {!r.branch && (
+                  <LinkButton size="sm" variant="outline" href={`https://github.com/${repo}/pull/${r.pr}`} target="_blank" rel="noreferrer">
+                    Pull request <ExternalLink className="size-3.5" />
+                  </LinkButton>
+                )}
               </div>
             </div>
           ))}

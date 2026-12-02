@@ -34,6 +34,9 @@ pub struct Project {
     pub viewports: String,
     /// "linux" or "macos" (`sandbox::Platform`); empty in a database from before platforms.
     pub platform: String,
+    /// Lite projects: the absolute path of the git repository on the host, which the UI bundles for the
+    /// sandbox (`POST /internal/projects/:id/bundle`). None: a GitHub project.
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -167,14 +170,14 @@ create table if not exists projects (
   active integer not null default 0, created text not null,
   suggestion text, bundle integer not null default 0, viewports text not null default '', gate integer not null default 0,
   platform text not null default 'linux', target_images integer not null default 1,
-  branches text);
+  branches text, source text);
 create table if not exists runs (
   id integer primary key, project_id integer not null references projects(id), pr integer not null, title text,
   head text not null, base text not null, base_ref text not null,
   status text not null, outcome text, verdict text, check_run_id integer, comment_id integer,
   token text not null, files text not null default '[]',
   created text not null, started text, finished text, error text, conflict text,
-  progress text, media_cleared text, fork integer not null default 0);
+  progress text, media_cleared text, fork integer not null default 0, branch text);
 create index if not exists runs_project on runs(project_id, id);
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
@@ -238,6 +241,7 @@ fn project_row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
         viewports: r.get("viewports")?,
         // The UI adds the column; an orchestrator that runs before it reads every project as Linux.
         platform: r.get("platform").unwrap_or_default(),
+        source: r.get("source")?,
     })
 }
 
@@ -321,6 +325,12 @@ fn ensure_own(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     }
     // slots.fork: the UI adds it too; a fork run's sandbox must never be taken for another job.
     if let Err(e) = conn.execute_batch("alter table slots add column fork integer not null default 0") {
+        if !e.to_string().contains("duplicate column") {
+            return Err(e);
+        }
+    }
+    // The UI adds projects.source too (lite projects); the orchestrator reads it, so an older file must have it.
+    if let Err(e) = conn.execute_batch("alter table projects add column source text") {
         if !e.to_string().contains("duplicate column") {
             return Err(e);
         }
@@ -455,6 +465,7 @@ impl Db {
         })
     }
     /// `autoSetup`: queues the setup of the owner's projects that never had one, once their agent can run.
+    /// Lite projects (`source` set) are left out: their first run prepares the environment itself.
     pub fn auto_setup(&self, owner_id: i64) -> Result<()> {
         self.with(|c| {
             let ready: Option<bool> = c.query_row(&format!("select {AGENT_READY} from users where id = ?"), [owner_id], |r| r.get(0)).optional()?;
@@ -462,7 +473,7 @@ impl Db {
                 return Ok(());
             }
             let ids = {
-                let mut st = c.prepare("select id from projects where owner_id = ? and setup = 'none' order by id")?;
+                let mut st = c.prepare("select id from projects where owner_id = ? and setup = 'none' and source is null order by id")?;
                 let ids = st.query_map([owner_id], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 ids
             };
@@ -1197,6 +1208,22 @@ mod tests {
             db.auto_setup(u).unwrap();
             assert_eq!(db.next_job().unwrap().map(|j| j.project_id), Some(a), "{agent}");
         }
+    }
+
+    #[test]
+    fn open_adds_the_source_column_an_older_ui_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.sqlite");
+        let path = path.to_str().unwrap();
+        {
+            let c = rusqlite::Connection::open(path).unwrap();
+            c.execute_batch(&UI_SCHEMA.replace(", source text", "")).unwrap();
+        }
+        let db = Db::open(path).unwrap();
+        let (_, p, _) = owner(&db, 1, "t");
+        assert_eq!(db.project(p).unwrap().unwrap().source, None, "a GitHub project");
+        db.update_project(p, &[("source", text("/home/me/shop"))]).unwrap();
+        assert_eq!(db.project(p).unwrap().unwrap().source.as_deref(), Some("/home/me/shop"));
     }
 
     #[test]

@@ -104,6 +104,8 @@ export interface Project {
   private: number;
   /** Target branches: PRs into these are tested, names joined with commas; empty: any branch; null: the recipe's `trigger.branches` decide. */
   branches: string | null;
+  /** Lite (docs/lite.md): the absolute path of the git repository on this machine; null for a GitHub repository. */
+  source: string | null;
   created: string;
 }
 
@@ -179,6 +181,10 @@ export interface Run {
   conflict: string | null;
   /** 1 when the PR comes from a fork: the run never gets the project's keys for outside services (docs/access.md). */
   fork: number;
+  /** Lite: the branch this run tests (its `pr` is a stable number per branch); null for a pull request. */
+  branch: string | null;
+  /** Lite: the calling agent's summary of the change, which the tester reads as the PR text. */
+  summary: string | null;
 }
 
 /** Release notes of a project (releases.ts); `content` is JSON ReleaseContent. */
@@ -201,6 +207,9 @@ export interface Release {
   created: string;
   updated: string;
 }
+
+/** The lite user's `github_id`: GitHub numbers its users from 1, so it never meets a real account. */
+export const LITE_GITHUB_ID = 0;
 
 const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
@@ -396,6 +405,7 @@ export class Db {
     const pcols = new Set((this.sql.prepare("pragma table_info(projects)").all() as { name: string }[]).map((c) => c.name));
     if (!pcols.has("suggestion")) this.sql.exec("alter table projects add column suggestion text");
     if (!pcols.has("bundle")) this.sql.exec("alter table projects add column bundle integer not null default 0");
+    if (!pcols.has("source")) this.sql.exec("alter table projects add column source text");
     if (!pcols.has("viewports")) this.sql.exec("alter table projects add column viewports text not null default ''");
     if (!pcols.has("platform")) this.sql.exec("alter table projects add column platform text not null default 'linux'");
     // Existing projects start private: stored repository lists may be old. The next job's live check, sign-in or webhook sets the real value.
@@ -433,6 +443,8 @@ export class Db {
     }
     const ucols = new Set((this.sql.prepare("pragma table_info(pulls)").all() as { name: string }[]).map((c) => c.name));
     if (!ucols.has("title")) this.sql.exec("alter table pulls add column title text");
+    if (!rcols.has("branch")) this.sql.exec("alter table runs add column branch text");
+    if (!rcols.has("summary")) this.sql.exec("alter table runs add column summary text");
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
     if (!hcols.has("comment_id")) this.sql.exec("alter table holds add column comment_id integer");
     for (const [name, def] of [
@@ -702,9 +714,22 @@ export class Db {
     return this.all<UserRepo>("select repo_id, installation_id, account, full_name, private, default_branch from user_repos where user_id = ? order by account, full_name", userId);
   }
 
-  /** Projects the user can see: those whose repository the user has access to. */
+  /** The one user of a lite instance (login `local`), created when missing. */
+  liteUser(): User {
+    const found = this.one<User>("select * from users where github_id = ?", LITE_GITHUB_ID);
+    return found ?? this.upsertUser({ github_id: LITE_GITHUB_ID, login: "local", name: "Local", avatar: null });
+  }
+
+  /**
+   * Projects the user can see: those whose repository the user has access to on GitHub, and the
+   * user's own lite projects (a local repository has no GitHub access list).
+   */
   projects(userId: number): Project[] {
-    return this.all<Project>("select p.* from projects p join user_repos r on r.repo_id = p.repo_id and r.user_id = ? order by p.repo", userId);
+    return this.all<Project>(
+      "select p.* from projects p where (p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r where r.repo_id = p.repo_id and r.user_id = ?)) order by p.repo",
+      userId,
+      userId,
+    );
   }
 
   allProjects(): Project[] {
@@ -715,12 +740,46 @@ export class Db {
     return this.one<Project>("select * from projects where id = ?", id);
   }
 
+  /** The GitHub project of this repository; lite projects all have repo_id 0 and never match. */
   projectByRepoId(repoId: number): Project | undefined {
-    return this.one<Project>("select * from projects where repo_id = ?", repoId);
+    return this.one<Project>("select * from projects where repo_id = ? and source is null", repoId);
   }
 
   canSee(userId: number, p: Project): boolean {
+    if (p.source !== null) return p.owner_id === userId;
     return !!this.one("select 1 from user_repos where user_id = ? and repo_id = ?", userId, p.repo_id);
+  }
+
+  /** The lite project of the git repository at this path. */
+  projectBySource(source: string): Project | undefined {
+    return this.one<Project>("select * from projects where source = ?", source);
+  }
+
+  /**
+   * A lite project for the repository at `source`: `local/<folder>`, with `-2`, `-3` … when another
+   * project has that name already (`repo` is unique), and the base branch as its default branch.
+   */
+  createLiteProject(p: { owner_id: number; source: string; name: string; default_branch: string }): number {
+    const base = `local/${p.name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "repo"}`;
+    let repo = base;
+    for (let n = 2; this.one("select 1 from projects where repo = ?", repo); n++) repo = `${base}-${n}`;
+    return this.run(
+      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, source, created) values (?, 0, ?, 0, ?, ?, ?)",
+      p.owner_id,
+      repo,
+      p.default_branch,
+      p.source,
+      now(),
+    );
+  }
+
+  /**
+   * The `pr` number of a lite branch: the one its earlier runs have, else one more than the
+   * project's highest, so every branch keeps its own number like a pull request.
+   */
+  prForBranch(projectId: number, branch: string): number {
+    const known = this.one<{ pr: number }>("select pr from runs where project_id = ? and branch = ? order by id desc limit 1", projectId, branch);
+    return known?.pr ?? (this.one<{ n: number | null }>("select max(pr) n from runs where project_id = ?", projectId)?.n ?? 0) + 1;
   }
 
   /** `private` defaults to true: a project counts as private until GitHub says the repository is public. */
@@ -747,7 +806,8 @@ export class Db {
   /** Queues the one-time setup for projects that never had one: it needs nothing from the user but a ready agent. */
   autoSetup(ownerId: number): void {
     if (!this.agentReady(ownerId)) return;
-    for (const p of this.all<Project>("select * from projects where owner_id = ? and setup = 'none'", ownerId)) {
+    // Lite projects prepare their environment in their first run (no separate setup job).
+    for (const p of this.all<Project>("select * from projects where owner_id = ? and setup = 'none' and source is null", ownerId)) {
       this.updateProject(p.id, { setup: "queued", setup_error: null });
       this.enqueue(p.id, "setup");
     }
@@ -882,9 +942,9 @@ export class Db {
     this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${line}\n`, id);
   }
 
-  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean }): number {
+  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; branch?: string | null; summary?: string | null }): number {
     return this.run(
-      "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
+      "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork, branch, summary) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
       r.project_id,
       r.pr,
       r.title,
@@ -894,6 +954,8 @@ export class Db {
       r.token,
       now(),
       r.fork ? 1 : 0,
+      r.branch ?? null,
+      r.summary ?? null,
     );
   }
 
@@ -1083,10 +1145,10 @@ export class Db {
     return this.all<{ pr: number; merged: number }>("select pr, merged from pulls where project_id = ?", projectId).map((r) => ({ pr: r.pr, merged: r.merged === 1 }));
   }
 
-  /** PRs with runs that gespann still counts as open, with their project's repo. */
+  /** PRs with runs that gespann still counts as open, with their project's repo. Lite branches have no PR to ask about. */
   openPrsWithRuns(): { project_id: number; pr: number; repo: string; installation_id: number }[] {
     return this.all(
-      "select distinct r.project_id, r.pr, p.repo, p.installation_id from runs r join projects p on p.id = r.project_id where not exists (select 1 from pulls u where u.project_id = r.project_id and u.pr = r.pr) order by r.project_id, r.pr",
+      "select distinct r.project_id, r.pr, p.repo, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and not exists (select 1 from pulls u where u.project_id = r.project_id and u.pr = r.pr) order by r.project_id, r.pr",
     );
   }
 
@@ -1103,10 +1165,10 @@ export class Db {
     return this.one<Run>("select * from runs where token = ?", token);
   }
 
-  /** Finished runs whose screenshots or recording are still kept, with their project's repo. */
+  /** Finished runs of GitHub projects whose screenshots or recording are still kept (lite branches never close), with their project's repo. */
   runsWithMedia(): (Run & { repo: string; installation_id: number })[] {
     return this.all<Run & { repo: string; installation_id: number }>(
-      "select r.*, p.repo, p.installation_id from runs r join projects p on p.id = r.project_id where r.media_cleared is null and r.status in ('done', 'failed', 'cancelled') and r.files != '[]' order by r.id",
+      "select r.*, p.repo, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and r.media_cleared is null and r.status in ('done', 'failed', 'cancelled') and r.files != '[]' order by r.id",
     );
   }
 

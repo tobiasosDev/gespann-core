@@ -30,13 +30,14 @@ export async function serve(): Promise<void> {
   const mailer = createMailer(config.mail);
   console.log(JSON.stringify({ level: "info", message: config.mail.smtpUrl ? `mail: over ${new URL(config.mail.smtpUrl).hostname} from ${config.mail.from}` : "mail: off (no SMTP_URL), mails only go to this log" }));
   const app = createApp({ config, db, github, githubReady: () => !!githubApp(config, db), module: serverModule, mailer });
-  startPrSync({ db, github });
+  // Lite has no GitHub App: no PR closes, so there is nothing to sync and no media to sweep by PR.
+  if (!config.lite) startPrSync({ db, github });
   // The orchestrator cannot ask the server module: caps and priorities go into the database (every 10 s, plans change rarely).
   const publish = () => db.publishJobCaps((owner) => capFor(serverModule, owner)?.jobs ?? null, (owner) => priorityFor(serverModule, owner));
   publish();
   setInterval(publish, 10_000).unref();
   startWeeklyReports({ db, baseUrl: config.baseUrl, mailer });
-  startMediaSweep({ db, github, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });
+  if (!config.lite) startMediaSweep({ db, github, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });
   listen({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }, (info) => {
     console.log(JSON.stringify({ level: "info", message: `gespann listening on ${info.port}`, baseUrl: config.baseUrl }));
   });

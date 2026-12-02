@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 use rusqlite::types::Value;
 
+use crate::config::{CodexApi, CODEX_KEY_VAR};
 use crate::db::{opt_text, text};
 use crate::journal::Journal;
 use crate::sandbox::scripts::q;
@@ -499,6 +500,10 @@ where
     if j.step_done(&done)? {
         return f().await;
     }
+    // The instance's own endpoint replaces every ChatGPT sign-in (gespann lite, docs/lite.md).
+    if let Some(api) = &ctx.cfg.codex_api {
+        return with_api_key(j, key, sb, sandbox_id, api, f).await;
+    }
     // A fork step's sign-in has to outlast the step from when its process starts. After a takeover the
     // process may still run (confirmed in the journal under `launch`): it keeps the copy it started with.
     // Otherwise it starts afresh, perhaps hours after the copy was written: checked (and refreshed) again
@@ -576,12 +581,69 @@ where
     outcome
 }
 
+/// The sandbox's env.sh, which `with_env` sources before every Codex and recipe command.
+fn env_file(sb: &dyn Sandboxes, id: &str) -> String {
+    format!("{}/gespann/env.sh", sb.home(id))
+}
+
+/// env.sh without the endpoint's key, and with it when `key` is given. Other lines (a provider's job
+/// script) stay.
+pub fn env_with_key(env: &str, key: Option<&str>) -> String {
+    let prefix = format!("export {}=", CODEX_KEY_VAR);
+    let mut lines: Vec<String> = env.lines().filter(|l| !l.starts_with(&prefix)).map(str::to_string).collect();
+    if let Some(k) = key {
+        lines.push(format!("{prefix}{}", q(k)));
+    }
+    lines.iter().map(|l| format!("{l}\n")).collect()
+}
+
+/// Puts the endpoint's key into env.sh (or takes it out again), written through stdin so it never shows
+/// on a command line, in a file only the sandbox user reads.
+async fn set_key(sb: &dyn Sandboxes, id: &str, key: Option<&str>) -> Result<()> {
+    let file = env_file(sb, id);
+    let now = sb.read_file(id, &file).await?.unwrap_or_default();
+    let next = env_with_key(&now, key);
+    if next == now {
+        return Ok(());
+    }
+    let r = sb.exec(id, &format!("mkdir -p \"$(dirname {f})\" && umask 077 && touch {f} && chmod 600 {f}", f = q(&file)), 30).await?;
+    if r.exit_code != Some(0) {
+        bail!("could not prepare {file}: {}", r.stderr.trim());
+    }
+    sb.write_file(id, &file, next.as_bytes()).await
+}
+
+/// `with_codex` against the instance's own endpoint (`CODEX_BASE_URL`): no ChatGPT sign-in, no auth.json;
+/// the endpoint's key is in the sandbox while `f` runs, as a sign-in would be.
+async fn with_api_key<T, F, Fut>(j: &Journal, key: &str, sb: &dyn Sandboxes, sandbox_id: &str, api: &CodexApi, f: F) -> Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    j.step(&format!("{key}.auth"), || async {
+        set_key(sb, sandbox_id, api.key.as_deref()).await?;
+        Ok(true)
+    })
+    .await?;
+    let outcome = f().await;
+    if let Err(e) = set_key(sb, sandbox_id, None).await {
+        crate::log("warn", &format!("could not remove the Codex endpoint's key from sandbox {sandbox_id}: {e:#}"));
+    }
+    if outcome.is_ok() {
+        j.step(&format!("{key}.done"), || async { Ok(true) }).await?;
+    }
+    outcome
+}
+
 /// Gives back the sign-in of Codex steps that never finished (a cancelled run taken over mid-test): a
 /// copy Codex refreshed is kept, and auth.json leaves the sandbox, as `with_codex` would have done. No
 /// Codex step of the job runs any more, so whatever auth.json the sandbox has is the job's, also one
 /// written just before an orchestrator stopped. Scopes count as given back only once that worked.
 /// A fork run keeps nothing: its sign-ins only leave the sandbox.
 pub async fn give_back(ctx: &Ctx, j: &Journal, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str) -> Result<()> {
+    if ctx.cfg.codex_api.is_some() {
+        set_key(sb, sandbox_id, None).await?;
+    }
     if !j.fork {
         if let Some(now) = sb.read_file(sandbox_id, &auth_file(sb, sandbox_id)).await? {
             keep_logged(ctx, owner_id, &now);
@@ -735,6 +797,16 @@ mod tests {
         assert_eq!(round, or);
         let old: Agent = serde_json::from_str(r#"{"provider":"codex","model":null}"#).unwrap();
         assert_eq!(old.provider, Provider::Codex);
+    }
+
+    #[test]
+    fn the_endpoint_key_goes_into_env_sh_quoted_and_out_again() {
+        let provider = "export PATH=/opt/x:$PATH\n";
+        let with = env_with_key(provider, Some("sk-it's"));
+        assert_eq!(with, "export PATH=/opt/x:$PATH\nexport GESPANN_CODEX_KEY='sk-it'\\''s'\n");
+        assert_eq!(env_with_key(&with, Some("sk-new")), "export PATH=/opt/x:$PATH\nexport GESPANN_CODEX_KEY='sk-new'\n", "replaced, not added twice");
+        assert_eq!(env_with_key(&with, None), provider);
+        assert_eq!(env_with_key("", None), "");
     }
 
     #[test]

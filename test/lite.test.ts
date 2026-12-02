@@ -1,0 +1,353 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { buildArgs, CONTAINER, type Docker, IMAGE, liteCommand, liteOptions, runArgs, startedText } from "../src/lite.ts";
+import { createApp } from "../src/server/app.ts";
+import { loadConfig } from "../src/server/config.ts";
+import { Db } from "../src/server/db.ts";
+import type { Github } from "../src/server/github.ts";
+import { internalToken } from "../src/server/internal.ts";
+import { refusal } from "../src/server/jobs.ts";
+
+const SECRET = "lite-test-secret";
+const AUTH = { Authorization: `Bearer ${internalToken(SECRET)}` };
+
+function git(dir: string, ...args: string[]): string {
+  const r = spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+/** A repository with main and a branch `feature` one commit ahead, checked out. */
+function repo(root: string, name = "shop"): string {
+  const dir = join(root, name);
+  mkdirSync(dir, { recursive: true });
+  git(dir, "init", "--quiet", "--initial-branch=main");
+  writeFileSync(join(dir, "README.md"), "shop\n");
+  git(dir, "add", ".");
+  git(dir, "commit", "--quiet", "-m", "start");
+  git(dir, "checkout", "--quiet", "-b", "feature");
+  writeFileSync(join(dir, "pay.ts"), "export const pay = 1;\n");
+  git(dir, "add", ".");
+  git(dir, "commit", "--quiet", "-m", "pay");
+  return dir;
+}
+
+function setup(env: NodeJS.ProcessEnv = {}) {
+  const root = mkdtempSync(join(tmpdir(), "gespann-lite-"));
+  const dataDir = mkdtempSync(join(tmpdir(), "gespann-lite-data-"));
+  const config = loadConfig({ LITE: "1", LITE_ROOT: root, DATA_DIR: dataDir, SESSION_SECRET: SECRET, BASE_URL: "http://localhost:3737", CODEX_BASE_URL: "https://llm.example.com/v1", ...env });
+  const db = new Db(":memory:");
+  const server = createApp({
+    config,
+    db,
+    github: () => {
+      throw new Error("lite makes no GitHub call");
+    },
+    githubReady: () => false,
+  });
+  let n = 0;
+  const rpc = async (method: string, params?: unknown, headers: Record<string, string> = {}) => {
+    const res = await server.request("/mcp", { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify({ jsonrpc: "2.0", id: ++n, method, ...(params === undefined ? {} : { params }) }) });
+    return { status: res.status, body: (await res.json()) as { result?: any; error?: { message: string } } };
+  };
+  const call = async (name: string, args: Record<string, unknown>) => (await rpc("tools/call", { name, arguments: args })).body.result as { isError?: boolean; content: { text: string }[]; structuredContent?: any };
+  const internal = async (method: string, path: string, body?: unknown) => {
+    const res = await server.request(path, { method, headers: { ...AUTH, "Content-Type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: res.status, body: (await res.json()) as Record<string, any> };
+  };
+  return { root, dataDir, config, db, server, rpc, call, internal };
+}
+
+test("lite config: LITE=1 allows an http BASE_URL in production; LITE_ROOT and CODEX_BASE_URL are read", () => {
+  const env = { NODE_ENV: "production", SESSION_SECRET: "x".repeat(64), BASE_URL: "http://localhost:3737" };
+  assert.throws(() => loadConfig(env), /https BASE_URL/);
+  const c = loadConfig({ ...env, LITE: "1", LITE_ROOT: "/Users/me/", CODEX_BASE_URL: "https://llm.example.com/v1" });
+  assert.equal(c.lite, true);
+  assert.equal(c.liteRoot, "/Users/me");
+  assert.equal(c.codexEndpoint, true);
+  assert.equal(loadConfig({ ...env, LITE: "1" }).liteRoot, "/", "default root");
+  assert.equal(loadConfig({ ...env, LITE: "1" }).codexEndpoint, false);
+  assert.equal(loadConfig({ CODEX_BASE_URL: "https://llm.example.com/v1" }).codexEndpoint, false, "lite only: hosted runs stay on the owner's sign-in");
+  assert.throws(() => loadConfig({ ...env, LITE: "1", SESSION_SECRET: "short" }), /SESSION_SECRET/, "the secret is still required");
+  assert.throws(() => loadConfig({ ...env, LITE: "1", LITE_ROOT: "repos" }), /absolute/);
+});
+
+test("lite auth: every web and MCP request is the local user, without sign-in or token; other hosts are refused", async () => {
+  const { db, server, rpc } = setup();
+  const me = (await (await server.request("/api/me")).json()) as Record<string, unknown>;
+  assert.deepEqual(me.user, { login: "local", avatar: null });
+  assert.equal(me.lite, true);
+  assert.equal(me.githubReady, false);
+  assert.equal((db.sql.prepare("select count(*) n from users").get() as { n: number }).n, 1, "created once at start");
+  assert.equal((await server.request("/api/projects")).status, 200, "no cookie needed");
+  assert.equal((await server.request("/api/settings/codex/model", { method: "POST", body: "{}" })).status, 403, "the CSRF header is still required");
+  const settings = (await (await server.request("/api/settings")).json()) as { codex: { state: string; account: string; endpoint: boolean } };
+  assert.deepEqual([settings.codex.state, settings.codex.account, settings.codex.endpoint], ["connected", "own endpoint", true]);
+
+  const tools = (await rpc("tools/list")).body.result.tools.map((t: { name: string }) => t.name);
+  assert.ok(tools.includes("verify"));
+  for (const github of ["setup_status", "list_repos", "add_project", "connect_tester", "prepare_project", "start_pr_testing"]) assert.ok(!tools.includes(github), `${github} needs the GitHub App`);
+  assert.match((await rpc("initialize", { protocolVersion: "2025-06-18" })).body.result.instructions, /call verify/);
+  // The hosted skill waits for a GitHub check: lite does not offer it.
+  assert.deepEqual((await rpc("resources/list")).body.result.resources, []);
+  assert.deepEqual((await rpc("skills/list")).body.result.skills, []);
+  assert.equal((await rpc("ping", undefined, { Origin: "https://evil.example" })).status, 403);
+  // A web page that points its own name at 127.0.0.1 (DNS rebinding) gets nothing.
+  assert.equal((await server.request("http://evil.example/api/me")).status, 403);
+  assert.equal((await server.request("http://127.0.0.1:3737/api/me")).status, 200);
+});
+
+test("not lite: verify is not offered and the MCP endpoint still wants a token", async () => {
+  const db = new Db(":memory:");
+  const server = createApp({ config: loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-")), CODEX_BASE_URL: "https://llm.example.com/v1" }), db, github: () => ({}) as Github, githubReady: () => false });
+  const res = await server.request("/mcp", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+  assert.equal(res.status, 401);
+  assert.equal(((await (await server.request("/api/me")).json()) as { user: unknown }).user, null);
+  const u = db.upsertUser({ github_id: 5, login: "tobi", name: null, avatar: null });
+  db.setRepos(u.id, []);
+  const { token } = db.createToken(u.id, "x");
+  const list = await server.request("/mcp", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+  assert.ok(!((await list.json()) as { result: { tools: { name: string }[] } }).result.tools.some((t) => t.name === "verify"));
+});
+
+test("MCP verify: creates the project, keeps one pr per branch, joins a live run of the same head, reports a dirty tree", async () => {
+  const { root, db, call } = setup();
+  const dir = repo(root);
+  const head = git(dir, "rev-parse", "feature");
+  const base = git(dir, "rev-parse", "main");
+
+  const first = await call("verify", { path: dir, summary: "Add pay button\n\nThe cart shows Pay." });
+  assert.ok(!first.isError, first.content[0]?.text);
+  const r1 = first.structuredContent;
+  assert.equal(r1.started, true);
+  assert.equal(r1.branch, "feature", "the checked-out branch");
+  assert.equal(r1.base, "main", "no origin: main");
+  assert.equal(r1.head, head);
+  assert.equal(r1.uncommitted, null);
+  assert.equal(r1.project.repo, "local/shop");
+  assert.equal(r1.project.source, realpathSync(dir));
+  assert.match(r1.next, /get_run with run_id \d+/);
+  assert.match(r1.next, /prepares the environment first/);
+  const run = db.run_(r1.run.run_id);
+  assert.deepEqual([run?.pr, run?.branch, run?.head, run?.base, run?.base_ref, run?.title, run?.check_run_id, run?.status], [1, "feature", head, base, "main", "Add pay button", null, "queued"]);
+  assert.equal(run?.summary, "Add pay button\n\nThe cart shows Pay.");
+  assert.equal(db.jobOfRun(run!.id)?.kind, "run", "a run job, no separate setup job");
+  const p = db.project(run!.project_id)!;
+  assert.deepEqual([p.installation_id, p.repo_id, p.default_branch, p.setup], [0, 0, "main", "none"]);
+
+  // Same head again: joins the live run.
+  const again = (await call("verify", { path: join(dir, "."), branch: "feature", summary: "again" })).structuredContent;
+  assert.equal(again.started, false);
+  assert.equal(again.run.run_id, r1.run.run_id);
+  // Same head onto another base is another merge: a new run, not the live one.
+  git(dir, "branch", "release", "main");
+  const otherBase = (await call("verify", { path: dir, branch: "feature", base: "release", summary: "onto release" })).structuredContent;
+  assert.equal(otherBase.started, true);
+  assert.notEqual(otherBase.run.run_id, r1.run.run_id);
+  assert.equal(db.run_(otherBase.run.run_id)?.base_ref, "release");
+
+  // A new commit on the branch: same pr, the older run is superseded.
+  writeFileSync(join(dir, "pay.ts"), "export const pay = 2;\n");
+  const dirty = (await call("verify", { path: dir, summary: "Pay v2" })).structuredContent;
+  assert.match(dirty.uncommitted, /1 uncommitted or untracked file\(s\)\. They are not tested/);
+  git(dir, "commit", "--quiet", "-am", "pay 2");
+  const second = (await call("verify", { path: dir, summary: "Pay v2" })).structuredContent;
+  assert.equal(second.started, true);
+  assert.equal(second.run.pr, 1, "stable per branch");
+  assert.equal(db.run_(r1.run.run_id)?.status, "cancelled", "superseded by the newer commit");
+
+  // Another branch gets the next number; another repository with the same folder name gets a suffix.
+  git(dir, "checkout", "--quiet", "-b", "other", "main");
+  writeFileSync(join(dir, "x.ts"), "x\n");
+  git(dir, "add", ".");
+  git(dir, "commit", "--quiet", "-m", "x");
+  const other = (await call("verify", { path: dir, summary: "Other" })).structuredContent;
+  assert.equal(other.run.pr, 2);
+  assert.equal(other.project.project_id, r1.project.project_id);
+  const twin = repo(join(root, "b"));
+  assert.equal((await call("verify", { path: twin, summary: "Twin" })).structuredContent.project.repo, "local/shop-2");
+
+  // The other read tools see lite projects too.
+  const projects = (await call("list_projects", {})).structuredContent.projects;
+  assert.deepEqual(projects.map((x: { repo: string }) => x.repo).sort(), ["local/shop", "local/shop-2"]);
+  const got = (await call("get_run", { repo: realpathSync(dir), pr: 2 })).structuredContent;
+  assert.equal(got.branch, "other");
+  assert.deepEqual(got.merge_gate, { on: false });
+});
+
+test("MCP verify: refuses what it cannot test, with a message the agent can act on", async () => {
+  const { root, call } = setup();
+  const dir = repo(root);
+  const outside = repo(mkdtempSync(join(tmpdir(), "gespann-outside-")));
+  const plain = join(root, "plain");
+  mkdirSync(plain);
+  const err = async (args: Record<string, unknown>) => {
+    const r = await call("verify", { summary: "s", ...args });
+    assert.equal(r.isError, true, JSON.stringify(r));
+    return r.content[0]!.text;
+  };
+  assert.match(await err({ path: "shop" }), /absolute path/);
+  assert.match(await err({ path: join(root, "missing") }), /does not exist/);
+  assert.match(await err({ path: outside }), /is outside .*gespann lite start --root/);
+  assert.match(await err({ path: plain }), /is not inside a git repository/);
+  assert.match(await err({ path: dir, branch: "nope" }), /no local branch "nope"/);
+  assert.match(await err({ path: dir, branch: "--upload-pack=x" }), /no local branch/);
+  assert.match(await err({ path: dir, base: "develop" }), /no local branch "develop" to test against/);
+  assert.match(await err({ path: dir, branch: "main" }), /branch and base are both main/);
+  git(dir, "checkout", "--quiet", "-b", "empty", "main");
+  assert.match(await err({ path: dir }), /no commits that main lacks: commit your change/);
+  git(dir, "checkout", "--quiet", "--detach", "feature");
+  assert.match(await err({ path: dir }), /HEAD is detached/);
+  const none = await call("verify", { path: dir, branch: "feature", summary: " " });
+  assert.match(none.content[0]!.text, /summary/);
+});
+
+test("MCP verify: needs Codex (own endpoint or sign-in) and stops after 3 runs of one commit; rerun reads the branch again", async () => {
+  const { root, db, call } = setup({ CODEX_BASE_URL: "" });
+  const dir = repo(root);
+  assert.match((await call("verify", { path: dir, summary: "s" })).content[0]!.text, /Codex is not connected/);
+  db.setCodex(db.liteUser().id, { codex_state: "connected" });
+  const first = (await call("verify", { path: dir, summary: "Pay" })).structuredContent;
+  const id = first.run.run_id as number;
+
+  assert.equal((await call("rerun", { run_id: id })).structuredContent.started, false, "a live run of the branch is followed, not doubled");
+  db.updateRun(id, { status: "done", outcome: "FAIL" });
+  const rerun = (await call("rerun", { run_id: id })).structuredContent;
+  assert.equal(rerun.started, true);
+  assert.equal(db.run_(rerun.run.run_id)?.summary, "Pay", "the summary carries over");
+  db.updateRun(rerun.run.run_id, { status: "done", outcome: "FAIL" });
+  const third = (await call("verify", { path: dir, summary: "Pay" })).structuredContent;
+  db.updateRun(third.run.run_id, { status: "done", outcome: "FAIL" });
+  assert.match((await call("verify", { path: dir, summary: "Pay" })).content[0]!.text, /already tested 3 times/);
+  assert.match((await call("rerun", { run_id: id })).content[0]!.text, /already tested 3 times/);
+  git(dir, "branch", "-m", "feature", "renamed");
+  assert.match((await call("rerun", { run_id: id })).content[0]!.text, /has no branch "feature" any more/);
+});
+
+test("internal API for a lite run: no GitHub, the summary as PR text, a bundle of every branch", async () => {
+  const { root, dataDir, db, call, internal } = setup();
+  const dir = repo(root);
+  const v = (await call("verify", { path: dir, summary: "Add pay button\n\nThe cart shows Pay." })).structuredContent;
+  const run = v.run.run_id as number;
+  const p = v.project.project_id as number;
+  const job = db.jobOfRun(run)!.id;
+
+  assert.deepEqual((await internal("GET", `/internal/runs/${run}/pull`)).body, { pull: null });
+  assert.deepEqual((await internal("POST", `/internal/runs/${run}/skip-closed`)).body, { skipped: false });
+  assert.deepEqual((await internal("POST", `/internal/runs/${run}/await-checks`, { jobId: job })).body, { step: "go" });
+  assert.deepEqual((await internal("POST", `/internal/runs/${run}/check`, { title: "t", summary: "s" })).body, {});
+  assert.deepEqual((await internal("GET", `/internal/runs/${run}/context`)).body, { prText: "# Add pay button\n\nAdd pay button\n\nThe cart shows Pay.\n", issues: [], issuesMd: "", references: [], unread: null });
+  assert.deepEqual((await internal("POST", `/internal/runs/${run}/report`, { jobId: job, judged: null, files: [] })).body, {});
+  assert.equal((await internal("POST", `/internal/projects/${p}/git-token`)).status, 409);
+  assert.deepEqual((await internal("POST", `/internal/jobs/${job}/admit`)).body, { refused: null });
+  // A server module's admit learns the repository is private without asking GitHub.
+  let asked: { private: boolean } | undefined;
+  const gone = () => {
+    throw new Error("lite makes no GitHub call");
+  };
+  await refusal({ db, github: gone, module: { name: "m", admit: (j) => ((asked = j), null) } }, { id: job, kind: "run" }, db.project(p)!);
+  assert.equal(asked?.private, true);
+
+  const b = await internal("POST", `/internal/projects/${p}/bundle`);
+  assert.equal(b.status, 200);
+  assert.equal(b.body.file, join(dataDir, "projects", String(p), "source.bundle"));
+  // The orchestrator's fetch: every branch arrives under refs/remotes/origin/.
+  const box = mkdtempSync(join(tmpdir(), "gespann-box-"));
+  git(box, "init", "--quiet");
+  git(box, "fetch", "--quiet", b.body.file, "+refs/heads/*:refs/remotes/origin/*");
+  assert.equal(git(box, "rev-parse", "refs/remotes/origin/feature"), v.head);
+  assert.equal(git(box, "rev-parse", "refs/remotes/origin/main"), git(dir, "rev-parse", "main"));
+
+  assert.equal((await internal("POST", `/internal/projects/999/bundle`)).status, 404);
+  const gh = db.createProject({ owner_id: db.liteUser().id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
+  assert.equal((await internal("POST", `/internal/projects/${gh}/bundle`)).status, 409, "GitHub projects clone instead");
+  db.updateProject(p, { source: join(root, "gone") });
+  const failed = await internal("POST", `/internal/projects/${p}/bundle`);
+  assert.equal(failed.status, 502);
+  assert.match(failed.body.error, /no longer exists on this machine/);
+});
+
+test("lite web API: a local project's run is rerun from the branch; GitHub-only actions answer 409", async () => {
+  const { root, server, call } = setup();
+  const dir = repo(root);
+  const v = (await call("verify", { path: dir, summary: "Pay" })).structuredContent;
+  const post = (path: string, body: unknown = {}) => server.request(`/api${path}`, { method: "POST", headers: { "Content-Type": "application/json", "x-gespann": "1" }, body: JSON.stringify(body) });
+  const p = v.project.project_id;
+  assert.equal((await post(`/projects/${p}/runs`, { pr: 1 })).status, 409);
+  assert.equal((await post(`/projects/${p}/gate`, { gate: true })).status, 409);
+  assert.equal((await server.request(`/api/projects/${p}/repo-branches`)).status, 409, "target branches are a pull request setting");
+  assert.equal((await post(`/projects/${p}/branches`, { branches: ["main"] })).status, 409);
+  const detail = (await (await server.request(`/api/projects/${p}`)).json()) as { source: string; codex: string; runs: { branch: string }[] };
+  assert.equal(detail.source, realpathSync(dir));
+  assert.equal(detail.codex, "connected");
+  assert.equal(detail.runs[0]?.branch, "feature");
+  const rerun = await post(`/runs/${v.run.run_id}/rerun`);
+  assert.equal(rerun.status, 200);
+  assert.equal(((await rerun.json()) as { runId: number }).runId, v.run.run_id, "joins the live run of the same head");
+  const run = (await (await server.request(`/api/runs/${v.run.run_id}`)).json()) as { project: { source: string } };
+  assert.equal(run.project.source, realpathSync(dir));
+});
+
+test("launcher: options and docker arguments; secrets go by name only", () => {
+  const o = liteOptions({}, "/work", "/Users/me");
+  assert.deepEqual(o, { source: "https://github.com/tobiasosDev/gespann-core.git#main", port: 3737, root: "/Users/me", build: false });
+  assert.deepEqual(liteOptions({ port: "4000", root: "code/", source: ".", build: true }, "/work", "/Users/me"), { source: "/work", port: 4000, root: "/work/code", build: true });
+  assert.throws(() => liteOptions({ port: "0" }, "/w", "/h"), /--port/);
+  assert.throws(() => liteOptions({ port: "80a" }, "/w", "/h"), /--port/);
+  assert.throws(() => liteOptions({ root: "/" }, "/w", "/h"), /--root \//);
+  assert.throws(() => liteOptions({ root: "/data/repos" }, "/w", "/h"), /overlaps \/data/);
+  assert.throws(() => liteOptions({ root: "/var" }, "/w", "/h"), /overlaps \/var\/run/);
+  assert.throws(() => liteOptions({ root: "/a:b" }, "/w", "/h"), /cannot mount/);
+
+  assert.deepEqual(buildArgs("https://github.com/x/y.git#main", "gespann-lite", "lite/Dockerfile"), ["build", "-t", "gespann-lite", "-f", "lite/Dockerfile", "https://github.com/x/y.git#main"]);
+  assert.deepEqual(buildArgs("/src/core", "gespann-lite-sandbox", "lite/sandbox.Dockerfile"), ["build", "-t", "gespann-lite-sandbox", "-f", "/src/core/lite/sandbox.Dockerfile", "/src/core"]);
+
+  const env = { CODEX_BASE_URL: "https://llm.example.com/v1", CODEX_API_KEY: "sk-secret", CODEX_MODEL: " ", HOME: "/h" };
+  const args = runArgs({ port: 4000, root: "/Users/me" }, env);
+  assert.deepEqual(args, [
+    "run", "-d", "--name", "gespann-lite", "--restart", "unless-stopped", "-p", "127.0.0.1:4000:3000",
+    "-v", "gespann-lite-data:/data", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", "/Users/me:/Users/me:ro",
+    "-e", "BASE_URL=http://localhost:4000", "-e", "LITE_ROOT=/Users/me", "-e", "CODEX_BASE_URL", "-e", "CODEX_API_KEY", "gespann-lite",
+  ]);
+  assert.ok(!args.join(" ").includes("sk-secret"), "the key never appears on the command line");
+  assert.ok(!runArgs({ port: 1, root: "/r" }, {}).includes("CODEX_BASE_URL"));
+  const text = startedText(4000, "/Users/me", {});
+  assert.match(text, /claude mcp add --transport http gespann http:\/\/localhost:4000\/mcp/);
+  assert.match(text, /codex mcp add gespann --url http:\/\/localhost:4000\/mcp/);
+  assert.match(text, /localhost:4000\/settings/);
+});
+
+test("launcher: start builds missing images and replaces an old container; stop keeps the data", () => {
+  const calls: string[][] = [];
+  const have = new Set(["gespann-lite-sandbox", "container"]);
+  const fake: Docker = (args) => {
+    calls.push(args);
+    if (args[0] === "image" && args[1] === "inspect") return { status: have.has(args[2]!) ? 0 : 1, stdout: "" };
+    if (args[0] === "container" && args[1] === "inspect") return { status: have.has("container") ? 0 : 1, stdout: "running" };
+    if (args[0] === "rm") have.delete("container");
+    return { status: 0, stdout: "" };
+  };
+  const out: string[] = [];
+  const src = mkdtempSync(join(tmpdir(), "gespann-src-"));
+  mkdirSync(join(src, "lite"));
+  writeFileSync(join(src, "lite", "Dockerfile"), "FROM scratch\n");
+  liteCommand("start", { source: src, root: "/Users/me" }, (s) => out.push(s), fake);
+  const verbs = calls.map((c) => c.slice(0, 2).join(" "));
+  assert.deepEqual(verbs, ["version --format", "image inspect", "build -t", "image inspect", "container inspect", "rm -f", "run -d"]);
+  assert.equal(calls[2]![2], IMAGE, "only the missing image is built");
+  assert.match(out.join("\n"), /replacing the running gespann-lite/);
+  assert.match(out.at(-1)!, /claude mcp add/);
+  assert.throws(() => liteCommand("start", { source: join(src, "nope"), root: "/Users/me" }, () => undefined, fake), /no lite\/Dockerfile/);
+
+  calls.length = 0;
+  liteCommand("stop", {}, (s) => out.push(s), fake);
+  assert.match(out.at(-1)!, new RegExp(`${CONTAINER} is not running`));
+  have.add("container");
+  liteCommand("stop", {}, (s) => out.push(s), fake);
+  assert.match(out.at(-1)!, /volume gespann-lite-data\) and the sandboxes stay/);
+  assert.throws(() => liteCommand("restart", {}, () => undefined, fake), /usage: gespann lite/);
+});

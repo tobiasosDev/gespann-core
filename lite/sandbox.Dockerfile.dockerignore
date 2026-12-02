@@ -1,0 +1,3 @@
+# The build context is the repo root; this image needs only lite/sandbox.
+*
+!lite/sandbox

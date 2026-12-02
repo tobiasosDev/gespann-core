@@ -7,6 +7,7 @@ import { adapterFor, adapters } from "./adapters/index.ts";
 import type { Agent } from "./adapters/types.ts";
 import { runHook } from "./hook.ts";
 import { hooksInstalled, installHooks, uninstallHooks } from "./install.ts";
+import { liteCommand } from "./lite.ts";
 import { gitOk, repoRoot } from "./util.ts";
 import { isTesterAgent, runAgent, TESTER_AGENTS } from "./verify/agents.ts";
 import { renderPlan, triggered } from "./verify/plan.ts";
@@ -24,7 +25,7 @@ interface Args {
   flags: Record<string, string | boolean>;
 }
 
-const BOOL = new Set(["yes", "help", "version", "fork"]);
+const BOOL = new Set(["yes", "help", "version", "fork", "build", "follow"]);
 
 export function parseArgs(argv: string[]): Args {
   const out: Args = { _: [], flags: {} };
@@ -260,6 +261,11 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   shot <file.png>                        save a screenshot of the desktop (for the tester)
   serve                                  run the gespann web service (see docs/self-host.md)
 
+  lite start [--port 3737] [--root ~] [--source dir|git-url] [--build]
+                                         gespann lite on this machine (only Docker needed): UI,
+                                         MCP and sandboxes for repositories under --root
+  lite stop | status | logs [--follow]   remove the container (data stays), state, log
+
 Agents call: gespann hook <claude|codex> stop`;
 
 export async function main(argv: string[]): Promise<void> {
@@ -276,6 +282,7 @@ export async function main(argv: string[]): Promise<void> {
   if (cmd === "mirror") return cmdMirror(args);
   if (cmd === "proxy") return cmdProxy(args, false);
   if (cmd === "verify" && args._[1] === "proxy") return cmdProxy(args, true);
+  if (cmd === "lite") return liteCommand(args._[1], args.flags, say);
   if (cmd === "verify" && (args._[1] === "recipe" || args._[1] === "prompt")) return cmdVerifyTool(args);
   if (cmd === "agent") {
     const agent = need(args._[1], `agent (${TESTER_AGENTS.join(", ")})`);

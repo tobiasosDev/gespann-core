@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { mailSettings } from "./mail.ts";
 
 export interface Config {
@@ -22,6 +22,15 @@ export interface Config {
   jiraAllowPrivate: boolean;
   /** `SMTP_URL` and `MAIL_FROM`; an empty `smtpUrl` sends no mail (mail.ts). */
   mail: { smtpUrl: string; from: string };
+  /**
+   * `LITE=1`: gespann lite (docs/lite.md). One local user without sign-in, projects are git repositories
+   * on this machine, no GitHub App. Only for an instance bound to 127.0.0.1.
+   */
+  lite: boolean;
+  /** `LITE_ROOT`: lite tests only repositories under this directory (the launcher mounts it read-only). */
+  liteRoot: string;
+  /** `CODEX_BASE_URL` is set: Codex runs against that Responses API endpoint, no ChatGPT sign-in needed. */
+  codexEndpoint: boolean;
   /** Overrides for the GitHub App; otherwise they come from the settings table (manifest flow). */
   github: Partial<GithubApp>;
 }
@@ -37,13 +46,17 @@ export interface GithubApp {
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const production = env.NODE_ENV === "production";
+  const lite = env.LITE === "1";
   const dataDir = env.DATA_DIR ?? (production ? "/data" : join(process.cwd(), ".data"));
   const port = Number(env.PORT ?? 3000);
   const baseUrl = (env.BASE_URL ?? `http://localhost:${port}`).replace(/\/$/, "");
   const sessionSecret = env.SESSION_SECRET ?? (production ? "" : "dev-only-session-secret");
-  if (production && (!baseUrl.startsWith("https://") || sessionSecret.length < 32)) {
+  // Lite serves only 127.0.0.1 (the launcher binds the port there), so plain http is fine for it.
+  if (production && ((!lite && !baseUrl.startsWith("https://")) || sessionSecret.length < 32)) {
     throw new Error("production needs an https BASE_URL and a SESSION_SECRET of at least 32 characters");
   }
+  const liteRoot = (env.LITE_ROOT ?? "/").trim() || "/";
+  if (lite && !isAbsolute(liteRoot)) throw new Error(`LITE_ROOT ${liteRoot} is not an absolute path`);
   const github: Partial<GithubApp> = {};
   if (env.GITHUB_APP_ID) github.appId = env.GITHUB_APP_ID;
   if (env.GITHUB_APP_SLUG) github.slug = env.GITHUB_APP_SLUG;
@@ -67,6 +80,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     production,
     jiraAllowPrivate: /^(1|true|yes)$/i.test((env.JIRA_ALLOW_PRIVATE ?? "").trim()),
     mail: mailSettings(env),
+    lite,
+    liteRoot: resolve(liteRoot),
+    // Lite only, as in the orchestrator: a hosted instance keeps every run on its owner's sign-in.
+    codexEndpoint: lite && !!env.CODEX_BASE_URL?.trim(),
     github,
   };
 }
