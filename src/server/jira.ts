@@ -311,6 +311,12 @@ function pageRef(a: JiraAccess, raw: string): PageRef | null {
   if (page) return { id: page[1] as string, kind: "pages" };
   const blog = /^\/wiki\/spaces\/[^/]+\/blog\/(?:\d{4}\/\d{2}\/\d{2}\/)?(\d+)(?:\/|$)/.exec(path);
   if (blog) return { id: blog[1] as string, kind: "blogposts" };
+  // A share link (`/wiki/x/8QkxQQY`): the page id, little-endian, in base64 with `-` and `_` for `/` and `+`, trailing zeros cut.
+  const tiny = /^\/wiki\/x\/([\w-]{1,11})$/.exec(path)?.[1];
+  if (tiny) {
+    const id = Buffer.from(tiny.replace(/-/g, "/").replace(/_/g, "+").padEnd(11, "A"), "base64").readBigUInt64LE();
+    return id > 0n ? { id: String(id), kind: "pages" } : null;
+  }
   const id = u.searchParams.get("pageId");
   if (/^\/wiki\/pages\/viewpage\.action$/.test(path) && id && /^\d+$/.test(id)) return { id, kind: "pages" };
   return null;
@@ -320,7 +326,8 @@ function pageRef(a: JiraAccess, raw: string): PageRef | null {
 export function confluenceRefs(a: JiraAccess, text: string): PageRef[] {
   const out: PageRef[] = [];
   for (const m of text.matchAll(/https?:\/\/[^\s|[\]<>"'()]+/gi)) {
-    const ref = pageRef(a, m[0]);
+    // A link at the end of a sentence: the full stop is no part of it.
+    const ref = pageRef(a, m[0].replace(/[.,;:!?]+$/, ""));
     if (ref && !out.some((x) => x.id === ref.id)) out.push(ref);
   }
   return out;
@@ -384,7 +391,8 @@ export function storageText(xml: string): string {
     .replace(/[ \t\u00a0]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-  return text.length > MAX_PAGE_CHARS ? `${text.slice(0, MAX_PAGE_CHARS)}\n\n(cut here: the page goes on)` : text;
+  const cut = "\n\n(cut here: the page goes on)";
+  return text.length > MAX_PAGE_CHARS ? `${text.slice(0, MAX_PAGE_CHARS - cut.length)}${cut}` : text;
 }
 
 type Page = { title?: string; body?: { storage?: { value?: string } }; _links?: { webui?: string } };

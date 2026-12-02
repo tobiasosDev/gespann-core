@@ -129,29 +129,33 @@ test("Confluence: pages a Jira Cloud issue links, in its description or as a Jir
     {
       "ENG-12": {
         summary: "Export orders",
-        description: "Built from [the spec|https://acme.atlassian.net/wiki/spaces/ENG/pages/111/Export+spec]. Old: https://acme.atlassian.net/wiki/spaces/ENG/pages/111. Elsewhere: https://other.atlassian.net/wiki/spaces/X/pages/9/Y",
+        description: "Built from [the spec|https://acme.atlassian.net/wiki/spaces/ENG/pages/111/Export+spec]. Old: https://acme.atlassian.net/wiki/spaces/ENG/pages/111. Shared: https://acme.atlassian.net/wiki/x/8QkxQQY. Notes: https://acme.atlassian.net/wiki/pages/viewpage.action?pageId=555. Elsewhere: https://other.atlassian.net/wiki/spaces/X/pages/9/Y",
       },
+      "ENG-13": { summary: "Release" },
     },
     "Cloud",
     {
       links: {
-        "ENG-12": [
+        "ENG-13": [
           { application: { type: "com.atlassian.confluence" }, object: { url: "https://acme.atlassian.net/wiki/pages/viewpage.action?pageId=222" } },
           { application: { type: "com.atlassian.confluence" }, object: { url: "https://acme.atlassian.net/wiki/pages/viewpage.action?pageId=333" } },
           { object: { url: "https://acme.atlassian.net/wiki/spaces/ENG/pages/444/Web" } },
         ],
       },
-      pages: { "111": { title: "Export spec", storage: spec }, "222": { title: "Release note", storage: "<p>Ships Monday.</p>", blog: true } },
+      pages: { "111": { title: "Export spec", storage: spec }, "26863536625": { title: "Shared", storage: "<p>s</p>" }, "555": { title: "Notes", storage: "<p>n</p>" }, "222": { title: "Release note", storage: "<p>Ships Monday.</p>", blog: true } },
     },
   );
   const [issue] = await jiraIssues(CLOUD, pull(), { fetchImpl: j.fetchImpl, lookup: PUBLIC });
   assert.deepEqual(issue?.pages?.map((p) => [p.title, p.url]), [
     ["Export spec", "https://acme.atlassian.net/wiki/spaces/ENG/pages/111/Export%20spec"],
-    ["Release note", "https://acme.atlassian.net/wiki/spaces/ENG/pages/222/Release%20note"],
-    ["", "https://acme.atlassian.net/wiki/pages/viewpage.action?pageId=333"],
+    ["Shared", "https://acme.atlassian.net/wiki/spaces/ENG/pages/26863536625/Shared"],
+    ["Notes", "https://acme.atlassian.net/wiki/spaces/ENG/pages/555/Notes"],
   ]);
   assert.equal(issue?.pages?.[0]?.text, "## Goal\nAdmins export all orders & refunds, Übersicht – café ü✓.\n\n- CSV, UTF-8\n- Max 10 000 rows\nField | Format |\ndate | ISO |\n\na < b\n[image: mock.png]");
-  assert.match(issue?.pages?.[2]?.text ?? "", /could not read this page: Confluence 404: Not Found/);
+  // Linked in Jira: a blog post by page id, and a page that is gone.
+  const linked = (await jiraIssues(CLOUD, pull({ head: { sha: "a", ref: "main", repo: null }, title: "ENG-13" }), { fetchImpl: j.fetchImpl, lookup: PUBLIC }))[0]?.pages;
+  assert.deepEqual(linked?.map((p) => p.title), ["Release note", ""]);
+  assert.match(linked?.[1]?.text ?? "", /could not read this page: Confluence 404: Not Found/);
   assert.ok(!j.calls.some((c) => c.url.includes("other.atlassian.net") || c.url.includes("/444")), "only Confluence pages of this site, and only Confluence links");
   assert.ok(j.calls.filter((c) => c.url.includes("/wiki/")).every((c) => c.auth === `Basic ${Buffer.from("tobi@acme.com:ATATT3xFfGF0abc").toString("base64")}`));
 
