@@ -17,7 +17,7 @@ import { PRESETS, type ProxyConfig, startProxy } from "./verify/proxy.ts";
 import { contextOf, finish, prepare, type RunContext, screenshot, switchFlag } from "./verify/run.ts";
 import { VIEWPORTS, viewportsOf } from "./verify/viewports.ts";
 
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 
 interface Args {
   _: string[];
