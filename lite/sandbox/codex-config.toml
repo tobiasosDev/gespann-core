@@ -1,0 +1,8 @@
+# Codex's browser tool in a gespann lite sandbox (docs/self-host.md, step 7). `env_vars` passes the
+# sandbox's DISPLAY, so the browser opens on the screen the recording grabs.
+[mcp_servers.browser]
+command = "/usr/local/bin/playwright-mcp"
+args = ["--browser", "chromium", "--viewport-size", "1440x900"]
+startup_timeout_sec = 60
+env_vars = ["DISPLAY"]
+env = { PLAYWRIGHT_BROWSERS_PATH = "/ms-playwright" }

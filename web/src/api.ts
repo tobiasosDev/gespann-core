@@ -4,6 +4,8 @@ export interface Me {
   user: { login: string; avatar: string | null } | null;
   githubReady: boolean;
   installUrl: string | null;
+  /** gespann lite: one local user, local repositories tested through the MCP tool verify. */
+  lite?: boolean;
   /** Pages a server module of this instance adds, shown in the sidebar. */
   links?: { label: string; href: string }[];
   /** The instance sends mail and has no address for this user: ask for one. */
@@ -76,7 +78,12 @@ export interface RunRow {
   fork?: number;
   /** The run has a video of just the change; set in a project's run list. */
   clip?: boolean;
+  /** Lite: the local branch this run tests; its `pr` is only a number per branch. */
+  branch?: string | null;
 }
+
+/** How a run's change is named: its pull request, or in lite its branch. */
+export const changeLabel = (r: { pr: number; branch?: string | null }) => r.branch ?? `#${r.pr}`;
 
 export type CodexState = "none" | "pending" | "connected" | "failed";
 
@@ -133,6 +140,8 @@ export interface Settings {
   codex: {
     state: CodexState;
     account: string | null;
+    /** Codex runs against CODEX_BASE_URL: no ChatGPT sign-in. */
+    endpoint?: boolean;
     model: string | null;
     models: CodexModel[];
     login: { url: string | null; code: string | null; lines: string } | null;
@@ -208,11 +217,15 @@ export interface ApiToken {
 export interface Tokens {
   tokens: ApiToken[];
   mcpUrl: string;
+  /** gespann lite: the MCP endpoint needs no sign-in and no token. */
+  lite?: boolean;
 }
 
 export interface ProjectRow {
   id: number;
   repo: string;
+  /** Lite: the repository's folder on this machine; null for a GitHub repository. */
+  source?: string | null;
   default_branch: string;
   setup: "none" | "queued" | "running" | "ready" | "failed";
   active: number;
@@ -370,7 +383,7 @@ export interface Progress {
 export interface RunDetail extends RunRow {
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
-  project: { id: number; repo: string };
+  project: { id: number; repo: string; source?: string | null };
   verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; proof: string[] } | null; problems: string[]; access?: AccessUse[]; data?: DataState[] } | null;
   files: string[];
   token: string;

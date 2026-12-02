@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, git, last_json, long, long_prepare, recipe_check, save_bundle, stop_sandbox, with_env, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_exec, ensure_sandbox, fetch_branch, last_json, long, long_prepare, recipe_check, save_bundle, stop_sandbox, with_env, write_prompt, Sbx};
 use super::{cut, tail, Cx};
 use crate::codex::with_agent;
 use crate::db::{opt_text, text, Project};
@@ -51,9 +51,8 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
     let b = &*slot.insert(ensure_sandbox(cx, p, &k("install")).await?);
     cx.jr
         .step(&k("checkout"), || async move {
-            ensure_repo(cx, b, p).await?;
-            git(cx, b, p, &format!("-C {} fetch --quiet origin {}", b.repo, q(&p.default_branch)), 600).await?;
-            let co = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach FETCH_HEAD && git clean -fdq && mkdir -p {} 2>&1", b.repo, b.project), 120).await?;
+            let rev = fetch_branch(cx, b, p, &p.default_branch).await?;
+            let co = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {rev} && git clean -fdq && mkdir -p {} 2>&1", b.repo, b.project), 120).await?;
             if co.exit_code != Some(0) {
                 bail!("checkout of {} failed: {}", p.default_branch, tail(&co.stdout, 800));
             }
@@ -77,7 +76,7 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
     let name = agent.provider.agent_name();
     cx.note(&k("log.codex"), &format!("{name} prepares the environment (this can take a while on the first build)")).await;
     let cancelled = || cx.stopped();
-    let command = agent_exec(b, &prompt_file, &format!("{}/setup-last.txt", b.gespann), &format!("{}/setup.jsonl", b.gespann), &agent, "high");
+    let command = agent_exec(b, &prompt_file, &format!("{}/setup-last.txt", b.gespann), &format!("{}/setup.jsonl", b.gespann), &agent, "high", cx.ctx.cfg.codex_api.as_ref());
     let codex_key = k("codex");
     let r = with_agent(cx.ctx, &cx.jr, &k("signin"), p.owner_id, cx.sb(), &b.id, &agent, || long(cx, b, &codex_key, &command, Duration::from_secs(120 * 60), &cancelled)).await?;
     let last = sb.read_file(&b.id, &format!("{}/setup-last.txt", b.gespann)).await?.unwrap_or_default();

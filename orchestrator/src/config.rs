@@ -44,6 +44,26 @@ pub struct MacosConfig {
     pub max_parallel: Option<u32>,
 }
 
+/// The variable Codex reads the endpoint's key from; `with_codex` exports it in the sandbox's env.sh, so
+/// the key itself never appears on a command line (`ps`, the job log, the journal).
+pub const CODEX_KEY_VAR: &str = "GESPANN_CODEX_KEY";
+
+/// An OpenAI Responses API endpoint Codex runs against instead of the owner's ChatGPT sign-in
+/// (`CODEX_BASE_URL`, optional `CODEX_API_KEY` and `CODEX_MODEL`).
+#[derive(Clone, Default)]
+pub struct CodexApi {
+    pub base_url: String,
+    pub key: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Never prints the key: configs end up in logs and test failures.
+impl std::fmt::Debug for CodexApi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexApi").field("base_url", &self.base_url).field("key", &self.key.as_ref().map(|_| "…")).field("model", &self.model).finish()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub base_url: String,
@@ -62,6 +82,8 @@ pub struct Config {
     pub macos: MacosConfig,
     pub max_parallel: Option<u32>,
     pub gespann_ref: String,
+    /// Codex's own endpoint; None: every owner's ChatGPT sign-in.
+    pub codex_api: Option<CodexApi>,
     pub health_port: u16,
     pub production: bool,
     /// `SSH_ALLOW_FORKS=1`: the operator lets `ssh` providers run pull requests from forks anyway.
@@ -123,6 +145,15 @@ impl Config {
             "" => {}
             other => bail!("SANDBOX_PROVIDER_MACOS {other} is not ssh or remote"),
         }
+        let nonempty = |k: &str| env(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let codex_api = match nonempty("CODEX_BASE_URL") {
+            None => None,
+            // It ends up in a TOML string on Codex's command line; anything but a plain URL is a mistake.
+            Some(url) if !(url.starts_with("http://") || url.starts_with("https://")) || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\') => {
+                bail!("CODEX_BASE_URL {url} is not an http(s) URL")
+            }
+            Some(url) => Some(CodexApi { base_url: url.trim_end_matches('/').to_string(), key: nonempty("CODEX_API_KEY"), model: nonempty("CODEX_MODEL") }),
+        };
         let health_port = match env("HEALTH_PORT") {
             Some(p) => p.parse().map_err(|_| anyhow::anyhow!("HEALTH_PORT {p} is not a port"))?,
             None => 3001,
@@ -141,6 +172,7 @@ impl Config {
             macos,
             max_parallel,
             gespann_ref: env("GESPANN_REF").unwrap_or_else(|| "main".into()),
+            codex_api,
             health_port,
             production,
             ssh_allow_forks: matches!(get("SSH_ALLOW_FORKS").trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
@@ -285,5 +317,16 @@ mod tests {
         let c = cfg(&[("SANDBOX_PROVIDER", "ssh"), ("SSH_HOST", "ci@ci"), ("SSH_ALLOW_FORKS", "1")]).unwrap();
         assert!(c.forks_on("ssh"));
         assert!(!cfg(&[("SSH_ALLOW_FORKS", "no")]).unwrap().forks_on("ssh"));
+    }
+
+    #[test]
+    fn codex_endpoint_from_env() {
+        assert!(cfg(&[]).unwrap().codex_api.is_none(), "the ChatGPT sign-in by default");
+        let api = cfg(&[("CODEX_BASE_URL", "http://host.docker.internal:11434/v1/"), ("CODEX_API_KEY", "sk-1"), ("CODEX_MODEL", " ")]).unwrap().codex_api.unwrap();
+        assert_eq!((api.base_url.as_str(), api.key.as_deref(), api.model.as_deref()), ("http://host.docker.internal:11434/v1", Some("sk-1"), None));
+        assert!(!format!("{api:?}").contains("sk-1"), "the key stays out of logs");
+        for bad in ["llm.local/v1", "http://a\"b", "https://a b"] {
+            assert!(cfg(&[("CODEX_BASE_URL", bad)]).is_err(), "{bad}");
+        }
     }
 }

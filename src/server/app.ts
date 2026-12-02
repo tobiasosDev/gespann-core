@@ -23,7 +23,8 @@ import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
 import { linearWorkspace } from "./linear.ts";
-import { mcpRespond, type Viewer } from "./mcp.ts";
+import { LiteError, queueLite, rereadTarget } from "./local.ts";
+import { mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
 import { mountOAuth } from "./oauth.ts";
 import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INFO, KEY_AGENTS } from "./agentkeys.ts";
 import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, seal, suggestModels } from "./openrouter.ts";
@@ -126,6 +127,9 @@ export function sendFile(c: Context, path: string, cache: string): Response {
   return new Response(body, { headers: { ...headers, "Content-Length": String(size) } });
 }
 
+/** Host names a lite instance answers to: anything else is a web page that rebound its own name to 127.0.0.1. */
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
 /** Web sessions last this long; MCP tokens trust a user's repository list for as long. */
 const SESSION_DAYS = 7;
 
@@ -160,16 +164,24 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!models || Date.now() - models.at > 3_600_000) models = { at: Date.now(), list: await listModels(f) };
     return models.list;
   };
+  // Lite: one local user, no sign-in. Created here, at start, when missing.
+  const liteUser = config.lite ? db.liteUser() : null;
+  const liteHosts = new Set([...LOCAL_HOSTS, new URL(config.baseUrl).hostname]);
+  // With CODEX_BASE_URL set, Codex runs against that endpoint and needs no ChatGPT sign-in; another
+  // agent chosen in Settings still needs its own key.
+  const agentReady = (userId: number) => (config.codexEndpoint && (db.agent(userId)?.agent ?? "codex") === "codex") || db.agentReady(userId);
 
   // The orchestrator's API comes first: it has its own token and needs no session.
   mountInternal(app, d);
 
   app.use("*", async (c, next) => {
-    const sid = getCookie(c, "gs") ?? null;
+    // Without sign-in, the Host header is what keeps other web pages out (DNS rebinding).
+    if (liteUser && !liteHosts.has(new URL(c.req.url).hostname)) return c.text("gespann lite answers on localhost only", 403);
+    const sid = liteUser ? null : (getCookie(c, "gs") ?? null);
     const found = sid ? db.sessionUser(sid) : undefined;
-    const user = found && allowed(found.login) ? found : null;
+    const user = liteUser ?? (found && allowed(found.login) ? found : null);
     c.set("user", user);
-    c.set("session", user ? sid : null);
+    c.set("session", user && !liteUser ? sid : null);
     await next();
     // Pages that set their own policy (the OAuth consent page) keep it.
     if (!c.res.headers.has("Content-Security-Policy")) c.header("Content-Security-Policy", CSP);
@@ -200,7 +212,9 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (origin && origin !== new URL(config.baseUrl).origin) return c.json({ error: "origin not allowed" }, 403);
     const raw = /^Bearer\s+(\S+)$/i.exec(c.req.header("authorization") ?? "")?.[1] ?? "";
     let viewer: Viewer | null = null;
-    if (raw && config.adminToken && raw.length === config.adminToken.length && timingSafeEqual(Buffer.from(raw), Buffer.from(config.adminToken))) viewer = { operator: true };
+    // Lite: every request is the local user; the launcher binds the port to 127.0.0.1.
+    if (liteUser) viewer = { userId: liteUser.id };
+    else if (raw && config.adminToken && raw.length === config.adminToken.length && timingSafeEqual(Buffer.from(raw), Buffer.from(config.adminToken))) viewer = { operator: true };
     else {
       const found = raw ? db.tokenUser(raw) : undefined;
       const user = found && allowed(found.login) ? found : undefined;
@@ -216,13 +230,15 @@ export function createApp(d: AppDeps): Hono<Env> {
     } catch {
       return c.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }, 400);
     }
-    const out = await mcpRespond(body, viewer, {
+    const deps: McpDeps = {
       db,
       dataDir: config.dataDir,
       baseUrl: config.baseUrl,
       orchestratorUp: () => orchestratorPresent(db),
       ...(d.githubReady() ? { pull: (p: Project, pr: number) => d.github().pull(p.installation_id, p.repo, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr), installUrl: () => d.github().installUrl() } : {}),
-    });
+      ...(liteUser ? { lite: { root: config.liteRoot, ownerId: liteUser.id, codexReady: agentReady } } : {}),
+    };
+    const out = await mcpRespond(body, viewer, deps);
     return out === null ? c.body(null, 202) : c.json(out);
   });
   // No server-to-client stream and no sessions: GET and DELETE are not offered.
@@ -248,6 +264,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/ops/projects/:id/runs", async (c) => {
     const p = db.project(Number(c.req.param("id")));
     if (!p) throw new HttpError(404, "project not found");
+    if (p.source) throw new HttpError(409, "a local repository is tested through the MCP tool verify");
     const { pr } = await c.req.json<{ pr: number }>();
     return c.json({ runId: await queueRun(d, p, await d.github().pull(p.installation_id, p.repo, pr)) });
   });
@@ -272,7 +289,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     // An instance that sends mail asks a user without an address for one, once, right after sign-in.
     const askEmail = !!u && !!d.mailer?.sends && !u.email && !u.email_pending;
     const signIn = d.githubReady() ? methods.map((m) => ({ id: m.id, label: m.label })) : [];
-    return c.json({ user: u ? { login: u.login, avatar: u.avatar } : null, githubReady: d.githubReady(), installUrl, links: u ? (d.module?.links ?? []) : [], askEmail, signIn });
+    return c.json({ user: u ? { login: u.login, avatar: u.avatar } : null, githubReady: d.githubReady(), installUrl, ...(config.lite ? { lite: true } : {}), links: u ? (d.module?.links ?? []) : [], askEmail, signIn });
   });
 
   app.post("/api/logout", (c) => {
@@ -294,8 +311,10 @@ export function createApp(d: AppDeps): Hono<Env> {
       linear: { workspace: linear?.linear_key && linear.linear_workspace ? JSON.parse(linear.linear_workspace) : null },
       jira: { site: jira?.jira_token && jira.jira_site ? (JSON.parse(jira.jira_site) as JiraSite) : null },
       codex: {
-        state: codex?.codex_state ?? "none",
-        account: codex?.codex_account ?? null,
+        state: config.codexEndpoint ? "connected" : (codex?.codex_state ?? "none"),
+        account: config.codexEndpoint ? "own endpoint" : (codex?.codex_account ?? null),
+        /** Codex runs against CODEX_BASE_URL: nothing to sign in or out of here. */
+        endpoint: config.codexEndpoint,
         model: codex?.codex_model ?? null,
         models: CODEX_MODELS,
         login: codex?.codex_login ? JSON.parse(codex.codex_login) : null,
@@ -567,7 +586,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     return c.json({ ok: true });
   });
 
-  app.get("/api/tokens", (c) => c.json({ tokens: db.tokens(me(c).id), mcpUrl: `${config.baseUrl}/mcp` }));
+  app.get("/api/tokens", (c) => c.json({ tokens: db.tokens(me(c).id), mcpUrl: `${config.baseUrl}/mcp`, ...(config.lite ? { lite: true } : {}) }));
 
   app.post("/api/tokens", async (c) => {
     const { name } = await c.req.json<{ name?: string }>();
@@ -584,7 +603,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.get("/api/projects", (c) => {
     const projects = db.projects(me(c).id).map((p) => {
       const last = db.runs(p.id, 1)[0];
-      return { id: p.id, repo: p.repo, default_branch: p.default_branch, setup: p.setup, active: p.active, ...(last ? { last } : {}) };
+      return { id: p.id, repo: p.repo, source: p.source, default_branch: p.default_branch, setup: p.setup, active: p.active, ...(last ? { last } : {}) };
     });
     return c.json({ projects });
   });
@@ -641,11 +660,11 @@ export function createApp(d: AppDeps): Hono<Env> {
     const ciWait = db.runsWaitingForChecks(p.id);
     return c.json({
       ...rest,
-      codex: owner?.codex_state ?? "none",
-      codex_account: owner?.codex_account ?? null,
+      codex: config.codexEndpoint ? "connected" : (owner?.codex_state ?? "none"),
+      codex_account: config.codexEndpoint ? "own endpoint" : (owner?.codex_account ?? null),
       codex_model: owner?.codex_model ?? null,
       agent: agent?.agent ?? "codex",
-      agent_ready: agent?.ready ?? false,
+      agent_ready: agentReady(p.owner_id),
       openrouter_model: agent?.openrouter_model ?? null,
       /** The model of Claude Code, Copilot or Grok when the owner runs one of them; null: the CLI's default. */
       agent_model: agent && isKeyAgent(agent.agent) ? agent[agent.agent].model : null,
@@ -679,7 +698,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.post("/api/projects/:id/suggest", (c) => {
     const p = project(c);
-    if (!db.agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
+    if (!agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
     if (!db.jobs(p.id).some((j) => j.kind === "suggest" && (j.status === "queued" || j.status === "running"))) db.enqueue(p.id, "suggest");
     return c.json({ ok: true });
   });
@@ -747,6 +766,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   // The repository's branches, offered when the user picks target branches.
   app.get("/api/projects/:id/repo-branches", async (c) => {
     const p = project(c);
+    if (p.source) throw new HttpError(409, "a local repository has no pull requests: verify names the base branch");
     const names = await d.github().branches(p.installation_id, p.repo);
     // The default branch first, the rest as GitHub lists them (by name).
     return c.json({ branches: [p.default_branch, ...names.filter((n) => n !== p.default_branch)] });
@@ -755,6 +775,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   // Target branches: PRs into these are tested. null hands the choice back to the recipe; [] tests PRs into any branch.
   app.post("/api/projects/:id/branches", async (c) => {
     const p = project(c);
+    if (p.source) throw new HttpError(409, "a local repository has no pull requests: verify names the base branch");
     const body = await c.req.json<{ branches?: unknown }>();
     const list = body.branches === null ? null : Array.isArray(body.branches) ? body.branches.map((b) => String(b).trim()).filter(Boolean) : undefined;
     if (list === undefined) throw new HttpError(400, "branches: a list of branch names, or null to follow the recipe");
@@ -770,7 +791,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.post("/api/projects/:id/setup", (c) => {
     const p = project(c);
-    if (!db.agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
+    if (!agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
     if (p.setup !== "running" && p.setup !== "queued") {
       db.updateProject(p.id, { setup: "queued", setup_error: null });
       db.enqueue(p.id, "setup");
@@ -795,6 +816,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.post("/api/projects/:id/gate", async (c) => {
     const p = project(c);
+    if (p.source) throw new HttpError(409, "a local repository has no pull requests to gate");
     const { gate } = await c.req.json<{ gate: boolean }>();
     db.updateProject(p.id, { gate: gate ? 1 : 0 });
     if (!gate) void releaseAll({ db, github: d.github, baseUrl: config.baseUrl }, { ...p, gate: 0 });
@@ -803,6 +825,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.post("/api/projects/:id/runs", async (c) => {
     const p = project(c);
+    if (p.source) throw new HttpError(409, "a local repository is tested through the MCP tool verify");
     if (p.setup !== "ready") throw new HttpError(409, "prepare the environment first");
     const { pr } = await c.req.json<{ pr: number }>();
     if (!Number.isInteger(pr) || pr < 1) throw new HttpError(400, "pr must be a pull request number");
@@ -815,13 +838,24 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!run) throw new HttpError(404, "run not found");
     const p = project(c, String(run.project_id));
     const job = db.jobs(p.id, 500).find((j) => j.run_id === run.id);
-    return c.json({ ...run, project: { id: p.id, repo: p.repo }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), progress: parseProgress(run.progress), log: job?.log ?? "", waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
+    return c.json({ ...run, project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), progress: parseProgress(run.progress), log: job?.log ?? "", waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {
     const run = db.run_(Number(c.req.param("id")));
     if (!run) throw new HttpError(404, "run not found");
     const p = project(c, String(run.project_id));
+    if (p.source) {
+      // The branch as it is in the repository now; a person may rerun as often as they like.
+      let t;
+      try {
+        t = await rereadTarget(p, run);
+      } catch (err) {
+        if (err instanceof LiteError) throw new HttpError(409, err.message);
+        throw err;
+      }
+      return c.json({ runId: queueLite(db, p, t, run.summary ?? run.title ?? "").run.id });
+    }
     const runId = await queueRun(d, p, await d.github().pull(p.installation_id, p.repo, run.pr));
     return c.json({ runId });
   });
@@ -843,7 +877,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.get("/api/projects/:id/releases", (c) => {
     const p = project(c);
     return c.json({
-      agentReady: db.agentReady(p.owner_id),
+      agentReady: agentReady(p.owner_id),
       releases: db.releases(p.id).map((r) => {
         const content = JSON.parse(r.content) as ReleaseContent;
         return { id: r.id, start: r.start_day, end: r.end_day, title: content.title, features: content.features.length, published: r.published, created: r.created, ...writing(r) };
@@ -868,14 +902,14 @@ export function createApp(d: AppDeps): Hono<Env> {
       removeMedia(config.dataDir, id);
       throw err;
     }
-    if (db.agentReady(p.owner_id) && plan.content.features.length) startWriting(p, { id });
+    if (agentReady(p.owner_id) && plan.content.features.length) startWriting(p, { id });
     return c.json({ id });
   });
 
   app.get("/api/releases/:rid", (c) => {
     const { r, p } = releaseOf(c);
     const { token: _t, content, ...rest } = r;
-    return c.json({ ...rest, ...writing(r), content: JSON.parse(content) as ReleaseContent, project: { id: p.id, repo: p.repo }, agentReady: db.agentReady(p.owner_id), url: r.published ? noteUrl(r) : null });
+    return c.json({ ...rest, ...writing(r), content: JSON.parse(content) as ReleaseContent, project: { id: p.id, repo: p.repo }, agentReady: agentReady(p.owner_id), url: r.published ? noteUrl(r) : null });
   });
 
   app.get("/api/releases/:rid/media/:file{[A-Za-z0-9._-]+}", (c) => {
@@ -903,7 +937,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/api/releases/:rid/write", async (c) => {
     const body = await c.req.json<{ instructions?: unknown }>().catch(() => ({}) as Record<string, unknown>);
     const { r, p } = releaseOf(c);
-    if (!db.agentReady(p.owner_id)) throw new HttpError(409, "connect an agent in Settings first");
+    if (!agentReady(p.owner_id)) throw new HttpError(409, "connect an agent in Settings first");
     if (writing(r).writing) return c.json({ ok: true });
     if (typeof body.instructions === "string") db.updateRelease(r.id, { instructions: body.instructions.trim().slice(0, LIMITS.instructions) });
     startWriting(p, r);

@@ -10,10 +10,12 @@ import { awaitChecks, ended, issuesText, pendingCheck, prContext, refusal, repor
 import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
 import { type ImageNet, saveImages } from "./references.ts";
 import { open } from "./openrouter.ts";
+import { liteContext, writeBundle } from "./local.ts";
 
 /**
  * The internal API the orchestrator calls (docs/orchestrator.md): everything a job needs that talks
- * to GitHub or the server module.
+ * to GitHub or the server module. A lite project (`source` set) has no pull request: its answers
+ * come from the database and the local repository, never from GitHub.
  */
 
 /** The orchestrator's bearer token, derived from SESSION_SECRET so both sides know it without another secret. */
@@ -202,6 +204,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
     const { p, run } = found;
+    if (p.source) return c.json({ pull: null });
     const pr = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
     return c.json({ pull: pr ? { state: pr.state, merged: !!pr.merged, head: pr.head.sha } : null });
   });
@@ -210,6 +213,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
     const { p, run } = found;
+    if (p.source) return c.json({ skipped: false });
     const pr = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
     // Only this run: an answer that is already stale must not cancel a run queued after a reopen.
     if (!pr || pr.state === "open") return c.json({ skipped: false });
@@ -223,6 +227,8 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const { jobId } = await c.req.json<{ jobId?: number }>();
     const job = db.job(Number(jobId));
     if (!found || !job) return notFound(c, found ? "job" : "run");
+    // A local branch has no CI that gespann could wait for.
+    if (found.p.source) return c.json({ step: "go" });
     const log = (s: string) => db.appendLog(job.id, s);
     return c.json({ step: await awaitChecks(d, job, found.p, found.run, log) });
   });
@@ -231,6 +237,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
     const { p, run } = found;
+    if (p.source) return c.json({});
     const { title, summary } = await c.req.json<{ title?: string; summary?: string }>();
     // Progress only: the run goes on when GitHub does not take it. A head a person approved keeps its neutral check.
     await pendingCheck(d, p, run, { status: "in_progress", title: String(title ?? ""), summary: String(summary ?? "") });
@@ -240,6 +247,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
   app.post("/internal/projects/:id/git-token", async (c) => {
     const p = db.project(Number(c.req.param("id")));
     if (!p) return notFound(c, "project");
+    if (p.source) return c.json({ error: `project ${p.id} is a local repository: fetch its bundle instead` }, 409);
     try {
       return c.json({ token: await d.github().installationToken(p.installation_id, true) });
     } catch (err) {
@@ -250,6 +258,8 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
   app.get("/internal/runs/:id/context", async (c) => {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
+    // The calling agent's summary stands in for the PR text; a local branch links no issues.
+    if (found.p.source) return c.json({ prText: liteContext(found.run), issues: [], issuesMd: "", references: [], unread: null });
     try {
       const linear = linearKeyOf(d, found.p);
       const jira = jiraOf(d, found.p);
@@ -267,10 +277,24 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
   app.post("/internal/runs/:id/report", async (c) => {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
+    // No check, no comment, no gate: the calling agent reads the result over MCP.
+    if (found.p.source) return c.json({});
     const body = await c.req.json<{ jobId?: number; judged?: Judged | null; files?: string[] }>();
     const jobId = Number(body.jobId);
     const log = (s: string) => (Number.isInteger(jobId) && jobId > 0 ? db.appendLog(jobId, s) : undefined);
     await report(d, found.p, found.run, body.judged ?? null, Array.isArray(body.files) ? body.files : [], log);
     return c.json({});
+  });
+
+  // Lite: the repository's local branches as a git bundle the orchestrator fetches into the sandbox.
+  app.post("/internal/projects/:id/bundle", async (c) => {
+    const p = db.project(Number(c.req.param("id")));
+    if (!p) return notFound(c, "project");
+    if (!p.source) return c.json({ error: `project ${p.id} is a GitHub repository: ask for a git token instead` }, 409);
+    try {
+      return c.json({ file: await writeBundle(config.dataDir, config.liteRoot, p) });
+    } catch (err) {
+      return upstream(c, err);
+    }
   });
 }

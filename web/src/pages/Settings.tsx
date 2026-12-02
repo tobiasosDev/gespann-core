@@ -193,9 +193,17 @@ function CodexSettings({ d, reload }: { d: Settings; reload: () => Promise<void>
     });
   return (
     <>
-      <Block title="ChatGPT account">
+      <Block title={c.endpoint ? "Model endpoint" : "ChatGPT account"}>
         <Rows>
-          {c.state === "connected" ? (
+          {c.endpoint ? (
+            <div className="flex flex-wrap items-center gap-3 px-4 py-3.5">
+              <Connected />
+              <div className="min-w-0 flex-1">
+                <p className="font-medium break-words">Own endpoint</p>
+                <p className="text-small text-muted-foreground">Codex runs against the Responses API endpoint this instance was started with (CODEX_BASE_URL). No ChatGPT sign-in needed.</p>
+              </div>
+            </div>
+          ) : c.state === "connected" ? (
             <AccountRow label={c.account ?? "ChatGPT"} note={KEPT} button="Disconnect" busy={busy} onRemove={() => void run(() => api("/settings/codex/logout", {}), setAccountError)} />
           ) : (
             <div className="space-y-3 px-4 py-4">
@@ -601,6 +609,19 @@ function AgentAccess() {
   const codex = `codex mcp add gespann --url ${data.mcpUrl}\ncodex mcp login gespann`;
   const claudeToken = `claude mcp add --transport http gespann ${data.mcpUrl} --header "Authorization: Bearer ${token}"`;
   const codexToken = `export GESPANN_TOKEN=${token}\n\n# ~/.codex/config.toml\n[mcp_servers.gespann]\nurl = "${data.mcpUrl}"\nbearer_token_env_var = "GESPANN_TOKEN"`;
+  if (data.lite)
+    return (
+      <SettingsPane title="Agent access" lead="gespann lite answers only on this machine, so the MCP endpoint needs no sign-in and no token. Your agent calls verify to test a branch and reads the result with get_run.">
+        <Block title="Connect your coding agent">
+          <div className="space-y-1">
+            <span className="text-small text-muted-foreground">Claude Code</span>
+            <Log text={`claude mcp add --transport http gespann ${data.mcpUrl}`} />
+            <span className="text-small text-muted-foreground">Codex</span>
+            <Log text={`codex mcp add gespann --url ${data.mcpUrl}`} />
+          </div>
+        </Block>
+      </SettingsPane>
+    );
   return (
     <SettingsPane
       title="Agent access"

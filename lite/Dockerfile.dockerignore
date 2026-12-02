@@ -1,0 +1,15 @@
+# The build context is the repo root; this image needs the UI's sources, the crate and start.sh only
+# (not orchestrator/target, node_modules, …).
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!tsconfig.build.json
+!src
+!web
+!docs
+!orchestrator/Cargo.toml
+!orchestrator/Cargo.lock
+!orchestrator/src
+!orchestrator/assets
+!lite/start.sh

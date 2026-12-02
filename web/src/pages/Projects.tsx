@@ -1,5 +1,5 @@
 import { GitPullRequest, Plus } from "lucide-react";
-import { ago, type ProjectRow } from "../api.ts";
+import { ago, changeLabel, type ProjectRow } from "../api.ts";
 import { Button, Card, Empty, Mono } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { landing, Link, projectsBusy, ProjectStatus, RunStatus } from "../nav.tsx";
@@ -44,7 +44,7 @@ export function Projects() {
                   <>
                     <span className="flex items-center gap-1.5 text-body text-muted-foreground">
                       <GitPullRequest className="size-3.5" />
-                      <Mono className="tabular-nums">#{p.last.pr}</Mono>
+                      <Mono className="tabular-nums">{changeLabel(p.last)}</Mono>
                     </span>
                     <span className="flex">
                       <RunStatus run={p.last} />

@@ -1,0 +1,22 @@
+#!/bin/bash
+# Entrypoint of a gespann lite sandbox (runs as root, the container --privileged): its own Docker engine
+# and a screen for the tester, then it keeps running. gespann itself works as `user` over docker exec.
+set -u
+
+# cgroup v2: the engine inside needs the container's processes out of the root cgroup before it can
+# delegate controllers (as docker:dind's entrypoint does).
+if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+  mkdir -p /sys/fs/cgroup/init
+  xargs -rn1 < /sys/fs/cgroup/cgroup.procs > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null || :
+  sed -e 's/ / +/g' -e 's/^/+/' < /sys/fs/cgroup/cgroup.controllers > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || :
+fi
+
+# A stopped sandbox starts again before every job: leftovers of the last start would block both.
+find /run /var/run -maxdepth 2 \( -name 'docker*.pid' -o -name 'containerd*.pid' \) -delete 2>/dev/null
+rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+
+dockerd > /var/log/dockerd.log 2>&1 &
+# The tester's browser and the recording share this screen; same size as the browser's viewport.
+runuser -u user -- Xvfb :99 -screen 0 1440x900x24 -nolisten tcp > /var/log/xvfb.log 2>&1 &
+
+exec sleep infinity

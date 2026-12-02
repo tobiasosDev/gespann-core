@@ -104,3 +104,17 @@ async fn admit_reads_wait_and_refusal() {
     assert_eq!(ui.admit(5).await.unwrap(), Admission::Later { wait_ms: 61_000, reason: "busy".into(), priority: 1 });
     assert_eq!(ui.admit(5).await.unwrap(), Admission::Refused("no plan".into()));
 }
+
+#[tokio::test]
+async fn bundle_answers_the_file_and_gives_up_on_git_errors() {
+    let (base, _, seen) = server(vec![(200, r#"{"file":"/data/projects/3/source.bundle"}"#)]).await;
+    let ui = Ui::new(&base, "s");
+    assert_eq!(ui.bundle(3).await.unwrap(), "/data/projects/3/source.bundle");
+    assert!(seen.lock().unwrap()[0].starts_with("POST /internal/projects/3/bundle "));
+
+    // git failed on the host: a few tries, not 20 minutes of them.
+    let (base, n, _) = server(vec![(502, r#"{"error":"fatal: not a git repository"}"#)]).await;
+    let err = Ui::new(&base, "s").bundle(3).await.unwrap_err();
+    assert!(format!("{err:#}").contains("not a git repository"), "{err:#}");
+    assert_eq!(n.load(Ordering::SeqCst), 3);
+}

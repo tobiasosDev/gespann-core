@@ -1,7 +1,7 @@
 import { ExternalLink, Lock } from "lucide-react";
 import { useState } from "react";
 import { api, type RepoGroup } from "../api.ts";
-import { Button, Card, CardHeader, Empty, Input, LinkButton } from "../components/ui.tsx";
+import { Button, Card, CardHeader, Empty, Input, LinkButton, Log } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 
 export function NewProject({ installUrl }: { installUrl: string | null }) {
@@ -60,6 +60,23 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
           </Card>
         ))}
       </div>
+    </>
+  );
+}
+
+/** gespann lite has no repository list: a project appears on the first verify call of a coding agent. */
+export function LiteNewProject() {
+  const mcp = `${location.origin}/mcp`;
+  return (
+    <>
+      <h1 className="mb-1 text-title font-semibold">Add project</h1>
+      <p className="mb-4 text-body text-muted-foreground">A repository on this machine becomes a project the first time your coding agent asks gespann to verify one of its branches.</p>
+      <Card>
+        <CardHeader title="Connect your coding agent" description="Once per agent. Then ask it to commit its change and call the gespann tool verify." />
+        <div className="space-y-2 px-4 py-4">
+          <Log text={`claude mcp add --transport http gespann ${mcp}\ncodex mcp add gespann --url ${mcp}`} />
+        </div>
+      </Card>
     </>
   );
 }

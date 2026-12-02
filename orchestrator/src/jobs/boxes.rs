@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use base64::Engine;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use super::{cut, never, tail, Cx};
 use crate::codex::{Agent, Provider};
+use crate::config::{CodexApi, CODEX_KEY_VAR};
 use crate::db::{AgentRow, Db, Project, Slot};
 use crate::journal::Long;
 use crate::sandbox::scripts::{install_script, q};
@@ -200,12 +201,17 @@ pub(crate) fn with_env(b: &Sbx, command: &str) -> String {
 }
 
 /// The job's agent: the owner's provider from Settings, and the model (the project's own first when it
-/// belongs to that provider, otherwise the owner's for it). Decided once per job; a takeover keeps it.
+/// belongs to that provider, otherwise the owner's for it, otherwise `CODEX_MODEL` of the instance's own
+/// endpoint). Decided once per job; a takeover keeps it.
 pub(crate) async fn agent_for(cx: &Cx<'_>, p: &Project) -> Result<Agent> {
     cx.jr
         .step("agent", || async {
             let row = cx.ctx.db.agent(p.owner_id)?.unwrap_or_default();
-            Ok(pick_agent(&row, p.model.as_deref()))
+            let mut agent = pick_agent(&row, p.model.as_deref());
+            if agent.provider == Provider::Codex && agent.model.as_deref().unwrap_or("").is_empty() {
+                agent.model = cx.ctx.cfg.codex_api.as_ref().and_then(|a| a.model.clone());
+            }
+            Ok(agent)
         })
         .await
 }
@@ -223,10 +229,20 @@ fn pick_agent(row: &AgentRow, project_model: Option<&str>) -> Agent {
     Agent { provider: row.provider, model: own.or(row.model.clone()), context, auth: row.auth }
 }
 
+/// `-c` flags that point Codex at the instance's own Responses API endpoint instead of the ChatGPT
+/// sign-in. Without a key there is no `env_key`: Codex refuses to start when that variable is missing.
+fn provider_flags(api: &CodexApi) -> String {
+    let key = if api.key.is_some() { format!(",env_key=\"{CODEX_KEY_VAR}\"") } else { String::new() };
+    let provider = format!("model_providers.gespann={{name=\"gespann\",base_url=\"{}\"{key},wire_api=\"responses\"}}", api.base_url);
+    format!(" -c model_provider=gespann -c {}", q(&provider))
+}
+
 /// The command of one agent step: Codex (`codex exec`, on the ChatGPT plan or OpenRouter) or another
 /// tester agent through `gespann agent`. Each writes its last message to `last_file` and its output to
 /// `jsonl_file`. `effort` is Codex's reasoning effort; Claude Code and Grok take the same levels.
-pub(crate) fn agent_exec(b: &Sbx, prompt_file: &str, last_file: &str, jsonl_file: &str, agent: &Agent, effort: &str) -> String {
+/// `api`: the instance's own endpoint (`CODEX_BASE_URL`), which Codex then runs against instead of the
+/// ChatGPT sign-in.
+pub(crate) fn agent_exec(b: &Sbx, prompt_file: &str, last_file: &str, jsonl_file: &str, agent: &Agent, effort: &str, api: Option<&CodexApi>) -> String {
     if let Some(cli) = agent.provider.cli() {
         let model = agent.model.as_deref().filter(|m| !m.is_empty()).map(|m| format!(" --model {}", q(m))).unwrap_or_default();
         // Copilot's levels depend on the model, and a level its model lacks fails the run.
@@ -246,10 +262,11 @@ pub(crate) fn agent_exec(b: &Sbx, prompt_file: &str, last_file: &str, jsonl_file
         );
     }
     let (env, m) = agent.codex_args();
+    let provider = if agent.provider == Provider::Codex { api.map(provider_flags).unwrap_or_default() } else { String::new() };
     with_env(
         b,
         &format!(
-            "cd {} && {env}codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{m} -c model_reasoning_effort={effort} -o {} - < {} > {} 2>&1",
+            "cd {} && {env}codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{m}{provider} -c model_reasoning_effort={effort} -o {} - < {} > {} 2>&1",
             b.repo,
             q(last_file),
             q(prompt_file),
@@ -289,6 +306,41 @@ pub(crate) async fn ensure_repo(cx: &Cx<'_>, b: &Sbx, p: &Project) -> Result<()>
         git(cx, b, p, &format!("clone --quiet https://github.com/{}.git {}", p.repo, b.repo), 600).await?;
     }
     Ok(())
+}
+
+/// Fetches `branch` into the checkout and names the commit to check out: GitHub projects fetch it from
+/// github.com (FETCH_HEAD), lite projects take every branch from the host's repository.
+pub(crate) async fn fetch_branch(cx: &Cx<'_>, b: &Sbx, p: &Project, branch: &str) -> Result<String> {
+    if p.source.is_some() {
+        fetch_bundle(cx, b, p).await?;
+        return Ok(q(&format!("refs/remotes/origin/{branch}")));
+    }
+    ensure_repo(cx, b, p).await?;
+    git(cx, b, p, &format!("-C {} fetch --quiet origin {}", b.repo, q(branch)), 600).await?;
+    Ok("FETCH_HEAD".into())
+}
+
+/// A lite project has no remote the sandbox could reach: the UI bundles the host's repository (all
+/// branches) under DATA_DIR, which the orchestrator shares, and the bundle goes into the sandbox.
+pub(crate) async fn fetch_bundle(cx: &Cx<'_>, b: &Sbx, p: &Project) -> Result<()> {
+    let sb = cx.sb();
+    let file = cx.ctx.ui.bundle(p.id).await?;
+    let data = std::fs::read(&file).with_context(|| format!("could not read the bundle {file}"))?;
+    let dest = format!("{}/source.bundle", b.gespann);
+    sb.write_file(&b.id, &dest, &data).await?;
+    let r = sb.exec(&b.id, &bundle_fetch_script(&b.repo, &dest), 600).await?;
+    if r.exit_code != Some(0) {
+        bail!("git fetch from the bundle failed: {}", tail(&format!("{}{}", r.stdout, r.stderr), 1500));
+    }
+    Ok(())
+}
+
+/// Every branch of the bundle as `refs/remotes/origin/<branch>`, where a clone from GitHub keeps them, so
+/// checkout and merge work as for a GitHub project. A forced update: a rewritten branch on the host wins.
+/// The bundle goes once it is read; it is as big as the repository.
+pub(crate) fn bundle_fetch_script(repo: &str, bundle: &str) -> String {
+    let (r, f) = (q(repo), q(bundle));
+    format!("{{ [ -d {r}/.git ] || git init --quiet {r}; }} && git -C {r} fetch --quiet --no-tags --prune {f} '+refs/heads/*:refs/remotes/origin/*' 2>&1; s=$?; rm -f {f}; exit $s")
 }
 
 /// Stops the sandbox after its job; the next job that takes it starts it again.
@@ -537,6 +589,7 @@ pub(crate) fn js_code(c: Option<i32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jobs::run::merge_script;
 
     #[test]
     fn a_crash_around_the_version_bump_never_serves_the_old_archive_as_the_new_version() {
@@ -638,6 +691,10 @@ mod tests {
         assert_eq!(js_code(None), "null");
     }
 
+    fn test_sbx() -> Sbx {
+        Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() }
+    }
+
     #[test]
     fn a_projects_model_counts_only_for_its_own_provider() {
         let or = AgentRow { provider: Provider::Openrouter, model: Some("anthropic/claude-x".into()), context: Some(200_000), auth: false };
@@ -656,10 +713,10 @@ mod tests {
     fn agent_exec_passes_requested_reasoning_effort() {
         let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
         let codex = |model: Option<&str>| Agent { provider: Provider::Codex, model: model.map(str::to_string), context: None, auth: false };
-        assert!(agent_exec(&b, "/p", "/l", "/j", &codex(None), "medium").contains("&& codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -c model_reasoning_effort=medium"));
-        assert!(agent_exec(&b, "/p", "/l", "/j", &codex(Some("gpt-5")), "high").contains("-m 'gpt-5' -c model_reasoning_effort=high"));
+        assert!(agent_exec(&b, "/p", "/l", "/j", &codex(None), "medium", None).contains("&& codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -c model_reasoning_effort=medium"));
+        assert!(agent_exec(&b, "/p", "/l", "/j", &codex(Some("gpt-5")), "high", None).contains("-m 'gpt-5' -c model_reasoning_effort=high"));
         let or = Agent { provider: Provider::Openrouter, model: Some("x/y".into()), context: None, auth: false };
-        let c = agent_exec(&b, "/p", "/l", "/j", &or, "high");
+        let c = agent_exec(&b, "/p", "/l", "/j", &or, "high", None);
         assert!(c.contains(r#"&& test -n "$_k" && OPENROUTER_API_KEY="$_k" codex exec "#), "{c}");
         assert!(c.contains("-m 'x/y' -c model_provider=openrouter -c 'model_providers.openrouter="), "{c}");
     }
@@ -669,15 +726,93 @@ mod tests {
         let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
         let claude = Agent { provider: Provider::Claude, model: Some("claude-sonnet-5-5".into()), context: None, auth: false };
         assert_eq!(
-            agent_exec(&b, "/p", "/l", "/j", &claude, "medium"),
+            agent_exec(&b, "/p", "/l", "/j", &claude, "medium", None),
             r#". /g/env.sh 2>/dev/null; cd /r && gespann agent claude --prompt '/p' --last '/l' --log '/j' --key-file "$HOME/.gespann-agent-key" --model 'claude-sonnet-5-5' --effort medium 2>&1"#
         );
-        let copilot = agent_exec(&b, "/p", "/l", "/j", &Agent { provider: Provider::Copilot, model: None, context: None, auth: false }, "high");
+        let copilot = agent_exec(&b, "/p", "/l", "/j", &Agent { provider: Provider::Copilot, model: None, context: None, auth: false }, "high", None);
         assert!(copilot.contains("gespann agent copilot --prompt '/p' --last '/l' --log '/j' --key-file \"$HOME/.gespann-agent-key\" 2>&1"), "no model, no effort: {copilot}");
-        let grok = agent_exec(&b, "/p", "/l", "/j", &Agent { provider: Provider::Grok, model: Some("grok-build".into()), context: None, auth: false }, "high");
+        let grok = agent_exec(&b, "/p", "/l", "/j", &Agent { provider: Provider::Grok, model: Some("grok-build".into()), context: None, auth: false }, "high", None);
         assert!(grok.contains("gespann agent grok ") && grok.contains("--model 'grok-build' --effort high"), "{grok}");
         assert!(!grok.contains("codex"), "{grok}");
-        let signed_in = agent_exec(&b, "/p", "/l", "/j", &Agent { provider: Provider::Grok, model: None, context: None, auth: true }, "high");
+        let signed_in = agent_exec(&b, "/p", "/l", "/j", &Agent { provider: Provider::Grok, model: None, context: None, auth: true }, "high", None);
         assert!(signed_in.contains("gespann agent grok --prompt '/p' --last '/l' --log '/j' --effort high 2>&1"), "a sign-in, no key file: {signed_in}");
+    }
+
+    #[test]
+    fn codex_points_at_the_own_endpoint_without_its_key() {
+        let b = test_sbx();
+        let api = CodexApi { base_url: "http://host.docker.internal:8080/v1".into(), key: Some("sk-secret-123".into()), model: Some("qwen3".into()) };
+        let codex = Agent { provider: Provider::Codex, model: Some("qwen3".into()), context: None, auth: false };
+        let cmd = agent_exec(&b, "/p", "/l", "/j", &codex, "medium", Some(&api));
+        assert_eq!(
+            cmd,
+            ". /g/env.sh 2>/dev/null; cd /r && codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -m 'qwen3' -c model_provider=gespann -c 'model_providers.gespann={name=\"gespann\",base_url=\"http://host.docker.internal:8080/v1\",env_key=\"GESPANN_CODEX_KEY\",wire_api=\"responses\"}' -c model_reasoning_effort=medium -o '/l' - < '/p' > '/j' 2>&1"
+        );
+        assert!(!cmd.contains("sk-secret-123"), "the key never appears on the command line");
+        let keyless = CodexApi { key: None, ..api.clone() };
+        let cmd = agent_exec(&b, "/p", "/l", "/j", &Agent { model: None, ..codex }, "medium", Some(&keyless));
+        assert!(cmd.contains("base_url=\"http://host.docker.internal:8080/v1\",wire_api=\"responses\"}") && !cmd.contains("env_key"), "{cmd}");
+        assert!(!agent_exec(&b, "/p", "/l", "/j", &Agent { provider: Provider::Codex, model: None, context: None, auth: false }, "high", None).contains("model_provider"), "the ChatGPT sign-in by default");
+        let or = Agent { provider: Provider::Openrouter, model: Some("x/y".into()), context: None, auth: false };
+        assert!(!agent_exec(&b, "/p", "/l", "/j", &or, "high", Some(&api)).contains("model_providers.gespann"), "OpenRouter keeps its own provider");
+    }
+
+    /// Runs `script` with bash in `dir`, as a sandbox would; its output on failure.
+    fn sh(dir: &Path, script: &str) -> String {
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{script}\n{text}");
+        text.trim().to_string()
+    }
+
+    /// The lite flow with real git: the UI's `git bundle create --branches` on the host's repository, the
+    /// sandbox's fetch into `refs/remotes/origin/*`, then the checkout and merge `merge_and_read` runs.
+    #[test]
+    fn a_bundle_of_the_hosts_branches_merges_like_a_github_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (host, sandbox) = (tmp.path().join("host"), tmp.path().join("sandbox"));
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::create_dir_all(&sandbox).unwrap();
+        sh(&host, "git init --quiet -b main && echo one > a && git add a && git commit --quiet -m one && git checkout --quiet -b feature && echo f > f && git add f && git commit --quiet -m feature");
+        let head = sh(&host, "git rev-parse feature");
+        // Uncommitted work on the host is not in the bundle: only commits are tested.
+        sh(&host, "echo dirty > a && git checkout --quiet main && echo two > b && git add b && git commit --quiet -m two");
+        let base = sh(&host, "git rev-parse main");
+        let bundle = tmp.path().join("source.bundle");
+        let repo = sandbox.join("repo");
+        let (bundle_s, repo_s) = (bundle.to_str().unwrap(), repo.to_str().unwrap());
+        let make = format!("git bundle create --quiet {} --branches", q(bundle_s));
+        sh(&host, &make);
+
+        // First job: no checkout yet.
+        sh(&sandbox, &bundle_fetch_script(repo_s, bundle_s));
+        assert!(!bundle.exists(), "the bundle goes once it is fetched");
+        assert_eq!(sh(&repo, "git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}'"), base);
+        assert_eq!(sh(&repo, "git rev-parse refs/remotes/origin/feature"), head);
+        let tip = sh(&repo, "git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}'");
+        sh(&repo, &merge_script(repo_s, &tip, &head));
+        assert_eq!(sh(&repo, "ls").split_whitespace().collect::<Vec<_>>(), ["a", "b", "f"], "the branch tip on the base tip");
+        assert_eq!(sh(&repo, "cat a"), "one", "committed content only");
+
+        // A later job: the branch moved on and was rewritten on the host; the fetch follows it, and the
+        // run's head (an ancestor of the new tip) is still there.
+        sh(&host, "git checkout --quiet feature && echo g > g && git add g && git commit --quiet -m g && git checkout --quiet main && git commit --quiet --amend -m two-amended");
+        sh(&host, &make);
+        sh(&sandbox, &bundle_fetch_script(repo_s, bundle_s));
+        assert_eq!(sh(&repo, "git rev-parse refs/remotes/origin/main"), sh(&host, "git rev-parse main"));
+        sh(&repo, &format!("git cat-file -e {head}^{{commit}}"));
+        let tip = sh(&repo, "git rev-parse refs/remotes/origin/main");
+        sh(&repo, &merge_script(repo_s, &tip, &head));
+        assert_eq!(sh(&repo, "git rev-list --parents -n 1 HEAD").split(' ').skip(1).collect::<Vec<_>>(), [tip.as_str(), head.as_str()], "a merge of the head onto the new base tip");
     }
 }

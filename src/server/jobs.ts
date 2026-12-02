@@ -102,6 +102,8 @@ export type ReportDeps = Pick<JobDeps, "db" | "github" | "config">;
 
 /** Gate, check and PR comment for a finished run. */
 export async function report(d: ReportDeps, started: Project, run: Run, judged: Judged | null, files: string[], log: (s: string) => void): Promise<void> {
+  // A lite project has no pull request to report to.
+  if (started.source) return;
   const gh = d.github();
   const outcome = run.outcome ?? "FAIL";
   const gate = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
@@ -220,6 +222,7 @@ async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: 
 
 /** Marks the run's check as waiting or testing, unless a person approved its head: that check stays neutral. */
 export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: { status: "queued" | "in_progress"; title: string; summary: string }): Promise<void> {
+  if (p.source) return;
   // In the PR's lock, so an approval that lands at the same time is not undone.
   await withPrLock(p, run.pr, async () => {
     if (run.check_run_id && !approvedHead(d.db, p, run.pr, run.head)) await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, fields);
@@ -228,6 +231,7 @@ export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: 
 
 /** "go" when the run may take a sandbox now; otherwise the job went back into the queue or the run ended. */
 export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run, log: (s: string) => void): Promise<"go" | "later" | "skipped"> {
+  if (p.source) return "go";
   const age = Date.now() - Date.parse(run.created);
   let checks: OtherChecks | null = null;
   let unread = "";
@@ -280,6 +284,8 @@ function moduleJob(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project, isP
  * refreshes the stored value.
  */
 async function livePrivate(d: ModuleDeps, p: Project): Promise<boolean> {
+  // A local repository (lite) has no GitHub visibility to ask about: it counts as private.
+  if (p.source) return true;
   const ms = d.visibilityMs ?? VISIBILITY_MS;
   const abort = new AbortController();
   let timer: NodeJS.Timeout | undefined;

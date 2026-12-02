@@ -79,6 +79,8 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
   const crit: StepState = "done";
   const setup: StepState = p.setup === "ready" ? "done" : p.setup === "running" || p.setup === "queued" ? "running" : p.setup === "failed" ? "failed" : "todo";
   const start: StepState = p.active ? "done" : "todo";
+  /** Lite: a local repository. Its runs start from the MCP tool verify; there are no PRs, checks or gate. */
+  const local = !!p.source;
   const chosen = sizes ?? p.viewports;
   /** The last numbered step before Environment: Screen sizes is only there for web apps. */
   const step = p.platform === "linux" ? 4 : 3;
@@ -89,9 +91,13 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
       <div className="mb-5 flex flex-wrap items-center gap-3">
         <h1 className="text-title font-semibold">{p.repo}</h1>
         <ProjectStatus p={p} />
-        <a className="text-muted-foreground hover:text-foreground" href={`https://github.com/${p.repo}`} target="_blank" rel="noreferrer" aria-label="Open on GitHub">
-          <ExternalLink className="size-4" />
-        </a>
+        {local ? (
+          <Mono className="text-small text-muted-foreground">{p.source}</Mono>
+        ) : (
+          <a className="text-muted-foreground hover:text-foreground" href={`https://github.com/${p.repo}`} target="_blank" rel="noreferrer" aria-label="Open on GitHub">
+            <ExternalLink className="size-4" />
+          </a>
+        )}
         <span className="ml-auto flex items-center gap-3 font-mono text-small text-muted-foreground">
           <span>branch {p.default_branch}</span>
           {p.sandbox_id && <span>sandbox {p.sandbox_id}</span>}
@@ -101,7 +107,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
       {tab === "setup" ? (
         <>
       <Card className="mb-6">
-        <CardHeader title="Setup" description="Once per repository. After that every pull request is tested automatically." />
+        <CardHeader title="Setup" description={local ? "Once per repository. The first verify call of your coding agent prepares it if you have not." : "Once per repository. After that every pull request is tested automatically."} />
 
         <Step
           n={1}
@@ -267,26 +273,28 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
         </Step>
         )}
 
-        <Step n={step + 1} title="Target branches" state="done" summary={branchesSummary(ownBranches, p.recipe_branches)}>
-          <TargetBranches
-            projectId={p.id}
-            defaultBranch={p.default_branch}
-            own={ownBranches}
-            recipe={p.recipe_branches}
-            disabled={targets !== undefined}
-            onChange={async (next) => {
-              setTargets(next);
-              try {
-                await post("/branches", { branches: next });
-              } finally {
-                setTargets(undefined);
-              }
-            }}
-          />
-        </Step>
+        {!local && (
+          <Step n={step + 1} title="Target branches" state="done" summary={branchesSummary(ownBranches, p.recipe_branches)}>
+            <TargetBranches
+              projectId={p.id}
+              defaultBranch={p.default_branch}
+              own={ownBranches}
+              recipe={p.recipe_branches}
+              disabled={targets !== undefined}
+              onChange={async (next) => {
+                setTargets(next);
+                try {
+                  await post("/branches", { branches: next });
+                } finally {
+                  setTargets(undefined);
+                }
+              }}
+            />
+          </Step>
+        )}
 
         <Step
-          n={step + 2}
+          n={local ? step + 1 : step + 2}
           title="Environment"
           state={setup}
           summary={
@@ -337,49 +345,53 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           )}
         </Step>
 
-        <Step
-          n={step + 3}
-          title="Test pull requests"
-          state={start}
-          summary={p.active ? "On: every matching PR gets the check gespann/verify and a comment." : "Off."}
-          action={
-            <Button size="sm" variant={p.active ? "outline" : "default"} disabled={busy || setup !== "done"} onClick={() => post("/active", { active: !p.active })}>
-              {p.active ? "Pause" : "Start"}
-            </Button>
-          }
-        />
+        {!local && (
+          <>
+            <Step
+              n={step + 3}
+              title="Test pull requests"
+              state={start}
+              summary={p.active ? "On: every matching PR gets the check gespann/verify and a comment." : "Off."}
+              action={
+                <Button size="sm" variant={p.active ? "outline" : "default"} disabled={busy || setup !== "done"} onClick={() => post("/active", { active: !p.active })}>
+                  {p.active ? "Pause" : "Start"}
+                </Button>
+              }
+            />
 
-        <Step
-          n={step + 4}
-          title="Merge gate"
-          state={p.gate ? "done" : "todo"}
-          summary={p.gate ? "On: a FAIL fails the check gespann/verify, and PRs with the label gespann stay drafts until they pass." : "Off: results are reported, the check never fails, merging stays free."}
-          action={
-            <Button size="sm" variant={p.gate ? "outline" : "default"} disabled={busy} onClick={() => post("/gate", { gate: !p.gate })}>
-              {p.gate ? "Turn off" : "Turn on"}
-            </Button>
-          }
-        >
-          <p className="mt-2 text-body text-muted-foreground">
-            A PR with the label <Mono>gespann</Mono> stays a draft, which GitHub cannot merge, until its current commit passes. To merge anyway, comment <Mono>/gespann approve</Mono>, click Ready for review, or remove the label. Turning the gate off releases every PR it holds.
-          </p>
-        </Step>
+            <Step
+              n={step + 4}
+              title="Merge gate"
+              state={p.gate ? "done" : "todo"}
+              summary={p.gate ? "On: a FAIL fails the check gespann/verify, and PRs with the label gespann stay drafts until they pass." : "Off: results are reported, the check never fails, merging stays free."}
+              action={
+                <Button size="sm" variant={p.gate ? "outline" : "default"} disabled={busy} onClick={() => post("/gate", { gate: !p.gate })}>
+                  {p.gate ? "Turn off" : "Turn on"}
+                </Button>
+              }
+            >
+              <p className="mt-2 text-body text-muted-foreground">
+                A PR with the label <Mono>gespann</Mono> stays a draft, which GitHub cannot merge, until its current commit passes. To merge anyway, comment <Mono>/gespann approve</Mono>, click Ready for review, or remove the label. Turning the gate off releases every PR it holds.
+              </p>
+            </Step>
 
-        <Step
-          n={step + 5}
-          title="Target images"
-          state={p.target_images ? "done" : "todo"}
-          summary={p.target_images ? "On: a mockup or design in the PR or its issues is compared with the copy, and a PR that looks different fails." : "Off: images in the PR and its issues are not read."}
-          action={
-            <Button size="sm" variant={p.target_images ? "outline" : "default"} disabled={busy} onClick={() => post("/target-images", { on: !p.target_images })}>
-              {p.target_images ? "Turn off" : "Turn on"}
-            </Button>
-          }
-        >
-          <p className="mt-2 text-body text-muted-foreground">
-            The tester reads the images in the PR text and in linked GitHub, Linear and Jira issues, decides which ones show how the result should look, and checks the copy against them. A screenshot of a bug or of the author's own result does not count. Applies from the next run.
-          </p>
-        </Step>
+            <Step
+              n={step + 5}
+              title="Target images"
+              state={p.target_images ? "done" : "todo"}
+              summary={p.target_images ? "On: a mockup or design in the PR or its issues is compared with the copy, and a PR that looks different fails." : "Off: images in the PR and its issues are not read."}
+              action={
+                <Button size="sm" variant={p.target_images ? "outline" : "default"} disabled={busy} onClick={() => post("/target-images", { on: !p.target_images })}>
+                  {p.target_images ? "Turn off" : "Turn on"}
+                </Button>
+              }
+            >
+              <p className="mt-2 text-body text-muted-foreground">
+                The tester reads the images in the PR text and in linked GitHub, Linear and Jira issues, decides which ones show how the result should look, and checks the copy against them. A screenshot of a bug or of the author's own result does not count. Applies from the next run.
+              </p>
+            </Step>
+          </>
+        )}
       </Card>
 
       <AccessCard projectId={p.id} entries={p.access} own={p.own} focus={new URLSearchParams(location.search).get("access")} onChange={reload} />
@@ -405,7 +417,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
         </>
       ) : (
         <>
-          {setup !== "done" ? (
+          {local ? null : setup !== "done" ? (
             <Card className="mb-6 border-info/40">
               <div className="flex flex-wrap items-center gap-3 px-4 py-3">
                 <Wrench className="size-4 text-info" />
@@ -442,28 +454,30 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                 header={
                   <CardHeader
                     // Never broken over two lines: on a narrow phone the form wraps under the title instead.
-                    title={<span className="whitespace-nowrap">Pull requests</span>}
-                    description="Each pull request once, with all its runs. Select a row to open its latest run."
+                    title={<span className="whitespace-nowrap">{local ? "Branches" : "Pull requests"}</span>}
+                    description={local ? "Each branch your coding agent verified, with all its runs. Select a row to open its latest run." : "Each pull request once, with all its runs. Select a row to open its latest run."}
                     // Phones: every row carries a chevron, so the line would only push the list down.
                     descriptionClassName="hidden sm:block"
                     // Phones show the title alone, so it centres on the taller form beside it.
                     className="items-center sm:items-start"
                     action={
-                      <form
-                        className="flex items-center gap-2"
-                        onSubmit={async (e) => {
-                          e.preventDefault();
-                          setRefused(null);
-                          const r = await attempt(post("/runs", { pr: Number(pr) }));
-                          if (r.error !== undefined) setRefused({ pr, why: r.error });
-                          else if (r.value.runId) navigate(`/runs/${r.value.runId}`);
-                        }}
-                      >
-                        <Input value={pr} onChange={(e) => setPr(e.target.value.replace(/\D/g, ""))} placeholder="PR #" inputMode="numeric" aria-label="Pull request number" className="h-11 w-20 font-mono sm:h-9" disabled={setup !== "done"} />
-                        <Button size="sm" variant="outline" className="h-11 sm:h-8" disabled={busy || setup !== "done" || !pr}>
-                          <Play className="size-3.5" /> Test PR
-                        </Button>
-                      </form>
+                      !local && (
+                        <form
+                          className="flex items-center gap-2"
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            setRefused(null);
+                            const r = await attempt(post("/runs", { pr: Number(pr) }));
+                            if (r.error !== undefined) setRefused({ pr, why: r.error });
+                            else if (r.value.runId) navigate(`/runs/${r.value.runId}`);
+                          }}
+                        >
+                          <Input value={pr} onChange={(e) => setPr(e.target.value.replace(/\D/g, ""))} placeholder="PR #" inputMode="numeric" aria-label="Pull request number" className="h-11 w-20 font-mono sm:h-9" disabled={setup !== "done"} />
+                          <Button size="sm" variant="outline" className="h-11 sm:h-8" disabled={busy || setup !== "done" || !pr}>
+                            <Play className="size-3.5" /> Test PR
+                          </Button>
+                        </form>
+                      )
                     }
                   />
                 }

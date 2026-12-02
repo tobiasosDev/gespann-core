@@ -1,6 +1,6 @@
 import { ChevronLeft, ChevronRight, CircleDot, Database, ExternalLink, Flag, Image, ListChecks, Play, Plug, RotateCw, SquareTerminal } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
-import { ago, api, attempt, duration, type Check, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
+import { ago, api, attempt, changeLabel, duration, type Check, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
 import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/Live.tsx";
 import { type ProofShot, ProofShots, ProofStrip, sizeCell, thumbOf } from "../components/RunProof.tsx";
 import { navigate, useResource, useTick } from "../live.ts";
@@ -684,15 +684,17 @@ export function Run({ id }: { id: number }) {
       </div>
       <div className="mt-1 flex flex-wrap items-start gap-x-4 gap-y-3">
         <h1 className="max-w-[72ch] min-w-0 text-title font-semibold">
-          <Mono className="text-title font-normal text-muted-foreground">#{r.pr}</Mono> {r.title}
+          <Mono className="text-title font-normal text-muted-foreground">{changeLabel(r)}</Mono> {r.title}
         </h1>
         <span className="mt-0.5">
           <RunStatus run={r} />
         </span>
         <div className="ml-auto flex gap-2">
-          <LinkButton href={`https://github.com/${r.project.repo}/pull/${r.pr}`} target="_blank" rel="noreferrer" variant="outline" size="sm">
-            Pull request <ExternalLink className="size-3.5" />
-          </LinkButton>
+          {!r.project.source && (
+            <LinkButton href={`https://github.com/${r.project.repo}/pull/${r.pr}`} target="_blank" rel="noreferrer" variant="outline" size="sm">
+              Pull request <ExternalLink className="size-3.5" />
+            </LinkButton>
+          )}
           {!live && (
             <Button
               size="sm"

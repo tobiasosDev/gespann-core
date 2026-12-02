@@ -196,6 +196,17 @@ impl Ui {
             _ => bail!("/internal/projects/{project_id}/git-token answered no token"),
         }
     }
+    /// A lite project's repository as a git bundle of all its branches, made by the UI from the host's
+    /// checkout; the absolute path of the file under DATA_DIR. Three tries only: the UI answers 502 when
+    /// git fails there, and waiting does not fix a broken repository.
+    pub async fn bundle(&self, project_id: i64) -> Result<String> {
+        let path = format!("/internal/projects/{project_id}/bundle");
+        let v = self.call(true, &path, json!({}), Some(3)).await?;
+        match v.get("file").and_then(Value::as_str) {
+            Some(f) if f.starts_with('/') => Ok(f.to_string()),
+            _ => bail!("{path} answered no file: {v}"),
+        }
+    }
     pub async fn context(&self, run_id: i64) -> Result<Context> {
         let v = self.get(&format!("/internal/runs/{run_id}/context")).await?;
         Ok(serde_json::from_value(v)?)

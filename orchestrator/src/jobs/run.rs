@@ -14,7 +14,7 @@ use rusqlite::types::Value as Sql;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::repair::{keep_fixed, repair};
 use super::setup::{setup, Finished};
 use super::{cut, never, tail, Cx};
@@ -28,6 +28,14 @@ use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
+
+/// Checks out the base tip and merges the PR head onto it. On a failed merge the files in conflict
+/// follow, one per line, and the merge is undone.
+pub(crate) fn merge_script(repo: &str, tip: &str, head: &str) -> String {
+    format!(
+        "cd {repo} && git checkout --quiet --force --detach {tip} && git clean -fdq && {{ git -c user.name=gespann -c user.email=verify@gespann.app merge --quiet --no-edit {head} 2>&1 || {{ s=$?; git -c core.quotePath=false diff --name-only --diff-filter=U | sed 's/^/{UNMERGED}/'; git merge --abort >/dev/null 2>&1; exit $s; }}; }}"
+    )
+}
 
 #[derive(Debug)]
 struct MergeConflict(Vec<String>);
@@ -563,15 +571,25 @@ fn run_keys(fork: bool, stored: Vec<(String, String)>, open: impl Fn(&str) -> Re
 async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<(Context, String)> {
     let sb = cx.sb();
     let merge_fut = cx.jr.step("merge", || async move {
-        ensure_repo(cx, b, p).await?;
         // The PR is tested on its base branch as it is now. GitHub's base commit of a PR stays where it was
         // at the last push, so a rerun after newer merges would otherwise test the PR without them.
         let tracking = format!("refs/remotes/origin/{}", run.base_ref);
-        git(cx, b, p, &fetch_command(&b.repo, run, &tracking), 600).await?;
-        // The PR ref moved on since the run was queued (a newer push supersedes this run anyway): the run's own commit by its id.
-        let has_head = sb.exec(&b.id, &format!("cd {} && git cat-file -e {}", b.repo, q(&format!("{}^{{commit}}", run.head))), 30).await?;
-        if has_head.exit_code != Some(0) {
-            git(cx, b, p, &format!("-C {} fetch --quiet origin {}", b.repo, q(&run.head)), 600).await?;
+        if p.source.is_some() {
+            // The run's head is its branch's tip when it was queued: still in the bundle unless the branch
+            // was rewritten since, and then still in the checkout when an earlier run fetched it.
+            fetch_bundle(cx, b, p).await?;
+            let found = sb.exec(&b.id, &format!("git -C {} cat-file -e {}", b.repo, q(&format!("{}^{{commit}}", run.head))), 30).await?;
+            if found.exit_code != Some(0) {
+                bail!("commit {} is no longer in the repository: the branch was rewritten after the test was queued; verify the branch again", cut(&run.head, 12));
+            }
+        } else {
+            ensure_repo(cx, b, p).await?;
+            git(cx, b, p, &fetch_command(&b.repo, run, &tracking), 600).await?;
+            // The PR ref moved on since the run was queued (a newer push supersedes this run anyway): the run's own commit by its id.
+            let has_head = sb.exec(&b.id, &format!("cd {} && git cat-file -e {}", b.repo, q(&format!("{}^{{commit}}", run.head))), 30).await?;
+            if has_head.exit_code != Some(0) {
+                git(cx, b, p, &format!("-C {} fetch --quiet origin {}", b.repo, q(&run.head)), 600).await?;
+            }
         }
         let read = sb.exec(&b.id, &format!("cd {} && git rev-parse --verify --quiet {}", b.repo, q(&format!("{tracking}^{{commit}}"))), 30).await?;
         let tip = read.stdout.trim().to_string();
@@ -582,17 +600,7 @@ async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<
             cx.log(&format!("testing on {} at {}, newer than {} from GitHub", run.base_ref, &tip[..12], cut(&run.base, 12)));
             cx.ctx.db.update_run(run.id, &[("base", text(tip.clone()))])?;
         }
-        let merge = sb
-            .exec(
-                &b.id,
-                // On a failed merge the files in conflict follow, one per line, and the merge is undone.
-                &format!(
-                    "cd {} && git checkout --quiet --force --detach {} && git clean -fdq && {{ git -c user.name=gespann -c user.email=verify@gespann.app merge --quiet --no-edit {} 2>&1 || {{ s=$?; git -c core.quotePath=false diff --name-only --diff-filter=U | sed 's/^/{UNMERGED}/'; git merge --abort >/dev/null 2>&1; exit $s; }}; }}",
-                    b.repo, tip, run.head
-                ),
-                120,
-            )
-            .await?;
+        let merge = sb.exec(&b.id, &merge_script(&b.repo, &tip, &run.head), 120).await?;
         if merge.exit_code != Some(0) {
             let files: Vec<String> = merge.stdout.split('\n').filter_map(|l| l.strip_prefix(UNMERGED)).map(String::from).collect();
             if !files.is_empty() {
@@ -966,7 +974,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let progress_file = &progress_file;
     let tick = |_tail: String| read_tester(cx, b, run.id, progress_file).boxed();
     let agent = agent_for(cx, p).await?;
-    let command = agent_exec(b, &format!("{dir}/work/prompt.txt"), &format!("{dir}/work/last.txt"), &format!("{dir}/work/codex.jsonl"), &agent, "medium");
+    let command = agent_exec(b, &format!("{dir}/work/prompt.txt"), &format!("{dir}/work/last.txt"), &format!("{dir}/work/codex.jsonl"), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
     let tester_key = k("tester");
     // The tester's limit grows with the screen sizes: in a fork run its access-only sign-in has to outlast it.
     let tester = with_agent_for(cx.ctx, &cx.jr, &k("signin"), p.owner_id, cx.sb(), &b.id, &agent, (minutes * 60_000.0).ceil() as i64, &tester_key, || {

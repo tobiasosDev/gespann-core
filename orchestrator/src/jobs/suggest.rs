@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use serde_json::json;
 
-use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, git, js_code, long, stop_sandbox, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_exec, ensure_sandbox, fetch_branch, js_code, long, stop_sandbox, write_prompt, Sbx};
 use super::{cut, never, tail, Cx};
 use crate::codex::with_agent;
 use crate::db::{text, Project};
@@ -23,9 +23,8 @@ pub(super) async fn checkout_default(cx: &Cx<'_>, b: &Sbx, p: &Project, key: &st
     let sb = cx.sb();
     cx.jr
         .step(key, || async {
-            ensure_repo(cx, b, p).await?;
-            git(cx, b, p, &format!("-C {} fetch --quiet origin {}", b.repo, q(&p.default_branch)), 600).await?;
-            let co = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach FETCH_HEAD 2>&1 && rm -f {}", b.repo, q(out)), 120).await?;
+            let rev = fetch_branch(cx, b, p, &p.default_branch).await?;
+            let co = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {rev} 2>&1 && rm -f {}", b.repo, q(out)), 120).await?;
             if co.exit_code != Some(0) {
                 bail!("checkout of {} failed: {}", p.default_branch, tail(&co.stdout, 800));
             }
@@ -48,7 +47,7 @@ async fn run_suggest(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<()> {
     let agent = agent_for(cx, p).await?;
     let name = agent.provider.agent_name();
     cx.note("suggest.log.codex", &format!("{name} reads the repository and proposes checks")).await;
-    let command = agent_exec(b, &prompt_file, &format!("{}/suggest-last.txt", b.gespann), &format!("{}/suggest.jsonl", b.gespann), &agent, "medium");
+    let command = agent_exec(b, &prompt_file, &format!("{}/suggest-last.txt", b.gespann), &format!("{}/suggest.jsonl", b.gespann), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
     let r = with_agent(cx.ctx, &cx.jr, "suggest.signin", p.owner_id, cx.sb(), &b.id, &agent, || long(cx, b, "suggest.codex", &command, Duration::from_secs(20 * 60), &never)).await?;
     let text_of = match sb.read_file(&b.id, &out).await? {
         Some(t) => Some(t),

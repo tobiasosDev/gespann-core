@@ -168,7 +168,8 @@ export function Sidebar({ me, section, projects }: { me: Me; section: Section; p
           <div className="flex items-center gap-2.5 px-2 pt-2">
             {me.user.avatar ? <img src={me.user.avatar} alt="" className="size-5 rounded-full" /> : <span className="size-5 rounded-full bg-muted" />}
             <span className="min-w-0 flex-1 truncate font-mono text-small text-muted-foreground">{me.user.login}</span>
-            <button
+            {/* Lite has one local user and no sign-in, so there is nothing to sign out of. */}
+            {!me.lite && <button
               className="cursor-pointer rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
               title="Sign out"
               aria-label="Sign out"
@@ -178,7 +179,7 @@ export function Sidebar({ me, section, projects }: { me: Me; section: Section; p
               }}
             >
               <LogOut className="size-3.5" />
-            </button>
+            </button>}
           </div>
         )}
       </div>
@@ -271,7 +272,7 @@ function Rail({ me, section, projects }: { me: Me; section: Section; projects: P
         <a href="https://github.com/tobiasosDev/gespann-core" target="_blank" rel="noreferrer" className={railClass()} title="Docs" aria-label="Docs">
           <BookOpen className="size-4" />
         </a>
-        {me.user && (
+        {me.user && !me.lite && (
           <button
             className={cn(railClass(), "cursor-pointer")}
             title={`Sign out ${me.user.login}`}
