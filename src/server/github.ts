@@ -78,6 +78,16 @@ export interface LinkedIssue {
   url: string;
   /** Images in the description that need the tracker to resolve (Jira attachments); never sent on to the tester. */
   images?: ImageLink[];
+  /** Confluence pages the issue links (a Jira issue on Atlassian Cloud): often the spec it was written from. */
+  pages?: LinkedPage[];
+}
+
+/** A Confluence page an issue links, as plain text. */
+export interface LinkedPage {
+  title: string;
+  url: string;
+  /** The page as plain text, or why gespann could not read it. */
+  text: string;
 }
 
 const MAX_ISSUES = 5;

@@ -94,7 +94,8 @@ export async function prContext(gh: Github, p: Project, pr: number, trackers: Tr
 
 /** Title and description of each linked issue, for the tester. */
 export function issuesText(issues: LinkedIssue[]): string {
-  return `${issues.map((i) => `# ${i.ref}: ${i.title}\n\n${i.url}\n\n${i.body.trim() || "(no description)"}\n`).join("\n---\n\n")}`;
+  const pages = (i: LinkedIssue) => (i.pages ?? []).map((p) => `\n## Confluence page linked from ${i.ref}: ${p.title || "(untitled)"}\n\n${p.url}\n\n${p.text.trim() || "(empty page)"}\n`).join("");
+  return `${issues.map((i) => `# ${i.ref}: ${i.title}\n\n${i.url}\n\n${i.body.trim() || "(no description)"}\n${pages(i)}`).join("\n---\n\n")}`;
 }
 
 /** What reporting a run needs. */
