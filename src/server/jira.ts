@@ -2,7 +2,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
 import { BlockList, isIP, type LookupFunction } from "node:net";
 import { Readable } from "node:stream";
-import type { LinkedIssue, PullRequest } from "./github.ts";
+import type { LinkedIssue, LinkedPage, PullRequest } from "./github.ts";
 import type { ImageLink } from "./references.ts";
 import { CLOSING, ID, MAX_REFS } from "./linear.ts";
 
@@ -10,6 +10,7 @@ import { CLOSING, ID, MAX_REFS } from "./linear.ts";
  * Jira issues a PR resolves, read with the project owner's Jira credentials (Settings → Jira).
  * Works with Jira Cloud (`*.atlassian.net`, email + API token) and self-hosted Jira Server or
  * Data Center (a personal access token, or a username with password). REST API v2, which both serve.
+ * On Jira Cloud, the Confluence pages an issue links are read too, with the same account.
  */
 
 const MAX_ISSUES = 5;
@@ -205,18 +206,20 @@ async function capped(res: Response, site: string): Promise<string> {
 }
 
 /** Jira's own error text, or what a status means for a connection. */
-function failure(r: Answer<unknown>): JiraError {
-  const j = r.json as { errorMessages?: unknown; message?: unknown } | null;
-  const said = Array.isArray(j?.errorMessages) ? j.errorMessages.filter((m) => typeof m === "string").join("; ") : typeof j?.message === "string" ? j.message : "";
+function failure(r: Answer<unknown>, app = "Jira"): JiraError {
+  const j = r.json as { errorMessages?: unknown; message?: unknown; errors?: unknown } | null;
+  // Jira says `errorMessages`, Confluence's v2 API `errors: [{ title }]`.
+  const titles = Array.isArray(j?.errors) ? (j.errors as { title?: unknown }[]).map((e) => e?.title).filter((t) => typeof t === "string") : [];
+  const said = Array.isArray(j?.errorMessages) ? j.errorMessages.filter((m) => typeof m === "string").join("; ") : titles.length ? titles.join("; ") : typeof j?.message === "string" ? j.message : "";
   const meaning =
     r.status === 401
       ? "user or token wrong"
       : r.status === 403
         ? "access refused (for Jira Cloud: a CAPTCHA after failed sign-ins, or an API token without access)"
         : r.json === null
-          ? "the answer is not Jira's API (a sign-in page or a proxy in front of Jira?)"
+          ? `the answer is not ${app}'s API (a sign-in page or a proxy in front of ${app}?)`
           : "";
-  return new JiraError(`Jira ${r.status}: ${[said.slice(0, 300), meaning].filter(Boolean).join("; ") || "unexpected answer"}`);
+  return new JiraError(`${app} ${r.status}: ${[said.slice(0, 300), meaning].filter(Boolean).join("; ") || "unexpected answer"}`);
 }
 
 /** Checks the credentials and names the Jira they open; throws when Jira refuses them. */
@@ -288,6 +291,129 @@ export function jiraImages(a: JiraAccess, description: string, attachments: Atta
   return out;
 }
 
+const MAX_PAGES = 3;
+/** A spec page is a few thousand characters; the tester reads the start of a longer one. */
+const MAX_PAGE_CHARS = 8000;
+
+type PageRef = { id: string; kind: "pages" | "blogposts" };
+
+/** The Confluence page or blog post a URL on this Atlassian site opens, or null. Confluence Cloud lives under `/wiki` of the Jira site. */
+function pageRef(a: JiraAccess, raw: string): PageRef | null {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (!onJira(a, u)) return null;
+  const path = u.pathname.slice(new URL(a.url).pathname.replace(/\/+$/, "").length);
+  const page = /^\/wiki\/spaces\/[^/]+\/pages\/(?:edit-v2\/)?(\d+)(?:\/|$)/.exec(path);
+  if (page) return { id: page[1] as string, kind: "pages" };
+  const blog = /^\/wiki\/spaces\/[^/]+\/blog\/(?:\d{4}\/\d{2}\/\d{2}\/)?(\d+)(?:\/|$)/.exec(path);
+  if (blog) return { id: blog[1] as string, kind: "blogposts" };
+  const id = u.searchParams.get("pageId");
+  if (/^\/wiki\/pages\/viewpage\.action$/.test(path) && id && /^\d+$/.test(id)) return { id, kind: "pages" };
+  return null;
+}
+
+/** Confluence pages on this Atlassian site that a Jira description links (`[Spec|https://acme.atlassian.net/wiki/spaces/ENG/pages/123/Spec]`, or bare). */
+export function confluenceRefs(a: JiraAccess, text: string): PageRef[] {
+  const out: PageRef[] = [];
+  for (const m of text.matchAll(/https?:\/\/[^\s|[\]<>"'()]+/gi)) {
+    const ref = pageRef(a, m[0]);
+    if (ref && !out.some((x) => x.id === ref.id)) out.push(ref);
+  }
+  return out;
+}
+
+type RemoteLink = { application?: { type?: string }; object?: { url?: string } };
+
+/** Confluence pages linked to the issue in Jira itself ("Link Confluence page", or an issue created from a page). */
+async function remotePages(a: JiraAccess, key: string, net: JiraNet): Promise<PageRef[]> {
+  const r = await call<RemoteLink[]>(a, `/rest/api/2/issue/${encodeURIComponent(key)}/remotelink`, net).catch(() => null);
+  if (r?.status !== 200 || !Array.isArray(r.json)) return [];
+  return r.json.flatMap((l) => (l.application?.type === "com.atlassian.confluence" && l.object?.url ? (pageRef(a, l.object.url) ?? []) : []));
+}
+
+/** HTML's named characters a Confluence page uses: Latin-1 (`&aacute;`, U+00A0 to U+00FF, in order) and common punctuation. */
+const LATIN1 =
+  "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
+const ENTITIES: Record<string, string> = {
+  ...Object.fromEntries(LATIN1.split(" ").map((n, i) => [n, String.fromCharCode(0xa0 + i)])),
+  nbsp: " ",
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  ndash: "–",
+  mdash: "—",
+  hellip: "…",
+  lsquo: "‘",
+  rsquo: "’",
+  sbquo: "‚",
+  ldquo: "“",
+  rdquo: "”",
+  bdquo: "„",
+  bull: "•",
+  euro: "€",
+  trade: "™",
+  rarr: "→",
+  larr: "←",
+  harr: "↔",
+  check: "✓",
+};
+
+/** Confluence's storage format (XHTML with `ac:` macros) as plain text: headings, list items, table cells and code survive, markup goes. */
+export function storageText(xml: string): string {
+  const text = xml
+    // Code macros keep their text in CDATA, which may hold `<`.
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_, c: string) => `\n${c.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}\n`)
+    .replace(/<ri:attachment\b[^>]*\bri:filename="([^"]*)"[^>]*>/gi, "[image: $1]")
+    .replace(/<h([1-6])\b[^>]*>/gi, (_, n: string) => `\n${"#".repeat(Number(n))} `)
+    .replace(/<li\b[^>]*>/gi, "\n- ")
+    .replace(/<br\b[^>]*>/gi, "\n")
+    .replace(/<\/t[dh]>/gi, " | ")
+    .replace(/<\/(p|h[1-6]|tr|div|table|ul|ol|blockquote|pre)>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
+      if (e[0] !== "#") return ENTITIES[e] ?? m;
+      const code = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+    })
+    .replace(/[ \t\u00a0]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return text.length > MAX_PAGE_CHARS ? `${text.slice(0, MAX_PAGE_CHARS)}\n\n(cut here: the page goes on)` : text;
+}
+
+type Page = { title?: string; body?: { storage?: { value?: string } }; _links?: { webui?: string } };
+
+/** One Confluence page, read with the Jira credentials (Atlassian Cloud: one account for both). A page it cannot read says why. */
+async function confluencePage(a: JiraAccess, ref: PageRef, net: JiraNet): Promise<LinkedPage> {
+  const fallback = `${a.url}/wiki/pages/viewpage.action?pageId=${ref.id}`;
+  try {
+    const get = (kind: PageRef["kind"]) => call<Page>(a, `/wiki/api/v2/${kind}/${ref.id}?body-format=storage`, net);
+    const first = await get(ref.kind);
+    // A link by page id may be a blog post.
+    const r = first.status === 404 && ref.kind === "pages" ? await get("blogposts") : first;
+    if (r.status !== 200 || !r.json) throw failure(r.status === 404 ? first : r, "Confluence");
+    const webui = r.json._links?.webui;
+    return { title: r.json.title ?? "", url: webui?.startsWith("/") ? `${a.url}/wiki${webui}` : fallback, text: storageText(r.json.body?.storage?.value ?? "") };
+  } catch (err) {
+    return { title: "", url: fallback, text: `(gespann could not read this page: ${(err as Error).message.slice(0, 300)})` };
+  }
+}
+
+/** The Confluence pages an issue links, from its description first, then from Jira's links. */
+async function issuePages(a: JiraAccess, key: string, description: string, net: JiraNet): Promise<LinkedPage[]> {
+  // Confluence Cloud shares the Jira Cloud site and account; a self-hosted Confluence has its own address and credentials.
+  if (!new URL(a.url).hostname.toLowerCase().endsWith(".atlassian.net")) return [];
+  const refs = confluenceRefs(a, description);
+  for (const r of await remotePages(a, key, net)) if (!refs.some((x) => x.id === r.id)) refs.push(r);
+  return Promise.all(refs.slice(0, MAX_PAGES).map((r) => confluencePage(a, r, net)));
+}
+
 /**
  * The Jira issues a PR resolves, in the order it names them. Keys Jira does not know (or does not
  * show these credentials) are left out. Throws when Jira does not answer or refuses the credentials,
@@ -307,5 +433,12 @@ export async function jiraIssues(a: JiraAccess, pull: Pick<PullRequest, "title" 
     const images = jiraImages(a, body, Array.isArray(fields?.attachment) ? fields.attachment : [], key);
     found.set(key, { ref: key, title: fields?.summary ?? "", body, url: `${a.url}/browse/${key}`, ...(images.length ? { images } : {}) });
   }
-  return [...found.values()].slice(0, MAX_ISSUES);
+  const issues = [...found.values()].slice(0, MAX_ISSUES);
+  await Promise.all(
+    issues.map(async (i) => {
+      const pages = await issuePages(a, i.ref, i.body, net);
+      if (pages.length) i.pages = pages;
+    }),
+  );
+  return issues;
 }

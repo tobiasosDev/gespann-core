@@ -780,7 +780,7 @@ function JiraSection({ jira, reload }: { jira: Settings["jira"]; reload: () => P
   return (
     <SettingsPane
       title="Jira"
-      lead="When a pull request names a Jira issue (ENG-123 in the branch or title, or Fixes ENG-123 in the description), the tester reads the issue and checks that the PR does what it asks, as for GitHub issues. Jira Cloud and self-hosted Jira (Server or Data Center) both work. Used for all your projects. The goal of each issue appears in the PR comment, which is public on a public repository."
+      lead="When a pull request names a Jira issue (ENG-123 in the branch or title, or Fixes ENG-123 in the description), the tester reads the issue and checks that the PR does what it asks, as for GitHub issues. Jira Cloud and self-hosted Jira (Server or Data Center) both work. On Jira Cloud, a Confluence page the issue links counts too: the tester reads it as the issue's spec. Used for all your projects. The goal of each issue appears in the PR comment, which is public on a public repository."
     >
       <Block title="Site">
         {s ? (
@@ -819,7 +819,7 @@ function JiraSection({ jira, reload }: { jira: Settings["jira"]; reload: () => P
               )}
             </div>
             <span className="text-small text-muted-foreground">
-              Jira Cloud: your account's email and an API token. Jira Server or Data Center: a personal access token (Profile → Personal Access Tokens) with the username left empty, or a username and password. Read access is enough; gespann keeps the token encrypted and only reads the issues a PR names. Your Jira must be reachable from the internet over https, or run gespann yourself inside your network.
+              Jira Cloud: your account's email and an API token. Jira Server or Data Center: a personal access token (Profile → Personal Access Tokens) with the username left empty, or a username and password. Read access is enough; gespann keeps the token encrypted and only reads the issues a PR names and the Confluence pages they link. Your Jira must be reachable from the internet over https, or run gespann yourself inside your network.
             </span>
           </form>
         )}

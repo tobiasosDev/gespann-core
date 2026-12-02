@@ -8,7 +8,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github, LinkedIssue, PullRequest } from "../src/server/github.ts";
 import { type JiraAccess, jiraBaseUrl, jiraIssues, jiraRefs, jiraSite, type Lookup } from "../src/server/jira.ts";
-import { prContext } from "../src/server/jobs.ts";
+import { issuesText, prContext } from "../src/server/jobs.ts";
 import { renderComment } from "../src/server/comment.ts";
 import { open as openKey } from "../src/server/openrouter.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
@@ -37,16 +37,26 @@ function pull(over: Partial<PullRequest> = {}): PullRequest {
 
 type Known = Record<string, { summary: string; description?: unknown }>;
 
-/** A fake Jira at `base`: REST v2 issues, myself and serverInfo; records each request. */
-function fakeJira(base: string, known: Known, deployment: "Cloud" | "Server" = "Cloud") {
+type Wiki = { links?: Record<string, { application?: { type?: string }; object?: { url?: string } }[]>; pages?: Record<string, { title: string; storage: string; blog?: boolean }> };
+
+/** A fake Jira at `base`: REST v2 issues, remote links, myself and serverInfo, and Confluence Cloud's v2 pages under /wiki; records each request. */
+function fakeJira(base: string, known: Known, deployment: "Cloud" | "Server" = "Cloud", wiki: Wiki = {}) {
   const calls: { url: string; auth: string | null; redirect: RequestRedirect | undefined }[] = [];
   let fail: { status: number; body: string } | null = null;
   const fetchImpl = (async (url: string, init: RequestInit) => {
     calls.push({ url, auth: new Headers(init.headers).get("authorization"), redirect: init.redirect });
     const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
     if (fail) return new Response(fail.body, { status: fail.status });
-    assert.ok(url.startsWith(`${base}/rest/api/2/`), url);
+    assert.ok(url.startsWith(`${base}/rest/api/2/`) || url.startsWith(`${base}/wiki/api/v2/`), url);
     const path = url.slice(base.length);
+    const link = /^\/rest\/api\/2\/issue\/([^/?]+)\/remotelink$/.exec(path);
+    if (link) return json(wiki.links?.[decodeURIComponent(link[1] ?? "")] ?? []);
+    const wp = /^\/wiki\/api\/v2\/(pages|blogposts)\/(\d+)\?body-format=storage$/.exec(path);
+    if (wp) {
+      const page = wiki.pages?.[wp[2] ?? ""];
+      if (!page || !!page.blog !== (wp[1] === "blogposts")) return json({ errors: [{ status: 404, title: "Not Found" }] }, 404);
+      return json({ id: wp[2], title: page.title, body: { storage: { value: page.storage, representation: "storage" } }, _links: { webui: `/spaces/ENG/pages/${wp[2]}/${encodeURIComponent(page.title)}` } });
+    }
     if (path === "/rest/api/2/myself") return json({ displayName: "Tobi", name: "tobi" });
     if (path === "/rest/api/2/serverInfo") return json({ serverTitle: "Acme Jira", deploymentType: deployment });
     const m = /^\/rest\/api\/2\/issue\/([^?]+)\?fields=summary,description,attachment$/.exec(path);
@@ -93,10 +103,10 @@ test("Jira Cloud issues: email and API token as Basic auth, unknown keys left ou
     { ref: "ENG-12", title: "Export orders", body: "Admins export all orders as *CSV*.", url: "https://acme.atlassian.net/browse/ENG-12" },
     { ref: "ENG-3", title: "Paging", body: "", url: "https://acme.atlassian.net/browse/ENG-3" },
   ]);
-  assert.deepEqual(
-    j.calls.map((c) => c.url),
-    ["ENG-12", "UTF-8", "ENG-3"].map((k) => `https://acme.atlassian.net/rest/api/2/issue/${k}?fields=summary,description,attachment`),
-  );
+  assert.deepEqual(j.calls.map((c) => c.url), [
+    ...["ENG-12", "UTF-8", "ENG-3"].map((k) => `https://acme.atlassian.net/rest/api/2/issue/${k}?fields=summary,description,attachment`),
+    ...["ENG-12", "ENG-3"].map((k) => `https://acme.atlassian.net/rest/api/2/issue/${k}/remotelink`),
+  ]);
   assert.equal(j.calls[0]?.auth, `Basic ${Buffer.from("tobi@acme.com:ATATT3xFfGF0abc").toString("base64")}`);
   assert.ok(j.calls.every((c) => c.redirect === "manual"));
 
@@ -110,6 +120,48 @@ test("Jira Cloud issues: email and API token as Basic auth, unknown keys left ou
   await assert.rejects(jiraIssues(CLOUD, pull(), { fetchImpl: j.fetchImpl, lookup: PUBLIC }), /not Jira's API/);
   j.failWith(302, "");
   await assert.rejects(jiraIssues(CLOUD, pull(), { fetchImpl: j.fetchImpl, lookup: PUBLIC }), /redirects/);
+});
+
+test("Confluence: pages a Jira Cloud issue links, in its description or as a Jira link, reach the tester as text", async () => {
+  const spec = `<h2>Goal</h2><p>Admins export <strong>all</strong> orders &amp; refunds, &Uuml;bersicht&nbsp;&ndash; caf&eacute; &#252;&#x2713;.</p><ul><li>CSV, UTF-8</li><li>Max 10&nbsp;000 rows</li></ul><table><tr><th>Field</th><th>Format</th></tr><tr><td>date</td><td>ISO</td></tr></table><ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[a < b]]></ac:plain-text-body></ac:structured-macro><ac:image><ri:attachment ri:filename="mock.png" /></ac:image>`;
+  const j = fakeJira(
+    CLOUD.url,
+    {
+      "ENG-12": {
+        summary: "Export orders",
+        description: "Built from [the spec|https://acme.atlassian.net/wiki/spaces/ENG/pages/111/Export+spec]. Old: https://acme.atlassian.net/wiki/spaces/ENG/pages/111. Elsewhere: https://other.atlassian.net/wiki/spaces/X/pages/9/Y",
+      },
+    },
+    "Cloud",
+    {
+      links: {
+        "ENG-12": [
+          { application: { type: "com.atlassian.confluence" }, object: { url: "https://acme.atlassian.net/wiki/pages/viewpage.action?pageId=222" } },
+          { application: { type: "com.atlassian.confluence" }, object: { url: "https://acme.atlassian.net/wiki/pages/viewpage.action?pageId=333" } },
+          { object: { url: "https://acme.atlassian.net/wiki/spaces/ENG/pages/444/Web" } },
+        ],
+      },
+      pages: { "111": { title: "Export spec", storage: spec }, "222": { title: "Release note", storage: "<p>Ships Monday.</p>", blog: true } },
+    },
+  );
+  const [issue] = await jiraIssues(CLOUD, pull(), { fetchImpl: j.fetchImpl, lookup: PUBLIC });
+  assert.deepEqual(issue?.pages?.map((p) => [p.title, p.url]), [
+    ["Export spec", "https://acme.atlassian.net/wiki/spaces/ENG/pages/111/Export%20spec"],
+    ["Release note", "https://acme.atlassian.net/wiki/spaces/ENG/pages/222/Release%20note"],
+    ["", "https://acme.atlassian.net/wiki/pages/viewpage.action?pageId=333"],
+  ]);
+  assert.equal(issue?.pages?.[0]?.text, "## Goal\nAdmins export all orders & refunds, Übersicht – café ü✓.\n\n- CSV, UTF-8\n- Max 10 000 rows\nField | Format |\ndate | ISO |\n\na < b\n[image: mock.png]");
+  assert.match(issue?.pages?.[2]?.text ?? "", /could not read this page: Confluence 404: Not Found/);
+  assert.ok(!j.calls.some((c) => c.url.includes("other.atlassian.net") || c.url.includes("/444")), "only Confluence pages of this site, and only Confluence links");
+  assert.ok(j.calls.filter((c) => c.url.includes("/wiki/")).every((c) => c.auth === `Basic ${Buffer.from("tobi@acme.com:ATATT3xFfGF0abc").toString("base64")}`));
+
+  const md = issuesText([{ ref: "ENG-12", title: "Export orders", body: "x", url: "https://acme.atlassian.net/browse/ENG-12", pages: issue?.pages ?? [] }]);
+  assert.match(md, /## Confluence page linked from ENG-12: Export spec\n\nhttps:\/\/acme\.atlassian\.net\/wiki\/spaces\/ENG\/pages\/111\/Export%20spec\n\n## Goal/);
+
+  // A self-hosted Jira: its Confluence has its own address and credentials, so nothing is read.
+  const dc = fakeJira(DC.url, { "ENG-12": { summary: "x", description: "https://jira.acme.com/jira/wiki/spaces/ENG/pages/111" } }, "Server");
+  assert.equal((await jiraIssues(DC, pull(), { fetchImpl: dc.fetchImpl, lookup: PUBLIC }))[0]?.pages, undefined);
+  assert.equal(dc.calls.length, 1);
 });
 
 test("self-hosted Jira Data Center: a personal access token as Bearer, the context path in every URL", async () => {
