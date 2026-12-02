@@ -21,6 +21,10 @@ trigger:
   paths: ["app/**", "lib/**", "db/migrations/**"]
   ignore: ["**/*.test.ts", "**/e2e/**"]
 
+uses:                   # building blocks from gespann's catalog (docs/kits.md)
+  - postgres: { version: 16 }
+  - mail
+
 setup:
   - name: install
     run: npm ci
@@ -75,6 +79,7 @@ gespann is the last stage of a PR's checks. Before it takes a sandbox, a run wai
 
 Then a run executes the recipe in this order. Steps marked *always* run even when an earlier one failed.
 
+0. `uses`: the building blocks start, each waits until it answers and sets its variables ([kits.md](kits.md))
 1. `setup`, in order
 2. `services` start; each waits for its `ready` command
 3. `flags`
@@ -84,7 +89,7 @@ Then a run executes the recipe in this order. Steps marked *always* run even whe
 7. the run waits for the `alongside` checks
 8. `verdict.json` is validated. When the PR resolves GitHub issues (`Fixes #12`, or linked in the PR sidebar) or, with Linear or Jira connected in Settings, Linear or Jira issues (`ENG-123` in the branch or title, `Fixes ENG-123` in the description, or for Linear the PR attached in Linear), the server writes their title and description to `$GESPANN_WORK/issues.md` (for a Jira Cloud issue also the text of up to 3 Confluence pages it links, in its description or as a Jira link, read with the Jira credentials) and their refs to `issues.json`; the tester then judges each issue's goal (`goals` in `verdict.json`: met, missed or blocked), and a missed goal fails the run
    Images in the PR text and in those issues' descriptions (PNG, JPEG, GIF or WebP, at most 8 per run, 5 MB each) are saved to `$GESPANN_WORK/references/` and listed in `references.json`. GitHub's come from its rendered text, so uploads to a private repository are readable; a Linear upload in a Linear issue is read with the Linear key and a Jira attachment of a Jira issue with the Jira credentials (never an image from the PR text or after a redirect to another host); any other image only anonymously, over https from a public address. On a public repository, images of Linear and Jira issues reach the tester but are not kept with the run, so the PR comment cannot expose them. The tester decides for each image whether it shows the intended result and judges it in `references` (`target`, `why`, and for a target `result`: met, missed or blocked, with the screenshot it compared in `proof`); a missed target fails the run like a missed goal. *Target images* on the project page (on by default) turns this off: then no image is read and the tester gets none.
-9. *always:* `env.down`, the services stop, `cleanup` in order
+9. *always:* `env.down`, the services stop, the building blocks' containers are removed, `cleanup` in order
 
 ## When the copy lacks something
 
@@ -134,6 +139,7 @@ Every command runs with `sh -c` in the repo root. These variables are set:
 | `trigger.branches` | | PR base branches; empty means any. *Target branches* on the project's setup page takes its place once set. |
 | `trigger.label` | | a PR with this label always runs (still only into `branches`) |
 | `timeout` | | minutes, default 25 |
+| `uses[]` | | building blocks from gespann's catalog: `postgres`, `redis`, `mail`, `oauth`, each a name or a name with its options (`- postgres: { version: 15 }`). See [kits.md](kits.md). |
 | `setup[]` | | `{name, run}` |
 | `services[]` | | `{name, run, ready?, readyTimeout?}`: background processes for the whole run. `ready` is polled every second until it exits 0 (default 60 s). |
 | `flags` | | `{run, admin?, switch?}`: `run` prints the flag state the tester judges against; `admin` is the page where it switches a flag; `switch` is a command that switches one flag on the running copy, with `GESPANN_FLAG` (the key) and `GESPANN_FLAG_STATE` (`on` or `off`), and exits 0 once the copy runs in that state. See [Feature flags](#feature-flags). |

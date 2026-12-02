@@ -7,7 +7,8 @@ import { matchesAny } from "../glob.ts";
 import { FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
 import { judge, mergeSettled, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
-import type { Access, Recipe, Step } from "./recipe.ts";
+import { KITS_FILE, type KitUse } from "./kits.ts";
+import type { Access, Recipe, Service, Step } from "./recipe.ts";
 import { PLACEHOLDER, type ProxyConfig, readStats } from "./proxy.ts";
 import { cutSizes, MIRROR_LAYOUT } from "./sizes.ts";
 import type { Viewport } from "./viewports.ts";
@@ -457,6 +458,39 @@ async function mirrorUp(ctx: RunContext, state: State, url: string, viewports: V
   return undefined;
 }
 
+const kitService = (kit: string) => `kit ${kit}`;
+
+function kitSheet(uses: KitUse[], vars: NodeJS.ProcessEnv): string {
+  return `${uses.map((u) => `- ${u.kit} (${u.about}): ${expand(u.note, vars)}`).join("\n")}\n`;
+}
+
+/**
+ * Starts one background service and waits for its `ready` check. Returns why it did not come up, or
+ * nothing. A check that never passed leaves its last output in the log.
+ */
+async function startService(ctx: RunContext, state: State, s: Service): Promise<string | undefined> {
+  const pid = background(ctx, s.name, s.run);
+  state.services.push({ name: s.name, pid });
+  save(ctx, state);
+  if (!s.ready) return undefined;
+  const until = Date.now() + s.readyTimeout * 1000;
+  let last = "";
+  while (Date.now() < until) {
+    // At most 30 s and never past the service's wait; a check that ignores SIGTERM ends by SIGKILL, one that starts something does not hold the loop.
+    const check = await runCaptured("bash", ["-c", s.ready], { cwd: ctx.root, env: env(ctx), timeout: Math.max(100, Math.min(30_000, until - Date.now())), max: 4096 });
+    // A check the timeout ended counts as not ready, even one that traps SIGTERM and exits 0.
+    if (!check.error && check.status === 0) {
+      log(ctx, `✓ ${s.name} ready`);
+      return undefined;
+    }
+    last = `${check.stdout ?? ""}${check.stderr ?? ""}`.trim();
+    if (!alive(pid)) break;
+    await sleep(1000);
+  }
+  if (last) appendFileSync(logFile(ctx), `${scrub(last)}\n`);
+  return alive(pid) ? `service "${s.name}" was not ready within ${s.readyTimeout} s` : `service "${s.name}" stopped before it was ready (log ${join(ctx.work, `${s.name.replace(/[^A-Za-z0-9._-]+/g, "-")}.log`)})`;
+}
+
 /**
  * Brings the copy up. `fork`: the PR comes from a fork, so no recipe command gets a key, whether from
  * `keysFile` (still deleted at once) or from the environment.
@@ -490,28 +524,18 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   const proxyError = await proxiesUp(ctx, r, state, keys, modes);
   if (proxyError) return fail(proxyError);
 
+  for (const u of r.uses) {
+    const error = await startService(ctx, state, { name: kitService(u.kit), run: u.run, ready: u.ready, readyTimeout: u.readyTimeout });
+    if (error) return fail(error.replace(/^service/, "building block"));
+    if (u.once && !(await runStep(ctx, { name: `${kitService(u.kit)} seed`, run: u.once }, left())).ok) return fail(`the seed of building block "${u.kit}" failed`);
+  }
+  if (r.uses.length) writeFileSync(join(ctx.work, KITS_FILE), kitSheet(r.uses, env(ctx)));
+
   for (const s of r.setup) if (!(await runStep(ctx, s, left())).ok) return fail(`setup step "${s.name}" failed`);
 
   for (const s of r.services) {
-    const pid = background(ctx, s.name, s.run);
-    state.services.push({ name: s.name, pid });
-    save(ctx, state);
-    if (!s.ready) continue;
-    const until = Date.now() + s.readyTimeout * 1000;
-    let ready = false;
-    while (Date.now() < until) {
-      // At most 30 s and never past the service's wait; a check that ignores SIGTERM ends by SIGKILL, one that starts something does not hold the loop.
-      const check = await runCaptured("bash", ["-c", s.ready], { cwd: ctx.root, env: env(ctx), timeout: Math.max(100, Math.min(30_000, until - Date.now())), max: 4096 });
-      // A check the timeout ended counts as not ready, even one that traps SIGTERM and exits 0.
-      if (!check.error && check.status === 0) {
-        ready = true;
-        break;
-      }
-      if (!alive(pid)) break;
-      await sleep(1000);
-    }
-    if (!ready) return fail(`service "${s.name}" was not ready within ${s.readyTimeout} s`);
-    log(ctx, `✓ ${s.name} ready`);
+    const error = await startService(ctx, state, s);
+    if (error) return fail(error);
   }
 
   if (r.flags) {
@@ -596,6 +620,8 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   for (const a of s.alongside) if (alive(a.pid)) killGroup(a.pid);
   if (s.upDone && !(await runStep(ctx, { name: "environment down", run: r.env.down }, 10 * 60_000)).ok) errors.push("env.down failed");
   for (const svc of s.services) killGroup(svc.pid);
+  // `docker rm` whether or not the block came up: a container must never outlive its run.
+  for (const u of r.uses) if ((await runCaptured("bash", ["-c", u.stop], { cwd: ctx.root, env: env(ctx), timeout: 60_000 })).status !== 0) errors.push(`building block "${u.kit}" was not removed`);
   for (const c of r.cleanup) if (!(await runStep(ctx, c, 10 * 60_000)).ok) errors.push(`cleanup "${c.name}" failed`);
   if (!errors.length) save(ctx, { ...load(ctx), tornDown: true });
   return errors;

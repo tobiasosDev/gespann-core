@@ -2,6 +2,7 @@ import { Check, Circle, ExternalLink, Loader2, Play, Sparkles, Wrench, X } from 
 import { useState, type ReactNode } from "react";
 import { ago, api, attempt, type ProjectDetail } from "../api.ts";
 import { AccessCard } from "../components/Access.tsx";
+import { KitsCard } from "../components/Kits.tsx";
 import { PrRuns, RunsPanel } from "../components/PrRuns.tsx";
 import { ScreenSizes } from "../components/ScreenSizes.tsx";
 import { ShotList } from "../components/Shots.tsx";
@@ -393,6 +394,8 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           </>
         )}
       </Card>
+
+      {p.platform === "linux" && <KitsCard projectId={p.id} kits={p.kits} own={p.own} onChange={reload} />}
 
       <AccessCard projectId={p.id} entries={p.access} own={p.own} focus={new URLSearchParams(location.search).get("access")} onChange={reload} />
 

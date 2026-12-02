@@ -9,6 +9,7 @@ import { html } from "hono/html";
 import { triggered } from "../verify/plan.ts";
 import { parseProgress } from "../verify/progress.ts";
 import { DEFAULT_CHECKS } from "../verify/prompt.ts";
+import { catalog, KITS } from "../verify/kits.ts";
 import { ACCESS_NAME_RE, parseRecipe, type Access, type Trigger } from "../verify/recipe.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches } from "./branches.ts";
@@ -652,6 +653,20 @@ export function createApp(d: AppDeps): Hono<Env> {
     ];
   };
 
+  /**
+   * The building block catalog (docs/kits.md), what the team chose for each and what the recipe uses now.
+   * `chosen` leaves out blocks the setup decides on.
+   */
+  const kitsOf = (p: Project) => {
+    let used: { kit: string; options: Record<string, string>; provides: string[] }[] = [];
+    try {
+      used = p.recipe ? parseRecipe(p.recipe).uses.map((u) => ({ kit: u.kit, options: u.options, provides: u.provides })) : [];
+    } catch {
+      // an unreadable recipe uses none
+    }
+    return { catalog: catalog(), chosen: kitChoices(p.kits), used };
+  };
+
   app.get("/api/projects/:id", (c) => {
     const p = project(c);
     const { codex_login: _unused, codex: _old, ...rest } = p;
@@ -679,6 +694,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       recipe_branches: recipeTrigger(p.recipe)?.branches ?? [],
       proof: existsSync(join(config.dataDir, "projects", String(p.id), "setup-proof.png")),
       access: accessOf(p),
+      kits: kitsOf(p),
       // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
       runs: db.runs(p.id).map((r) => ({ ...r, waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") })),
       closed: db.closedPrs(p.id),
@@ -804,6 +820,21 @@ export function createApp(d: AppDeps): Hono<Env> {
     const { active } = await c.req.json<{ active: boolean }>();
     if (active && p.setup !== "ready") throw new HttpError(409, "prepare the environment first");
     db.updateProject(p.id, { active: active ? 1 : 0 });
+    return c.json({ ok: true });
+  });
+
+  // A building block for the next setup: use it, set it up the project's own way, or let the setup decide.
+  app.post("/api/projects/:id/kits", async (c) => {
+    const p = project(c);
+    if (p.owner_id !== me(c).id) throw new HttpError(403, "only the project's owner can choose building blocks");
+    const { kit, choice } = await c.req.json<{ kit: string; choice: string }>();
+    if (typeof kit !== "string" || !KITS[kit]) throw new HttpError(400, `kit: one of ${Object.keys(KITS).join(", ")}`);
+    if (choice !== "use" && choice !== "own" && choice !== "auto") throw new HttpError(400, "choice: use, own or auto");
+    // Read again after the body: a second choice saved meanwhile must not be lost.
+    const chosen = kitChoices(db.project(p.id)?.kits);
+    if (choice === "auto") delete chosen[kit];
+    else chosen[kit] = choice;
+    db.updateProject(p.id, { kits: Object.keys(chosen).length ? JSON.stringify(chosen) : "" });
     return c.json({ ok: true });
   });
 
@@ -1344,4 +1375,14 @@ async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: str
     }
   }
   await queueRun(d, p, pr).catch((err: Error) => logError("test", err));
+}
+
+/** The team's choices of building blocks, from the project's `kits` column; anything unreadable counts as none. */
+export function kitChoices(raw: string | null | undefined): Record<string, "use" | "own"> {
+  try {
+    const o = JSON.parse(raw || "{}") as Record<string, unknown>;
+    return Object.fromEntries(Object.entries(o).filter(([k, v]) => KITS[k] && (v === "use" || v === "own"))) as Record<string, "use" | "own">;
+  } catch {
+    return {};
+  }
 }

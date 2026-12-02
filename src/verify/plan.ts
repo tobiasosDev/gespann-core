@@ -16,7 +16,7 @@ export function triggered(t: Trigger, pr: PullRequest): { run: boolean; reason: 
 }
 
 export interface Phase {
-  phase: "setup" | "service" | "flags" | "up" | "alongside" | "tester" | "wait" | "verdict" | "down" | "stop" | "cleanup";
+  phase: "kit" | "setup" | "service" | "flags" | "up" | "alongside" | "tester" | "wait" | "verdict" | "down" | "stop" | "cleanup";
   name: string;
   run?: string;
   /** Runs even when an earlier phase failed. */
@@ -26,6 +26,7 @@ export interface Phase {
 /** The order a run follows. The runner executes exactly this list; `gespann recipe` prints it. */
 export function plan(r: Recipe): Phase[] {
   const out: Phase[] = [];
+  for (const u of r.uses) out.push({ phase: "kit", name: `${u.kit} (${u.about}): ${u.provides.join(", ")}` });
   for (const s of r.setup) out.push({ phase: "setup", name: s.name, run: s.run });
   for (const s of r.services) out.push({ phase: "service", name: s.name, run: s.run });
   if (r.flags) out.push({ phase: "flags", name: "feature flags", run: r.flags.run });
@@ -36,6 +37,7 @@ export function plan(r: Recipe): Phase[] {
   out.push({ phase: "verdict", name: "validate verdict.json" });
   out.push({ phase: "down", name: "environment down", run: r.env.down, always: true });
   for (const s of r.services) out.push({ phase: "stop", name: s.name, always: true });
+  for (const u of r.uses) out.push({ phase: "stop", name: `kit ${u.kit}`, always: true });
   for (const s of r.cleanup) out.push({ phase: "cleanup", name: s.name, run: s.run, always: true });
   return out;
 }

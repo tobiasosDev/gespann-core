@@ -263,6 +263,25 @@ export interface AccessEntry {
   proxy?: { live: "miss" | "never"; budget: number };
 }
 
+/** One building block of gespann's catalog (docs/kits.md). */
+export interface KitInfo {
+  name: string;
+  about: string;
+  /** `service`: the real software (a database); `fake`: a stand-in for an outside provider. */
+  kind: "service" | "fake";
+  /** The variables it sets, with its default options. */
+  provides: string[];
+  options: { name: string; about: string; default?: string }[];
+}
+
+/** The catalog, the team's choice per block (absent: the setup decides) and the blocks the recipe uses now. */
+export interface Kits {
+  catalog: KitInfo[];
+  chosen: Record<string, "use" | "own">;
+  /** With the variables each sets under the recipe's options. */
+  used: { kit: string; options: Record<string, string>; provides: string[] }[];
+}
+
 /** How a run used one outside service: the real one with the project's key, or the fake. */
 /** A record gespann's repair wrote straight into the copy for this run (docs/recipe.md). */
 export interface DataState {
@@ -318,6 +337,8 @@ export interface ProjectDetail extends ProjectRow {
   proof: boolean;
   /** Outside services the copy fakes, and the keys stored for them. */
   access: AccessEntry[];
+  /** Building blocks: the catalog, the team's choices and what the recipe uses. */
+  kits: Kits;
   runs: RunRow[];
   /** PRs with runs that are merged or closed. */
   closed: { pr: number; merged: boolean }[];

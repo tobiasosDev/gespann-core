@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { parse } from "yaml";
+import { useKit, type KitUse } from "./kits.ts";
 import { PRESETS, type ProxySpec } from "./proxy.ts";
 
 /**
@@ -18,6 +19,8 @@ export interface Recipe {
   trigger: Trigger;
   /** Minutes for the whole run, setup to verdict. */
   timeout: number;
+  /** Building blocks from gespann's catalog (src/verify/kits.ts): started first, before `setup`, removed at the end. */
+  uses: KitUse[];
   /** Runs in order before anything else: install, build images, fetch fixtures. */
   setup: Step[];
   /** Background processes for the whole run (fakes, replay proxy). Stopped at the end. */
@@ -289,6 +292,45 @@ function proxySpec(a: Reader, problems: string[]): ProxySpec | undefined {
   };
 }
 
+/**
+ * `uses`: a list of building block names, or single-key mappings with the block's options:
+ * `- postgres` or `- postgres: { version: 16, seed: db/seed.sql }`.
+ */
+function kitUses(v: unknown, problems: string[]): KitUse[] {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) {
+    problems.push("uses: must be a list of building blocks");
+    return [];
+  }
+  const out: KitUse[] = [];
+  v.forEach((x, i) => {
+    const at = `uses[${i}]`;
+    let name: string;
+    let options: Record<string, unknown> = {};
+    if (typeof x === "string" && x.trim()) name = x.trim();
+    else if (isObj(x) && Object.keys(x).length === 1) {
+      name = Object.keys(x)[0] as string;
+      const o = x[name];
+      if (o !== null && !isObj(o)) {
+        problems.push(`${at}.${name}: options must be a mapping`);
+        return;
+      }
+      options = o ?? {};
+    } else {
+      problems.push(`${at}: a building block's name, or one name with its options`);
+      return;
+    }
+    if (out.some((u) => u.kit === name)) {
+      problems.push(`${at}: ${name} is used twice`);
+      return;
+    }
+    const u = useKit(name, options, `${at}.${name}`);
+    if (Array.isArray(u)) problems.push(...u);
+    else out.push(u);
+  });
+  return out;
+}
+
 export function parseRecipe(text: string): Recipe {
   const problems: string[] = [];
   let raw: unknown;
@@ -298,7 +340,7 @@ export function parseRecipe(text: string): Recipe {
     throw new RecipeError([`not valid YAML: ${(err as Error).message}`]);
   }
   if (!isObj(raw)) throw new RecipeError(["the recipe must be a mapping"]);
-  const top = new Reader(raw, "", problems).fields(["version", "trigger", "timeout", "mode", "setup", "services", "flags", "env", "replay", "alongside", "login", "seeds", "prompt", "access", "cleanup"]);
+  const top = new Reader(raw, "", problems).fields(["version", "trigger", "timeout", "mode", "uses", "setup", "services", "flags", "env", "replay", "alongside", "login", "seeds", "prompt", "access", "cleanup"]);
 
   if (raw.version !== 1) problems.push("version: must be 1");
   // `mode` is read no more: whether a FAIL blocks the merge is the project's merge gate, switched on
@@ -327,6 +369,7 @@ export function parseRecipe(text: string): Recipe {
   });
 
   const seeds = top.list("seeds").map((s) => ({ ...step(s, ["about"]), about: s.str("about", true) }));
+  const uses = kitUses(top.value("uses"), problems);
   const names = [...services, ...alongside, ...seeds].map((x) => x.name);
   for (const n of new Set(names.filter((n, i) => n && names.indexOf(n) !== i))) problems.push(`name "${n}" is used twice`);
 
@@ -334,6 +377,7 @@ export function parseRecipe(text: string): Recipe {
     version: 1,
     trigger,
     timeout: top.num("timeout", 25),
+    uses,
     setup: top.list("setup").map((s) => step(s)),
     services,
     env,
@@ -355,6 +399,10 @@ export function parseRecipe(text: string): Recipe {
   const urls = recipe.access.flatMap((a) => (a.proxy?.url ? [a.proxy.url] : []));
   for (const n of new Set(urls.filter((n, i) => urls.indexOf(n) !== i))) problems.push(`proxy url "${n}" is used by two services`);
   for (const n of new Set(urls.filter((n) => access.includes(n)))) problems.push(`proxy url "${n}" is also the name of a key`);
+
+  const provided = uses.flatMap((u) => u.provides);
+  for (const n of new Set(provided.filter((n, i) => provided.indexOf(n) !== i))) problems.push(`uses: two building blocks set ${n}`);
+  for (const n of new Set(provided.filter((n) => access.includes(n) || urls.includes(n)))) problems.push(`uses: ${n} is set by a building block and listed in access`);
 
   const f = top.obj("flags")?.fields(["run", "admin", "switch"]);
   if (f) {
