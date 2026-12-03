@@ -4,10 +4,9 @@ import type { Judged, Verdict } from "../verify/verdict.ts";
 import type { Db, Run } from "./db.ts";
 
 /**
- * Release notes: the features merged between two dates, each with the text, screenshots and short
- * video its gespann test left. gespann drafts them from the tests, the project's agent rewrites the
- * text for readers (orchestrator/src/jobs/release.rs), the user edits and publishes them as a page
- * and as Markdown. The media are copied when the notes are made, so they outlive the runs' media
+ * Release notes: the features merged between two dates, with text, screenshots and short videos
+ * from tests of the final PR head and target branch. The project's agent rewrites the draft for
+ * readers (orchestrator/src/jobs/release.rs), and the user edits and publishes it as a page and as Markdown. The media are copied when the notes are made, so they outlive the runs' media
  * retention (90 days after a merge by default).
  */
 
@@ -96,7 +95,7 @@ export function planRelease(db: Db, projectId: number, repo: string, start: stri
     const pr = merged.pr;
     const runs = db.runsOfPr(projectId, pr, 1000);
     const title = featureTitle(merged.title ?? runs.find((r) => r.title)?.title ?? `Pull request #${pr}`);
-    const best = bestRun(runs);
+    const best = bestRun(runs.filter((r) => r.head === merged.merged_head && r.base_ref === merged.merged_base_ref));
     if (!best || best.run.outcome === "SKIP") {
       content.others.push({ pr, title });
       continue;
