@@ -377,13 +377,13 @@ export class Github {
     return otherChecks(runs, statuses, this.app.slug);
   }
 
-  async createCheck(installationId: number, repo: string, headSha: string, detailsUrl: string, retry = false): Promise<number> {
+  async createCheck(installationId: number, repo: string, headSha: string, detailsUrl: string, retry = false, externalId?: string): Promise<number> {
     // A POST can succeed even if its response never reaches us. The run URL is stable across retries.
     if (retry) {
       for (let page = 1; ; page++) {
-        type Existing = { id: number; details_url: string; app: { slug: string } | null };
+        type Existing = { id: number; details_url: string; external_id?: string; app: { slug: string } | null };
         const { check_runs } = await this.asInstallation<{ check_runs: Existing[] }>(installationId, "GET", `/repos/${repo}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(CHECK_NAME)}&filter=all&per_page=100&page=${page}`);
-        const match = check_runs.find((check) => check.app?.slug === this.app.slug && check.details_url === detailsUrl);
+        const match = check_runs.find((check) => check.app?.slug === this.app.slug && ((externalId && check.external_id === externalId) || check.details_url === detailsUrl));
         if (match) return match.id;
         if (check_runs.length < 100) break;
       }
@@ -393,6 +393,7 @@ export class Github {
       head_sha: headSha,
       status: "queued",
       details_url: detailsUrl,
+      ...(externalId ? { external_id: externalId } : {}),
     });
     return r.id;
   }
@@ -414,7 +415,17 @@ export class Github {
     await this.asInstallation(installationId, "PATCH", `/repos/${repo}/check-runs/${checkId}`, body);
   }
 
-  async comment(installationId: number, repo: string, pr: number, body: string): Promise<number> {
+  async comment(installationId: number, repo: string, pr: number, body: string, recover = false): Promise<number> {
+    if (recover) {
+      // Recover a comment whose POST succeeded before its ID reached SQLite.
+      for (let page = 1; page <= 5; page++) {
+        type Comment = { id: number; body: string; user: { login: string } | null };
+        const comments = await this.asInstallation<Comment[]>(installationId, "GET", `/repos/${repo}/issues/${pr}/comments?sort=created&direction=desc&per_page=100&page=${page}`);
+        const found = comments.find((c) => c.user?.login === `${this.app.slug}[bot]` && c.body === body);
+        if (found) return found.id;
+        if (comments.length < 100) break;
+      }
+    }
     return (await this.asInstallation<{ id: number }>(installationId, "POST", `/repos/${repo}/issues/${pr}/comments`, { body })).id;
   }
 

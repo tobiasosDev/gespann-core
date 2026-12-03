@@ -402,6 +402,7 @@ export interface Progress {
 }
 
 export interface RunDetail extends RunRow {
+  publicationError?: string | null;
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string; source?: string | null };

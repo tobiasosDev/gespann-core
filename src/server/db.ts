@@ -456,6 +456,17 @@ export class Db {
     if (!ucols.has("title")) this.sql.exec("alter table pulls add column title text");
     if (!rcols.has("branch")) this.sql.exec("alter table runs add column branch text");
     if (!rcols.has("summary")) this.sql.exec("alter table runs add column summary text");
+    const pubCols = this.all<{ name: string }>("pragma table_info(run_publications)");
+    if (!pubCols.some((c) => c.name === "revision")) this.sql.exec("alter table run_publications add column revision integer not null default 0");
+    // Both the Rust worker and the web process write terminal states. The publication intent
+    // commits in the same SQLite transaction as the verdict, even if the worker dies before HTTP.
+    this.sql.exec(`create trigger if not exists publish_final_run after update of status on runs
+      when old.status != new.status and new.status in ('done', 'failed', 'cancelled')
+        and new.branch is null
+      begin
+        insert into run_publications (run_id, revision) values (new.id, 1)
+          on conflict(run_id) do update set revision = revision + 1;
+      end`);
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
     if (!hcols.has("comment_id")) this.sql.exec("alter table holds add column comment_id integer");
     for (const [name, def] of [
@@ -1030,17 +1041,25 @@ export class Db {
     return this.all<{ run_id: number }>("select run_id from run_publications where due <= ? order by due, run_id limit 20", now()).map((row) => row.run_id);
   }
 
-  takeRunPublication(id: number): { tries: number } | undefined {
-    return this.one<{ tries: number }>("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? returning tries", new Date(Date.now() + 120_000).toISOString(), id, now());
+  takeRunPublication(id: number): { tries: number; revision: number } | undefined {
+    return this.one("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? returning tries, revision", new Date(Date.now() + 120_000).toISOString(), id, now());
   }
 
-  finishRunPublication(id: number): void {
-    this.run("delete from run_publications where run_id = ?", id);
+  finishRunPublication(id: number, attempt: { tries: number; revision: number }): void {
+    this.write(() => {
+      this.run("delete from run_publications where run_id = ? and tries = ? and revision = ?", id, attempt.tries, attempt.revision);
+      // A terminal transition happened while this attempt was publishing a queued check.
+      this.run("update run_publications set due = '' where run_id = ? and tries = ? and revision != ?", id, attempt.tries, attempt.revision);
+    });
   }
 
-  retryRunPublication(id: number, tries: number, error: string): void {
+  retryRunPublication(id: number, tries: number, error: string, blocked: boolean): void {
     const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
-    this.run("update run_publications set due = ?, error = ? where run_id = ?", new Date(Date.now() + delay).toISOString(), error.slice(0, 400), id);
+    this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ?", blocked ? "9999" : new Date(Date.now() + delay).toISOString(), error, id, tries);
+  }
+
+  publicationError(id: number): string | null {
+    return this.one<{ error: string | null }>("select error from run_publications where run_id = ? and due = '9999'", id)?.error ?? null;
   }
 
   createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; branch?: string | null; summary?: string | null }): number {

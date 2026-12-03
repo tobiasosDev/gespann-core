@@ -719,7 +719,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       access: accessOf(p),
       kits: kitsOf(p),
       // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
-      runs: db.runs(p.id).map((r) => ({ ...r, waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") })),
+      runs: db.runs(p.id).map((r) => ({ ...r, publicationError: db.publicationError(r.id), waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") })),
       closed: db.closedPrs(p.id),
       jobs: db.jobs(p.id, 30).map((j) => ({ ...j, log: j.kind === "run" ? "" : j.log })),
     });
@@ -892,7 +892,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!run) throw new HttpError(404, "run not found");
     const p = project(c, String(run.project_id));
     const job = db.jobs(p.id, 500).find((j) => j.run_id === run.id);
-    return c.json({ ...run, project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), progress: parseProgress(run.progress), log: job?.log ?? "", waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
+    return c.json({ ...run, publicationError: db.publicationError(run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), progress: parseProgress(run.progress), log: job?.log ?? "", waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {
@@ -1191,7 +1191,7 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest, delivery?: stri
   }, delivery);
   if (!joined) {
     await cancelChecks(d, p, superseded);
-    await publishRun(d, run.id);
+    await publishRun(d, run.id, true);
   }
   return run.id;
 }

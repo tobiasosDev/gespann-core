@@ -135,3 +135,5 @@ It reads `DATA_DIR`, `SESSION_SECRET` and `BASE_URL` like `gespann serve`, the s
 The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions and retries check creation against the same run URL.
 
 GitHub webhook deliveries are stored before acknowledgement. The web service retries failed deliveries after a restart and a redelivered test command keeps its original run.
+
+A saved verdict queues publication to GitHub in the same SQLite transaction. The web service retries a failed check or PR update without holding a sandbox. The run page shows permission errors that need an operator to act.

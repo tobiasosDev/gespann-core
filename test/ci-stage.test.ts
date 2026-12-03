@@ -51,11 +51,12 @@ function setup(checks: OtherChecks | Error) {
   db.updateRun(id, { check_run_id: 11 });
   const updates: { status?: string; conclusion?: string; title?: string }[] = [];
   const github = {
-    pull: async () => ({ number: 4, state: "open", draft: false, head: { sha: "h" }, labels: [] }),
+    pull: async () => ({ number: 4, state: "open", draft: false, head: { sha: "h" }, base: { ref: "main" }, labels: [] }),
     otherChecks: async () => {
       if (checks instanceof Error) throw checks;
       return checks;
     },
+    comment: async () => 1,
     updateCheck: async (_i: number, _r: string, _id: number, f: { status?: string; conclusion?: string; title?: string }) => void updates.push(f),
   } as unknown as Github;
   const job = db.job(db.enqueue(p, "run", id))!;

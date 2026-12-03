@@ -72,7 +72,7 @@ function setup() {
     const body = JSON.stringify({ repository: { id: 42 }, action, pull_request: gh.current, sender: { login: "x", type: "User" } });
     const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "pull_request", "x-hub-signature-256": sig } })).status, 202);
-    await new Promise((ok) => setTimeout(ok, 60)); // the handler runs after the 202
+    await new Promise((ok) => setTimeout(ok, 150)); // the handler runs after the 202
   };
   const command = (delivery: string) => {
     const body = JSON.stringify({

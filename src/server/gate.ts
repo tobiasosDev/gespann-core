@@ -169,7 +169,7 @@ export function runComment(baseUrl: string, run: Run, judged: Judged | null, fil
 }
 
 /** Edits gespann's one comment on the PR, or writes it; remembers its id for the PR. */
-export async function upsertComment(d: GateDeps, p: Project, pr: number, body: string): Promise<number> {
+export async function upsertComment(d: GateDeps, p: Project, pr: number, body: string, recover = false): Promise<number> {
   const text = body.slice(0, 60_000);
   const previous = d.db.prComment(p.id, pr);
   if (previous) {
@@ -181,7 +181,7 @@ export async function upsertComment(d: GateDeps, p: Project, pr: number, body: s
       if (!(err instanceof GithubError && err.status === 404)) throw err;
     }
   }
-  const id = await d.github().comment(p.installation_id, p.repo, pr, text);
+  const id = await d.github().comment(p.installation_id, p.repo, pr, text, recover);
   d.db.setHold(p.id, pr, { comment_id: id });
   return id;
 }

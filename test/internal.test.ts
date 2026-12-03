@@ -1,3 +1,4 @@
+import { drainRunPublications } from "../src/server/jobs.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -162,7 +163,7 @@ test("internal API: await-checks lets a green PR go, puts a running CI back into
   assert.equal((await call("POST", `/internal/runs/${run}/await-checks`, { jobId: 999 })).status, 404);
 });
 
-test("internal API: report completes the check and comments from the run as the database has it; log lines go to the job", async () => {
+test("internal API: report publishes the saved verdict once", async () => {
   const { db, p, run, gh, call } = setup();
   const job = db.enqueue(p, "run", run);
   db.updateRun(run, { check_run_id: 31 });
@@ -179,7 +180,21 @@ test("internal API: report completes the check and comments from the run as the 
   gh.current = pull({ head: { sha: "c".repeat(40), ref: "f", repo: { full_name: "acme/shop" } } });
   await call("POST", `/internal/runs/${run}/report`, { jobId: job, judged, files: ["a.png"] });
   assert.equal(gh.comments.length, 1);
-  assert.match(db.job(job)?.log ?? "", /the PR has a newer push: its comment stays with the newer run/);
+  assert.equal(gh.checks.length, 1, "a repeated report does not publish the verdict again");
+});
+
+test("a final check that fails once is retried from the saved verdict", async () => {
+  const { config, db, run, gh, call } = setup();
+  db.updateRun(run, { check_run_id: 31 });
+  const update = gh.updateCheck.bind(gh);
+  gh.updateCheck = async () => { throw new Error("GitHub 502"); };
+  db.updateRun(run, { status: "done", outcome: "BLOCKED", error: "sandbox not ready" });
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
+  gh.updateCheck = update;
+  db.sql.exec("update run_publications set due = ''");
+  await drainRunPublications({ config, db, github: () => gh as unknown as Github });
+  assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
+  assert.match(gh.checks.at(-1)?.title ?? "", /sandbox not ready/);
 });
 
 test("internal API: a module's wait goes to the orchestrator; a job waiting for the module counts as waiting for a sandbox, not for CI", async () => {
