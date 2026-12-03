@@ -197,7 +197,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       if (data.repository_ids) {
         const selected = lifecycle.reposFor(id).filter((repo) => data.repository_ids.includes(repo.id));
         if (!selected.length || selected.length !== data.repository_ids.length) return json({ message: "Repository not found" }, 404);
-        return json(checkout.issue(selected), 201);
+        return json(checkout.issue(id, selected), 201);
       }
       return json({ token: tokenForInstallation(id), expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
     }
@@ -462,6 +462,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         const fork = demoPull.pr.head.repo.full_name !== demoPull.repo;
         const change = lifecycle.change(action, account);
         if (!change) return new Response("This lifecycle action is unavailable in the current state", { status: 409 });
+        if (action === "suspend" || action === "delete") checkout.revokeInstallation(change.installation);
         if (!fork) demoPull.pr.head.repo.full_name = repo.full_name;
         save();
         if (action !== "transfer" || !form.has("sign-in-only")) {

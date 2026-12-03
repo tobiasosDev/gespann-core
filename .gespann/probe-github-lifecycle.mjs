@@ -7,6 +7,7 @@ import { appJwt } from "/app/dist/server/github.js";
 import { Db } from "/app/dist/server/db.js";
 import { installationEvent } from "/app/dist/server/installations.js";
 import { syncRepos } from "/app/dist/server/signin.js";
+import { checkoutTokens } from "./github-checkout-tokens.mjs";
 import { createGithubFixture, githubAppSettings, repoAccess, user } from "./github-fixture.mjs";
 
 const origin = "http://127.0.0.1:3000";
@@ -92,19 +93,37 @@ try {
     assert.equal(canonical.status, 200);
     assert.match(await canonical.text(), /Show the demo PR heading/);
   }
+  const checkout = checkoutTokens(dir);
+  const gitStatus = (token, repo) => checkout.gitStatus(
+    `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`, repo,
+  );
+  const otherRepo = repoAccess[1];
+  const unaffected = await github.checkoutToken(501, otherRepo.repo_id);
+  const beforeSuspend = await github.checkoutToken(502, demo.repo_id);
+  assert.equal(gitStatus(beforeSuspend, transferredRepo), 200);
+  assert.equal(gitStatus(unaffected, otherRepo.full_name), 200);
   await change("suspend", "installation");
+  assert.equal(gitStatus(beforeSuspend, transferredRepo), 401, "checkout grant survives suspension");
+  assert.equal(gitStatus(unaffected, otherRepo.full_name), 200);
   assert.equal((await appApi(tokenPath(502), jwt(), "POST")).status, 403);
   assert.equal((await appApi(tokenPath(502), jwt(), "POST", { repository_ids: [demo.repo_id] })).status, 403);
   assert.equal(db.project(project).installation_id, 0);
   await change("unsuspend", "installation");
   assert.equal(db.project(project).installation_id, 502);
+  assert.equal(gitStatus(beforeSuspend, transferredRepo), 401);
+  const beforeDelete = await github.checkoutToken(502, demo.repo_id);
+  assert.equal(gitStatus(beforeDelete, transferredRepo), 200);
   await change("delete", "installation");
+  assert.equal(gitStatus(beforeDelete, transferredRepo), 401, "checkout grant survives deletion");
+  assert.equal(gitStatus(unaffected, otherRepo.full_name), 200);
   assert.equal((await appApi(tokenPath(502), jwt(), "POST")).status, 404);
   assert.equal((await appApi(tokenPath(502), jwt(), "POST", { repository_ids: [demo.repo_id] })).status, 404);
   assert.equal(db.project(project).installation_id, 0);
   await change("reinstall", "installation");
   assert.equal(db.project(project).installation_id, 503);
   assert.equal((await appApi(tokenPath(503), jwt(), "POST")).status, 201);
+  assert.equal(gitStatus(beforeDelete, transferredRepo), 401);
+  assert.equal(gitStatus(await github.checkoutToken(503, demo.repo_id), transferredRepo), 200);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

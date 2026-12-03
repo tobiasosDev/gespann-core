@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // The fixture API and the isolated Git HTTPS host share only this fixture state.
@@ -18,12 +18,24 @@ export function checkoutTokens(stateDir) {
     }
   }
   return {
-    issue(repositories) {
+    issue(installation, repositories) {
       const token = `fixture-checkout-token-${randomUUID()}`;
       const expires = Date.now() + 3_600_000;
       mkdirSync(directory, { recursive: true, mode: 0o700 });
-      writeFileSync(tokenPath(token), JSON.stringify({ repos: repositories.map((repo) => repo.full_name), expires }), { mode: 0o600, flag: "wx" });
+      writeFileSync(tokenPath(token), JSON.stringify({ installation, repos: repositories.map((repo) => repo.full_name), expires }), { mode: 0o600, flag: "wx" });
       return { token, repositories, expires_at: new Date(expires).toISOString(), permissions: { contents: "read" } };
+    },
+    revokeInstallation(installation) {
+      let tokens;
+      try {
+        tokens = readdirSync(directory);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        return;
+      }
+      for (const token of tokens) {
+        if (read(token)?.installation === installation) rmSync(tokenPath(token), { force: true });
+      }
     },
     revoke(token) {
       if (!read(token)) return false;
