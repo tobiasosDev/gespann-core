@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { api, type MailKind, type MailSettings } from "../api.ts";
 import { useResource } from "../live.ts";
-import { Block, Rows, SettingsPane } from "../components/settings.tsx";
-import { Badge, Button, Input } from "../components/ui.tsx";
+import { SettingsPane } from "../components/settings.tsx";
+import { Badge, Button, ErrorState, Input, List, Loading, Notice, Section, Switch } from "../components/ui.tsx";
 
 const sourceText = (s: string | null) => (s === "github" ? "from GitHub" : s === "user" ? "confirmed" : s ? `from ${s}` : "");
 
@@ -11,17 +11,11 @@ function KindRow({ k, max, busy, save }: { k: MailKind; max: number; busy: boole
   const n = Number(after);
   const valid = Number.isInteger(n) && n >= 1 && n <= max;
   return (
-    <div className="flex flex-wrap items-start gap-x-4 gap-y-2 px-3 py-3">
-      <label className="flex min-w-0 flex-1 basis-64 cursor-pointer items-start gap-2.5">
-        <input type="checkbox" className="mt-1 size-4 cursor-pointer accent-current" checked={k.on} disabled={busy} onChange={(e) => save({ ...k, on: e.target.checked })} />
-        <span className="min-w-0">
-          <span className="block text-body font-medium">{k.label}</span>
-          <span className="block text-small text-muted-foreground">{k.description}</span>
-        </span>
-      </label>
+    <li className="space-y-2 px-4 py-3">
+      <Switch label={k.label} description={k.description} checked={k.on} disabled={busy} onChange={(on) => save({ ...k, on })} />
       {k.streak && (
         <form
-          className="flex items-center gap-2 pl-6.5 text-body sm:pl-0"
+          className="flex flex-wrap items-center gap-2 text-body"
           onSubmit={(e) => {
             e.preventDefault();
             if (valid) save({ ...k, after: n });
@@ -37,7 +31,7 @@ function KindRow({ k, max, busy, save }: { k: MailKind; max: number; busy: boole
           )}
         </form>
       )}
-    </div>
+    </li>
   );
 }
 
@@ -49,8 +43,8 @@ export function MailSection() {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const params = new URLSearchParams(location.search);
-  if (error) return <p className="text-bad">{error}</p>;
-  if (!data) return <p className="text-muted-foreground">Loading…</p>;
+  if (error) return <ErrorState title="Your mail settings did not load." detail={error} onRetry={() => void reload()} />;
+  if (!data) return <Loading label="Loading mail settings" />;
   const act = async (f: () => Promise<unknown>) => {
     setBusy(true);
     setFailed(null);
@@ -72,10 +66,10 @@ export function MailSection() {
       lead="gespann mails you when your projects' tests keep going wrong, and once a week what it did. One mail per streak: the next comes only after a test went otherwise and the trouble came back."
       action={!data.sends ? <Badge tone="warn">off on this instance</Badge> : undefined}
     >
-      {!data.sends && <p className="text-body text-muted-foreground">This instance has no mail server (SMTP_URL), so it sends nothing. Mails go to its log instead.</p>}
-      {params.get("email") === "confirmed" && <p className="text-body text-ok">Address confirmed. Mail goes there from now on.</p>}
-      {params.get("email") === "stale" && <p className="text-body text-warn">That link is no longer valid: it expired, or you entered another address since. Enter the address again.</p>}
-      <Block title="Address">
+      {!data.sends && <Notice tone="info">This instance has no mail server (SMTP_URL), so it sends nothing. Mails go to its log instead.</Notice>}
+      {params.get("email") === "confirmed" && <Notice tone="ok">Address confirmed. Mail goes there from now on.</Notice>}
+      {params.get("email") === "stale" && <Notice tone="warn">That link is no longer valid: it expired, or you entered another address since. Enter the address again.</Notice>}
+      <Section level={3} title="Address">
         {editing || (!data.email && !data.pending) ? (
           <form
             className="flex flex-wrap gap-2"
@@ -109,25 +103,32 @@ export function MailSection() {
           </div>
         )}
         {data.pending && (
-          <p className="mt-2 flex flex-wrap items-center gap-2 text-body text-warn">
-            Waiting for you to open the link we sent to {data.pending}.
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act(() => api("/settings/email", { email: data.pending }))}>
-              Send again
-            </Button>
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act(() => api("/settings/email/cancel", {}))}>
-              Cancel
-            </Button>
-          </p>
+          <Notice
+            tone="warn"
+            className="mt-3"
+            action={
+              <span className="flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => void act(() => api("/settings/email", { email: data.pending }))}>
+                  Send again
+                </Button>
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act(() => api("/settings/email/cancel", {}))}>
+                  Cancel
+                </Button>
+              </span>
+            }
+          >
+            Waiting for you to open the link we sent to <span className="font-medium">{data.pending}</span>.
+          </Notice>
         )}
-      </Block>
-      <Block title="What gets a mail">
-        <Rows>
+      </Section>
+      <Section level={3} title="What gets a mail">
+        <List label="Mail kinds">
           {data.kinds.map((k) => (
             <KindRow key={`${k.id}-${k.after}`} k={k} max={data.maxAfter} busy={busy} save={save} />
           ))}
-        </Rows>
-      </Block>
-      {failed && <p className="text-body text-bad">{failed}</p>}
+        </List>
+      </Section>
+      {failed && <Notice tone="bad">{failed}</Notice>}
     </SettingsPane>
   );
 }
