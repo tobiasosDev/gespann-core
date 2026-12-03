@@ -732,6 +732,11 @@ export class Db {
     return Number(this.sql.prepare(q).run(...p).lastInsertRowid);
   }
 
+  /** The gespann user of a GitHub account, e.g. a comment's signed sender; undefined without an account. */
+  userByGithubId(githubId: number): User | undefined {
+    return this.one<User>("select * from users where github_id = ?", githubId);
+  }
+
   setting(key: string): string | undefined {
     return this.one<{ value: string }>("select value from settings where key = ?", key)?.value;
   }

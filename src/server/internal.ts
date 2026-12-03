@@ -344,7 +344,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const { run } = found;
     const hold = db.hold(p.id, run.pr);
     // A manager approved this exact head's access list with the documented comment (app.ts onIssueComment).
-    const head = !p.source && !run.fork && hold?.test_head === run.head && hold.access_owner !== null && managesAccess(p, hold.access_owner)
+    const head = !p.source && !run.fork && hold?.test_head === run.head && hold.access_owner !== null && managesAccess(db, p, hold.access_owner)
       ? { by: db.user(hold.access_owner)?.login ?? hold.test_by ?? "a project manager" }
       : null;
     return c.json(await projectAccessPolicy(p, run, db.accessKeys(p.id).map((k) => k.name), head, d.github, config.liteRoot, (id) => db.user(id)?.login));

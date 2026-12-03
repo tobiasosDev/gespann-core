@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { parseRecipe, type Access } from "../verify/recipe.ts";
 import { accessUses, proxyMode, type AccessPolicy } from "../verify/access.ts";
-import type { Project, Run } from "./db.ts";
+import type { Db, Project, Run } from "./db.ts";
 import { GithubError, type Github } from "./github.ts";
 import { localPolicySource } from "./local.ts";
 
@@ -16,10 +16,14 @@ export interface HeadApproval {
 }
 
 /**
- * Whether this person may change which stored keys runs get and where they go: the project's manager.
- * Until project roles exist, the manager is the project's owner (the person who added it).
+ * Whether this person may change which stored keys runs get and where they go: the project's manager role,
+ * the same role every other project setting needs. Until project roles exist, the manager is the project's
+ * owner (the person who added it); with them this is `permits(db.projectRole(userId, p), "manage")`.
+ * Unknown people (no gespann account) never are.
  */
-export const managesAccess = (p: Pick<Project, "owner_id">, userId: number | undefined) => userId !== undefined && p.owner_id === userId;
+export function managesAccess(_db: Pick<Db, "user">, p: Pick<Project, "owner_id">, userId: number | undefined): boolean {
+  return userId !== undefined && p.owner_id === userId;
+}
 
 /**
  * The key policy of one run. The first that exists wins: the PR head's committed recipe when a manager

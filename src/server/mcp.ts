@@ -665,7 +665,7 @@ const TOOLS: Tool[] = [
         d.db.updateProject(p.id, { setup: "queued", setup_error: null });
         const job = d.db.enqueue(p.id, "setup");
         // A manager's first setup approves its access list (docs/access.md#who-approves-the-list).
-        if (!("operator" in v) && managesAccess(p, v.userId)) d.db.markFirstSetup(p.id, job, v.userId);
+        if (!("operator" in v) && managesAccess(d.db, p, v.userId)) d.db.markFirstSetup(p.id, job, v.userId);
       }
       return json({ started: !busy, repo: p.repo, setup: busy ? p.setup : "queued", next: `the setup takes several minutes; follow it with setup_status and repo ${p.repo}` });
     },

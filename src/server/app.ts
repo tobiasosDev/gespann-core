@@ -886,9 +886,9 @@ export function createApp(d: AppDeps): Hono<Env> {
   // no committed recipe (docs/access.md#who-approves-the-list). Only a manager changes it, and only to the list
   // the page showed: the saved recipe's proposal, or the approved list as it stands (one carried over at the upgrade).
   app.post("/api/projects/:id/access-approve", async (c) => {
-    const p = project(c);
-    if (!managesAccess(p, me(c).id)) throw new HttpError(403, "only a project manager approves the access list");
     const body = await c.req.json<{ token?: unknown; list?: unknown }>();
+    const p = project(c);
+    if (!managesAccess(db, p, me(c).id)) throw new HttpError(403, "only a project manager approves the access list");
     const list = body.list === "approved" ? "approved" : "proposed";
     const recipe = list === "approved" ? p.access_recipe : p.recipe;
     const stale = "the list changed since the page loaded; reload, check it and approve again";
@@ -937,7 +937,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       db.updateProject(p.id, { setup: "queued", setup_error: null });
       const job = db.enqueue(p.id, "setup");
       // A manager's first setup approves its list (docs/access.md#who-approves-the-list); any later one proposes.
-      if (managesAccess(p, me(c).id)) db.markFirstSetup(p.id, job, me(c).id);
+      if (managesAccess(db, p, me(c).id)) db.markFirstSetup(p.id, job, me(c).id);
     }
     return c.json({ ok: true });
   });
@@ -1661,8 +1661,9 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, deli
     if (command === "approve") return approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
     const access = /^\s*\/gespann\s+test\s+([0-9a-f]{40})\s+with access\s*$/i.exec(body);
     if (access && !isFork(pr)) {
-      const manager = d.db.user(p.owner_id);
-      if (!sender.id || manager?.github_id !== sender.id || !managesAccess(p, manager.id) || access[1]?.toLowerCase() !== pr.head.sha) {
+      // The comment's signed sender, as a gespann user: only a project manager approves a commit's key access.
+      const manager = sender.id ? d.db.userByGithubId(sender.id) : undefined;
+      if (!manager || !managesAccess(d.db, p, manager.id) || access[1]?.toLowerCase() !== pr.head.sha) {
         await d.github().comment(p.installation_id, p.repo, pr.number, "Access approval requires a project manager and the current full commit SHA.");
         return;
       }
