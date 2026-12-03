@@ -4,28 +4,37 @@ set -euo pipefail
 container="gespann-acceptance-${GESPANN_RUN:?}"
 transport=$(realpath -m "${GESPANN_WORK:?}/transport")
 image_file="$GESPANN_WORK/image"
-core_context="$GESPANN_WORK/core-context"
 
-case "${1:?expected stage-core, build, provider, server-module, allowlist, up or down}" in
-  stage-core)
+case "${1:?expected build, provider, server-module, allowlist, up or down}" in
+  build)
+    # Stable build input paths let file-backed Docker caches survive a new run directory.
+    # Keep them outside the app's build context and lock them for the whole build.
+    build_dir="$GESPANN_WORK/build-inputs"
+    if command -v flock >/dev/null; then
+      git_dir=$(git rev-parse --absolute-git-dir)
+      exec 9>"$git_dir/gespann-acceptance-build.lock"
+      flock 9
+      build_dir="$git_dir/gespann-acceptance-build"
+    fi
+    rm -rf "$build_dir"
+    trap 'rm -rf "$build_dir"' EXIT
+    core_context="$build_dir/core-context"
     revision=$(git rev-parse HEAD)
     core_remote="$core_context/gespann-core.git"
     git init --quiet --bare --initial-branch=main "$core_remote"
     git --git-dir="$core_remote" fetch --quiet --no-tags "$PWD" "+$revision:refs/heads/main"
     git --git-dir="$core_remote" show HEAD:package.json > "$core_context/package.json"
     git --git-dir="$core_remote" show HEAD:package-lock.json > "$core_context/package-lock.json"
-    ;;
-  build)
     revision=$(git rev-parse --short=12 HEAD)
     production="gespann-acceptance:$revision"
     image="gespann-acceptance-runtime:$revision"
     install -d "$core_context/comment-renderer"
     cp "$GESPANN_PROJECT"/comment-renderer/{package.json,package-lock.json,comment-markdown.mjs} "$core_context/comment-renderer/"
-    node "$GESPANN_PROJECT/cache-build.mjs" Dockerfile > "$GESPANN_WORK/App.Dockerfile"
+    node "$GESPANN_PROJECT/cache-build.mjs" Dockerfile > "$build_dir/App.Dockerfile"
     if [[ -f Dockerfile.dockerignore ]]; then
-      cp Dockerfile.dockerignore "$GESPANN_WORK/App.Dockerfile.dockerignore"
+      cp Dockerfile.dockerignore "$build_dir/App.Dockerfile.dockerignore"
     fi
-    docker build --file "$GESPANN_WORK/App.Dockerfile" --tag "$production" .
+    docker build --file "$build_dir/App.Dockerfile" --tag "$production" .
     target=fixture
     if [[ "${ACCEPTANCE_CAPTURE_PROFILES:-0}" == 1 || "${ACCEPTANCE_ROUTING_PROFILES:-0}" == 1 ]]; then target=recording; fi
     copilot_real=0
@@ -35,16 +44,20 @@ case "${1:?expected stage-core, build, provider, server-module, allowlist, up or
     build_args=(--build-arg "CODEX_REAL=$codex_real" --build-arg "APP_IMAGE=$production" --build-arg "COPILOT_REAL=$copilot_real")
     if [[ "${ACCEPTANCE_EXTERNAL_WORKER:-0}" == 1 || "${ACCEPTANCE_RUST_ONLY:-0}" == 1 || "${ACCEPTANCE_LITE:-0}" == 1 ]]; then
       orchestrator="gespann-acceptance-orchestrator:$revision"
-      node "$GESPANN_PROJECT/cache-build.mjs" orchestrator/Dockerfile > "$GESPANN_WORK/Orchestrator.Dockerfile"
+      node "$GESPANN_PROJECT/cache-build.mjs" orchestrator/Dockerfile > "$build_dir/Orchestrator.Dockerfile"
       if [[ -f orchestrator/Dockerfile.dockerignore ]]; then
-        cp orchestrator/Dockerfile.dockerignore "$GESPANN_WORK/Orchestrator.Dockerfile.dockerignore"
+        cp orchestrator/Dockerfile.dockerignore "$build_dir/Orchestrator.Dockerfile.dockerignore"
       fi
-      docker build --file "$GESPANN_WORK/Orchestrator.Dockerfile" --tag "$orchestrator" .
+      docker build --file "$build_dir/Orchestrator.Dockerfile" --tag "$orchestrator" .
       build_args+=(--build-arg "ORCHESTRATOR_IMAGE=$orchestrator")
       target=external
     fi
-    # FROM the two images built above: the build-cache builder (BUILDX_BUILDER) cannot see local images.
-    docker build --builder default --target "$target" --file "$GESPANN_PROJECT/Fixture.Dockerfile" "${build_args[@]}" --tag "$image" "$core_context"
+    cp "$GESPANN_PROJECT/Fixture.Dockerfile" "$build_dir/Fixture.Dockerfile"
+    if [[ -f "$GESPANN_PROJECT/Fixture.Dockerfile.dockerignore" ]]; then
+      cp "$GESPANN_PROJECT/Fixture.Dockerfile.dockerignore" "$build_dir/Fixture.Dockerfile.dockerignore"
+    fi
+    # FROM the two images built above: another builder cannot see local images.
+    docker build --builder default --target "$target" --file "$build_dir/Fixture.Dockerfile" "${build_args[@]}" --tag "$image" "$core_context"
     # Keep the exact image ID for this run even if another build updates the tag.
     docker image inspect --format '{{.Id}}' "$image" > "$image_file"
     install -d -m 1777 "$transport"

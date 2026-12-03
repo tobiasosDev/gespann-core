@@ -22,8 +22,6 @@ access:
 setup:
   - name: Restore the original Projects header reference when present
     run: 'node "$GESPANN_PROJECT/restore-projects-reference.mjs"'
-  - name: Stage the checked-out core revision for local Git and npm
-    run: '"$GESPANN_PROJECT/copy.sh" stage-core'
   - name: Detect built-in screen recording
     run: |
       profiles=0
