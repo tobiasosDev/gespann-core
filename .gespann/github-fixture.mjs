@@ -32,6 +32,12 @@ export const retentionPulls = [
 export const user = { id: 1001, login: "acceptance-tester", name: "Acceptance Tester", avatar_url: "" };
 export const mailUser = { id: 1003, login: "acceptance-mail", name: "Acceptance Mail", avatar_url: "" };
 export const guest = { id: 1002, login: "acceptance-guest", name: "Acceptance Guest", avatar_url: "" };
+export const writer = { id: 1004, login: "acceptance-writer", name: "Acceptance Writer", avatar_url: "" };
+export const legacyWriter = { id: 1005, login: "acceptance-upgrade", name: "Acceptance Upgrade", avatar_url: "" };
+function permission(account) {
+  if (account.id === user.id) return "admin";
+  return account.id === writer.id || account.id === legacyWriter.id ? "write" : "read";
+}
 export const repositories = [
   { id: 2001, full_name: demoRepo, private: true, default_branch: "main" },
   { id: 2002, full_name: `${owner}/extra-demo`, private: true, default_branch: "main" },
@@ -42,7 +48,7 @@ if (process.env.ACCEPTANCE_QUEUE_PROJECT === "1") {
 }
 if (process.env.ACCEPTANCE_REDIS === "1") repositories.push(redisDemo);
 export const repoAccess = repositories.map((r) => ({
-  repo_id: r.id, installation_id: installation, account: owner,
+  role: "read", repo_id: r.id, installation_id: installation, account: owner,
   full_name: r.full_name, private: r.private, default_branch: r.default_branch,
 }));
 export const githubAppSettings = {
@@ -86,7 +92,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   }
   const routing = process.env.ACCEPTANCE_ROUTING_PROFILE === "1" || process.env.ACCEPTANCE_MODULE_QUEUE === "1";
   const ownerCapScenario = process.env.ACCEPTANCE_JOB_CAP === "1";
-  const accounts = routing || process.env.ACCEPTANCE_ALLOWLIST === "1" ? [user, guest, mailUser] : [user, mailUser];
+  const accounts = routing || process.env.ACCEPTANCE_ALLOWLIST === "1" ? [user, guest, mailUser, writer] : [user, mailUser, writer];
   const tokenFor = (account) => `fixture-user-token-${account.id}`;
   const oauthCodes = new Map();
   const supportsIssueGoals = process.env.ACCEPTANCE_ISSUE_GOALS === "1";
@@ -186,13 +192,18 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     if (account && method === "GET") {
       if (path === "/user") return json(account);
       if (path === "/user/installations") return json({ installations: [{ id: installation, account: { login: owner } }] });
-      if (path === `/user/installations/${installation}/repositories`) return json({ repositories });
+      if (path === `/user/installations/${installation}/repositories`) return json({ repositories: repositories.map((r) => ({ ...r, permissions: { admin: permission(account) === "admin", push: permission(account) !== "read" } })) });
     }
     if (bearer !== `Bearer ${installationToken}`) return json({ message: "Invalid fixture token" }, 401);
     if (method === "GET" && path === "/installation/repositories") return json({ repositories });
+    const collaborator = path.match(/^\/repos\/([^/]+\/[^/]+)\/collaborators\/([^/]+)\/permission$/);
+    if (method === "GET" && collaborator && repositories.some((repo) => repo.full_name === collaborator[1])) {
+      const member = [...accounts, legacyWriter].find((item) => item.login === collaborator[2]);
+      return member ? json({ permission: permission(member), user: member }) : json({ message: "Not Found" }, 404);
+    }
     const repositoryById = path.match(/^\/repositories\/(\d+)$/);
     if (method === "GET" && repositoryById) {
-      if (process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
+      if (!repositories.some((item) => item.id === Number(repositoryById[1])) && process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
       const repo = repositories.find((item) => item.id === Number(repositoryById[1]));
       return repo ? json(repo) : json({ message: "Not Found" }, 404);
     }

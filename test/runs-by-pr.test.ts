@@ -319,7 +319,7 @@ test("API: the project says how many runs it has, and /runs pages through the re
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
   for (let i = 0; i < 120; i++) db.updateRun(db.createRun({ project_id: p, pr: i, title: `PR ${i}`, head: "h", base: "b", base_ref: "main", token: `t${i}` }), { status: "done", outcome: i % 4 ? "PASS" : "FAIL" });
-  db.setRepos(u.id, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: true, default_branch: "main" }]);
+  db.setRepos(u.id, [{ role: "manage", repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: true, default_branch: "main" }]);
   db.createSession("s".repeat(64), u.id);
   const server = createApp({ config: loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-runs-")) }), db, github: () => ({}) as never, githubReady: () => true });
   const get = async (path: string) => {

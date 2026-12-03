@@ -11,11 +11,15 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
   const settings = useResource<Settings>("/settings").data;
   const [filter, setFilter] = useState("");
   const [busy, setBusy] = useState<number | null>(null);
+  const [addError, setAddError] = useState("");
   const add = async (installation: number, repo: number) => {
+    setAddError("");
     setBusy(repo);
     try {
       const r = await api<{ id: number }>("/projects", { installation, repo });
       navigate(`/projects/${r.id}/setup`);
+    } catch (err) {
+      setAddError((err as Error).message);
     } finally {
       setBusy(null);
     }
@@ -63,6 +67,7 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
           </div>
         )
       )}
+      {addError && <p role="alert" className="mb-3 text-bad">{addError}</p>}
       <div className="space-y-4">
         {data?.groups.map((g) => (
           <Card key={g.installation}>
@@ -78,8 +83,8 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
                       Open
                     </Button>
                   ) : (
-                    <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void add(g.installation, r.id).catch(reportError)}>
-                      {busy === r.id ? "Adding…" : "Add"}
+                    <Button variant="outline" size="sm" disabled={busy !== null || r.canAdd === false} onClick={() => void add(g.installation, r.id)}>
+                      {r.canAdd === false ? "Admin access required" : busy === r.id ? "Adding…" : "Add"}
                     </Button>
                   )}
                 </div>
