@@ -6,4 +6,5 @@ If Setup or building blocks changed, follow the Building blocks and Prepare chec
 If instance administration changed, open /setup, sign in with `gespann-fixture-admin`, check the change with the connected gespann-fixture GitHub App, then click Open gespann and confirm Projects opens.
 Check the closest related flow. Confirm Codex is connected in /settings, or open /projects/new, filter for extra-demo, add it, and wait for Setup to show Recipe ready.
 If a feature flag changed, repeat the affected flow with it on and off. For Merge gate on /projects/1/setup, click Turn on, reload to confirm it, then click Turn off and reload again.
+In the offline HTTP sandbox service profile, enable the shared fixture Codex endpoint key at /fixture/restart and test a trusted fork on local PR #42. Check for refusal before sandbox work.
 If the CI wait changed, open the local PR #42, click Report pending upstream CI, and test PR #42 again from Runs. Once it shows Waiting for CI, click Mark upstream CI failed on the local PR. Confirm the same run ends SKIP before any sandbox starts and gespann/verify names fixture/ci. Click Reset upstream CI.

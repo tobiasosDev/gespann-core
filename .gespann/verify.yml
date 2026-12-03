@@ -36,6 +36,11 @@ setup:
       if [ -f orchestrator/Dockerfile ] && [ -f orchestrator/Cargo.toml ] &&
          [ -f src/server/internal.ts ] && [ ! -f src/server/worker.ts ]; then rust_only=1; fi
       printf 'ACCEPTANCE_EXTERNAL_WORKER=%s\nACCEPTANCE_RUST_ONLY=%s\n' "$external" "$rust_only" >> "$GESPANN_ENV"
+  - name: Detect shared Codex endpoint fork refusal
+    run: |
+      fork_endpoint=0
+      if grep -Fq 'check_fork_endpoint(ctx, true)' orchestrator/src/jobs/mod.rs 2>/dev/null; then fork_endpoint=1; fi
+      printf 'ACCEPTANCE_FORK_ENDPOINT=%s\n' "$fork_endpoint" >> "$GESPANN_ENV"
   - name: Detect SSH fork opt-in
     run: |
       ssh_forks=0

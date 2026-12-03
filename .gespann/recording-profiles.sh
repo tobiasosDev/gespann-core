@@ -160,6 +160,7 @@ case "$action" in
         --env "ACCEPTANCE_PR_GOAL=${ACCEPTANCE_PR_GOAL:-0}" \
         --env "ACCEPTANCE_CI_SCOPE=${ACCEPTANCE_CI_SCOPE:-0}" \
         --env "ACCEPTANCE_OPENROUTER=${ACCEPTANCE_OPENROUTER:-0}" \
+        --env "ACCEPTANCE_FORK_ENDPOINT=${ACCEPTANCE_FORK_ENDPOINT:-0}" \
         --env "ACCEPTANCE_SSH_FORKS=${ACCEPTANCE_SSH_FORKS:-0}" \
         "$image" node /acceptance/supervise.mjs
       wait_for_profile "$name" "$url" "$profile_cookie"
