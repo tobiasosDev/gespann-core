@@ -21,7 +21,7 @@ export async function installationEvent(db: Db, github: () => Github, event: str
   if (event === "installation" && (action === "created" || action === "unsuspend")) {
     candidates = (payload.repositories as Repo[] | undefined) ?? await github().installationRepos(installation);
   } else if (event === "installation_repositories") candidates = (payload.repositories_added as Repo[] | undefined) ?? [];
-  else if (repo?.full_name && action !== "deleted") candidates = [repo];
+  else if ((event === "repository" || event === "pull_request" || event === "issue_comment") && repo?.full_name && action !== "deleted") candidates = [repo];
 
   for (const candidate of candidates) {
     const project = db.projectByRepoId(candidate.id);

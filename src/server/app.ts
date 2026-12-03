@@ -1114,9 +1114,34 @@ export function createApp(d: AppDeps): Hono<Env> {
     // Every event that names the repository says whether it is private; it can switch either way.
     const repository = payload.repository as { id?: unknown; private?: unknown } | undefined;
     if (typeof repository?.id === "number" && typeof repository.private === "boolean") db.setRepoPrivate(repository.id, repository.private);
-    await installationEvent(db, d.github, event, payload);
     const handler = event === "pull_request" ? onPullRequest : event === "issue_comment" ? onIssueComment : null;
-    if (handler) void handler(d, payload).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: `webhook ${event}`, message: err.message })));
+    const reconcile = () => installationEvent(db, d.github, event, payload);
+    if (handler) {
+      // A moved repo gets a short chance to reconnect. If GitHub cannot confirm the move,
+      // dispatch with the stored connection and retry the lookup in the background.
+      const dispatch = () => handler(d, payload);
+      void reconcile()
+        .then(dispatch, (err: Error) => {
+          logError("webhook repository sync", err);
+          const stored = typeof repository?.id === "number" ? db.projectByRepoId(repository.id) : undefined;
+          const fallback = dispatch();
+          setTimeout(() => {
+            void reconcile()
+              .then(async () => {
+                // A failed PR delivery can recover when the retry finds a new connection.
+                if (event !== "pull_request" || !stored) return;
+                const current = db.project(stored.id);
+                if (!current?.installation_id || (current.installation_id === stored.installation_id && current.repo === stored.repo)) return;
+                await fallback.catch(dispatch);
+              })
+              .catch((retryErr: Error) => logError("webhook repository sync retry", retryErr));
+          }, 5_000).unref();
+          return fallback;
+        })
+        .catch((err: Error) => logError(`webhook ${event}`, err));
+    } else {
+      await reconcile();
+    }
     return c.json({ ok: true }, 202);
   });
 
@@ -1247,7 +1272,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     // Events arrive out of order: act on the PR as it is now, not on the event's snapshot.
     const pr = await d.github().pull(p.installation_id, p.repo, event.number);
     // Found by the repository's id, fetched by its stored name: only the same repository counts.
-    if (!sameRepository(p, pr)) return logError("webhook", new Error(`${p.repo}#${event.number} is in another repository than the event`));
+    if (!sameRepository(p, pr)) throw new Error(`${p.repo}#${event.number} is in another repository than the event`);
     if (pr.state !== "open") return;
     const hold = d.db.hold(p.id, pr.number);
     // A person clicking "Ready for review" on a PR the gate holds releases that head. A late click
