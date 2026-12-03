@@ -91,6 +91,8 @@ Contributions are welcome, also from forks: [CONTRIBUTING.md](CONTRIBUTING.md). 
 
 To run Gespann Core on your own machines, see [docs/self-host.md](docs/self-host.md). You need a public HTTPS URL, your own GitHub App, a sandbox host with Docker or SSH access, and for UI checks a desktop with Chrome and `ffmpeg` on that host. You keep it updated and running.
 
+For iOS tests, a [shared Mac over SSH](docs/self-host.md#macos) runs one job at a time. Use a remote sandbox service with isolated simulators for parallel runs.
+
 We support the hosted service only. Self-hosted instances get no help with setup or operation; bug reports are welcome when they also happen on [app.gespann.app](https://app.gespann.app).
 
 ## License
