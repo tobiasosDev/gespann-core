@@ -15,7 +15,7 @@ const maxOutputBytes = 64 * 1024;
 function startCommand(sandbox, command, kind) {
   const cwd = sandbox.directory;
   const prefix = join(cwd, ".npm-global");
-  const child = spawn("bash", ["-c", backingPaths(fixtureCheckoutCommand(command), sandbox)], {
+  const child = spawn("bash", ["-c", backingPaths(process.env.ACCEPTANCE_REMOTE_KIND === "fixture-http" ? command : fixtureCheckoutCommand(command), sandbox)], {
     cwd,
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],

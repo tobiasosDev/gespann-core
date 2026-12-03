@@ -46,6 +46,9 @@ trap 'docker image rm "$viewport_image" >/dev/null 2>&1 || true' EXIT
 docker build -t "$viewport_image" - < .buildkite/viewport-proof.Dockerfile
 docker run --rm --network none -v "$PWD:/repo:ro" -w /repo \
   -e GESPANN_REQUIRE_VIEWPORT_PROOF=1 "$viewport_image" node --test test/viewport-proof.test.ts
+echo "+++ clean sandbox checkout uses the fixture HTTPS Git endpoint"
+docker run --rm --network none --add-host github.com:127.0.0.1 \
+  -v "$PWD/.gespann:/acceptance:ro" "$viewport_image" bash /acceptance/probe-git-https.sh
 docker image rm "$viewport_image" >/dev/null 2>&1 || true
 echo "+++ build"
 npm run build

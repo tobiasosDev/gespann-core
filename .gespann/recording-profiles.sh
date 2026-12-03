@@ -28,7 +28,7 @@ start_ssh_host() {
     --env "ACCEPTANCE_PRE_EXISTING=${ACCEPTANCE_PRE_EXISTING:-0}"
   )
   SSH_AUTHORIZED_KEY=$client_pub docker run --detach --init --name "$name" \
-    --label "$label" --network "$fixture_network" --user root --shm-size 128m \
+    --label "$label" --network "$fixture_network" --add-host github.com:127.0.0.1 --user root --shm-size 128m \
     --mount "type=bind,source=$GESPANN_PROJECT,target=/acceptance,readonly" \
     --mount "type=bind,source=$state,target=/fixture-state" \
     --env SSH_AUTHORIZED_KEY "${fixture_flags[@]}" "$image" /acceptance/recording-screen.sh ssh
@@ -72,8 +72,10 @@ case "$action" in
       fi
       state="$profile_dir/state"
       install -d -m 1777 "$profile_dir" "$state"
+      startup=(node /acceptance/supervise.mjs)
       if [[ "$profile" == remote ]]; then
-        provider_args=(--network "$fixture_network")
+        provider_args=(--network "$fixture_network" --add-host github.com:127.0.0.1 --user root)
+        startup=(bash /acceptance/recording-screen.sh remote)
       elif [[ "$profile" != docker ]]; then
         ssh_host="$name-host"
         start_ssh_host "$ssh_host" "$state" "$redis"
@@ -161,7 +163,7 @@ case "$action" in
         --env "ACCEPTANCE_CI_SCOPE=${ACCEPTANCE_CI_SCOPE:-0}" \
         --env "ACCEPTANCE_OPENROUTER=${ACCEPTANCE_OPENROUTER:-0}" \
         --env "ACCEPTANCE_SSH_FORKS=${ACCEPTANCE_SSH_FORKS:-0}" \
-        "$image" node /acceptance/supervise.mjs
+        "$image" "${startup[@]}"
       wait_for_profile "$name" "$url" "$profile_cookie"
       if (("${#worker_args[@]}" > 0)); then
         for ((attempt=0; attempt<100; attempt++)); do
