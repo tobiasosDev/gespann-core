@@ -217,11 +217,16 @@ pub fn sandbox_events(raw: &str, attempt: u32, journal: crate::journal::Journal)
         incomplete();
         return;
     }
-    let raw = raw.to_owned();
+    // Finish filtering before the writer takes a database connection. Registering a newly
+    // issued credential holds the filter while it updates its encrypted journal on that connection.
+    let events: Vec<_> = raw.lines().take(2048).filter_map(|line| {
+        let mut event = serde_json::from_str::<Event>(line).ok()?;
+        event.detail = Some(journal.text(event.detail.as_deref().unwrap_or("")).chars().take(160).collect());
+        Some(event)
+    }).collect();
     write(move |c, run| {
         let tx = c.unchecked_transaction()?;
-        for line in raw.lines().take(2048) {
-            let Ok(e) = serde_json::from_str::<Event>(line) else { continue };
+        for e in events {
             if !matches!(e.phase.as_str(), "Prepare step" | "Readiness" | "Screenshot" | "Teardown") || !(e.key.len() == 36 && e.key.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })) {
                 continue;
             }
@@ -231,10 +236,9 @@ pub fn sandbox_events(raw: &str, attempt: u32, journal: crate::journal::Journal)
             }
             let outcome = e.outcome.as_deref().filter(|x| matches!(*x, "ok" | "error"));
             let cache = e.cache.as_deref().filter(|x| matches!(*x, "hit" | "miss"));
-            let detail = journal.text(e.detail.as_deref().unwrap_or("")).chars().take(160).collect::<String>();
             tx.execute("insert into run_spans(run_id,attempt,source_key,phase,detail,started,ended,elapsed_ms,outcome,cache) values(?,?,?,?,?,?,?,?,?,?)
                 on conflict(run_id,attempt,source_key) do update set ended=excluded.ended,elapsed_ms=excluded.elapsed_ms,outcome=excluded.outcome,cache=excluded.cache where run_spans.ended is null and excluded.ended is not null",
-                params![run,attempt,format!("cli.{}",e.key),e.phase,detail,e.started,e.ended,e.elapsed_ms.filter(|v| (0..=86_400_000).contains(v)),outcome,cache])?;
+                params![run,attempt,format!("cli.{}",e.key),e.phase,e.detail,e.started,e.ended,e.elapsed_ms.filter(|v| (0..=86_400_000).contains(v)),outcome,cache])?;
         }
         tx.commit()
     });
