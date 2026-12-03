@@ -96,6 +96,7 @@ impl Output {
         match value {
             Value::String(text) => {
                 let typed = match path {
+                    "progress.checks[].id" | "verdict.checks[].id" => !text.trim().is_empty(),
                     "verdict.verdict" | "judged.outcome" => matches!(text.as_str(), "PASS" | "FAIL" | "BLOCKED" | "SKIP"),
                     "progress.checks[].result" | "verdict.checks[].result" => matches!(text.as_str(), "pass" | "fail" | "blocked" | "not_applicable"),
                     "verdict.references[].result" | "verdict.goals[].result" => matches!(text.as_str(), "met" | "missed" | "blocked"),
