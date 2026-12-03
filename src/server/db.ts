@@ -159,6 +159,8 @@ export interface Run {
   head: string;
   base: string;
   base_ref: string;
+  /** 1 when a PR webhook started the test. Existing and explicit tests may run on drafts. */
+  automatic: number;
   status: "queued" | "running" | "done" | "failed" | "cancelled";
   outcome: "PASS" | "FAIL" | "BLOCKED" | "SKIP" | null;
   /** JSON: the judged verdict (verdict, problems). */
@@ -436,6 +438,7 @@ export class Db {
     if (!rcols.has("progress")) this.sql.exec("alter table runs add column progress text");
     if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
     if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
+    if (!rcols.has("automatic")) this.sql.exec("alter table runs add column automatic integer not null default 0");
     if (!rcols.has("fork")) this.sql.exec("alter table runs add column fork integer not null default 0");
     const scols = new Set((this.sql.prepare("pragma table_info(slots)").all() as { name: string }[]).map((c) => c.name));
     try {
@@ -945,9 +948,9 @@ export class Db {
     this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${line}\n`, id);
   }
 
-  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; branch?: string | null; summary?: string | null }): number {
+  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null }): number {
     return this.run(
-      "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork, branch, summary) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
+      "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork, automatic, branch, summary) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
       r.project_id,
       r.pr,
       r.title,
@@ -957,6 +960,7 @@ export class Db {
       r.token,
       now(),
       r.fork ? 1 : 0,
+      r.automatic ? 1 : 0,
       r.branch ?? null,
       r.summary ?? null,
     );
@@ -976,8 +980,7 @@ export class Db {
    * A newer push supersedes the PR's queued and running runs: one test per PR at a time, the newest.
    * A running run's job keeps its sandbox until the worker sees the cancel and has torn the copy down.
    */
-  supersedeRuns(projectId: number, pr: number): Run[] {
-    const reason = "superseded by a newer push";
+  supersedeRuns(projectId: number, pr: number, reason = "superseded by a newer push"): Run[] {
     const running = this.all<Run>("select * from runs where project_id = ? and pr = ? and status = 'running'", projectId, pr);
     for (const r of running) this.run("update runs set status = 'cancelled', finished = ?, error = ? where id = ?", now(), reason, r.id);
     return [...this.cancelQueuedRuns(projectId, pr, reason), ...running];

@@ -9,6 +9,8 @@ import { BRANCH_RE, projectBranches, storeBranches, targetBranches } from "../sr
 import { gateState } from "../src/server/gate.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
+import { report } from "../src/server/jobs.ts";
+import { judge } from "../src/verify/verdict.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
 
 const RECIPE = (branches = "") => `
@@ -48,7 +50,10 @@ class FakeGithub {
     this.calls.push("check");
     return 1;
   }
-  async updateCheck() {}
+  conclusions: (string | undefined)[] = [];
+  async updateCheck(_i: number, _r: string, _id: number, fields: { conclusion?: string }) {
+    this.conclusions.push(fields.conclusion);
+  }
   async setDraft(_i: number, _id: string, draft: boolean) {
     this.calls.push(draft ? "draft" : "ready");
     this.current = { ...this.current, draft };
@@ -91,7 +96,7 @@ function setup(recipe = RECIPE()) {
     await new Promise((ok) => setTimeout(ok, 30)); // the handler runs after the 202
   };
   const runs = () => db.runs(id).length;
-  return { db, gh, api, send, runs, id };
+  return { db, gh, api, send, runs, id, config };
 }
 
 test("target branches: stored as names, null leaves them to the recipe, empty means any", () => {
@@ -224,4 +229,33 @@ test("target branches: the setting refuses what is not a branch name", async () 
   assert.equal((await api("/branches", { branches: "main" })).status, 400);
   assert.equal((await api("/branches", { branches: Array.from({ length: 31 }, (_, i) => `b${i}`) })).status, 400);
   assert.deepEqual((await api("/repo-branches")).json.branches, ["main", "develop", "t3/some-agent-branch"], "the default branch first");
+});
+
+test("retargeting out of scope cancels the old test and its late result cannot update the PR", async () => {
+  const { db, gh, send, id, config } = setup(RECIPE("main"));
+  await send({ action: "opened", pull_request: gh.current });
+  const run = db.runs(id)[0]!;
+  db.updateRun(run.id, { status: "running" });
+  gh.current = pr("develop");
+  await send({ action: "edited", changes: { base: {} }, pull_request: gh.current });
+  assert.equal(db.run_(run.id)?.status, "cancelled");
+  assert.equal(gh.conclusions.at(-1), "neutral");
+
+  const judged = judge(JSON.stringify({ verdict: "PASS", summary: "Works.", checks: [{ expect: "Works", observed: "Works", result: "pass", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
+  await report({ db, config, github: () => gh as unknown as Github }, db.project(id)!, { ...run, status: "done", outcome: "PASS" }, judged, ["a.png"], () => {});
+  assert.deepEqual(gh.comments, []);
+  assert.equal(gh.conclusions.at(-1), "neutral");
+});
+
+test("an author draft pauses automatic testing and an explicit test of a draft can still run", async () => {
+  const { db, gh, api, send, id } = setup();
+  await send({ action: "opened", pull_request: gh.current });
+  const automatic = db.runs(id)[0]!;
+  gh.current = pr("main", { draft: true });
+  await send({ action: "converted_to_draft", pull_request: gh.current });
+  assert.equal(db.run_(automatic.id)?.status, "cancelled");
+  const manual = await api("/runs", { pr: 7 });
+  assert.equal(manual.status, 200);
+  await send({ action: "converted_to_draft", pull_request: gh.current });
+  assert.equal(db.runs(id)[0]?.status, "queued");
 });
