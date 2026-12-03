@@ -1,3 +1,4 @@
+import { logTimings, publishPhase, recordPush, waitPhase } from "./timings.ts";
 import { alertJobEnded } from "./alerts.ts";
 import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
@@ -169,28 +170,31 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
       const reason = matchesPull(run, pull) ? "the pull request is outside automatic testing" : "the pull request changed target branch";
       await neutralizeObsoleteCheck(gate, p, { ...run, check_run_id: checkId }, reason).catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     } else if (checkId) {
-      await gh
-        .updateCheck(p.installation_id, p.repo, checkId, {
+      await publishPhase(d.db, run.id, "Publish check", () => gh.updateCheck(p.installation_id, p.repo, checkId, {
           status: "completed",
           conclusion,
           // The same words as the comment's title; a run gespann could not finish says so, never as the PR's failure.
           title: checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref }),
           summary: body.slice(0, 60_000),
-        })
+        }), !!judged?.verdict && !conflict)
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     }
     // A comment when there is something to read: a verdict, a tracker notice or a held PR that needs a person. Runs of
     // one PR run side by side; one of an older push that ends last must not replace the newer result.
+    if (current && pull && judged?.verdict && !d.db.sql.prepare("select 1 from run_clocks where run_id=? and pushed is not null").get(run.id)) {
+      void recordPush(d.db, gh, p.installation_id, pull, run.id).catch(() => {});
+    }
     if (!current) log(pull ? "this result is no longer current: it does not update the PR comment" : "could not read the PR: its comment stays as it is");
     // A PR with merge conflicts gets the comment too: it tells the PR's agent to update the branch.
     else if ((outcome !== "SKIP" && (judged?.verdict || currentRun.tracker_notice)) || conflict || state === "failed" || state === "skipped") {
-      const commentId = await upsertComment(gate, p, run.pr, body).catch((err: Error) => {
+      const commentId = await publishPhase(d.db, run.id, "Publish comment", () => upsertComment(gate, p, run.pr, body)).catch((err: Error) => {
         log(`could not comment on the PR: ${err.message}`);
         return null;
       });
       if (commentId) d.db.updateRun(run.id, { comment_id: commentId });
     }
   });
+  if (run.status === "failed") logTimings(d.db, run.id);
 }
 
 /**
@@ -240,15 +244,13 @@ async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: 
     const p = d.db.project(started.id) ?? started; // the merge gate as it is now
     const checkId = d.db.run_(run.id)?.check_run_id ?? run.check_run_id;
     if (checkId)
-      await d
-        .github()
-        .updateCheck(p.installation_id, p.repo, checkId, {
+      await publishPhase(d.db, run.id, "Publish check", () => d.github().updateCheck(p.installation_id, p.repo, checkId, {
           status: "completed",
           conclusion: "skipped",
           // The same title as the comment's (comment.ts headline): one source for both.
           title: checkTitle({ outcome: "SKIP", judged: null, error: reason, conflict: null, baseRef: run.base_ref }),
           summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. Fix them, then push or start gespann again.`,
-        })
+        }))
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     const pull = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
     if (pull && pull.state === "open" && gated(p, pull) && matchesPull(run, pull) && d.db.runsOfPr(p.id, run.pr, 1)[0]?.id === run.id) {
@@ -258,7 +260,7 @@ async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: 
       });
       const line = state === "approved" ? gateLine(state, d.db.hold(p.id, run.pr)?.approved_by) : state ? gateLine("failed") : "";
       const body = runComment(d.config.baseUrl, { ...run, outcome: "SKIP", error: reason }, null, [], line);
-      const commentId = await upsertComment(gate, p, run.pr, body).catch((err: Error) => {
+      const commentId = await publishPhase(d.db, run.id, "Publish comment", () => upsertComment(gate, p, run.pr, body)).catch((err: Error) => {
         log(`could not comment on the PR: ${err.message}`);
         return null;
       });
@@ -279,6 +281,7 @@ export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: 
 /** "go" when the run may take a sandbox now; otherwise the job went back into the queue or the run ended. */
 export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run, log: (s: string) => void): Promise<"go" | "later" | "skipped"> {
   if (p.source) return "go";
+  waitPhase(d.db, run.id, "Upstream CI");
   const created = Date.parse(run.created);
   let checks: OtherChecks | null = null;
   let unread = "";
@@ -300,6 +303,7 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
       ? { kind: "go", note: `could not read the PR's other checks for an hour (${unread}): testing anyway` }
       : { kind: "wait", ms: Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn), line: `could not read the PR's other checks (${unread}): trying again` };
   if (step.kind === "go") {
+    waitPhase(d.db, run.id, "Queue wait");
     if (step.note) log(step.note);
     if (checks?.checkRuns === false && !job.log.includes("could not read check runs")) log("the GitHub App could not read check runs: check its Checks permission");
     if (checks && !checks.statuses && !job.log.includes("commit statuses")) log("the GitHub App may not read commit statuses: only check runs count as other checks");
@@ -307,6 +311,7 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
   }
   if (step.kind === "skip") {
     await skipForChecks(d, p, run, step.reason, log);
+    logTimings(d.db, run.id);
     return "skipped";
   }
   const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1) ?? "";
@@ -410,7 +415,9 @@ async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project)
     }
   }
   // Noted once the module took it: a call that failed is asked again, one that went through never.
-  if (!d.db.noteEnded(job.id) || !d.mailer || !d.config) return;
+  if (!d.db.noteEnded(job.id)) return;
+  if (j.run_id && (p.source || d.db.run_(j.run_id)?.status !== "failed")) logTimings(d.db, j.run_id);
+  if (!d.mailer || !d.config) return;
   // Once per job, after the note. The orchestrator does not wait for the mail server.
   void alertJobEnded({ db: d.db, config: d.config, mailer: d.mailer }, job.id).catch((err: unknown) => console.error(JSON.stringify({ level: "error", at: "alerts", job: job.id, message: errText(err) })));
 }

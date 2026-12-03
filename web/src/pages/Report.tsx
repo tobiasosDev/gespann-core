@@ -1,3 +1,4 @@
+import { spanTime } from "../components/Timeline.tsx";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { Cause, Outcome, WeeklyReport } from "../api.ts";
 import { Badge, Card, CardHeader, cn, Empty } from "../components/ui.tsx";
@@ -69,6 +70,10 @@ export function Report({ id, week }: { id: number; week: string | null }) {
         </div>
       </div>
 
+      {r.timing && <Card className="mb-6">
+        <CardHeader title="Push to verdict" description={r.timing.samples ? `Median ${spanTime(r.timing.median_ms)} · p90 ${spanTime(r.timing.p90_ms)} · ${r.timing.samples} measured ${r.timing.samples === 1 ? "push" : "pushes"}` : "No measured pushes this week."} />
+        {!!r.timing.slowest.length && <div className="px-4 py-3 text-small">Most time spent: {r.timing.slowest.map(s => `${s.phase} (${spanTime(s.ms)})`).join(" · ")}</div>}
+      </Card>}
       {r.runs === 0 ? (
         <Card>
           <Empty>No test ended this week.{r.merged ? ` ${r.merged} ${r.merged === 1 ? "PR was" : "PRs were"} merged.` : ""}</Empty>

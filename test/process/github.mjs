@@ -36,6 +36,7 @@ export async function github(t, { fork = false, failPublication = false, beforeC
       return { status: 204 };
     }
     assert.equal(headers.authorization, "Bearer fixture-installation-token");
+    if (method === "GET" && path === `${prefix}/activity`) return json([]);
     if (method === "GET" && path === `${prefix}/pulls/7`) return json(pr);
     if (method === "GET" && path === `${prefix}/pulls/7/files`) return json([{ filename: "cart.html" }]);
     if (method === "GET" && path.startsWith(`${prefix}/compare/`)) {

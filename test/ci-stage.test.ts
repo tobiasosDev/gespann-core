@@ -193,3 +193,26 @@ test("ci stage: an installation cooldown cannot hold the job past its one-hour f
   assert.match(s.db.job(s.job.id)?.log ?? "", /rate limiting this installation\): testing anyway/);
   assert.equal(requests, 1, "fallback does not poll GitHub during the cooldown");
 });
+
+test("deferred CI keeps a single wait, distinct from the queue after green", async () => {
+  const checks = { ...none, pending: ["build"], passed: [] as string[] };
+  const t = setup(checks);
+  await t.ask();
+  await t.ask();
+  checks.pending = [];
+  checks.passed = ["build"];
+  assert.equal(await t.ask(), "go");
+  const spans = t.db.sql.prepare("select phase,ended from run_spans where run_id=? order by id").all(t.id);
+  assert.deepEqual(spans.map(s => s.phase), ["Queue wait","Upstream CI","Queue wait"]);
+  assert.ok(spans[0]?.ended && spans[1]?.ended);
+  assert.equal(spans[2]?.ended, null);
+});
+
+test("timing storage failure leaves CI admission and run completion available", async () => {
+  const t = setup({ ...none, passed: ["build"] });
+  t.db.sql.exec("drop table run_spans");
+  assert.equal(await t.ask(), "go");
+  t.db.updateRun(t.id, {status: "running", started: new Date().toISOString()});
+  const { runSpans } = await import("../src/server/timings.ts");
+  assert.ok(runSpans(t.db,t.id).some(s => s.phase === "Timing incomplete"));
+});

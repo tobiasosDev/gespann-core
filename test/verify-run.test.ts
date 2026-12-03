@@ -70,6 +70,22 @@ test("prepare brings the copy up, passes values through GESPANN_ENV, finish tear
   assert.deepEqual(f.alongside, [{ name: "golden", exit: 0, required: true }]);
   assert.equal(readFileSync(join(c.work, "order"), "utf8"), "up\ndown\ncleanup\n");
   assert.ok(existsSync(join(c.work, "result.json")));
+  const envelope = JSON.parse(readFileSync(join(c.work, "result.json"), "utf8")).timing;
+  assert.match(envelope.events, /"phase":"Teardown"/, "the result carries observations without a second sandbox request");
+  // The CLI never waits for the optional timing writer.
+  for (const until = Date.now() + 3000; Date.now() < until; ) {
+    const file = join(c.work, "timings.jsonl");
+    if (existsSync(file) && readFileSync(file, "utf8").split("\n").some(l => l.includes('"detail":"bye"') && l.includes('"ended":'))) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const spans = readFileSync(join(c.work, "timings.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  for (const [phase, detail] of [["Prepare step","port"], ["Readiness","svc"], ["Teardown","bye"]]) {
+    const [start,end] = spans.filter(s => s.phase === phase && s.detail === detail);
+    assert.equal(start.ended, undefined);
+    assert.equal(end.key, start.key);
+    assert.ok(end.ended >= start.started);
+    assert.equal(end.outcome, "ok");
+  }
 });
 
 test("finish holds the verdict to the feature flags found in the diff", async () => {
@@ -362,7 +378,7 @@ test("retrying a planned check supersedes its initial result even when the final
 
 test("finish reconciles the observed plan after deletion or replacement of progress.json", async (t) => {
   const c = ctx();
-  t.after(() => rmSync(c.root, { recursive: true, force: true }));
+  t.after(() => rmSync(c.root, { recursive: true, force: true, maxRetries: 3 }));
   const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv: { up: "true", down: "true", url: "$TEST_COPY_URL" }');
   assert.ok((await prepare(c, r)).ok);
   const progressFile = join(c.work, "progress.json");
@@ -396,7 +412,7 @@ test("finish reconciles the observed plan after deletion or replacement of progr
 
 test("finish accepts legacy demo verdict files with omitted or null unflagged state", async (t) => {
   const c = ctx();
-  t.after(() => rmSync(c.root, { recursive: true, force: true }));
+  t.after(() => rmSync(c.root, { recursive: true, force: true, maxRetries: 3 }));
   const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv: { up: "true", down: "true", url: "$TEST_COPY_URL" }');
   assert.ok((await prepare(c, r)).ok);
   const expect = "The demo home page displays a Release notes link.";
@@ -799,4 +815,18 @@ test("prepare returns as soon as env.up has started a daemon that keeps running"
   assert.ok((await prepare(c, r)).ok);
   assert.ok(Date.now() - t0 < 10_000, `prepare took ${Date.now() - t0} ms`);
   await finish(c, r, 1000);
+});
+
+test("a quick check keeps both clocks even when no worker polled it while it ran", async () => {
+  const { writeProgress } = await import("../src/verify/timings.ts");
+  const c = ctx();
+  mkdirSync(c.work);
+  const update = (result: string | null, at: number) => writeProgress(c.work, JSON.stringify({ checks: [{ expect: "visible", result }] }), at);
+  update(null, 1000);
+  update("running", 1050);
+  update("pass", 1150);
+  update("pass", 1250);
+  const snapshot = JSON.parse(readFileSync(join(c.work, "progress.json"), "utf8"));
+  assert.equal(snapshot.plannedMs, 1000);
+  assert.deepEqual(snapshot.checks, [{ expect: "visible", result: "pass", startedMs: 1050, endedMs: 1150 }]);
 });

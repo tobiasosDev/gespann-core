@@ -156,15 +156,20 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
         }
         _ => {}
     }
-    match body(&cx, &p).await {
-        Ok(Flow::Ended) => {}
-        Ok(Flow::Done) => {
-            // Stopped and freed while the job still counts as running, so no other job takes a sandbox mid-stop.
-            release_slots(&cx).await;
-            finish(&cx, if cx.stopped() { "cancelled" } else { "done" }, None);
+    crate::timing::scope(&ctx.db, job.run_id, async {
+        if job.restarts > 0 { crate::timing::takeover(); }
+        // Keep the large run future out of the timing scope and its caller.
+        match Box::pin(body(&cx, &p)).await {
+            Ok(Flow::Ended) => return,
+            Ok(Flow::Done) => {
+                // Stopped and freed while the job still counts as running, so no other job takes a sandbox mid-stop.
+                release_slots(&cx).await;
+                finish(&cx, if cx.stopped() { "cancelled" } else { "done" }, None);
+            }
+            Err(e) => failed(&cx, &p, &format!("{e:#}")).await,
         }
-        Err(e) => failed(&cx, &p, &format!("{e:#}")).await,
-    }
+        crate::timing::finished();
+    }).await;
 }
 
 async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
@@ -324,7 +329,7 @@ fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
 async fn release_slots(cx: &Cx<'_>) {
     let db = &cx.ctx.db;
     for s in db.slots(cx.job.project_id).unwrap_or_default().into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
-        let _ = cx.sb().stop(&s.sandbox_id).await;
+        let _ = crate::timing::measured(0, "Sandbox stop", cx.sb().stop(&s.sandbox_id)).await;
         if s.fork {
             match cx.sb().remove(&s.sandbox_id).await {
                 Ok(()) => {
