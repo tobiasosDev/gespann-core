@@ -5,6 +5,7 @@ import { checkoutTokens } from "./github-checkout-tokens.mjs";
 import { renderCommentMarkdown } from "/opt/fixture/comment-renderer/comment-markdown.mjs";
 import { createLifecycle, validAppJwt } from "./github-lifecycle.mjs";
 import { createCiFixture } from "./github-ci-history.mjs";
+import { mediaPulls } from "./fixture-media.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo } from "./fixture-setup.mjs";
 import { performancePr } from "./fixture-goal.mjs";
@@ -98,6 +99,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   const accounts = routing || process.env.ACCEPTANCE_ALLOWLIST === "1" ? [user, guest, mailUser, writer] : [user, mailUser, writer];
   const lifecycle = createLifecycle(saved.lifecycle ?? {}, repositories, installation);
   const oauthCodes = new Map();
+  const mediaClosed = new Map(saved.mediaClosed);
   const supportsIssueGoals = process.env.ACCEPTANCE_ISSUE_GOALS === "1";
   const supportsUpstreamCi = process.env.ACCEPTANCE_UPSTREAM_CI === "1";
   const supportsFork = existsSync("/app/dist/server/fork.js");
@@ -168,8 +170,20 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       base: pr.base.sha, baseRef: pr.base.ref, draft: pr.draft, labels: pr.labels, fork: pr.head.repo.full_name !== pr.base.repo.full_name, authorAssociation: pr.author_association, checks: [...checks], comments: [...comments],
     });
     const otherRepos = Object.fromEntries(otherPulls.map((pull) => [pull.repo, state(pull)]));
-    writeFileSync(temp, JSON.stringify({ ...state(demoPull), providerChanged, imagesEnabled, issueLinked, linearNamed, jiraNamed, cloudNamed, lifecycle: lifecycle.snapshot(), ...ci.snapshot(), otherRepos, visibility: Object.fromEntries(repositories.map((repo) => [repo.full_name, repo.private])) }));
+    writeFileSync(temp, JSON.stringify({ ...state(demoPull), providerChanged, imagesEnabled, issueLinked, linearNamed, jiraNamed, cloudNamed, lifecycle: lifecycle.snapshot(), ...ci.snapshot(), mediaClosed: [...mediaClosed], otherRepos, visibility: Object.fromEntries(repositories.map((repo) => [repo.full_name, repo.private])) }));
     renameSync(temp, stateFile);
+  }
+
+  function mediaPull(pull) {
+    const closedAt = mediaClosed.get(pull.number) ?? null;
+    const pr = demoPull.pr;
+    const repo = { ...pr.base.repo, id: closedAt && pull.replacement ? 2099 : pr.base.repo.id };
+    return {
+      ...pr, number: pull.number, title: pull.title, body: "", draft: false, labels: [],
+      state: closedAt ? "closed" : "open", closed_at: closedAt, merged: false,
+      base: { ...pr.base, repo }, head: { ...pr.head, repo },
+      html_url: `${origin}${prefix}/${demoPull.repo}/pull/${pull.number}`,
+    };
   }
 
   const checkout = checkoutTokens(process.env.ACCEPTANCE_STATE_DIR ?? dirname(stateFile));
@@ -326,6 +340,8 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       });
     }
     if (method === "GET" && path === `${apiRepo}/pulls/41` && pull === demoPull) return json({ number: 41, title: "Show a welcome heading", state: "closed", merged: true, merged_at: "2026-11-20T12:00:00.000Z", html_url: `${origin}${prefix}/${demoPull.repo}/pull/41`, base: pr.base, head: pr.head });
+    const media = pull === demoPull && mediaPulls.find(({ number }) => path === `${apiRepo}/pulls/${number}`);
+    if (method === "GET" && media) return json(mediaPull(media));
     const historical = pull === demoPull && retentionPulls.find((item) => path === `${apiRepo}/pulls/${item.number}`);
     if (method === "GET" && historical) return json({ ...historical, state: "closed", merged_at: historical.merged ? historical.closed_at : null, html_url: `${origin}${prefix}/${demoPull.repo}/pull/${historical.number}`, base: pr.base, head: pr.head });
     if (pull === demoPull && process.env.ACCEPTANCE_DATA_REPAIR === "1" && method === "GET" && path === `${apiRepo}/pulls/47`) return json({
@@ -429,11 +445,38 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     });
   }
 
-  async function browser(request, { deliver, pushDemoHead, pushScanHead, demoMain, advanceDemoMain }) {
+  async function browser(request, { deliver, pushDemoHead, pushScanHead, demoMain, advanceDemoMain, mediaFixture }) {
     const { pathname, searchParams, search } = new URL(request.url);
     const oldPullPrefix = `${prefix}/${demoRepo}/pull/`;
     if (demoPull.repo !== demoRepo && pathname.startsWith(oldPullPrefix)) {
       return Response.redirect(`${origin}${prefix}/${demoPull.repo}/pull/${pathname.slice(oldPullPrefix.length)}${search}`, 308);
+    }
+    const media = mediaFixture && mediaPulls.find(({ number }) => pathname === `${prefix}/${demoPull.repo}/pull/${number}`);
+    if (media) {
+      if (request.method === "POST") {
+        if (request.headers.get("origin") !== origin) return new Response("Invalid origin", { status: 403 });
+        const action = (await request.formData()).get("action");
+        if (action === "seed" && !mediaClosed.has(media.number)) mediaFixture.seed(media);
+        else if (action === "close" && mediaFixture.describe(media.number)) {
+          mediaClosed.set(media.number, new Date(Date.now() - 20 * 86_400_000).toISOString());
+          save();
+          const pr = mediaPull(media);
+          const response = await deliver(webhook("pull_request", { id: pr.base.repo.id, repo: demoPull.repo }, {
+            action: "closed", number: media.number, pull_request: pr,
+          }, lifecycle.idFor(demoPull)));
+          if (!response.ok) return new Response("The app rejected the fixture webhook.", { status: 502 });
+          await mediaFixture.sweep();
+        } else return new Response("Seed the aged run first", { status: 409 });
+        return Response.redirect(`${origin}${pathname}`, 303);
+      }
+      const run = mediaFixture.describe(media.number);
+      const pr = mediaPull(media);
+      return html(media.title, `<h1>#${media.number} ${media.title}</h1>
+        <p>GitHub reports ${pr.state} for repository ID ${pr.base.repo.id}.</p>
+        ${run ? `<p>Media files still on disk: ${run.files.map(escape).join(", ") || "none"}.</p>
+          <p><a href="/runs/${run.id}">Cancelled run</a></p>` : ""}
+        <form method="post">${run ? (pr.state === "open" ? '<button name="action" value="close">Send aged closure and sweep media</button>' : "")
+          : '<button name="action" value="seed">Seed cancelled run with unpublished media</button>'}</form>`);
     }
     const scenarioPull = pathname.startsWith(`${prefix}/${demoPull.repo}/pull/`) && scenarioPulls.get(Number(pathname.split("/").at(-1)));
     if (scenarioPull && request.method === "GET") {

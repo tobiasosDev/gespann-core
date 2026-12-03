@@ -145,6 +145,12 @@ docker run --rm --network none -e DATA_DIR=/tmp \
   -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
   "$image" node /acceptance/probe-github-lifecycle.mjs
 
+echo "+++ the acceptance copy supplies aged media closure cases"
+docker run --rm --network none -e DATA_DIR=/tmp \
+  -v "$PWD/.gespann:/acceptance:ro" \
+  -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
+  "$image" node /acceptance/probe-media.mjs
+
 echo "+++ the acceptance copy can read the image's capabilities"
 (
   export GESPANN_RUN=ci
