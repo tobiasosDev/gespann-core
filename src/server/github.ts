@@ -157,13 +157,24 @@ export interface CommitStatus {
   context: string;
   state: string;
   target_url?: string | null;
+  creator?: { id?: number };
 }
 
 /** The PR head's other checks: the fast stages that must pass before an agent spends a sandbox on it. */
+export interface CheckIdentity {
+  source: "check" | "status";
+  name: string;
+  producer: string | null;
+}
+
 export interface OtherChecks {
+  observations?: { check: CheckIdentity; result: "failed" | "success" | "other" }[];
+  complete?: boolean;
   pending: string[];
   failed: string[];
   passed: string[];
+  /** Checks that explicitly succeeded. Neutral and skipped still satisfy ordinary admission. */
+  successful?: string[];
   /** False when the app may not read commit statuses (permission "Commit statuses: read"); only check runs count then. */
   statuses: boolean;
   /** False when GitHub refused access to check runs. */
@@ -173,19 +184,26 @@ export interface OtherChecks {
 
 const FAILED = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale", "error"]);
 
-export function otherChecks(runs: CheckRun[], statuses: CommitStatus[] | null, slug?: string): OtherChecks {
-  const out: OtherChecks = { pending: [], failed: [], passed: [], statuses: statuses !== null };
+export function otherChecks(runs: CheckRun[], statuses: CommitStatus[] | null, slug?: string, complete = statuses !== null): OtherChecks {
+  const observations: NonNullable<OtherChecks["observations"]> = [];
+  const out = { observations, complete, pending: [] as string[], failed: [] as string[], passed: [] as string[], successful: [] as string[], statuses: statuses !== null };
   for (const r of runs) {
     if (r.name === CHECK_NAME || (slug && r.app?.slug === slug)) continue;
+    observations.push({ check: { source: "check", name: r.name, producer: r.app?.id !== undefined ? String(r.app.id) : r.app?.slug ?? null },
+      result: r.status !== "completed" ? "other" : r.conclusion === "success" ? "success" : FAILED.has(r.conclusion ?? "") ? "failed" : "other" });
     if (r.status !== "completed") out.pending.push(r.name);
     else if (FAILED.has(r.conclusion ?? "")) out.failed.push(r.name);
     else out.passed.push(r.name);
+    if (r.status === "completed" && r.conclusion === "success") out.successful.push(r.name);
   }
   for (const s of statuses ?? []) {
     if (s.context === CHECK_NAME) continue;
+    observations.push({ check: { source: "status", name: s.context, producer: s.creator?.id === undefined ? null : String(s.creator.id) },
+      result: s.state === "success" ? "success" : FAILED.has(s.state) ? "failed" : "other" });
     if (s.state === "pending") out.pending.push(s.context);
     else if (FAILED.has(s.state)) out.failed.push(s.context);
     else out.passed.push(s.context);
+    if (s.state === "success") out.successful.push(s.context);
   }
   return out;
 }
@@ -554,7 +572,7 @@ export class Github {
       const statusesAvailable = await this.readCiPages(installationId, token, path + "/status", statuses, signal, db, "statuses");
       const until = db.ciRetryAt(installationId);
       if (until && until <= Date.now()) db.clearExpiredCiBackoff(installationId, Date.now());
-      const checks = otherChecks(runs, statusesAvailable ? statuses : null, this.app.slug);
+      const checks = otherChecks(runs, statusesAvailable ? statuses : null, this.app.slug, runsAvailable && statusesAvailable);
       if (!runsAvailable) return { ...checks, checkRuns: false };
       if (!baseRef || !statusesAvailable || !checks.passed.length || !(checks.pending.length || checks.failed.length)) return checks;
       const required = await this.requiredChecks(installationId, repo, baseRef, db).catch(() => null);

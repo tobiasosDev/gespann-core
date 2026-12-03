@@ -1,5 +1,5 @@
 import { serve as listen } from "@hono/node-server";
-import { createApp, drainWebhooks, githubApp, sealStoredGithubApp } from "./app.ts";
+import { createApp, drainWebhooks, githubApp, sealStoredGithubApp, startCiRecovery } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { AGENT_READY, Db } from "./db.ts";
 import { capFor, loadServerModule, priorityFor } from "./extension.ts";
@@ -37,6 +37,7 @@ export async function serve(): Promise<void> {
   db.recoverRunQueue();
   if (!config.lite) {
     startPrSync({ db, github });
+    startCiRecovery(deps);
     const retry = () => void drainRunPublications({ db, github, config }).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "publish runs", message: err.message })));
     retry();
     setInterval(retry, 5000).unref();

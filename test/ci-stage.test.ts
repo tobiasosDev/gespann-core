@@ -1,3 +1,5 @@
+import { recoverCiSkippedRuns } from "../src/server/app.ts";
+import { internalToken } from "../src/server/internal.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -7,7 +9,7 @@ import { test } from "node:test";
 import { type GithubApp, loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { runComment } from "../src/server/gate.ts";
-import { type CheckRun, Github, GithubRateLimited, type OtherChecks, otherChecks } from "../src/server/github.ts";
+import { type CheckRun, Github, GithubRateLimited, type OtherChecks, otherChecks, type PullRequest } from "../src/server/github.ts";
 import { awaitChecks, CI_GRACE_MS, CI_MAX_WAIT_MS, CI_POLL_MS, ciStep, report } from "../src/server/jobs.ts";
 import { judge } from "../src/verify/verdict.ts";
 import { startJob } from "./jobs.ts";
@@ -25,7 +27,10 @@ test("other checks: gespann's own check never counts; check runs and commit stat
     ],
     "gespann-app",
   );
-  assert.deepEqual(c, { pending: ["lint", "buildkite/acme/checks"], failed: ["e2e", "buildkite/acme/smoke", "gespann-integration"], passed: ["check", "docs"], statuses: true });
+  const { observations, complete, ...summary } = c;
+  assert.equal(complete, true);
+  assert.equal(observations?.length, 7);
+  assert.deepEqual(summary, { pending: ["lint", "buildkite/acme/checks"], failed: ["e2e", "buildkite/acme/smoke", "gespann-integration"], passed: ["check", "docs"], successful: ["check"], statuses: true });
   assert.equal(otherChecks([], null).statuses, false);
 });
 
@@ -78,12 +83,24 @@ test("ci stage: a red check skips, a running one waits, green goes; no checks ge
   assert.match(late.kind === "go" ? (late.note ?? "") : "", /still run after 60 min \(a, b, c, d, e and 2 more\): testing anyway/);
 });
 
-function setup(checks: OtherChecks | Error) {
+const RECOVERY_RECIPE = `
+version: 1
+trigger:
+  paths: ["src/**"]
+  label: test-me
+env:
+  up: "true"
+  down: "true"
+  url: http://127.0.0.1:3000
+`;
+
+function setup(checks: OtherChecks | Error, shared = false) {
   const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-ci-")) });
-  const db = new Db(":memory:");
+  const path = join(config.dataDir, "test.sqlite");
+  const db = new Db(shared ? path : ":memory:");
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
-  db.updateProject(p, { sandbox_id: "fresh", setup: "ready", recipe: "version: 1", active: 1 });
+  db.updateProject(p, { sandbox_id: "fresh", setup: "ready", recipe: RECOVERY_RECIPE, active: 1 });
   const id = db.createRun({ project_id: p, pr: 4, title: "t", head: "h", base: "b", base_ref: "main", token: "0".repeat(32) });
   db.updateRun(id, { check_run_id: 11 });
   const updates: { status?: string; conclusion?: string; title?: string; summary?: string }[] = [];
@@ -102,14 +119,17 @@ function setup(checks: OtherChecks | Error) {
       if (checks instanceof Error) throw checks;
       return checks;
     },
+    createCheck: async () => 12,
+    comment: async () => 1,
     updateCheck: async (_i: number, _r: string, _id: number, f: { status?: string; conclusion?: string; title?: string; summary?: string }) => void updates.push(f),
   } as unknown as Github;
   const job = db.job(db.enqueue(p, "run", id))!;
+  const files = ["src/app.ts"];
+  Object.assign(github, { matchChangedFiles: async (_installation: number, _repo: string, _pr: PullRequest, matches: (file: string) => boolean) => files.some(matches) ? "match" : "no-match" });
   startJob(db, job.id);
-  const deps = { db, github: () => github, config };
-  /** What the orchestrator asks before it takes a sandbox (POST /internal/runs/:id/await-checks). */
-  const ask = () => awaitChecks(deps, db.job(job.id)!, db.project(p)!, db.run_(id)!, (l) => db.appendLog(job.id, l));
-  return { db, deps, job, id, updates, ask };
+  const deps = { db, github: () => github, githubReady: () => true, config };
+  const ask = () => awaitChecks(deps, db.job(job.id)!, db.project(p)!, db.run_(id)!, (line) => db.appendLog(job.id, line));
+  return { db, deps, job, id, updates, ask, pull, files, path, setChecks: (value: OtherChecks) => { checks = value; } };
 }
 
 test("ci stage: a run waiting for CI leaves the neutral check of a head a person approved", async () => {
@@ -145,6 +165,7 @@ test("ci stage: a run whose PR failed its other checks ends as SKIP without a sa
   const r = t.db.run_(t.id)!;
   assert.equal(r.status, "done");
   assert.equal(r.outcome, "SKIP");
+  assert.deepEqual(JSON.parse(r.ci_failed!), ["check"]);
   assert.equal(r.error, "the PR's other checks failed first (check); gespann tests once they pass");
   assert.equal(t.updates.at(-1)?.conclusion, "skipped");
   assert.equal(t.updates.at(-1)?.title, "Skipped: other checks failed first");
@@ -177,7 +198,7 @@ test("github: a source GitHub refuses for good (404) counts as none; a 502 throw
     return json({ message: "Not Found" }, 404);
   }) as typeof fetch;
   const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
-  assert.deepEqual(await gh.otherChecks(9, "acme/shop", "h", db), { pending: [], failed: [], passed: ["buildkite/acme"], statuses: true, checkRuns: false });
+  assert.deepEqual(await gh.otherChecks(9, "acme/shop", "h", db), { ...otherChecks([], [{ context: "buildkite/acme", state: "success" }]), complete: false, checkRuns: false });
   statusCode = 502;
   await assert.rejects(gh.otherChecks(9, "acme/shop", "different-head", db), /GitHub 502/);
 });
@@ -236,7 +257,9 @@ test("deferred CI keeps a single wait, distinct from the queue after green", asy
   const checks = { ...none, pending: ["build"], passed: [] as string[] };
   const t = setup(checks);
   await t.ask();
+  startJob(t.db, t.job.id);
   await t.ask();
+  startJob(t.db, t.job.id);
   checks.pending = [];
   checks.passed = ["build"];
   assert.equal(await t.ask(), "go");
@@ -488,4 +511,166 @@ test("a green retry's acceptance summary still links the same head's earlier fai
   assert.match(text, /First \[SKIP\].*CI failed first.*Current \[PASS\]/);
   assert.equal(t.db.completedAttempts({ ...latest, head: "new" }).length, 0);
   assert.equal(t.db.completedAttempts({ ...latest, base_ref: "dev" }).length, 0);
+});
+
+test("CI recovery queues exactly one test when the previously failed check passes on the same PR snapshot", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  assert.equal(await t.ask(), "skipped");
+
+  for (const checks of [{ ...none, passed: ["lint"] }, { ...none, pending: ["lint"], passed: ["build"] }]) {
+    t.setChecks(checks);
+    await recoverCiSkippedRuns(t.deps, 0);
+    assert.equal(t.db.runsOfPr(1, 4).length, 1);
+  }
+
+  t.setChecks({ ...none, passed: ["build", "lint"], successful: ["build", "lint"] });
+  await Promise.all([recoverCiSkippedRuns(t.deps, 0), recoverCiSkippedRuns(t.deps, 0)]);
+  const [newer, skipped] = t.db.runsOfPr(1, 4);
+  assert.equal(newer?.status, "queued");
+  assert.equal(newer?.head, "h");
+  assert.equal(newer?.check_run_id, 12);
+  assert.equal(t.db.jobOfRun(newer!.id)?.status, "queued");
+  assert.equal(skipped?.id, t.id);
+  assert.equal(skipped.outcome, "SKIP");
+  assert.equal(t.db.runsOfPr(1, 4).length, 2);
+});
+
+test("CI recovery leaves a tester SKIP and a CI SKIP of an outdated target or closed PR alone", async () => {
+  for (const scenario of ["tester skip", "retarget", "closed", "new head"]) {
+    const t = setup({ ...none, failed: ["build"] });
+    if (scenario === "tester skip") t.db.updateRun(t.id, { outcome: "SKIP", status: "done", error: "No visible change." });
+    else await t.ask();
+    if (scenario === "retarget") t.pull.base.ref = "develop";
+    if (scenario === "closed") t.pull.state = "closed";
+    if (scenario === "new head") t.pull.head.sha = "new";
+    t.setChecks({ ...none, passed: ["build"], successful: ["build"] });
+    await recoverCiSkippedRuns(t.deps, 0);
+    assert.equal(t.db.runsOfPr(1, 4).length, 1, scenario);
+  }
+});
+
+test("CI recovery requires success for the recorded legacy CI checks", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  await t.ask();
+  t.db.updateRun(t.id, { ci_failed: null });
+  t.setChecks(otherChecks([run("lint", "completed", "success")], null));
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1);
+  t.setChecks(otherChecks([run("build", "completed", "success")], null));
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1, "legacy name could refer to the unreadable statuses");
+  t.setChecks(otherChecks([run("build", "completed", "success")], [{ context: "build", state: "success" }]));
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1, "ambiguous legacy name");
+  t.setChecks(otherChecks([run("build", "completed", "success")], []));
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 2);
+});
+
+test("CI recovery cannot infer missing check names from a truncated legacy record", async () => {
+  const names = ["a", "b", "c", "d", "e", "f"];
+  const t = setup({ ...none, failed: names });
+  await t.ask();
+  t.db.updateRun(t.id, { ci_failed: null });
+  t.setChecks(otherChecks(names.map((name) => run(name, "completed", "success")), []));
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1);
+});
+
+test("skipped and neutral are not evidence that a failed CI check succeeded", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  await t.ask();
+  for (const conclusion of ["neutral", "skipped"]) {
+    t.setChecks(otherChecks([run("build", "completed", conclusion)], []));
+    await recoverCiSkippedRuns(t.deps, 0);
+    assert.equal(t.db.runsOfPr(1, 4).length, 1);
+  }
+});
+
+test("CI recovery stops when a docs-only PR loses the trigger label", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  t.files[0] = "docs/readme.md";
+  Object.assign(t.pull, { labels: [{ name: "test-me" }] });
+  await t.ask();
+  t.pull.labels = [];
+  t.setChecks(otherChecks([run("build", "completed", "success")], []));
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1);
+  Object.assign(t.pull, { labels: [{ name: "test-me" }] });
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 2);
+});
+
+test("CI recovery holds a write lock from its claim through creation of the replacement", async (t) => {
+  const fixture = setup({ ...none, failed: ["build"] }, true);
+  const other = new Db(fixture.path);
+  other.sql.exec("pragma busy_timeout = 0");
+  t.after(() => {
+    other.sql.close();
+    fixture.db.sql.close();
+    rmSync(fixture.deps.config.dataDir, { force: true, recursive: true });
+  });
+  await fixture.ask();
+  fixture.setChecks(otherChecks([run("build", "completed", "success")], []));
+  let lockHeld = false;
+  const create = fixture.db.createRun.bind(fixture.db);
+  fixture.db.createRun = (args) => {
+    try {
+      other.createRun({ ...args, token: "competing-replacement" });
+    } catch (err) {
+      if (!/database is locked/.test(String(err))) throw err;
+      lockHeld = true;
+    }
+    return create(args);
+  };
+  await recoverCiSkippedRuns(fixture.deps, 0);
+  assert.equal(fixture.db.runsOfPr(1, 4).length, 2);
+  assert.equal(lockHeld, true);
+});
+
+test("CI recovery leaves closed snapshots to PR state reconciliation", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  await t.ask();
+  t.pull.state = "closed";
+  t.setChecks(otherChecks([run("build", "completed", "success")], []));
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.deepEqual(t.db.closedPrs(1), []);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1);
+});
+
+for (const source of ["status", "check"] as const) {
+  test(`CI recovery requires the failed ${source} and its producer`, async () => {
+    const build = (slug: string, conclusion: string) => run("build", "completed", conclusion, slug);
+    const status = (id: number, state: string) => ({ context: "build", state, creator: { id } });
+    const t = setup(source === "status" ? otherChecks([], [status(1, "failure")]) : otherChecks([build("first", "failure")], []));
+    await t.ask();
+    for (const unrelated of [otherChecks([build("second", "success")], null), otherChecks([], [status(2, "success")])]) {
+      t.setChecks(unrelated);
+      await recoverCiSkippedRuns(t.deps, 0);
+      assert.equal(t.db.runsOfPr(1, 4).length, 1);
+    }
+    t.setChecks(source === "status" ? otherChecks([], [status(1, "success")]) : otherChecks([build("first", "success")], []));
+    await recoverCiSkippedRuns(t.deps, 0);
+    assert.equal(t.db.runsOfPr(1, 4).length, 2);
+  });
+}
+
+test("dispatch skips a recovered test when its author makes the PR a draft", async () => {
+  const t = setup(otherChecks([run("build", "completed", "failure")], []));
+  t.db.updateRun(t.id, { automatic: 1 });
+  await t.ask();
+  t.setChecks(otherChecks([run("build", "completed", "success")], []));
+  await recoverCiSkippedRuns(t.deps, 0);
+  const replacement = t.db.runsOfPr(1, 4)[0]!;
+  assert.notEqual(replacement.id, t.id);
+  t.pull.draft = true;
+  const jobId = t.db.jobOfRun(replacement.id)!.id;
+  startJob(t.db, jobId);
+  const { internalToken } = await import("../src/server/internal.ts");
+  const { createApp } = await import("../src/server/app.ts");
+  const res = await createApp(t.deps).request(`/internal/runs/${replacement.id}/await-checks`, {
+    method: "POST", headers: { Host: "localhost", Authorization: `Bearer ${internalToken(t.deps.config.sessionSecret)}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ jobId }),
+  });
+  assert.deepEqual(await res.json(), { step: "skipped" });
 });
