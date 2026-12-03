@@ -1,3 +1,5 @@
+import type { CheckResult } from "./verdict.ts";
+
 /**
  * Live progress of a run, for the run page while it is still running. The orchestrator records when
  * each stage starts and merges what the tester writes to `progress.json` (orchestrator/src/verify.rs);
@@ -10,7 +12,7 @@ export type Stage = (typeof STAGES)[number];
 export interface LiveCheck {
   expect: string;
   /** null while the check is planned or running. */
-  result: "pass" | "fail" | "blocked" | null;
+  result: CheckResult | null;
   /** The tester said it is on this check now. */
   active?: true;
   observed?: string;

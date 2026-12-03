@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseRecipe } from "../src/verify/recipe.ts";
-import { contextOf, expand, finish, prepare, readEnvFile, runCaptured, switchFlag, withSettled, type RunContext } from "../src/verify/run.ts";
+import { contextOf, expand, finish, prepare, readEnvFile, runCaptured, switchFlag, type RunContext } from "../src/verify/run.ts";
 import { judge, mergeSettled } from "../src/verify/verdict.ts";
 import { DEFAULT_CHECKS, setupPrompt, suggestPrompt, testerPrompt } from "../src/verify/prompt.ts";
 
@@ -141,7 +141,7 @@ test("judge enforces the verdict rules", () => {
   assert.equal(ok(pass, false).outcome, "FAIL");
   assert.equal(ok({ ...pass, proof: [] }).outcome, "FAIL");
   assert.equal(ok({ ...pass, proof: ["../x.png"] }).outcome, "FAIL");
-  assert.equal(ok({ verdict: "BLOCKED", checks: [{ result: "blocked", observed: "no card" }], proof: [] }).outcome, "BLOCKED");
+  assert.equal(ok({ verdict: "BLOCKED", summary: "The reader is missing.", checks: [{ expect: "Pay by card", result: "blocked", observed: "no card" }], proof: [] }).outcome, "BLOCKED");
   assert.equal(ok({ verdict: "BLOCKED", checks: [{ result: "blocked", observed: "" }] }).outcome, "FAIL");
   assert.equal(ok({ verdict: "BLOCKED", checks: [{ result: "blocked", observed: "x" }, { result: "fail" }] }).outcome, "FAIL");
   assert.equal(ok({ verdict: "FAIL", checks: [{ result: "fail" }] }).outcome, "FAIL");
@@ -149,6 +149,80 @@ test("judge enforces the verdict rules", () => {
   assert.equal(judge("nope", () => true).outcome, "FAIL");
   assert.equal(judge("null", () => true).outcome, "FAIL");
   assert.equal(ok({ ...pass, proof: ["verdict.json"] }).outcome, "FAIL", "PASS needs a screenshot");
+});
+
+test("SKIP cannot hide a failed or blocked check and still accepts a reason to skip", () => {
+  for (const [result, problem] of [["fail", "failed"], ["blocked", "blocked"]]) {
+    const judged = judge(JSON.stringify({ verdict: "SKIP", summary: "Covered by CI", checks: [{ expect: "Save invoice", observed: "500", result, pre_existing: "Happens on main" }] }), () => true);
+    assert.equal(judged.outcome, "FAIL");
+    assert.match(judged.problems.join("\n"), new RegExp(`SKIP with a ${problem} check`));
+  }
+  assert.equal(judge('{"verdict":"SKIP","summary":"Covered by invoice.spec.ts in CI","checks":[]}', () => true).outcome, "SKIP");
+});
+
+test("malformed verdict entries produce field-specific problems", () => {
+  const check = { expect: "Save invoice", observed: "Invoice saved", result: "pass" };
+  const verdict = { verdict: "PASS", summary: "Saved", checks: [check], proof: ["a.png"] };
+  for (const [update, problem] of [
+    [{ checks: [{ result: "pass" }] }, /checks entry 1 needs nonempty text for expect/],
+    [{ checks: [{ ...check, observed: " " }] }, /checks entry 1 needs nonempty text for observed/],
+    [{ checks: [{ ...check, expect: { toString: null } }] }, /checks entry 1 needs nonempty text for expect/],
+    [{ checks: [{ ...check, result: ["pass"] }] }, /checks entry 1 needs a result/],
+    [{ checks: [[]] }, /checks entry 1 must be an object/],
+    [{ checks: {} }, /checks must be an array/],
+    [{ proof: ["a.png", ["b.png"]] }, /proof must be an array of nonempty file names/],
+    [{ flags: [{ flag: "new-cart", tested: "false", why: "CI" }] }, /tested must be true or false/],
+    [{ goals: [{ issue: "#1", goal: "Save", observed: "", result: "met" }] }, /goals entry 1 needs nonempty text for observed/],
+    [{ references: null }, /references must be an array/],
+    [{ summary: " " }, /verdict needs nonempty text for summary/],
+  ] as const) {
+    const judged = judge(JSON.stringify({ ...verdict, ...update }), () => true);
+    assert.equal(judged.outcome, "FAIL");
+    assert.match(judged.problems.join("\n"), problem);
+  }
+});
+
+test("finish requires a final result for each planned ID before merging a repair", async () => {
+  const c = ctx();
+  const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv: { up: "true", down: "true", url: "http://localhost:3000" }');
+  assert.ok((await prepare(c, r)).ok);
+  const save = { id: "save", expect: "Save invoice" };
+  const print = { id: "print", expect: "Print invoice" };
+  writeFileSync(join(c.work, "progress.json"), JSON.stringify({ checks: [{ ...save, result: "pass" }, { ...print, result: "running" }] }));
+  writeFileSync(join(c.out, "home.png"), PNG);
+  const pass = { verdict: "PASS", summary: "Invoice saved.", proof: ["home.png"], checks: [{ ...save, observed: "Saved", result: "pass" }] };
+  const writeVerdict = (v: object) => writeFileSync(join(c.out, "verdict.json"), JSON.stringify(v));
+  writeVerdict(pass);
+  assert.match((await finish(c, r, 0)).judged.problems.join("\n"), /planned check print .* has no final result/);
+
+  const notApplicable = { ...print, result: "not_applicable", observed: "This invoice type has no printable form." };
+  for (const [checks, problem] of [
+    [[...pass.checks, { ...notApplicable, id: "another" }], /planned check print .* has no final result/],
+    [[...pass.checks, { ...notApplicable, observed: " " }], /checks entry 2 needs nonempty text for observed/],
+    [[...pass.checks, notApplicable, notApplicable], /check ID print has more than one final result/],
+    [[...pass.checks, { ...notApplicable, result: "running" }], /planned check print .* has no final result/],
+  ] as const) {
+    writeVerdict({ ...pass, checks });
+    const { judged, outcome } = await finish(c, r, 0);
+    assert.equal(outcome, "FAIL");
+    assert.match(judged.problems.join("\n"), problem);
+  }
+  writeVerdict({ ...pass, checks: [...pass.checks, notApplicable] });
+  assert.equal((await finish(c, r, 0)).outcome, "PASS");
+
+  writeFileSync(join(c.work, "settled.json"), JSON.stringify({ ...pass, checks: [{ ...print, result: "blocked", observed: "No printable form loaded." }] }));
+  writeVerdict(pass);
+  assert.match((await finish(c, r, 0)).judged.problems.join("\n"), /planned check print .* has no final result/);
+  writeVerdict({ ...pass, verdict: "SKIP", checks: [...pass.checks, { ...notApplicable, result: "fail" }] });
+  assert.match((await finish(c, r, 0)).judged.problems.join("\n"), /SKIP with a failed check/);
+});
+
+test("earlier plans without IDs match each check once, with the viewport in its name", () => {
+  const check = { expect: "[Desktop] Open menu", observed: "Opened", result: "pass" };
+  const progress = JSON.stringify({ checks: [check, { expect: "[Phone] Open menu", result: null }] });
+  const judged = judge(JSON.stringify({ verdict: "PASS", summary: "Menu opens", checks: [check], proof: ["a.png"] }), () => true, [], [], [], [], { progress });
+  assert.equal(judged.outcome, "FAIL");
+  assert.match(judged.problems.join("\n"), /planned check \[Phone\] Open menu has no final result/);
 });
 
 test("expand reads $VAR and ${VAR}", () => {
@@ -166,7 +240,7 @@ seeds: [{ name: paid, run: ./seed paid, about: a paying user }]
 replay: { misses: /tmp/misses }
 `);
   const text = testerPrompt({ repo: "o/r", pr: 5, head: "h", base: "b", url: "http://127.0.0.1:3000", out: "/o", work: "/w", criteria: "Checkout completes", recipe: r, testerNote: "Open the browser with the drive tool." });
-  for (const want of ["Checkout completes", "http://127.0.0.1:3000/login", "dev@example.test / pw", "/w/flags.md", "http://127.0.0.1:3000/admin/flags", "paid: a paying user", "A replay miss is never a failed check", "/w/pr.md", "gespann shot /o/", "   Open the browser with the drive tool."]) {
+  for (const want of ["Checkout completes", "http://127.0.0.1:3000/login", "dev@example.test / pw", "/w/flags.md", "http://127.0.0.1:3000/admin/flags", "paid: a paying user", "A replay miss is never a failed check", "/w/pr.md", "gespann shot /o/", "   Open the browser with the drive tool.", "Give every planned ID exactly one final result", "SKIP is rejected if any check failed", "Explain why in observed"]) {
     assert.ok(text.includes(want), want);
   }
 });
@@ -340,7 +414,6 @@ test("a second test that passes what the copy blocked passes the PR when the fir
   assert.deepEqual((undo.checks as { result: string }[]).map((x) => x.result), ["fail", "pass"]);
   // Something still blocked keeps the run BLOCKED.
   assert.equal(mergeSettled(settled, { verdict: "BLOCKED", checks: [{ expect: "pay", observed: "no card", result: "blocked" }] }).verdict, "BLOCKED");
-  assert.equal(withSettled(ctx().work, null), null, "no verdict.json stays none");
 });
 
 test("a pass and a block on the same check merge alike in either order", () => {

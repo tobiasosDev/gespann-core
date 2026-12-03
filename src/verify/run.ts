@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { matchesAny } from "../glob.ts";
 import { FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
-import { judge, mergeSettled, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
+import { judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
 import type { Access, Recipe, Service, Step } from "./recipe.ts";
 import { PLACEHOLDER, type ProxyConfig, readStats } from "./proxy.ts";
@@ -643,13 +643,15 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
     });
     const issues = linkedIssues(ctx);
     const images = referenceImages(ctx.work);
+    const progress = readIfPresent(join(ctx.work, "progress.json"));
     judged = judge(
-      withSettled(ctx.work, existsSync(file) ? readFileSync(file, "utf8") : null),
+      readIfPresent(file) ?? null,
       (f) => proofOk(join(ctx.out, f)),
       issues.map((i) => i.ref),
       flagKeys(ctx),
       images.map((i) => i.file),
-      focusChecks(ctx.work),
+      focusChecks(progress),
+      { progress, settled: settledVerdict(ctx.work) },
     );
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {
@@ -679,22 +681,17 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   return result;
 }
 
-/**
- * verdict.json with what the first test settled (`settled.json` in the work dir, written by the
- * orchestrator when the second test ran only the checks the copy blocked before). A verdict.json that is
- * missing or no JSON object stays as it is: a second test without a verdict of its own leaves the first's.
- */
-export function withSettled(work: string, raw: string | null): string | null {
-  const file = join(work, SETTLED);
-  if (raw === null || !existsSync(file)) return raw;
+const readIfPresent = (file: string) => existsSync(file) ? readFileSync(file, "utf8") : undefined;
+
+/** What the orchestrator kept from the first test when the second only reruns blocked checks. */
+function settledVerdict(work: string): Record<string, unknown> | undefined {
   try {
-    const second = JSON.parse(raw) as unknown;
-    const settled = JSON.parse(readFileSync(file, "utf8")) as unknown;
-    const obj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-    if (!obj(second) || !obj(settled)) return raw;
-    return JSON.stringify(mergeSettled(settled, second));
+    const raw = readIfPresent(join(work, SETTLED));
+    if (raw === undefined) return undefined;
+    const settled: unknown = JSON.parse(raw);
+    if (typeof settled === "object" && settled !== null && !Array.isArray(settled)) return settled as Record<string, unknown>;
   } catch {
-    return raw;
+    return undefined;
   }
 }
 
@@ -749,9 +746,10 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
 
 /** The feature flags found in the PR's diff (`flag-changes.json` in the work dir, written with the tester's prompt). */
 /** The checks the tester marked focus in progress.json: they show what the PR changes. */
-export function focusChecks(work: string): string[] {
+function focusChecks(progress: string | undefined): string[] {
+  if (progress === undefined) return [];
   try {
-    const p = JSON.parse(readFileSync(join(work, "progress.json"), "utf8")) as { checks?: unknown };
+    const p = JSON.parse(progress) as { checks?: unknown };
     if (!Array.isArray(p.checks)) return [];
     return p.checks.flatMap((c: unknown) => {
       const e = c as { expect?: unknown; focus?: unknown } | null;

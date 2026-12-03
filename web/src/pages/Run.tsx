@@ -21,7 +21,7 @@ function stateResult(checks: Check[], state: State, flag?: string): Check["resul
   const own = checks.filter((c) => c.state === state && (flag === undefined || c.flag === flag));
   if (own.some((c) => c.result === "fail" && !c.pre_existing)) return "fail";
   if (own.some((c) => c.result === "blocked")) return "blocked";
-  return own.length ? "pass" : undefined;
+  return own.some((c) => c.result !== "not_applicable") ? "pass" : undefined;
 }
 
 /** 84.2 → "1:24". */
@@ -61,7 +61,7 @@ function liveSummary(p: Progress): string {
 function worst(results: (Check["result"] | undefined)[]): Check["result"] {
   return results.includes("fail") ? "fail" : results.includes("blocked") ? "blocked" : "pass";
 }
-const TONE = { pass: "text-ok", fail: "text-bad", blocked: "text-warn" } as const;
+const TONE = { pass: "text-ok", fail: "text-bad", blocked: "text-warn", not_applicable: "text-muted-foreground" } as const;
 
 /** A failed check that fails the same way on the base branch. */
 function OnBase({ base, note, className }: { base: string; note: string; className?: string }) {
