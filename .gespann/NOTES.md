@@ -278,3 +278,8 @@ The production web build and Rust orchestrator use an isolated Lite database and
 ## First-time GitHub App setup
 
 `/fixture/github-app` shows the connected app and how its stored settings row holds the key: **sealed**, **private key in plain text** or **none**. The copy seeds a plain-text row; on revisions that seal it, startup turns it into **sealed**. **Forget the GitHub App** empties the row and opens instance Setup (`/setup?token=gespann-fixture-admin`), which then offers **Create GitHub App**. Its form goes to fixture GitHub, which shows the received manifest and a **Create GitHub App for acceptance-tester** link back to gespann, as GitHub does after its confirmation. gespann exchanges the code at the fixture's `app-manifests` API (a fresh key, the same fixture app id, slug and secrets), stores the app and sends the browser to the fixture's install page. Instance Setup then shows `gespann-fixture` connected again and PR #42 still tests. On revisions before sealing, `/fixture/github-app` shows **private key in plain text** after the flow.
+
+## Grok sign-in refresh
+
+The fixture Grok device sign-in (see the Copilot and Grok device sign-in section) runs out two hours after approval, so the orchestrator refreshes it before the next run's step, as it does for a real sign-in within three hours of expiry. On revisions with `XAI_TOKEN_URL`, the copy points it at the app's fake xAI token endpoint instead of xAI. After connecting Grok by device sign-in, run demo PR #42 with Grok selected: the run passes, and `/fixture/xai` lists one **refreshed** entry (the count stays at one for later runs, since the refreshed sign-in lasts six hours). Older revisions refresh against xAI, which the offline copy cannot reach.
+
