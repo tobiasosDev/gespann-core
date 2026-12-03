@@ -1,3 +1,4 @@
+import { GRANT_CHECK_MESSAGE } from "./roles.ts";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -67,12 +68,11 @@ function redirectMatches(registered: string, asked: string): boolean {
 const VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 const CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 
-export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionDays: number }): void {
+export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; access: (user: User) => Promise<string> }): void {
   const { config, db } = d;
   const base = config.baseUrl;
   const resource = `${base}/mcp`;
   const sign = (s: string) => createHmac("sha256", config.sessionSecret).update(`oauth:${s}`).digest("base64url").slice(0, 22);
-  const fresh = (u: User | null | undefined): u is User => !!u && Date.parse(u.repos_synced ?? "") > Date.now() - d.sessionDays * 86_400_000;
 
   const clientOf = (id: string): Client | null => {
     const m = /^gsc_([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{22})$/.exec(id);
@@ -94,7 +94,7 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionD
     c.header("Access-Control-Allow-Headers", "Content-Type, Authorization, MCP-Protocol-Version");
     c.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   };
-  const oauthError = (c: Context, status: 400 | 401 | 413, error: string, description: string) => {
+  const oauthError = (c: Context, status: 400 | 401 | 413 | 503, error: string, description: string) => {
     cors(c);
     c.header("Cache-Control", "no-store");
     return c.json({ error, error_description: description }, status);
@@ -195,11 +195,11 @@ button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:fle
     );
   };
 
-  app.get("/oauth/authorize", (c) => {
+  app.get("/oauth/authorize", async (c) => {
     const ask = parseAsk(c.req.query());
     if ("page" in ask) return page(c, 400, html`<h1>Sign-in link not valid</h1><p>${ask.page}</p>`);
     const user = c.get("user");
-    if (!fresh(user)) {
+    if (!user || await d.access(user) !== "ok") {
       // Back here after the GitHub sign-in, which also refreshes the repository list.
       setCookie(c, NEXT_COOKIE, c.req.url.slice(c.req.url.indexOf("/oauth/authorize")), { httpOnly: true, secure: base.startsWith("https://"), sameSite: "Lax", path: "/auth", maxAge: 600 });
       return c.redirect("/auth/github");
@@ -226,7 +226,7 @@ ${ask.scope === "read write" ? html`<li>Rerun a pull request, at most 3 times pe
 
   const retryConsent = (c: Context) => page(c, 400, html`<h1>Please try again</h1><p>Your gespann sign-in changed. Start the connection from your agent again.</p>`);
   app.post("/oauth/authorize", async (c, next) => {
-    if (!fresh(c.get("user")) || !c.get("session")) return retryConsent(c);
+    if (!c.get("user") || !c.get("session")) return retryConsent(c);
     return next();
   }, oauthBody, async (c) => {
     const form = Object.fromEntries(Object.entries(await c.req.parseBody()).map(([k, v]) => [k, typeof v === "string" ? v : undefined]));
@@ -234,7 +234,7 @@ ${ask.scope === "read write" ? html`<li>Rerun a pull request, at most 3 times pe
     if ("page" in ask) return page(c, 400, html`<h1>Sign-in link not valid</h1><p>${ask.page}</p>`);
     const user = c.get("user");
     const sid = c.get("session");
-    if (!fresh(user) || !sid || form.csrf !== consentToken(sid, ask)) return retryConsent(c);
+    if (!user || !sid || form.csrf !== consentToken(sid, ask) || await d.access(user) !== "ok") return retryConsent(c);
     const u = new URL(ask.redirect);
     if (ask.state) u.searchParams.set("state", ask.state);
     u.searchParams.set("iss", base);
@@ -262,18 +262,25 @@ ${ask.scope === "read write" ? html`<li>Rerun a pull request, at most 3 times pe
     if (requested === null) return oauthError(c, 400, "invalid_scope", "scope must be read, write, or read write");
     if (f("grant_type") === "authorization_code") {
       const verifier = f("code_verifier");
-      const result = db.exchangeOAuthGrant(f("code"), client.id, f("redirect_uri"), VERIFIER.test(verifier) ? b64(sha256(verifier)) : null, requested);
+      const challenge = VERIFIER.test(verifier) ? b64(sha256(verifier)) : null;
+      const owner = challenge ? db.oauthGrantUser(f("code"), client.id, challenge) : undefined;
+      const allowed = owner && await d.access(owner) === "ok" ? owner.id : undefined;
+      const result = db.exchangeOAuthGrant(f("code"), client.id, f("redirect_uri"), challenge, requested, allowed);
       if (result === "unknown") return oauthError(c, 400, "invalid_grant", "the code is unknown, used or expired");
       if (result === "redirect") return oauthError(c, 400, "invalid_grant", "redirect_uri differs from the authorization request");
       if (result === "verifier") return oauthError(c, 400, "invalid_grant", "code_verifier does not match the code_challenge");
       if (result === "scope") return oauthError(c, 400, "invalid_scope", "the scope differs from the authorization request");
+      if (result === "access") return oauthError(c, 400, "invalid_grant", "Sign in again to confirm repository access.");
       issued = result;
     } else if (f("grant_type") === "refresh_token") {
-      // Repository access is re-checked with GitHub at sign-in; a stale list sends the user there.
-      const r = db.refreshOAuthToken(f("refresh_token"), client.id, fresh, requested);
+      // Recheck stale grants before rotating. A transient outage leaves the token available for retry.
+      const owner = db.oauthRefreshUser(f("refresh_token"), client.id);
+      const access = owner ? await d.access(owner) : "relink";
+      if (access === "failed") return oauthError(c, 503, "temporarily_unavailable", GRANT_CHECK_MESSAGE);
+      const r = db.refreshOAuthToken(f("refresh_token"), client.id, () => access === "ok", requested);
       if (r === "scope") return oauthError(c, 400, "invalid_scope", "the scope exceeds the original grant; reconnect your agent to request write access");
       if (r === "unknown") return oauthError(c, 400, "invalid_grant", "the refresh token is unknown, revoked or expired; sign in again");
-      if (r === "denied") return oauthError(c, 400, "invalid_grant", `sign in to gespann again: repository access is re-checked with GitHub every ${d.sessionDays} days`);
+      if (r === "denied") return oauthError(c, 400, "invalid_grant", "sign in to gespann again to check repository access");
       issued = r;
     } else {
       return oauthError(c, 400, "unsupported_grant_type", "authorization_code or refresh_token");
