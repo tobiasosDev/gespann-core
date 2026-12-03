@@ -66,12 +66,17 @@ export function filterEvidence<T>(value: T, filter: (text: string) => string, sc
       if (schema === "run" && ((path === "token" && /^[0-9a-f]{32}$/.test(field)) ||
         (["head", "base"].includes(path) && /^[0-9a-f]{40,64}$/.test(field)) ||
         (path === "status" && /^(queued|running|done|failed|cancelled)$/.test(field)))) return field;
-      if (["outcome", "judged.outcome", "verdict.outcome", "verdict_written"].includes(path) && verdict.test(field)) return field;
-      const prefix = schema === "finish" ? "judged.verdict." : schema === "judged" ? "verdict." : schema === "run" && path.startsWith("verdict.verdict.") ? "verdict.verdict." : "";
+      const outcome = schema === "finish" ? path === "outcome" || path === "judged.outcome"
+        : schema === "judged" ? path === "outcome"
+        : schema === "run" && ["outcome", "verdict.outcome", "verdict_written"].includes(path);
+      if (outcome && verdict.test(field)) return field;
+      const prefix = schema === "finish" ? "judged.verdict." : schema === "judged" ? "verdict."
+        : schema === "run" && path.startsWith("verdict.verdict.") ? "verdict.verdict." : "";
       if (path.startsWith(prefix)) {
         const key = path.slice(prefix.length);
         if (key === "verdict" && verdict.test(field)) return field;
-        if (/^(checks|goals|references)\[\]\.result$/.test(key) && /^(pass|fail|blocked|not_applicable|met|missed)$/.test(field)) return field;
+        if (key === "checks[].result" && /^(pass|fail|blocked|not_applicable)$/.test(field)) return field;
+        if (/^(goals|references)\[\]\.result$/.test(key) && /^(met|missed|blocked)$/.test(field)) return field;
         if ((key === "checks[].gap" && /^(setup|data)$/.test(field)) || (key === "checks[].state" && /^(on|off)$/.test(field))) return field;
         // The worker reads these references and the corresponding guest filenames together.
         if (schema === "finish" && /^(?:(?:checks|goals|references)\[\]\.)?proof\[\]$/.test(key) && /^[a-zA-Z0-9_.-]+$/.test(field)) return field;

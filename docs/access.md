@@ -140,3 +140,10 @@ encrypted journal. An older worker cannot supply a journal of past credentials.
 The worker upgrade adds filtering before storage. Historical publications and
 media require separate review. Only media explicitly referenced by the verdict
 can be shared through the run link. Other originals require project access.
+
+
+A long service log with an unfinished private-key block keeps ambiguous continuation
+lines in a mode-0600 file inside a private run-work directory. Only ordinary
+diagnostics return to the public log. The upgraded worker removes the work
+files after collection. If guest cleanup fails, it marks the slot disposable
+before releasing it and retries removal through the existing cleanup queue.
