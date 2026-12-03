@@ -7,7 +7,7 @@ import { adapterFor, adapters } from "./adapters/index.ts";
 import type { Agent } from "./adapters/types.ts";
 import { runHook } from "./hook.ts";
 import { hooksInstalled, installHooks, uninstallHooks } from "./install.ts";
-import { liteCommand } from "./lite.ts";
+import { liteCommand, liteHelp } from "./lite.ts";
 import { gitOk, repoRoot } from "./util.ts";
 import { isTesterAgent, runAgent, TESTER_AGENTS } from "./verify/agents.ts";
 import { renderPlan, triggered } from "./verify/plan.ts";
@@ -28,14 +28,16 @@ interface Args {
 const BOOL = new Set(["yes", "help", "version", "fork", "build", "follow"]);
 
 export function parseArgs(argv: string[]): Args {
-  const out: Args = { _: [], flags: {} };
+  const out: Args = { _: [], flags: Object.create(null) };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string;
     if (!a.startsWith("--")) {
       out._.push(a);
       continue;
     }
-    const [k, v] = a.slice(2).split("=", 2) as [string, string | undefined];
+    const eq = a.indexOf("=");
+    const k = a.slice(2, eq === -1 ? undefined : eq);
+    const v = eq === -1 ? undefined : a.slice(eq + 1);
     const next = argv[i + 1];
     if (v !== undefined) out.flags[k] = v;
     else if (!BOOL.has(k) && next !== undefined && !next.startsWith("--")) out.flags[k] = argv[++i] as string;
@@ -78,8 +80,14 @@ async function cmdInit(root: string, args: Args) {
 }
 
 function cmdRecipe(root: string, args: Args) {
-  const file = typeof args.flags.file === "string" ? args.flags.file : join(root, RECIPE_PATH);
-  const recipe = loadRecipe(file);
+  const file = args.flags.file === undefined ? join(root, RECIPE_PATH) : need(str(args, "file"), "--file value");
+  let recipe;
+  try {
+    recipe = loadRecipe(file);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    throw new Error(`recipe file ${file} does not exist. Create ${RECIPE_PATH} or pass --file <path>. See https://github.com/tobiasosDev/gespann-core/blob/main/docs/recipe.md`);
+  }
   if (args._[1] !== "trigger") return say(renderPlan(recipe));
   const list = (k: string) => (typeof args.flags[k] === "string" ? (args.flags[k] as string).split(",").filter(Boolean) : []);
   const changed = readFileSync(0, "utf8").split("\n").map((l) => l.trim()).filter(Boolean);
@@ -278,6 +286,11 @@ export async function main(argv: string[]): Promise<void> {
   const args = parseArgs(argv);
   const cmd = args._[0];
   if (args.flags.version || cmd === "version") return say(VERSION);
+  if (cmd === "lite") {
+    if (args._[2]) throw new Error(`unexpected argument ${args._[2]}; see gespann lite --help`);
+    if (args.flags.help === true || (!args._[1] && Object.keys(args.flags).length === 0)) return say(liteHelp(args._[1]));
+    return liteCommand(args._[1], args.flags, say);
+  }
   if (!cmd || cmd === "help" || args.flags.help) return say(HELP);
   if (cmd === "hook") return runHook(need(args._[1], "agent"), need(args._[2], "event"));
   if (cmd === "shot") {
@@ -288,7 +301,6 @@ export async function main(argv: string[]): Promise<void> {
   if (cmd === "mirror") return cmdMirror(args);
   if (cmd === "proxy") return cmdProxy(args, false);
   if (cmd === "verify" && args._[1] === "proxy") return cmdProxy(args, true);
-  if (cmd === "lite") return liteCommand(args._[1], args.flags, say);
   if (cmd === "verify" && (args._[1] === "recipe" || args._[1] === "prompt")) return cmdVerifyTool(args);
   if (cmd === "agent") {
     const agent = need(args._[1], `agent (${TESTER_AGENTS.join(", ")})`);
@@ -305,6 +317,9 @@ export async function main(argv: string[]): Promise<void> {
     });
     return;
   }
+  if (!["init", "uninstall", "status", "recipe", "verify"].includes(cmd)) {
+    throw new Error(`unknown command ${cmd}; see gespann help`);
+  }
   const root = repoRoot(process.cwd());
   switch (cmd) {
     case "init":
@@ -319,7 +334,5 @@ export async function main(argv: string[]): Promise<void> {
       return cmdRecipe(root, args);
     case "verify":
       return cmdVerify(root, args);
-    default:
-      throw new Error(`unknown command ${cmd}; see gespann help`);
   }
 }

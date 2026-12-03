@@ -24,7 +24,7 @@ async function git(dir: string, args: string[]): Promise<string> {
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
     maxBuffer: 16 * 1024 * 1024,
   });
-  return stdout.trim();
+  return stdout.replace(/\n$/, "");
 }
 
 /** git's answer, or null when git exits non-zero (a ref that does not exist, no repository). */
@@ -41,12 +41,11 @@ const under = (root: string, path: string) => {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 };
 
-/** Branch names as git allows them, minus a leading dash, so a name can never read as an option. */
-const BRANCH_RE = /^(?!-)[A-Za-z0-9._/@+-]{1,200}$/;
-
 async function branchSha(dir: string, branch: string): Promise<string | null> {
-  if (!BRANCH_RE.test(branch) || (await gitOr(dir, ["check-ref-format", `refs/heads/${branch}`])) === null) return null;
-  return gitOr(dir, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`]);
+  const ref = `refs/heads/${branch}`;
+  // --branch also accepts checkout shortcuts such as @{-1}. Require the literal name.
+  if ((await gitOr(dir, ["check-ref-format", "--branch", branch])) !== branch) return null;
+  return gitOr(dir, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`]);
 }
 
 /** What a verify call tests, read from the repository at the time of the call. */
@@ -85,13 +84,14 @@ export async function readTarget(root: string, input: { path?: unknown; branch?:
   })();
   if (!under(realRoot, source)) throw new LiteError(`${source} is outside ${root}, the folder gespann lite may read; restart it with gespann lite start --root <folder>`);
 
-  const checkedOut = await gitOr(source, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
-  const branch = typeof input.branch === "string" && input.branch.trim() ? input.branch.trim() : checkedOut;
-  if (!branch) throw new LiteError("HEAD is detached: give the branch to test");
+  const headRef = await gitOr(source, ["symbolic-ref", "--quiet", "HEAD"]);
+  const checkedOut = headRef?.startsWith("refs/heads/") ? headRef.slice("refs/heads/".length) : null;
+  const branch = typeof input.branch === "string" ? input.branch : checkedOut;
+  if (branch === null) throw new LiteError("HEAD is detached: give the branch to test");
   const head = await branchSha(source, branch);
   if (!head) throw new LiteError(`${source} has no local branch ${JSON.stringify(branch)}; commit your change on a branch and give its name`);
 
-  const baseRef = typeof input.base === "string" && input.base.trim() ? input.base.trim() : await defaultBase(source);
+  const baseRef = typeof input.base === "string" ? input.base : await defaultBase(source);
   const base = await branchSha(source, baseRef);
   if (!base) throw new LiteError(`${source} has no local branch ${JSON.stringify(baseRef)} to test against; give base (the branch your change goes into)`);
   if (baseRef === branch) throw new LiteError(`branch and base are both ${branch}: give the branch that holds your change`);
