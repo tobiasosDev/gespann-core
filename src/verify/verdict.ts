@@ -156,7 +156,6 @@ const string = (v: unknown): string => typeof v === "string" ? v : "";
 const nonempty = (v: unknown): v is string => string(v).trim().length > 0;
 const listOf = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
 const proofFiles = (v: unknown): string[] => listOf(v).filter(nonempty);
-const normalized = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
 
 function validateEntries(v: Entry, problems: string[]): void {
   const requiredText = (e: Entry, name: string, fields: string[]) => {
@@ -180,7 +179,7 @@ function validateEntries(v: Entry, problems: string[]): void {
       if (key === "checks") {
         requiredText(e, name, ["expect", "observed"]);
         if (!RESULTS.has(string(e.result))) problems.push(`${name} needs a result of pass, fail, blocked or not_applicable`);
-        if (e.id !== undefined) {
+        if (e.id != null) {
           requiredText(e, name, ["id"]);
           const id = string(e.id).trim();
           if (id && ids.has(id)) problems.push(`check ID ${id} has more than one final result`);
@@ -235,59 +234,53 @@ function validatePlan(attempt: { progress?: string; observedProgress?: string },
     const final = readPlan(attempt.progress, "progress.json", problems);
     if (final !== undefined) snapshots.push(final);
   }
-  const answers = entriesOf(verdict, "checks").filter((c) => RESULTS.has(string(c.result)) && nonempty(c.expect) && nonempty(c.observed));
-  const terminal = new Map<Entry, { name: string; result: string }>();
+  const planned = new Map<string, { expect: string; status: string; focus: boolean; lastSeen: number }>();
   const planProblems: string[] = [];
-  for (const snapshot of snapshots) validateSnapshot(snapshot, answers, terminal, planProblems);
+  for (const [index, snapshot] of snapshots.entries()) {
+    if (!object(snapshot) || !Array.isArray(snapshot.checks)) {
+      planProblems.push("progress.json needs a checks array");
+      continue;
+    }
+    const ids = new Set<string>();
+    for (const [i, check] of snapshot.checks.entries()) {
+      if (!object(check) || check.id == null) continue; // Legacy plans have no stable identity to reconcile.
+      if (!nonempty(check.id) || !nonempty(check.expect)) {
+        planProblems.push(`planned check ${i + 1} needs nonempty expect text and a nonempty ID if given`);
+        continue;
+      }
+      const id = check.id.trim();
+      if (ids.has(id)) planProblems.push(`planned check ID ${id} is repeated. Give each planned check its own ID.`);
+      ids.add(id);
+      const previous = planned.get(id);
+      const result = string(check.result);
+      // A retry clears the previous result. A plan edit alone cannot erase work already started.
+      const status = result === "running" || RESULTS.has(result) ? result : previous?.status ?? "";
+      planned.set(id, { expect: check.expect, status, focus: check.focus === true || previous?.focus === true, lastSeen: index });
+    }
+  }
   problems.push(...new Set(planProblems));
-  for (const [answer, { name, result }] of terminal) {
-    if (answer.result !== result) problems.push(`planned check ${name} ended with ${result} in progress.json. Report that result in verdict.json.`);
-  }
-}
-
-function validateSnapshot(p: unknown, answers: Entry[], terminal: Map<Entry, { name: string; result: string }>, problems: string[]): void {
-  if (!object(p) || !Array.isArray(p.checks)) {
-    problems.push("progress.json needs a checks array");
-    return;
-  }
-  const planned: Entry[] = [];
-  const ids = new Set<string>();
-  for (const [i, row] of p.checks.entries()) {
-    const check = typeof row === "string" ? { expect: row } : row;
-    if (!object(check) || !nonempty(check.expect) || (check.id !== undefined && !nonempty(check.id))) {
-      problems.push(`planned check ${i + 1} needs nonempty expect text and a nonempty ID if given`);
-      continue;
-    }
+  const answers = new Map<string, Entry>();
+  let anonymous = 0;
+  for (const check of entriesOf(verdict, "checks")) {
+    if (!RESULTS.has(string(check.result)) || !nonempty(check.expect) || !nonempty(check.observed)) continue;
     const id = string(check.id).trim();
-    if (id && ids.has(id)) problems.push(`planned check ID ${id} is repeated. Give each planned check its own ID.`);
-    if (id) ids.add(id);
-    planned.push(check);
+    if (id) answers.set(id, check);
+    else anonymous++;
   }
-  // Reserve explicit identities before matching legacy rows that omit IDs or flag keys.
-  const specificity = (c: Entry) => 4 * Number(nonempty(c.id)) + 2 * Number(nonempty(c.flag)) + Number(RESULTS.has(string(c.result)));
-  planned.sort((a, b) => specificity(b) - specificity(a));
-  const used = new Set<Entry>();
-  for (const check of planned) {
-    const id = string(check.id).trim();
-    const expect = string(check.expect);
-    const flag = string(check.flag).trim();
-    const name = id ? `${id} (${expect})` : expect;
-    const candidates = answers.filter((c) =>
-      !used.has(c) &&
-      (!id || string(c.id).trim() === id) &&
-      normalized(string(c.expect)) === normalized(expect) &&
-      (c.state ?? null) === (check.state ?? null) &&
-      (!flag || string(c.flag).trim() === flag)
-    );
-    const result = string(check.result);
-    const answer = candidates.find((c) => c.result === result) ?? candidates[0];
+  // A fully legacy verdict can still be judged without requiring IDs.
+  if (!answers.size && anonymous) return;
+  for (const [id, { expect, status, focus, lastSeen }] of planned) {
+    if (!status && lastSeen !== snapshots.length - 1) continue;
+    const answer = answers.get(id);
     if (!answer) {
-      problems.push(`planned check ${name} has no final result. Use its original ID, expectation and flag scope in verdict.json.`);
+      if (anonymous > 0) anonymous--;
+      else problems.push(`planned check ${id} (${expect}) has no final result. Use its ID in verdict.json.`);
       continue;
     }
-    used.add(answer);
-    if (check.focus === true) answer.focus = true;
-    if (RESULTS.has(result)) terminal.set(answer, { name, result });
+    if (focus) answer.focus = true;
+    if (RESULTS.has(status) && answer.result !== status) {
+      problems.push(`planned check ${id} (${expect}) ended with ${status} in progress.json. Report that result in verdict.json.`);
+    }
   }
 }
 
@@ -308,8 +301,8 @@ function validateSkip(v: Entry, problems: string[]): void {
  * the feature flags found in the diff: each needs an entry, and a tested flag needs checks with it
  * off and on, with a screenshot in each state the copy could reach. `references` are the images of the
  * PR text and the issues the tester was given: each needs an entry, and a target the copy does not
- * match fails the PR like a missed goal. Each planned check in the attempt's progress needs a final
- * result from that attempt, even when the rest of the verdict comes from a previous test.
+ * match fails the PR like a missed goal. Progress checks are reconciled with this attempt's verdict
+ * by ID before a repair merges results from the previous attempt.
  */
 export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = [], attempt: { progress?: string; observedProgress?: string; settled?: Entry } = {}): Judged {
   const focused = new Set(focus.map(sameCheck));
