@@ -272,15 +272,21 @@ struct AgentFiles<'a> {
 
 /// Runs one agent step (setup, tester, repair, suggestion, release notes) under the journal: `signin` keys
 /// its credential, `launch` its process, `files` are its prompt, last message and log. An API key whose
-/// client takes a base address stays outside the sandbox when the model relay serves it: the sandbox gets
-/// a token for this step only (model_relay.rs). A relay failure is a `RelayFault`, never the agent's result.
+/// client takes a base address stays outside the sandbox when the operator configured the model relay for
+/// this sandbox kind: the sandbox gets a token for this step only (model_relay.rs). From then on a relay
+/// failure is a `RelayFault` (could not test), never the agent's result and never the key instead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, signin: &str, launch: &str, files: [&str; 3], effort: &str, wait: Long<'_>) -> Result<LongResult> {
     let timeout = wait.timeout;
     if agent.provider == Provider::Codex {
         crate::codex::check_fork_endpoint(cx.ctx, cx.jr.fork)?;
     }
-    let grant = crate::model_relay::grant(cx.ctx, &cx.jr, signin, launch, owner, cx.sb(), &b.id, agent, timeout).await?;
+    // A finished step on the relay replays its outcome.
+    let outcome_key = format!("{signin}.relay-outcome");
+    if let Some(Some(reason)) = cx.jr.stored::<Option<String>>(&outcome_key)? {
+        return Err(crate::model_relay::RelayFault(reason).into());
+    }
+    let grant = crate::model_relay::grant(cx.ctx, &cx.jr, signin, launch, owner, cx.sb().kind(), agent, timeout).await?;
     let files = AgentFiles { prompt: files[0], last: files[1], log: files[2] };
     let command = agent_command(b, files, agent, effort, cx.ctx.cfg.codex_api.as_ref(), grant.as_ref().map(|g| g.url.as_str()));
     let run = || cx.jr.long(cx.sb(), &b.id, launch, &command, wait);
@@ -289,23 +295,12 @@ pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, 
     };
     // Checked before the token goes in; once, so a takeover attaches to the running step. Unreachable from
     // inside the sandbox is no reason to hand it the key instead: code in it could cause that.
-    let reachable = cx
-        .jr
-        .step(&format!("{signin}.relay-ready"), || async {
-            let address = grant.url.rsplit_once("/model/").map_or(grant.url.as_str(), |(a, _)| a);
-            let probe = format!(
-                "node -e {} {}",
-                q("fetch(process.argv[1],{signal:AbortSignal.timeout(3000)}).then(async r=>process.exit(r.ok&&(await r.text())==='ready'?0:1),()=>process.exit(1))"),
-                q(&format!("{address}/model/healthz"))
-            );
-            Ok(cx.sb().exec(&b.id, &with_env(b, &probe), 15).await?.exit_code == Some(0))
-        })
-        .await?;
-    if !reachable {
+    let unreachable: Option<String> = cx.jr.step(&format!("{signin}.relay-ready"), || relay_probe(cx, b, grant.origin())).await?;
+    if let Some(why) = unreachable {
         grant.finish()?;
-        let address = cx.ctx.cfg.model_relay_url.as_deref().unwrap_or("the worker's relay port");
         return Err(crate::model_relay::RelayFault(format!(
-            "the sandbox could not reach the model relay ({address}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry."
+            "the sandbox could not reach the model relay at {} ({why}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry.",
+            grant.origin()
         ))
         .into());
     }
@@ -316,11 +311,46 @@ pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, 
             crate::codex::with_api_key(&cx.jr, signin, cx.sb(), &b.id, &api, run).await
         }
     };
-    // Revoked before the result is used. A relay fault outweighs what the agent made of it.
-    if let Some(fault) = grant.finish()? {
-        return Err(fault.into());
+    // Revoked before the result is used. A relay fault outweighs what the agent made of it; so does an agent
+    // that failed while the relay was gone (it stopped under a call, or the sandbox lost it).
+    let outcome: Option<String> = cx
+        .jr
+        .step(&outcome_key, || async {
+            let finished = grant.finish()?;
+            if let Some(fault) = finished.fault {
+                return Ok(Some(fault.0));
+            }
+            if !matches!(&result, Ok(r) if r.exit_code != Some(0) && !r.timed_out) {
+                return Ok(None);
+            }
+            if finished.interrupted {
+                return Ok(Some("the model relay stopped while a model call of the step was under way. Retry the run.".to_owned()));
+            }
+            Ok(relay_probe(cx, b, grant.origin()).await?.map(|why| {
+                format!("the sandbox lost the model relay at {} during the step ({why}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry.", grant.origin())
+            }))
+        })
+        .await?;
+    if let Some(reason) = outcome {
+        return Err(crate::model_relay::RelayFault(reason).into());
     }
     result
+}
+
+/// None when the sandbox reaches the relay at `origin`, otherwise what went wrong there (the connect error,
+/// the address it tried), for the run's reason. Asked inside the sandbox: only its answer counts for it.
+async fn relay_probe(cx: &Cx<'_>, b: &Sbx, origin: &str) -> Result<Option<String>> {
+    let probe = format!(
+        "node -e {} {}",
+        q(r#"const u=process.argv[1];fetch(u,{signal:AbortSignal.timeout(5000)}).then(async r=>{const t=await r.text();if(r.ok&&t==='ready')process.exit(0);console.log('HTTP '+r.status);process.exit(1)},e=>{const c=e.cause||e;console.log([c.code||c.name,c.address&&c.address+':'+c.port,c.message].filter(Boolean).join(' '));process.exit(1)})"#),
+        q(&format!("{origin}/model/healthz"))
+    );
+    let r = cx.sb().exec(&b.id, &with_env(b, &probe), 20).await?;
+    if r.exit_code == Some(0) {
+        return Ok(None);
+    }
+    let said = r.stdout.trim().lines().last().unwrap_or("").chars().take(200).collect::<String>();
+    Ok(Some(if said.is_empty() { format!("exit {}", js_code(r.exit_code)) } else { said }))
 }
 
 #[cfg(test)]

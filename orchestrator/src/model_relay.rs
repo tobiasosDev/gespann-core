@@ -3,34 +3,41 @@
 //! the relay's address and a token for one agent step: bound to the job, the step, the provider and its
 //! upstream host, refused once the step ends or after a hard limit, and useless at the vendor itself.
 //!
-//! The relay forwards only the provider's model routes, never follows a redirect, passes the stream
-//! through untouched, bounds request size, rate and idle time, and never logs a body or the key.
-//! A relay failure during a step is a `RelayFault`: the run could not test, which is never a verdict.
+//! Whether a step uses the relay is the operator's configuration alone (`address`): relay configured for
+//! this installation and the sandbox's kind, yes or no. Once it is, nothing at run time hands the sandbox
+//! the key instead: a relay the sandbox cannot reach, a listener that stopped, a broken stream all make the
+//! step a `RelayFault` (could not test, never a verdict on the PR).
+//!
+//! The relay forwards only the provider's model routes, never follows a redirect, passes only typed
+//! response headers, takes the key out of every answer it passes on, bounds request size, rate, idle
+//! time and every read, and never logs a body or the key. The provider endpoint is trusted: it holds the
+//! key anyway, and literal replacement cannot hide the key from a provider that means to leak it.
 //! See docs/self-host.md#tester-model-relay.
 use std::collections::HashMap;
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Result};
+use anyhow::{anyhow, ensure, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::Router;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt};
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::codex::{open, seal, Agent, Provider};
+use crate::config::Config;
 use crate::db::Db;
 use crate::journal::Journal;
-use crate::sandbox::Sandboxes;
 use crate::Ctx;
 
 /// No grant outlives this, whatever the step's own limit.
@@ -42,12 +49,18 @@ const MAX_ERROR_BODY: usize = 64 * 1024;
 /// Requests of one grant at once, and per minute. A tester makes one model call at a time, a few per minute.
 const GRANT_CONCURRENT: usize = 16;
 const GRANT_PER_MINUTE: u32 = 600;
-/// Requests of all grants at once.
+/// Requests of all of one owner's grants on this worker, at once and per minute.
+const OWNER_CONCURRENT: usize = 32;
+const OWNER_PER_MINUTE: u32 = 1200;
+/// Requests of all grants at once. Taken before the token is looked up, so unauthenticated traffic
+/// cannot queue on the database.
 const MAX_IN_FLIGHT: usize = 256;
 /// Until the provider answers with its headers (its streams start at once; a long think comes as events).
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Silence on a request or response stream before the relay ends it.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// A whole answer the relay reads itself (an error, Grok's key information).
+const READ_DEADLINE: Duration = Duration::from_secs(60);
 /// How often a forwarded call checks that its step still runs.
 const REVOKE_POLL: Duration = Duration::from_secs(1);
 const TOKEN_PREFIX: &str = "gsp-run-";
@@ -95,7 +108,81 @@ fn allowed(provider: &str, method: &Method, path: &str) -> bool {
 
 /// Request headers the provider needs; the caller's own credentials and everything else stay behind.
 const REQUEST_HEADERS: [&str; 7] = ["accept", "content-type", "anthropic-version", "anthropic-beta", "http-referer", "x-title", "user-agent"];
-const RESPONSE_HEADERS: [&str; 6] = ["content-type", "content-encoding", "cache-control", "retry-after", "request-id", "x-request-id"];
+
+/// True when `text` holds the key or a stretch of it long enough to matter (16 characters).
+fn leaks(text: &str, key: &str) -> bool {
+    const PIECE: usize = 16;
+    if key.len() < PIECE {
+        return !key.is_empty() && text.contains(key);
+    }
+    key.as_bytes().windows(PIECE).any(|w| text.as_bytes().windows(PIECE).any(|t| t == w))
+}
+
+/// Whether a provider's response header reaches the client: only the ones a client uses, and only with a
+/// value of the shape that header has. Anything else (a header that could carry text, a value with the
+/// key in it) stays with the relay.
+fn safe_header(name: &str, value: &HeaderValue, key: &str) -> bool {
+    let Ok(v) = value.to_str() else { return false };
+    if v.is_empty() || v.len() > 128 || leaks(v, key) {
+        return false;
+    }
+    let made_of = |extra: &[u8]| v.bytes().all(|b| b.is_ascii_alphanumeric() || extra.contains(&b));
+    match name {
+        // `text/event-stream`, `application/json; charset=utf-8`
+        "content-type" => made_of(b"/+-.;= ") && v.split(';').next().is_some_and(|t| t.contains('/')),
+        "cache-control" => made_of(b"-=, "),
+        // Seconds, or an HTTP date.
+        "retry-after" => made_of(b" ,:"),
+        "request-id" | "x-request-id" => made_of(b"-_"),
+        // Numbers, durations (`6m0s`) and times (`2026-12-03T10:00:00Z`).
+        n if n.starts_with("x-ratelimit-") || n.starts_with("anthropic-ratelimit-") => made_of(b".:-+"),
+        _ => false,
+    }
+}
+
+/// Replaces the key in a stream of bytes, also where it is split between two chunks. Holds back only an
+/// end of a chunk that could begin the key, so a stream's events reach the client as they come.
+struct Redactor {
+    key: Vec<u8>,
+    held: Vec<u8>,
+}
+
+const REDACTED: &[u8] = b"[redacted]";
+
+impl Redactor {
+    fn new(key: &str) -> Redactor {
+        Redactor { key: key.as_bytes().to_vec(), held: Vec::new() }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.held);
+        buf.extend_from_slice(chunk);
+        let k = self.key.len();
+        if k == 0 {
+            return buf;
+        }
+        let mut out = Vec::with_capacity(buf.len());
+        let mut i = 0;
+        while i < buf.len() {
+            if buf[i..].starts_with(&self.key) {
+                out.extend_from_slice(REDACTED);
+                i += k;
+            } else if buf.len() - i < k && self.key.starts_with(&buf[i..]) {
+                // Could be the start of the key; decided with the next chunk.
+                self.held = buf[i..].to_vec();
+                break;
+            } else {
+                out.push(buf[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.held)
+    }
+}
 
 fn digest(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
@@ -104,7 +191,7 @@ fn digest(token: &str) -> String {
 /// The relay's routes: `/model/healthz` and `/model/{job}/{provider}/{step}/{path}`.
 pub fn router(db: Db, secret: String) -> Result<Router> {
     let client = crate::http().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(10)).build()?;
-    let relay = Relay { db, secret, client, grants: Mutex::default(), in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)) };
+    let relay = Relay { db, secret, client, places: Mutex::default(), in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)) };
     Ok(Router::new()
         .route("/model/healthz", get(|| async { "ready" }))
         .route("/model/{job}/{provider}/{step}/{*path}", any(forward))
@@ -115,8 +202,8 @@ struct Relay {
     db: Db,
     secret: String,
     client: reqwest::Client,
-    /// Per token hash: requests running now, and the current minute's count.
-    grants: Mutex<HashMap<String, Use>>,
+    /// Per grant (`g:` token hash) and per owner (`o:` id): requests running now, and the current minute's count.
+    places: Mutex<HashMap<String, Use>>,
     in_flight: Arc<Semaphore>,
 }
 
@@ -127,27 +214,52 @@ struct Use {
     count: u32,
 }
 
+impl Use {
+    fn fresh(&self) -> bool {
+        self.minute.is_some_and(|m| m.elapsed() < Duration::from_secs(60))
+    }
+}
+
+/// A model call the relay admitted: counted in its grant (`calls`) when it starts and settled when the relay
+/// is done with it, however it ended. A call never settled was cut off by the relay's own end (a stopped
+/// listener, a worker that died); `Grant::finish` reports it.
+struct Settle {
+    db: Db,
+    job: i64,
+    step: String,
+    hash: String,
+}
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        let _ = self.db.with(|c| c.execute("update model_grants set settled = settled + 1 where job = ?1 and step = ?2 and token_hash = ?3", params![self.job, self.step, self.hash]));
+    }
+}
+
 /// Holds one request's places; frees them when the response (or its stream) is dropped.
 struct Slot {
     relay: Arc<Relay>,
-    hash: String,
+    keys: Vec<String>,
+    settle: Option<Settle>,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut grants = self.relay.grants.lock().expect("relay grants");
-        if let Some(u) = grants.get_mut(&self.hash) {
-            u.running = u.running.saturating_sub(1);
-            if u.running == 0 && u.minute.is_none_or(|m| m.elapsed() >= Duration::from_secs(60)) {
-                grants.remove(&self.hash);
+        let mut places = self.relay.places.lock().expect("relay places");
+        for k in &self.keys {
+            if let Some(u) = places.get_mut(k) {
+                u.running = u.running.saturating_sub(1);
+                if u.running == 0 && !u.fresh() {
+                    places.remove(k);
+                }
             }
         }
     }
 }
 
 /// The grant a token stands for, while its step runs.
-const ACTIVE: &str = "from model_grants g join jobs j on j.id = g.job
+const ACTIVE: &str = "from model_grants g join jobs j on j.id = g.job join projects p on p.id = j.project_id
     where g.job = ?1 and g.step = ?2 and g.provider = ?3 and g.token_hash = ?4 and g.expires > unixepoch()
     and j.status = 'running' and j.owner is not null
     and not exists (select 1 from runs r where r.id = j.run_id and r.status = 'cancelled')
@@ -161,21 +273,28 @@ struct Call {
 }
 
 impl Relay {
-    /// A place for one more request of this grant; None: too many.
-    fn take(self: &Arc<Self>, hash: &str) -> Option<Slot> {
-        let permit = self.in_flight.clone().try_acquire_owned().ok()?;
-        let mut grants = self.grants.lock().expect("relay grants");
-        let u = grants.entry(hash.to_owned()).or_default();
-        if u.minute.is_none_or(|m| m.elapsed() >= Duration::from_secs(60)) {
-            u.minute = Some(Instant::now());
-            u.count = 0;
+    /// The places of one more request of this grant and its owner; None: too many.
+    fn take(self: &Arc<Self>, permit: OwnedSemaphorePermit, hash: &str, owner: i64) -> Option<Slot> {
+        let mut places = self.places.lock().expect("relay places");
+        // Counters of grants and owners that went quiet go, whoever calls next.
+        places.retain(|_, u| u.running > 0 || u.fresh());
+        let limits = [(format!("g:{hash}"), GRANT_CONCURRENT, GRANT_PER_MINUTE), (format!("o:{owner}"), OWNER_CONCURRENT, OWNER_PER_MINUTE)];
+        for (key, concurrent, per_minute) in &limits {
+            let u = places.entry(key.clone()).or_default();
+            if !u.fresh() {
+                u.minute = Some(Instant::now());
+                u.count = 0;
+            }
+            if u.running >= *concurrent || u.count >= *per_minute {
+                return None;
+            }
         }
-        if u.running >= GRANT_CONCURRENT || u.count >= GRANT_PER_MINUTE {
-            return None;
+        for (key, _, _) in &limits {
+            let u = places.get_mut(key).expect("just added");
+            u.running += 1;
+            u.count += 1;
         }
-        u.running += 1;
-        u.count += 1;
-        Some(Slot { relay: self.clone(), hash: hash.to_owned(), _permit: permit })
+        Some(Slot { relay: self.clone(), keys: limits.into_iter().map(|(k, _, _)| k).collect(), settle: None, _permit: permit })
     }
 
     fn active(&self, c: &Call) -> bool {
@@ -200,6 +319,33 @@ impl Relay {
     fn fault_response(&self, c: &Call, reason: &str) -> Response {
         self.fault(c, reason);
         (StatusCode::BAD_GATEWAY, format!("gespann model relay: {reason}")).into_response()
+    }
+
+    /// Up to `max` bytes of an answer the relay reads itself, within `READ_DEADLINE` and while the step
+    /// runs; the bool: there was more.
+    async fn read(self: &Arc<Self>, c: &Arc<Call>, answer: reqwest::Response, max: usize) -> Result<(Vec<u8>, bool), &'static str> {
+        let read = async move {
+            let mut body = Vec::new();
+            let mut chunks = answer.bytes_stream();
+            loop {
+                match tokio::time::timeout(IDLE_TIMEOUT, chunks.next()).await {
+                    Ok(Some(Ok(b))) => {
+                        body.extend_from_slice(&b);
+                        if body.len() > max {
+                            body.truncate(max);
+                            return Ok((body, true));
+                        }
+                    }
+                    Ok(None) => return Ok((body, false)),
+                    Ok(Some(Err(_))) => return Err("broke off"),
+                    Err(_) => return Err("went silent"),
+                }
+            }
+        };
+        tokio::select! {
+            r = tokio::time::timeout(READ_DEADLINE, read) => r.unwrap_or(Err("took too long")),
+            _ = self.clone().revoked(c.clone()) => Err("outlived its step"),
+        }
     }
 }
 
@@ -247,6 +393,47 @@ where
     }))
 }
 
+/// The provider's answer stream as the client gets it: the key replaced, a break recorded as the step's
+/// fault, ended when the step ends; holds the request's places until it is dropped.
+fn answer_stream(relay: Arc<Relay>, call: Arc<Call>, upstream: ByteStream, key: String, slot: Slot) -> ByteStream {
+    struct State {
+        relay: Arc<Relay>,
+        call: Arc<Call>,
+        upstream: Option<ByteStream>,
+        redactor: Redactor,
+        _slot: Slot,
+    }
+    let revoked = relay.clone().revoked(call.clone());
+    let state = State { relay, call, upstream: Some(upstream), redactor: Redactor::new(&key), _slot: slot };
+    let stream = futures::stream::unfold(state, |mut st| async move {
+        let up = st.upstream.as_mut()?;
+        loop {
+            match up.next().await {
+                Some(Ok(b)) => {
+                    let out = st.redactor.push(&b);
+                    if !out.is_empty() {
+                        return Some((Ok(Bytes::from(out)), st));
+                    }
+                }
+                Some(Err(e)) => {
+                    st.relay.fault(&st.call, "the model response stopped before it was complete.");
+                    st.upstream = None;
+                    return Some((Err(e), st));
+                }
+                None => {
+                    st.upstream = None;
+                    let rest = st.redactor.finish();
+                    if rest.is_empty() {
+                        return None;
+                    }
+                    return Some((Ok(Bytes::from(rest)), st));
+                }
+            }
+        }
+    });
+    Box::pin(stream.take_until(revoked))
+}
+
 async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, path)): Path<(i64, String, String, String)>, request: Request) -> Response {
     let query = request.uri().query();
     if !allowed(&provider, request.method(), &path) || !matches!(query, None | Some("beta=true")) {
@@ -255,25 +442,36 @@ async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, pat
     let Some(token) = token_of(request.headers()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let call = Arc::new(Call { job, step, provider, hash: digest(token) });
     let length = request.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     if length.is_some_and(|n| n > MAX_BODY) {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
+    // A place first, the database second: a flood of requests waits for neither.
+    let Ok(permit) = relay.in_flight.clone().try_acquire_owned() else { return busy() };
+    let call = Arc::new(Call { job, step, provider, hash: digest(token) });
     let grant = relay.db.with(|db| {
-        db.query_row(&format!("select g.upstream, g.credential {ACTIVE}"), params![call.job, call.step, call.provider, call.hash], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .optional()
+        db.query_row(&format!("select g.upstream, g.credential, p.owner_id {ACTIVE}"), params![call.job, call.step, call.provider, call.hash], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        })
+        .optional()
     });
-    let (base, credential) = match grant {
+    let (base, credential, owner) = match grant {
         Ok(Some(g)) => g,
         Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let Some(slot) = relay.take(&call.hash) else { return busy() };
+    let Some(mut slot) = relay.take(permit, &call.hash, owner) else { return busy() };
     let Ok(key) = open(&relay.secret, &credential) else {
         return relay.fault_response(&call, "the relay could not open the model credential. Check that every worker uses the same SESSION_SECRET.");
     };
     let model_call = matches!(path.as_str(), "responses" | "chat/completions" | "v1/messages");
+    if model_call {
+        let counted = relay.db.with(|c| c.execute("update model_grants set calls = calls + 1 where job = ?1 and step = ?2 and token_hash = ?3", params![call.job, call.step, call.hash]));
+        if counted.is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        slot.settle = Some(Settle { db: relay.db.clone(), job: call.job, step: call.step.clone(), hash: call.hash.clone() });
+    }
     let url = format!("{}/{path}{}", base.trim_end_matches('/'), if query.is_some() { "?beta=true" } else { "" });
     let host = reqwest::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
     let (method, headers) = (request.method().clone(), request.headers().clone());
@@ -283,6 +481,8 @@ async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, pat
             up = up.header(name, value);
         }
     }
+    // Plain answers only: the relay reads what it passes on.
+    up = up.header(header::ACCEPT_ENCODING, "identity");
     up = if call.provider == "claude" { up.header("x-api-key", key.as_str()) } else { up.bearer_auth(&key) };
     let over = Arc::new(AtomicBool::new(false));
     let body = guarded(request.into_body().into_data_stream(), Some(MAX_BODY), over.clone());
@@ -301,31 +501,42 @@ async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, pat
     if status.is_redirection() {
         return relay.fault_response(&call, &format!("the model API at {host} answered with a redirect (HTTP {}), which the relay does not follow.", status.as_u16()));
     }
+    let encoded = upstream.headers().get(header::CONTENT_ENCODING).is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
     let mut reply = Response::builder().status(status);
     for (name, value) in upstream.headers() {
-        let n = name.as_str();
-        if RESPONSE_HEADERS.contains(&n) || n.starts_with("x-ratelimit-") || n.starts_with("anthropic-ratelimit-") {
+        if safe_header(name.as_str(), value, &key) {
             reply = reply.header(name, value);
         }
     }
     if !status.is_success() {
         // The provider's own answer (a quota, a refused key, an outage): the client reports it as it would
         // without the relay. Read whole, so a key the provider might echo is taken out.
-        let mut body = Vec::new();
-        let mut chunks = upstream.bytes_stream();
-        while body.len() < MAX_ERROR_BODY {
-            match tokio::time::timeout(IDLE_TIMEOUT, chunks.next()).await {
-                Ok(Some(Ok(b))) => body.extend_from_slice(&b),
-                _ => break,
+        let text = if encoded {
+            format!("gespann model relay: the model API at {host} answered HTTP {} in a compressed form the relay does not pass on.", status.as_u16())
+        } else {
+            match relay.read(&call, upstream, MAX_ERROR_BODY + key.len()).await {
+                Ok((body, _)) => {
+                    let mut r = Redactor::new(&key);
+                    let mut clean = r.push(&body);
+                    clean.extend(r.finish());
+                    clean.truncate(MAX_ERROR_BODY);
+                    String::from_utf8_lossy(&clean).into_owned()
+                }
+                Err(why) => format!("gespann model relay: the model API at {host} answered HTTP {}, and its answer {why}.", status.as_u16()),
             }
-        }
-        body.truncate(MAX_ERROR_BODY);
-        let text = String::from_utf8_lossy(&body).replace(key.as_str(), "[redacted]");
+        };
         return reply.header(header::CONTENT_LENGTH, HeaderValue::from(text.len())).body(Body::from(text)).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+    }
+    if encoded {
+        return relay.fault_response(&call, &format!("the model API at {host} sent a compressed answer, which the relay does not pass on."));
     }
     if call.provider == "grok" && path == "api-key" {
         // The CLI checks only that the key works; the key's name and owner stay with the relay.
-        let Ok(metadata) = upstream.json::<serde_json::Value>().await else {
+        let metadata = match relay.read(&call, upstream, MAX_ERROR_BODY).await {
+            Ok((body, false)) => serde_json::from_slice::<serde_json::Value>(&body).ok(),
+            _ => None,
+        };
+        let Some(metadata) = metadata else {
             return relay.fault_response(&call, "the model API returned unreadable key information.");
         };
         let status = serde_json::json!({
@@ -338,17 +549,17 @@ async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, pat
     if model_call {
         let _ = relay.db.with(|db| db.execute("update model_grants set reached = 1, fault = null where job = ?1 and step = ?2 and token_hash = ?3", params![call.job, call.step, call.hash]));
     }
-    let watcher = relay.clone();
-    let failed = call.clone();
-    let stream = guarded(upstream.bytes_stream(), None, Arc::new(AtomicBool::new(false)))
-        .inspect_err(move |_| watcher.fault(&failed, "the model response stopped before it was complete."))
-        .take_until(relay.clone().revoked(call.clone()))
-        // The places stay taken while the stream runs.
-        .map(move |item| {
-            let _ = &slot;
-            item
-        });
+    let stream = answer_stream(relay.clone(), call, guarded(upstream.bytes_stream(), None, Arc::new(AtomicBool::new(false))), key, slot);
     reply.body(Body::from_stream(stream)).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
+/// How a step's grant ended (`Grant::finish`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Finished {
+    /// A fault the relay met, unless a later call went through.
+    pub fault: Option<RelayFault>,
+    /// A model call the relay started was never settled: the relay itself stopped under it.
+    pub interrupted: bool,
 }
 
 /// A step's way to its model through the relay: the address its client calls and its run token.
@@ -361,48 +572,103 @@ pub struct Grant {
 }
 
 impl Grant {
-    /// Revokes the token and forgets the credential, before the step's result is used. A fault the relay
-    /// met during the step, unless a later call went through, comes back as the step's outcome.
-    pub fn finish(self) -> Result<Option<RelayFault>> {
-        let fault: Option<String> = self.db.with(|c| {
+    /// Revokes the token and forgets the credential, before the step's result is used. The row stays a day
+    /// (`grant` sweeps older ones) with its outcome; the step's journal keeps the outcome for good.
+    pub fn finish(&self) -> Result<Finished> {
+        let row: Option<(Option<String>, bool)> = self.db.with(|c| {
             c.query_row(
-                "update model_grants set expires = 0, credential = '', sealed_token = '' where job = ?1 and step = ?2 and token_hash = ?3 returning fault",
-                params![self.job, self.step, digest(&self.token)],
-                |r| r.get(0),
+                "update model_grants set expires = min(expires, unixepoch()), credential = '', sealed_token = '' where job = ?1 and step = ?2 returning fault, calls > settled",
+                params![self.job, self.step],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-        })?.flatten();
-        Ok(fault.map(RelayFault))
+        })?;
+        let (fault, interrupted) = row.unwrap_or((None, false));
+        Ok(Finished { fault: fault.map(RelayFault), interrupted })
+    }
+
+    /// The relay's own address, without the step's path.
+    pub fn origin(&self) -> &str {
+        self.url.rsplit_once("/model/").map_or(self.url.as_str(), |(a, _)| a)
     }
 }
 
-/// The relay address the sandbox reaches; None: no relay for this sandbox, the credential goes in as before.
-/// Decided outside the sandbox only, so code in it cannot turn the relay off.
-async fn address(ctx: &Ctx, sb: &dyn Sandboxes, sandbox_id: &str) -> Option<String> {
-    if let Some(url) = &ctx.cfg.model_relay_url {
-        let url = url.trim_end_matches('/').to_owned();
-        let probe = async { crate::http().timeout(Duration::from_secs(3)).build()?.get(format!("{url}/model/healthz")).send().await?.text().await };
-        return match probe.await {
-            Ok(body) if body == "ready" => Some(url),
-            Ok(_) => {
-                crate::log("warn", &format!("model relay at {url} answered its health check with something else; credentials go into the sandbox"));
-                None
-            }
-            Err(e) => {
-                crate::log("warn", &format!("model relay at {url} is unreachable ({e}); credentials go into the sandbox"));
-                None
-            }
-        };
-    }
-    if ctx.cfg.model_relay_port == 0 {
+/// The relay address sandboxes of this kind reach; None: no relay configured for them, and their testers'
+/// credentials go in as before. From the configuration alone: nothing at run time, inside the sandbox or
+/// out, changes the answer.
+pub fn address(cfg: &Config, kind: &str) -> Option<String> {
+    if cfg.model_relay_port == 0 {
         return None;
     }
-    match sb.relay_host(sandbox_id).await {
-        Ok(host) => host.map(|h| format!("http://{h}:{}", ctx.cfg.model_relay_port)),
-        Err(e) => {
-            crate::log("warn", &format!("could not find how sandbox {sandbox_id} reaches the model relay ({e:#}); credentials go into the sandbox"));
-            None
-        }
+    if let Some(url) = &cfg.model_relay_url {
+        return Some(url.trim_end_matches('/').to_owned());
+    }
+    match (kind, &cfg.model_relay_docker_host) {
+        ("docker", Some(host)) => Some(format!("http://{host}:{}", cfg.model_relay_port)),
+        _ => None,
+    }
+}
+
+/// The address the relay listens on: `MODEL_RELAY_BIND`, or the one its sandboxes reach and no wider. In a
+/// container that is the container's own network (only a published port leads in); behind
+/// `MODEL_RELAY_URL` loopback, for a proxy on this machine; for local Docker sandboxes what the engine's
+/// route says (`Sandboxes::relay_route`).
+pub fn bind_for(cfg: &Config, docker: Option<IpAddr>) -> IpAddr {
+    match (cfg.model_relay_bind, docker) {
+        (Some(ip), _) => ip,
+        _ if cfg.containerized && !cfg.lite => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        (None, Some(ip)) => ip,
+        (None, None) if cfg.containerized => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        (None, None) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+    }
+}
+
+/// Starts the relay the operator configured, or says why it cannot run: a configured relay that cannot
+/// serve its sandboxes stops the worker at start rather than hand them keys. Returns the listener's task,
+/// which ends only when the listener fails.
+pub async fn start(cfg: &mut Config, db: Db) -> Result<tokio::task::JoinHandle<std::io::Result<()>>> {
+    let port = cfg.model_relay_port;
+    let docker = cfg.sandbox_provider == "docker" || cfg.sandbox_provider_by_user.iter().any(|(_, p)| p == "docker");
+    let mut docker_bind = None;
+    if cfg.model_relay_url.is_none() {
+        ensure!(
+            docker,
+            "MODEL_RELAY_PORT relays only Docker sandboxes on this machine, and no Docker provider is configured. Set MODEL_RELAY_URL to an HTTPS address your sandboxes reach, or MODEL_RELAY_PORT=0 to keep API keys in sandboxes"
+        );
+        let sb = crate::sandbox::from_spec(cfg, crate::sandbox::Platform::Linux, "docker").await?.ok_or_else(|| anyhow!("no Docker provider"))?;
+        let route = sb.relay_route().await?.ok_or_else(|| anyhow!("Docker sandboxes cannot reach a relay on this machine; set MODEL_RELAY_URL"))?;
+        cfg.model_relay_docker_host = Some(route.host);
+        docker_bind = Some(route.bind);
+    }
+    if let Some(api) = cfg.codex_api.as_ref().filter(|a| a.key.is_some()) {
+        check_endpoint(&api.base_url).await;
+    }
+    let bind = bind_for(cfg, docker_bind);
+    let listener = tokio::net::TcpListener::bind((bind, port)).await.map_err(|e| {
+        anyhow!("could not listen on {bind}:{port} ({e}). Free the port, or set MODEL_RELAY_PORT (another port), MODEL_RELAY_BIND (another address) or MODEL_RELAY_PORT=0 (keep API keys in sandboxes)")
+    })?;
+    let router = router(db, cfg.session_secret.clone())?;
+    let reach = cfg.model_relay_url.clone().or_else(|| address(cfg, "docker")).unwrap_or_default();
+    crate::log("info", &format!("model relay listens on {bind}:{port}; sandboxes reach it at {reach}"));
+    Ok(tokio::spawn(async move { axum::serve(listener, router).await }))
+}
+
+/// The relay calls the instance's own endpoint from the worker, not from the sandbox: says at start when
+/// the worker cannot reach it, or when its key would cross a network in plain HTTP. Without a model call.
+async fn check_endpoint(base: &str) {
+    let Ok(url) = reqwest::Url::parse(base) else { return };
+    let host = url.host_str().unwrap_or_default().to_owned();
+    let local = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if url.scheme() == "http" && !local {
+        crate::log("warn", &format!("CODEX_BASE_URL {base} is plain HTTP: the relay sends its key to {host} unencrypted. Use HTTPS unless that link is yours alone"));
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let reached = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect((host.as_str(), port))).await;
+    if !matches!(reached, Ok(Ok(_))) {
+        crate::log(
+            "error",
+            &format!("the model relay cannot reach CODEX_BASE_URL ({host}:{port}) from this worker. The relay calls it from here, not from the sandbox: make it reachable from the worker, or runs could not test"),
+        );
     }
 }
 
@@ -423,68 +689,70 @@ fn relayed(ctx: &Ctx, agent: &Agent) -> Option<&'static str> {
 }
 
 /// A grant for the agent step `step` (its sign-in journal key) whose process runs under `launch` for at
-/// most `limit`; None when the step's credential goes into the sandbox as before. On a takeover the step
-/// keeps the grant (or the direct credential) it started with.
+/// most `limit`; None when the step's credential goes into the sandbox as before: no relay configured for
+/// this sandbox kind, or a credential the relay cannot carry. On a takeover the step keeps the grant (or
+/// the direct credential) it started with. Never None because the relay is down: that is a `RelayFault`.
 #[allow(clippy::too_many_arguments)]
-pub async fn grant(ctx: &Ctx, j: &Journal, step: &str, launch: &str, owner: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, limit: Duration) -> Result<Option<Grant>> {
-    if j.step_done(&format!("{step}.done"))? {
-        let fault: Option<String> = ctx.db.with(|c| c.query_row("select fault from model_grants where job = ?1 and step = ?2", params![j.job_id, step], |r| r.get(0)).optional())?.flatten();
-        if let Some(reason) = fault {
-            return Err(RelayFault(reason).into());
-        }
-        return Ok(None);
-    }
-    let Some(provider) = relayed(ctx, agent) else { return Ok(None) };
+pub async fn grant(ctx: &Ctx, j: &Journal, step: &str, launch: &str, owner: i64, kind: &str, agent: &Agent, limit: Duration) -> Result<Option<Grant>> {
     let existing = ctx.db.with(|c| {
-        c.query_row("select sealed_token, expires > unixepoch() from model_grants where job = ?1 and step = ?2 and provider = ?3", params![j.job_id, step, provider], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        c.query_row("select sealed_token, provider, expires > unixepoch() from model_grants where job = ?1 and step = ?2", params![j.job_id, step], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?))
         })
         .optional()
     })?;
-    // A step a previous worker version started with the credential itself keeps it.
-    if existing.is_none() && (j.step_done(&format!("{step}.key"))? || j.step_done(&format!("{step}.auth"))?) {
-        return Ok(None);
-    }
-    let Some(base) = address(ctx, sb, sandbox_id).await else {
-        if existing.is_some() {
-            return Err(RelayFault("the model relay this step started with is no longer reachable. Retry the run.".into()).into());
+    let finished = j.step_done(&format!("{step}.done"))?;
+    let Some(base) = address(&ctx.cfg, kind) else {
+        if existing.is_some() && !finished {
+            return Err(RelayFault("the model relay this step started with is no longer configured on this worker. Retry the run.".into()).into());
         }
         return Ok(None);
     };
-    let url = format!("{base}/model/{}/{provider}/{step}", j.job_id);
-    let token = if let Some((sealed, active)) = existing {
-        if !active {
+    if let Some((sealed, provider, active)) = existing {
+        // The step started on the relay: it stays there, also once it finished (its outcome is read next).
+        let url = format!("{base}/model/{}/{provider}/{step}", j.job_id);
+        if sealed.is_empty() {
+            if finished {
+                return Ok(Some(Grant { url, token: String::new(), job: j.job_id, step: step.into(), db: ctx.db.clone() }));
+            }
+            return Err(RelayFault("the step's model relay token was already revoked. Retry the run.".into()).into());
+        }
+        if !active && !finished {
             return Err(RelayFault("the step's model relay token expired. Retry the run.".into()).into());
         }
-        open(&ctx.cfg.session_secret, &sealed)?
+        let token = open(&ctx.cfg.session_secret, &sealed)?;
+        return Ok(Some(Grant { url, token, job: j.job_id, step: step.into(), db: ctx.db.clone() }));
+    }
+    let Some(provider) = relayed(ctx, agent) else { return Ok(None) };
+    // A step a previous worker version started with the credential itself keeps it (it is in already).
+    if finished || j.step_done(&format!("{step}.key"))? || j.step_done(&format!("{step}.auth"))? {
+        return Ok(None);
+    }
+    let (upstream, credential) = if provider == "endpoint" {
+        let api = ctx.cfg.codex_api.as_ref().expect("relayed endpoint");
+        (api.base_url.clone(), seal(&ctx.cfg.session_secret, api.key.as_deref().expect("relayed endpoint key")))
     } else {
-        let (upstream, credential) = if provider == "endpoint" {
-            let api = ctx.cfg.codex_api.as_ref().expect("relayed endpoint");
-            (api.base_url.clone(), seal(&ctx.cfg.session_secret, api.key.as_deref().expect("relayed endpoint key")))
-        } else {
-            // The key of the provider this job decided on; a missing key is reported by the direct path.
-            let Some(credential) = ctx.db.agent_key(owner, agent.provider)? else { return Ok(None) };
-            if provider == "claude" && open(&ctx.cfg.session_secret, &credential)?.starts_with("sk-ant-oat") {
-                return Ok(None);
-            }
-            (upstream(provider).expect("relayed provider").to_owned(), credential)
-        };
-        ensure!(limit.as_secs() <= MAX_SECONDS as u64, "an agent step may run at most 12 hours");
-        let mut raw = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut raw);
-        let token = format!("{TOKEN_PREFIX}{}", hex::encode(raw));
-        let expires = (limit.as_secs() as i64 + 60).min(MAX_SECONDS);
-        ctx.db.with(|c| {
-            // Grants of steps long over are of no use to anyone.
-            c.execute("delete from model_grants where expires < unixepoch() - 86400", [])?;
-            c.execute(
-                "insert into model_grants (job, step, launch, provider, upstream, credential, token_hash, sealed_token, expires) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, unixepoch() + ?9)",
-                params![j.job_id, step, launch, provider, upstream, credential, digest(&token), seal(&ctx.cfg.session_secret, &token), expires],
-            )
-        })?;
-        token
+        // The key of the provider this job decided on. Missing: the step cannot start, as without the relay.
+        let credential = ctx.db.agent_key(owner, agent.provider)?.ok_or_else(|| anyhow!("{}", agent.provider.missing_key()))?;
+        if provider == "claude" && open(&ctx.cfg.session_secret, &credential)?.starts_with("sk-ant-oat") {
+            // A Claude subscription token: only the unmodified client signs in with it, no gateway.
+            return Ok(None);
+        }
+        (upstream(provider).expect("relayed provider").to_owned(), credential)
     };
-    Ok(Some(Grant { url, token, job: j.job_id, step: step.into(), db: ctx.db.clone() }))
+    ensure!(limit.as_secs() <= MAX_SECONDS as u64, "an agent step may run at most 12 hours");
+    let mut raw = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let token = format!("{TOKEN_PREFIX}{}", hex::encode(raw));
+    let expires = (limit.as_secs() as i64 + 60).min(MAX_SECONDS);
+    ctx.db.with(|c| {
+        // Grants of steps long over are of no use to anyone; a finished one keeps its outcome for a day.
+        c.execute("delete from model_grants where expires < unixepoch() - 86400", [])?;
+        c.execute(
+            "insert into model_grants (job, step, launch, provider, upstream, credential, token_hash, sealed_token, expires) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, unixepoch() + ?9)",
+            params![j.job_id, step, launch, provider, upstream, credential, digest(&token), seal(&ctx.cfg.session_secret, &token), expires],
+        )
+    })?;
+    Ok(Some(Grant { url: format!("{base}/model/{}/{provider}/{step}", j.job_id), token, job: j.job_id, step: step.into(), db: ctx.db.clone() }))
 }
 
 #[cfg(test)]
@@ -512,17 +780,68 @@ mod tests {
 
     #[test]
     fn a_grant_gets_a_bounded_number_of_requests() {
-        let relay = Arc::new(Relay { db: Db::memory().unwrap(), secret: String::new(), client: crate::http().build().unwrap(), grants: Mutex::default(), in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)) });
-        let mut running: Vec<Slot> = (0..GRANT_CONCURRENT).map(|_| relay.take("a").expect("a place")).collect();
-        assert!(relay.take("a").is_none(), "one more than may run at once");
-        assert!(relay.take("b").is_some(), "another grant has its own places");
+        let relay = Arc::new(Relay { db: Db::memory().unwrap(), secret: String::new(), client: crate::http().build().unwrap(), places: Mutex::default(), in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)) });
+        let take = |hash: &str, owner: i64| relay.take(relay.in_flight.clone().try_acquire_owned().expect("a place in the worker"), hash, owner);
+        let mut running: Vec<Slot> = (0..GRANT_CONCURRENT).map(|_| take("a", 1).expect("a place")).collect();
+        assert!(take("a", 1).is_none(), "one more than may run at once");
+        assert!(take("b", 2).is_some(), "another grant has its own places");
         running.pop();
-        assert!(relay.take("a").is_some(), "a finished request frees its place");
+        assert!(take("a", 1).is_some(), "a finished request frees its place");
         drop(running);
         for _ in GRANT_CONCURRENT + 1..GRANT_PER_MINUTE as usize {
-            assert!(relay.take("a").is_some());
+            assert!(take("a", 1).is_some());
         }
-        assert!(relay.take("a").is_none(), "the minute's requests are used up");
+        assert!(take("a", 1).is_none(), "the minute's requests are used up");
+    }
+
+    #[test]
+    fn an_owner_gets_a_bounded_share_of_the_worker() {
+        let relay = Arc::new(Relay { db: Db::memory().unwrap(), secret: String::new(), client: crate::http().build().unwrap(), places: Mutex::default(), in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)) });
+        let take = |hash: &str, owner: i64| relay.take(relay.in_flight.clone().try_acquire_owned().expect("a place in the worker"), hash, owner);
+        // Many grants of one owner (one per step) together stop at the owner's limit; another owner still gets in.
+        let held: Vec<Slot> = (0..OWNER_CONCURRENT).map(|n| take(&format!("g{n}"), 7).expect("a place")).collect();
+        assert!(take("one-more", 7).is_none(), "the owner's places are all taken");
+        assert!(take("other", 8).is_some(), "another owner is not held up");
+        drop(held);
+        assert!(take("one-more", 7).is_some());
+        // Counters of grants that went quiet are dropped without another request of theirs.
+        relay.places.lock().unwrap().get_mut("g:g0").unwrap().minute = Some(Instant::now() - Duration::from_secs(61));
+        let _ = take("x", 9);
+        assert!(!relay.places.lock().unwrap().contains_key("g:g0"), "an idle grant's counter is swept");
+    }
+
+    #[test]
+    fn the_key_is_taken_out_of_answers_also_across_chunks() {
+        let key = &format!("sk-or-v1-{:032x}", rand::random::<u128>());
+        let mut r = Redactor::new(key);
+        let (a, b) = key.split_at(11);
+        let mut out = r.push(format!("data: {{\"error\":\"{a}").as_bytes());
+        out.extend(r.push(format!("{b} was refused\"}}\n\n").as_bytes()));
+        out.extend(r.finish());
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out, "data: {\"error\":\"[redacted] was refused\"}\n\n");
+        // A stream's event goes out at once when its end cannot begin the key.
+        let mut r = Redactor::new(key);
+        assert_eq!(r.push(b"data: [DONE]\n\n"), b"data: [DONE]\n\n");
+        assert_eq!(r.push(b"partial s"), b"partial ", "only a possible start of the key waits");
+        assert_eq!(r.push(b"ure"), b"sure");
+    }
+
+    #[test]
+    fn only_typed_headers_without_the_key_pass() {
+        let key = &format!("sk-ant-api03-{:032x}", rand::random::<u128>());
+        let ok = |n: &str, v: &str| safe_header(n, &HeaderValue::from_str(v).unwrap(), key);
+        assert!(ok("content-type", "text/event-stream"));
+        assert!(ok("content-type", "application/json; charset=utf-8"));
+        assert!(ok("retry-after", "12"));
+        assert!(ok("x-ratelimit-reset-requests", "6m0s"));
+        assert!(ok("anthropic-ratelimit-requests-reset", "2026-12-03T10:00:00Z"));
+        assert!(ok("request-id", "req_011CXYZ"));
+        assert!(!ok("content-type", &format!("text/plain; key={key}")), "the key in an allowed header");
+        assert!(!ok("x-request-id", &key[4..30]), "a long stretch of the key");
+        assert!(!ok("request-id", "has \"quotes\" and words"), "text in a header that carries an id");
+        assert!(!ok("www-authenticate", "Bearer"), "a header no client needs");
+        assert!(!ok("content-encoding", "gzip"), "encoding is decided by the relay");
     }
 
     #[test]

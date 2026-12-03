@@ -316,6 +316,7 @@ test("launcher: options and docker arguments; secrets go by name only", () => {
   ]);
   assert.ok(!args.join(" ").includes("sk-secret"), "the key never appears on the command line");
   assert.ok(!createArgs({ port: 1, root: "/r" }, SANDBOX_IMAGE, IMAGE, "start-id", {}).includes("CODEX_BASE_URL"));
+  assert.ok(createArgs({ port: 1, root: "/r" }, SANDBOX_IMAGE, IMAGE, "start-id", { MODEL_RELAY_PORT: "0" }).join(" ").includes("-e MODEL_RELAY_PORT"), "the operator can turn the model relay off");
   const text = startedText(4000, "/Users/me", {});
   assert.match(text, /claude mcp add --transport http gespann http:\/\/localhost:4000\/mcp/);
   assert.match(text, /codex mcp add gespann --url http:\/\/localhost:4000\/mcp/);

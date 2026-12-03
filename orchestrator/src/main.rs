@@ -78,31 +78,28 @@ async fn run() -> i32 {
     if pool.index_for(None, sandbox::Platform::Linux).is_none() {
         log("warn", "no default Linux sandbox provider: jobs from owners without an eligible Linux provider stay queued");
     }
-    // The model relay listens only where sandboxes use it; without it, credentials go into sandboxes as before.
-    let local_docker = cfg.sandbox_provider == "docker" || cfg.sandbox_provider_by_user.iter().any(|(_, provider)| provider == "docker");
+    // The model relay runs where the operator configured it, or the worker does not start: a step never
+    // gets the key because the relay is missing (model_relay.rs).
     let mut cfg = cfg;
-    if cfg.model_relay_port != 0 && (local_docker || cfg.model_relay_url.is_some()) {
-        let port = cfg.model_relay_port;
-        match (TcpListener::bind(("0.0.0.0", port)).await, gespann_orchestrator::model_relay::router(db.clone(), cfg.session_secret.clone())) {
-            (Ok(listener), Ok(router)) => {
-                log("info", &format!("model relay on port {port}"));
+    if cfg.model_relay_port != 0 {
+        match gespann_orchestrator::model_relay::start(&mut cfg, db.clone()).await {
+            Ok(listener) => {
                 tokio::spawn(async move {
-                    if let Err(e) = axum::serve(listener, router).await {
-                        log("error", &format!("model relay stopped: {e}"));
-                    }
+                    let why = match listener.await {
+                        Ok(Ok(())) => "it ended".to_owned(),
+                        Ok(Err(e)) => e.to_string(),
+                        Err(e) => e.to_string(),
+                    };
+                    // Steps running on it could not test; a restarted worker takes their jobs over.
+                    log("error", &format!("model relay stopped ({why}); stopping the worker"));
+                    std::process::exit(1);
                 });
             }
-            (Err(e), _) => {
-                log("error", &format!("could not start the model relay on port {port} ({e}); API keys go into sandboxes"));
-                cfg.model_relay_port = 0;
-            }
-            (_, Err(e)) => {
-                log("error", &format!("could not start the model relay ({e:#}); API keys go into sandboxes"));
-                cfg.model_relay_port = 0;
+            Err(e) => {
+                log("error", &format!("model relay: {e:#}"));
+                return 1;
             }
         }
-    } else {
-        cfg.model_relay_port = 0;
     }
     let ui = Ui::new(&cfg.ui_url, &cfg.session_secret);
     let ctx = Arc::new(Ctx { db, pool, ui, cfg, locks: Locks::default(), refresh_backoff: Default::default() });

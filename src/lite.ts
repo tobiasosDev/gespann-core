@@ -22,8 +22,11 @@ export const DEFAULT_PORT = 3737;
 const NEXT = `${CONTAINER}-next`;
 const PREVIOUS_LABEL = "org.gespann.lite.previous";
 const previousName = (id: string) => `${CONTAINER}-previous-${id.slice(0, 12)}`;
-/** Passed through only when the caller has them set: Codex against an own Responses API endpoint. */
-export const PASS_THROUGH = ["CODEX_BASE_URL", "CODEX_API_KEY", "CODEX_MODEL", "GESPANN_REF"] as const;
+/**
+ * Passed through by name only when the caller has them set: Codex against an own Responses API endpoint,
+ * and `MODEL_RELAY_PORT=0`, which turns the tester model relay off (docs/lite.md).
+ */
+export const PASS_THROUGH = ["CODEX_BASE_URL", "CODEX_API_KEY", "CODEX_MODEL", "GESPANN_REF", "MODEL_RELAY_PORT"] as const;
 
 export interface LiteOptions {
   /** A folder with a gespann-core checkout, or a git URL docker can build from (`<url>#<ref>`). */
