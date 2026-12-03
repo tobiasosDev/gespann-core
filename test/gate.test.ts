@@ -42,6 +42,7 @@ function pr(over: Partial<PullRequest> = {}): PullRequest {
 
 /** Records what gespann asks of GitHub; the PR is whatever the test sets. */
 class FakeGithub {
+  async collaboratorPermission() { return { user: { id: 2 }, permission: "write" }; }
   calls: string[] = [];
   current = pr();
   async changedFiles() {
@@ -92,8 +93,8 @@ function setup() {
   return { db, gh, github, send, project: () => db.project(id)! };
 }
 
-const person = { login: "tobi", type: "User" };
-const bot = { login: "gespann-test[bot]", type: "Bot" };
+const person = { id: 2, login: "tobi", type: "User" };
+const bot = { id: 3, login: "gespann-test[bot]", type: "Bot" };
 
 test("merge gate: the label holds the PR as a draft until its head passes", async () => {
   const { db, gh, github, send, project } = setup();
@@ -164,12 +165,13 @@ test("merge gate: a person releases a held PR by comment, by Ready for review, o
   assert.deepEqual(gh.calls, ["draft", "check"]);
 
   // Comments from people without access, other text, and bots do nothing.
-  const say = (body: string, author_association: string, sender = person) => send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body, author_association }, sender });
+  const say = (body: string, author_association: string, sender = person) => send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body, author_association, user: sender }, sender });
   await say("/gespann approve", "NONE");
+  await say(`/gespann approve ${"9".repeat(40)}`, "OWNER");
   await say("looks good", "OWNER");
   await say("/gespann approve", "OWNER", bot);
   assert.deepEqual(gh.calls, ["draft", "check"]);
-  await say("/gespann approve", "OWNER");
+  await say(`/gespann approve ${gh.current.head.sha}`, "OWNER");
   assert.equal(gh.calls[2], "ready");
   assert.match(gh.calls[3] ?? "", /^comment:\*\*Released\*\* by @/);
   assert.equal(db.hold(project().id, 7)?.approved_head, gh.current.head.sha);
@@ -197,7 +199,7 @@ test("merge gate: a person releases a held PR by comment, by Ready for review, o
   // merge; a head gespann never started on gets a check for it. The PR stays as it is.
   gh.current = { ...gh.current, head: { ...gh.current.head, sha: "f".repeat(40) }, draft: false };
   const calls = gh.calls.length;
-  await say("/gespann approve", "OWNER");
+  await say(`/gespann approve ${gh.current.head.sha}`, "OWNER");
   assert.equal(db.hold(project().id, 7)?.approved_head, gh.current.head.sha);
   assert.deepEqual(gh.calls.slice(calls), ["check"]);
   assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
@@ -206,7 +208,7 @@ test("merge gate: a person releases a held PR by comment, by Ready for review, o
 test("merge gate: a run that starts after the approval keeps the head's check neutral", async () => {
   const { db, gh, send, project } = setup();
   gh.current = pr();
-  await send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body: "/gespann approve", author_association: "OWNER" }, sender: person });
+  await send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body: `/gespann approve ${gh.current.head.sha}`, user: person }, sender: person });
   gh.current = pr({ labels: [{ name: "gespann" }] });
   await send("pull_request", { action: "labeled", label: { name: "gespann" }, pull_request: gh.current, sender: person });
   assert.equal(db.runForHead(project().id, 7, gh.current.head.sha)?.status, "queued", "the test still runs");
@@ -221,7 +223,7 @@ test("merge gate: an approval leaves a passed head's green check alone", async (
   await send("pull_request", { action: "opened", pull_request: gh.current, sender: person });
   const run = db.runForHead(project().id, 7, gh.current.head.sha)!;
   db.updateRun(run.id, { status: "done", outcome: "PASS" });
-  await send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body: "/gespann approve", author_association: "OWNER" }, sender: person });
+  await send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body: `/gespann approve ${gh.current.head.sha}`, user: person }, sender: person });
   assert.equal(db.hold(project().id, 7)?.approved_head, gh.current.head.sha);
   assert.deepEqual(gh.checks, []);
 });
@@ -375,4 +377,27 @@ test("merge gate: only the project's gate lets a FAIL fail the check, whatever t
   assert.equal(checkConclusion({ ...fail, gate: true, approved: true }), "neutral", "a person released this head");
   assert.equal(checkConclusion({ ...fail, gate: true, tested: false }), "neutral", "gespann could not test");
   assert.equal(checkConclusion({ outcome: "PASS", tested: true, gate: false, approved: false }), "success");
+});
+
+test("manual overrides require the sender's current repository permission and immutable ID", async () => {
+  const { db, gh, send, project } = setup();
+  gh.current = pr({ labels: [{ name: "gespann" }] });
+  await send("pull_request", { action: "opened", pull_request: gh.current, sender: person });
+  const body = `/gespann approve ${gh.current.head.sha}`;
+  const comment = (sender = person) => send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body, author_association: "MEMBER", user: sender }, sender });
+  for (const grant of [{ permission: "read", id: person.id }, { permission: "write", id: 99 }]) {
+    gh.collaboratorPermission = async () => ({ permission: grant.permission, user: { id: grant.id } });
+    await comment();
+    assert.equal(db.hold(project().id, 7)?.approved_head, null);
+    gh.current = { ...gh.current, draft: false };
+    await send("pull_request", { action: "ready_for_review", pull_request: gh.current, sender: person });
+    assert.ok(gh.current.draft);
+    assert.equal(db.hold(project().id, 7)?.approved_head, null);
+  }
+  gh.collaboratorPermission = async () => { throw new Error("lookup unavailable"); };
+  await comment();
+  assert.equal(db.hold(project().id, 7)?.approved_head, null);
+  gh.collaboratorPermission = async () => ({ permission: "read", user: { id: 1 } });
+  await comment({ id: 1, login: "renamed-creator", type: "User" });
+  assert.equal(db.hold(project().id, 7)?.approved_head, gh.current.head.sha);
 });

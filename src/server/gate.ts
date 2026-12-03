@@ -12,10 +12,7 @@ import { type Github, GithubError, type PullRequest } from "./github.ts";
 export const GATE_LABEL = "gespann";
 
 /** A comment that releases the PR's current head without a passing test. */
-export const APPROVE = /^\s*\/gespann\s+approve\b/i;
-
-/** Comment authors who may release a PR: people with access to the repository. */
-export const MAY_APPROVE = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+export const APPROVE = /^\s*\/gespann[ \t]+approve[ \t]+([0-9a-f]{40})\s*$/i;
 
 export type GateState = "off" | "testing" | "failed" | "skipped" | "passed" | "approved";
 
@@ -140,13 +137,16 @@ export async function approve(d: GateDeps, p: Project, pr: PullRequest, login: s
     await gh.updateCheck(p.installation_id, p.repo, checkId, approvedCheck(login));
   }
   if (!gated(p, pr)) return;
-  await applyGate(d, p, pr);
-  await refreshComment(d, p, pr);
+  // A push can arrive while GitHub updates the check. Reconcile the draft against the current head.
+  const current = await d.github().pull(p.installation_id, p.repo, pr.number);
+  if (current.base.repo.id !== p.repo_id || current.state !== "open") return;
+  await applyGate(d, p, current);
+  await refreshComment(d, p, current);
 }
 
 /** The gate's line in the PR comment. */
-export function gateLine(state: GateState, approvedBy?: string | null): string {
-  const release = "To merge anyway, comment `/gespann approve`, click *Ready for review*, or remove the `gespann` label.";
+export function gateLine(state: GateState, approvedBy?: string | null, head = "<full commit SHA>"): string {
+  const release = `To merge anyway, comment \`/gespann approve ${head}\`, click *Ready for review*, or remove the \`gespann\` label.`;
   switch (state) {
     case "failed":
       return `**Held as draft** until the test passes. ${release}`;
@@ -211,7 +211,7 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, {
     : offTarget(p, pr)
       ? `gespann does not test pull requests into \`${pr.base.ref}\`: the PR is no longer held.`
       : "The `gespann` label was removed: the PR is no longer held.";
-  const line = state === "off" && !retargeted ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by);
+  const line = state === "off" && !retargeted ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by, pr.head.sha);
   const commentId = d.db.prComment(p.id, pr.number);
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
   if (run && !run.obsolete && matchesPull(run, pr)) {

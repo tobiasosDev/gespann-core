@@ -187,7 +187,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     if (method === "GET" && path === "/installation/repositories") return json({ repositories });
     const collaborator = path.match(/^\/repos\/([^/]+\/[^/]+)\/collaborators\/([^/]+)\/permission$/);
     if (method === "GET" && collaborator && repositories.some((repo) => repo.full_name === collaborator[1])) {
-      const member = [...accounts, legacyWriter].find((item) => item.login === collaborator[2]);
+      const member = [...accounts, legacyWriter, guest].find((item) => item.login === collaborator[2]);
       return member ? json({ permission: permission(member), user: member }) : json({ message: "Not Found" }, 404);
     }
     const repositoryById = path.match(/^\/repositories\/(\d+)$/);
@@ -330,7 +330,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     const body = JSON.stringify({
       ...payload,
       repository: { id: pull.id, full_name: pull.repo, private: repositories.find((repo) => repo.id === pull.id)?.private },
-      sender: { ...user, type: "User" },
+      sender: { ...(payload.comment?.user ?? user), type: "User" },
       installation: { id: installation },
     });
     const signature = createHmac("sha256", githubAppSettings.webhookSecret).update(body).digest("hex");
@@ -536,10 +536,12 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
             return new Response("Enter a comment of 1 to 10,000 characters.", { status: 400 });
           }
           const id = comments.size + 1;
-          comments.set(id, { body, author: user.login });
+          const contributor = supportsFork && form.get("association") === "CONTRIBUTOR";
+          const author = contributor ? guest : user;
+          comments.set(id, { body, author: author.login });
           delivery = webhook("issue_comment", pull, {
             action: "created", issue: { number: pr.number, pull_request: { html_url: pr.html_url } },
-            comment: { id, body, user, author_association: supportsFork && form.get("association") === "CONTRIBUTOR" ? "CONTRIBUTOR" : "MEMBER" },
+            comment: { id, body, user: author, author_association: contributor ? "CONTRIBUTOR" : "MEMBER" },
           });
         } else if (hasApprovalControl && ["add", "remove"].includes(labelAction)) {
           const add = labelAction === "add";
