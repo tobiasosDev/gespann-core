@@ -90,7 +90,7 @@ fn ok(stdout: &str) -> CommandResult {
 #[async_trait]
 impl Sandboxes for FakeSandboxes {
     fn kind(&self) -> &str {
-        "fake"
+        "remote"
     }
     async fn create(&self, _opts: CreateOpts) -> Result<String> {
         self.state(|s| s.creates += 1);
@@ -346,6 +346,33 @@ async fn world(kind: &str, refuse: Option<&'static str>) -> World {
     let pool = gespann_orchestrator::sandbox::pool::Pool::single(sb.clone(), gespann_orchestrator::worker::Parallel { jobs: 1, why: "test".into() });
     let ctx = Arc::new(Ctx { db, pool, ui: Ui::new(&url, SECRET).with_patience(Duration::from_secs(5)), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     World { ctx, sb, seen, _data: data }
+}
+
+#[tokio::test]
+async fn a_fork_job_is_refused_when_the_current_docker_configuration_is_shared() {
+    use gespann_orchestrator::sandbox::pool::{Pool, Provider};
+    use gespann_orchestrator::sandbox::Platform;
+    use gespann_orchestrator::worker::Parallel;
+
+    let mut w = world("run", None).await;
+    let ctx = Arc::get_mut(&mut w.ctx).unwrap();
+    ctx.cfg.docker.args.push("--privileged".into());
+    ctx.pool = Pool::new(vec![Provider {
+        spec: "docker".into(),
+        platform: Platform::Linux,
+        sb: w.sb.clone(),
+        parallel: Parallel { jobs: 1, why: "test".into() },
+        logins: vec!["tobi".into()],
+        default: false,
+    }]);
+    ctx.db.with(|c| c.execute("update runs set fork = 1 where id = 1", [])).unwrap();
+    let job = ctx.db.job(1).unwrap().unwrap();
+    jobs::process(w.ctx.clone(), job).await;
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    assert_eq!(job.status, "failed");
+    assert!(w.ctx.db.run(1).unwrap().unwrap().error.unwrap().contains("does not allow fork PRs"));
+    assert_eq!(w.sb.state(|s| s.creates), 0);
+    assert!(w.seen.lock().unwrap().is_empty());
 }
 
 async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {

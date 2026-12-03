@@ -198,6 +198,7 @@ async fn an_unreachable_mac_service_leaves_the_linux_provider_running() {
         let v = match k {
             "SANDBOX_PROVIDER" => "ssh".to_string(),
             "SSH_HOST" => "ci@linux".to_string(),
+            "SANDBOX_TRUSTED_OWNER" => "alice".to_string(),
             "SANDBOX_PROVIDER_MACOS" => "remote".to_string(),
             "MACOS_SANDBOX_REMOTE_URL" => url.clone(),
             "MACOS_SANDBOX_REMOTE_TOKEN" => token.clone(),

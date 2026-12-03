@@ -169,7 +169,10 @@ pub async fn from_spec(cfg: &Config, platform: Platform, spec: &str) -> Result<O
         Platform::Macos => (&cfg.macos.ssh, &cfg.macos.remote, "ssh-macos"),
     };
     match spec {
-        "docker" if platform == Platform::Linux => Ok(Some(Arc::new(docker::Docker::new(cfg.docker.clone())))),
+        "docker" if platform == Platform::Linux => {
+            let docker = docker::Docker::new(cfg.docker.clone());
+            Ok(Some(Arc::new(if cfg.docker_isolated() { docker } else { docker.trusted_code() })))
+        }
         "ssh" => Ok(Some(Arc::new(ssh::Ssh::new(ssh_options(&cfg.data_dir, dir, ssh)?)))),
         "remote" => Ok(Some(Arc::new(remote::Remote::connect(&remote.url, &remote.token).await?))),
         _ => Ok(None),

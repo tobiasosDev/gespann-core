@@ -101,7 +101,7 @@ case "$action" in
         --env SANDBOX_REMOTE_TOKEN=gespann-acceptance-fake-sandbox-token)
       case "$profile" in
         ssh|docker)
-          profile_args=(--env "SANDBOX_PROVIDER=$profile" --env "ACCEPTANCE_CAPTURE_PROFILE=$profile"
+          profile_args=(--env SANDBOX_TRUSTED_OWNER=acceptance-tester --env "SANDBOX_PROVIDER=$profile" --env "ACCEPTANCE_CAPTURE_PROFILE=$profile"
             --env "MAX_PARALLEL_JOBS=${MAX_PARALLEL_JOBS:-}")
           ;;
         module-ssh|ssh-only)
@@ -122,7 +122,7 @@ case "$action" in
           profile_args=("${remote_args[@]}" --env ACCEPTANCE_REMOTE_KIND=fixture-http --env ACCEPTANCE_REMOTE_JOBS=3)
           ;;
         external)
-          profile_args=(--env SANDBOX_PROVIDER=ssh --env "MAX_PARALLEL_JOBS=${MAX_PARALLEL_JOBS:-}"
+          profile_args=(--env SANDBOX_TRUSTED_OWNER=acceptance-tester --env SANDBOX_PROVIDER=ssh --env "MAX_PARALLEL_JOBS=${MAX_PARALLEL_JOBS:-}"
             --env "ACCEPTANCE_RICH_SETTINGS=${ACCEPTANCE_RICH_SETTINGS:-0}" \
       --env "ACCEPTANCE_JOB_CAP=${ACCEPTANCE_JOB_CAP:-0}")
           ;;

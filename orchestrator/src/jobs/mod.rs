@@ -128,8 +128,14 @@ pub async fn process(ctx: Arc<Ctx>, job: Job) {
         Some(Err(e)) => Err(anyhow!("could not tell whether the run's pull request comes from a fork: {e:#}")),
     };
     let cx = Cx { ctx, jr: Journal::new(ctx.db.clone(), job.id).with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb };
-    if let Err(e) = fork {
-        return failed(&cx, &p, &format!("{e:#}")).await;
+    match fork {
+        Err(e) => return failed(&cx, &p, &format!("{e:#}")).await,
+        Ok(true) if !ctx.pool.providers().iter()
+            .any(|provider| Arc::ptr_eq(&provider.sb, &cx.sb) && ctx.cfg.forks_on(&provider.spec)) =>
+        {
+            return failed(&cx, &p, "this sandbox configuration does not allow fork PRs; ask the operator for an isolated sandbox provider").await;
+        }
+        _ => {}
     }
     match body(&cx, &p).await {
         Ok(Flow::Ended) => {}
@@ -210,14 +216,6 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
                 _ => {
                     ctx.db.end_unstarted(job.id)?;
                     return Ok(Flow::Ended);
-                }
-            }
-            // The UI starts no fork run on a host that does not keep projects apart; this holds when the
-            // operator changed the host or SSH_ALLOW_FORKS since.
-            if run.fork {
-                let spec = ctx.provider_for(p.owner_id, crate::sandbox::Platform::parse(&p.platform))?.map(|x| x.spec.clone()).unwrap_or_default();
-                if !ctx.cfg.forks_on(&spec) {
-                    return Err(anyhow!("not started: this instance does not test pull requests from forks on its {spec} sandbox host, which does not keep projects apart (SSH_ALLOW_FORKS)"));
                 }
             }
             let admitted = admit(cx).await;

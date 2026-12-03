@@ -1,7 +1,7 @@
 //! The instance's sandbox providers and who gets which: `SANDBOX_PROVIDER` for everyone,
 //! `SANDBOX_PROVIDER_BY_USER` for the GitHub logins it names. Each provider is made once and runs its
 //! own number of jobs at once, so a full one never holds up the users of another. Projects whose
-//! platform is macOS get `SANDBOX_PROVIDER_MACOS`, whoever owns them.
+//! platform is macOS get `SANDBOX_PROVIDER_MACOS` subject to its owner restriction.
 
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ pub struct Provider {
     pub platform: Platform,
     pub sb: Arc<dyn Sandboxes>,
     pub parallel: Parallel,
-    /// Lower-case logins `SANDBOX_PROVIDER_BY_USER` gives this provider.
+    /// Lower-case logins eligible by name, including the trusted owner of a shared provider.
     pub logins: Vec<String>,
     /// `SANDBOX_PROVIDER`: everyone not named gets it.
     pub default: bool,
@@ -32,7 +32,7 @@ impl Provider {
 
     /// For the log: whom it serves, e.g. "tobi, ops" or "everyone else".
     pub fn serves(&self, named: bool) -> String {
-        if self.platform == Platform::Macos {
+        if self.platform == Platform::Macos && self.default {
             return "macOS projects".into();
         }
         let mut who = self.logins.clone();
@@ -86,6 +86,31 @@ impl Pool {
                 Err(e) => return Err(e),
             }
         }
+        // Keep the same routing for the queue, job takeovers, Settings sign-ins and the UI's fork gate.
+        for provider in &mut providers {
+            if let Some(owner) = cfg.shared_owner(&provider.spec) {
+                if provider.default && (provider.platform == Platform::Macos
+                    || !cfg.sandbox_provider_by_user.iter().any(|(login, _)| login == owner))
+                {
+                    provider.logins.push(owner.into());
+                }
+                provider.default = false;
+            }
+            let fork = if cfg.forks_on(&provider.spec) { "allowed" } else { "blocked" };
+            let shared = provider.spec == "ssh" || provider.spec == "docker" && !cfg.docker_isolated();
+            let override_name = if shared && cfg.sandbox_allow_unsafe_sharing {
+                Some("SANDBOX_ALLOW_UNSAFE_SHARING=1")
+            } else if provider.spec == "ssh" && cfg.ssh_allow_forks {
+                Some("SSH_ALLOW_FORKS=1")
+            } else {
+                None
+            };
+            crate::log(if shared { "warn" } else { "info" }, &format!(
+                "{} sandbox isolation: {}; fork PRs {fork}{}",
+                provider.key(), cfg.isolation(&provider.spec),
+                override_name.map_or(String::new(), |name| format!(" (UNSAFE OVERRIDE {name})")),
+            ));
+        }
         Ok(Pool { providers })
     }
 
@@ -109,7 +134,7 @@ impl Pool {
     }
 
     /// The provider (by index) for the sandboxes of this user's projects on `platform`, or None when
-    /// they have none: those jobs stay queued. macOS has one provider for everyone.
+    /// they have none: those jobs stay queued.
     pub fn index_for(&self, login: Option<&str>, platform: Platform) -> Option<usize> {
         let on = |p: &&Provider| p.platform == platform;
         let login = login.map(str::to_lowercase);

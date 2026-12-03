@@ -59,10 +59,9 @@ The orchestrator calls `UI_URL` (default `BASE_URL`) and retries with backoff wh
 
 The orchestrator also writes `settings.orchestrator` = `{"kind","parallel","why","providers","instance","beat"}`
 every 10 s. `kind`, `parallel` and `why` are the default provider's (`SANDBOX_PROVIDER`); `providers` lists
-every provider as `{"spec","platform","kind","parallel","why","logins","default","forks"}`, with the lower-case logins
-`SANDBOX_PROVIDER_BY_USER` gives it; `platform` is `linux`, or `macos` for `SANDBOX_PROVIDER_MACOS`, which
-serves every project whose platform is macOS. `forks` says whether it runs pull requests from forks: true for
-`docker` and `remote`, for `ssh` only with `SSH_ALLOW_FORKS=1`. The UI starts no fork run for an owner whose
+every provider as `{"spec","platform","kind","parallel","why","logins","default","forks"}`, with the lower-case eligible logins from
+`SANDBOX_PROVIDER_BY_USER` and the single-owner restriction on shared providers. `platform` is `linux`, or
+`macos` for `SANDBOX_PROVIDER_MACOS`. `forks` follows the [sandbox isolation policy](self-host.md#pull-requests-from-forks). The UI starts no fork run for an owner whose
 provider says false (or nothing), and the orchestrator fails a fork run (`runs.fork = 1`) on such a provider itself. The UI reads the number of the Linux provider that serves a user for
 Settings → Sandboxes, offers macOS on a project's Setup page while a `macos` provider is listed, and treats the orchestrator as present (Codex sign-in possible) while `beat` is
 younger than 60 s.

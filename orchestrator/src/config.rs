@@ -3,6 +3,7 @@
 
 use anyhow::{bail, Result};
 
+use crate::sandbox::docker::has_isolated_args;
 use crate::sandbox::scripts::{safe_path, words};
 
 #[derive(Debug, Clone, Default)]
@@ -86,6 +87,10 @@ pub struct Config {
     pub codex_api: Option<CodexApi>,
     pub health_port: u16,
     pub production: bool,
+    /// Shared providers are restricted to this GitHub login unless sharing was explicitly enabled.
+    pub sandbox_trusted_owner: Option<String>,
+    pub sandbox_allow_unsafe_sharing: bool,
+    pub lite: bool,
     /// `SSH_ALLOW_FORKS=1`: the operator lets `ssh` providers run pull requests from forks anyway.
     pub ssh_allow_forks: bool,
     /// `XAI_TOKEN_URL`: where Grok sign-ins are refreshed; empty means xAI's own endpoint. For test copies.
@@ -147,9 +152,46 @@ impl Config {
             "" => {}
             other => bail!("SANDBOX_PROVIDER_MACOS {other} is not ssh or remote"),
         }
+        let sandbox_allow_unsafe_sharing = get("SANDBOX_ALLOW_UNSAFE_SHARING") == "1";
+        let lite = get("LITE") == "1";
+        let mut shared = Vec::new();
+        if uses("ssh") || macos.provider == "ssh" {
+            shared.push("ssh");
+        }
+        if uses("docker") && (lite || !has_isolated_args(&docker.args)) {
+            shared.push("docker");
+        }
+        if uses("docker") && docker.image.starts_with('-') {
+            bail!("SANDBOX_IMAGE must be a Docker image name");
+        }
+        let assigned: Vec<_> = sandbox_provider_by_user.iter()
+            .filter(|(_, spec)| shared.contains(&spec.as_str()))
+            .map(|(login, _)| login)
+            .collect();
+        let owner = get("SANDBOX_TRUSTED_OWNER").trim().to_ascii_lowercase();
+        if !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            bail!("SANDBOX_TRUSTED_OWNER must be a GitHub login");
+        }
+        let sandbox_trusted_owner = if lite {
+            Some("local".into())
+        } else if !owner.is_empty() {
+            Some(owner)
+        } else if assigned.len() == 1 && !shared.contains(&sandbox_provider.as_str()) && macos.provider != "ssh" {
+            Some(assigned[0].clone())
+        } else {
+            None
+        };
+        if !shared.is_empty() && !sandbox_allow_unsafe_sharing {
+            let Some(owner) = sandbox_trusted_owner.as_ref() else {
+                bail!("shared {} sandbox configuration needs SANDBOX_TRUSTED_OWNER set to one GitHub login; use isolated sandboxes for multiple owners (SANDBOX_ALLOW_UNSAFE_SHARING=1 bypasses this protection)", shared.join(" and "));
+            };
+            if assigned.iter().any(|login| *login != owner) {
+                bail!("SANDBOX_PROVIDER_BY_USER assigns a shared sandbox to someone other than SANDBOX_TRUSTED_OWNER; route that user to an isolated provider");
+            }
+        }
         let nonempty = |k: &str| env(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         // Lite only: a hosted instance keeps every run on its owner's sign-in (fork runs never see a shared key).
-        let codex_api = match nonempty("CODEX_BASE_URL").filter(|_| env("LITE").as_deref() == Some("1")) {
+        let codex_api = match nonempty("CODEX_BASE_URL").filter(|_| lite) {
             None => None,
             // It ends up in a TOML string on Codex's command line; anything but a plain URL is a mistake.
             Some(url) if !(url.starts_with("http://") || url.starts_with("https://")) || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\') => {
@@ -178,17 +220,46 @@ impl Config {
             codex_api,
             health_port,
             production,
+            sandbox_trusted_owner,
+            sandbox_allow_unsafe_sharing,
+            lite,
             ssh_allow_forks: matches!(get("SSH_ALLOW_FORKS").trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
             xai_token_url: get("XAI_TOKEN_URL").trim().to_string(),
         })
     }
 
-    /// Whether a provider of this spec may run pull requests from forks. `ssh` keeps every project in a
-    /// folder of one shared user, so fork code could read other projects' sandboxes, sign-ins and keys:
-    /// only with `SSH_ALLOW_FORKS=1`. Docker and remote sandboxes keep projects apart.
-    pub fn forks_on(&self, spec: &str) -> bool {
-        spec != "ssh" || self.ssh_allow_forks
+    pub fn docker_isolated(&self) -> bool {
+        !self.lite && has_isolated_args(&self.docker.args)
     }
+
+    /// Shared configuration can serve one owner, including Settings sign-ins, on all platforms.
+    pub fn shared_owner(&self, spec: &str) -> Option<&str> {
+        if self.sandbox_allow_unsafe_sharing || !(spec == "ssh" || spec == "docker" && !self.docker_isolated()) {
+            return None;
+        }
+        self.sandbox_trusted_owner.as_deref()
+    }
+
+    pub fn forks_on(&self, spec: &str) -> bool {
+        match spec {
+            "ssh" => self.ssh_allow_forks || self.sandbox_allow_unsafe_sharing,
+            "docker" => self.docker_isolated() || self.sandbox_allow_unsafe_sharing,
+            "remote" => true,
+            _ => false,
+        }
+    }
+
+    pub fn isolation(&self, spec: &str) -> &'static str {
+        match spec {
+            "ssh" => "separate working directories only; OS account, processes, network and devices are shared",
+            "docker" if self.docker_isolated() =>
+                "separate containers, writable filesystems and bridges; shared engine and kernel; outbound and host access depend on engine and firewall policy",
+            "docker" => "trusted-code Docker; custom settings may share host files, devices, namespaces, network or engine access",
+            "remote" => "the remote service is responsible for filesystem, process, network and device isolation",
+            _ => "unknown isolation",
+        }
+    }
+
 }
 
 fn ssh_config(get: &dyn Fn(&str) -> String) -> SshConfig {
@@ -269,7 +340,7 @@ mod tests {
     #[test]
     fn providers_by_user() {
         let token = "t".repeat(32);
-        let c = cfg(&[("SANDBOX_PROVIDER", "remote"), ("SANDBOX_REMOTE_URL", "http://app:3000/sandboxes/"), ("SANDBOX_REMOTE_TOKEN", &token), ("SANDBOX_PROVIDER_BY_USER", " TobiasosDev=ssh , ops=ssh"), ("SSH_HOST", "ci@ci")]).unwrap();
+        let c = cfg(&[("SANDBOX_PROVIDER", "remote"), ("SANDBOX_REMOTE_URL", "http://app:3000/sandboxes/"), ("SANDBOX_REMOTE_TOKEN", &token), ("SANDBOX_PROVIDER_BY_USER", " TobiasosDev=ssh , ops=ssh"), ("SANDBOX_ALLOW_UNSAFE_SHARING", "1"), ("SSH_HOST", "ci@ci")]).unwrap();
         assert_eq!(c.sandbox_provider, "remote");
         assert_eq!(c.sandbox_provider_by_user, vec![("tobiasosdev".to_string(), "ssh".to_string()), ("ops".to_string(), "ssh".to_string())]);
         assert_eq!(c.remote.url, "http://app:3000/sandboxes");
@@ -291,13 +362,13 @@ mod tests {
     #[test]
     fn macos_sandboxes_read_their_own_variables() {
         let token = "m".repeat(32);
-        let c = cfg(&[("SANDBOX_PROVIDER", "ssh"), ("SSH_HOST", "ci@linux"), ("SANDBOX_PROVIDER_MACOS", "remote"), ("MACOS_SANDBOX_REMOTE_URL", "http://app:3000/macs/"), ("MACOS_SANDBOX_REMOTE_TOKEN", &token), ("MACOS_MAX_PARALLEL_JOBS", "3")]).unwrap();
+        let c = cfg(&[("SANDBOX_PROVIDER", "ssh"), ("SSH_HOST", "ci@linux"), ("SANDBOX_TRUSTED_OWNER", "ops"), ("SANDBOX_PROVIDER_MACOS", "remote"), ("MACOS_SANDBOX_REMOTE_URL", "http://app:3000/macs/"), ("MACOS_SANDBOX_REMOTE_TOKEN", &token), ("MACOS_MAX_PARALLEL_JOBS", "3")]).unwrap();
         assert_eq!(c.ssh.host, "ci@linux");
         assert_eq!(c.macos.provider, "remote");
         assert_eq!(c.macos.remote.url, "http://app:3000/macs");
         assert_eq!(c.macos.max_parallel, Some(3));
         assert!(c.remote.url.is_empty(), "Linux keeps its own settings");
-        let c = cfg(&[("SANDBOX_PROVIDER_MACOS", "ssh"), ("MACOS_SSH_HOST", "me@mac-mini")]).unwrap();
+        let c = cfg(&[("SANDBOX_PROVIDER_MACOS", "ssh"), ("MACOS_SSH_HOST", "me@mac-mini"), ("SANDBOX_TRUSTED_OWNER", "ops")]).unwrap();
         assert_eq!((c.macos.ssh.host.as_str(), c.macos.ssh.root.as_str()), ("me@mac-mini", "~/gespann-sandboxes"));
         assert_eq!(c.sandbox_provider, "", "a macOS provider alone is fine");
     }
@@ -315,12 +386,54 @@ mod tests {
 
     #[test]
     fn fork_prs_run_only_where_projects_are_kept_apart_unless_the_operator_allows_ssh() {
-        let c = cfg(&[("SANDBOX_PROVIDER", "ssh"), ("SSH_HOST", "ci@ci")]).unwrap();
+        let c = cfg(&[("SANDBOX_PROVIDER", "ssh"), ("SSH_HOST", "ci@ci"), ("SANDBOX_TRUSTED_OWNER", "ops")]).unwrap();
         assert!(!c.forks_on("ssh"), "one shared user for every project");
         assert!(c.forks_on("docker") && c.forks_on("remote"));
-        let c = cfg(&[("SANDBOX_PROVIDER", "ssh"), ("SSH_HOST", "ci@ci"), ("SSH_ALLOW_FORKS", "1")]).unwrap();
+        let c = cfg(&[("SANDBOX_PROVIDER", "ssh"), ("SSH_HOST", "ci@ci"), ("SANDBOX_TRUSTED_OWNER", "ops"), ("SSH_ALLOW_FORKS", "1")]).unwrap();
         assert!(c.forks_on("ssh"));
         assert!(!cfg(&[("SSH_ALLOW_FORKS", "no")]).unwrap().forks_on("ssh"));
+    }
+
+    #[test]
+    fn shared_ssh_requires_a_single_trusted_owner() {
+        assert!(cfg(&[("SANDBOX_PROVIDER", "ssh"), ("SSH_HOST", "ci@example.test")]).is_err());
+        assert!(cfg(&[("SANDBOX_PROVIDER_MACOS", "ssh"), ("MACOS_SSH_HOST", "ci@example.test")]).is_err());
+    }
+
+    #[test]
+    fn privileged_docker_requires_a_trust_boundary() {
+        let vars = [("SANDBOX_PROVIDER", "docker"), ("SANDBOX_IMAGE", "sandbox"), ("SANDBOX_DOCKER_ARGS", "--privileged")];
+        assert!(cfg(&vars).is_err());
+        let mut lite = vars.to_vec();
+        lite.push(("LITE", "1"));
+        assert!(!cfg(&lite).unwrap().forks_on("docker"));
+    }
+
+    #[test]
+    fn custom_docker_options_require_a_trusted_owner_and_disable_forks() {
+        for args in ["--privileged=true", "--pid=host", "--network host", "--future-option", "--mount type=tmpfs,destination=/cache", "-v named:/cache"] {
+            let vars = [("SANDBOX_PROVIDER", "docker"), ("SANDBOX_IMAGE", "sandbox"), ("SANDBOX_DOCKER_ARGS", args)];
+            assert!(cfg(&vars).is_err(), "{args}");
+            let mut trusted = vars.to_vec();
+            trusted.push(("SANDBOX_TRUSTED_OWNER", "Alice"));
+            let c = cfg(&trusted).unwrap();
+            assert_eq!(c.shared_owner("docker"), Some("alice"), "{args}");
+            assert!(!c.forks_on("docker"), "{args}");
+            trusted.push(("SANDBOX_ALLOW_UNSAFE_SHARING", "1"));
+            let c = cfg(&trusted).unwrap();
+            assert!(c.forks_on("docker") && c.shared_owner("docker").is_none(), "{args}");
+        }
+        let c = cfg(&[("SANDBOX_DOCKER_ARGS", "--cpus 4 --memory=8g -e 'DISPLAY=:99'")]).unwrap();
+        assert!(c.forks_on("docker"));
+        assert_eq!(c.shared_owner("docker"), None);
+    }
+
+    #[test]
+    fn one_ssh_account_cannot_be_routed_to_two_named_owners() {
+        let vars = [("SSH_HOST", "ci@example.test"), ("SANDBOX_PROVIDER_BY_USER", "alice=ssh,bob=ssh"), ("SSH_ALLOW_FORKS", "1")];
+        assert!(cfg(&vars).is_err(), "the SSH fork override does not also allow a second owner");
+        let c = cfg(&[("SSH_HOST", "ci@example.test"), ("SANDBOX_PROVIDER_BY_USER", "alice=ssh")]).unwrap();
+        assert_eq!(c.shared_owner("ssh"), Some("alice"));
     }
 
     #[test]
