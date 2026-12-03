@@ -481,13 +481,20 @@ export class Db {
     if (!pubCols.some((c) => c.name === "revision")) this.sql.exec("alter table run_publications add column revision integer not null default 0");
     // Both the Rust worker and the web process write terminal states. The publication intent
     // commits in the same SQLite transaction as the verdict, even if the worker dies before HTTP.
-    this.sql.exec(`create trigger if not exists publish_final_run after update of status on runs
+    // Replace the existing trigger atomically so older databases get the new retry behavior.
+    this.write(() => this.sql.exec(`
+      drop trigger if exists publish_final_run;
+      create trigger publish_final_run after update of status on runs
       when old.status != new.status and new.status in ('done', 'failed', 'cancelled')
         and new.branch is null
       begin
         insert into run_publications (run_id, revision) values (new.id, 1)
-          on conflict(run_id) do update set revision = revision + 1;
-      end`);
+          on conflict(run_id) do update set
+            revision = revision + 1,
+            tries = case when due = '9999' then 0 else tries end,
+            error = case when due = '9999' then null else error end,
+            due = case when due = '9999' then '' else due end;
+      end`));
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
     if (!hcols.has("comment_id")) this.sql.exec("alter table holds add column comment_id integer");
     for (const [name, def] of [

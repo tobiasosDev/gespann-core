@@ -1,4 +1,4 @@
-import { drainRunPublications } from "../src/server/jobs.ts";
+import { drainRunPublications, publishRun } from "../src/server/jobs.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
@@ -435,6 +435,33 @@ test("a transient GitHub error stops retrying after twelve attempts", async () =
     assert.equal(db.publicationError(run) !== null, attempt === 12);
   }
   assert.match(db.publicationError(run) ?? "", /12 attempts.*502/);
+});
+
+test("a finished run retries GitHub publication that stopped while queued", async (t) => {
+  for (const [status, message, attempts] of [[502, "Bad Gateway", 12], [404, "Not Found", 1]] as const) {
+    await t.test(`GitHub ${status}`, async () => {
+      const { config, db, run, gh } = setup();
+      const deps = { config, db, github: () => gh as unknown as Github };
+      db.updateRun(run, { check_run_id: 31 });
+      db.sql.prepare("insert into run_publications (run_id) values (?)").run(run);
+      const update = gh.updateCheck.bind(gh);
+      gh.updateCheck = async () => { throw new GithubError(status, message); };
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        db.sql.prepare("update run_publications set due = '' where run_id = ?").run(run);
+        await publishRun(deps, run);
+      }
+      assert.match(db.publicationError(run) ?? "", new RegExp(String(status)));
+      assert.deepEqual(db.dueRunPublications(), []);
+
+      db.updateRun(run, { status: "done", outcome: "BLOCKED" });
+      assert.deepEqual(db.dueRunPublications(), [run]);
+      assert.equal(db.publicationError(run), null);
+      gh.updateCheck = update;
+      await publishRun(deps, run);
+      assert.equal(gh.checks.at(-1)?.status, "completed");
+      assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
+    });
+  }
 });
 
 test("comment recovery starts with the latest GitHub page", async () => {
