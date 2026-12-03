@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { test } from "node:test";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
 import { type Allow, baseline, type Hit, match, scan, scanSource, serialise, totals, updated } from "../scripts/ui-lint.ts";
 
 const rules = (src: string) => scanSource("src/pages/X.tsx", src).map((h) => `${h.rule} ${h.text}`);
@@ -127,6 +130,37 @@ test("fixed violations show as unused and --update drops them; the list only shr
   );
   assert.equal(totals(updated(m)).control, 0);
   assert.equal(totals(updated(m)).arbitrary, 2);
+});
+
+function lintFixture(t: TestContext, file: string, source: string) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "gespann-ui-lint-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "scripts"));
+  mkdirSync(join(root, "web/src/pages"), { recursive: true });
+  const script = join(root, "scripts/ui-lint.ts");
+  copyFileSync(new URL("../scripts/ui-lint.ts", import.meta.url), script);
+  writeFileSync(join(root, "web/ui-lint-allow.json"), serialise(baseline(hitsOf(BEFORE))));
+  writeFileSync(join(root, "web/src/pages", file), source);
+  return (...args: string[]) => spawnSync(process.execPath, [script, ...args], { encoding: "utf8" });
+}
+
+test("the check fails on unused allowances until the list is updated", (t) => {
+  const source = BEFORE["src/pages/Settings.tsx"].replace("<button onClick={save}>Save</button>", "<Button onClick={save}>Save</Button>");
+  const lint = lintFixture(t, "Settings.tsx", source);
+  const stale = lint();
+  assert.equal(stale.status, 1, stale.stdout + stale.stderr);
+  assert.match(stale.stdout + stale.stderr, /1 listed violation\(s\) are gone and 0 moved.*npm run ui-lint -- --update/);
+  assert.equal(lint("--update").status, 0);
+  assert.equal(lint().status, 0);
+});
+
+test("moving a listed violation to another file requires recording the move", (t) => {
+  const lint = lintFixture(t, "Moved.tsx", BEFORE["src/pages/Settings.tsx"]);
+  const stale = lint();
+  assert.equal(stale.status, 1, stale.stdout + stale.stderr);
+  assert.match(stale.stdout + stale.stderr, /0 listed violation\(s\) are gone and 3 moved.*npm run ui-lint -- --update/);
+  assert.equal(lint("--update").status, 0);
+  assert.equal(lint().status, 0);
 });
 
 test("the list is written one violation per line, and reads back the same", () => {
