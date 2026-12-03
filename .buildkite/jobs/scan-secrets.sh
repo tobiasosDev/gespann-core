@@ -47,13 +47,27 @@ cp "$cache/$archive" "$tmp/$archive"
 verify_archive "$tmp/$archive"
 tar -xzf "$tmp/$archive" -C "$tmp" gitleaks
 
-config="$(cd "$(dirname "$0")" && pwd)/scan-secrets.toml"
-touch "$tmp/.gitleaksignore"
+# Use the policy from the pinned base, or the pinned scanner's built-ins
+# while the policy is being introduced. Gitleaks also reads ignore rules from
+# its source directory, so point it at Git's metadata, away from the checkout.
+git_dir="$(git rev-parse --absolute-git-dir)"
+config="$tmp/scan-secrets.toml"
+policy=".buildkite/jobs/scan-secrets.toml"
+if [[ -n "$(git ls-tree "$base" -- "$policy")" ]]; then
+  git show "$base:$policy" > "$config"
+else
+  printf '[extend]\nuseDefault = true\n' > "$config"
+fi
+if [[ -n "$(git ls-tree "$base" -- .gitleaksignore)" ]]; then
+  git show "$base:.gitleaksignore" > "$tmp/.gitleaksignore"
+else
+  touch "$tmp/.gitleaksignore"
+fi
 scan() {
   local result=0
-  "$tmp/gitleaks" git --config "$config" --gitleaks-ignore-path "$tmp/.gitleaksignore" \
+  (cd "$tmp" && "$tmp/gitleaks" git --config "$config" --gitleaks-ignore-path "$tmp/.gitleaksignore" \
     --redact=100 --no-banner --ignore-gitleaks-allow --report-format json --report-path "$tmp/report.json" \
-    --log-opts="$1" --exit-code 42 || result=$?
+    --log-opts="$1" --exit-code 42 "$git_dir") || result=$?
   if [[ "$result" == 42 ]]; then
     echo "A possible secret was added. Remove it from the commits and revoke it if real." >&2
     # Print only the finding's location and rule. The report can contain context.
@@ -62,10 +76,12 @@ scan() {
   return "$result"
 }
 
-# Check secrets that existed in any PR commit, even if a later commit removed
-# them. Compare the final merged tree to the pinned base to catch merge-only
-# additions without picking up unrelated changes that were already on the base.
-scan "--diff-merges=first-parent $base..$pr_head"
+# Check ordinary PR commits and changes made while resolving merges separately.
+# Diffing a merge against its first parent would include changes merged from base.
+scan "--no-merges $base..$pr_head"
+scan "--merges --remerge-diff $base..$pr_head"
+
+# Also check the final CI merge against the pinned base.
 if [[ "$head" != "$pr_head" ]]; then
   merged="$(git -c user.name='Secret scan' -c user.email=ci@invalid \
     commit-tree "$head^{tree}" -p "$base" -m 'Secret scan of the final merged tree')"

@@ -16,6 +16,9 @@ cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets -- -D warning
 
 CI runs exactly these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/check.sh) and [.buildkite/jobs/orchestrator.sh](.buildkite/jobs/orchestrator.sh), plus a secret scan of new commits and `npm audit` for runtime dependencies. Run them before you push. [README.md](README.md#develop) shows how to start the UI and the orchestrator locally.
 
+The secret scan uses the pinned base branch's detection policy and ignore rules. It checks
+new commits, merge resolutions and the final CI merge for changes introduced by the PR.
+
 ## Commits and pull requests
 
 - One topic per PR. Add or change tests with the code.
