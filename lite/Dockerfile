@@ -17,6 +17,10 @@ COPY orchestrator/Cargo.toml orchestrator/Cargo.lock ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
   && cargo build --release --locked \
   && rm -rf src
+COPY orchestrator/build.rs ./
+COPY package.json package-lock.json LICENSE /src/
+COPY src /src/src
+COPY docs /src/docs
 COPY orchestrator/src ./src
 # The intro and outro cards of the run videos, built into the binary.
 COPY orchestrator/assets ./assets
@@ -28,7 +32,10 @@ RUN sh collect-licenses.sh /licenses
 FROM node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
 # git bundles the host's repositories (mounted read-only, owned by another uid: safe.directory); the
 # docker CLI drives the sandboxes on the host's engine.
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/* \
+# Freeze the signed Debian indexes used for this image and subsequent browser dependencies.
+RUN sed -i -E 's@https?://deb.debian.org/debian-security@http://snapshot.debian.org/archive/debian-security/20261201T000000Z@g; s@https?://deb.debian.org/debian$@http://snapshot.debian.org/archive/debian/20261201T000000Z@g' /etc/apt/sources.list.d/debian.sources \
+    && printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99snapshot \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/* \
   && git config --system safe.directory '*'
 COPY --from=docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d /usr/local/bin/docker /usr/local/bin/docker
 COPY licenses/docker-cli/ /usr/local/share/doc/docker-cli/

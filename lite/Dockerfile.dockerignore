@@ -16,3 +16,5 @@
 !orchestrator/src
 !orchestrator/assets
 !lite/start.sh
+
+!orchestrator/build.rs

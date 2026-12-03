@@ -1,5 +1,8 @@
-import { createHash } from "node:crypto";
-import { spawn, spawnSync, type SpawnSyncOptions } from "node:child_process";
+import { installTool } from "./install-tool.mjs";
+import claudeLock from "./toolchain/claude/package-lock.json" with { type: "json" };
+import copilotLock from "./toolchain/copilot/package-lock.json" with { type: "json" };
+import grokLock from "./toolchain/grok.json" with { type: "json" };
+import { spawn, spawnSync } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -492,18 +495,7 @@ function has(bin: string, env: NodeJS.ProcessEnv): boolean {
 }
 
 /** Keep the installed CLI versions beside the launch arguments and output readers they were tested with. */
-export const TESTER_CLI_VERSIONS = { claude: "2.1.332", copilot: "1.0.116", grok: "1.0.92" } as const;
-
-const GROK_INSTALLER = "https://x.ai/cli/install.sh";
-const GROK_INSTALLER_SHA256 = "0ce70941f83562045594be1c467cfe2f1454eb9c0d93c662b1942384ffa6d906";
-
-function installGrok(version: string, env: NodeJS.ProcessEnv) {
-  const download = spawnSync("curl", ["-fsSL", "--max-time", "30", GROK_INSTALLER], { env });
-  if (download.status !== 0 || createHash("sha256").update(download.stdout).digest("hex") !== GROK_INSTALLER_SHA256) {
-    throw new Error("Could not verify the Grok installer. Use a preinstalled Grok CLI or update the reviewed installer checksum.");
-  }
-  return spawnSync("bash", ["-s", "--", version], { env, input: download.stdout, stdio: ["pipe", "inherit", "inherit"] });
-}
+export const TESTER_CLI_VERSIONS = { claude: claudeLock.packages[""].dependencies["@anthropic-ai/claude-code"], copilot: copilotLock.packages[""].dependencies["@github/copilot"], grok: grokLock.version };
 
 /** Installs an absent CLI into the sandbox's home. Preinstalled CLIs are managed by the sandbox owner. */
 export function ensureCli(agent: TesterAgent, env: NodeJS.ProcessEnv): void {
@@ -511,11 +503,8 @@ export function ensureCli(agent: TesterAgent, env: NodeJS.ProcessEnv): void {
   if (has(bin, env)) return;
   const version = TESTER_CLI_VERSIONS[agent];
   say(`installing ${CLI_NAMES[agent]} ${version}`);
-  const opts: SpawnSyncOptions = { env, stdio: ["ignore", "inherit", "inherit"] };
-  const result = agent === "grok"
-    ? installGrok(version, env)
-    : spawnSync("npm", ["install", "-g", "--no-audit", "--no-fund", `${agent === "claude" ? "@anthropic-ai/claude-code" : "@github/copilot"}@${version}`], opts);
-  if (result.status !== 0 || !has(bin, env)) throw new Error(`Could not install ${CLI_NAMES[agent]} ${version}. Check the sandbox's network and installer log, then retry.`);
+  installTool(agent, { claude: claudeLock, copilot: copilotLock, grok: grokLock }[agent], env);
+  if (!has(bin, env)) throw new Error(`Could not install ${CLI_NAMES[agent]} ${version}. Check the sandbox path and installer log, then retry.`);
 }
 
 export interface AgentRun {

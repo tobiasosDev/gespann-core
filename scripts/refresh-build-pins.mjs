@@ -19,18 +19,12 @@ const digestOf = (image) => {
 
 const dockerKey = execFileSync("curl", ["-fsSL", "--max-time", "30", "https://download.docker.com/linux/debian/gpg"]);
 const keyHash = createHash("sha256").update(dockerKey).digest("hex");
-const installer = execFileSync("curl", ["-fsSL", "--max-time", "30", "https://x.ai/cli/install.sh"]);
-const grokHash = createHash("sha256").update(installer).digest("hex");
-const agents = "src/verify/agents.ts";
-const refreshedAgents = readFileSync(agents, "utf8").replace(
-  /(?<=GROK_INSTALLER_SHA256 = ")[0-9a-f]{64}/,
-  grokHash,
-);
 const toolchain = "lite/sandbox/toolchain";
 const codex = run("npm", ["view", "@openai/codex", "version"]);
 const playwright = run("npm", ["view", "@playwright/mcp", "version"]);
+const claude = run("npm", ["view", "@anthropic-ai/claude-code", "version"]);
 const copilot = run("npm", ["view", "@github/copilot", "version"]);
-for (const version of [codex, playwright, copilot]) {
+for (const version of [codex, playwright, copilot, claude]) {
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("Expected a release version for each sandbox tool.");
 }
 const changes = files.map((file) => {
@@ -41,13 +35,14 @@ const changes = files.map((file) => {
   if (file === "lite/sandbox.Dockerfile") {
     contents = contents.replace(/[0-9a-f]{64}(?=  \/etc\/apt\/keyrings\/docker\.asc)/, keyHash);
   }
-  if (file === ".gespann/Fixture.Dockerfile") {
-    contents = contents.replace(/@openai\/codex@\S+?(?=;)/, `@openai/codex@${codex}`)
-      .replace(/@github\/copilot@\S+?(?=;)/, `@github/copilot@${copilot}`);
-  }
   return [file, contents];
 });
-execFileSync("npm", ["install", "--prefix", toolchain, "--package-lock-only", "--save-exact", "--ignore-scripts", "--no-audit", "--no-fund",
-  `@openai/codex@${codex}`, `@playwright/mcp@${playwright}`], { stdio: "inherit" });
+function lock(directory, packages) {
+  execFileSync("npm", ["install", "--prefix", directory, "--package-lock-only", "--save-exact", "--ignore-scripts",
+    "--no-audit", "--no-fund", ...packages], { stdio: "inherit" });
+}
+lock(toolchain, [`@openai/codex@${codex}`, `@playwright/mcp@${playwright}`]);
+lock(".gespann/fixture-tools", [`@openai/codex@${codex}`, `@github/copilot@${copilot}`]);
+lock("src/verify/toolchain/claude", [`@anthropic-ai/claude-code@${claude}`]);
+lock("src/verify/toolchain/copilot", [`@github/copilot@${copilot}`]);
 for (const [file, contents] of changes) writeFileSync(file, contents);
-writeFileSync(agents, refreshedAgents);

@@ -126,7 +126,7 @@ The orchestrator:
 | `SANDBOX_PROVIDER` | `docker`, `ssh` or `remote` ([Sandboxes](#sandboxes)). Without a provider, jobs stay queued |
 | `SANDBOX_PROVIDER_BY_USER` | other providers for some users, e.g. `alice=ssh` ([Several providers](#several-providers)) |
 | `SANDBOX_PROVIDER_MACOS` | `ssh` or `remote`: sandboxes for projects that run on macOS: iOS apps ([macOS](#macos)). Without it, their jobs stay queued |
-| `GESPANN_REF` | git ref of gespann-core that sandboxes install (default `main`) |
+| `GESPANN_REF` | optional Git override for the runner bundled with the worker. Use a full reviewed commit for reproducibility |
 | `MAX_PARALLEL_JOBS` | how many jobs each sandbox provider runs at once ([Parallel jobs](#parallel-jobs)); default: computed from its host, or what a sandbox service allows |
 | `UI_URL` | where the orchestrator reaches the UI (default `BASE_URL`) |
 | `HEALTH_PORT` | port of its `GET /healthz` (default 3001, loopback in development) |
@@ -490,3 +490,5 @@ A run starts only after the PR's other checks passed (see the recipe docs). CI t
 
 
 Subscribe the GitHub App to the Repository event (Metadata: read). Installation changes and repository transfers reconnect the existing project by repository ID, preserving its run history. Signing in also refreshes its installation, name and default branch. If a PR or comment arrives before a repository move is confirmed, gespann gives the lookup two seconds. If GitHub is unavailable, it uses the stored connection and retries the lookup in the background. If that retry finds a new connection, gespann also retries the PR event when the old connection failed.
+
+For image updates, review the dated Debian snapshot, Docker package revisions and signing-key hash together. The fixture and Lite builders use images built from the current checkout. Supply a manifest digest for an external image override. Run `node scripts/refresh-build-pins.mjs` to refresh the base image digests and npm integrity locks. Review a Grok update by hashing each decompressed executable for the four platforms in `src/verify/toolchain/grok.json`. When updating Playwright, use the locked CLI's `install --dry-run chromium` for Linux x64 and arm64 and update the matching directory, URL and SHA-256 for each archive in `lite/sandbox/toolchain/browser-archives.txt`. Build both Linux image architectures and launch Chromium before deployment.

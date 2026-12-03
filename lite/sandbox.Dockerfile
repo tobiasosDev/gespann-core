@@ -18,23 +18,27 @@ FROM ${LITE_RUNNER_IMAGE} AS bundled
 
 FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Freeze the signed Debian indexes used for this image and subsequent browser dependencies.
+RUN sed -i -E 's@https?://deb.debian.org/debian-security@http://snapshot.debian.org/archive/debian-security/20261201T000000Z@g; s@https?://deb.debian.org/debian$@http://snapshot.debian.org/archive/debian/20261201T000000Z@g' /etc/apt/sources.list.d/debian.sources \
+    && printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99snapshot \
+    && apt-get update && apt-get install -y --no-install-recommends \
     bash ca-certificates curl git gnupg procps iptables xz-utils \
-    xvfb x11-utils ffmpeg imagemagick \
+    xvfb x11-utils ffmpeg imagemagick unzip \
   && install -m 0755 -d /etc/apt/keyrings \
   && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
   && echo "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570  /etc/apt/keyrings/docker.asc" | sha256sum -c - \
   && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable" > /etc/apt/sources.list.d/docker.list \
-  && apt-get update && apt-get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
+  && apt-get update && apt-get install -y --no-install-recommends docker-ce=5:29.9.3-1~debian.12~bookworm docker-ce-cli=5:29.9.3-1~debian.12~bookworm containerd.io=2.4.2-4~debian.12~bookworm docker-buildx-plugin=0.39.1-1~debian.12~bookworm docker-compose-plugin=5.8.1-1~debian.12~bookworm \
   && rm -rf /var/lib/apt/lists/*
 
 # Codex and the browser tool for every sandbox; Chromium and its system libraries where every user reads them.
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+COPY lite/sandbox/toolchain/install-browsers.sh lite/sandbox/toolchain/browser-archives.txt /opt/gespann-tools/
 COPY lite/sandbox/toolchain/package.json lite/sandbox/toolchain/package-lock.json /opt/gespann-tools/
 RUN (cd /opt/gespann-tools && npm ci --no-audit --no-fund) \
   && ln -s /opt/gespann-tools/node_modules/.bin/codex /usr/local/bin/codex \
   && ln -s /opt/gespann-tools/node_modules/.bin/playwright-mcp /usr/local/bin/playwright-mcp \
-  && node /opt/gespann-tools/node_modules/playwright/cli.js install --with-deps chromium \
+  && sh /opt/gespann-tools/install-browsers.sh \
   && rm -rf /var/lib/apt/lists/* /root/.npm
 
 # The provider's default SANDBOX_HOME is /home/user: the image's uid 1000 (node) becomes `user` there, with

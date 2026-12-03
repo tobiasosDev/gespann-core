@@ -1,5 +1,5 @@
-ARG APP_IMAGE=gespann-acceptance:latest
-ARG ORCHESTRATOR_IMAGE=gespann-acceptance-orchestrator:latest
+ARG APP_IMAGE
+ARG ORCHESTRATOR_IMAGE=scratch
 FROM ${APP_IMAGE} AS production
 FROM ${ORCHESTRATOR_IMAGE} AS orchestrator
 
@@ -21,16 +21,21 @@ COPY comment-renderer/comment-markdown.mjs ./
 FROM node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS fixture
 ARG COPILOT_REAL=0
 ARG CODEX_REAL=0
-RUN apt-get update \
+COPY fixture-tools /opt/fixture/tools
+# Freeze the signed Debian indexes used for this image and subsequent browser dependencies.
+RUN sed -i -E 's@https?://deb.debian.org/debian-security@http://snapshot.debian.org/archive/debian-security/20261201T000000Z@g; s@https?://deb.debian.org/debian$@http://snapshot.debian.org/archive/debian/20261201T000000Z@g' /etc/apt/sources.list.d/debian.sources \
+    && printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99snapshot \
+    && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates chromium curl ffmpeg git \
        openssh-client openssh-server xvfb x11-utils \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o node -g node /data \
     && passwd -d node \
     && install -d /run/sshd /opt/fixture/bin \
-    && if [ "$CODEX_REAL" = 1 ]; then npm install -g --no-audit --no-fund @openai/codex@0.173.0; else ln -s /acceptance/fixture-codex.mjs /opt/fixture/bin/codex; fi \
+    && if [ "$CODEX_REAL" = 1 ] || [ "$COPILOT_REAL" = 1 ]; then (cd /opt/fixture/tools && npm ci --no-audit --no-fund); fi \
+    && if [ "$CODEX_REAL" = 1 ]; then ln -s /opt/fixture/tools/node_modules/.bin/codex /usr/local/bin/codex; else ln -s /acceptance/fixture-codex.mjs /opt/fixture/bin/codex; fi \
     && ln -s /acceptance/fixture-claude.mjs /opt/fixture/bin/claude \
-    && if [ "$COPILOT_REAL" = 1 ]; then npm install -g --no-audit --no-fund @github/copilot@1.0.120; else ln -s /acceptance/fixture-claude.mjs /opt/fixture/bin/copilot; fi \
+    && if [ "$COPILOT_REAL" = 1 ]; then ln -s /opt/fixture/tools/node_modules/.bin/copilot /usr/local/bin/copilot; else ln -s /acceptance/fixture-claude.mjs /opt/fixture/bin/copilot; fi \
     && ln -s /acceptance/fixture-claude.mjs /opt/fixture/bin/grok
 WORKDIR /app
 COPY --from=core-dependencies --chown=node:node /fixture-npm-cache /opt/fixture/npm-cache

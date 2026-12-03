@@ -158,10 +158,44 @@ fi"#)
     }
 }
 
+async fn bundled_install(cx: &Cx<'_>, b: &Sbx) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runner.tar.gz"));
+    static HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| hex::encode(Sha256::digest(BYTES)));
+    let dir = format!("{}/runner-{}", b.gespann, &*HASH);
+    let archive = format!("{dir}.tar.gz");
+    let cached = cx.sb().exec(&b.id, &format!("test -f {}/.ready", q(&dir)), 30).await?;
+    if cached.exit_code != Some(0) {
+        cx.sb().exec(&b.id, &format!("mkdir -p {}", q(&b.gespann)), 30).await?;
+        cx.sb().write_file(&b.id, &archive, BYTES).await?;
+    }
+    let dir = q(&dir);
+    let archive = q(&archive);
+    Ok(format!(r#"set -e
+dir={dir}
+if [ ! -f "$dir/.ready" ]; then
+    mkdir -p "$dir"
+    node -e 'const fs = require("fs"), crypto = require("crypto"); if (crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex") !== process.argv[2]) process.exit(1)' {archive} {digest}
+    tar -xzf {archive} -C "$dir"
+    (cd "$dir" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
+    touch "$dir/.ready"
+    rm -f {archive}
+fi
+bin="$(npm prefix -g)/bin/gespann"
+mkdir -p "$(dirname "$bin")"
+printf '#!/bin/sh\nexec node "%s/src/bin.ts" "$@"\n' "$dir" > "$bin"
+chmod +x "$bin"
+"$bin" --version"#, digest = &*HASH))
+}
+
 async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     let home = cx.sb().home(&b.id);
-    let git_install = install_script(&cx.ctx.cfg.gespann_ref, &b.core, "https://github.com/tobiasosDev/gespann-core.git", "\"$(npm prefix -g)/bin/gespann\"");
-    let mut script = vec![runner_install(cx.ctx.cfg.lite_bundled_runner, "/usr/local/bin/gespann-lite-runner", &b.gespann, &git_install)];
+    let install = if cx.ctx.cfg.gespann_ref.is_empty() {
+        bundled_install(cx, b).await?
+    } else {
+        install_script(&cx.ctx.cfg.gespann_ref, &b.core, "https://github.com/tobiasosDev/gespann-core.git", "\"$(npm prefix -g)/bin/gespann\"")
+    };
+    let mut script = vec![runner_install(cx.ctx.cfg.lite_bundled_runner && cx.ctx.cfg.gespann_ref.is_empty(), "/usr/local/bin/gespann-lite-runner", &b.gespann, &install)];
     // env.sh is the provider's to fill; emptied first, so a job never sources what an older script left.
     script.push(format!(": > {}/env.sh", b.gespann));
     if let Some(extra) = cx.sb().job_script(&home) {

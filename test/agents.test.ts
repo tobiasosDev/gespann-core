@@ -281,34 +281,28 @@ test("first installs use reviewed inputs and reuse the installed binary on the n
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   const fixture = (name: string, script: string) => writeFileSync(join(bin, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
   fixture("npm", `
-for arg do package="$arg"; done
-case "$package" in
-  @anthropic-ai/claude-code@*) name=claude ;;
-  @github/copilot@*) name=copilot ;;
-  *) exit 1 ;;
-esac
-printf '%s\\n' "$package" >> "$INSTALL_LOG"
-touch "$INSTALL_BIN/$name"
-chmod +x "$INSTALL_BIN/$name"
+[ "$1" = ci ] || exit 1
+if grep -q '@github/copilot' package.json; then name=copilot; else name=claude; fi
+grep -q '"integrity"' package-lock.json || exit 1
+mkdir -p node_modules/.bin
+touch "node_modules/.bin/$name"
+chmod +x "node_modules/.bin/$name"
+echo "$name" >> "$INSTALL_LOG"
 `);
-  fixture("curl", `cat <<'INSTALLER'
-printf '%s\\n' "$1" >> "$INSTALL_LOG"
-touch "$INSTALL_BIN/grok"
-chmod +x "$INSTALL_BIN/grok"
-INSTALLER
-`);
+  fixture("curl", `while [ "$1" != -o ]; do shift; done
+printf 'different binary' | gzip -c > "$2"`);
   const log = join(bin, "installs");
-  const env = { PATH: `${bin}:/bin:/usr/bin`, INSTALL_BIN: bin, INSTALL_LOG: log };
+  const env = { HOME: bin, PATH: `${bin}/prefix/bin:${bin}:/bin:/usr/bin`, NPM_CONFIG_PREFIX: join(bin, "prefix"), INSTALL_LOG: log };
   for (const agent of ["claude", "copilot"] as const) {
     ensureCli(agent, env);
     ensureCli(agent, env);
   }
-  assert.throws(() => ensureCli("grok", env), /Could not verify the Grok installer/);
+  assert.throws(() => ensureCli("grok", env), /Could not verify the Grok executable/);
   fixture("grok", "exit 0");
   ensureCli("grok", env);
   assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), [
-    `@anthropic-ai/claude-code@${TESTER_CLI_VERSIONS.claude}`,
-    `@github/copilot@${TESTER_CLI_VERSIONS.copilot}`,
+    "claude",
+    "copilot",
   ]);
   for (const version of Object.values(TESTER_CLI_VERSIONS)) assert.match(version, /^\d+\.\d+\.\d+$/);
 });

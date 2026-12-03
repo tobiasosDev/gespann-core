@@ -68,7 +68,7 @@ Codex runs the tester. Two ways:
 
 For a service running on your machine, use `host.docker.internal` in the sandbox recipe or model URL. With Docker Desktop or OrbStack, this can reach host loopback services. On Linux Docker Engine, it resolves to the Docker host gateway. Bind the service to a host address reachable from Docker (a loopback-only listener is unreachable). For commands running in containers launched by the sandbox’s own Docker, pass the outer sandbox’s host address or hostname mapping to those containers as well.
 
-Set `GESPANN_REF` when starting Lite to run a different version of the runner. Jobs fetch the requested ref from GitHub and may install npm dependencies. Older or custom sandbox images without the bundled runner use the same Git install path, with `main` as the default ref.
+Set `GESPANN_REF` when starting Lite to run a different version of the runner. Jobs fetch the requested ref from GitHub and may install npm dependencies. Older or custom sandbox images without the bundled runner receive the runner bundled in the worker unless an explicit Git override is set.
 
 ## What lite does not have
 

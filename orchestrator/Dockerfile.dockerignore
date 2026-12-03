@@ -7,3 +7,9 @@
 !orchestrator/collect-licenses.sh
 !orchestrator/src
 !orchestrator/assets/replay/*.png
+
+!orchestrator/build.rs
+!src
+!docs
+!package.json
+!package-lock.json

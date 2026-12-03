@@ -15,7 +15,7 @@ either: every long step runs as a background process on the sandbox host, and th
 the job up where it was (see [Picking a job up again](#picking-a-job-up-again)).
 
 The recipe runner inside the sandbox (`gespann verify prepare|finish`, prompts, recipe checks) stays the
-TypeScript CLI that the orchestrator installs into every sandbox at `GESPANN_REF`.
+TypeScript CLI shipped with the orchestrator. Set `GESPANN_REF` to explicitly install a different revision.
 
 The UI runs no jobs itself: without the orchestrator, jobs stay queued and Settings refuses a Codex sign-in until it runs again.
 
