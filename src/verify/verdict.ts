@@ -494,7 +494,7 @@ const freshScreenshot = (c: Entry) => proofFiles(c.proof).some((f) => proofFiles
 
 function repairedFailure(first: Entry, next: Entry, gaps: Entry[], answers: Entry[]): boolean {
   if (typeof next.repairedGap !== "string" || next.result !== "pass" || !freshScreenshot(next) || !sameRetest(first, next)) return false;
-  const named = gaps.filter((g) => blocked(g) && g.fix && (g.id ?? g.expect) === next.repairedGap);
+  const named = gaps.filter((g) => blocked(g) && g.fix && (checkId(g.id) || g.expect) === next.repairedGap);
   const gap = named[0];
   if (named.length !== 1 || !gap || sameRetest(first, gap)) return false;
   const passed = answers.filter((c) => sameRetest(gap, c));

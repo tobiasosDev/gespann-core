@@ -24,7 +24,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, clean as valid_verdict, gaps_resolved, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, clean as valid_verdict, gaps_resolved, split_required, with_required, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -398,7 +398,11 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                 crate::timing::boundary(2, "Retest", None);
                 let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str()))).await;
                 crate::timing::boundary(2, "Retest", Some(second.as_ref().map_or("error", |a| a.outcome.as_str())));
-                let second = second?;
+                let mut second = second?;
+                // A required alongside check that failed in the retest fails the run; it does not make
+                // the tester's verdict invalid. Kept apart, added back to whichever result stands.
+                let (judged_second, required) = second.judged.as_ref().map(split_required).map_or((None, vec![]), |(j, r)| (Some(j), r));
+                second.judged = judged_second;
                 let valid = second.judged.as_ref().filter(|j| valid_verdict(j) && j["problems"].is_array());
                 if let Some(result) = valid {
                     let proved_repair = gaps_resolved(&gaps, result, true);
@@ -437,11 +441,21 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     if proved_repair && a.judged.as_ref().is_some_and(|j| valid_verdict(j) && gaps_resolved(&gaps, j, true)) {
                         keep = fixed.as_ref().filter(|f| f.keep).map(|f| f.base);
                     }
+                    if !required.is_empty() {
+                        a.judged = a.judged.take().map(|j| with_required(j, &required));
+                        a.outcome = "FAIL".into();
+                        cx.log(&format!("verdict: FAIL, a required check failed in the second test: {}", required.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")));
+                    }
                     dir = again_dir;
                     data = fixed.as_ref().and_then(|f| f.data.clone());
                 } else {
                     a.clean &= second.clean;
                     cx.log("the second test did not produce a validated result for the blocked checks; the result of the first test stands");
+                    // Its required checks ran to their own exit all the same: one that failed fails the run.
+                    if !required.is_empty() {
+                        a.judged = a.judged.take().map(|j| with_required(j, &required));
+                        a.outcome = "FAIL".into();
+                    }
                     if !cancelled() {
                         db.update_run(run.id, &[("error", opt_text(before))])?;
                     }

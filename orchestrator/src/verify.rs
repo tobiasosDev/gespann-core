@@ -670,16 +670,63 @@ fn check_key(c: &Value) -> (String, String, String) {
     (t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(), part("flag"), part("state"))
 }
 
+/// A check's stable ID as a string: `7` and `"7"` are the same ID (docs/recipe.md).
+fn check_id(c: &Value) -> Option<String> {
+    match &c["id"] {
+        Value::String(id) if !id.trim().is_empty() => Some(id.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 /// IDs survive rewording. Older testers used the full expectation, flag and state.
 fn same_retest(a: &Value, b: &Value) -> bool {
     let (text, flag, state) = check_key(a);
     let (other, other_flag, other_state) = check_key(b);
     if flag != other_flag || state != other_state { return false; }
-    match (a["id"].as_str(), b["id"].as_str()) {
+    match (check_id(a), check_id(b)) {
         (Some(id), Some(next)) => id == next && text.strip_prefix('[').and_then(|t| t.split_once(']')).map(|p| p.0)
             == other.strip_prefix('[').and_then(|t| t.split_once(']')).map(|p| p.0),
         _ => text == other,
     }
+}
+
+/// A problem finish adds for a required alongside check that failed: separate from whether the
+/// tester's verdict is valid (`alongside check "name" exited 7` or `... did not finish`).
+fn required_problem(p: &Value) -> bool {
+    p.as_str().is_some_and(|s| s.starts_with("alongside check \"")
+        && (s.ends_with("\" did not finish") || s.rsplit_once("\" exited ").is_some_and(|(_, n)| n.parse::<u16>().is_ok())))
+}
+
+/// A judged result split into the tester's verdict as judged and the required alongside checks
+/// that failed beside it. A retest's verdict stays valid when only a required check failed.
+pub(crate) fn split_required(j: &Value) -> (Value, Vec<Value>) {
+    let mut verdict = j.clone();
+    let mut required = vec![];
+    if let Some(problems) = verdict["problems"].as_array_mut() {
+        let (failed, rest): (Vec<Value>, Vec<Value>) = problems.drain(..).partition(required_problem);
+        *problems = rest;
+        required = failed;
+    }
+    if !required.is_empty() && verdict["problems"].as_array().is_some_and(Vec::is_empty) {
+        // The verdict's own outcome, before finish failed the run for the required check.
+        let written = verdict["verdict"]["verdict"].clone();
+        if written.is_string() { verdict["outcome"] = written; }
+    }
+    (verdict, required)
+}
+
+/// The run's result with the required checks that failed: FAIL, each one named.
+pub(crate) fn with_required(mut j: Value, required: &[Value]) -> Value {
+    if required.is_empty() { return j; }
+    j["outcome"] = "FAIL".into();
+    if !j["problems"].is_array() { j["problems"] = Value::Array(vec![]); }
+    if let Some(problems) = j["problems"].as_array_mut() {
+        for p in required {
+            if !problems.contains(p) { problems.push(p.clone()); }
+        }
+    }
+    j
 }
 
 fn fresh_screenshot(check: &Value) -> bool {
@@ -709,7 +756,7 @@ pub(crate) fn gaps_resolved(gaps: &[Value], judged: &Value, require_screenshot: 
 fn repaired_failure(first: &Value, next: &Value, gaps: &[Value], answers: &[Value]) -> bool {
     let Some(gap_id) = next["repairedGap"].as_str() else { return false };
     if next["result"] != "pass" || !fresh_screenshot(next) || !same_retest(first, next) { return false; }
-    let mut named = gaps.iter().filter(|g| is_blocked(g) && g["fix"].is_string() && g["id"].as_str().or(g["expect"].as_str()) == Some(gap_id));
+    let mut named = gaps.iter().filter(|g| is_blocked(g) && g["fix"].is_string() && check_id(g).as_deref().or(g["expect"].as_str()) == Some(gap_id));
     let Some(gap) = named.next() else { return false };
     named.next().is_none() && !same_retest(first, gap) && passed_gap(gap, answers, true)
 }
@@ -1335,6 +1382,32 @@ mod tests {
         let mut stale = second;
         stale["verdict"]["checks"][1]["proof"] = json!(["first-error.png"]);
         assert_eq!(merge_settled(&first, &stale)["outcome"], "FAIL");
+    }
+
+    /// Decision table #215: a failure is replaced only by the same check (stable ID, reworded or not,
+    /// `7` and `"7"` alike) passing in the retest with its own fresh screenshot.
+    #[test]
+    fn a_reworded_check_under_its_stable_id_clears_a_repaired_failure() {
+        let first = json!({"checks":[
+            {"id":7, "expect":"Open inbox", "observed":"500", "result":"fail", "proof":["first-error.png"]},
+            {"id":"mail", "expect":"send", "result":"blocked", "fix":"start mail"},
+            {"id":"refunds", "expect":"refund", "observed":"ok", "result":"pass", "proof":["refund.png"]}
+        ], "proof":["first-error.png", "refund.png"]});
+        let second = |inbox: Value| json!({"problems":[], "outcome":"PASS", "verdict":{"summary":"works", "checks":[
+            inbox,
+            {"id":"mail", "expect":"send mail", "result":"pass", "observed":"sent", "captured":["sent.png"], "proof":["sent.png"]}
+        ], "proof":["inbox.png","sent.png"]}});
+        let fresh = json!({"id":"7", "expect":"Open the inbox", "result":"pass", "repairedGap":"mail", "observed":"visible", "captured":["inbox.png"], "proof":["inbox.png"]});
+        let merged = merge_settled(&first, &second(fresh.clone()));
+        assert_eq!(merged["outcome"], "PASS", "{merged}");
+        assert_eq!(results(&merged).iter().filter(|(_, r)| r == "fail").count(), 0, "no stale failed inbox row");
+        assert_eq!(merged["verdict"]["checks"][2]["observed"], "ok", "a check the retest did not repeat keeps its first result");
+        let mut no_capture = fresh.clone();
+        no_capture["captured"] = json!([]);
+        assert_eq!(merge_settled(&first, &second(no_capture))["outcome"], "FAIL", "without its own fresh screenshot the failure stands");
+        let mut other_id = fresh;
+        other_id["id"] = json!("inbox-2");
+        assert_eq!(merge_settled(&first, &second(other_id))["outcome"], "FAIL", "another check cannot replace it");
     }
 
     #[test]

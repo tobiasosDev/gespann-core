@@ -1325,3 +1325,58 @@ async fn an_unanswered_gap_stays_blocked_after_a_successful_repair() {
     assert_eq!(outcome.as_deref(), Some("BLOCKED"));
     assert_eq!(judged["verdict"]["checks"][1]["result"], "blocked");
 }
+
+/// The first test was only blocked (no failure), and the copy was repaired.
+async fn blocked_then_repaired(second: serde_json::Value) -> World {
+    let w = world("run", None).await;
+    let db = w.ctx.db.clone();
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.gap = true;
+        s.second = Some(second);
+        s.db = Some(db);
+    });
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    w
+}
+
+/// Decision table #215, row "required check fails in the retest": the run FAILs with the check
+/// named; the retest's valid verdict still answers the blocked check, and the repair is judged apart.
+#[tokio::test]
+async fn a_required_check_that_fails_in_the_retest_fails_the_run() {
+    let w = blocked_then_repaired(serde_json::json!({
+        "outcome":"PASS","problems":["alongside check \"arithmetic\" exited 7"],
+        "verdict":{"verdict":"PASS","summary":"mail arrived","checks":[{"expect":"a mail is sent","result":"pass","observed":"mail arrived","captured":["mail.png"],"proof":["mail.png"]}],"proof":["mail.png"]}
+    })).await;
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("FAIL"), "{judged}");
+    assert_eq!(judged["problems"], serde_json::json!(["alongside check \"arithmetic\" exited 7"]));
+    assert_eq!(judged["verdict"]["checks"][0]["result"], "pass", "the retest answered the blocked check");
+    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 2, "the proved repair is kept apart from the PR's result");
+}
+
+/// Decision table #215, row "retest rejected": the first result stands, and a required check
+/// that failed in the retest still fails the run.
+#[tokio::test]
+async fn a_rejected_retest_still_reports_its_failed_required_check() {
+    let w = blocked_then_repaired(serde_json::json!({
+        "outcome":"FAIL","problems":["proof files missing: missing.png", "alongside check \"arithmetic\" exited 7"],
+        "verdict":{"verdict":"PASS","summary":"mail arrived","checks":[{"expect":"a mail is sent","result":"pass","observed":"mail arrived","proof":["missing.png"]}],"proof":["missing.png"]}
+    })).await;
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("FAIL"), "{judged}");
+    assert_eq!(judged["verdict"]["checks"][0]["result"], "blocked", "the rejected retest answers nothing");
+    assert!(judged["problems"].to_string().contains("arithmetic"), "{judged}");
+    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 1);
+}
+
+/// Decision table #215, control: the same retest without the required failure passes.
+#[tokio::test]
+async fn a_valid_retest_answers_the_blocked_check() {
+    let w = blocked_then_repaired(serde_json::json!({
+        "outcome":"PASS","problems":[],
+        "verdict":{"verdict":"PASS","summary":"mail arrived","checks":[{"expect":"a mail is sent","result":"pass","observed":"mail arrived","captured":["mail.png"],"proof":["mail.png"]}],"proof":["mail.png"]}
+    })).await;
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("PASS"), "{judged}");
+}
