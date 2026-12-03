@@ -24,6 +24,7 @@ Acceptance testing for pull requests. For every PR, gespann starts a production-
   codex mcp add gespann --url https://app.gespann.app/mcp && codex mcp login gespann
   ```
 - New here? Your coding agent can set gespann up for you over the same MCP connection. Ask it to "set up gespann for this repo": it calls `setup_status` and follows its next step. It sends you the link that installs the GitHub App, signs in your tester (Codex, Copilot or Grok) and gives you a link and a code to confirm in the browser, adds the repository, follows the environment's preparation and, once the copy runs, turns on PR testing (switching it off stays with you, on the project page). Keys (Claude Code, OpenRouter, keys of outside services) never go through the chat: you paste them in Settings or on the project page.
+- A stalled GitHub response times out so later actions on the PR can proceed.
 - How pilots count results: [docs/measure.md](docs/measure.md).
 
 All of gespann's source is public under the Functional Source License (FSL-1.1-ALv2): use, change and self-host it freely, but don't offer it as a competing service. Each version becomes Apache-2.0 two years after its release. Versions up to v0.2.0 remain Apache-2.0.
