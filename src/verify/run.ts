@@ -1122,6 +1122,10 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
     const noted = uses.map((u) => (note(u) ? { ...u, why: `${u.why}${NOTE}` } : u));
     writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(noted, null, 2)}\n`);
   }
+  // Only recipe services establish that the app survived. A proxy or mirror can
+  // remain alive while an externally managed copy is replaced by env.up.
+  const appGroups = () => (load(ctx)?.services ?? []).filter(g => r.services.some(s => s.name === g.name));
+  const before = missing.length ? groupsStillRunning(appGroups()) : [];
   log(ctx, `▶ flag ${key} ${state}`);
   // A switch that restarts the app leaves it running: no pipes it could hold.
   const res = await runCaptured("bash", ["-c", r.flags.switch], { cwd: ctx.root, env: { ...env(ctx), GESPANN_FLAG: key, GESPANN_FLAG_STATE: state }, timeout: 10 * 60_000 });
@@ -1134,6 +1138,10 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
     : "";
   if (warning) {
     appendFileSync(logFile(ctx), warning);
+    const after = groupsStillRunning(appGroups());
+    if (before.length && before.length === after.length && before.every(g => after.some(a => a.pid === g.pid && a.name === g.name))) {
+      return { ok, output: `${output.trimEnd()}\n${warning}` };
+    }
     // `finish` reads it: a check of this state that passed is no comparison with the real service.
     const switches = readFlagSwitches(ctx.work);
     switches.push({ flag: key, state, services: missing.map((u) => u.name), at: new Date().toISOString() });
@@ -1172,7 +1180,7 @@ export function blockFakedFlagChecks(judged: Judged, switches: FlagSwitch[]): vo
       if (c.flag !== s.flag || c.state !== s.state || c.result !== "pass") continue;
       c.result = "blocked";
       c.observed = `The flag switch to ${s.state} ran without the key for ${services}, so this state may have used the fake instead of the real service. Seen: ${c.observed}`;
-      c.fix = `give ${services} a proxy in the recipe's access list, or give the flag switch the service key`;
+      c.fix = `give ${services} a proxy in the recipe's access list so its key survives an app restart, or make flags.switch switch the flag without restarting the app`;
       c.gap = "setup";
       changed = true;
     }

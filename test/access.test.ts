@@ -110,14 +110,15 @@ test("a PR that changes the service's code runs against the real service; the ke
   assert.deepEqual(f.judged.access, [{ name: "MAC_PROVIDER_TOKEN", about: "Mac sandbox provider", real: true, why: "the PR changes orchestrator/src/sandbox/macos.rs; a feature-flag switch ran without the key, so checks after it may have used the fake" }]);
 });
 
-test("a PASS whose flag state was reached by a switch without the service's key is BLOCKED, and the comment says so", async () => {
+for (const mode of ["unchanged", "restarted", "unmanaged"] as const) test(`a keyless flag switch with an ${mode} service`, async () => {
   const c = repo("orchestrator/src/sandbox/macos.rs");
   const r = parseRecipe(recipe(ACCESS));
+  if (mode !== "unmanaged") r.services.push({ name: "app", run: 'echo $$ > app.pid; exec sleep 60', ready: "test -s app.pid", readyTimeout: 5 });
+  if (mode === "restarted") r.flags!.switch = 'kill "$(cat app.pid)"; sleep 1 &';
   assert.ok((await prepare(c, r, [], keysFile(c))).ok);
   assert.ok((await switchFlag(c, r, "new-cart", "on")).ok);
   // Recorded where finish reads it, and in the run log, not only told to the tester.
-  const switches = JSON.parse(readFileSync(join(c.work, "flag-switches.json"), "utf8"));
-  assert.deepEqual(switches.map((s: { flag: string; state: string; services: string[] }) => [s.flag, s.state, s.services]), [["new-cart", "on", ["MAC_PROVIDER_TOKEN"]]]);
+  const history = join(c.work, "flag-switches.json");
   assert.match(readFileSync(join(c.work, "run.log"), "utf8"), /Dependency comparison unverified for new-cart on/);
   const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
   for (const f of ["off.png", "on.png"]) writeFileSync(join(c.out, f), png);
@@ -126,12 +127,19 @@ test("a PASS whose flag state was reached by a switch without the service's key 
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "s", checks: [off, on], flags: [{ flag: "new-cart", tested: true, how: "flags.switch" }], proof: ["off.png", "on.png"] }));
   const f = await finish(c, r, 1000);
   assert.deepEqual(f.judged.problems, []);
+  if (mode === "unchanged") {
+    assert.equal(f.outcome, "PASS");
+    assert.equal(existsSync(history), false);
+    return;
+  }
+  const switches = JSON.parse(readFileSync(history, "utf8"));
+  assert.deepEqual(switches.map((s: { flag: string; state: string; services: string[] }) => [s.flag, s.state, s.services]), [["new-cart", "on", ["MAC_PROVIDER_TOKEN"]]]);
   assert.equal(f.outcome, "BLOCKED");
   const [offAfter, onAfter] = f.judged.verdict?.checks ?? [];
   assert.equal(offAfter?.result, "pass", "the state reached before the switch stands");
   assert.equal(onAfter?.result, "blocked");
   assert.match(onAfter?.observed ?? "", /ran without the key for MAC_PROVIDER_TOKEN, so this state may have used the fake.*Seen: it opens/);
-  assert.equal(onAfter?.fix, "give MAC_PROVIDER_TOKEN a proxy in the recipe's access list, or give the flag switch the service key");
+  assert.equal(onAfter?.fix, "give MAC_PROVIDER_TOKEN a proxy in the recipe's access list so its key survives an app restart, or make flags.switch switch the flag without restarting the app");
   assert.deepEqual(f.judged.verdict?.flags?.[0]?.faked, ["MAC_PROVIDER_TOKEN"]);
   const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["off.png", "on.png"], fileUrl: (x) => x, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
   assert.match(body, /Feature flag `new-cart`: off <img [^>]*alt="Passed"> behaves as before the PR · on <img [^>]*alt="Blocked"> the change works · compared with MAC_PROVIDER_TOKEN possibly faked/);
