@@ -1342,7 +1342,8 @@ async fn an_interrupted_finish_cannot_publish_an_existing_pass() {
         let (outcome, result) = result_of(&w);
         assert_eq!(outcome.as_deref(), Some("BLOCKED"));
         assert!(result["problems"][0].as_str().unwrap().contains(reason));
-        assert!(!w.ctx.db.run(1).unwrap().unwrap().files.contains("verdict.json"));
+        let files: String = w.ctx.db.with(|c| c.query_row("select files from runs where id=1", [], |r| r.get(0))).unwrap();
+        assert!(!files.contains("verdict.json"));
     }
 }
 
