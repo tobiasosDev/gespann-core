@@ -1,5 +1,5 @@
 import { sizeFile, sizeOfFile } from "../verify/sizes.ts";
-import { preExisting, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
+import { isUntestedFlagCheck, preExisting, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
 import type { TrackerIssueTitle } from "./tracker-policy.ts";
 import { VIEWPORTS, type Viewport } from "../verify/viewports.ts";
 
@@ -239,10 +239,11 @@ function stateMark(checks: Check[], flag: string, state: "off" | "on"): Status {
 function flagLines(base: string, v: Verdict): string[] {
   return (v.flags ?? []).map((f) =>
     f.tested
-      ? `- Feature flag \`${cell(f.flag, 60)}\`: off ${icon(base, stateMark(v.checks, f.flag, "off"))} behaves as before the PR · on ${icon(base, stateMark(v.checks, f.flag, "on"))} the change works${f.faked?.length ? ` · compared with ${cell(f.faked.join(", "), 80)} possibly faked` : ""}`
-      : f.exception
-        ? `- Feature flag \`${cell(f.flag, 60)}\`: not tested, ${cell(f.why ?? "", 160)}`
-        : `- Feature flag \`${cell(f.flag, 60)}\`: ${icon(base, MARK.blocked)} blocked, never switched on in the test copy: ${cell(f.why ?? "", 160)}`,
+      ? `- Feature flag \`${cell(f.flag, 60)}\`: off ${icon(base, stateMark(v.checks, f.flag, "off"))} behaves as before the PR · on ${icon(base, stateMark(v.checks, f.flag, "on"))} the change works`
+      // Blocked only where the runner blocked it: a runner from before the rule wrote no exception and no derived check.
+      : v.checks.some((c) => isUntestedFlagCheck(c) && c.flag === f.flag && c.result === "blocked")
+        ? `- Feature flag \`${cell(f.flag, 60)}\`: ${icon(base, MARK.blocked)} blocked, never switched on in the test copy: ${cell(f.why ?? "", 160)}`
+        : `- Feature flag \`${cell(f.flag, 60)}\`: not tested, ${cell(f.why ?? "", 160)}`,
   );
 }
 
@@ -501,6 +502,9 @@ export function renderComment(c: CommentInput): string {
   top.push(...compared.lines);
   const sideBySide = v ? flagShots(v, c) : { lines: [], shown: new Set<string>() };
   if (v?.flags?.length) top.push("", ...flagLines(base, v), ...sideBySide.lines);
+  // Neutral notes about the flags (a failed scan, a switch that restarted services): they change no outcome.
+  const flagNotes = v ? (c.judged?.flagNotes ?? []) : [];
+  if (flagNotes.length) top.push("", ...flagNotes.map((n) => `- Note: ${cell(n, 300)}`));
   const parts: Part[] = [{ lines: top }];
   if (inapplicable.length) parts.push({ lines: ["", "<h3>Not applicable</h3>", "", ...table(base, inapplicable)] });
 

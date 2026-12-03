@@ -542,6 +542,16 @@ export function Run({ id }: { id: number }) {
         </Section>
       )}
 
+      {r.verdict?.flagNotes?.length ? (
+        <Section icon={<Flag className="size-4" />} title={r.verdict.flagNotes.length === 1 ? "Note on feature flags" : "Notes on feature flags"} count="does not change the result">
+          {r.verdict.flagNotes.map((n) => (
+            <p key={n} className="pb-1 pl-6.5 text-small text-muted-foreground">
+              {n}
+            </p>
+          ))}
+        </Section>
+      ) : null}
+
       {loose.length > 0 && (
         <Section icon={<Image className="size-4" />} title="Other screenshots" count={loose.length}>
           {items.map((it) =>

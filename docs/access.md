@@ -28,10 +28,6 @@ The scripts use the real service when `$MAC_PROVIDER_TOKEN` is set and the fake 
 
 Otherwise the variable is unset for every recipe command, even when the sandbox's own environment has it, so the fake runs.
 
-When a flag command can restart the app, place a Bash script named `access-mode` next to the recipe. Gespann passes the access variable's **name** as its only argument. Every recipe command receives `GESPANN_ACCESS_MODES`, a JSON object mapping each access name to the mode supplied at launch. An app using this configuration can expose its own copy in its readiness response. Read the ready app's active dependency configuration and print one word: `real`, `fake`, `proxy`, or `unavailable` if the app or dependency is gone. Exit nonzero when its mode cannot be determined. Never print a key. Reading the probe shell's own environment would report the switch command's mode instead of the app's.
-
-Gespann compares the observed modes before and after each switch and again before teardown, so replacing a cache alone leaves passing checks intact. A changed or unverifiable mode blocks passing checks for the affected flag state. Without a probe, a direct key handed only to prepare makes the comparison unverifiable; proxy-backed keys survive a restart.
-
 ## Recorded answers: gespann's proxy for HTTP APIs
 
 A fake is easy for a payment or mail provider: the app needs an answer of the right shape. It is not for an API whose answer the app's behaviour depends on, such as an LLM, OCR or a search API. For those, give the `access` entry a `proxy`. gespann then starts a recording proxy for the service, and the app sends its calls there instead of to the provider:

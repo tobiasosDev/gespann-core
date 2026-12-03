@@ -100,43 +100,26 @@ test("a PR that changes the service's code runs against the real service; the ke
   assert.equal(readFileSync(join(c.work, "flags.md"), "utf8"), "flags with [key]\n", "the flag sheet the tester reads has no key");
   // A later process (a flag switch, finish) has no key file: there the key is gone, and the result says
   // that checks after the switch may have used the fake.
-  const switched = await switchFlag(c, r, "x", "on");
-  assert.ok(switched.ok);
-  assert.match(switched.output, /switch saw nothing/);
-  assert.match(switched.output, /comparison.*unverified.*MAC_PROVIDER_TOKEN/i);
+  assert.match((await switchFlag(c, r, "x", "on")).output, /switch saw nothing/);
   await switchFlag(c, r, "x", "off");
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
   const f = await finish(c, r, 1000);
   assert.deepEqual(f.judged.access, [{ name: "MAC_PROVIDER_TOKEN", about: "Mac sandbox provider", real: true, why: "the PR changes orchestrator/src/sandbox/macos.rs; a feature-flag switch ran without the key, so checks after it may have used the fake" }]);
 });
 
-for (const mode of ["unchanged", "cache restarted", "real to fake", "proxy to fake", "fake to real", "delayed replacement", "same mode returns", "gone", "unverified"] as const) test(`flag mode: ${mode}`, async () => {
+for (const mode of ["leaves the services alone", "restarts a service", "stops a service after it returns"] as const) test(`a flag switch that ${mode} keeps the result; a note names what it stopped`, async () => {
   const c = repo("orchestrator/src/sandbox/macos.rs");
   const r = parseRecipe(recipe(ACCESS));
-  const launchApp = `node -e 'console.log(JSON.parse(process.env.GESPANN_ACCESS_MODES).MAC_PROVIDER_TOKEN)' > app.mode.tmp && mv app.mode.tmp app.mode`;
-  r.env.up = mode === "fake to real" ? "echo fake > app.mode" : mode === "proxy to fake" ? "echo proxy > app.mode" : launchApp;
-  if (mode !== "unverified") writeFileSync(join(c.root, "access-mode"), 'if test -f app.mode; then cat app.mode; else echo unavailable; fi', { mode: 0o700 });
-  if (mode === "cache restarted" || mode === "real to fake") {
-    r.services.push({ name: "cache", run: 'echo $$ > cache.pid; exec sleep 60', ready: "test -s cache.pid", readyTimeout: 5 });
-  }
-  if (mode === "cache restarted") r.flags!.switch = 'kill "$(cat cache.pid)"; sleep 3 &';
-  if (mode === "real to fake" || mode === "proxy to fake") r.flags!.switch = launchApp;
-  if (mode === "fake to real") r.flags!.switch = "echo real > app.mode";
-  if (mode === "same mode returns") r.flags!.switch = "(rm app.mode; sleep 0.3; echo real > app.mode) &";
-  if (mode === "gone") r.flags!.switch = "rm app.mode";
-  if (mode === "delayed replacement") {
-    r.services.push({ name: "app", run: `${launchApp}; echo $$ > app.pid; exec sleep 60`, ready: "test -s app.pid", readyTimeout: 5 });
-    r.flags!.switch = `(sleep 0.5; kill "$(cat app.pid)"; ${launchApp}) &`;
-  }
+  r.services.push({ name: "cache", run: "echo $$ > cache.pid; exec sleep 60", ready: "test -s cache.pid", readyTimeout: 5 });
+  if (mode === "restarts a service") r.flags!.switch = 'kill "$(cat cache.pid)"';
+  if (mode === "stops a service after it returns") r.flags!.switch = '(sleep 0.3; kill "$(cat cache.pid)") >/dev/null 2>&1 &';
   assert.ok((await prepare(c, r, [], keysFile(c))).ok);
-  assert.ok((await switchFlag(c, r, "new-cart", "on")).ok);
-  if (mode === "delayed replacement") {
-    for (let i = 0; i < 100 && readFileSync(join(c.root, "app.mode"), "utf8").trim() === "real"; i++) await new Promise(r => setTimeout(r, 20));
-    assert.equal(readFileSync(join(c.root, "app.mode"), "utf8").trim(), "fake");
-  }
-  if (mode === "same mode returns") {
-    for (let i = 0; i < 100 && !existsSync(join(c.root, "app.mode")); i++) await new Promise(r => setTimeout(r, 20));
-  }
+  const switched = await switchFlag(c, r, "new-cart", "on");
+  assert.ok(switched.ok);
+  const said = /Note: switching new-cart on stopped or restarted cache, started by gespann\. Say so in your report/;
+  if (mode === "restarts a service") assert.match(switched.output, said);
+  else assert.doesNotMatch(switched.output, /Note:/);
+  if (mode === "stops a service after it returns") await new Promise((done) => setTimeout(done, 800));
   const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
   for (const f of ["off.png", "on.png"]) writeFileSync(join(c.out, f), png);
   const off = { expect: "[new-cart off] the cart looks as on main", observed: "same cart", result: "pass", proof: ["off.png"], flag: "new-cart", state: "off" };
@@ -144,20 +127,16 @@ for (const mode of ["unchanged", "cache restarted", "real to fake", "proxy to fa
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "s", checks: [off, on], flags: [{ flag: "new-cart", tested: true, how: "flags.switch" }], proof: ["off.png", "on.png"] }));
   const f = await finish(c, r, 1000);
   assert.deepEqual(f.judged.problems, []);
-  if (mode === "unchanged" || mode === "cache restarted" || mode === "same mode returns") {
-    assert.equal(f.outcome, "PASS");
-    return;
-  }
-  assert.equal(f.outcome, "BLOCKED");
-  const [offAfter, onAfter] = f.judged.verdict?.checks ?? [];
-  assert.equal(offAfter?.result, "pass", "the state reached before the switch stands");
-  assert.equal(onAfter?.result, "blocked");
-  const detail = mode === "unverified" ? "unverified" : mode === "gone" ? "real to unavailable" : mode === "proxy to fake" ? "proxy to fake" : mode === "fake to real" ? "fake to real" : "real to fake";
-  assert.ok(onAfter?.observed.includes(detail), onAfter?.observed);
-  assert.ok(onAfter?.fix?.includes(mode === "unverified" ? "access-mode" : "same mode"));
-  assert.deepEqual(f.judged.verdict?.flags?.[0]?.faked, ["MAC_PROVIDER_TOKEN"]);
+  assert.equal(f.outcome, "PASS", "a note never changes the outcome");
+  assert.deepEqual(f.judged.verdict?.checks.map((x) => x.result), ["pass", "pass"]);
+  const expected = {
+    "leaves the services alone": undefined,
+    "restarts a service": ["Switching the feature flag new-cart on stopped or restarted cache, started by gespann, so the flag states may not have run against the same services."],
+    "stops a service after it returns": ["After the feature flag new-cart was switched on, cache, started by gespann, stopped or restarted, so the flag states may not have run against the same services."],
+  }[mode];
+  assert.deepEqual(f.judged.flagNotes, expected);
   const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["off.png", "on.png"], fileUrl: (x) => x, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
-  assert.match(body, /Feature flag `new-cart`: off <img [^>]*alt="Passed"> behaves as before the PR · on <img [^>]*alt="Blocked"> the change works · compared with MAC_PROVIDER_TOKEN possibly faked/);
+  assert.equal(body.includes("- Note: "), !!expected);
 });
 
 test("a failed flag scan is named in the result", async () => {
@@ -166,7 +145,9 @@ test("a failed flag scan is named in the result", async () => {
   assert.ok((await prepare(c, r, [], keysFile(c))).ok);
   writeFileSync(join(c.work, "flag-changes.json"), "null\n");
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
-  assert.match((await finish(c, r, 1000)).judged.notes?.join(" ") ?? "", /could not scan the PR diff for feature flags/);
+  const f = await finish(c, r, 1000);
+  assert.equal(f.outcome, "SKIP");
+  assert.match(f.judged.flagNotes?.join(" ") ?? "", /could not scan the PR diff for feature flags/);
 });
 
 test("every other PR runs against the fake, even when the machine's environment has the variable", async () => {

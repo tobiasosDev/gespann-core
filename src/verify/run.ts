@@ -324,8 +324,6 @@ function env(ctx: RunContext): NodeJS.ProcessEnv {
     // Last: a step's $GESPANN_ENV line cannot hand out a key gespann withheld, or replace the stored one.
     ...unset,
     ...keyEnv,
-    // A consumer can expose its launch modes to the recipe's access-mode probe without exposing keys.
-    GESPANN_ACCESS_MODES: JSON.stringify(Object.fromEntries(services.map(a => [a.name, a.proxy ? "proxy" : keyEnv[a.name] ? "real" : "fake"]))),
   };
 }
 
@@ -1012,6 +1010,9 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   while (left(until) && checks.some((a) => !a.stopped && !existsSync(a.statusFile) && alive(a.pid))) {
     await sleep(Math.min(250, left(until)));
   }
+  // Before teardown stops them: whether a service gespann started went away after the last flag switch.
+  const flagNotes = flagSwitchNotes(ctx.work);
+  if (flagScanFailed(ctx)) flagNotes.push("gespann could not scan the PR diff for feature flags; only flags the tester found in the code were judged.");
   const file = join(ctx.out, "verdict.json");
   let judged: Judged;
   let alongside: Finished["alongside"];
@@ -1042,15 +1043,10 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
       const from = images.find((i) => i.file === r.image)?.from;
       if (from) r.from = from;
     }
-    const switches = readFlagSwitches(ctx.work);
-    if (switches.length) {
-      await closeFlagState(ctx, r, switches);
-      blockFakedFlagChecks(judged, switches);
-    }
   } finally {
     teardownErrors = await timing.during(() => teardown(ctx, r));
   }
-  if (flagScanFailed(ctx)) (judged.notes ??= []).push("gespann could not scan the PR diff for feature flags; only flags the tester found in the code were judged.");
+  if (flagNotes.length) judged.flagNotes = flagNotes;
   const failedRequired = alongside.filter((a) => a.required && a.exit !== 0);
   let outcome = judged.outcome;
   if (failedRequired.length) {
@@ -1120,17 +1116,15 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   // The copy came up real; the result says once that what follows a switch may not have been.
   const NOTE = "; a feature-flag switch ran without the key, so checks after it may have used the fake";
   // A proxied service keeps its key in the proxy, which a restart of the app does not touch.
-  const lost = (u: AccessUse) => u.real && !keyEnv[u.name] && !r.access.some((a) => a.name === u.name && a.proxy);
+  const lost = (u: AccessUse) => u.real && !keyEnv[u.name] && !u.why.endsWith(NOTE) && !r.access.some((a) => a.name === u.name && a.proxy);
   const uses = readAccess(ctx.work);
-  const missing = uses.filter(lost);
-  const note = (u: AccessUse) => lost(u) && !u.why.endsWith(NOTE);
-  if (uses.some(note) && !existsSync(join(dirname(resolve(ctx.recipeFile)), "access-mode"))) {
-    const noted = uses.map((u) => (note(u) ? { ...u, why: `${u.why}${NOTE}` } : u));
+  if (uses.some(lost)) {
+    const noted = uses.map((u) => (lost(u) ? { ...u, why: `${u.why}${NOTE}` } : u));
     writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(noted, null, 2)}\n`);
   }
-  const switches = readFlagSwitches(ctx.work);
-  const before = await dependencyModes(ctx, r);
-  recordChanges(switches.at(-1), before, true);
+  // The services gespann started, before and after the switch: the result notes a switch that stopped or replaced one.
+  const switches = afterLastSwitch(ctx.work);
+  const before = groupsStillRunning(load(ctx)?.services ?? []);
   log(ctx, `▶ flag ${key} ${state}`);
   // A switch that restarts the app leaves it running: no pipes it could hold.
   const res = await runCaptured("bash", ["-c", r.flags.switch], { cwd: ctx.root, env: { ...env(ctx), GESPANN_FLAG: key, GESPANN_FLAG_STATE: state }, timeout: 10 * 60_000 });
@@ -1138,97 +1132,55 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   if (output) appendFileSync(logFile(ctx), output);
   const ok = !res.error && res.status === 0;
   log(ctx, `${ok ? "✓" : "✗"} flag ${key} ${state}${ok ? "" : ` (exit ${res.status ?? res.signal ?? res.error?.message})`}`);
-  const warning = missing.length && !existsSync(join(dirname(resolve(ctx.recipeFile)), "access-mode"))
-    ? `Dependency comparison unverified for ${key} ${state}: the flag command had no key for ${missing.map((u) => u.name).join(", ")}. If it restarted a service, that service may be using a fake. Confirm the mode before comparing affected checks.\n`
-    : "";
-  if (warning) appendFileSync(logFile(ctx), warning);
-  if (Object.keys(before).length) {
-    // Compare every state with the first one, even when a later switch leaves an already changed mode alone.
-    const current: FlagSwitch = { flag: key, state, services: [], at: new Date().toISOString(), before: switches[0]?.before ?? before };
-    switches.push(current);
-    await closeFlagState(ctx, r, switches, false);
-  }
-  return { ok, output: warning ? `${output.trimEnd()}\n${warning}` : output };
+  const running = groupsStillRunning(before);
+  const stopped = [...new Set(before.filter((g) => !running.some((x) => x.pid === g.pid)).map((g) => g.name))];
+  writeJson(join(ctx.work, FLAG_SWITCHES), [...switches, { flag: key, state, stopped, running }]);
+  if (!stopped.length) return { ok, output };
+  const note = `Note: switching ${key} ${state} stopped or restarted ${stopped.join(", ")}, started by gespann. Say so in your report, naming them: the flag states may not have run against the same services.`;
+  log(ctx, note);
+  return { ok, output: `${output.trimEnd()}${output.trim() ? "\n" : ""}${note}\n` };
 }
 
-export const FLAG_SWITCHES = "flag-switches.json";
-type DependencyMode = "real" | "proxy" | "fake" | "unverified" | "unavailable";
-interface FlagSwitch { flag: string; state: "on" | "off"; services: string[]; at: string; before?: Record<string, DependencyMode>; changes?: Record<string, string> }
-
-/** A probe belongs to the recipe, so external apps and recipe services report mode by the same contract. */
-async function dependencyModes(ctx: RunContext, r: Recipe): Promise<Record<string, DependencyMode>> {
-  const modes: Record<string, DependencyMode> = {};
-  const probe = join(dirname(resolve(ctx.recipeFile)), "access-mode");
-  const configured = existsSync(probe);
-  for (const use of readAccess(ctx.work)) {
-    const access = r.access.find(a => a.name === use.name);
-    if (!configured) {
-      // Only a direct key can be lost across two commands with different key handoffs.
-      if (use.real && !access?.proxy && !keyEnv[use.name]) modes[use.name] = "unverified";
-      continue;
-    }
-    const check = await runCaptured("bash", [probe, use.name], { cwd: ctx.root, env: { ...env(ctx), ...Object.fromEntries(r.access.map(a => [a.name, undefined])) }, timeout: 5000, max: 64 });
-    const mode = check.stdout.trim();
-    modes[use.name] = check.status === 0 && (mode === "real" || mode === "fake" || mode === "proxy" || mode === "unavailable") ? mode : "unverified";
-  }
-  return modes;
-}
-
-function recordChanges(current: FlagSwitch | undefined, modes: Record<string, DependencyMode>, closing: boolean): void {
-  if (!current?.before) return;
-  for (const [name, before] of Object.entries(current.before)) {
-    const after = modes[name] ?? "unverified";
-    if (after === "unavailable" || after === "unverified") {
-      // A restarting service can be unavailable immediately after the command returns.
-      if (!closing) continue;
-    } else if (before === after) continue;
-    if (!current.services.includes(name)) current.services.push(name);
-    (current.changes ??= {})[name] = `${before} to ${after}`;
-  }
-}
-
-async function closeFlagState(ctx: RunContext, r: Recipe, switches: FlagSwitch[], closing = true): Promise<void> {
-  recordChanges(switches.at(-1), await dependencyModes(ctx, r), closing);
-  writeJson(join(ctx.work, FLAG_SWITCHES), switches);
-}
+const FLAG_SWITCHES = "flag-switches.json";
+/**
+ * One `gespann verify flag` call: the services gespann started that the switch stopped or replaced, those still
+ * running right after it, and those of them that went away before the next switch or the end of the test (`later`).
+ */
+interface FlagSwitch { flag: string; state: "on" | "off"; stopped: string[]; running: ProcessGroup[]; later?: string[] }
 
 function readFlagSwitches(work: string): FlagSwitch[] {
-  try {
-    const list = JSON.parse(readFileSync(join(work, FLAG_SWITCHES), "utf8")) as unknown;
-    return Array.isArray(list)
-      ? list.filter((s): s is FlagSwitch => !!s && typeof s.flag === "string" && (s.state === "on" || s.state === "off") && Array.isArray(s.services))
-      : [];
-  } catch {
-    return [];
+  const list = readRunJson<unknown>(join(work, FLAG_SWITCHES));
+  const group = (g: ProcessGroup) => typeof g?.name === "string" && Number.isSafeInteger(g.pid) && g.pid > 1;
+  const names = (v: unknown) => Array.isArray(v) && v.every((n) => typeof n === "string");
+  return Array.isArray(list)
+    ? list.filter((s): s is FlagSwitch => typeof s?.flag === "string" && (s.state === "on" || s.state === "off")
+      && names(s.stopped) && (s.later === undefined || names(s.later)) && Array.isArray(s.running) && s.running.every(group))
+    : [];
+}
+
+/** The switches so far, the last one with the services that were running after it and are gone now. */
+function afterLastSwitch(work: string): FlagSwitch[] {
+  const switches = readFlagSwitches(work);
+  const last = switches.at(-1);
+  if (last) {
+    const alive = groupsStillRunning(last.running);
+    const gone = last.running.filter((g) => !alive.some((a) => a.pid === g.pid)).map((g) => g.name);
+    last.later = [...new Set([...(last.later ?? []), ...gone])];
   }
+  return switches;
 }
 
 /**
- * A flag check that passed in a state a switch reached without a service's key may have run against the
- * fake, while the other state ran against the real service: no comparison. Its result becomes blocked, so
- * the run cannot pass on it, and the repair or a recipe change can fix the copy. Failed checks stay.
+ * Neutral notes for the result: which flag switches stopped or replaced services gespann started, also after the
+ * switch command returned. They change no outcome: a process does not tell which dependencies the app used before
+ * and after a switch (a proxied or faked service, a real one), so gespann only says what it saw.
  */
-export function blockFakedFlagChecks(judged: Judged, switches: FlagSwitch[]): void {
-  const v = judged.verdict;
-  if (!v || !switches.length || (judged.outcome !== "PASS" && judged.outcome !== "BLOCKED")) return;
-  let changed = false;
-  for (const s of switches) {
-    if (!s.services.length) continue;
-    const services = s.services.map(name => `${name} (${s.changes?.[name] ?? "unverified"})`).join(", ");
-    for (const c of v.checks) {
-      if (c.flag !== s.flag || c.state !== s.state || c.result !== "pass") continue;
-      c.result = "blocked";
-      c.observed = `Dependency comparison for ${s.flag} ${s.state}: ${services}. Seen: ${c.observed}`;
-      c.fix = services.includes("unverified")
-        ? "Have the recipe’s access-mode script read the ready app’s dependency mode and rerun the check."
-        : "Run the app in the same mode for this dependency in both flag states and retest.";
-      c.gap = "setup";
-      changed = true;
-    }
-    const f = v.flags?.find((x) => x.flag === s.flag);
-    if (f) f.faked = [...new Set([...(f.faked ?? []), ...s.services])];
-  }
-  if (changed) judged.outcome = "BLOCKED";
+function flagSwitchNotes(work: string): string[] {
+  const notes = afterLastSwitch(work).flatMap((s) => [
+    ...(s.stopped.length ? [`Switching the feature flag ${s.flag} ${s.state} stopped or restarted ${s.stopped.join(", ")}, started by gespann, so the flag states may not have run against the same services.`] : []),
+    ...(s.later?.length ? [`After the feature flag ${s.flag} was switched ${s.state}, ${s.later.join(", ")}, started by gespann, stopped or restarted, so the flag states may not have run against the same services.`] : []),
+  ]);
+  return [...new Set(notes)];
 }
 
 /** The feature flags found in the PR's diff (`flag-changes.json` in the work dir, written with the tester's prompt). */
@@ -1249,11 +1201,7 @@ function focusChecks(progress: string | undefined): string[] {
 
 /** The prompt tool writes `null` to flag-changes.json when git could not read the PR's diff. */
 function flagScanFailed(ctx: RunContext): boolean {
-  try {
-    return JSON.parse(readFileSync(join(ctx.work, FLAG_CHANGES), "utf8")) === null;
-  } catch {
-    return false;
-  }
+  return readRunJson<unknown>(join(ctx.work, FLAG_CHANGES)) === null;
 }
 
 function flagKeys(ctx: RunContext): string[] {

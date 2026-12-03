@@ -702,10 +702,7 @@ fn merge_by(first: &[Value], next: &[Value], id: &str, open: fn(&Value) -> bool,
 pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     let list = |v: &Value, key: &str| v.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
     let sv = &second["verdict"];
-    // The blocked check for an untested flag is derived from the flags (`untestedFlagCheck` in verdict.ts): dropped
-    // here and added again below when the merged flags still need it.
-    let first_checks: Vec<Value> = list(settled, "checks").into_iter().filter(|c| !is_untested_flag(c)).collect();
-    let next_checks = list(sv, "checks");
+    let (first_checks, next_checks) = (list(settled, "checks"), list(sv, "checks"));
     let mut used = vec![false; next_checks.len()];
     // Independent of the order of the first test's entries (`mergeSettled` in verdict.ts): a settled check first
     // sets aside its own unchanged copy (a second test that already merged), then blocked checks take the rest of
@@ -774,14 +771,6 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     let targets: Vec<&Value> = references.iter().flatten().filter(|r| r["target"] == true).collect();
     let goals_all: Vec<&Value> = goals.iter().flatten().collect();
     let missed = goals_all.iter().chain(&targets).any(|e| e["result"] == "missed");
-    let fails = checks.iter().any(|c| c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()));
-    if !missed && !fails && list(second, "problems").is_empty() {
-        for f in flags.iter().flatten() {
-            if let Some(check) = untested_flag_check(f).filter(|c| !checks.iter().any(|x| x["id"] == c["id"])) {
-                checks.push(check);
-            }
-        }
-    }
     let blocked = checks.iter().chain(goals_all.iter().copied()).chain(targets.iter().copied()).any(is_blocked);
     let written = if missed || checks.iter().any(|c| c["result"] == "fail") { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
     // A failure marked as already on the base branch is not the PR's (`judge` in verdict.ts); the base test checks the mark later.
@@ -826,33 +815,6 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     judged["outcome"] = Value::String(outcome.into());
     judged["problems"] = Value::Array(problems);
     judged
-}
-
-/// The ID prefix of the blocked check for a flag that was not tested and has no valid exception (`UNTESTED_FLAG` in verdict.ts).
-pub const UNTESTED_FLAG: &str = "gespann:untested-flag:";
-
-fn is_untested_flag(c: &Value) -> bool {
-    c["id"].as_str().is_some_and(|id| id.starts_with(UNTESTED_FLAG))
-}
-
-/// A flag nobody switched on, without an exception (`judge` keeps only valid ones), keeps the run from passing:
-/// the blocked check `untestedFlagCheck` in verdict.ts writes. `None` for a tested flag or a valid exception.
-fn untested_flag_check(f: &Value) -> Option<Value> {
-    let key = f["flag"].as_str().filter(|k| !k.trim().is_empty())?;
-    let why = f["why"].as_str().filter(|w| !w.trim().is_empty())?;
-    if f["tested"] == true || f["exception"].as_str().is_some_and(|e| !e.is_empty()) {
-        return None;
-    }
-    Some(serde_json::json!({
-        "id": format!("{UNTESTED_FLAG}{key}"),
-        "expect": format!("[{key} on] the change behind the feature flag {key} works with the flag on"),
-        "observed": format!("Not tested: {why}. The flag was never switched on in the test copy, and no exception applies, so the change behind it was not exercised."),
-        "result": "blocked",
-        "fix": format!("add a flags.switch command to the recipe that switches {key} on the copy"),
-        "gap": "setup",
-        "flag": key,
-        "state": "on",
-    }))
 }
 
 /// Prefix of the base test's proof files next to the PR's.
@@ -1348,31 +1310,70 @@ mod tests {
         assert_eq!((m["outcome"].as_str(), m["verdict"]["verdict"].as_str()), (Some("PASS"), Some("FAIL")));
     }
 
+    /// The sandbox runner's `judge` (src/verify/verdict.ts), run by Node: what the runner of this commit writes.
+    fn runner_judge(verdict: Value, flags: &[&str], settled: Option<&Value>) -> Value {
+        use std::io::Write;
+        let script = "import { judge } from './src/verify/verdict.ts'; let s = ''; for await (const c of process.stdin) s += c; \
+            const a = JSON.parse(s); process.stdout.write(JSON.stringify(judge(JSON.stringify(a.verdict), () => true, [], a.flags, [], [], a.settled ? { settled: a.settled } : {})));";
+        let mut child = std::process::Command::new("node")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+            .args(["--input-type=module", "-e", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start node");
+        child.stdin.take().unwrap().write_all(json!({ "verdict": verdict, "flags": flags, "settled": settled }).to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "node judge failed");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// The decision table for a flag the PR touches, through this runner's `judge` and this merger (unchanged from the
+    /// merger before the untested-flag rule): the runner answers the blocked check it derived in the first test by the
+    /// check's text, flag and state, so the merger needs nothing new.
     #[test]
-    fn an_untested_flag_blocks_the_merged_result_until_the_second_test_switches_it() {
-        let blocked = json!({"id": "gespann:untested-flag:cart", "expect": "[cart on] the change behind the feature flag cart works with the flag on", "observed": "Not tested: no switch.", "result": "blocked", "fix": "add a flags.switch command to the recipe that switches cart on the copy", "gap": "setup", "flag": "cart", "state": "on"});
-        let first = judged_of(json!({"verdict": "PASS", "summary": "", "proof": ["home.png"], "checks": [
-            {"expect": "home loads", "observed": "ok", "result": "pass", "proof": ["home.png"]}, blocked
-        ], "flags": [{"flag": "cart", "tested": false, "why": "no switch"}]}));
+    fn an_untested_flag_through_the_runner_and_the_merger() {
+        let other = json!({"expect": "the cart page loads", "observed": "ok", "result": "pass", "proof": ["home.png"]});
+        let first = runner_judge(json!({"verdict": "PASS", "summary": "s", "checks": [other], "flags": [{"flag": "cart", "tested": false, "why": "no switch"}], "proof": ["home.png"]}), &["cart"], None);
+        assert_eq!(first["outcome"], "BLOCKED", "never switched on");
+        assert_eq!(copy_gaps(Some(&first)).len(), 1, "the copy gets repaired for it");
         let s = settle(&first).unwrap();
-        // The second test switched the flag: the derived blocked check is gone and the run passes.
-        let switched = judged_of(json!({"verdict": "PASS", "summary": "", "checks": [
-            {"expect": "[cart off] the cart looks as before", "observed": "old cart", "result": "pass", "flag": "cart", "state": "off", "proof": ["off.png"]},
-            {"expect": "[cart on] the new cart opens", "observed": "new cart", "result": "pass", "flag": "cart", "state": "on", "proof": ["on.png"]}
-        ], "flags": [{"flag": "cart", "tested": true, "how": "flags.switch"}], "proof": ["off.png", "on.png"]}));
-        let m = merge_settled(&s.verdict, &switched);
-        assert_eq!(m["outcome"], "PASS");
-        assert!(!m["verdict"]["checks"].as_array().unwrap().iter().any(|c| c["id"].as_str().is_some_and(|id| id.starts_with(UNTESTED_FLAG))));
-        // A second test that did not switch it (an old runner without the rule included) never passes it.
-        let skipped = judged_of(json!({"verdict": "PASS", "summary": "", "checks": [], "proof": []}));
-        let m = merge_settled(&s.verdict, &skipped);
-        assert_eq!(m["outcome"], "BLOCKED");
-        let ids: Vec<&str> = m["verdict"]["checks"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
-        assert_eq!(ids, ["gespann:untested-flag:cart"]);
-        // A valid exception (judge keeps only those) passes.
-        let mut excepted = s.verdict.clone();
-        excepted["flags"] = json!([{"flag": "cart", "tested": false, "exception": "removed", "why": "the PR removes it"}]);
-        assert_eq!(merge_settled(&excepted, &skipped)["outcome"], "PASS");
+        let off = json!({"expect": "[cart off] the cart looks as before", "observed": "old cart", "result": "pass", "flag": "cart", "state": "off", "proof": ["off.png"]});
+        let on = json!({"expect": "[cart on] the new cart opens", "observed": "new cart", "result": "pass", "flag": "cart", "state": "on", "proof": ["on.png"]});
+        let second = |checks: Value, flags: Value| {
+            let judged = runner_judge(json!({"verdict": "PASS", "summary": "s2", "checks": checks, "flags": flags, "proof": ["off.png", "on.png"]}), &["cart"], Some(&s.verdict));
+            merge_settled(&s.verdict, &judged)
+        };
+        // Switched on in the repair round.
+        let m = second(json!([off, on]), json!([{"flag": "cart", "tested": true, "how": "flags.switch"}]));
+        assert_eq!((m["outcome"].as_str(), m["problems"].as_array().map(Vec::len)), (Some("PASS"), Some(0)), "{m:#}");
+        // Still not switched on after the repair.
+        let m = second(json!([]), json!([{"flag": "cart", "tested": false, "why": "the switch still fails"}]));
+        assert_eq!(m["outcome"], "BLOCKED", "{m:#}");
+        // A valid exception in the second test.
+        let m = second(json!([]), json!([{"flag": "cart", "tested": false, "exception": "removed", "why": "the PR deletes cart in src/cart.ts"}]));
+        assert_eq!(m["outcome"], "PASS", "{m:#}");
+        // The on state fails after the repair.
+        let m = second(json!([off, {"expect": "[cart on] the new cart opens", "observed": "blank", "result": "fail", "flag": "cart", "state": "on", "proof": ["on.png"]}]), json!([{"flag": "cart", "tested": true, "how": "flags.switch"}]));
+        assert_eq!(m["outcome"], "FAIL", "{m:#}");
+        // A real failure next to an untested flag.
+        let failed = runner_judge(json!({"verdict": "FAIL", "summary": "s", "checks": [{"expect": "the cart page loads", "observed": "blank", "result": "fail", "proof": ["home.png"]}], "flags": [{"flag": "cart", "tested": false, "why": "no switch"}], "proof": ["home.png"]}), &["cart"], None);
+        assert_eq!(failed["outcome"], "FAIL");
+    }
+
+    /// A runner from before the rule writes a valid exception as a reason only (`{"flag","tested":false,"why"}`); a
+    /// repair round for another check keeps the PASS.
+    #[test]
+    fn an_exception_from_an_older_runner_survives_a_repair_round() {
+        let seed = json!({"expect": "the order list shows orders", "observed": "empty", "result": "blocked", "fix": "seed one order", "gap": "data"});
+        let flags = json!([{"flag": "ALLOW_SIGNUPS", "tested": false, "why": "operator setting, the PR text says so"}]);
+        let first = json!({"verdict": {"verdict": "BLOCKED", "summary": "s", "checks": [{"expect": "home loads", "observed": "ok", "result": "pass", "proof": ["home.png"]}, seed], "flags": flags, "proof": ["home.png"]}, "outcome": "BLOCKED", "problems": []});
+        let s = settle(&first).unwrap();
+        let second = judged_of(json!({"verdict": "PASS", "summary": "s2", "checks": [{"expect": "the order list shows orders", "observed": "one order", "result": "pass", "proof": ["orders.png"]}], "flags": flags, "proof": ["orders.png"]}));
+        assert_eq!(merge_settled(&s.verdict, &second)["outcome"], "PASS");
+        // The same through this runner's judge (an older runner's first test, this runner's second): still PASS.
+        let judged = runner_judge(json!({"verdict": "PASS", "summary": "s2", "checks": [{"expect": "the order list shows orders", "observed": "one order", "result": "pass", "proof": ["orders.png"]}], "proof": ["orders.png"]}), &[], Some(&s.verdict));
+        assert_eq!((judged["outcome"].as_str(), merge_settled(&s.verdict, &judged)["outcome"].as_str()), (Some("PASS"), Some("PASS")), "{judged:#}");
     }
 
     #[test]

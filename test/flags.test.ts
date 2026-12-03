@@ -332,7 +332,7 @@ test("a flag that was never switched on and has no valid exception is BLOCKED, n
   const merged = judge(second, () => true, [], ["new-cart"], [], [], { settled });
   assert.deepEqual(merged.problems, []);
   assert.equal(merged.outcome, "PASS");
-  assert.equal(merged.verdict?.checks.some((c) => c.id?.startsWith("gespann:untested-flag:")), false);
+  assert.deepEqual(merged.verdict?.checks.filter((c) => c.id?.startsWith("gespann:untested-flag:")).map((c) => c.result), ["pass"], "only the answer to the first test's blocked check");
 });
 
 test("a real failure stays failed beside an untested flag", () => {
@@ -353,4 +353,91 @@ test("an untested flag with an applicable exception keeps its PASS", () => {
   assert.equal(uncited.outcome, "BLOCKED");
   assert.equal(uncited.verdict?.flags?.[0]?.exception, undefined, "an exception without its code citation is not kept");
   assert.match(judged("PASS", [other], [{ flag: "new-cart", tested: false, exception: "later", why: "x" }]).problems.join(), /exception must be operator_setting, removed, no_user_impact or not_a_flag/);
+});
+
+// The decision table for flags the PR touches (PR text): one test per row. A repair round is judged as the
+// orchestrator runs it: the first test's result settled, the second test merged with it.
+const other = { ...onCheck, expect: "the cart page loads", flag: undefined, state: undefined };
+const firstTest = (flags: object[], checks: object[] = [other], kind = "PASS") => judged(kind, checks, flags);
+const settledOf = (first: ReturnType<typeof judge>) => ({ summary: "s", checks: first.verdict?.checks, proof: ["on.png"], flags: first.verdict?.flags });
+const secondTest = (first: ReturnType<typeof judge>, checks: object[], flags: object[]) =>
+  judge(JSON.stringify({ verdict: "PASS", summary: "s2", checks, flags, proof: ["off.png", "on.png"] }), () => true, [], ["new-cart"], [], [], { settled: settledOf(first) });
+const derivedKey = (c?: { expect?: string; flag?: string; state?: string }) => [c?.expect, c?.flag, c?.state];
+
+test("table: a flag never switched on is BLOCKED, also after a repair that could not switch it", () => {
+  const first = firstTest([{ flag: "new-cart", tested: false, why: "the recipe has no flags.switch" }]);
+  assert.equal(first.outcome, "BLOCKED");
+  const asked = first.verdict?.checks.find((c) => c.id === "gespann:untested-flag:new-cart");
+  assert.equal(asked?.result, "blocked");
+  assert.equal(asked?.gap, "setup", "the orchestrator repairs the copy for it");
+  const again = secondTest(first, [], [{ flag: "new-cart", tested: false, why: "the switch still fails" }]);
+  assert.deepEqual(again.problems, []);
+  assert.equal(again.outcome, "BLOCKED");
+  // The orchestrator answers the first test's blocked check with the second's of the same text, flag and state: still blocked.
+  const left = again.verdict?.checks.filter((c) => c.id === "gespann:untested-flag:new-cart");
+  assert.deepEqual(left?.map((c) => [c.result, ...derivedKey(c)]), [["blocked", ...derivedKey(asked)]]);
+});
+
+test("table: a flag switched on in the repair round passes, and the first test's blocked check gets its answer", () => {
+  const first = firstTest([{ flag: "new-cart", tested: false, why: "the recipe has no flags.switch" }]);
+  const asked = first.verdict?.checks.find((c) => c.id === "gespann:untested-flag:new-cart");
+  const again = secondTest(first, [offCheck, onCheck], [{ flag: "new-cart", tested: true, how: "flags.switch" }]);
+  assert.deepEqual(again.problems, []);
+  assert.equal(again.outcome, "PASS");
+  // An orchestrator from before this rule merges by text, flag and state: the answer has the blocked check's.
+  const answer = again.verdict?.checks.filter((c) => c.id === "gespann:untested-flag:new-cart");
+  assert.equal(answer?.length, 1);
+  assert.deepEqual(derivedKey(answer?.[0]), derivedKey(asked));
+  assert.equal(answer?.[0]?.result, "pass");
+  assert.deepEqual(answer?.[0]?.proof, ["on.png"]);
+  // The answer follows the tester's own checks with the flag on.
+  const failing = secondTest(first, [offCheck, { ...onCheck, result: "fail", observed: "the cart is empty" }], [{ flag: "new-cart", tested: true, how: "flags.switch" }]);
+  assert.equal(failing.outcome, "FAIL");
+  assert.equal(failing.verdict?.checks.find((c) => c.id === "gespann:untested-flag:new-cart")?.result, "fail");
+});
+
+test("table: a valid exception passes, also through a repair round for another check", () => {
+  const exception = { flag: "new-cart", tested: false, exception: "operator_setting", why: "the PR text calls ALLOW_CART an admin setting" };
+  assert.equal(firstTest([exception]).outcome, "PASS");
+  // A repair round for an unrelated seed gap: the exception stays and the run passes.
+  const seed = { ...other, expect: "the order list shows orders", result: "blocked", fix: "seed one order", gap: "data", proof: undefined };
+  const first = firstTest([exception], [other, seed], "BLOCKED");
+  assert.equal(first.outcome, "BLOCKED");
+  const again = secondTest(first, [{ ...seed, result: "pass", proof: ["on.png"], fix: undefined, gap: undefined }], [exception]);
+  assert.deepEqual(again.problems, []);
+  assert.equal(again.outcome, "PASS");
+  // A runner from before the rule settled a reason without the exception field: it stays as that runner judged it.
+  const legacy = { summary: "s", checks: [other, seed], proof: ["on.png"], flags: [{ flag: "ALLOW_SIGNUPS", tested: false, why: "an operator setting" }] };
+  const mixed = judge(JSON.stringify({ verdict: "PASS", summary: "s2", checks: [{ ...seed, result: "pass", proof: ["on.png"], fix: undefined, gap: undefined }], proof: ["on.png"] }), () => true, [], [], [], [], { settled: legacy });
+  assert.deepEqual(mixed.problems, []);
+  assert.equal(mixed.outcome, "PASS");
+  // A derived check the second test answers with an exception: not applicable, so the run passes.
+  const blockedFirst = firstTest([{ flag: "new-cart", tested: false, why: "no switch" }]);
+  const excepted = secondTest(blockedFirst, [], [{ ...exception }]);
+  assert.equal(excepted.outcome, "PASS");
+  assert.equal(excepted.verdict?.checks.find((c) => c.id === "gespann:untested-flag:new-cart")?.result, "not_applicable");
+});
+
+test("table: a real failure next to an untested flag is FAIL", () => {
+  const first = firstTest([{ flag: "new-cart", tested: false, why: "no switch" }], [{ ...other, result: "fail", observed: "the cart page is blank" }], "FAIL");
+  assert.equal(judged("FAIL", [{ ...other, result: "fail", observed: "the cart page is blank" }], [{ flag: "new-cart", tested: false, why: "no switch" }]).outcome, "FAIL");
+  assert.equal(first.outcome, "FAIL");
+  assert.equal(first.verdict?.checks.some((c) => c.id?.startsWith("gespann:untested-flag:")), false);
+});
+
+test("the comment shows an untested flag as blocked only where the runner blocked it", () => {
+  const blocked = firstTest([{ flag: "new-cart", tested: false, why: "no switch" }]);
+  const render = (j: ReturnType<typeof judge>) => renderComment({ outcome: j.outcome, judged: j, files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
+  assert.match(render(blocked), /Feature flag `new-cart`: <img [^>]*alt="Blocked"> blocked, never switched on/);
+  // A runner from before the rule: a reason, no exception field, no derived check, PASS.
+  const legacy = { verdict: { ...blocked.verdict!, checks: blocked.verdict!.checks.filter((c) => !c.id?.startsWith("gespann:")) }, outcome: "PASS" as const, problems: [] };
+  assert.match(render(legacy), /Feature flag `new-cart`: not tested, no switch/);
+});
+
+test("flag notes are shown in the comment and never change the outcome", () => {
+  const ok = judged("PASS", [offCheck, onCheck], [{ flag: "new-cart", tested: true, how: "flags.switch" }]);
+  const note = "Switching the feature flag new-cart on stopped or restarted web, started by gespann, so the flag states may not have run against the same services.";
+  const body = renderComment({ outcome: ok.outcome, judged: { ...ok, flagNotes: [note] }, files: ["off.png", "on.png"], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
+  assert.ok(body.includes(`- Note: ${note}`));
+  assert.equal(ok.outcome, "PASS");
 });

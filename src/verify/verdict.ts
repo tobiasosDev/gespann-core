@@ -53,8 +53,6 @@ export interface FlagVerdict {
   exception?: FlagException;
   /** What in the change makes the exception applicable. */
   why?: string;
-  /** Services the copy may have faked in a state of this flag: a flag switch ran without their key (`switchFlag` in run.ts). */
-  faked?: string[];
 }
 
 export type FlagException = "operator_setting" | "removed" | "no_user_impact" | "not_a_flag";
@@ -172,6 +170,11 @@ export interface Judged {
   problems: string[];
   /** Progress diagnostics that do not change the outcome. */
   notes?: string[];
+  /**
+   * Notes about the run's feature flags for whoever reads the result; they change no outcome. A failed diff scan,
+   * a flag switch that stopped or restarted services gespann started (`finish` in run.ts).
+   */
+  flagNotes?: string[];
   /** The recipe's outside services as this run used them; absent when the recipe lists none. */
   access?: AccessUse[];
   /** Data the repair set up for this run; absent when it set up none. */
@@ -370,7 +373,8 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   validatePlan(attempt, v, problems, notes);
   // The repair merge can substitute a result from the first test or discard an entry from the second. A blocked
   // check for an untested flag is derived from the flags, so the merge drops it and the flags decide again.
-  const settled = attempt.settled && { ...attempt.settled, checks: entriesOf(attempt.settled, "checks").filter((c) => !isUntestedFlagCheck(c)) };
+  const derived = entriesOf(attempt.settled ?? {}, "checks").filter((c) => isUntestedFlagCheck(c) && blocked(c));
+  const settled = attempt.settled && { ...attempt.settled, checks: entriesOf(attempt.settled, "checks").filter((c) => !derived.includes(c)) };
   const entries = problems.length || !settled ? v : mergeSettled(settled, v);
   const written = string(entries.verdict);
   const checks: Check[] = [];
@@ -409,8 +413,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     // Only a valid exception is kept: `not_a_flag` needs the code it points at.
     const named = f.tested === false && EXCEPTIONS.has(string(f.exception)) ? (string(f.exception) as FlagException) : undefined;
     const exception = named === "not_a_flag" && !codeCited(why) ? undefined : named;
-    const faked = listOf(f.faked).filter(nonempty);
-    flagged.push({ flag: string(f.flag).trim(), tested: f.tested === true, ...(how ? { how } : {}), ...(why ? { why } : {}), ...(exception ? { exception } : {}), ...(faked.length ? { faked } : {}) });
+    flagged.push({ flag: string(f.flag).trim(), tested: f.tested === true, ...(how ? { how } : {}), ...(why ? { why } : {}), ...(exception ? { exception } : {}) });
   }
   for (const key of flags) {
     const n = flagged.filter((f) => f.flag === key).length;
@@ -487,14 +490,53 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   const missing = [...new Set(all.filter((f) => f.includes("/") || f.startsWith(".") || !proofExists(f)))];
   if (missing.length) problems.push(`proof files missing: ${missing.join(", ")}`);
   // A flag the PR touches that nobody switched on, without a valid exception: the change behind it was never
-  // exercised. That is no PASS; the copy, not the PR, could not reach the state, so it is BLOCKED.
+  // exercised. That is no PASS; the copy, not the PR, could not reach the state, so it is BLOCKED. An entry a
+  // runner from before this rule settled in the first test (no `exception` field, no derived check, not
+  // written again in the second) is judged as that runner judged it.
+  const legacy = new Set(entriesOf(attempt.settled ?? {}, "flags")
+    .filter((f) => f.tested !== true && f.exception === undefined && !entriesOf(attempt.settled ?? {}, "checks").some((c) => isUntestedFlagCheck(c) && c.flag === f.flag)
+      && !entriesOf(v as Entry, "flags").some((n) => n.flag === f.flag))
+    .map((f) => string(f.flag).trim()));
   let outcome = problems.length ? "FAIL" : (kind as VerdictKind);
-  const untested = flagged.filter((f) => f.flag && !f.tested && f.why && !f.exception);
+  const untested = flagged.filter((f) => f.flag && !f.tested && f.why && !f.exception && !legacy.has(f.flag));
+  // The first test's derived check gets its answer here, so an orchestrator that merges by a check's text, flag
+  // and state (`merge_settled` in orchestrator/src/verify.rs, also the one before this rule) replaces it.
+  if (!problems.length) {
+    for (const key of new Set(derived.map((c) => string(c.flag)))) {
+      const f = flagged.find((x) => x.flag === key);
+      if (f && !untested.includes(f)) checks.push(flagAnswer(f, checks));
+    }
+  }
   if (untested.length && (outcome === "PASS" || outcome === "BLOCKED")) {
     outcome = "BLOCKED";
     for (const f of untested) checks.push(untestedFlagCheck(f));
   }
   return { verdict, outcome, problems, ...(notes.length ? { notes } : {}) };
+}
+
+/**
+ * The answer to the blocked check `untestedFlagCheck` wrote in the first test, once the second test switched the
+ * flag on or the flag got a valid exception: the same expect, flag and state, the combined result of the tester's
+ * own checks with the flag on, and their screenshots.
+ */
+function flagAnswer(f: FlagVerdict, checks: Check[]): Check {
+  const asked = untestedFlagCheck(f);
+  const head = { id: asked.id, expect: asked.expect, flag: f.flag, state: "on" as const };
+  if (!f.tested) return { ...head, observed: `Not tested, which applies: ${f.exception ?? ""}, ${f.why ?? ""}.`, result: "not_applicable" };
+  const on = checks.filter((c) => c.flag === f.flag && c.state === "on" && !isUntestedFlagCheck(c) && c.result !== "not_applicable");
+  const fails = on.filter((c) => c.result === "fail");
+  const result: CheckResult = fails.length ? "fail" : on.length && on.every((c) => c.result === "pass") ? "pass" : "blocked";
+  const open = on.find((c) => c.result === "blocked");
+  const base = fails.length && fails.every(preExisting) ? fails[0]?.pre_existing : undefined;
+  const proof = [...new Set(on.flatMap((c) => c.proof ?? []))];
+  return {
+    ...head,
+    observed: `Switched on after the copy was fixed: ${on.length ? on.map((c) => `${c.expect} (${c.result})`).join("; ") : "no check with the flag on"}.`,
+    result,
+    ...(proof.length ? { proof } : {}),
+    ...(result === "blocked" && open?.fix ? { fix: open.fix, ...(open.gap ? { gap: open.gap } : {}) } : {}),
+    ...(base ? { pre_existing: base } : {}),
+  };
 }
 
 /** Where the orchestrator leaves what the first test settled, in the second test's work dir. */
