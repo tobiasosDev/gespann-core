@@ -520,6 +520,24 @@ impl Db {
         }
     }
 
+    /// The vendor rejected the owner's stored sign-in `sealed` (Codex or Grok): Settings shows it as
+    /// failed with `lines`, once. A sign-in started or stored since is left alone. True when marked now.
+    pub fn login_rejected(&self, owner_id: i64, provider: Provider, sealed: &str, lines: &str) -> Result<bool> {
+        let (state, progress, auth) = match provider {
+            Provider::Codex => ("codex_state", "codex_login", "codex_auth"),
+            Provider::Grok => ("grok_login_state", "grok_login", "grok_auth"),
+            _ => anyhow::bail!("{} has no stored sign-in", provider.agent_name()),
+        };
+        let progress_json = serde_json::json!({ "url": null, "code": null, "lines": lines }).to_string();
+        let n = self.with(|c| {
+            c.execute(
+                &format!("update users set {state} = 'failed', {progress} = ?1 where id = ?2 and {auth} = ?3 and coalesce({state}, '') not in ('failed', 'pending')"),
+                rusqlite::params![progress_json, owner_id, sealed],
+            )
+        })?;
+        Ok(n == 1)
+    }
+
     /// The owner's sealed Codex sign-in.
     pub fn codex_auth(&self, user_id: i64) -> Result<Option<String>> {
         Ok(self.with(|c| c.query_row("select codex_auth from users where id = ?", [user_id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())

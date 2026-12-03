@@ -3,7 +3,7 @@
 
 pub mod agent_auth;
 pub mod codex;
-mod codex_refresh;
+pub mod codex_refresh;
 pub mod config;
 pub mod db;
 pub mod jobs;
@@ -28,6 +28,7 @@ pub struct Ctx {
     pub ui: ui::Ui,
     pub cfg: config::Config,
     pub locks: Locks,
+    pub refresh_backoff: codex::RefreshBackoff,
 }
 
 impl Ctx {

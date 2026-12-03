@@ -72,6 +72,9 @@ async fn run() -> i32 {
         shutdown.cancelled().await;
         return 0;
     }
+    if cfg.codex_api.is_none() && !gespann_orchestrator::codex_refresh::client_available(&cfg) {
+        log("warn", "the Codex CLI (`codex`) is not on PATH: ChatGPT sign-ins cannot be renewed, so Codex steps fail once a sign-in is 7 days old. Install @openai/codex on the orchestrator.");
+    }
     if !pool.serves(sandbox::Platform::Macos) {
         log("info", "no SANDBOX_PROVIDER_MACOS: jobs of macOS projects stay queued");
     }
@@ -79,7 +82,7 @@ async fn run() -> i32 {
         log("warn", "no default Linux sandbox provider: jobs from owners without an eligible Linux provider stay queued");
     }
     let ui = Ui::new(&cfg.ui_url, &cfg.session_secret);
-    let ctx = Arc::new(Ctx { db, pool, ui, cfg, locks: Locks::default() });
+    let ctx = Arc::new(Ctx { db, pool, ui, cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     log("info", &format!("orchestrator {instance} started"));
     match worker::run_with_readiness(ctx, instance, shutdown, ready).await {
         Ok(()) => 0,

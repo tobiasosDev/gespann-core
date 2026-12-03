@@ -23,7 +23,7 @@ const SECRET: &str = "a-session-secret-of-at-least-32-characters";
 fn ctx(sb: Arc<Fake>, ui: &str, max_parallel: Option<u32>) -> Arc<Ctx> {
     let cfg = Config { session_secret: SECRET.into(), max_parallel, ..Default::default() };
     let pool = Pool::single(sb, worker::Parallel { jobs: max_parallel.unwrap_or(0), why: "test".into() });
-    Arc::new(Ctx { db: Db::memory().unwrap(), pool, ui: Ui::new(ui, SECRET), cfg, locks: Locks::default() })
+    Arc::new(Ctx { db: Db::memory().unwrap(), pool, ui: Ui::new(ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() })
 }
 
 fn user(db: &Db) -> (i64, i64) {
@@ -423,11 +423,19 @@ async fn a_fork_run_gets_an_access_only_codex_sign_in_and_its_sandbox_file_is_ne
 
 /// Fixture for Codex's two app-server account messages. The real CLI is used by the Docker test below.
 fn fixture_cli(access: &str) -> tempfile::TempDir {
+    fixture_cli_mode(access, "ok")
+}
+
+/// The fixture CLI answering `mode`: "ok" renews, "revoked" answers that no account is signed in (as
+/// Codex 0.172.0 does when OpenAI rejects the refresh token), "down" answers with an error (OpenAI
+/// unreachable). Each renewal appends the refresh token it was given to `presented` in its folder.
+fn fixture_cli_mode(access: &str, mode: &str) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("codex");
     let script = r#"#!/usr/bin/env python3
-import json, os, sys, datetime
+import json, os, sys, datetime, time
+LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "presented")
 for line in sys.stdin:
     request = json.loads(line)
     if request["method"] == "initialize":
@@ -436,15 +444,28 @@ for line in sys.stdin:
         assert request["params"]["refreshToken"]
         path = os.path.join(os.environ["CODEX_HOME"], "auth.json")
         with open(path) as f: auth = json.load(f)
+        with open(LOG, "a") as f: f.write(auth["tokens"]["refresh_token"] + "\n")
+        time.sleep(0.3)
+        if "MODE_FIXTURE" == "revoked":
+            print('{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}', flush=True)
+            continue
+        if "MODE_FIXTURE" == "down":
+            print('{"id":2,"error":{"code":-32603,"message":"token endpoint answered 503"}}', flush=True)
+            continue
         assert auth["tokens"]["refresh_token"] == "r0"
         auth["tokens"].update(access_token="ACCESS_FIXTURE", refresh_token="rotated")
         auth["last_refresh"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with open(path,"w") as f: json.dump(auth,f)
         print('{"id":2,"result":{}}', flush=True)
 "#;
-    std::fs::write(&path, script.replace("ACCESS_FIXTURE", access)).unwrap();
+    std::fs::write(&path, script.replace("ACCESS_FIXTURE", access).replace("MODE_FIXTURE", mode)).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     dir
+}
+
+/// The refresh tokens the fixture CLI in `cli` was given, in order.
+fn presented(cli: &tempfile::TempDir) -> Vec<String> {
+    std::fs::read_to_string(cli.path().join("presented")).unwrap_or_default().lines().map(str::to_string).collect()
 }
 
 #[tokio::test]
@@ -512,7 +533,7 @@ async fn nothing_outside_the_allowlist_of_a_sign_in_reaches_a_fork_sandbox() {
     let at = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339();
     let ms = now.timestamp_millis();
     let grok = serde_json::json!({
-        "https://auth.x.ai::c": { "key": "access-1", "create_time": at(ms), "expires_at": at(ms + 5 * 3_600_000 + 60_000), "refresh_token": "r-grok-secret", "email": "t@example.com", "user_id": "u-1", "oidc_client_id": "c", "x_extra": "secret-3" },
+        "https://auth.x.ai::c": { "key": "access-1", "auth_mode": "oidc", "create_time": at(ms), "expires_at": at(ms + 5 * 3_600_000 + 60_000), "refresh_token": "r-grok-secret", "email": "t@example.com", "user_id": "u-1", "oidc_client_id": "c", "x_extra": "secret-3", "team_id": "secret-5" },
         "https://auth.x.ai::other": { "key": "access-other-secret", "refresh_token": "r-other-secret", "user_id": "u-2" },
         "settings": { "token": "secret-4" }
     })
@@ -522,8 +543,8 @@ async fn nothing_outside_the_allowlist_of_a_sign_in_reaches_a_fork_sandbox() {
     assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["https://auth.x.ai::c"]);
     let mut fields: Vec<&String> = v["https://auth.x.ai::c"].as_object().unwrap().keys().collect();
     fields.sort();
-    assert_eq!(fields, ["create_time", "expires_at", "key"]);
-    for secret in ["r-grok-secret", "access-other-secret", "r-other-secret", "secret-3", "secret-4"] {
+    assert_eq!(fields, ["auth_mode", "create_time", "email", "expires_at", "key", "oidc_client_id", "user_id"], "the access token and what Grok CLI 1.0.100 needs to read the file");
+    for secret in ["r-grok-secret", "access-other-secret", "r-other-secret", "secret-3", "secret-4", "secret-5"] {
         assert!(!copy.contains(secret), "{secret} reached the sandbox: {copy}");
     }
 }
@@ -682,7 +703,7 @@ async fn with_codex_on_the_own_endpoint_needs_no_sign_in_and_keeps_the_key_off_c
     let api = CodexApi { base_url: "http://llm.local/v1".into(), key: Some("sk-local-1".into()), model: None };
     let cfg = Config { session_secret: SECRET.into(), codex_api: Some(api), ..Default::default() };
     let pool = Pool::single(sb.clone(), worker::Parallel { jobs: 0, why: "test".into() });
-    let c = Arc::new(Ctx { db: Db::memory().unwrap(), pool, ui: Ui::new("http://127.0.0.1:1", SECRET), cfg, locks: Locks::default() });
+    let c = Arc::new(Ctx { db: Db::memory().unwrap(), pool, ui: Ui::new("http://127.0.0.1:1", SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     let (u, _) = user(&c.db);
     let env = "/home/user/gespann/env.sh";
     sb.set_file(env, "export FROM_PROVIDER=1\n");
@@ -804,6 +825,7 @@ async fn docker_agent_step_gets_only_the_access_login() -> anyhow::Result<()> {
         ui: Ui::new("http://127.0.0.1:1", SECRET),
         cfg,
         locks: Default::default(),
+        refresh_backoff: Default::default(),
     };
     let (u, _) = user(&c.db);
     let id = sb
@@ -859,4 +881,222 @@ async fn docker_agent_step_gets_only_the_access_login() -> anyhow::Result<()> {
     .await;
     sb.remove(&id).await?;
     result
+}
+
+/// A Codex sign-in that is due (last renewed 7.5 days ago) and whose access token runs out in `exp_in`.
+fn due_codex(exp_in: chrono::Duration) -> String {
+    let now = chrono::Utc::now();
+    codex_auth(now - chrono::Duration::hours(180), now + exp_in, "r0")
+}
+
+fn with_cli(mut c: Arc<Ctx>, cli: &str) -> Arc<Ctx> {
+    Arc::get_mut(&mut c).unwrap().cfg.codex_binary = Some(cli.to_string());
+    c
+}
+
+const TESTER_MS: i64 = 25 * 60_000;
+
+/// A Codex step of the tester's length; Ok(the access token it got) or the step's error.
+async fn codex_step(c: &Ctx, job: i64, u: i64) -> anyhow::Result<String> {
+    let sb = Arc::new(Fake::default());
+    with_codex_for(c, &Journal::new(c.db.clone(), job), "a1.tester", u, sb.as_ref(), "box", TESTER_MS, "", || async {
+        let inside: serde_json::Value = serde_json::from_str(&sb.file("/home/user/.codex/auth.json").unwrap()).unwrap();
+        assert_eq!(inside["tokens"]["refresh_token"], "", "never a refresh token in the sandbox");
+        Ok(inside["tokens"]["access_token"].as_str().unwrap().to_string())
+    })
+    .await
+}
+
+fn access_of(auth: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(auth).unwrap()["tokens"]["access_token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn two_jobs_of_one_owner_renewing_at_once_present_the_refresh_token_once_and_keep_the_rotated_one() {
+    let c = ctx(Arc::new(Fake::default()), "http://127.0.0.1:1", None);
+    let (u, _) = user(&c.db);
+    c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &due_codex(chrono::Duration::days(3)))))]).unwrap();
+    let access = jwt_exp(chrono::Utc::now() + chrono::Duration::days(10));
+    let cli = fixture_cli(&access);
+    let c = with_cli(c, &cli.path().join("codex").to_string_lossy());
+    let (a, b) = tokio::join!(codex_step(&c, 1, u), codex_step(&c, 2, u));
+    assert_eq!((a.unwrap(), b.unwrap()), (access.clone(), access.clone()), "both jobs run on the renewed access token");
+    assert_eq!(presented(&cli), ["r0"], "the refresh token went to OpenAI once: the second job used the first one's renewal");
+    let stored = open(SECRET, &c.db.codex_auth(u).unwrap().unwrap()).unwrap();
+    assert!(stored.contains("rotated") && !stored.contains("\"r0\""), "the rotated refresh token is stored, not the used one");
+    assert_eq!(c.db.codex_state(u).unwrap().as_deref(), Some("connected"), "nobody is signed out");
+}
+
+#[tokio::test]
+async fn openai_not_answering_lets_a_still_valid_codex_sign_in_run_and_backs_off() {
+    let c = ctx(Arc::new(Fake::default()), "http://127.0.0.1:1", None);
+    let (u, _) = user(&c.db);
+    let stored = due_codex(chrono::Duration::days(3));
+    c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &stored)))]).unwrap();
+    let cli = fixture_cli_mode("unused", "down");
+    let c = with_cli(c, &cli.path().join("codex").to_string_lossy());
+    assert_eq!(codex_step(&c, 1, u).await.unwrap(), access_of(&stored), "the access token lasts days more: the step runs on it");
+    assert_eq!(codex_step(&c, 2, u).await.unwrap(), access_of(&stored));
+    assert_eq!(presented(&cli), ["r0"], "the next job does not ask OpenAI again within the back-off");
+    assert_eq!(open(SECRET, &c.db.codex_auth(u).unwrap().unwrap()).unwrap(), stored);
+    assert_eq!(c.db.codex_state(u).unwrap().as_deref(), Some("connected"), "an outage does not sign anyone out");
+
+    // The stored access token runs out within the step: the step cannot start, and says why.
+    let short = due_codex(chrono::Duration::hours(1));
+    c.db.set_codex(u, &[("codex_auth", text(seal(SECRET, &short)))]).unwrap();
+    let e = codex_step(&c, 3, u).await.unwrap_err().to_string();
+    assert!(e.starts_with("Could not test: the Codex sign-in had to be renewed for this step, and OpenAI did not renew it (Codex reported an error while renewing). Retry the run later."), "{e}");
+    assert!(!e.contains("Reconnect") && !e.contains("Settings"), "reconnecting does not help with an outage: {e}");
+    assert_eq!(c.db.codex_state(u).unwrap().as_deref(), Some("connected"));
+}
+
+#[tokio::test]
+async fn a_codex_sign_in_openai_rejects_asks_to_reconnect_once() {
+    let c = ctx(Arc::new(Fake::default()), "http://127.0.0.1:1", None);
+    let (u, _) = user(&c.db);
+    let stored = due_codex(chrono::Duration::days(3));
+    c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &stored)))]).unwrap();
+    let cli = fixture_cli_mode("unused", "revoked");
+    let c = with_cli(c, &cli.path().join("codex").to_string_lossy());
+    let e = codex_step(&c, 1, u).await.unwrap_err().to_string();
+    assert_eq!(e, gespann_orchestrator::codex::CODEX_REVOKED);
+    assert_eq!(c.db.codex_state(u).unwrap().as_deref(), Some("failed"), "Settings shows the sign-in as failed");
+    let lines: String = c.db.with(|c| c.query_row("select codex_login from users where id = ?", [u], |r| r.get(0))).unwrap();
+    assert!(lines.contains("OpenAI no longer accepts this sign-in"), "{lines}");
+    assert_eq!(codex_step(&c, 2, u).await.unwrap_err().to_string(), gespann_orchestrator::codex::CODEX_REVOKED);
+    assert_eq!(presented(&cli), ["r0"], "a rejected sign-in is not sent to OpenAI again");
+    // A new sign-in is used at once.
+    let fresh = codex_auth(chrono::Utc::now(), chrono::Utc::now() + chrono::Duration::days(9), "r-new");
+    c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &fresh)))]).unwrap();
+    assert_eq!(codex_step(&c, 3, u).await.unwrap(), access_of(&fresh));
+}
+
+#[tokio::test]
+async fn without_the_codex_cli_on_the_orchestrator_the_operator_is_told_and_valid_sign_ins_still_run() {
+    let c = ctx(Arc::new(Fake::default()), "http://127.0.0.1:1", None);
+    let (u, _) = user(&c.db);
+    let c = with_cli(c, "/nonexistent/gespann-test/codex");
+    assert!(!gespann_orchestrator::codex_refresh::client_available(&c.cfg));
+    let stored = due_codex(chrono::Duration::days(3));
+    c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &stored)))]).unwrap();
+    assert_eq!(codex_step(&c, 1, u).await.unwrap(), access_of(&stored));
+    c.db.set_codex(u, &[("codex_auth", text(seal(SECRET, &due_codex(chrono::Duration::hours(1)))))]).unwrap();
+    let e = codex_step(&c, 2, u).await.unwrap_err().to_string();
+    assert!(e.starts_with("Could not test: this gespann instance cannot renew Codex sign-ins: the Codex CLI (/nonexistent/gespann-test/codex) cannot be started on the orchestrator"), "{e}");
+    assert!(e.contains("Its operator has to install the Codex CLI on the orchestrator") && !e.contains("Reconnect"), "{e}");
+    assert_eq!(c.db.codex_state(u).unwrap().as_deref(), Some("connected"));
+}
+
+#[tokio::test]
+async fn a_renewal_lease_left_by_a_crashed_worker_is_reclaimed() {
+    let db = Db::memory().unwrap();
+    let (u, _) = user(&db);
+    db.with(|c| c.execute("insert into login_renewals values (?1, 'codex', 'crashed-worker', unixepoch() - 1)", [u])).unwrap();
+    let start = std::time::Instant::now();
+    let lease = db.renewal_lease(u, "codex").await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1), "an expired lease is taken over at once");
+    // A live lease is not: the other job waits for it.
+    let waiting = tokio::time::timeout(Duration::from_millis(500), db.renewal_lease(u, "codex")).await;
+    assert!(waiting.is_err(), "a live lease is respected");
+    drop(lease);
+    tokio::time::timeout(Duration::from_secs(1), db.renewal_lease(u, "codex")).await.unwrap().unwrap();
+}
+
+/// A fake xAI token endpoint answering `status` with `body` after 300 ms; the refresh tokens it was sent.
+async fn xai(status: &'static str, body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/token", l.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let seen = seen2.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !String::from_utf8_lossy(&buf).contains("client_id=") {
+                    let n = s.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let request = String::from_utf8_lossy(&buf).into_owned();
+                let token = request.split("&refresh_token=").nth(1).and_then(|t| t.split('&').next()).unwrap_or("").to_string();
+                seen.lock().unwrap().push(token);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = s.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            });
+        }
+    });
+    (url, seen)
+}
+
+/// A Grok sign-in whose access token runs out in `exp_in`, with refresh token `r-<key>`.
+fn grok_login(key: &str, exp_in: chrono::Duration) -> String {
+    let now = chrono::Utc::now();
+    serde_json::json!({ "https://auth.x.ai::c": { "key": key, "auth_mode": "oidc", "create_time": (now - chrono::Duration::hours(1)).to_rfc3339(), "expires_at": (now + exp_in).to_rfc3339(), "refresh_token": format!("r-{key}"), "email": "t@example.com", "user_id": "u-1", "oidc_issuer": "https://auth.x.ai", "oidc_client_id": "c" } }).to_string()
+}
+
+async fn grok_ctx(status: &'static str, body: &'static str, stored: &str) -> (Arc<Ctx>, i64, Arc<Mutex<Vec<String>>>) {
+    let mut c = ctx(Arc::new(Fake::default()), "http://127.0.0.1:1", None);
+    let (url, seen) = xai(status, body).await;
+    Arc::get_mut(&mut c).unwrap().cfg.xai_token_url = url;
+    let (u, _) = user(&c.db);
+    c.db.set_codex(u, &[("agent", text("grok")), ("grok_login_state", text("connected")), ("grok_auth", text(seal(SECRET, stored)))]).unwrap();
+    (c, u, seen)
+}
+
+/// A Grok step of the tester's length; Ok(the access token it got) or the step's error.
+async fn grok_step(c: &Ctx, job: i64, u: i64) -> anyhow::Result<String> {
+    let sb = Arc::new(Fake::default());
+    let a = Agent { provider: Provider::Grok, model: None, context: None, auth: true };
+    gespann_orchestrator::codex::with_agent_for(c, &Journal::new(c.db.clone(), job), "a1.tester", u, sb.as_ref(), "box", &a, TESTER_MS, "", || async {
+        let inside: serde_json::Value = serde_json::from_str(&sb.file("/home/user/.grok/auth.json").unwrap()).unwrap();
+        let e = &inside["https://auth.x.ai::c"];
+        assert!(e.get("refresh_token").is_none(), "never a refresh token in the sandbox: {inside}");
+        for f in ["auth_mode", "user_id", "email", "oidc_issuer", "oidc_client_id"] {
+            assert!(e.get(f).is_some(), "Grok CLI 1.0.100 does not read the file without {f}");
+        }
+        Ok(e["key"].as_str().unwrap().to_string())
+    })
+    .await
+}
+
+fn grok_state(c: &Ctx, u: i64) -> Option<String> {
+    c.db.with(|c| c.query_row("select grok_login_state from users where id = ?", [u], |r| r.get(0))).unwrap()
+}
+
+#[tokio::test]
+async fn two_grok_jobs_renewing_at_once_present_the_refresh_token_once() {
+    let (c, u, seen) = grok_ctx("200 OK", r#"{"access_token":"a-new","refresh_token":"r-rotated","expires_in":21600}"#, &grok_login("a1", chrono::Duration::hours(3))).await;
+    let (a, b) = tokio::join!(grok_step(&c, 1, u), grok_step(&c, 2, u));
+    assert_eq!((a.unwrap(), b.unwrap()), ("a-new".to_string(), "a-new".to_string()));
+    assert_eq!(*seen.lock().unwrap(), ["r-a1"], "xAI got the refresh token once");
+    let stored = open(SECRET, &c.db.grok_auth(u).unwrap().unwrap()).unwrap();
+    assert!(stored.contains("r-rotated"), "the rotated refresh token is stored");
+}
+
+#[tokio::test]
+async fn xai_not_answering_lets_a_still_valid_grok_sign_in_run_and_backs_off() {
+    let stored = grok_login("a1", chrono::Duration::hours(3));
+    let (c, u, seen) = grok_ctx("503 Service Unavailable", "{}", &stored).await;
+    assert_eq!(grok_step(&c, 1, u).await.unwrap(), "a1", "3 hours left cover a 25-minute step with margin");
+    assert_eq!(grok_step(&c, 2, u).await.unwrap(), "a1");
+    assert_eq!(seen.lock().unwrap().len(), 1, "the next job does not ask xAI again within the back-off");
+    assert_eq!(open(SECRET, &c.db.grok_auth(u).unwrap().unwrap()).unwrap(), stored);
+    // Too short for the step: it does not start, and says why.
+    c.db.set_codex(u, &[("grok_auth", text(seal(SECRET, &grok_login("a2", chrono::Duration::hours(1)))))]).unwrap();
+    let e = grok_step(&c, 3, u).await.unwrap_err().to_string();
+    assert_eq!(e, "Could not test: the Grok sign-in had to be renewed for this step, and xAI did not renew it (xAI answered 503 Service Unavailable). Retry the run later.");
+    assert_eq!(grok_state(&c, u).as_deref(), Some("connected"));
+}
+
+#[tokio::test]
+async fn a_grok_sign_in_xai_rejects_asks_to_sign_in_again_once() {
+    let (c, u, seen) = grok_ctx("400 Bad Request", r#"{"error":"invalid_grant"}"#, &grok_login("a1", chrono::Duration::hours(1))).await;
+    assert_eq!(grok_step(&c, 1, u).await.unwrap_err().to_string(), gespann_orchestrator::agent_auth::GROK_REVOKED);
+    assert_eq!(grok_state(&c, u).as_deref(), Some("failed"), "Settings shows the sign-in as failed");
+    assert_eq!(grok_step(&c, 2, u).await.unwrap_err().to_string(), gespann_orchestrator::agent_auth::GROK_REVOKED);
+    assert_eq!(seen.lock().unwrap().len(), 1, "a rejected sign-in is not sent to xAI again");
 }

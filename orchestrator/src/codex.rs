@@ -11,8 +11,9 @@
 //! user while Codex runs (its process environment), which is why a PR from a fork is tested only when
 //! its author has access to the repository or a maintainer approved its head (docs/access.md).
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -27,6 +28,7 @@ use sha2::{Digest, Sha256};
 
 use rusqlite::types::Value;
 
+use crate::codex_refresh::RenewError;
 use crate::config::{CodexApi, CODEX_KEY_VAR};
 use crate::db::text;
 use crate::journal::Journal;
@@ -336,37 +338,148 @@ pub async fn sweep_doomed(ctx: &Ctx) {
     }
 }
 
-/// Return the access-only sign-in for a new step, refreshing once per owner if needed.
+/// How long the orchestrator stops trying to renew an owner's login after a renewal failed for a
+/// reason that may pass (the vendor did not answer, the client is missing), while the stored login
+/// still covers the steps that come: they run on it instead of waiting for the vendor again.
+pub const RENEWAL_BACKOFF_MS: i64 = 60 * 60_000;
+
+/// A failed renewal, remembered per owner, provider and login version (`last_refresh` for Codex,
+/// `create_time` for Grok): a renewed or new login is tried at once.
+#[derive(Default)]
+pub struct RefreshBackoff {
+    map: Mutex<HashMap<BackoffKey, BackoffEntry>>,
+}
+
+/// (owner_id, provider)
+type BackoffKey = (i64, &'static str);
+/// (version, retry_after_ms, revoked)
+type BackoffEntry = (i64, i64, bool);
+
+/// What the back-off remembers about a login version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backoff {
+    /// The vendor no longer accepts it: only a new sign-in helps.
+    Revoked,
+    /// Renewing it failed less than `RENEWAL_BACKOFF_MS` ago for a reason that may pass.
+    Failed,
+}
+
+impl RefreshBackoff {
+    pub fn get(&self, owner_id: i64, provider: &'static str, version: i64, now_ms: i64) -> Option<Backoff> {
+        let map = self.map.lock().expect("refresh backoff");
+        match map.get(&(owner_id, provider)) {
+            Some(&(v, _, true)) if v == version => Some(Backoff::Revoked),
+            Some(&(v, until, false)) if v == version && now_ms < until => Some(Backoff::Failed),
+            _ => None,
+        }
+    }
+
+    pub fn record(&self, owner_id: i64, provider: &'static str, version: i64, revoked: bool, now_ms: i64) {
+        self.map.lock().expect("refresh backoff").insert((owner_id, provider), (version, now_ms + RENEWAL_BACKOFF_MS, revoked));
+    }
+
+    pub fn clear(&self, owner_id: i64, provider: &'static str) {
+        self.map.lock().expect("refresh backoff").remove(&(owner_id, provider));
+    }
+}
+
+/// Codex renews a sign-in itself 8 days after its `last_refresh`; an access-only copy cannot, so it
+/// must not reach that age during a step.
+pub const CODEX_RENEWS_AFTER_MS: i64 = 8 * 86_400_000;
+
+/// The stored sign-in, as it is, can serve a step of up to `step_ms` that starts now: its access
+/// token outlasts the step by `ACCESS_MARGIN_MS`, and Codex does not try to renew it before then.
+pub fn step_covered(auth: &str, now_ms: i64, step_ms: i64) -> bool {
+    let need = step_ms.saturating_add(ACCESS_MARGIN_MS);
+    access_expires_at(auth).is_some_and(|exp| exp.saturating_sub(now_ms) >= need) && refreshed_at(auth).saturating_add(CODEX_RENEWS_AFTER_MS).saturating_sub(now_ms) >= need
+}
+
+/// The job message when OpenAI rejects the stored Codex sign-in.
+pub const CODEX_REVOKED: &str = "Could not test: OpenAI no longer accepts the Codex sign-in (it expired or was revoked). Reconnect Codex in Settings.";
+
+/// The job message when a Codex sign-in cannot be renewed for `e`, and the stored one does not last the step.
+fn codex_renew_failed(e: &RenewError, step_ms: i64) -> anyhow::Error {
+    match e {
+        RenewError::Revoked => anyhow!(CODEX_REVOKED),
+        RenewError::Unavailable(why) => anyhow!("Could not test: the Codex sign-in had to be renewed for this step, and OpenAI did not renew it ({why}). Retry the run later."),
+        RenewError::NoClient(why) => anyhow!(
+            "Could not test: this gespann instance cannot renew Codex sign-ins: {why}. Its operator has to install the Codex CLI on the orchestrator (docs/self-host.md). The stored sign-in does not last this step ({} hours with margin).",
+            step_ms.saturating_add(ACCESS_MARGIN_MS) / 3_600_000
+        ),
+    }
+}
+
+/// Return the access-only sign-in for a new step. A sign-in that is due is renewed first, once per
+/// owner at a time; when that fails, a stored sign-in that still covers the step is used.
 async fn step_sign_in(ctx: &Ctx, owner_id: i64, step_ms: i64) -> Result<String> {
+    const CODEX: &str = "codex";
     let current = || -> Result<(String, String)> {
         let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;
         let auth = open(&ctx.cfg.session_secret, &sealed)?;
         Ok((sealed, auth))
     };
     let ready = |auth: &str| step_ready(auth, now_ms(), step_ms);
+    let covered = |auth: &str| step_covered(auth, now_ms(), step_ms);
+    let backed_off = |auth: &str| -> Option<Result<String>> {
+        match ctx.refresh_backoff.get(owner_id, CODEX, refreshed_at(auth), now_ms())? {
+            Backoff::Revoked => Some(Err(anyhow!(CODEX_REVOKED))),
+            Backoff::Failed => covered(auth).then(|| access_only(auth)),
+        }
+    };
     let (_, initial) = current()?;
     if ready(&initial) {
         return access_only(&initial);
     }
-    let _guard = ctx.db.renewal_lease(owner_id, "codex").await?;
+    if let Some(r) = backed_off(&initial) {
+        return r;
+    }
+    let lease = ctx.db.renewal_lease(owner_id, CODEX).await;
     let (sealed, before) = current()?;
     if ready(&before) {
         return access_only(&before);
     }
-    let refreshed: Result<String> = async {
-        let after = crate::codex_refresh::renew(&ctx.cfg, &before).await?;
-        // A disconnect or a different sign-in while Codex was refreshing takes precedence.
-        let latest = if ctx.db.update_user_if(owner_id, &[("codex_auth", text(seal(&ctx.cfg.session_secret, &after)))], "codex_auth", Some(&sealed))? {
-            after
-        } else {
-            current()?.1
-        };
-        if !ready(&latest) {
-            bail!("its access token does not last this step ({} hours with margin), or its expiry cannot be read", step_ms.saturating_add(ACCESS_MARGIN_MS) / 3_600_000);
+    let _guard = match lease {
+        Ok(guard) => guard,
+        // Another job is still renewing: the stored sign-in serves this step when it can.
+        Err(_) if covered(&before) => return access_only(&before),
+        Err(e) => return Err(e),
+    };
+    if let Some(r) = backed_off(&before) {
+        return r;
+    }
+    match crate::codex_refresh::renew(&ctx.cfg, &before).await {
+        Ok(after) => {
+            ctx.refresh_backoff.clear(owner_id, CODEX);
+            // A disconnect or a different sign-in while Codex was renewing takes precedence.
+            let latest = if ctx.db.update_user_if(owner_id, &[("codex_auth", text(seal(&ctx.cfg.session_secret, &after)))], "codex_auth", Some(&sealed))? {
+                after
+            } else {
+                current()?.1
+            };
+            if !covered(&latest) {
+                bail!("Could not test: the Codex sign-in's access token does not last this step ({} hours with margin), or its expiry cannot be read. Shorten the step's timeout or choose another agent in Settings.", step_ms.saturating_add(ACCESS_MARGIN_MS) / 3_600_000);
+            }
+            access_only(&latest)
         }
-        access_only(&latest)
-    }.await;
-    refreshed.map_err(|e| anyhow!("Could not test: the Codex sign-in could not be refreshed outside the project sandbox: {e:#}. Retry or reconnect Codex in Settings."))
+        Err(e) => {
+            // A worker of another version may have renewed it meanwhile.
+            let (_, latest) = current()?;
+            if latest != before && covered(&latest) {
+                return access_only(&latest);
+            }
+            let revoked = matches!(e, RenewError::Revoked);
+            ctx.refresh_backoff.record(owner_id, CODEX, refreshed_at(&before), revoked, now_ms());
+            if revoked {
+                ctx.db.login_rejected(owner_id, Provider::Codex, &sealed, "OpenAI no longer accepts this sign-in (it expired or was revoked). Connect your ChatGPT plan again.")?;
+                bail!(CODEX_REVOKED);
+            }
+            crate::log("warn", &format!("could not renew the Codex sign-in of user {owner_id}: {e}"));
+            if covered(&before) {
+                return access_only(&before);
+            }
+            Err(codex_renew_failed(&e, step_ms))
+        }
+    }
 }
 
 /// A shared endpoint key is reserved for runs on branches of the repository.

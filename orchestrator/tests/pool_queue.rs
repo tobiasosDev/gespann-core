@@ -82,7 +82,7 @@ async fn each_provider_runs_its_own_number_and_a_full_one_holds_up_no_one_else()
     let (ci, service) = (Arc::new(Fake::default()), Arc::new(Fake::default()));
     let pool = Pool::new(vec![provider(ci, 1, &["tobi"], false), provider(service, 3, &[], true)]);
     let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default() });
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(ctx.clone(), "me".into(), stop.clone()));
 
@@ -108,7 +108,7 @@ async fn without_a_default_provider_only_named_users_get_sandboxes() {
     user_with_setups(&db, 2, "acme", 2);
     let pool = Pool::new(vec![provider(Arc::new(Fake::default()), 5, &["tobi"], false)]);
     let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default() });
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(ctx.clone(), "me".into(), stop.clone()));
 
@@ -127,7 +127,7 @@ async fn a_long_queue_for_a_full_provider_hides_no_job_of_another() {
     user_with_setups(&db, 2, "acme", 1);
     let pool = Pool::new(vec![provider(Arc::new(Fake::default()), 1, &["tobi"], false), provider(Arc::new(Fake::default()), 3, &[], true)]);
     let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default() });
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(ctx.clone(), "me".into(), stop.clone()));
 
@@ -152,7 +152,7 @@ async fn a_second_worker_cannot_take_over_while_the_first_still_holds_the_queue(
 
     let pool = Pool::single(Arc::new(Fake::default()), worker::Parallel { jobs: 1, why: "test".into() });
     let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default() });
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(ctx, "replacement".into(), stop.clone()));
 
@@ -180,7 +180,7 @@ async fn recovering_jobs_obey_the_provider_cap() {
     db.release_leases("old").unwrap();
     let pool = Pool::single(Arc::new(Fake::default()), worker::Parallel { jobs: 1, why: "test".into() });
     let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default() });
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(ctx, "me".into(), stop.clone()));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -204,7 +204,7 @@ async fn a_recent_orphan_reserves_only_one_provider_slot() {
     db.claim_job(1, "old").unwrap();
     let pool = Pool::single(Arc::new(Fake::default()), worker::Parallel { jobs: 3, why: "test".into() });
     let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default() });
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(ctx, "replacement".into(), stop.clone()));
 
@@ -230,7 +230,7 @@ async fn macos_projects_go_to_the_macos_provider_and_wait_without_one() {
     let mac = Provider { platform: Platform::Macos, ..provider(Arc::new(Fake::default()), 1, &[], true) };
     let pool = Pool::new(vec![provider(Arc::new(Fake::default()), 5, &[], true), mac]);
     let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default() });
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(ctx.clone(), "me".into(), stop.clone()));
 
@@ -249,7 +249,7 @@ async fn macos_projects_go_to_the_macos_provider_and_wait_without_one() {
     db.with(|c| c.execute("update projects set platform = 'macos' where id > 2", [])).unwrap();
     let pool = Pool::new(vec![provider(Arc::new(Fake::default()), 5, &[], true)]);
     let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default() });
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(ctx.clone(), "me".into(), stop.clone()));
     settle(&db, &[(1, 2)]).await;
@@ -307,7 +307,7 @@ async fn an_offline_provider_does_not_hold_the_healthy_queue_and_can_recover() {
     user_with_setups(&db, 1, "owner", 2);
     db.with(|c| c.execute("update projects set platform = 'macos' where id = 2", [])).unwrap();
     let ui = silent_ui().await;
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default() });
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(ctx, "me".into(), stop.clone()));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -477,7 +477,7 @@ async fn a_reassigned_login_does_not_inherit_a_shared_sandbox() {
     let db = Db::memory().unwrap();
     user_with_setups(&db, 1, "alice", 1);
     let pool = Pool::from_config(&cfg);
-    let ctx = Ctx { db, pool, ui: Ui::new("http://127.0.0.1", SECRET), cfg, locks: Locks::default() };
+    let ctx = Ctx { db, pool, ui: Ui::new("http://127.0.0.1", SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() };
     assert!(ctx.pool.index_for_owner(&ctx.cfg, &ctx.db, 1, Platform::Linux).unwrap().is_some());
     ctx.db.with(|c| c.execute("update users set login = 'renamed' where id = 1", [])).unwrap();
     user_with_setups(&ctx.db, 2, "alice", 0);

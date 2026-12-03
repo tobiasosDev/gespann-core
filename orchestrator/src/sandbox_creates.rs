@@ -237,6 +237,7 @@ mod tests {
             cfg: Config::default(),
             ui: Ui::new(&url, "fixture-secret"),
             locks: Default::default(),
+            refresh_backoff: Default::default(),
         };
         let scope = ctx.sandbox_scope_of(sb.as_ref()).unwrap();
         // The previous worker reserved a key but stopped before saving the remote's receipt.
@@ -291,6 +292,7 @@ mod tests {
             cfg: Config::default(),
             ui: Ui::new("http://127.0.0.1:1", "fixture-secret"),
             locks: Default::default(),
+            refresh_backoff: Default::default(),
         }
     }
 
