@@ -419,11 +419,29 @@ pub async fn sweep_doomed(ctx: &Ctx) {
 /// deleted; it is listed until the delete worked (`sweep_doomed`). An error means the fork run must not
 /// start Codex.
 pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, step_ms: i64) -> Result<()> {
+    refresh_in_own_sandbox(ctx, owner_id, sb, |auth| fork_ready(auth, now_ms(), step_ms), &format!("its access token does not last this step ({} hours with margin), or its expiry cannot be read", (step_ms + FORK_MARGIN_MS) / 3_600_000))
+        .await
+        .map_err(|e: anyhow::Error| anyhow!("the Codex sign-in is due for a refresh, which gespann does outside a fork PR's sandbox, and that failed: {e:#}. Run the test again, or sign in to Codex again in Settings."))
+}
+
+/// Before a branch run's Codex step, while the owner's sign-in is due (`refresh_due`): refreshes it the way
+/// a fork run does (`refresh_before_fork`), in a sandbox of its own, in about a minute. Otherwise the first
+/// Codex step of the owner held the refresh for as long as it ran, often without Codex refreshing (it does
+/// at 8 days, gespann counts a sign-in due 3 hours before), and every other run of the owner waited for
+/// that step to end: a tester waited 8 minutes for another run's repair. An error leaves the old way.
+pub async fn refresh_ahead(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes) -> Result<()> {
+    refresh_in_own_sandbox(ctx, owner_id, sb, |auth| !refresh_due(auth, now_ms()), "it is still due after the refresh").await
+}
+
+/// Refreshes the owner's sign-in unless it is `fresh`, in a fresh sandbox that never sees PR code (like the
+/// sign-in sandbox): Codex runs one tiny prompt on a full copy marked as due, its refreshed sign-in is kept,
+/// and the sandbox is deleted; it is listed until the delete worked (`sweep_doomed`). `stale` says why a
+/// stored refresh is still not `fresh`.
+async fn refresh_in_own_sandbox(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, fresh: impl Fn(&str) -> bool, stale: &str) -> Result<()> {
     let current = || -> Result<String> {
         let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;
         open(&ctx.cfg.session_secret, &sealed)
     };
-    let fresh = |auth: &str| fork_ready(auth, now_ms(), step_ms);
     if fresh(&current()?) {
         return Ok(());
     }
@@ -453,7 +471,7 @@ pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, s
             bail!("the refreshed sign-in could not be stored");
         }
         if !fresh(&current()?) {
-            bail!("its access token does not last this step ({} hours with margin), or its expiry cannot be read", (step_ms + FORK_MARGIN_MS) / 3_600_000);
+            bail!("{stale}");
         }
         Ok(())
     };
@@ -470,7 +488,7 @@ pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, s
         }
         Err(e) => crate::log("warn", &format!("could not delete the refresh sandbox {id} yet; it is tried again: {e:#}")),
     }
-    refreshed.map_err(|e: anyhow::Error| anyhow!("the Codex sign-in is due for a refresh, which gespann does outside a fork PR's sandbox, and that failed: {e:#}. Run the test again, or sign in to Codex again in Settings."))
+    refreshed
 }
 
 /// `with_codex_for` for a step of the default length.
@@ -519,7 +537,16 @@ where
         open(&ctx.cfg.session_secret, &sealed)
     };
     let mut before = current()?;
-    // While a refresh is due, one job of the owner at a time starts Codex; the others wait until its
+    // Due: refreshed ahead in a sandbox of its own, so no step holds the refresh for as long as it runs.
+    // Never once the sign-in is written (a takeover): the refresh token is one-use, so refreshing now
+    // would leave the sandbox's copy, which is not written again, with a dead one.
+    if !j.fork && !auth_done && refresh_due(&before, now_ms()) {
+        if let Err(e) = refresh_ahead(ctx, owner_id, sb).await {
+            crate::log("warn", &format!("could not refresh the Codex sign-in of user {owner_id} ahead of the step; its Codex refreshes it: {e:#}"));
+        }
+        before = current()?;
+    }
+    // While a refresh is still due, one job of the owner at a time starts Codex; the others wait until its
     // Codex refreshed (or it ended), then start with the new sign-in. A fork run refreshed it first.
     let refreshing = Mutex::new(None);
     if !j.fork && refresh_due(&before, now_ms()) {

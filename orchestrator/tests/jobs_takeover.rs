@@ -54,6 +54,8 @@ struct State {
     first: Option<serde_json::Value>,
     /// What the second test's result is (`judged`), instead of a PASS.
     second: Option<serde_json::Value>,
+    /// The second test's finish writes no result.
+    no_second: bool,
     /// The database, to see what the job wrote while a command starts.
     db: Option<Db>,
     /// The bundle of each of the project's sandboxes when the repair agent started.
@@ -179,6 +181,9 @@ impl Sandboxes for FakeSandboxes {
         Ok(())
     }
     async fn read_file(&self, _id: &str, path: &str) -> Result<Option<String>> {
+        if path.ends_with("cdef01234567/work/result.json") && self.state(|s| s.no_second) {
+            return Ok(None);
+        }
         let given = if path.ends_with("0123456789ab/work/result.json") { self.state(|s| s.first.clone()) } else if path.ends_with("cdef01234567/work/result.json") { self.state(|s| s.second.clone()) } else { None };
         if let Some(judged) = given {
             let outcome = judged["outcome"].clone();
@@ -662,6 +667,10 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
     assert_eq!(settled["checks"][1]["result"], "fail", "the first test's failure is never dropped");
     assert_eq!(settled["checks"][1]["proof"], serde_json::json!(["first-cart.png"]));
     assert_eq!(w.sb.executed(&format!("'{SB}/gespann/runs/0123456789ab/out/cart.png' '{again}/out/first-cart.png'")), 1, "its screenshot came along");
+    // The first test's videos are never made: its copy was fixed and the PR gets the second test's.
+    assert_eq!(w.sb.started("gespann-replay"), 1, "{log}");
+    assert_eq!(w.sb.started(&format!("cd '{again}/out'")), 1, "the second test's videos");
+    assert!(log.contains("the videos wait until the copy is fixed and the second test ran"), "{log}");
     // The fixed recipe is checked on the base branch after the second test, then kept.
     let pos = |needle: &str| w.sb.state(|s| s.starts.iter().position(|(_, c)| c.contains(needle))).unwrap_or_else(|| panic!("no {needle}"));
     assert!(pos("--pr 0 --head HEAD --base HEAD") > pos(&format!("--run cdef01234567 --dir {again} --wait")), "the recipe check waits for the second test's finish");
@@ -703,11 +712,29 @@ async fn a_repository_recipe_is_used_as_the_pr_has_it_and_the_repair_leaves_it_a
     assert_eq!(w.sb.started("repair-prompt.txt"), 0, "no repair of a recipe from the repository: {log}");
     assert!(log.contains("recipe: .gespann/verify.yml of this PR"), "{log}");
     assert!(log.contains("so a PR fixes the copy there"), "{log}");
+    assert!(!log.contains("the videos wait until the copy is fixed"), "no repair follows, so the videos are made right away: {log}");
+    assert_eq!(w.sb.started("gespann-replay"), 1, "{log}");
     assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 1, "no repair saved a new version (the repair test ends at 2)");
     let (outcome, verdict) = result_of(&w);
     assert_eq!(outcome.as_deref(), Some("FAIL"));
     let results: Vec<&str> = verdict["verdict"]["checks"].as_array().unwrap().iter().map(|c| c["result"].as_str().unwrap()).collect();
     assert_eq!(results, ["pass", "fail", "blocked"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_tests_videos_are_made_after_all_when_its_result_stands() {
+    let w = repaired_world(None).await;
+    w.sb.state(|s| s.no_second = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("the second test produced no verdict; the result of the first test stands"), "{log}");
+    assert!(log.contains("the first test's result stands: its videos took"), "{log}");
+    // Both tests' videos: the second's alongside its finish, then the first's, which the PR gets.
+    assert_eq!(w.sb.started(&format!("cd '{SB}/gespann/runs/0123456789ab/out'")), 1, "{log}");
+    assert_eq!(w.sb.started("gespann-replay"), 2, "{log}");
+    let (outcome, _) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("FAIL"), "the first test's result");
 }
 
 /// The run's outcome and judged verdict as the job stored them.

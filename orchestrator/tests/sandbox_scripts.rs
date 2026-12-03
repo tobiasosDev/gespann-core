@@ -138,7 +138,7 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     let change = Cut { name: "change.mp4".into(), start: 20.0, length: 12.5 };
     let flags = [Cut { name: "change-flag-on.mp4".into(), start: 40.0, length: 5.0 }, Cut { name: "change-flag-off.mp4".into(), start: 70.0, length: 5.0 }];
     let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, x: 10, y: 20 }];
-    let script = videos_script(&o, &w, &intro, &outro, Some(&change), &flags, &sizes);
+    let script = videos_script(&o, &w, &intro, &outro, Some(&change), &flags, &sizes, true);
     let said = String::from_utf8_lossy(&sh(&script).stdout).to_string();
     for f in ["recording.mp4", "change.mp4", "change-flag-on.mp4", "change.size-phone.mp4"] {
         assert!(said.contains(&format!("branded {f}\n")), "{f}: {said}");
@@ -176,7 +176,7 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     record();
     let cut_card = format!("{}/cut.png", dir.display());
     std::fs::write(&cut_card, &std::fs::read(&intro).unwrap()[..100]).unwrap();
-    let said = String::from_utf8_lossy(&sh(&videos_script(&o, &w, &cut_card, &outro, None, &[], &sizes)).stdout).to_string();
+    let said = String::from_utf8_lossy(&sh(&videos_script(&o, &w, &cut_card, &outro, None, &[], &sizes, true)).stdout).to_string();
     assert!(said.starts_with(&format!("not branded: ffmpeg cannot read {cut_card}\ngif recording.mp4 3.25 720 ")), "{said}");
     assert_eq!(names(&o), ["change.gif", "recording.mp4", "recording.size-phone.mp4"]);
     assert!((secs(&rec) - 52.0).abs() < 0.5, "trimmed, no cards: {}", secs(&rec));
@@ -186,9 +186,70 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     std::fs::remove_dir_all(&work).unwrap();
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(&rec, b"not a video").unwrap();
-    assert!(sh(&videos_script(&o, &w, &intro, &outro, Some(&change), &[], &[])).status.success());
+    assert!(sh(&videos_script(&o, &w, &intro, &outro, Some(&change), &[], &[], true)).status.success());
     assert_eq!(std::fs::read(&rec).unwrap(), b"not a video");
-    assert!(sh(&videos_script(&format!("{o}/missing"), &w, &intro, &outro, None, &[], &[])).status.success());
+    assert!(sh(&videos_script(&format!("{o}/missing"), &w, &intro, &outro, None, &[], &[], true)).status.success());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The hosted recorder writes 30 frames a second: the videos keep at most `MAX_FPS`, cut from one decode;
+/// a test whose result stands only through its clips gets those alone (when ffmpeg is installed).
+#[test]
+fn videos_keep_ten_frames_a_second_and_clips_alone_skip_the_rest() {
+    let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
+    if !sh("command -v ffmpeg").status.success() {
+        eprintln!("ffmpeg is not installed: skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("gespann-fps-{}", std::process::id()));
+    let (out, work) = (dir.join("out"), dir.join("work"));
+    let (o, w) = (out.to_str().unwrap().to_string(), work.to_str().unwrap().to_string());
+    let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/replay");
+    let (intro, outro) = (format!("{assets}/replay-intro.png"), format!("{assets}/replay-outro.png"));
+    let rec = format!("{o}/recording.mp4");
+    let fresh = || {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=640x360:rate=30:d=20 -pix_fmt yuv420p {}", q(&rec))).status.success());
+    };
+    // Frames of the recording's part of a video: without the cards (1.6 s + 2.8 s at 25 frames) when branded.
+    let frames = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 {}", q(f))).stdout).trim().parse::<u32>().unwrap_or(0);
+    let change = Cut { name: "change.mp4".into(), start: 2.0, length: 10.0 };
+    let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, x: 10, y: 20 }];
+    fresh();
+    let said = String::from_utf8_lossy(&sh(&videos_script(&o, &w, &intro, &outro, Some(&change), &[], &sizes, true)).stdout).to_string();
+    for f in ["change.mp4", "change.size-phone.mp4", "recording.mp4"] {
+        assert!(said.contains(&format!("branded {f}\n")), "{f}: {said}");
+    }
+    let cards = 40 + 70;
+    assert_eq!(MAX_FPS, 10);
+    for (f, secs) in [("change.mp4", 10), ("change.size-phone.mp4", 10), ("recording.mp4", 20)] {
+        let n = frames(&format!("{o}/{f}")) - cards;
+        assert!(n.abs_diff(secs * MAX_FPS) <= 2, "{f}: {n} frames of the recording for {secs} s");
+    }
+    // Clips alone: no GIF, no whole recording, done once.
+    fresh();
+    let script = videos_script(&o, &w, &intro, &outro, Some(&change), &[], &sizes, false);
+    let said = String::from_utf8_lossy(&sh(&script).stdout).to_string();
+    assert_eq!(said, "branded change.mp4\nbranded change.size-phone.mp4\n");
+    let mut names: Vec<String> = std::fs::read_dir(&o).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["change.mp4", "change.size-phone.mp4"]);
+    assert!(!std::path::Path::new(&format!("{w}/recording.raw.mp4")).exists(), "nothing else is cut from the recording: it does not stay in work");
+    assert!(sh(&script).stdout.is_empty(), "made once");
+
+    // A file that cannot be moved into place: the one decode does not count, each is made on its own.
+    fresh();
+    let blocked = format!("{o}/change.size-phone.mp4");
+    // `mv x.part x` fails when x is a directory holding a directory x.part (as root too).
+    std::fs::create_dir_all(format!("{blocked}/change.size-phone.mp4.part/keep")).unwrap();
+    let said = String::from_utf8_lossy(&sh(&videos_script(&o, &w, &intro, &outro, Some(&change), &[], &sizes, false)).stdout).to_string();
+    assert!(said.starts_with("branded change.mp4\n"), "the clip of the change made again on its own: {said}");
+    assert!(said.contains("not branded change.size-phone.mp4: "), "{said}");
+    assert!(frames(&format!("{o}/change.mp4")) > 0);
+    let parts: Vec<String> = std::fs::read_dir(&o).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|f| f.ends_with(".part")).collect();
+    assert!(parts.is_empty(), "{parts:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -212,7 +273,7 @@ fn the_comment_gets_a_short_gif_of_the_change() {
     // A screen that mostly stands still, like a tester's: a page, and a box that moves now and then.
     let screen = format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i color=c=white:size=1440x900:rate=5 -f lavfi -i testsrc=size=320x200:rate=5 -filter_complex \"[0][1]overlay=x='200+100*floor(t/6)':y=300\" -t 90 -pix_fmt yuv420p {}", q(&rec));
     // Plain videos (no cards): the GIF is the subject here.
-    let videos = |change: Option<&Cut>| String::from_utf8_lossy(&sh(&videos_script(&o, &w, "/no/intro.png", "/no/outro.png", change, &[], &[])).stdout).to_string();
+    let videos = |change: Option<&Cut>| String::from_utf8_lossy(&sh(&videos_script(&o, &w, "/no/intro.png", "/no/outro.png", change, &[], &[], true)).stdout).to_string();
     fresh();
     assert!(sh(&screen).status.success());
     // A GIF the tester wrote there goes.

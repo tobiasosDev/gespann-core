@@ -408,6 +408,69 @@ async fn a_codex_sign_in_that_would_not_last_the_fork_run_is_refreshed_outside_i
 }
 
 #[tokio::test]
+async fn a_due_sign_in_is_refreshed_ahead_so_no_branch_step_holds_the_refresh_while_it_runs() {
+    let sb = Arc::new(Fake::default());
+    let c = ctx(sb.clone(), "http://127.0.0.1:1", None);
+    let (u, _) = user(&c.db);
+    let now = chrono::Utc::now();
+    let file = "/home/user/.codex/auth.json";
+    // 7 days and 22 hours old: gespann counts it due, Codex itself refreshes only at 8 days.
+    let due = codex_auth(now - chrono::Duration::hours(190), now + chrono::Duration::days(3), "r0");
+    let refreshed = codex_auth(now, now + chrono::Duration::days(10), "r1");
+    c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &due)))]).unwrap();
+    sb.exec_writes.lock().unwrap().insert("codex exec --json --skip-git-repo-check".into(), (file.into(), refreshed.clone()));
+    with_codex(&c, &Journal::new(c.db.clone(), 9), "a1.tester", u, sb.as_ref(), "box", || async {
+        assert_eq!(sb.file(file).as_deref(), Some(refreshed.as_str()), "the step starts with the refreshed sign-in");
+        // Another job of the owner starts its Codex meanwhile: nothing holds the refresh.
+        tokio::time::timeout(Duration::from_secs(1), c.locks.lock("codex-refresh", u)).await.expect("the refresh is not held while the step runs");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(open(SECRET, &c.db.codex_auth(u).unwrap().unwrap()).unwrap(), refreshed);
+    assert_eq!(sb.removed.lock().unwrap().clone(), vec![format!("gespann-refresh-{u}-x1")], "refreshed in a sandbox of its own, then deleted");
+
+    // When that refresh fails, the step still runs, as before, on the sign-in it has.
+    c.db.set_codex(u, &[("codex_auth", text(seal(SECRET, &due)))]).unwrap();
+    sb.exec_writes.lock().unwrap().clear();
+    with_codex(&c, &Journal::new(c.db.clone(), 10), "a1.tester", u, sb.as_ref(), "box", || async {
+        assert_eq!(sb.file(file).as_deref(), Some(due.as_str()));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_takeover_never_refreshes_ahead_once_the_branch_steps_sign_in_is_written() {
+    let sb = Arc::new(Fake::default());
+    let c = ctx(sb.clone(), "http://127.0.0.1:1", None);
+    let (u, _) = user(&c.db);
+    let now = chrono::Utc::now();
+    let file = "/home/user/.codex/auth.json";
+    let first = codex_auth(now, now + chrono::Duration::days(3), "r0");
+    c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &first)))]).unwrap();
+    let refreshed = codex_auth(now, now + chrono::Duration::days(10), "r1");
+    sb.exec_writes.lock().unwrap().insert("codex exec --json --skip-git-repo-check".into(), (file.into(), refreshed.clone()));
+    // The sign-in was written, then the orchestrator stopped while the step ran.
+    let j = Journal::new(c.db.clone(), 32);
+    let _ = with_codex(&c, &j, "a1.tester", u, sb.as_ref(), "box", || async { anyhow::bail!("the orchestrator stopped") as anyhow::Result<()> }).await;
+    // A real stop runs no cleanup: the sandbox still holds the copy with the one-use refresh token r0.
+    sb.set_file(file, &first);
+    // By the takeover the stored sign-in is due.
+    let due = codex_auth(now - chrono::Duration::hours(190), now + chrono::Duration::days(3), "r0");
+    c.db.set_codex(u, &[("codex_auth", text(seal(SECRET, &due)))]).unwrap();
+    with_codex(&c, &j, "a1.tester", u, sb.as_ref(), "box", || async {
+        assert_eq!(sb.file(file).as_deref(), Some(first.as_str()), "the copy written before the stop is left as it is");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(sb.removed.lock().unwrap().is_empty(), "no refresh sandbox: r0 is not spent behind the sandbox's back");
+    assert_eq!(open(SECRET, &c.db.codex_auth(u).unwrap().unwrap()).unwrap(), first, "the sandbox's copy is read back, never a refresh r1 it does not hold");
+}
+
+#[tokio::test]
 async fn a_fork_steps_sign_in_has_to_outlast_that_steps_own_limit() {
     let sb = Arc::new(Fake::default());
     let c = ctx(sb.clone(), "http://127.0.0.1:1", None);

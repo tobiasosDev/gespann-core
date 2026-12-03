@@ -74,7 +74,7 @@ That number is shared by everyone on the same provider; with [several providers]
 
 Jobs of one project and one owner run side by side, each in its own sandbox with its own checkout. Only a project's setup runs alone. A new sandbox takes over the project's current recipe: after each setup and each fix of the copy, gespann keeps the recipe directory as `DATA_DIR/projects/<id>/recipe.tgz` and copies it into the project's other sandboxes before their next job. Its first job builds the app's images from scratch unless the host's Docker cache already has them.
 
-All parallel jobs of an owner use the same Codex sign-in. Codex refreshes a sign-in after 8 days, and OpenAI accepts each refresh token once, so two jobs must not refresh the same copy: while a refresh is due, one job starts Codex first and the others wait until its refresh is stored, then start with the new sign-in.
+All parallel jobs of an owner use the same Codex sign-in. Codex refreshes a sign-in after 8 days, and OpenAI accepts each refresh token once, so two jobs must not refresh the same copy. From 3 hours before a refresh is due, the next Codex step first refreshes the sign-in in a short-lived sandbox of its own (about a minute) and stores it; then every job starts with the new sign-in. If that refresh fails, one job starts Codex first and the others wait until its refresh is stored.
 
 | Provider | A sandbox is | Good for |
 |---|---|---|
