@@ -113,7 +113,7 @@ Approve only code you have read.
 
 - The orchestrator writes the project's keys into the run's folder in the sandbox (mode 600) just before `gespann verify prepare` and passes the file with `--keys`. `prepare` reads it and deletes it at once. For a PR from a fork the file is empty and `prepare` gets `--fork`, which also ignores keys in its own environment.
 - Only `prepare`'s commands get the key: `setup`, `services`, `flags.run`, `env.up` and `alongside`. The tester's agent, `env.down`, `cleanup` and `flags.switch` do not, so a flag switch that restarts the app restarts it without the key. The result then says that checks after a flag switch may have used the fake.
-- Recipe command output that contains a key is written to the run log as `[key]`. Output of background services goes to their own log files unchanged, so do not print keys there.
+- Recipe and service logs replace recognized keys with a run-specific marker.
 - `$GESPANN_WORK/access.json` records for each service whether this run used the real one and why, never the key. `finish` adds it to the result.
 
 ## GitHub checkout
@@ -134,5 +134,9 @@ to text that the worker uses for the verdict and the run page. Avoid printing
 credentials in your app or recipe. Screenshots and recordings show the screen
 as it appeared during the test. Keep credentials out of the test UI.
 
-Update the server, orchestrator and sandbox CLI together to protect new runs.
-Previously stored or published evidence may still contain credentials.
+The runner keeps the prepare/finish protocol used by older workers. The updated
+server filters existing text using available project credentials and the run's
+encrypted journal. An older worker cannot supply a journal of past credentials.
+The worker upgrade adds filtering before storage. Historical publications and
+media require separate review. Only media explicitly referenced by the verdict
+can be shared through the run link. Other originals require project access.
