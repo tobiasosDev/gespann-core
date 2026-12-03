@@ -72,7 +72,7 @@ Try the [static-site recipe](docs/examples/static-site.md) with Lite or a GitHub
 
 Up to `v0.2.0` gespann was a rule loop (observe sessions, propose and approve versioned rules, measure them in a trial). That code is archived at the tag [`v0.2.0`](https://github.com/tobiasosDev/gespann-core/tree/v0.2.0). `gespann init` removes the hooks it installed.
 
-Repository access controls who can view proof, run tests, and change setup. See [project roles](docs/access.md#project-roles).
+Repository access controls who can view proof, run tests, and change setup. Existing sessions check missing permissions with GitHub on first use. See [project roles](docs/access.md#project-roles).
 
 ## Develop
 

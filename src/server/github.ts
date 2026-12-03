@@ -308,6 +308,13 @@ export class Github {
     return out;
   }
 
+  /** Effective base permission and immutable account ID, read with the installation token. */
+  collaboratorPermission(installationId: number, repo: string, login: string) {
+    return this.asInstallation<{ permission: string; user: { id: number } | null }>(
+      installationId, "GET", `/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`,
+    );
+  }
+
   async installationRepos(installationId: number): Promise<{ id: number; full_name: string; default_branch: string; private: boolean }[]> {
     const out: { id: number; full_name: string; default_branch: string; private: boolean }[] = [];
     for (let page = 1; page <= 10; page++) {

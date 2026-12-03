@@ -184,7 +184,7 @@ test("API: the owner stores a key sealed, the project shows only its end, and re
   const server = createApp({ config, db, github: () => { throw new Error("no github in this test"); }, githubReady: () => false });
   const owner = db.upsertUser({ github_id: 1, login: "tobi", name: "T", avatar: null });
   const mate = db.upsertUser({ github_id: 2, login: "mate", name: "M", avatar: null });
-  for (const u of [owner, mate]) db.setRepos(u.id, [{ repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  for (const u of [owner, mate]) db.setRepos(u.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
   db.createSession("o".repeat(64), owner.id);
   db.createSession("m".repeat(64), mate.id);
   const p = db.createProject({ owner_id: owner.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
