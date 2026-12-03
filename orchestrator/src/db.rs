@@ -303,54 +303,48 @@ fn table_exists(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<boo
     conn.query_row("select count(*) from sqlite_master where type = 'table' and name = ?", [name], |r| r.get::<_, i64>(0)).map(|n| n > 0)
 }
 
-/// The orchestrator's tables and the `jobs.owner` column, on top of the UI's schema.
-fn ensure_own(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(OWN_SCHEMA)?;
-    let has_owner = {
-        let mut st = conn.prepare("pragma table_info(jobs)")?;
-        let names = st.query_map([], |r| r.get::<_, String>("name"))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        names.iter().any(|n| n == "owner")
-    };
-    if !has_owner {
-        // The UI may add the same column at the same moment.
-        if let Err(e) = conn.execute_batch("alter table jobs add column owner text") {
-            if !e.to_string().contains("duplicate column") {
-                return Err(e);
-            }
-        }
-    }
-    // The UI adds these users columns too; an orchestrator that opens the file first must not fail on them.
-    for col in ["job_cap integer", "job_priority integer", "codex_model text", "agent text not null default 'codex'", "openrouter_key text", "openrouter_label text", "openrouter_model text", "openrouter_context integer"].into_iter().chain(AGENT_COLUMNS) {
-        if let Err(e) = conn.execute_batch(&format!("alter table users add column {col}")) {
-            if !e.to_string().contains("duplicate column") {
-                return Err(e);
-            }
-        }
-    }
-    // slots.fork: the UI adds it too; a fork run's sandbox must never be taken for another job.
-    if let Err(e) = conn.execute_batch("alter table slots add column fork integer not null default 0") {
-        if !e.to_string().contains("duplicate column") {
-            return Err(e);
-        }
-    }
-    // The UI adds projects.source too (lite projects); the orchestrator reads it, so an older file must have it.
-    if let Err(e) = conn.execute_batch("alter table projects add column source text") {
-        if !e.to_string().contains("duplicate column") {
-            return Err(e);
-        }
-    }
-    // job_procs from before `acked`: every process in it was started and confirmed.
-    if let Err(e) = conn.execute_batch("alter table job_procs add column acked integer not null default 1") {
-        if !e.to_string().contains("duplicate column") {
-            return Err(e);
+/// Adds only columns missing from the schema inspected under the migration write lock.
+fn add_columns<'a>(
+    conn: &rusqlite::Connection,
+    table: &str,
+    columns: impl IntoIterator<Item = &'a str>,
+) -> rusqlite::Result<()> {
+    let mut st = conn.prepare(&format!("pragma table_info({table})"))?;
+    let names = st
+        .query_map([], |r| r.get::<_, String>("name"))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    for column in columns {
+        let name = column.split_ascii_whitespace().next().expect("column name");
+        if !names.contains(name) {
+            conn.execute_batch(&format!("alter table {table} add column {column}"))?;
         }
     }
     Ok(())
 }
 
+/// The orchestrator's tables and the worker columns an older UI may lack.
+fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(OWN_SCHEMA)?;
+    add_columns(&tx, "jobs", ["owner text"])?;
+    add_columns(
+        &tx,
+        "users",
+        ["job_cap integer", "job_priority integer", "codex_model text", "agent text not null default 'codex'", "openrouter_key text", "openrouter_label text", "openrouter_model text", "openrouter_context integer"]
+            .into_iter()
+            .chain(AGENT_COLUMNS),
+    )?;
+    add_columns(&tx, "slots", ["fork integer not null default 0"])?;
+    add_columns(&tx, "projects", ["source text"])?;
+    // Jobs from before `acked` already confirmed every process they recorded.
+    add_columns(&tx, "job_procs", ["acked integer not null default 1"])?;
+    tx.commit()
+}
+
 fn pragmas(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("pragma foreign_keys = on; pragma busy_timeout = 5000;")?;
     conn.query_row("pragma journal_mode = wal", [], |r| r.get::<_, String>(0))?;
-    conn.execute_batch("pragma foreign_keys = on; pragma busy_timeout = 5000;")
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -361,21 +355,21 @@ pub struct Db {
 impl Db {
     /// Opens the database the UI made (it must exist, with its schema) and adds the orchestrator's tables.
     pub fn open(path: &str) -> Result<Db> {
-        let conn = rusqlite::Connection::open(path)?;
+        let mut conn = rusqlite::Connection::open(path)?;
         pragmas(&conn)?;
         if !table_exists(&conn, "jobs")? || !table_exists(&conn, "users")? {
             anyhow::bail!("no gespann tables yet: start the UI (gespann serve) first, it creates them");
         }
-        ensure_own(&conn)?;
+        ensure_own(&mut conn)?;
         Ok(Db { conn: Arc::new(Mutex::new(conn)) })
     }
 
     /// For tests: a fresh database with the UI's tables as `src/server/db.ts` makes them (the columns the orchestrator uses).
     pub fn memory() -> Result<Db> {
-        let conn = rusqlite::Connection::open_in_memory()?;
+        let mut conn = rusqlite::Connection::open_in_memory()?;
         pragmas(&conn)?;
         conn.execute_batch(UI_SCHEMA)?;
-        ensure_own(&conn)?;
+        ensure_own(&mut conn)?;
         Ok(Db { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -1212,6 +1206,19 @@ mod tests {
             db.auto_setup(u).unwrap();
             assert_eq!(db.next_job().unwrap().map(|j| j.project_id), Some(a), "{agent}");
         }
+    }
+
+    #[test]
+    fn failed_worker_migration_rolls_back_its_schema_changes() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        // An incomplete file lets the worker create its tables and add jobs.owner before failing.
+        conn.execute_batch("create table jobs (id integer primary key)").unwrap();
+        assert!(ensure_own(&mut conn).is_err());
+        assert!(!table_exists(&conn, "job_steps").unwrap());
+        let owner: i64 = conn
+            .query_row("select count(*) from pragma_table_info('jobs') where name = 'owner'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(owner, 0);
     }
 
     #[test]
