@@ -23,6 +23,7 @@ export function createLifecycle(saved, repositories, originalInstallation) {
   const transferredName = "fixture-transferred/gespann-demo";
   let demoInstallation = saved.demoInstallation ?? originalInstallation;
   let state = saved.state ?? "active";
+  let checkoutRevision = saved.checkoutRevision ?? 0;
   const authorizations = new Map(saved.authorizations);
   const removedMembers = new Set(saved.removedMembers);
   if (saved.transferred) {
@@ -36,7 +37,11 @@ export function createLifecycle(saved, repositories, originalInstallation) {
     idFor(repo) === installation && (repo.id !== demo.id || state === "active"));
 
   return {
-    snapshot: () => ({ demoInstallation, state, transferred: demo.full_name === transferredName, authorizations: [...authorizations], removedMembers: [...removedMembers] }),
+    snapshot: () => ({ demoInstallation, state, checkoutRevision, transferred: demo.full_name === transferredName, authorizations: [...authorizations], removedMembers: [...removedMembers] }),
+    checkoutAccess: () => [...new Set([originalInstallation, demoInstallation])].flatMap((installation) =>
+      repos(installation).map(({ id, full_name }) => ({
+        id, name: full_name, installation, revision: id === demo.id ? checkoutRevision : 0,
+      }))),
     idFor,
     suspended: (id) => id === demoInstallation && state === "suspended",
     knowsInstallation: (id) => id === originalInstallation || (id === demoInstallation && state !== "deleted"),
@@ -70,6 +75,8 @@ export function createLifecycle(saved, repositories, originalInstallation) {
         case "remove-repository":
         case "restore-repository":
           if (!["active", "removed"].includes(state)) return null;
+          // Re-adding the repository must not restore an earlier scoped grant.
+          if (state === "active" && action === "remove-repository") checkoutRevision++;
           state = action === "remove-repository" ? "removed" : "active";
           event = "installation_repositories";
           payload = { repository: undefined, action: state === "removed" ? "removed" : "added", repositories_removed: state === "removed" ? [repo] : [], repositories_added: state === "active" ? [repo] : [] };

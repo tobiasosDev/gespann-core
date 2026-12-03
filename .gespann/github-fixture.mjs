@@ -109,13 +109,13 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   const ci = createCiFixture(saved.upstreamOverride && !saved.upstreamOverrides
     ? { ...saved, upstreamOverrides: [[commits.head, saved.upstreamOverride]] }
     : saved, repositories[0].id);
-  const issuePath = `${prefix}/${demoRepo}/issues/17`;
+  const issuePath = () => `${prefix}/${repositories[0].full_name}/issues/17`;
   const issue = {
     number: 17,
     title: "Make release notes discoverable",
     body: "Show a Release notes link to /release-notes on the demo home page.",
-    url: `${origin}${issuePath}`,
-    repository: { nameWithOwner: demoRepo },
+    get url() { return `${origin}${issuePath()}`; },
+    get repository() { return { nameWithOwner: repositories[0].full_name }; },
   };
   const pulls = repositories.filter(({ id }) => routing || id === repositories[0].id || id === redisDemo.id).map((repository) => {
     const { id } = repository;
@@ -166,6 +166,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   }
 
   const checkout = checkoutTokens(process.env.ACCEPTANCE_STATE_DIR ?? dirname(stateFile));
+  checkout.publishAccess(lifecycle.checkoutAccess());
   let appKey;
   const tokenForInstallation = (id) => id === installation ? installationToken : `${installationToken}-${id}`;
   async function api(target, options = {}) {
@@ -218,36 +219,37 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     }
     const id = [installation, lifecycle.idFor(repositories[0])].find((id) => bearer === `Bearer ${tokenForInstallation(id)}`);
     if (!id || !lifecycle.knowsInstallation(id)) return json({ message: "Invalid fixture token" }, 401);
+    if (lifecycle.suspended(id)) return json({ message: "Installation suspended" }, 403);
     const accessible = lifecycle.reposFor(id);
+    const scopedPull = (pull) => accessible.some((repo) => repo.id === pull.id);
     if (method === "GET" && path === "/installation/repositories") return json({ repositories: accessible });
     const metadata = accessible.find((repo) => path === `/repos/${repo.full_name}`);
     if (method === "GET" && metadata) return json(metadata);
     const repositoryById = path.match(/^\/repositories\/(\d+)$/);
     if (method === "GET" && repositoryById) {
-      if (process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
-      const repo = accessible.find((item) => item.id === Number(repositoryById[1]));
+      const repoId = Number(repositoryById[1]);
+      if (!repositories.some((repo) => repo.id === repoId) && process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
+      const repo = accessible.find((item) => item.id === repoId);
       return repo ? json(repo) : json({ message: "Not Found" }, 404);
     }
     if (method === "POST" && path === "/graphql") {
       const draftPull = pulls.find(({ pr }) => data.variables?.id === pr.node_id);
-      if (draftPull) {
+      if (draftPull && scopedPull(draftPull)) {
         draftPull.pr.draft = data.query.includes("convertPullRequestToDraft");
         save();
         return json({ data: { pullRequest: { isDraft: draftPull.pr.draft } } });
       }
-      if (data.variables?.owner === owner && data.variables?.name === "gespann-demo" &&
-          ([46, 47].includes(data.variables?.pr) || quotePulls.has(data.variables?.pr) || scenarioPulls.has(data.variables?.pr)) && data.query?.includes("closingIssuesReferences")) {
-        return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [] } } } } });
-      }
+      const { owner, name, pr: number } = data.variables ?? {};
       const linkedPull = pulls.find(({ repo, pr }) =>
-        repo === `${data.variables?.owner}/${data.variables?.name}` && pr.number === data.variables?.pr);
-      if (linkedPull && data.query?.includes("closingIssuesReferences")) {
-        const nodes = issueLinked && linkedPull === demoPull ? [issue] : [];
+        repo === `${owner}/${name}` && (pr.number === number ||
+          (repo === demoPull.repo && ([46, 47].includes(number) || quotePulls.has(number) || scenarioPulls.has(number)))));
+      if (linkedPull && scopedPull(linkedPull) && data.query?.includes("closingIssuesReferences")) {
+        const nodes = number === demoPull.pr.number && issueLinked && linkedPull === demoPull ? [issue] : [];
         return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes } } } } });
       }
     }
     const pull = pulls.find(({ apiRepo }) => path.startsWith(`${apiRepo}/`));
-    if (!pull || !accessible.some((repo) => repo.id === pull.id)) return json({ message: `No fixture endpoint for ${method} ${path}` }, 404);
+    if (!pull || !scopedPull(pull)) return json({ message: `No fixture endpoint for ${method} ${path}` }, 404);
     const { apiRepo, pr, checks, comments } = pull;
     const pullMatch = path.slice(apiRepo.length).match(/^\/pulls\/(\d+)(\/files)?$/);
     const scenarioPull = pull === demoPull && pullMatch && scenarioPulls.get(Number(pullMatch[1]));
@@ -465,6 +467,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         if (action === "suspend" || action === "delete") checkout.revokeInstallation(change.installation);
         if (!fork) demoPull.pr.head.repo.full_name = repo.full_name;
         save();
+        checkout.publishAccess(lifecycle.checkoutAccess());
         if (action !== "transfer" || !form.has("sign-in-only")) {
           const response = await deliver(webhook(change.event, demoPull, change.payload, change.installation));
           if (!response.ok) return new Response("The app rejected the fixture webhook.", { status: 502 });
@@ -513,9 +516,9 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
           <button name="action" value="change">Change for next sign-in</button><button name="action" value="webhook">Change and send webhook</button></form>`).join("")}
         <p><a href="/fixture/server-module">Server module records</a></p>`);
     }
-    if (pathname === issuePath && supportsIssueGoals) {
+    if (pathname === issuePath() && supportsIssueGoals) {
       return html(`Fixture issue #${issue.number}`, `
-        <p>${demoRepo}</p><h1>#${issue.number} ${escape(issue.title)}</h1><p>${escape(issue.body)}</p>
+        <p>${demoPull.repo}</p><h1>#${issue.number} ${escape(issue.title)}</h1><p>${escape(issue.body)}</p>
         <a href="${demoPull.pullPath}">Pull request #42</a>`);
     }
     if (pathname === `${prefix}/${demoPull.repo}/pull/41`) return html("Merged PR #41", "<h1>Show a welcome heading</h1><p>Merged PR #41 on 2026-11-20</p><p>The demo page now shows a clear welcome heading.</p>");
@@ -746,7 +749,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         ${hasAccessControl ? `<form method="post" action="${pullPath}"><p>PR #42 initially leaves the provider client unchanged.</p><button name="push" value="provider">Change provider client</button></form>` : ""}
         ${prControls}
         ${testControls}
-        ${hasIssueControl && issueLinked ? `<p>Closes <a href="${issuePath}">#${issue.number} ${escape(issue.title)}</a>.</p>` : ""}
+        ${hasIssueControl && issueLinked ? `<p>Closes <a href="${issuePath()}">#${issue.number} ${escape(issue.title)}</a>.</p>` : ""}
         ${supportsReferences ? `<section><h2>Reference images</h2><p>${imagesEnabled ? "The PR includes an expected design and a before image." : "Reference images are disabled."}</p><form method="post" action="${pullPath}"><button name="images" value="${imagesEnabled ? "disable" : "enable"}">${imagesEnabled ? "Disable" : "Enable"} reference images</button></form>${imagesEnabled ? `<p>Expected design:</p><img width="400" src="/fixture/reference/target.png" alt="Expected demo page"><p>Before (not a target):</p><img width="400" src="/fixture/reference/before.png" alt="Old unrelated setup screen">` : ""}</section>` : ""}
         ${issueControl}
         ${hasLinearControl ? `<section><h2>Linear fixture</h2><p>${linearNamed ? "PR description closes ENG-12." : "No Linear issue named in the PR."}</p><form method="post" action="${pullPath}"><button name="linear" value="${linearNamed ? "unname" : "name"}">${linearNamed ? "Remove ENG-12 from PR" : "Name ENG-12 in PR"}</button></form><p><a href="/fixture/linear">Manage Linear attachments and errors</a></p></section>` : ""}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHmac, generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appJwt } from "/app/dist/server/github.js";
@@ -10,9 +10,11 @@ import { syncRepos } from "/app/dist/server/signin.js";
 import { checkoutTokens } from "./github-checkout-tokens.mjs";
 import { createGithubFixture, githubAppSettings, repoAccess, user } from "./github-fixture.mjs";
 
+process.env.ACCEPTANCE_ISSUE_GOALS = "1";
 const origin = "http://127.0.0.1:3000";
 const dir = mkdtempSync(join(tmpdir(), "fixture-lifecycle-"));
 try {
+  writeFileSync(join(dir, "state.json"), JSON.stringify({ issueLinked: true }));
   const createFixture = () => createGithubFixture(origin, {
     head: "b".repeat(40), base: "a".repeat(40), quoteHeads: {}, scenarioHeads: {},
   }, join(dir, "state.json"), {});
@@ -47,6 +49,11 @@ try {
     body: body && JSON.stringify(body),
   });
   const tokenPath = (installation) => `/app/installations/${installation}/access_tokens`;
+  const checkout = checkoutTokens(dir);
+  const gitStatus = (token, repo) => checkout.gitStatus(
+    `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`, repo,
+  );
+  const otherRepo = repoAccess[1];
   const lookupPath = `/repos/${demo.full_name}/installation`;
   for (const credential of [
     undefined, token, "fixture-installation-token", "invalid.jwt.signature", appJwt(settings.appId, generateKey()),
@@ -69,16 +76,28 @@ try {
   await change("revoke", "github_app_authorization");
   await assert.rejects(github.user(token), { status: 401 });
 
+  const grant = await appApi(tokenPath(501), jwt(), "POST", { repository_ids: [demo.repo_id, otherRepo.repo_id] });
+  assert.equal(grant.status, 201);
+  const { token: beforeRemoval } = await grant.json();
+  assert.equal(gitStatus(beforeRemoval, demo.full_name), 200);
   await change("remove-repository", "installation_repositories");
+  assert.equal(gitStatus(beforeRemoval, demo.full_name), 404, "checkout grant survives repository removal");
+  assert.equal(gitStatus(beforeRemoval, otherRepo.full_name), 200);
   assert.equal(db.project(project).installation_id, 0);
   await change("restore-repository", "installation_repositories");
   assert.equal(db.project(project).installation_id, 501);
+  assert.equal(gitStatus(beforeRemoval, demo.full_name), 404, "restoring the repository revived an old grant");
+  const beforeTransfer = await github.checkoutToken(501, demo.repo_id);
+  assert.equal(gitStatus(beforeTransfer, demo.full_name), 200);
   await change("transfer", "repository");
   assert.equal(db.project(project).repo, "fixture-transferred/gespann-demo");
   assert.equal(db.project(project).default_branch, "release");
   assert.equal(db.project(project).installation_id, 502);
   const oldPull = `${origin}/fixture/github/${demo.full_name}/pull/42`;
   const transferredRepo = "fixture-transferred/gespann-demo";
+  assert.equal(gitStatus(beforeTransfer, demo.full_name), 404, "checkout grant survives transfer under the old name");
+  assert.equal(gitStatus(beforeTransfer, transferredRepo), 404);
+  assert.equal(gitStatus(beforeRemoval, otherRepo.full_name), 200);
   const newPull = `${origin}/fixture/github/${transferredRepo}/pull/42`;
   for (const current of [fixture, createFixture()]) {
     const client = current.github(settings);
@@ -86,6 +105,18 @@ try {
     assert.equal(pr.html_url, newPull);
     assert.equal(pr.base.repo.full_name, transferredRepo);
     assert.equal(pr.head.repo.full_name, transferredRepo);
+    await assert.rejects(client.setDraft(501, pr.node_id, true), { status: 404 });
+    assert.equal((await client.asInstallation(502, "GET", `/repos/${transferredRepo}/pulls/42`)).draft, false);
+    await assert.rejects(client.linkedIssues(501, transferredRepo, 42, null), { status: 404 });
+    await assert.rejects(client.linkedIssues(501, demo.full_name, 46, null), { status: 404 });
+    await client.setDraft(502, pr.node_id, true);
+    assert.equal((await client.asInstallation(502, "GET", `/repos/${transferredRepo}/pulls/42`)).draft, true);
+    await client.setDraft(502, pr.node_id, false);
+    const [linkedIssue] = await client.linkedIssues(502, transferredRepo, 42, null);
+    assert.equal(linkedIssue?.ref, "#17");
+    assert.equal(linkedIssue?.url, `${origin}/fixture/github/${transferredRepo}/issues/17`);
+    assert.equal((await current.browser(new Request(linkedIssue.url), {})).status, 200);
+    assert.deepEqual(await client.linkedIssues(502, transferredRepo, 46, null), []);
     const alias = await current.browser(new Request(oldPull), {});
     assert.equal(alias.status, 308);
     assert.equal(alias.headers.get("location"), newPull);
@@ -93,16 +124,33 @@ try {
     assert.equal(canonical.status, 200);
     assert.match(await canonical.text(), /Show the demo PR heading/);
   }
-  const checkout = checkoutTokens(dir);
-  const gitStatus = (token, repo) => checkout.gitStatus(
-    `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`, repo,
-  );
-  const otherRepo = repoAccess[1];
+  // Seeded repositories must stay inside the caller's installation scope in comparison mode too.
+  const fetchImpl = globalThis.fetch;
+  const compareToken = process.env.GITHUB_COMPARE_TOKEN;
+  try {
+    process.env.GITHUB_COMPARE_TOKEN = "GESPANN_FIXTURE_compare";
+    globalThis.fetch = async () => Response.json({ id: demo.repo_id });
+    const metadata = `/repositories/${demo.repo_id}`;
+    assert.equal((await appApi(metadata, await github.installationToken(501))).status, 404, "comparison token bypasses seeded repository scope");
+    const ownRepository = await appApi(metadata, await github.installationToken(502));
+    assert.equal(ownRepository.status, 200);
+    assert.equal((await ownRepository.json()).full_name, transferredRepo);
+  } finally {
+    globalThis.fetch = fetchImpl;
+    if (compareToken === undefined) delete process.env.GITHUB_COMPARE_TOKEN;
+    else process.env.GITHUB_COMPARE_TOKEN = compareToken;
+  }
   const unaffected = await github.checkoutToken(501, otherRepo.repo_id);
   const beforeSuspend = await github.checkoutToken(502, demo.repo_id);
   assert.equal(gitStatus(beforeSuspend, transferredRepo), 200);
   assert.equal(gitStatus(unaffected, otherRepo.full_name), 200);
+  const installationCredential = await github.installationToken(502);
+  const listing = "/installation/repositories";
+  const beforeSuspension = await appApi(listing, installationCredential);
+  assert.equal(beforeSuspension.status, 200);
   await change("suspend", "installation");
+  assert.equal((await appApi(listing, installationCredential)).status, 403, "suspended installation token accesses REST");
+  await assert.rejects(github.linkedIssues(502, transferredRepo, 42, null), { status: 403 });
   assert.equal(gitStatus(beforeSuspend, transferredRepo), 401, "checkout grant survives suspension");
   assert.equal(gitStatus(unaffected, otherRepo.full_name), 200);
   assert.equal((await appApi(tokenPath(502), jwt(), "POST")).status, 403);
