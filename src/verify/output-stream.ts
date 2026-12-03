@@ -4,7 +4,7 @@ const begin = /-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----/;
 const end = /-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----/;
 
 /** A service can outlive prepare. Bound retained input even when it writes no newline. */
-export async function* filteredOutput(chunks: AsyncIterable<string>, values: string[], seed?: string) {
+export async function* filteredOutput(chunks: AsyncIterable<string>, values: string[], seed?: string, privateContinuation?: (text: string) => void) {
   const redact = outputFilter(values, seed);
   const retain = Math.max(4096, ...values.map((v) => Buffer.byteLength(v) * 6 + 256));
   const prefixes = values.filter(Boolean).flatMap((v) => [v, JSON.stringify(v).slice(1, -1), encodeURIComponent(v), Buffer.from(v).toString("base64"), Buffer.from(v).toString("base64url")]);
@@ -26,8 +26,12 @@ export async function* filteredOutput(chunks: AsyncIterable<string>, values: str
         }
         if (newline < 0 && pending.length < retain) break;
         shortKeyLine = newline >= 0 && line.length > 0 && line.trimEnd().length < 40;
-        keyBytes += line.length;
-        if (keyBytes > 64 * 1024) { yield "[truncated private key]\n"; keyBytes = 0; }
+        const bytes = Buffer.byteLength(line) + Number(newline >= 0);
+        if (keyBytes + bytes > 64 * 1024) {
+          if (keyBytes <= 64 * 1024) yield "[truncated private key; continuation in private run files]\n";
+          privateContinuation?.(line + (newline >= 0 ? "\n" : ""));
+        }
+        keyBytes += bytes;
         pending = newline < 0 ? "" : pending.slice(newline + 1);
         if (end.test(line)) inKey = false;
         continue;

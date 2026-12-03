@@ -726,7 +726,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       const filter = db.evidence(r.id);
       const safe = filterEvidence(r, filter);
       for (const key of ["verdict", "progress", "files", "conflict", "tracker_context", "ci_failed"] as const) {
-        if (r[key]) Object.assign(safe, { [key]: JSON.stringify(filterEvidence(JSON.parse(r[key]!), filter)) });
+        if (r[key]) Object.assign(safe, { [key]: JSON.stringify(filterEvidence(JSON.parse(r[key]!), filter, key === "verdict" ? "judged" : "metadata")) });
       }
       return { ...safe, waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") };
     });

@@ -110,5 +110,5 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  return { gh, sb, run, job, sql, server, worker, expirePublication, realRunner: scenario.realRunner, get origin() { return origin; } };
+  return { gh, sb, run, job, sql, server, worker, expirePublication, image: scenario.image ?? "cart.png", realRunner: scenario.realRunner, get origin() { return origin; } };
 }

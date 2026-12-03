@@ -72,8 +72,8 @@ impl Journal {
         self.output.lock().expect("output filter").text(text)
     }
 
-    pub(crate) fn json(&self, value: &mut serde_json::Value) {
-        self.output.lock().expect("output filter").json(value)
+    pub(crate) fn json(&self, value: &mut serde_json::Value, path: &str) {
+        self.output.lock().expect("output filter").json(value, path)
     }
 
     /// The job's PR comes from a fork.

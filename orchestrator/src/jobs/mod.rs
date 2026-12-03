@@ -182,6 +182,7 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
 
 async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
     let (ctx, job) = (cx.ctx, cx.job);
+    if job.restarts > 0 { ctx.db.release_recipe_source(job)?; }
     if job.restarts > worker::MAX_TAKEOVERS {
         return Err(anyhow!("the orchestrator restarted during this job {} times; it does not start again", job.restarts));
     }
@@ -380,6 +381,9 @@ async fn release_slots(cx: &Cx<'_>) {
         if let Some(run) = cx.job.run_id.and_then(|id| db.run(id).ok().flatten()) {
             if let Err(err) = run::drop_proof(cx, &boxes::sbx(cx, s.clone()), &run).await {
                 cx.log(&format!("could not clean private run files: {err:#}"));
+                if let Err(e) = db.quarantine_slot(&s, cx.job.id) {
+                    cx.log(&format!("could not persist sandbox retirement: {e:#}"));
+                }
             }
         }
         boxes::stop_id(cx, &s.sandbox_id).await;
