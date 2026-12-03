@@ -1,4 +1,8 @@
 {
+  "src/App.tsx": [
+    ["arbitrary","md:ml-[60px]","<main id=\"main\" className=\"px-4 py-6 outline-none md:ml-[60px] md:px-8 sidebar:ml-72\">"],
+    ["arbitrary","max-w-[1680px]","<div className={wide ? \"mx-auto max-w-[1680px]\" : \"mx-auto max-w-5xl\"}>"]
+  ],
   "src/components/EmailDialog.tsx": [
     ["control","<dialog","<dialog"],
     ["colour","bg-black/50","className=\"m-auto w-[min(26rem,calc(100vw-2rem))] rounded-lg border border-border bg-card p-0 text-foreground shadow-xl backdrop:bg-black/50\""],
@@ -101,10 +105,6 @@
   ],
   "src/components/settings.tsx": [
     ["arbitrary","border-[1.5px]","<span className={cn(\"grid size-4 shrink-0 place-items-center rounded-full border-[1.5px]\", on ? \"border-foreground\" : \"border-muted-foreground/60\")} aria-hidden=\"true\">"]
-  ],
-  "src/main.tsx": [
-    ["arbitrary","md:ml-[60px]","<main className=\"px-4 py-6 md:ml-[60px] md:px-8 sidebar:ml-72\">"],
-    ["arbitrary","max-w-[1680px]","<div className={wide ? \"mx-auto max-w-[1680px]\" : \"mx-auto max-w-5xl\"}>{children}</div>"]
   ],
   "src/pages/Project.tsx": [
     ["arbitrary","pl-[3.75rem]","{children && <div className=\"px-4 pb-4 pl-[3.75rem]\">{children}</div>}"]

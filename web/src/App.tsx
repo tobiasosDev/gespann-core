@@ -32,7 +32,7 @@ function Shell({ me, section, projects, wide, title, children }: { me: Me; secti
         Skip to content
       </a>
       <Sidebar me={me} section={section} projects={projects} />
-      <main id="main" tabIndex={-1} className="px-4 py-6 outline-none md:ml-[60px] md:px-8 sidebar:ml-72">
+      <main id="main" className="px-4 py-6 outline-none md:ml-[60px] md:px-8 sidebar:ml-72">
         <div className={wide ? "mx-auto max-w-[1680px]" : "mx-auto max-w-5xl"}>
           <StaleBanner />
           {children}

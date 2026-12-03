@@ -88,7 +88,7 @@ export function StaleBanner() {
 /** A screen of its own (no sidebar yet): before the app knows who is signed in, or when it could not ask. */
 export function Standalone({ children }: { children: ReactNode }) {
   return (
-    <main id="main" tabIndex={-1} className="grid min-h-screen place-items-center px-4 py-10 outline-none">
+    <main id="main" className="grid min-h-screen place-items-center px-4 py-10 outline-none">
       {children}
     </main>
   );

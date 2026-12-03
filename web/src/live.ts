@@ -247,7 +247,7 @@ export function focusPage(): void {
   const main = document.getElementById("main");
   if (!main) return;
   if (focusHeading(main)) return;
-  main.focus({ preventScroll: true });
+  focusStart(main);
   // The page is still loading: hand focus on to its heading once it shows, unless the user moved on.
   const watch = new MutationObserver(() => {
     if (document.activeElement !== main) watch.disconnect();
@@ -260,12 +260,27 @@ export function focusPage(): void {
 
 let watching: MutationObserver | undefined;
 
+/** The page's visible heading: a page can have one for phones and one for wider screens, and only one shows. */
 function focusHeading(main: HTMLElement): boolean {
-  const heading = main.querySelector<HTMLElement>("h1");
+  const heading = [...main.querySelectorAll<HTMLElement>("h1")].find((h) => h.getClientRects().length > 0);
   if (!heading) return false;
-  if (!heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
-  heading.focus({ preventScroll: true });
+  focusStart(heading);
   return true;
+}
+
+/** Focuses a start point that is not a control, without leaving it in the Tab order or clickable once focus moves on. */
+function focusStart(el: HTMLElement): void {
+  if (!el.hasAttribute("tabindex")) {
+    el.setAttribute("tabindex", "-1");
+    const drop = () => {
+      // The window lost focus; the browser returns it here.
+      if (!document.hasFocus()) return;
+      el.removeAttribute("tabindex");
+      el.removeEventListener("blur", drop);
+    };
+    el.addEventListener("blur", drop);
+  }
+  el.focus({ preventScroll: true });
 }
 
 let shownPath = typeof window === "undefined" ? "" : location.pathname;
