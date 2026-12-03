@@ -11,18 +11,21 @@ export async function* filteredOutput(chunks: AsyncIterable<string>, values: str
   let pending = "";
   let inKey = false;
   let keyBytes = 0;
+  let shortKeyLine = false;
   for await (const chunk of chunks) {
     pending += chunk;
     for (;;) {
       const newline = pending.indexOf("\n");
       if (inKey) {
         const line = pending.slice(0, newline < 0 ? undefined : newline);
-        if (!end.test(line) && /[^A-Za-z0-9+/=\r]/.test(line)) {
+        if (!end.test(line) && (shortKeyLine || /[^A-Za-z0-9+/=\r]/.test(line))) {
           inKey = false;
+          shortKeyLine = false;
           yield "[truncated private key]\n";
           continue;
         }
         if (newline < 0 && pending.length < retain) break;
+        shortKeyLine = newline >= 0 && line.length > 0 && line.trimEnd().length < 40;
         keyBytes += line.length;
         if (keyBytes > 64 * 1024) { yield "[truncated private key]\n"; keyBytes = 0; }
         pending = newline < 0 ? "" : pending.slice(newline + 1);
@@ -35,6 +38,7 @@ export async function* filteredOutput(chunks: AsyncIterable<string>, values: str
         pending = pending.slice(start.index + start[0].length).replace(/^\r?\n/, "");
         inKey = true;
         keyBytes = 0;
+        shortKeyLine = false;
         continue;
       }
       pending = redact(pending);

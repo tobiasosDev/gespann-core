@@ -85,6 +85,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const mediaRetentionMergedDays = days(env, "MEDIA_RETENTION_MERGED_DAYS", "90");
   const control = env.GESPANN_CONTROL_TOKEN?.trim() ?? "";
   const checkout = env.GESPANN_CHECKOUT_TOKEN?.trim() ?? "";
+  const retirement = env.GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN?.trim();
+  if (retirement !== undefined && !["0", "1"].includes(retirement)) throw new Error("GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN must be 0 or 1.");
+  if (retirement === "0" && (!control || !checkout)) throw new Error("Keep both scoped credentials configured when legacy access is disabled.");
   if ((control || checkout) && (control.length < 32 || checkout.length < 32 || control === checkout)) {
     throw new Error("Set GESPANN_CONTROL_TOKEN and GESPANN_CHECKOUT_TOKEN to distinct random values of at least 32 characters.");
   }
@@ -99,7 +102,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     previousSessionSecret: env.SESSION_SECRET_PREVIOUS || undefined,
     browserSessionRevocationId: env.BROWSER_SESSION_REVOCATION_ID?.trim() || undefined,
     usesGeneratedSessionSecret,
-    internalTokens: control ? { control, checkout, allowLegacy: env.GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN === "1" } : undefined,
+    internalTokens: control ? { control, checkout, allowLegacy: retirement !== "0" } : undefined,
     serverModule: (env.SERVER_MODULE ?? "").trim(),
     mediaRetentionDays,
     mediaRetentionMergedDays,

@@ -68,8 +68,10 @@ The control token covers job and run coordination.
 
 For an existing installation, first deploy the server with the two tokens and
 `GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN=1`. Then deploy the orchestrator with both
-new tokens. Remove the legacy flag from the server after the worker is running
-with the new credentials. An installation that omits both scoped settings
+new tokens. Once all workers have switched and you have verified checkout and
+admission, explicitly set `GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN=0` on every
+server. Keep this value and both credentials configured. Adding scoped credentials
+alone preserves compatibility with the running worker. An installation that omits both scoped settings
 still uses the legacy bearer derived from `SESSION_SECRET`. When the server
 uses the generated local secret, requests also require a loopback Host header.
 Keep Docker-network HTTP on the same isolated host. Use a verified HTTPS
