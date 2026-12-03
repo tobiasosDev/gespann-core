@@ -94,6 +94,14 @@ pub struct CreateOpts {
 }
 
 /// A sandbox provider: Docker, SSH, or a sandbox service over HTTP (`remote`).
+/// Recovery of a quarantined directory on a shared host.
+#[derive(Clone, Copy)]
+pub enum SharedCleanup {
+    Record,
+    Terminate,
+    Verify,
+}
+
 #[async_trait]
 pub trait Sandboxes: Send + Sync {
     /// "ssh", "docker" or the sandbox service's own name, for logs.
@@ -124,6 +132,9 @@ pub trait Sandboxes: Send + Sync {
     async fn keep_alive(&self, id: &str) -> Result<()>;
     async fn stop(&self, id: &str) -> Result<()>;
     async fn remove(&self, id: &str) -> Result<()>;
+    async fn reconcile_shared_host(&self, _id: &str, _run: Option<&str>, _phase: SharedCleanup) -> Result<()> {
+        anyhow::bail!("the provider cannot verify cleanup on a shared host")
+    }
     async fn exec(&self, id: &str, command: &str, timeout_secs: u64) -> Result<CommandResult>;
     /// Starts a command in the background (nohup + setsid, survives the orchestrator) and returns its handle.
     async fn start(&self, id: &str, command: &str) -> Result<u64>;
@@ -159,6 +170,10 @@ pub trait Sandboxes: Send + Sync {
     }
     /// How to drive this sandbox's browser, for the prompts.
     fn tester_note(&self) -> Option<String> {
+        None
+    }
+    /// The configured SSH destination, for cleanup identity and operator logs only.
+    fn ssh_target(&self) -> Option<String> {
         None
     }
     /// `text` as users may read it in a job log, a run's error or Settings: without the provider's

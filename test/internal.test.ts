@@ -304,6 +304,20 @@ test("a final check that fails once is retried from the saved verdict", async ()
   assert.match(gh.checks.at(-1)?.summary ?? "", /sandbox not ready/);
 });
 
+test("internal API: an SSH cleanup failure names the host and the operator action on the PR check", async () => {
+  const { db, p, run, gh, call } = setup();
+  const jobId = db.enqueue(p, "run", run);
+  const error = "Sandbox cleanup on the Linux SSH host (SSH_HOST) failed after 3 attempts. Ask the operator to clear leftover processes, containers and occupied ports, and fix any failing recipe teardown.";
+  db.updateRun(run, { check_run_id: 31, status: "failed", outcome: "FAIL", error });
+
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, { jobId })).status, 200);
+  const check = gh.checks.at(-1);
+  assert.equal(check?.status, "completed");
+  assert.equal(check?.conclusion, "neutral");
+  assert.ok(check?.title?.includes("Linux SSH host (SSH_HOST)"));
+  assert.ok(check?.summary?.includes(error));
+});
+
 test("internal API: a module's wait goes to the orchestrator; a job waiting for the module counts as waiting for a sandbox, not for CI", async () => {
   const module: ServerModule = { name: "billing", admit: () => ({ waitMs: 60_000.4, reason: "the free tier's sandbox starts are used for this hour" }) };
   const { db, p, call } = setup({ module });
