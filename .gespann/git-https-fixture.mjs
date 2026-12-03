@@ -3,9 +3,11 @@ import { once } from "node:events";
 import { readFileSync, statSync } from "node:fs";
 import { createServer } from "node:https";
 import { join } from "node:path";
+import { checkoutTokens } from "./github-checkout-tokens.mjs";
 
 const state = process.env.ACCEPTANCE_STATE_DIR ?? "/fixture-state";
 const remotes = join(state, "remotes");
+const checkout = checkoutTokens(state);
 const tls = process.env.ACCEPTANCE_GIT_TLS_DIR ?? "/run/fixture-git";
 const repoPath = /^\/(?:(?:acceptance-fixture\/(gespann-demo|extra-demo|queue-demo|guest-demo|redis-demo)|fixture-transferred\/(gespann-demo))|tobiasosDev\/(gespann-core))\.git\/(info\/refs|git-upload-pack)$/;
 
@@ -20,7 +22,14 @@ const server = createServer({
   const upload = operation === "git-upload-pack" && request.method === "POST";
   if (!discovery && !upload) return response.writeHead(404).end();
 
-  const root = match[3] ? "/opt/fixture" : remotes;
+  if (!match[3]) {
+    const fullName = url.pathname.slice(1, url.pathname.indexOf(".git/"));
+    const status = checkout.gitStatus(request.headers.authorization, fullName);
+    if (status === 401) return response.writeHead(401, { "WWW-Authenticate": 'Basic realm="GitHub"' }).end();
+    if (status !== 200) return response.writeHead(status).end();
+  }
+
+  const root = match[3] ? process.env.ACCEPTANCE_GIT_PUBLIC_ROOT ?? "/opt/fixture" : remotes;
   const repo = `${match[1] ?? match[2] ?? match[3]}.git`;
   let identity;
   try {
