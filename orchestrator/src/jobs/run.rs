@@ -865,7 +865,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         Ok(())
     }).await;
     let wait = if cx.stopped() { 0 } else { 600 };
-    let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --repair-worker --wait {wait}", b.repo, b.recipe, run.pr, run.head, run.base));
+    let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait} --repair-worker", b.repo, b.recipe, run.pr, run.head, run.base));
     let cancelled = || cx.stopped();
     // Always tear down the copy. A takeover must rejudge if it can now deliver the saved plan.
     let finish_key = k(if saved_plan.is_ok() { "finish" } else { "finish.without-plan" });
