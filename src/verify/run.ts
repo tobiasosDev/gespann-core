@@ -1057,7 +1057,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, m
   const failedRequired = alongside.filter((a) => a.required && a.exit !== 0);
   let outcome = judged.outcome;
   if (failedRequired.length) {
-    outcome = "FAIL";
+    judged.outcome = outcome = "FAIL";
     judged.problems.push(...failedRequired.map((a) => `alongside check "${a.name}" ${a.exit === null ? "did not finish" : `exited ${a.exit}`}`));
   }
   proxyCounts(ctx, r);
@@ -1157,6 +1157,7 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
 function unshownProof(judged: Judged, outcome: Judged["outcome"], missing: string[]): Judged["outcome"] {
   if (!missing.length) return outcome;
   if (outcome === "PASS") {
+    judged.unshown = [...(judged.unshown ?? []), ...missing];
     judged.problems.push(...missing);
     return (judged.outcome = "BLOCKED");
   }

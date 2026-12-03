@@ -775,10 +775,11 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     let written = if missed || checks.iter().any(|c| c["result"] == "fail") { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
     // A failure marked as already on the base branch is not the PR's (`judge` in verdict.ts); the base test checks the mark later.
     let failed = checks.iter().any(|c| c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()));
-    // A second test whose finish made a PASS BLOCKED for proof it did not have names that proof in `problems`
-    // (`unshownProof` in run.ts): no rejected report, but evidence the merged result still lacks.
-    let unshown_second = second["outcome"] == "BLOCKED";
-    let (mut problems, mut unshown): (Vec<Value>, Vec<Value>) = if unshown_second { (vec![], list(second, "problems")) } else { (list(second, "problems"), vec![]) };
+    // Only sandbox-identified proof gaps are recoverable. Required project checks
+    // can fail alongside a blocked tester verdict, including on older runners.
+    let marked = list(second, "unshown");
+    let (mut unshown, mut problems): (Vec<Value>, Vec<Value>) =
+        list(second, "problems").into_iter().partition(|p| marked.contains(p));
     let mut outcome = if missed || failed { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
     let mut warnings: Vec<Value> = list(second, "proofWarnings");
     if outcome == "PASS" {
@@ -791,10 +792,13 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
             unshown.push(Value::String("PASS without a screenshot in proof".into()));
         }
     }
+    let mut blocking_proof = vec![];
     if !problems.is_empty() {
         outcome = "FAIL";
+        warnings.extend(unshown);
     } else if outcome == "PASS" && !unshown.is_empty() {
         outcome = "BLOCKED";
+        blocking_proof = unshown.clone();
         problems = unshown;
     } else {
         warnings.extend(unshown.into_iter().filter(|u| !list(second, "proofWarnings").contains(u)));
@@ -819,6 +823,7 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     judged["verdict"] = verdict;
     judged["outcome"] = Value::String(outcome.into());
     judged["problems"] = Value::Array(problems);
+    judged["unshown"] = Value::Array(blocking_proof);
     if !warnings.is_empty() {
         judged["proofWarnings"] = Value::Array(warnings);
     }
@@ -1289,8 +1294,19 @@ mod tests {
         let mut lacking = shown.clone();
         lacking["outcome"] = json!("BLOCKED");
         lacking["problems"] = json!(["Missing proof \"b.png\": file is missing."]);
+        lacking["unshown"] = lacking["problems"].clone();
         let merged = merge_settled(&settled, &lacking);
         assert_eq!((merged["outcome"].as_str(), merged["problems"].clone()), (Some("BLOCKED"), json!(["Missing proof \"b.png\": file is missing."])));
+    }
+
+    #[test]
+    fn blocked_retest_preserves_required_alongside_failure() {
+        let settled = json!({"checks":[{"expect":"A","result":"pass"},{"expect":"B","result":"blocked"}]});
+        let mut second = judged_of(json!({"verdict":"BLOCKED","checks":[{"expect":"B","result":"blocked"}]}));
+        second["problems"] = json!(["alongside check \"e2e\" exited 1"]);
+        let merged = merge_settled(&settled, &second);
+        assert_eq!(merged["outcome"], "FAIL");
+        assert_eq!(merged["problems"], second["problems"]);
     }
 
     fn judged_of(verdict: Value) -> Value {

@@ -129,6 +129,7 @@ test("finish blocks a PASS whose cited proof the manifest finds missing or broke
   pass(["ghost.png"]);
   const ghost = await finish(c, r, 0);
   assert.equal(ghost.outcome, "BLOCKED");
+  assert.deepEqual(ghost.judged.unshown, ghost.judged.problems);
   assert.deepEqual(ghost.judged.problems, ['Missing proof "ghost.png": file is missing.']);
   writeFileSync(join(c.out, "home.png"), "invalid");
   pass(["home.png"]);
@@ -138,6 +139,7 @@ test("finish blocks a PASS whose cited proof the manifest finds missing or broke
   pass([]);
   const none = await finish(c, r, 0);
   assert.equal(none.outcome, "BLOCKED");
+  assert.deepEqual(none.judged.unshown, none.judged.problems);
   assert.deepEqual(none.judged.problems, ["PASS without a screenshot in proof"]);
   writeFileSync(join(c.out, "home.png"), PNG);
   pass(["home.png"]);
@@ -238,6 +240,19 @@ test("a failed required alongside check turns PASS into FAIL; a missing verdict 
   assert.equal(f.outcome, "FAIL");
   assert.ok(f.judged.problems.includes("the tester wrote no verdict.json"));
   assert.ok(f.judged.problems.some((x) => /golden" exited 4/.test(x)));
+});
+
+test("a required alongside failure overrides the tester's BLOCKED verdict", async () => {
+  const c = ctx();
+  const r = parseRecipe(RECIPE.replace(`echo "golden ok" > "$GESPANN_WORK/golden.md"`, "exit 4"));
+  assert.ok((await prepare(c, r)).ok);
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({
+    verdict: "BLOCKED", summary: "Missing data", checks: [{ expect: "B", observed: "missing seed", result: "blocked" }], proof: [],
+  }));
+  const result = await finish(c, r, 10_000);
+  assert.equal(result.outcome, "FAIL");
+  assert.equal(result.judged.outcome, "FAIL");
+  assert.deepEqual(result.judged.problems, ['alongside check "golden" exited 4']);
 });
 
 test("judge enforces the verdict rules", () => {

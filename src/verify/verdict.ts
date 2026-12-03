@@ -139,6 +139,8 @@ export interface Judged {
    * reasons in `problems`.
    */
   proofWarnings?: string[];
+  /** Proof gaps that blocked a tester PASS, also listed in problems for display. */
+  unshown?: string[];
   cuts?: { from: string; id: string; file: string }[];
   attachments?: { path: string; file: string }[];
   /** The verdict as written, when it was readable at all. */
@@ -459,11 +461,12 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
   let outcome = problems.length ? "FAIL" : (kind as VerdictKind);
   // A PASS whose proof is missing when it is judged claims what it did not show: BLOCKED with the reasons, never PASS
   // and never FAIL (the copy, not the PR, lacks the picture). Other verdicts keep their outcome and name the gap.
-  if (outcome === "PASS" && unshown.length) {
+  const blockedByProof = outcome === "PASS" && unshown.length > 0;
+  if (blockedByProof) {
     outcome = "BLOCKED";
     problems.push(...unshown);
   } else proofWarnings.push(...unshown);
-  return { verdict, outcome, problems, ...(notes.length ? { notes } : {}), ...(proofWarnings.length ? { proofWarnings } : {}) };
+  return { verdict, outcome, problems, ...(blockedByProof ? { unshown } : {}), ...(notes.length ? { notes } : {}), ...(proofWarnings.length ? { proofWarnings } : {}) };
 }
 
 export function missingProofWarnings(verdict: Verdict, exists: (file: string) => boolean): string[] {
