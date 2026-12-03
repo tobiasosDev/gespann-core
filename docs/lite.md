@@ -8,7 +8,7 @@ You need Docker (Docker Desktop, OrbStack, or Docker Engine on Linux) and Node â
 
 ## Start
 
-Install the [prebuilt CLI](../README.md#cli), then run:
+Install the [CLI](../README.md#cli), then run:
 
 ```bash
 gespann lite start

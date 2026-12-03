@@ -1,6 +1,6 @@
 {
   "name": "gespann",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Acceptance testing for coding agents: an independent agent tests each PR in a production-near environment and reports a verdict back to Claude Code and Codex.",
   "license": "FSL-1.1-ALv2",
   "type": "module",
@@ -23,7 +23,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json && vite build --config web/vite.config.ts",
     "build:runner": "tsc -p tsconfig.build.json",
-    "prepare": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build:runner",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json",
     "test": "node --test 'test/**/*.test.ts'",
     "lint": "eslint . --max-warnings 0",

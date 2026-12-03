@@ -31,6 +31,7 @@ bash scripts/package-cli.sh "$repo"
 check_install() {
   local spec=$1
   local prefix=$2
+  local expected_version=$3
   local -a options=(--prefix "$prefix" --cache "$prefix/cache" --no-audit --no-fund)
   if [[ "$(npm --version | cut -d. -f1)" -ge 12 ]]; then
     options+=(--allow-git=root)
@@ -38,15 +39,20 @@ check_install() {
   (
     cd "$package_test_dir"
     npm i -g "$spec" "${options[@]}"
-    test "$("$prefix/bin/gespann" --version)" = "$version"
+    test "$("$prefix/bin/gespann" --version)" = "$expected_version"
     "$prefix/bin/gespann" --help
     "$prefix/bin/gespann" lite start --help
     test -s "$prefix/lib/node_modules/gespann/dist/web/index.html"
   )
 }
 
-check_install "git+file://$repo#cli-v$version" "$package_test_dir/from-build"
-check_install "github:tobiasosDev/gespann-core#cli-v$version" "$package_test_dir/from-github"
+check_install "git+file://$repo#cli-v$version" "$package_test_dir/from-build" "$version"
+published_version=$(node scripts/read-cli-release.mjs < README.md)
+if [[ -n "$published_version" ]]; then
+  check_install "github:tobiasosDev/gespann-core#cli-v$published_version" "$package_test_dir/from-github" "$published_version"
+else
+  echo "README.md documents a source install. The tarball check below covers that path."
+fi
 
 echo "+++ npm pack builds an installable tarball from clean source"
 source_dir="$package_test_dir/source"
@@ -62,7 +68,7 @@ git archive HEAD | tar -x -C "$source_dir"
 )
 ln -s "$PWD/node_modules" "$source_dir/node_modules"
 (cd "$source_dir" && npm pack --pack-destination "$package_test_dir")
-check_install "$package_test_dir/gespann-$version.tgz" "$package_test_dir/from-tarball"
+check_install "$package_test_dir/gespann-$version.tgz" "$package_test_dir/from-tarball" "$version"
 
 echo "+++ the Docker image ships the CLI and web build"
 docker build --tag "$image" .
