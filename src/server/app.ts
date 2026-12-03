@@ -464,12 +464,12 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/api/settings/codex/login", (c) => {
     if (!orchestratorPresent(db)) throw new HttpError(409, "the orchestrator is not running, and Codex sign-in needs it; try again in a minute");
     // The orchestrator runs the sign-in for every pending user; one already waiting keeps its sign-in.
-    if (db.codex(me(c).id)?.codex_state !== "pending") db.setCodex(me(c).id, { codex_state: "pending", codex_login: null });
+    db.requestDeviceLogin(me(c).id, "codex");
     return c.json({ ok: true });
   });
 
   app.post("/api/settings/codex/logout", (c) => {
-    db.setCodex(me(c).id, { codex_state: "none", codex_login: null, codex_auth: null, codex_account: null });
+    db.setCodex(me(c).id, { codex_state: "none", codex_login: null, codex_login_request: null, codex_auth: null, codex_account: null });
     return c.json({ ok: true });
   });
 
@@ -547,7 +547,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       throw err;
     }
     // A pasted key ends a sign-in still waiting for its code, so that sign-in cannot replace it later.
-    const signIn = (SIGN_IN_AGENTS as readonly string[]).includes(agent) ? { login_state: null, login: null } : {};
+    const signIn = (SIGN_IN_AGENTS as readonly string[]).includes(agent) ? { login_state: null, login: null, login_request: null } : {};
     db.setKeyAgent(me(c).id, agent, { key: seal(config.sessionSecret, checked.key), label: checked.label, ...signIn });
     db.autoSetup(me(c).id);
     return c.json({ ok: true, label: checked.label });
@@ -557,7 +557,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const agent = c.req.param("agent");
     if (!isKeyAgent(agent)) throw new HttpError(404, "no such agent");
     // Only Copilot and Grok have sign-in columns; Grok's sign-in itself goes too.
-    const signIn = (SIGN_IN_AGENTS as readonly string[]).includes(agent) ? { login_state: null, login: null } : {};
+    const signIn = (SIGN_IN_AGENTS as readonly string[]).includes(agent) ? { login_state: null, login: null, login_request: null } : {};
     db.setKeyAgent(me(c).id, agent, { key: null, label: null, ...signIn, ...(agent === "grok" ? { auth: null } : {}) });
     return c.json({ ok: true });
   });
@@ -565,10 +565,10 @@ export function createApp(d: AppDeps): Hono<Env> {
   // Copilot and Grok sign in with a device code: the orchestrator runs `copilot login` or `grok login` in a
   // short-lived sandbox for every pending user and shows the code here, as for Codex.
   app.post("/api/settings/agents/:agent/login", (c) => {
-    const agent = c.req.param("agent");
-    if (!isKeyAgent(agent) || !KEY_AGENT_INFO[agent].signIn) throw new HttpError(404, "no sign-in for this agent");
+    const agent = SIGN_IN_AGENTS.find((a) => a === c.req.param("agent"));
+    if (!agent) throw new HttpError(404, "no sign-in for this agent");
     if (!orchestratorPresent(db)) throw new HttpError(409, "the orchestrator is not running, and the sign-in needs it; try again in a minute");
-    if (db.agent(me(c).id)?.[agent].login?.state !== "pending") db.setKeyAgent(me(c).id, agent, { login_state: "pending", login: null });
+    db.requestDeviceLogin(me(c).id, agent);
     return c.json({ ok: true });
   });
 

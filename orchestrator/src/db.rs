@@ -327,6 +327,19 @@ fn ensure_own(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             }
         }
     }
+    for (state, progress, request) in [
+        ("codex_state", "codex_login", "codex_login_request"),
+        ("copilot_login_state", "copilot_login", "copilot_login_request"),
+        ("grok_login_state", "grok_login", "grok_login_request"),
+    ] {
+        if let Err(e) = conn.execute_batch(&format!("alter table users add column {request} text")) {
+            if !e.to_string().contains("duplicate column") {
+                return Err(e);
+            }
+        }
+        // An upgrade restarts pending sign-ins with new codes and assigns each its own request.
+        conn.execute(&format!("update users set {request} = lower(hex(randomblob(16))), {progress} = null where {state} = 'pending' and {request} is null"), [])?;
+    }
     // slots.fork: the UI adds it too; a fork run's sandbox must never be taken for another job.
     if let Err(e) = conn.execute_batch("alter table slots add column fork integer not null default 0") {
         if !e.to_string().contains("duplicate column") {

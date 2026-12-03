@@ -294,6 +294,15 @@ test("API: Claude Code, Copilot and Grok keys and models; setup starts once the 
   assert.equal((await post("/settings/agent", { agent: "grok" })).status, 200);
   assert.equal((await post("/settings/agents/grok/logout", {})).status, 200);
   assert.equal((await post("/settings/agents/grok/login", {})).status, 200);
+  const grokRequest = () => (db.sql.prepare("select grok_login_request as request from users where id = ?").get(u.id) as { request: string | null }).request;
+  const firstRequest = grokRequest();
+  assert.ok(firstRequest);
+  assert.equal((await post("/settings/agents/grok/login", {})).status, 200);
+  assert.equal(grokRequest(), firstRequest, "a repeated login keeps the code request");
+  assert.equal((await post("/settings/agents/grok/logout", {})).status, 200);
+  assert.equal(grokRequest(), null, "disconnect invalidates the request");
+  assert.equal((await post("/settings/agents/grok/login", {})).status, 200);
+  assert.ok(grokRequest() && grokRequest() !== firstRequest, "reconnecting starts a distinct request");
   let grok = (await get("/settings")).keyAgents.find((a: { id: string }) => a.id === "grok");
   assert.deepEqual([grok.connected, grok.login.state, grok.signIn], [false, "pending", "Sign in with xAI"]);
   assert.ok(grok.steps.length >= 2, "the card says how to get a key");
@@ -301,7 +310,7 @@ test("API: Claude Code, Copilot and Grok keys and models; setup starts once the 
   grok = (await get("/settings")).keyAgents.find((a: { id: string }) => a.id === "grok");
   assert.equal(grok.login.code, "AB12-CD34");
   // What the orchestrator writes once the code was confirmed.
-  db.setKeyAgent(u.id, "grok", { auth: "sealed-auth-json", label: "xAI account t@example.com", login_state: "connected", login: null });
+  db.setKeyAgent(u.id, "grok", { auth: "sealed-auth-json", label: "xAI account t@example.com", login_state: "connected", login: null, login_request: null });
   assert.equal(db.agentReady(u.id), true, "the sign-in alone runs Grok");
   grok = (await get("/settings")).keyAgents.find((a: { id: string }) => a.id === "grok");
   assert.deepEqual([grok.connected, grok.label], [true, "xAI account t@example.com"]);
