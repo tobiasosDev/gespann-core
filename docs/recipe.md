@@ -81,7 +81,7 @@ cleanup:
 
 ## CI polling
 
-Jobs on the same commit share a short-lived CI result, and long-running CI is polled less often. When GitHub rate limits an installation, its CI reads pause until GitHub's retry time. If GitHub cannot list all the CI results, the run log says so and the run waits until it can read the results or the hour elapses.
+Jobs on the same commit share a short-lived CI result, and long-running CI is polled less often. When GitHub rate limits an installation, servers sharing a database pause its CI reads until GitHub's retry time. A run waiting on that cooldown can proceed after an hour without polling GitHub again. The run log explains when CI results could not be read.
 
 ## Order
 

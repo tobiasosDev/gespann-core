@@ -235,19 +235,21 @@ export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: 
 /** "go" when the run may take a sandbox now; otherwise the job went back into the queue or the run ended. */
 export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run, log: (s: string) => void): Promise<"go" | "later" | "skipped"> {
   if (p.source) return "go";
-  const age = Date.now() - Date.parse(run.created);
+  const created = Date.parse(run.created);
   let checks: OtherChecks | null = null;
   let unread = "";
   let retryAt = 0;
   try {
-    checks = await d.github().otherChecks(p.installation_id, p.repo, run.head);
+    checks = await d.github().otherChecks(p.installation_id, p.repo, run.head, d.db);
   } catch (err) {
     unread = (err as Error).message.slice(0, 200);
     if (err instanceof GithubRateLimited) retryAt = err.retryAt;
   }
   if (d.db.run_(run.id)?.status === "cancelled") return "go";
+  const now = Date.now();
+  const age = now - created;
   // Spread retries across jobs that were deferred to the same installation reset time.
-  const retryIn = retryAt ? retryAt - Date.now() + (job.id % 30) * 1000 : 0;
+  const retryIn = retryAt ? retryAt - now + (job.id % 30) * 1000 : 0;
   const step: CiStep = checks
     ? ciStep(checks, age)
     : age >= CI_MAX_WAIT_MS
@@ -268,7 +270,7 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
     log(step.line);
     if (run.check_run_id && !retryAt) await pendingCheck(d, p, run, { status: "queued", title: "Waiting for the other checks", summary: `gespann tests this PR once its other checks pass. ${step.line[0]?.toUpperCase()}${step.line.slice(1)}.` });
   }
-  d.db.deferJob(job.id, new Date(Date.now() + step.ms).toISOString());
+  d.db.deferJob(job.id, new Date(Math.min(now + step.ms, created + CI_MAX_WAIT_MS)).toISOString());
   return "later";
 }
 

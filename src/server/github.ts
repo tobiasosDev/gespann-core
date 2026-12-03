@@ -1,5 +1,6 @@
 import { createHmac, createSign, timingSafeEqual } from "node:crypto";
 import type { GithubApp } from "./config.ts";
+import type { Db } from "./db.ts";
 import type { ImageLink } from "./references.ts";
 import type { DiffFile } from "./scan.ts";
 
@@ -193,7 +194,6 @@ export class Github {
 
   private readonly ciReads = new Map<string, Promise<OtherChecks>>();
   private readonly ciCache = new Map<string, { checks: OtherChecks; expires: number }>();
-  private readonly ciBackoff = new Map<number, { retryAt: number; failures: number }>();
 
   constructor(app: GithubApp, fetchImpl: typeof fetch = fetch) {
     this.app = app;
@@ -398,14 +398,14 @@ export class Github {
   }
 
   /** Repeated jobs for the same commit share CI reads; a failed read never enters the cache. */
-  async otherChecks(installationId: number, repo: string, sha: string): Promise<OtherChecks> {
+  async otherChecks(installationId: number, repo: string, sha: string, db: Db): Promise<OtherChecks> {
     const key = `${installationId}:${repo.toLowerCase()}:${sha}`;
     const cached = this.ciCache.get(key);
     if (cached && cached.expires > Date.now()) return cached.checks;
     const active = this.ciReads.get(key);
     if (active) return active;
 
-    const read = this.readOtherChecks(installationId, repo, sha).then((checks) => {
+    const read = this.readOtherChecks(installationId, repo, sha, db).then((checks) => {
       this.ciCache.delete(key);
       this.ciCache.set(key, { checks, expires: Date.now() + CI_CACHE_MS });
       if (this.ciCache.size > CI_CACHE_LIMIT) this.ciCache.delete(this.ciCache.keys().next().value!);
@@ -415,25 +415,26 @@ export class Github {
     return read;
   }
 
-  private assertCiAvailable(installationId: number): void {
-    const until = this.ciBackoff.get(installationId)?.retryAt ?? 0;
+  private assertCiAvailable(installationId: number, db: Db): void {
+    const until = db.ciRetryAt(installationId);
     if (until > Date.now()) throw new GithubRateLimited(until);
   }
 
-  private async readCiPages<T, K extends string>(installationId: number, token: string, path: string, key: K): Promise<T[] | null> {
+  private async readCiPages<T, K extends string>(installationId: number, token: string, path: string, key: K, db: Db): Promise<T[] | null> {
     const out: T[] = [];
     const url = new URL(path, API);
     url.searchParams.set("per_page", String(CI_PAGE_SIZE));
     let total = 0;
     for (let page = 1; page <= CI_PAGE_LIMIT; page++) {
-      this.assertCiAvailable(installationId);
+      this.assertCiAvailable(installationId, db);
       url.searchParams.set("page", String(page));
       let hasNext = false;
       try {
         const result = await request<Record<K, T[]> & { total_count?: number }>(token, "GET", url.href, undefined, this.fetchImpl, undefined, (headers) => {
           hasNext = /;\s*rel="next"/.test(headers.get("link") ?? "");
           const until = resetTime(headers);
-          if (until > Math.max(Date.now(), this.ciBackoff.get(installationId)?.retryAt ?? 0)) this.ciBackoff.set(installationId, { retryAt: until, failures: 0 });
+          const now = Date.now();
+          if (until > now) db.deferCiReads(installationId, now, until, false);
         });
         out.push(...result[key]);
         total = Math.max(total, result.total_count ?? 0);
@@ -448,26 +449,22 @@ export class Github {
     throw new Error(`GitHub did not list all CI results for ${key} (read ${out.length}${total ? ` of ${total}` : ""}).`);
   }
 
-  private async readOtherChecks(installationId: number, repo: string, sha: string): Promise<OtherChecks> {
-    this.assertCiAvailable(installationId);
+  private async readOtherChecks(installationId: number, repo: string, sha: string, db: Db): Promise<OtherChecks> {
+    this.assertCiAvailable(installationId, db);
     try {
       const token = await this.installationToken(installationId);
       const path = `/repos/${repo}/commits/${sha}`;
-      const runs = await this.readCiPages<CheckRun, "check_runs">(installationId, token, `${path}/check-runs?filter=latest`, "check_runs");
-      const statuses = await this.readCiPages<CommitStatus, "statuses">(installationId, token, `${path}/status`, "statuses");
-      if ((this.ciBackoff.get(installationId)?.retryAt ?? 0) <= Date.now()) this.ciBackoff.delete(installationId);
+      const runs = await this.readCiPages<CheckRun, "check_runs">(installationId, token, `${path}/check-runs?filter=latest`, "check_runs", db);
+      const statuses = await this.readCiPages<CommitStatus, "statuses">(installationId, token, `${path}/status`, "statuses", db);
+      const until = db.ciRetryAt(installationId);
+      if (until && until <= Date.now()) db.clearExpiredCiBackoff(installationId, Date.now());
       const checks = otherChecks(runs ?? [], statuses, this.app.slug);
       return runs === null ? { ...checks, checkRuns: false } : checks;
     } catch (err) {
       if (!(err instanceof GithubError) || !isRateLimit(err)) throw err;
       const now = Date.now();
-      const prior = this.ciBackoff.get(installationId);
-      // Concurrent responses can report different retry times. Keep the latest deadline.
-      const failures = (prior?.failures ?? 0) + (prior && prior.retryAt > now ? 0 : 1);
       const advertised = Math.max(resetTime(err.headers), retryTime(err.headers, now));
-      const retryAt = Math.max(prior?.retryAt ?? 0, advertised > now ? advertised : now + 60_000 * 2 ** Math.min(Math.max(0, failures - 1), 4));
-      this.ciBackoff.set(installationId, { retryAt, failures });
-      throw new GithubRateLimited(retryAt);
+      throw new GithubRateLimited(db.deferCiReads(installationId, now, advertised, true));
     }
   }
 

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { loadConfig } from "../src/server/config.ts";
+import { type GithubApp, loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { type CheckRun, Github, GithubRateLimited, type OtherChecks, otherChecks } from "../src/server/github.ts";
 import { awaitChecks, CI_GRACE_MS, CI_MAX_WAIT_MS, CI_POLL_MS, ciStep, report } from "../src/server/jobs.ts";
@@ -117,7 +117,9 @@ test("ci stage: a run whose other checks passed may take a sandbox", async () =>
   assert.notEqual(t.db.run_(t.id)?.outcome, "SKIP");
 });
 
-test("github: a source GitHub refuses for good (404) counts as none; a 502 throws so the run asks again", async () => {
+test("github: a source GitHub refuses for good (404) counts as none; a 502 throws so the run asks again", async (t) => {
+  const db = new Db(":memory:");
+  t.after(() => db.sql.close());
   const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   let statusCode = 404;
   const fetchImpl = (async (url: string) => {
@@ -129,9 +131,9 @@ test("github: a source GitHub refuses for good (404) counts as none; a 502 throw
     return json({ message: "Not Found" }, 404);
   }) as typeof fetch;
   const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
-  assert.deepEqual(await gh.otherChecks(9, "acme/shop", "h"), { pending: [], failed: [], passed: ["buildkite/acme"], statuses: true, checkRuns: false });
+  assert.deepEqual(await gh.otherChecks(9, "acme/shop", "h", db), { pending: [], failed: [], passed: ["buildkite/acme"], statuses: true, checkRuns: false });
   statusCode = 502;
-  await assert.rejects(gh.otherChecks(9, "acme/shop", "different-head"), /GitHub 502/);
+  await assert.rejects(gh.otherChecks(9, "acme/shop", "different-head", db), /GitHub 502/);
 });
 
 test("ci stage: a merge gate switched off while the test runs makes its FAIL neutral, and switched on makes it fail", async () => {
@@ -154,4 +156,31 @@ test("ci stage: a throttled read defers until GitHub's retry time and sends no c
   assert.ok(Date.parse(job.not_before!) >= retryAt);
   assert.match(job.log, /GitHub is rate limiting this installation/);
   assert.deepEqual(t.updates, []);
+});
+
+test("ci stage: an installation cooldown cannot hold the job past its one-hour fallback", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const s = setup(none);
+  t.after(() => {
+    s.db.sql.close();
+    rmSync(s.deps.config.dataDir, { recursive: true, force: true });
+  });
+  const deadline = now + 60_000;
+  s.db.updateRun(s.id, { created: new Date(deadline - CI_MAX_WAIT_MS).toISOString() });
+  let requests = 0;
+  const gh = new Github({} as GithubApp, async () => {
+    requests++;
+    return new Response(null, { status: 429, headers: { "retry-after": "3600" } });
+  });
+  t.mock.method(gh, "installationToken", async () => "test");
+  s.deps.github = () => gh;
+
+  assert.equal(await s.ask(), "later");
+  assert.equal(s.db.job(s.job.id)?.not_before, new Date(deadline).toISOString());
+  now = deadline;
+  startJob(s.db, s.job.id);
+  assert.equal(await s.ask(), "go");
+  assert.match(s.db.job(s.job.id)?.log ?? "", /rate limiting this installation\): testing anyway/);
+  assert.equal(requests, 1, "fallback does not poll GitHub during the cooldown");
 });
