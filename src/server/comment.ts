@@ -493,7 +493,11 @@ export function renderComment(c: CommentInput): string {
   const interrupted = c.judged?.interruptedRetest;
   if (interrupted) {
     top.push("", `Retest interrupted. ${cell(interrupted.reason, 400)} The first verdict stands.`);
-    for (const check of interrupted.partialChecks) top.push(`- ${cell(check.expect ?? check.id?.toString() ?? "Check", 160)}: ${cell(check.observed ?? check.result, 200)}`);
+    for (const check of interrupted.partialChecks) {
+      const label = typeof check.expect === "string" ? check.expect : "Check";
+      const observed = typeof check.observed === "string" ? check.observed : check.result;
+      top.push(`- ${cell(label, 160)}: ${cell(observed, 200)}`);
+    }
   }
   if (c.gate) top.push("", c.gate);
   top.push(...trackerNotice);
