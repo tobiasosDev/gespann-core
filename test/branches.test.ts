@@ -75,7 +75,7 @@ function setup(recipe = RECIPE()) {
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
   db.updateProject(id, { setup: "ready", active: 1, recipe });
-  db.setRepos(u.id, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: true, default_branch: "main" }]);
+  db.setRepos(u.id, [{ role: "read", repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: true, default_branch: "main" }]);
   db.createSession("s".repeat(64), u.id);
   const gh = new FakeGithub();
   const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true });

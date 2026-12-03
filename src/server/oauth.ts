@@ -1,3 +1,4 @@
+import { GRANT_CHECK_MESSAGE } from "./roles.ts";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -236,7 +237,7 @@ ${ask.scope === "read write" ? html`<li>Rerun a pull request, at most 3 times pe
 
   const retryConsent = (c: Context) => page(c, 400, html`<h1>Please try again</h1><p>Your gespann sign-in changed. Start the connection from your agent again.</p>`);
   app.post("/oauth/authorize", async (c, next) => {
-    if (!fresh(c.get("user")) || !c.get("session")) return retryConsent(c);
+    if (!c.get("user") || !c.get("session")) return retryConsent(c);
     return next();
   }, oauthBody, async (c) => {
     const form = Object.fromEntries(Object.entries(await c.req.parseBody()).map(([k, v]) => [k, typeof v === "string" ? v : undefined]));
@@ -286,7 +287,7 @@ ${ask.scope === "read write" ? html`<li>Rerun a pull request, at most 3 times pe
       // Recheck stale grants before rotating. A transient outage leaves the token available for retry.
       const owner = db.oauthRefreshUser(f("refresh_token"), client.id);
       const access = owner ? await d.access(owner) : "relink";
-      if (access === "failed") return oauthError(c, 503, "temporarily_unavailable", "GitHub access could not be checked. Retry shortly.");
+      if (access === "failed") return oauthError(c, 503, "temporarily_unavailable", GRANT_CHECK_MESSAGE);
       const r = db.refreshOAuthToken(f("refresh_token"), client.id, () => access === "ok", requested);
       if (r === "scope") return oauthError(c, 400, "invalid_scope", "the scope exceeds the original grant; reconnect your agent to request write access");
       if (r === "unknown") return oauthError(c, 400, "invalid_grant", "the refresh token is unknown, revoked or expired; sign in again");

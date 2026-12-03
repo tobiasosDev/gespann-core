@@ -51,7 +51,7 @@ function github() {
       calls.push(`installations ${t}`);
       return [{ id: 9, account: "acme" }];
     },
-    userRepos: async () => [{ id: 1, full_name: "acme/shop", default_branch: "main", private: true }],
+    userRepos: async () => [{ id: 1, full_name: "acme/shop", default_branch: "main", private: true, permissions: { admin: true, push: true } }],
     installUrl: () => "https://github.com/apps/x/installations/new",
     authorizeUrl: (_r: string, state: string) => `https://github.com/login/oauth/authorize?state=${state}`,
   };
@@ -250,7 +250,7 @@ test("an existing session and both agent credentials lose project access after a
   const web = { Cookie: `gs=${session}` };
   const project = db.createProject({ owner_id: 1, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
   const personal = db.createToken(1, "editor").token;
-  const oauth = db.createOAuthToken(1, "client", "editor").access;
+  const oauth = db.createOAuthToken(1, "client", "editor", "read write").access;
   const previousGrants = db.repos(1);
   gh.userRepos = async () => [];
   db.sql.prepare("update users set repos_synced = ?").run(new Date(Date.now() - 301_000).toISOString());
@@ -281,7 +281,7 @@ test("operator revocation ends browser and agent credentials and prevents OAuth 
   const { db, viaGithub } = setup();
   const session = cookies(await viaGithub("", false)).gs!;
   const token = db.createToken(1, "editor").token;
-  const oauth = db.createOAuthToken(1, "client", "editor");
+  const oauth = db.createOAuthToken(1, "client", "editor", "read write");
   const server = createApp({ db, config: { ...config, adminToken: "operator-test" }, github: () => github().gh as unknown as Github, githubReady: () => true });
   assert.equal((await server.request("/ops/users/7/revoke", { method: "POST" })).status, 404);
   assert.equal((await server.request("/ops/users/7/revoke", { method: "POST", headers: { Authorization: "Bearer operator-test" } })).status, 200);

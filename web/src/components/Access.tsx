@@ -113,7 +113,7 @@ function AccessRow({ projectId, entry, own, focused, onChange }: { projectId: nu
           <p className="w-full text-small text-muted-foreground">Kept encrypted and never shown again. Code under test can read it while such a run starts, so use a test account with a small budget.</p>
         </form>
       )}
-      {!own && !entry.key && entry.listed && <p className="mt-1 text-small text-muted-foreground">Only the project's owner can store a key.</p>}
+      {!own && !entry.key && entry.listed && <p className="mt-1 text-small text-muted-foreground">The project creator or a GitHub repository admin can store a key.</p>}
       {error && <p className="mt-2 text-body text-bad">{error}</p>}
     </div>
   );

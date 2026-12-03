@@ -249,14 +249,21 @@ export class Github {
   }
 
   /** Repositories of one installation that this user can access (user token). */
-  async userRepos(userToken: string, installationId: number, signal?: AbortSignal): Promise<{ id: number; full_name: string; default_branch: string; private: boolean }[]> {
-    const out: { id: number; full_name: string; default_branch: string; private: boolean }[] = [];
+  async userRepos(userToken: string, installationId: number, signal?: AbortSignal): Promise<{ id: number; full_name: string; default_branch: string; private: boolean; permissions?: { admin?: boolean; push?: boolean } }[]> {
+    const out: { id: number; full_name: string; default_branch: string; private: boolean; permissions?: { admin?: boolean; push?: boolean } }[] = [];
     for (let page = 1; ; page++) {
       const r = await request<{ repositories: typeof out }>(userToken, "GET", `/user/installations/${installationId}/repositories?per_page=100&page=${page}`, undefined, this.fetchImpl, signal);
       out.push(...r.repositories);
       if (r.repositories.length < 100) break;
     }
     return out;
+  }
+
+  /** Effective base permission and immutable account ID, read with the installation token. */
+  collaboratorPermission(installationId: number, repo: string, login: string) {
+    return this.asInstallation<{ permission: string; user: { id: number } | null }>(
+      installationId, "GET", `/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`,
+    );
   }
 
   async installationRepos(installationId: number): Promise<{ id: number; full_name: string; default_branch: string; private: boolean }[]> {

@@ -1,3 +1,4 @@
+import type { ProjectRole } from "./roles.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -75,6 +76,7 @@ function readCutoffs() {
 }
 
 export interface UserRepo {
+  role: ProjectRole | null;
   repo_id: number;
   installation_id: number;
   account: string;
@@ -383,6 +385,22 @@ export class Db {
     this.sql = new DatabaseSync(path);
     this.sql.exec("pragma journal_mode = wal; pragma foreign_keys = on; pragma busy_timeout = 5000;");
     this.sql.exec(SCHEMA);
+    this.sql.exec("begin immediate");
+    try {
+      const role = this.sql.prepare("select dflt_value from pragma_table_info('user_repos') where name = 'role'").get();
+      if (!role) this.sql.exec("alter table user_repos add column role text");
+      else if (role.dflt_value === "'read'") {
+        // The earlier default made old grants indistinguishable from confirmed readers.
+        this.sql.exec(`alter table user_repos rename column role to old_role;
+          alter table user_repos add column role text;
+          update user_repos set role = old_role where old_role in ('run','manage');
+          alter table user_repos drop column old_role`);
+      }
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
@@ -722,7 +740,7 @@ export class Db {
       this.run("update users set repos_synced = ?, repos_dirty = null, repos_outage = 0 where id = ?", snapshot ? new Date(snapshot.started).toISOString() : now(), userId);
       for (const r of list) {
         this.run(
-          "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch) values (?, ?, ?, ?, ?, ?, ?)",
+          "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch, role) values (?, ?, ?, ?, ?, ?, ?, ?)",
           userId,
           r.repo_id,
           r.installation_id,
@@ -730,6 +748,7 @@ export class Db {
           r.full_name,
           r.private ? 1 : 0,
           r.default_branch,
+          r.role ?? null,
         );
         this.reconcileRepo(r);
       }
@@ -805,7 +824,18 @@ export class Db {
   }
 
   repos(userId: number): UserRepo[] {
-    return this.all<UserRepo>(`select repo_id, installation_id, account, full_name, private, default_branch from user_repos where user_id = ? and exists (select 1 from users u where u.id = user_id and ${readableGrants("u")}) order by account, full_name`, userId, ...readCutoffs());
+    return this.all<UserRepo>(`select repo_id, installation_id, account, full_name, private, default_branch, role from user_repos where user_id = ? and exists (select 1 from users u where u.id = user_id and ${readableGrants("u")}) order by account, full_name`, userId, ...readCutoffs());
+  }
+
+  unknownGrant(userId: number, repoId: number): UserRepo | undefined {
+    return this.one<UserRepo>("select * from user_repos where user_id = ? and repo_id = ? and role is null", userId, repoId);
+  }
+
+  cacheGrant(userId: number, repo: UserRepo, role: ProjectRole | null): void {
+    const where = "where user_id = ? and repo_id = ? and installation_id = ? and full_name = ? and role is null";
+    const keys = [userId, repo.repo_id, repo.installation_id, repo.full_name] as const;
+    if (role === null) this.run("delete from user_repos " + where, ...keys);
+    else this.run("update user_repos set role = ? " + where, role, ...keys);
   }
 
   /** The one user of a lite instance (login `local`), created when missing. */
@@ -841,8 +871,14 @@ export class Db {
   }
 
   canSee(userId: number, p: Project): boolean {
-    if (p.source !== null) return p.owner_id === userId;
-    return !!this.one(`select 1 from user_repos r join users u on u.id = r.user_id where r.user_id = ? and r.repo_id = ? and ${readableGrants("u")}`, userId, p.repo_id, ...readCutoffs());
+    return this.projectRole(userId, p) !== null;
+  }
+
+  projectRole(userId: number, p: Project): ProjectRole | null {
+    if (p.source !== null) return p.owner_id === userId ? "manage" : null;
+    const grant = this.one<{ role: ProjectRole | null }>(`select role from user_repos r join users u on u.id = r.user_id where user_id = ? and repo_id = ? and ${readableGrants("u")}`, userId, p.repo_id, ...readCutoffs());
+    if (!grant) return null;
+    return p.owner_id === userId ? "manage" : (grant.role ?? "read");
   }
 
   /** The lite project of the git repository at this path. */

@@ -40,7 +40,7 @@ if (process.env.ACCEPTANCE_QUEUE_PROJECT === "1") {
   if (process.env.ACCEPTANCE_MODULE_QUEUE === "1") repositories.push({ id: 2004, full_name: `${owner}/guest-demo`, private: true, default_branch: "main" });
 }
 export const repoAccess = repositories.map((r) => ({
-  repo_id: r.id, installation_id: installation, account: owner,
+  role: "read", repo_id: r.id, installation_id: installation, account: owner,
   full_name: r.full_name, private: r.private, default_branch: r.default_branch,
 }));
 export const githubAppSettings = {
@@ -173,7 +173,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     if (account && method === "GET") {
       if (path === "/user") return json(account);
       if (path === "/user/installations") return json({ installations: [{ id: installation, account: { login: owner } }] });
-      if (path === `/user/installations/${installation}/repositories`) return json({ repositories });
+      if (path === `/user/installations/${installation}/repositories`) return json({ repositories: repositories.map((r) => ({ ...r, permissions: { admin: account.id === user.id, push: account.id === user.id } })) });
     }
     if (bearer !== `Bearer ${installationToken}`) return json({ message: "Invalid fixture token" }, 401);
     if (method === "GET" && path === "/installation/repositories") return json({ repositories });

@@ -1,3 +1,4 @@
+import { githubRole } from "./roles.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -48,7 +49,7 @@ export async function syncRepos(db: Db, gh: Github, token: string, userId: numbe
   const started = Date.now();
   const repos = [];
   for (const i of await gh.userInstallations(token, signal)) {
-    for (const r of await gh.userRepos(token, i.id, signal)) repos.push({ repo_id: r.id, installation_id: i.id, account: i.account, full_name: r.full_name, private: r.private, default_branch: r.default_branch });
+    for (const r of await gh.userRepos(token, i.id, signal)) repos.push({ repo_id: r.id, role: githubRole(r.permissions), installation_id: i.id, account: i.account, full_name: r.full_name, private: r.private, default_branch: r.default_branch });
   }
   db.setRepos(userId, repos, { revision, previous: user?.repos_synced, dirty: user?.repos_dirty, started });
 }

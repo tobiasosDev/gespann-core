@@ -1,3 +1,4 @@
+import { GrantCheckError, permits, roleNeeded } from "./roles.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
@@ -25,6 +26,7 @@ export type Viewer = { userId: number; setup?: boolean; write?: boolean } | { op
 
 export interface McpDeps {
   beforeWrite?: () => Promise<boolean>;
+  resolveGrant: (userId: number, repoId: number) => Promise<void>;
   db: Db;
   dataDir: string;
   baseUrl: string;
@@ -230,6 +232,12 @@ function mayChange(v: Viewer): void {
     );
 }
 
+async function requireRole(d: McpDeps, v: Viewer, p: Project, required: "run" | "manage"): Promise<void> {
+  if ("operator" in v) return;
+  if (!p.source) await d.resolveGrant(v.userId, p.repo_id);
+  if (!permits(d.db.projectRole(v.userId, p), required)) throw new ToolError(roleNeeded[required]);
+}
+
 function userOf(v: Viewer): number {
   if ("operator" in v) throw new ToolError("the admin token belongs to no person: sign in as the person who sets gespann up (OAuth, or a token from Settings → Agent access)");
   return v.userId;
@@ -278,14 +286,15 @@ function nextFor(d: McpDeps, userId: number, only?: Project): string {
   const t = testerOf(d, userId);
   const projects = only ? [only] : d.db.projects(userId);
   // A teammate's project is prepared with its owner's tester; the person's own matters for their own projects and ones they may still add.
-  const ownNeeded = only ? only.owner_id === userId : projects.some((p) => p.owner_id === userId) || d.db.repos(userId).some((r) => !d.db.projectByRepoId(r.repo_id));
+  const ownNeeded = only ? only.owner_id === userId : projects.some((p) => p.owner_id === userId) || d.db.repos(userId).some((r) => r.role === "manage" && !d.db.projectByRepoId(r.repo_id));
   if (!t.ready && ownNeeded) {
     if (t.tester === "openrouter" || t.tester === "claude")
       return `the tester ${t.name} needs a key: the person pastes it in gespann's Settings (${t.settings_url}); never ask for it in the chat. Or call connect_tester to sign in Codex with a ChatGPT plan instead.`;
     if (t.sign_in?.state === "pending" && t.sign_in.code) return `the person still has to open ${t.sign_in.url} and enter the code ${t.sign_in.code}; then call setup_status again`;
     return "connect the tester agent that tests the PRs: call connect_tester and show the person the link and code it returns";
   }
-  if (!projects.length) return "add the repository: call add_project (list_repos shows the ones you can add)";
+  if (!projects.length && d.db.repos(userId).some((r) => r.role === null)) return "choose a repository with list_repos and call add_project to check your GitHub permission and add it";
+  if (!projects.length) return ownNeeded ? "add the repository: call add_project (list_repos shows the ones you can add)" : roleNeeded.add;
   const ownerless = projects.find((p) => (p.setup === "failed" || p.setup === "none") && !d.db.agentReady(p.owner_id));
   if (ownerless) return `${ownerless.repo} is prepared with the tester of its owner (${d.db.user(ownerless.owner_id)?.login ?? "unknown"}), who has none connected: ask them to connect one in gespann's Settings`;
   const failed = projects.find((p) => p.setup === "failed");
@@ -296,7 +305,7 @@ function nextFor(d: McpDeps, userId: number, only?: Project): string {
   if (busy) return `gespann is preparing the copy of ${busy.repo} (${busy.setup}; several minutes). Call setup_status with repo ${busy.repo} later to follow it`;
   const off = projects.find((p) => p.setup === "ready" && !p.active);
   if (off) return `the copy of ${off.repo} is ready: call start_pr_testing so every PR is tested`;
-  const more = !only && d.db.repos(userId).some((r) => !d.db.projectByRepoId(r.repo_id)) ? " To test another repository, call add_project (list_repos shows them)." : "";
+  const more = !only && d.db.repos(userId).some((r) => r.role === "manage" && !d.db.projectByRepoId(r.repo_id)) ? " To test another repository, call add_project (list_repos shows them)." : "";
   return `done: gespann tests every PR of ${projects.map((p) => p.repo).join(", ")}. After you open or push to a PR, follow the skill skill://gespann/SKILL.md.${more}`;
 }
 
@@ -495,6 +504,7 @@ const TOOLS: Tool[] = [
     writes: true,
     call: async (a, v, d) => {
       const { run, project } = runOf(d, v, a);
+      await requireRole(d, v, project, "run");
       if (project.source) return rerunLite(d, project, run);
       const { pull, queueRun } = d;
       if (!pull || !queueRun) throw new ToolError("this gespann instance cannot start runs: it has no GitHub App");
@@ -544,7 +554,7 @@ const TOOLS: Tool[] = [
     name: "list_repos",
     title: "List repositories",
     github: true,
-    description: "The repositories you can add, as the gespann GitHub App sees them, with the project each already is, and the link that installs the app on more.",
+    description: "The repositories you can add, as the gespann GitHub App sees them, with the project each already is, and the link that installs the app on more. When can_add is null, add_project checks your permission with GitHub.",
     inputSchema: { type: "object", properties: { filter: { type: "string", description: "part of owner/repo" } }, additionalProperties: false },
     call: (a, v, d) => {
       const user = userOf(v);
@@ -554,7 +564,7 @@ const TOOLS: Tool[] = [
         .filter((r) => r.full_name.toLowerCase().includes(filter))
         .map((r) => {
           const p = d.db.projectByRepoId(r.repo_id);
-          return { repo: r.full_name, private: !!r.private, project: p ? { project_id: p.id, setup: p.setup, testing_prs: !!p.active, url: projectUrl(d, p) } : null };
+          return { repo: r.full_name, private: !!r.private, can_add: r.role === null ? null : r.role === "manage", project: p ? { project_id: p.id, setup: p.setup, testing_prs: !!p.active, url: projectUrl(d, p) } : null };
         });
       return json({ repos, install_url: installOf(d), note: REPOS_NOTE });
     },
@@ -567,14 +577,18 @@ const TOOLS: Tool[] = [
       "Adds a repository to gespann. When your tester agent is connected, gespann starts preparing the copy of the app at once (several minutes); follow it with setup_status and repo. A repository that already is a project is returned as it is.",
     inputSchema: { type: "object", properties: { repo: { type: "string", description: "owner/repo, from list_repos" } }, required: ["repo"], additionalProperties: false },
     writes: true,
-    call: (a, v, d) => {
+    call: async (a, v, d) => {
       mayChange(v);
       const user = userOf(v);
       const name = String(a.repo ?? "").trim().toLowerCase();
-      const repo = d.db.repos(user).find((r) => r.full_name.toLowerCase() === name);
+      const findRepo = () => d.db.repos(user).find((r) => r.full_name.toLowerCase() === name);
+      const candidate = findRepo();
+      if (candidate?.role === null) await d.resolveGrant(user, candidate.repo_id);
+      const repo = findRepo();
       if (!repo) throw new ToolError(`the gespann GitHub App cannot reach ${JSON.stringify(String(a.repo ?? ""))} for you. ${installOf(d) ? `Install it on the repository: ${installOf(d)}. ` : ""}${REPOS_NOTE}`);
       const existing = d.db.projectByRepoId(repo.repo_id);
-      const id = existing?.id ?? d.db.createProject({ owner_id: user, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch });
+      if (!existing && repo.role !== "manage") throw new ToolError(roleNeeded.add);
+      const id = existing?.id ?? d.db.createProject({ owner_id: user, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
       if (!existing) d.db.autoSetup(user);
       const p = d.db.project(id) as Project;
       return json({ added: !existing, project_id: p.id, repo: p.repo, setup: p.setup, url: projectUrl(d, p), next: nextFor(d, user, p) });
@@ -642,9 +656,10 @@ const TOOLS: Tool[] = [
       "Prepares a project's copy of the app: the tester agent reads the repository, writes the recipe (.gespann/verify.yml) and checks the copy starts. For a project that was never prepared, or whose setup failed (once its cause is fixed). Takes several minutes; does nothing while one runs. A prepared project is set up again only by a person, on the project page.",
     inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
     writes: true,
-    call: (a, v, d) => {
+    call: async (a, v, d) => {
       mayChange(v);
       const p = projectOf(d, v, a.project);
+      await requireRole(d, v, p, "manage");
       if (!d.db.agentReady(p.owner_id)) {
         const own = !("operator" in v) && v.userId === p.owner_id;
         throw new ToolError(own ? "connect your tester agent first: call connect_tester" : `the project's owner (${d.db.user(p.owner_id)?.login ?? "unknown"}) has no tester agent connected; their tester prepares the project`);
@@ -666,9 +681,10 @@ const TOOLS: Tool[] = [
       "Turns on testing of the project's pull requests; needs a prepared environment (setup ready). From then on every new PR and every push gets the check gespann/verify. Turning it off stays with a person, on the project page: the agent whose PRs are tested does not switch the test off.",
     inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
     writes: true,
-    call: (a, v, d) => {
+    call: async (a, v, d) => {
       mayChange(v);
       const p = projectOf(d, v, a.project);
+      await requireRole(d, v, p, "manage");
       if (p.setup !== "ready") throw new ToolError(`${p.repo} has no prepared environment yet (setup: ${p.setup}); setup_status with repo says what is missing`);
       d.db.updateProject(p.id, { active: 1 });
       return json({ repo: p.repo, testing_prs: true, next: "done: open or push to a pull request and gespann tests it; read the skill skill://gespann/SKILL.md for what to do with the result" });
@@ -818,10 +834,10 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       try {
         if (tool.writes && !canWrite) throw new ToolError("This tool requires the write scope. Reconnect your agent and approve write access.");
-        if (tool.writes && d.beforeWrite && !(await d.beforeWrite())) throw new ToolError("Repository access could not be checked. Sign in with GitHub and try again.");
+        if (tool.writes && d.beforeWrite && !(await d.beforeWrite())) throw new GrantCheckError();
         return reply(msg.id, await tool.call(typeof args === "object" && args !== null ? args : {}, v, d));
       } catch (err) {
-        if (err instanceof ToolError) return reply(msg.id, { content: [{ type: "text", text: err.message }], isError: true });
+        if (err instanceof ToolError || err instanceof GrantCheckError) return reply(msg.id, { content: [{ type: "text", text: err.message }], isError: true });
         throw err;
       }
     }
