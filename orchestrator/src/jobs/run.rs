@@ -326,11 +326,9 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     };
     if !cancelled() {
         let base = base_id(run);
-        // Housekeeping never fails the run: only a full disk does. The next run's prune tries again.
+        // Housekeeping never fails or refuses the run: a run that fits in the space left passes as
+        // before, and one that does not fails on its own write. The next run's prune tries again.
         if let Err(e) = cx.jr.step("prune.runs", || prune_runs(cx, b, [&first, &again, &base])).await {
-            if e.is::<DiskFull>() {
-                return Err(e);
-            }
             cx.log(&format!("could not reclaim old run data in the sandbox; the next run tries again: {e:#}"));
         }
     }
@@ -1444,22 +1442,16 @@ async fn prune_runs(cx: &Cx<'_>, b: &Sbx, active: [&str; 3]) -> Result<()> {
     let r = cx.sb().exec(&b.id, &with_env(b, &command), 30).await?;
     match r.exit_code {
         Some(0) => Ok(()),
-        Some(3) => Err(DiskFull.into()),
+        Some(3) => {
+            cx.log(LOW_DISK);
+            Ok(())
+        }
         _ => bail!("the cleanup script failed: {}", tail(&format!("{}{}", r.stdout, r.stderr), 400)),
     }
 }
 
-/// The sandbox disk stays almost full after old run data went.
-#[derive(Debug)]
-struct DiskFull;
-
-impl std::fmt::Display for DiskFull {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The sandbox disk has less than 128 MiB free, even after old run data was removed, so this run could not start. Start a new run. If this happens again, the sandbox disk needs more space: on a self-hosted instance, check the sandbox's disk; on app.gespann.app, contact support.")
-    }
-}
-
-impl std::error::Error for DiskFull {}
+/// The sandbox disk stays almost full after old run data went: a warning, the run goes on.
+const LOW_DISK: &str = "warning: the sandbox disk has less than 128 MiB free, even after old run data was removed. The run goes on; if it fails for lack of space, the sandbox disk needs more space: on a self-hosted instance, check the sandbox's disk; on app.gespann.app, contact support.";
 
 /// The server has the proof and teardown finished. Drop bulky data while retaining
 /// control files such as result.json for a worker that takes over before publication.

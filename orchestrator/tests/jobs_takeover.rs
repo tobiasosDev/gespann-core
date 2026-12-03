@@ -1338,7 +1338,7 @@ async fn a_failed_run_data_cleanup_does_not_fail_the_run() {
 }
 
 #[tokio::test]
-async fn a_full_sandbox_disk_stops_the_run_with_what_to_do() {
+async fn a_run_that_fits_in_a_low_sandbox_disk_passes_and_the_job_log_warns() {
     let w = world("run", None).await;
     w.sb.state(|s| {
         s.tester_done = true;
@@ -1346,7 +1346,9 @@ async fn a_full_sandbox_disk_stops_the_run_with_what_to_do() {
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
     process(w.ctx.clone(), job).await;
-    let error: String = w.ctx.db.with(|c| c.query_row("select coalesce(error, '') from jobs where id = 1", [], |r| r.get(0))).unwrap();
-    assert!(error.contains("less than 128 MiB free") && error.contains("Start a new run"), "{error}");
-    assert_eq!(w.sb.started("codex exec"), 0, "nothing is tested on a full disk");
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"), "a run main completes is not refused");
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done");
+    assert_eq!(w.sb.started("codex exec"), 1);
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("less than 128 MiB free") && log.contains("The run goes on"), "{log}");
 }

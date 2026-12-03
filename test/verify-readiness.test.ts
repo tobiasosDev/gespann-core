@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
 import { createServer as createTcpServer } from "node:net";
@@ -8,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { probe } from "../src/verify/readiness.ts";
 import { VIEWPORTS } from "../src/verify/viewports.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
-import { finish, prepare, serviceLog, type RunContext } from "../src/verify/run.ts";
+import { finish, loggedCommand, prepare, serviceLog, type RunContext } from "../src/verify/run.ts";
 
 function context(t: TestContext): RunContext {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gespann-readiness-")));
@@ -142,6 +143,36 @@ services:
   assert.ok(log.startsWith("noise line 1\n"), "the head stays for context");
   assert.match(log, /\[gespann: \d+ bytes of this log were dropped here/);
   assert.ok(log.trimEnd().endsWith("FATAL: database connection refused"), "the end of the log is kept");
+});
+
+test("a background command's log holds its last line by the time the command has ended", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "gespann-log-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (let i = 0; i < 4; i++) {
+    const file = join(root, `run-${i}.log`);
+    const child = spawn("bash", loggedCommand('echo "FATAL: database connection refused" >&2; exit 3', file), { stdio: "ignore" });
+    const status = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+    assert.equal(status, 3, "the command's own status");
+    assert.equal(existsSync(file) ? readFileSync(file, "utf8") : "", "FATAL: database connection refused\n", `run ${i + 1}`);
+  }
+});
+
+test("a service whose last output is one line longer than the tail it reads still reports its end", async (t) => {
+  const limits = { ...serviceLog };
+  Object.assign(serviceLog, { bytes: 256 * 1024, headBytes: 16 * 1024 });
+  t.after(() => Object.assign(serviceLog, limits));
+  const web = await server(t, (_, res) => { res.end("ok"); });
+  const c = context(t);
+  const r = parseRecipe(recipe(web, `  readiness:
+    - {name: Worker, url: ${web}/worker/health}
+services:
+  - name: Worker
+    run: 'touch "$GESPANN_WORK/ready"; while [ ! -f "$GESPANN_WORK/up" ]; do sleep 0.02; done; head -c 524288 /dev/zero | tr "\\0" x; echo " FATAL: database connection refused"; exit 3'
+    ready: 'test -f "$GESPANN_WORK/ready"'
+`).replace('touch "$GESPANN_WORK/up"', 'touch "$GESPANN_WORK/up"; sleep 1'));
+  const p = await prepare(c, r);
+  assert.equal(p.prepareFailure?.code, "service-exited");
+  assert.match(p.prepareFailure?.logTail ?? "", /x FATAL: database connection refused$/);
 });
 
 test("a hung probe reports the URL when its own deadline runs out", async (t) => {

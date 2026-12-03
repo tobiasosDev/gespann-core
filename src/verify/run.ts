@@ -518,16 +518,24 @@ process.stdin.on("data", (chunk) => {
 });
 process.stdin.on("error", () => {});`;
 
+/**
+ * `bash` arguments that run `command` with its output drained into `file`. They end only once the
+ * drain wrote the end of the output (a pipeline: bash waits for both sides, also bash 3.2, which
+ * cannot wait for a process substitution), with the command's status or its signal.
+ */
+export function loggedCommand(command: string, file: string): string[] {
+  const bounded = 'exec 2>/dev/null; bash -c "$1" 2>&1 | "$2" -e "$3" "$4" "$5" "$6"; s=${PIPESTATUS[0]}; ' +
+    'if [ "$s" -gt 128 ]; then trap - "$((s - 128))"; kill -"$((s - 128))" "$$"; fi; exit "$s"';
+  const limits = [String(serviceLog.bytes), String(Math.min(serviceLog.headBytes, serviceLog.bytes))];
+  return ["-c", bounded, "gespann-log", command, process.execPath, LOG_DRAIN, file, ...limits];
+}
+
 /** Starts a long-running command in its own process group so teardown can stop all of it. */
 function background(ctx: RunContext, name: string, command: string): ChildProcess {
   const up = localSpan(ctx.work, "Prepare step", scrub(name));
   const file = join(ctx.work, `${stepFileName(name)}.log`);
   const fd = openSync(file, "a");
-  // Ends once the drain wrote the end of the output, with the command's status or its signal.
-  const bounded = 'exec 2>/dev/null; bash -c "$1" > >(exec "$2" -e "$3" "$4" "$5" "$6") 2>&1; s=$?; wait "$!"; ' +
-    'if [ "$s" -gt 128 ]; then trap - "$((s - 128))"; kill -"$((s - 128))" "$$"; fi; exit "$s"';
-  const limits = [String(serviceLog.bytes), String(Math.min(serviceLog.headBytes, serviceLog.bytes))];
-  const child = spawn("bash", ["-c", bounded, "gespann-log", command, process.execPath, LOG_DRAIN, file, ...limits], { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
+  const child = spawn("bash", loggedCommand(command, file), { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
   closeSync(fd);
   child.on("error", (error) => log(ctx, `✗ ${name}: ${error.message}`));
   child.unref();
@@ -708,7 +716,8 @@ function serviceFailure(ctx: RunContext, r: Recipe, watched: WatchedService[]): 
       const buffer = Buffer.alloc(Math.min(size, 4096));
       const read = readSync(fd, buffer, 0, buffer.length, size - buffer.length);
       const lines = buffer.toString("utf8", 0, read).trimEnd().split("\n");
-      if (size > buffer.length) lines.shift(); // The first line may have been read only in part.
+      // The first line may have been read only in part. A sole line stays: its end is the error.
+      if (size > buffer.length && lines.length > 1) lines.shift();
       logTail = scrub(lines.slice(-8).join("\n")).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").slice(-800);
     } finally {
       closeSync(fd);

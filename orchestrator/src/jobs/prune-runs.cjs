@@ -38,7 +38,7 @@ if (fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) {
 }
 
 const disk = fs.statfsSync(gespann);
-// Exit 3 alone means the disk is full; any other failure is the cleanup's own and does not stop the run.
+// Exit 3 alone means little space is left: the job log warns. No exit code stops the run.
 if (disk.bavail * disk.bsize < 128 * 1024 ** 2) {
   console.error("The sandbox has less than 128 MiB free after run-data cleanup.");
   process.exitCode = 3;

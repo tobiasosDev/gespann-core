@@ -150,7 +150,7 @@ The current run and directories with unconfirmed teardown are preserved. If this
 fails, the run goes on and the next run tries again. Each background command's log stays
 under 16 MiB: past that, gespann keeps its first 256 KiB and its newest output, with a line
 that says how much was dropped, so a crash's last lines still reach the run. If the disk
-still has less than 128 MiB available after the cleanup, the run stops and says so.
+still has less than 128 MiB available after the cleanup, the job log warns and the run goes on.
 
 ## Parallel jobs
 
