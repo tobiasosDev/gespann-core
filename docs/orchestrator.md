@@ -129,16 +129,72 @@ prepares the environment (`auto_setup` skips projects with a `source`). The UI a
 ## In-sandbox CLI used by the orchestrator
 
 - `gespann verify recipe --recipe <file>` prints one JSON line: `{"ok":true,"timeout":<minutes>,"prompt":<path|null>}` or `{"ok":false,"error":"…"}`. Exit 0 either way.
-- `gespann verify prompt <tester|setup|repair|suggest> --input <file.json>` prints the prompt. The input
-  is the TypeScript function's input (`TesterInput` with `recipeFile` instead of `recipe`, `SetupInput`,
-  `RepairInput`, or `{repo, repoDir, out, current}` for suggest).
+- `gespann verify prompt <tester|base|setup|repair|suggest|release> --input <file.json>` prints the prompt. The input
+  matches the corresponding prompt type in `src/verify/prompt.ts`. Tester input uses
+  `recipeFile` instead of an inline `recipe`.
 - `gespann verify prepare|finish` as before.
+
+## Health and readiness
+
+- The UI's `GET /healthz` shows that the UI is serving requests.
+- The orchestrator's `GET /healthz` shows that its HTTP listener is up.
+- The orchestrator's `GET /readyz` answers 200 (`ready`) after a successful queue tick with the scheduler lock held and at least one connected sandbox provider. It answers 503 while waiting for the queue or a provider, and during shutdown. Check the orchestrator log and provider availability in the heartbeat when diagnosing a provider outage. Keep the health port private.
+- With Docker, use `docker image inspect` against the orchestrator's engine to verify the configured sandbox image. A complete sandbox run also checks provisioning, runtime tools and tester sign-in.
+
+The UI uses the heartbeat in the shared database to show whether the orchestrator is present. To inspect it locally or in the UI container, run the following with `DATA_DIR` set to the shared directory:
+
+```bash
+node --input-type=module -e '
+  import { DatabaseSync } from "node:sqlite";
+  const db = new DatabaseSync(process.env.DATABASE_PATH || `${process.env.DATA_DIR}/gespann.sqlite`, { readOnly: true });
+  const row = db.prepare("select value from settings where key = ?").get("orchestrator");
+  if (!row) throw Error("No orchestrator heartbeat");
+  const { beat, providers } = JSON.parse(row.value);
+  console.log({ beat, providers: providers.map(({ spec, platform, available }) => ({ spec, platform, available })) });
+  const time = typeof beat === "number" ? beat : Date.parse(beat);
+  if (!Number.isFinite(time) || Date.now() - time >= 60000) throw Error("Stale orchestrator heartbeat");
+'
+```
+
+## Running it locally
+
+Use Node 22.18 or newer, Rust, and a Docker engine you can access. Run these commands from the source checkout:
+
+```bash
+npm ci
+npm run build
+cargo build --release --manifest-path orchestrator/Cargo.toml
+docker build -f orchestrator/sandbox.Dockerfile -t gespann-sandbox .
+export DATA_DIR="$(mktemp -d)"
+export NODE_ENV=development PORT=3000 HEALTH_PORT=3001
+export BASE_URL=http://localhost:3000 UI_URL=http://127.0.0.1:3000
+export SESSION_SECRET=$(openssl rand -hex 32)
+node dist/bin.js serve &
+ui_pid=$!
+SANDBOX_PROVIDER=docker SANDBOX_IMAGE=gespann-sandbox \
+  "${CARGO_TARGET_DIR:-orchestrator/target}/release/gespann-orchestrator" &
+orchestrator_pid=$!
+```
+
+Once both have started, check them from that shell:
+
+```bash
+curl -fsS http://127.0.0.1:3000/healthz
+curl -fsS http://127.0.0.1:3001/readyz
+docker image inspect --format '{{.Id}}' gespann-sandbox
+# Stop the smoke test when done.
+kill "$ui_pid" "$orchestrator_pid"
+wait "$ui_pid" "$orchestrator_pid"
+rm -rf "$DATA_DIR"
+```
+
+See [the Docker quickstart](self-host.md#run) for GitHub setup and an HTTPS deployment. The provider variables are listed under [Sandboxes](self-host.md#sandboxes).
 
 ## Running it
 
 ```
 cargo build --release --manifest-path orchestrator/Cargo.toml
-DATA_DIR=/data SESSION_SECRET=… BASE_URL=https://gespann.example.com SANDBOX_PROVIDER=ssh SSH_HOST=… \
+DATA_DIR=/data SESSION_SECRET=… BASE_URL=https://gespann.example.com SANDBOX_PROVIDER=ssh SANDBOX_TRUSTED_OWNER=… SSH_HOST=… \
   orchestrator/target/release/gespann-orchestrator
 ```
 
