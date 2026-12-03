@@ -1291,10 +1291,50 @@ export class Db {
     return this.all<Run>("select * from runs where project_id = ? order by id desc limit ?", projectId, limit);
   }
 
+  /**
+   * One page of the project's runs for the runs list, newest first: older than `before`, ending as `result`
+   * (the words of web/src/runs.ts `result`), and matching `q`, a PR number or words of the title or branch.
+   * `more`: older runs match too.
+   */
+  runsPage(projectId: number, o: { before?: number; result?: string; q?: string; limit: number }): { runs: Run[]; more: boolean } {
+    const where = ["project_id = ?"];
+    const args: (string | number)[] = [projectId];
+    if (o.before) {
+      where.push("id < ?");
+      args.push(o.before);
+    }
+    if (o.result) {
+      where.push(`${RUN_RESULT} = ?`);
+      args.push(o.result);
+    }
+    if (o.q) where.push(runMatch(o.q, args));
+    const rows = this.all<Run>(`select * from runs where ${where.join(" and ")} order by id desc limit ?`, ...args, o.limit + 1);
+    return { runs: rows.slice(0, o.limit), more: rows.length > o.limit };
+  }
+
+  /** How many of the project's runs (matching `q`, as in runsPage) ended which way. */
+  runCounts(projectId: number, q?: string): Record<string, number> {
+    const args: (string | number)[] = [projectId];
+    const match = q ? ` and ${runMatch(q, args)}` : "";
+    return Object.fromEntries(this.all<{ result: string; n: number }>(`select ${RUN_RESULT} as result, count(*) as n from runs where project_id = ?${match} group by 1`, ...args).map((r) => [r.result, r.n]));
+  }
+
   updateRun(id: number, fields: Partial<Omit<Run, "id">>): void {
     const keys = Object.keys(fields);
     if (!keys.length) return;
     const values = keys.map((k) => (fields as Record<string, string | number | null>)[k] ?? null);
     this.run(`update runs set ${keys.map((k) => `${k} = ?`).join(", ")} where id = ?`, ...values, id);
   }
+}
+
+/** What a run ended as, in SQL: the same order of rules as web/src/runs.ts `result`. */
+const RUN_RESULT = "(case when status in ('running', 'queued', 'cancelled') then status when coalesce(conflict, '') != '' then 'conflict' when status = 'failed' then 'error' when outcome = 'PASS' then 'pass' when outcome = 'BLOCKED' then 'blocked' when outcome = 'SKIP' then 'skip' else 'fail' end)";
+
+/** A runs filter: `#412` or `412` also finds the PR by number; any text finds words of the title or the lite branch. */
+function runMatch(q: string, args: (string | number)[]): string {
+  const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  const num = /^#?(\d{1,9})$/.exec(q)?.[1];
+  args.push(like, like);
+  if (num) args.push(Number(num));
+  return `(title like ? escape '\\' or branch like ? escape '\\'${num ? " or pr = ?" : ""})`;
 }

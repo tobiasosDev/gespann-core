@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { counts, groupByPr, type RunLike, usualSeconds } from "../web/src/runs.ts";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { counts, groupByPr, mergeRuns, result, type RunLike, total, usualSeconds } from "../web/src/runs.ts";
+import { createApp } from "../src/server/app.ts";
+import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github } from "../src/server/github.ts";
 import { syncClosedPrs } from "../src/server/pulls.ts";
@@ -119,4 +124,95 @@ test("the sync marks PRs merged or closed before gespann stored it, and asks onl
   asked.length = 0;
   await syncClosedPrs({ db, github: () => github });
   assert.deepEqual(asked, [3], "PRs already marked closed are not asked about again");
+});
+
+test("the runs list pages through every run: filters by result and PR, counts agree with the web app, nothing drops off", () => {
+  const db = new Db(":memory:");
+  const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
+  const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
+  const other = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/b", repo_id: 2, default_branch: "main" });
+  const kinds: [string, Record<string, string | null>][] = [
+    ["pass", { status: "done", outcome: "PASS" }],
+    ["fail", { status: "done", outcome: "FAIL" }],
+    ["blocked", { status: "done", outcome: "BLOCKED" }],
+    ["skip", { status: "done", outcome: "SKIP" }],
+    ["error", { status: "failed", outcome: null }],
+    ["conflict", { status: "done", outcome: null, conflict: '["a.ts"]' }],
+    ["cancelled", { status: "cancelled", outcome: null }],
+    ["running", { status: "running", outcome: null }],
+    ["queued", { status: "queued", outcome: null }],
+    // No outcome and no error: the web app counts it as a FAIL, and so must the filter.
+    ["fail", { status: "done", outcome: null }],
+  ];
+  for (let i = 0; i < 230; i++) {
+    const [, fields] = kinds[i % kinds.length] as [string, Record<string, string | null>];
+    const id = db.createRun({ project_id: p, pr: 1000 + Math.floor(i / 3), title: i === 7 ? "100% off_coupon" : `Change ${i}`, head: "h", base: "b", base_ref: "main", token: `t${i}` });
+    db.updateRun(id, fields);
+  }
+  db.createRun({ project_id: other, pr: 1000, title: "Change 0", head: "h", base: "b", base_ref: "main", token: "other" });
+
+  const everyRun = db.runs(p, 1000);
+  assert.equal(everyRun.length, 230);
+  assert.deepEqual(db.runCounts(p), Object.fromEntries(Object.entries(counts(everyRun)).filter(([, n]) => n > 0)), "the SQL and the web app name every run the same");
+  assert.equal(total(db.runCounts(p)), 230);
+
+  // Page by page with `before` until `more` is false: every run once, newest first.
+  const seen: number[] = [];
+  let before: number | undefined;
+  for (;;) {
+    const page = db.runsPage(p, { before, limit: 50 });
+    seen.push(...page.runs.map((r) => r.id));
+    if (!page.more) break;
+    before = page.runs[page.runs.length - 1]?.id;
+  }
+  assert.deepEqual(seen, everyRun.map((r) => r.id));
+
+  const failed = db.runsPage(p, { result: "fail", limit: 500 });
+  assert.equal(failed.runs.length, db.runCounts(p).fail);
+  assert.ok(failed.runs.every((r) => result(r) === "fail"));
+  assert.equal(failed.more, false);
+  assert.equal(db.runsPage(p, { result: "fail", limit: 10 }).more, true);
+
+  assert.deepEqual(new Set(db.runsPage(p, { q: "#1005", limit: 50 }).runs.map((r) => r.pr)), new Set([1005]), "a PR number finds that PR, older runs included");
+  assert.equal(db.runsPage(p, { q: "1005", limit: 50 }).runs.length, 3);
+  assert.deepEqual(db.runsPage(p, { q: "100%", limit: 50 }).runs.map((r) => r.title), ["100% off_coupon"], "% and _ are literal");
+  assert.deepEqual(db.runCounts(p, "100%"), { running: 1 }, "the counts follow the search");
+  assert.equal(db.runsPage(other, { limit: 50 }).runs.length, 1, "another project's runs never mix in");
+});
+
+test("older pages merge under the newest runs: each run once, the newer copy wins", () => {
+  const a = { id: 5, v: "new" };
+  assert.deepEqual(mergeRuns([a, { id: 3, v: "x" }], [{ id: 5, v: "old" }, { id: 2, v: "y" }]).map((r) => [r.id, r.v]), [
+    [5, "new"],
+    [3, "x"],
+    [2, "y"],
+  ]);
+});
+
+test("API: the project says how many runs it has, and /runs pages through the rest under the user's filter", async () => {
+  const db = new Db(":memory:");
+  db.setSetting("github_app", JSON.stringify({ appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" }));
+  const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
+  const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
+  for (let i = 0; i < 120; i++) db.updateRun(db.createRun({ project_id: p, pr: i, title: `PR ${i}`, head: "h", base: "b", base_ref: "main", token: `t${i}` }), { status: "done", outcome: i % 4 ? "PASS" : "FAIL" });
+  db.setRepos(u.id, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: true, default_branch: "main" }]);
+  db.createSession("s".repeat(64), u.id);
+  const server = createApp({ config: loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-runs-")) }), db, github: () => ({}) as never, githubReady: () => true });
+  const get = async (path: string) => {
+    const res = await server.request(`/api/projects/${p}${path}`, { headers: { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1" } });
+    return { status: res.status, json: (await res.json()) as { runs: { id: number; outcome: string }[]; more: boolean; counts: Record<string, number>; run_counts: Record<string, number>; error?: string } };
+  };
+  const project = await get("");
+  assert.equal(project.status, 200, project.json.error);
+  assert.equal(project.json.runs.length, 50);
+  assert.deepEqual(project.json.run_counts, { pass: 90, fail: 30 });
+  const older = await get(`/runs?before=${project.json.runs[49]?.id}&limit=100`);
+  assert.equal(older.json.runs.length, 70);
+  assert.equal(older.json.more, false);
+  const failed = await get("/runs?result=fail&limit=20");
+  assert.deepEqual([failed.json.runs.length, failed.json.more, failed.json.runs.every((r) => r.outcome === "FAIL")], [20, true, true]);
+  assert.deepEqual(failed.json.counts, { pass: 90, fail: 30 }, "counts ignore the result filter, so each choice shows its number");
+  assert.equal((await get("/runs?q=%2317")).json.runs.length, 1);
+  assert.equal((await get("/runs?result=FAILED")).status, 400);
+  assert.equal((await get("/runs?limit=100000")).json.runs.length, 120, "the limit is capped, not refused");
 });
