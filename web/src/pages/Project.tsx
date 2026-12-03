@@ -179,7 +179,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
 
       {tab === "setup" ? (
         <>
-      {!local && <NextStep setup={setup} agent={codex === "done"} own={p.own} active={!!p.active} tested={p.runs.length > 0} busy={busy} onStart={() => post("/active", { active: true })} onRuns={() => navigate(`/projects/${p.id}/runs`)} />}
+      {!local && <NextStep setup={setup} agent={codex === "done"} own={p.own} active={!!p.active} tested={p.runs.length > 0} busy={busy} onStart={() => void post("/active", { active: true }).catch(reportError)} onRuns={() => navigate(`/projects/${p.id}/runs`)} />}
       <Card className="mb-6">
         <CardHeader title="Setup" description={local ? "Once per repository. The first verify call of your coding agent prepares it if you have not." : "Once per repository. When the environment is ready and testing is on, every pull request is tested."} />
 

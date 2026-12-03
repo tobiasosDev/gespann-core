@@ -134,14 +134,16 @@ export function FirstRun({ projects, onChange }: { projects: ProjectRow[]; onCha
               // same button becomes "Test an open pull request", so focus stays where the user is.
               <Button
                 aria-disabled={starting || undefined}
-                onClick={async () => {
+                onClick={() => {
                   if (starting) return;
                   setStarting(true);
                   setStartError(null);
-                  const r = await attempt(api(`/projects/${lead.id}/active`, { active: true }));
-                  if (r.error !== undefined) setStartError(`Testing did not start: ${r.error}`);
-                  await onChange();
-                  setStarting(false);
+                  void (async () => {
+                    const r = await attempt(api(`/projects/${lead.id}/active`, { active: true }));
+                    if (r.error !== undefined) setStartError(`Testing did not start: ${r.error}`);
+                    await onChange();
+                    setStarting(false);
+                  })();
                 }}
               >
                 Start testing pull requests
