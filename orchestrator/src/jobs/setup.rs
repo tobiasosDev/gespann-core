@@ -252,7 +252,7 @@ struct Finished {
 
 /// Finish exits 1 for a FAIL verdict, including a recipe check with no tester, or for teardown
 /// errors. The exit and the matching CLI summary together distinguish these from a lost process.
-pub(crate) fn confirm_teardown(fin: &LongResult, expected: Option<&str>) -> Result<()> {
+fn finish_summary(fin: &LongResult, expected: Option<&str>) -> Result<Finished> {
     if fin.timed_out {
         bail!("finish timed out and did not confirm teardown");
     }
@@ -269,6 +269,15 @@ pub(crate) fn confirm_teardown(fin: &LongResult, expected: Option<&str>) -> Resu
     let Some(out) = summary else {
         bail!("finish did not confirm teardown (exit {}): {}", super::boxes::js_code(fin.exit_code), tail(&fin.tail, 400));
     };
+    Ok(out)
+}
+
+pub(crate) fn acknowledged(fin: &LongResult, run: &str, outcome: &str) -> bool {
+    finish_summary(fin, Some(run)).is_ok_and(|s| s.outcome == outcome)
+}
+
+pub(crate) fn confirm_teardown(fin: &LongResult, expected: Option<&str>) -> Result<()> {
+    let out = finish_summary(fin, expected)?;
     if !out.teardown_errors.is_empty() {
         bail!("the copy did not go down cleanly: {}", cut(&out.teardown_errors.join("; "), 800));
     }

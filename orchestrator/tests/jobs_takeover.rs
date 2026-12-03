@@ -222,6 +222,11 @@ impl Sandboxes for FakeSandboxes {
         }))
     }
     async fn status(&self, _id: &str, pid: u64, _tail: usize) -> Result<ProcessStatus> {
+        let cmd = self.state(|s| s.starts.iter().find(|(p, _)| *p == pid).map(|(_, c)| c.clone()).unwrap_or_default());
+        let dir = cmd.split_whitespace().skip_while(|word| *word != "--dir").nth(1).unwrap_or("");
+        let file = self.read_file("", &format!("{dir}/work/result.json")).await?;
+        let outcome = file.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v["outcome"].as_str().map(String::from)).unwrap_or_else(|| "FAIL".into());
         self.state(|s| {
             let exited = |stdout: &str| ProcessStatus { state: ProcState::Exited, exit_code: Some(0), stdout: stdout.into(), stderr: String::new() };
             let command = s.starts.iter().find(|(p, _)| *p == pid).map(|(_, c)| c.clone()).unwrap_or_default();
@@ -242,8 +247,9 @@ impl Sandboxes for FakeSandboxes {
                 exited(&format!("gespann-span {start}\ngespann-span {end}\n{{\"ok\":true,\"url\":\"http://127.0.0.1:4000/\",\"run\":\"{run}\"}}\n"))
             } else if command.contains("verify finish") {
                 let missing = s.finish_without_summary && (command.contains("--wait 5") || run == "0123456789ab");
-                let summary = format!("{{\"outcome\":\"FAIL\",\"teardownErrors\":[],\"run\":\"{run}\"}}\n");
-                ProcessStatus { exit_code: Some(1), ..exited(if missing { "" } else { &summary }) }
+                let outcome = if command.contains("--wait 5") { "FAIL" } else { &outcome };
+                let summary = format!("{{\"outcome\":\"{outcome}\",\"teardownErrors\":[],\"run\":\"{run}\"}}\n");
+                ProcessStatus { exit_code: Some(i32::from(outcome == "FAIL")), ..exited(if missing { "" } else { &summary }) }
             } else if command.contains("npm prefix -g") {
                 exited("gespann: installing gespann main in the sandbox\n")
             } else {
@@ -725,7 +731,7 @@ async fn a_run_with_unconfirmed_teardown_does_not_start_a_repair() {
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(w.sb.started("repair-prompt.txt"), 0, "{log}");
     assert!(log.contains("did not confirm teardown"), "{log}");
-    assert_eq!(result_of(&w).0.as_deref(), Some("FAIL"), "{log}");
+    assert_eq!(result_of(&w).0.as_deref(), Some("BLOCKED"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -967,14 +973,9 @@ async fn unconfirmed_teardown_leaves_base_claims_as_failures() {
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
     let (outcome, judged) = result_of(&w);
-    assert_eq!(outcome.as_deref(), Some("FAIL"));
-    assert_eq!(judged["verdict"]["verdict"], "FAIL");
-    let check = &judged["verdict"]["checks"][1];
-    assert!(check.get("pre_existing").is_none(), "{check}");
-    assert!(check["observed"].as_str().unwrap().contains("teardown was not confirmed"), "{check}");
-    assert_eq!(w.sb.started("codex exec"), 1, "the base tester does not run over an unconfirmed copy");
-    let published = w.sb.read_file(SB, &format!("{SB}/gespann/runs/0123456789ab/out/verdict.json")).await.unwrap().unwrap();
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&published).unwrap(), judged["verdict"]);
+    assert_eq!(outcome.as_deref(), Some("BLOCKED"));
+    assert!(judged["verdict"].is_null());
+    assert_eq!(w.sb.started("codex exec"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1331,7 +1332,7 @@ async fn takeover_keeps_a_timed_out_tester_blocked_even_with_a_zero_exit() {
 
 #[tokio::test]
 async fn an_interrupted_finish_cannot_publish_an_existing_pass() {
-    for (timeout, exit, reason) in [(true, 0, "timed out"), (false, 17, "exit 17")] {
+    for (timeout, exit, reason) in [(true, 0, "timed out"), (false, 17, "exit 17"), (false, 1, "acknowledge")] {
         let w = world("run", None).await;
         w.sb.state(|s| s.tester_done = true);
         let finish = serde_json::json!({"timed_out":timeout,"exit_code":exit,"tail":""});
@@ -1341,4 +1342,16 @@ async fn an_interrupted_finish_cannot_publish_an_existing_pass() {
         assert_eq!(outcome.as_deref(), Some("BLOCKED"));
         assert!(result["problems"][0].as_str().unwrap().contains(reason));
     }
+}
+
+#[tokio::test]
+async fn interrupted_retest_keeps_first_verdict_and_reports_its_own_observations() {
+    let w = repaired_world(None).await;
+    w.ctx.db.step_put(1, "a2.tester", r#"{"timed_out":false,"exit_code":17,"tail":""}"#).unwrap();
+    w.ctx.db.step_put(1, "a2.tester.plans", r#"[{"checks":[{"id":"mail","result":"pass","observed":"delivered"}]}]"#).unwrap();
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("FAIL"));
+    assert_eq!(judged["interruptedRetest"]["partialChecks"][0]["id"], "mail");
+    assert!(judged["interruptedRetest"]["reason"].as_str().unwrap().contains("17"));
 }

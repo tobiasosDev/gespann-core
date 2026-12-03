@@ -149,7 +149,11 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         return exited();
       }
       if (process.prepare) return exited(JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare }));
-      if (process.finish) return exited(JSON.stringify({ outcome: "PASS", teardownErrors: [], run: process.finish }));
+      if (process.finish) {
+        const test = testers.find((p) => p.work.endsWith(`/${process.finish}/work`));
+        const outcome = test?.outcome ?? "FAIL";
+        return exited(JSON.stringify({ outcome, teardownErrors: [], run: process.finish }), outcome === "FAIL" ? 1 : 0);
+      }
       return exited();
     }
     assert.fail(`Unexpected sandbox request ${method} ${path}`);

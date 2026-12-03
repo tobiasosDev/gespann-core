@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::repair::{keep_fixed, repair};
-use super::setup::{confirm_teardown, setup};
+use super::setup::{acknowledged, confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
 use crate::codex::with_agent_for;
 use crate::db::{now, opt_text, text, Db, Project, Run};
@@ -436,7 +436,16 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     a.clean &= second.clean;
                     cx.log("the second test produced no verdict; the result of the first test stands");
                     if !cancelled() {
-                        db.update_run(run.id, &[("error", opt_text(before))])?;
+                        let mut reasons: Vec<_> = before.into_iter().collect();
+                        if let Some(reason) = &second.error {
+                            keep = None;
+                            reasons.push(format!("Retest: {reason}"));
+                            if let Some(first) = &mut a.judged {
+                                first["interruptedRetest"] = json!({"attempt":2, "reason":reason,
+                                    "partialChecks":second.judged.as_ref().and_then(|j| j.get("partialChecks")).cloned().unwrap_or_else(|| json!([]))});
+                            }
+                        }
+                        db.update_run(run.id, &[("error", opt_text((!reasons.is_empty()).then(|| reasons.join("\n"))))])?;
                     }
                 }
             }
@@ -936,6 +945,8 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         }) {
             let reason = parsed.as_ref().and_then(|r| r["judged"]["problems"][0].as_str()).unwrap_or("Verification finished without a usable result");
             error = Some(format!("{}. Check the run log and rerun verification.", cut(&cx.public(reason), 400)));
+        } else if !parsed.as_ref().and_then(|r| r["outcome"].as_str()).is_some_and(|outcome| acknowledged(&fin, gid, outcome)) {
+            error = Some("Verification stopped before finish acknowledged this run and outcome. Rerun verification.".into());
         }
     }
     let timing = parsed.as_ref().and_then(|r| r.get("timing"));
