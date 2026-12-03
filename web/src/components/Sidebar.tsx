@@ -1,4 +1,4 @@
-import { BookOpen, ChartColumn, Check, ChevronRight, FolderGit2, History, Link2, LogOut, Megaphone, Menu, Plus, Settings, Wrench, X } from "lucide-react";
+import { BookOpen, ChartColumn, Check, ChevronRight, FolderGit2, History, Link2, LogOut, Megaphone, Menu, Minus, Plus, Settings, Wrench, X } from "lucide-react";
 import { Fragment, useState, type ReactNode } from "react";
 import { api, type Me, type ProjectRow } from "../api.ts";
 import { usePath } from "../live.ts";
@@ -22,10 +22,22 @@ function projectDot(p: Pick<ProjectRow, "active" | "setup">): Dot {
   return "muted";
 }
 
-const DOT: Record<Dot, string> = { ok: "bg-ok", info: "bg-info animate-pulse motion-reduce:animate-none", bad: "bg-bad", warn: "bg-warn", muted: "bg-muted-foreground/40" };
-
+/**
+ * A project's state as a small mark that differs by shape, not only by colour: a dot (active), a ring
+ * around a dot (preparing), a cross (setup failed), a bar (paused), an empty ring (setup not done).
+ */
 function StatusDot({ tone, label }: { tone: Dot; label: string }) {
-  return <span className={cn("size-1.5 shrink-0 rounded-full", DOT[tone])} role="img" aria-label={label} />;
+  const mark = { role: "img", "aria-label": label, title: label } as const;
+  if (tone === "bad") return <X className="size-2.5 shrink-0 text-bad" strokeWidth={4} {...mark} />;
+  if (tone === "warn") return <Minus className="size-2.5 shrink-0 text-warn" strokeWidth={4} {...mark} />;
+  if (tone === "info")
+    return (
+      <span className="grid size-2.5 shrink-0 place-items-center rounded-full border border-info" {...mark}>
+        <span className="size-1 rounded-full bg-info animate-pulse motion-reduce:animate-none" />
+      </span>
+    );
+  if (tone === "muted") return <span className="size-2 shrink-0 rounded-full border border-muted-foreground" {...mark} />;
+  return <span className="size-2 shrink-0 rounded-full bg-ok" {...mark} />;
 }
 
 const DOT_LABEL: Record<Dot, string> = { ok: "active", info: "preparing", bad: "setup failed", warn: "paused", muted: "setup not done" };
@@ -34,11 +46,11 @@ function rowClass(active?: boolean, indent?: boolean) {
   return cn(
     "relative flex h-9 w-full items-center gap-2.5 rounded-md px-2 text-left text-body transition-colors",
     indent && "ml-3.5 w-[calc(100%-0.875rem)] pl-3",
-    active ? "bg-primary font-medium text-primary-foreground" : "text-foreground hover:bg-accent",
+    active ? "ui-current bg-primary font-medium text-primary-foreground" : "text-foreground hover:bg-accent",
   );
 }
 
-/** One row in the sidebar. The page that is open is filled in indigo. */
+/** One row in the sidebar. The page that is open is filled in indigo and carries the bar of `ui-current`. */
 function Item({ to, active, icon, children, trailing, external, server, indent }: { to: string; active?: boolean; icon?: ReactNode; children: ReactNode; trailing?: ReactNode; external?: boolean; server?: boolean; indent?: boolean }) {
   const cls = rowClass(active, indent);
   const inner = (
@@ -123,13 +135,13 @@ export function Sidebar({ me, section, projects }: { me: Me; section: Section; p
             const tab = section.kind === "project" && here ? section.tab : null;
             return (
               <li key={p.id}>
-                <button type="button" className={cn(rowClass(), "cursor-pointer")} aria-expanded={open} title={p.repo} aria-label={p.repo} onClick={() => toggle(p.id)}>
+                <button type="button" className={cn(rowClass(), "cursor-pointer")} aria-expanded={open} title={`${p.repo}, ${DOT_LABEL[projectDot(p)]}`} aria-label={p.repo} onClick={() => toggle(p.id)}>
                   <span className="flex size-4 shrink-0 items-center justify-center">
                     <FolderGit2 className="size-4" />
                   </span>
                   <span className="min-w-0 flex-1 truncate">
                     {twin && <span className="text-small text-muted-foreground">{owner}/</span>}
-                    <span className={here ? "text-foreground" : undefined}>{name}</span>
+                    <span className={here ? "font-semibold" : undefined}>{name}</span>
                   </span>
                   <span className="flex shrink-0 items-center gap-1">
                     <StatusDot tone={projectDot(p)} label={DOT_LABEL[projectDot(p)]} />
@@ -214,7 +226,7 @@ function initials(repo: string): string {
 function railClass(active?: boolean) {
   return cn(
     "relative flex size-10 shrink-0 items-center justify-center rounded-md transition-colors",
-    active ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground",
+    active ? "ui-current bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground",
   );
 }
 
@@ -234,7 +246,7 @@ function Rail({ me, section, projects }: { me: Me; section: Section; projects: P
             <Fragment key={p.id}>
               <Link
                 to={`/projects/${p.id}/${landing(p)}`}
-                className={cn(railClass(here), "border font-mono text-small", here ? "border-foreground/25" : "border-border")}
+                className={cn(railClass(), "border font-mono text-small", here ? "border-transparent bg-primary text-primary-foreground ring-2 ring-info ring-inset hover:bg-primary hover:text-primary-foreground" : "border-border")}
                 title={`${p.repo}, ${DOT_LABEL[projectDot(p)]}`}
                 aria-label={p.repo}
               >

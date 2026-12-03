@@ -44,8 +44,25 @@ const screens = [
   { name: "release", path: ({ releaseId }) => `/releases/${releaseId}`, ready: "Title", role: "textbox" },
   { name: "report", path: ({ projectId }) => `/projects/${projectId}/report?week=${mergedDay}`, ready: "Weekly report" },
   { name: "mail", path: () => "/settings#mail", ready: "Mail" },
-  { name: "public-notes", path: () => `/notes/${releaseToken}`, ready: releaseTitle, public: true },
+  { name: "public-notes", path: () => `/notes/${releaseToken}`, ready: releaseTitle, public: true, server: true },
+  // The agent sign-in after Cancel: a page the server renders itself, reached by a form post.
+  { name: "agent-cancelled", open: cancelAgentSignIn, ready: "Cancelled", server: true },
 ];
+
+/** Registers an MCP client, opens its consent page and presses Cancel, as an agent's user would. */
+async function cancelAgentSignIn(page, demo) {
+  const redirect = "http://localhost:50000/callback";
+  const registered = await page.request.post(`${demo.baseURL}/oauth/register`, { data: { client_name: "Claude Code", redirect_uris: [redirect], token_endpoint_auth_method: "none", scope: "read" } });
+  expect(registered.status()).toBe(201);
+  const { client_id } = await registered.json();
+  // The consent page shows the user's GitHub avatar; the suite allows no request off the instance.
+  await page.route("https://avatars.githubusercontent.com/**", (route) => route.fulfill({ status: 204 }));
+  const q = new URLSearchParams({ response_type: "code", client_id, redirect_uri: redirect, code_challenge: "c".repeat(43), code_challenge_method: "S256", state: "st8", resource: `${demo.baseURL}/mcp`, scope: "read" });
+  expect((await page.goto(`${demo.baseURL}/oauth/authorize?${q}`)).ok()).toBe(true);
+  const [response] = await Promise.all([page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/oauth/authorize")), page.getByRole("button", { name: "Cancel" }).click()]);
+  await page.waitForLoadState();
+  return response;
+}
 
 const { entries: allowlist, marker } = parseAllowlist(readFileSync(new URL("allowlist.tsv", import.meta.url), "utf8"));
 const cases = new Set(screens.flatMap(({ name }) => widths.flatMap((width) => themes.map((theme) => `${name}\t${width}\t${theme}`))));
@@ -79,10 +96,10 @@ for (const screen of screens) {
         await page.clock.setFixedTime(new Date("2026-11-23T12:00:00Z"));
         await page.emulateMedia({ colorScheme: theme });
         if (!screen.public) await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
-        const response = await page.goto(demo.baseURL + screen.path(demo));
+        const response = screen.open ? await screen.open(page, demo) : await page.goto(demo.baseURL + screen.path(demo));
         expect(response.ok()).toBe(true);
         // The app follows the system theme (web/public/theme.js); emulateMedia above is the system.
-        if (screen.name !== "public-notes") expect(await page.evaluate(() => document.documentElement.classList.contains("dark"))).toBe(theme === "dark");
+        if (!screen.server) expect(await page.evaluate(() => document.documentElement.classList.contains("dark"))).toBe(theme === "dark");
         try {
           const ready = page.getByRole(screen.role ?? "heading", { name: screen.ready, exact: true });
           await expect(ready.first()).toBeVisible();
@@ -127,6 +144,17 @@ for (const screen of screens) {
           }).map(identify);
           return { scrollbar: document.documentElement.scrollWidth > viewport, overflow };
         });
+        // Customer media show their own colours in both themes: no opacity, filter or blend on them or around them.
+        const dimmed = await page.evaluate(() => [...document.querySelectorAll("main img, main video")]
+          .filter((media) => media.checkVisibility({ visibilityProperty: true }))
+          .filter((media) => {
+            for (let node = media; node && node !== document.documentElement; node = node.parentElement) {
+              const style = getComputedStyle(node);
+              if (Number(style.opacity) < 1 || style.filter !== "none" || style.mixBlendMode !== "normal") return true;
+            }
+            return false;
+          }).map(window.identifyForLayoutTest));
+        for (const target of dimmed) record("media-dimmed", target);
         if (layout.scrollbar) record("horizontal-scrollbar", "document");
         for (const target of layout.overflow) record("viewport-overflow", target);
 

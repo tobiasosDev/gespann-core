@@ -133,3 +133,32 @@ test("closing a Dialog leaves focus alone when an action moved it elsewhere, or 
   close2();
   assert.equal(q.doc.activeElement, q.inside, "a removed opener cannot take focus");
 });
+
+/** Classes that change how an image's own pixels look: never on customer media or the element around it. */
+const DIMS = /\b(?:opacity-(?!100\b)\d+|grayscale|sepia|saturate-\d+|brightness-\d+|contrast-\d+|hue-rotate-\d+|invert|mix-blend-[a-z-]+)\b/;
+/** Each <button>…<img> pair in `markup`: the button's and the image's class lists. */
+const thumbs = (markup: string) => [...markup.matchAll(/<button\b[^>]*class="([^"]*)"[^>]*>\s*<img\b[^>]*class="([^"]*)"/g)].map((m) => ({ button: m[1] ?? "", img: m[2] ?? "" }));
+
+test("screenshot thumbnails keep the customer's colours: the selected one is outlined, none is dimmed or tinted", async () => {
+  const { ProofStrip } = await vite.ssrLoadModule("/src/components/RunProof.tsx");
+  const items = ["a", "b", "c"].map((key) => ({ key, label: `Check ${key}`, thumb: `/p/${key}.png` }));
+  const strip = thumbs(html(h(ProofStrip, { items, selected: "b", onSelect: () => {} })));
+  assert.equal(strip.length, 3);
+  for (const t of strip) assert.doesNotMatch(`${t.button} ${t.img}`, DIMS);
+  assert.match(strip[1]?.img ?? "", /ring-2 ring-info/, "the selected thumbnail has a ring");
+  assert.doesNotMatch(strip[0]?.img ?? "", /ring-2/);
+
+  const { ShotViewer } = await vite.ssrLoadModule("/src/components/Shots.tsx");
+  const shots = ["a", "b", "c"].map((k) => ({ src: `/p/${k}.png`, caption: `Shot ${k}` }));
+  const film = thumbs(html(h(ShotViewer, { shots, index: 1, onIndex: () => {}, onClose: () => {} })));
+  assert.equal(film.length, 3);
+  for (const t of film) assert.doesNotMatch(`${t.button} ${t.img}`, DIMS);
+  assert.match(film[1]?.button ?? "", /ring-2/, "the open screenshot is outlined in the strip");
+});
+
+test("a selected Segmented option carries the info ring, not only a fill", () => {
+  const seg = html(h(ui.Segmented, { label: "Theme", value: "b", options: [{ value: "a", label: "A" }, { value: "b", label: "B" }] }));
+  const [a, b] = [...seg.matchAll(/<button\b[^>]*>/g)].map((m) => m[0]);
+  assert.match(b ?? "", /aria-checked="true"[^>]*class="[^"]*\bui-selected\b/);
+  assert.doesNotMatch(a ?? "", /ui-selected/);
+});

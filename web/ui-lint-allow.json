@@ -11,8 +11,7 @@
     ["control","role=\"radiogroup\"","<div role=\"radiogroup\" aria-label={`What the setup does with ${kit.about}`} className=\"inline-flex shrink-0 rounded-md border border-border bg-background p-0.5\">"],
     ["control","<button","<button"],
     ["control","role=\"radio\"","role=\"radio\""],
-    ["arbitrary","rounded-[5px]","\"h-7 cursor-pointer rounded-[5px] px-2.5 text-small whitespace-nowrap transition-colors disabled:cursor-default\","],
-    ["arbitrary","shadow-[inset_0_0_0_1px_var(--color-border)]","on ? \"bg-accent font-medium text-foreground shadow-[inset_0_0_0_1px_var(--color-border)]\" : \"text-muted-foreground hover:text-foreground disabled:hover:text-muted-foreground\","]
+    ["arbitrary","rounded-[5px]","\"h-7 cursor-pointer rounded-[5px] px-2.5 text-small whitespace-nowrap transition-colors disabled:cursor-default\","]
   ],
   "src/components/Live.tsx": [
     ["arbitrary","border-[1.5px]","return <span className=\"inline-block size-4 shrink-0 rounded-full border-[1.5px] border-dashed border-muted-foreground/60\" role=\"img\" aria-label={label} />;"],
@@ -23,7 +22,7 @@
     ["arbitrary","sm:w-[40%]","<td className={cn(\"px-4 py-3 sm:w-[40%]\", c.result || now ? \"font-medium\" : \"text-muted-foreground\")}>"]
   ],
   "src/components/PrRuns.tsx": [
-    ["arbitrary","rounded-[3px]","<Link key={r.id} to={`/runs/${r.id}`} className={cn(\"size-3 shrink-0 rounded-[3px] hover:opacity-70\", SQUARE[res])} title={`${WORD[res]}, ${r.head.slice(0, 7)}, ${ago(r.started ?? r.created)}`} aria-label={`Run ${r.id}: ${WORD[res]}`}>"],
+    ["arbitrary","rounded-[3px]","<Link key={r.id} to={`/runs/${r.id}`} className={cn(\"grid size-3 shrink-0 place-items-center rounded-[3px] text-card hover:opacity-70\", SQUARE[res])} title={`${WORD[res]}, ${r.head.slice(0, 7)}, ${ago(r.started ?? r.created)}`} aria-label={`Run ${r.id}: ${WORD[res]}`}>"],
     ["arbitrary","align-[-2px]","<Clapperboard className=\"inline size-3.5 align-[-2px]\" />"],
     ["arbitrary","rounded-[2px]","<span key={r.id} className={cn(\"size-2 rounded-[2px]\", DOT[result(r)])} />"],
     ["arbitrary","w-[380px]","<aside className=\"hidden w-[380px] shrink-0 flex-col gap-5 panel:flex\">"]
@@ -54,7 +53,7 @@
   ],
   "src/components/Sidebar.tsx": [
     ["arbitrary","w-[calc(100%-0.875rem)]","indent && \"ml-3.5 w-[calc(100%-0.875rem)] pl-3\","],
-    ["control","<button","<button type=\"button\" className={cn(rowClass(), \"cursor-pointer\")} aria-expanded={open} title={p.repo} aria-label={p.repo} onClick={() => toggle(p.id)}>"],
+    ["control","<button","<button type=\"button\" className={cn(rowClass(), \"cursor-pointer\")} aria-expanded={open} title={`${p.repo}, ${DOT_LABEL[projectDot(p)]}`} aria-label={p.repo} onClick={() => toggle(p.id)}>"],
     ["arbitrary","before:left-[1.125rem]","<div className=\"relative mt-0.5 mb-1.5 space-y-0.5 before:absolute before:top-0 before:bottom-0 before:left-[1.125rem] before:w-px before:bg-border\">"],
     ["control","<button","{!me.lite && <button"],
     ["arbitrary","w-[60px]","<aside className=\"night fixed inset-y-0 left-0 z-20 hidden w-[60px] border-r border-border md:block sidebar:hidden\">"],

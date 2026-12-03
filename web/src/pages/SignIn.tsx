@@ -1,5 +1,6 @@
 import { Check, GitBranch } from "lucide-react";
 import type { Me } from "../api.ts";
+import chariotRaceNight from "../assets/chariot-race-night.png";
 import chariotRace from "../assets/chariot-race.png";
 import { LinkButton, Notice } from "../components/ui.tsx";
 import { Lockup } from "../nav.tsx";
@@ -63,13 +64,16 @@ function Steps() {
 
 /**
  * The art beside the sign-in: the landing page's dithered chariot race (gespann.app), at its own pixel size
- * and anchored to the bottom right, so its plain blue sky fills any height above it.
+ * so its dots stay square, and anchored to the bottom centre, on the riders, so its plain blue sky fills any
+ * height above it. In dark the same pixels have night ink for paper (chariot-race-night.png).
  */
 function Art() {
   return (
     <div className="relative order-first h-40 overflow-hidden bg-art sm:h-56 lg:sticky lg:top-0 lg:order-none lg:h-dvh">
       {/* In the band above the form on phones and tablets the horses show; beside it, the whole picture under its sky. */}
-      <img src={chariotRace} alt="" width={1440} height={880} className="pixel-art absolute -top-96 right-0 max-w-none lg:top-auto lg:bottom-0" />
+      {/* By night the paper of the art turns to night ink, so the brightest thing on a dark screen is not the art. */}
+      <img src={chariotRace} alt="" width={1440} height={880} className="pixel-art absolute -top-96 right-0 max-w-none lg:top-auto lg:right-auto lg:bottom-0 lg:left-1/2 lg:-translate-x-1/2 dark:hidden" />
+      <img src={chariotRaceNight} alt="" width={1440} height={880} className="pixel-art absolute -top-96 right-0 hidden max-w-none lg:top-auto lg:right-auto lg:bottom-0 lg:left-1/2 lg:-translate-x-1/2 dark:block" />
       <p className="absolute top-2 right-2 bg-art px-1.5 py-0.5 text-label text-art-ink lg:top-3 lg:right-4">After Jean-Léon Gérôme, The Chariot Race, 1876</p>
     </div>
   );

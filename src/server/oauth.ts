@@ -191,7 +191,7 @@ main{width:100%;max-width:420px;border:1px solid var(--border);border-radius:12p
 h1{font-size:18px;line-height:1.35;font-weight:600;margin:0 0 12px}p{margin:0 0 12px;color:var(--muted-foreground)}b{color:var(--foreground);font-weight:600}
 ul{margin:0 0 16px;padding-left:18px;color:var(--muted-foreground)}code{font:13px ui-monospace,monospace;color:var(--foreground);word-break:break-all}
 .row{display:flex;gap:8px;margin-top:20px}button{flex:1;font:inherit;font-weight:600;border-radius:8px;padding:10px 12px;cursor:pointer;border:1px solid var(--input);background:transparent;color:var(--foreground)}
-button.go{background:var(--primary);color:var(--primary-foreground);border-color:var(--primary)}.who{display:flex;align-items:center;gap:8px;margin-bottom:16px;color:var(--muted-foreground);font-size:13px}.who img{width:20px;height:20px;border-radius:50%}
+button.go,a.go{background:var(--primary);color:var(--primary-foreground);border-color:var(--primary)}a.go{display:block;margin-top:20px;border:1px solid var(--primary);border-radius:8px;padding:10px 12px;text-align:center;text-decoration:none;font-weight:600}.who{display:flex;align-items:center;gap:8px;margin-bottom:16px;color:var(--muted-foreground);font-size:13px}.who img{width:20px;height:20px;border-radius:50%}
 </style></head><body><main>${body}</main></body></html>`,
       status,
     );
@@ -243,7 +243,7 @@ ${ask.scope === "read write" ? html`<li>Rerun a pull request, at most 3 times pe
     if (form.decision !== "allow") {
       // Not sent anywhere on its own: the return address belongs to an app nobody vouched for.
       u.searchParams.set("error", "access_denied");
-      return page(c, 200, html`<h1>Cancelled</h1><p><b>${ask.client.name}</b> did not get access.</p><p><a style="color:#ededed" href="${u.toString()}">Tell ${ask.client.name}</a> so it stops waiting.</p>`);
+      return page(c, 200, html`<h1>Cancelled</h1><p><b>${ask.client.name}</b> did not get access. It keeps waiting until you tell it.</p><a class="go" href="${u.toString()}">Tell ${ask.client.name}</a>`);
     }
     const code = randomBytes(32).toString("base64url");
     db.saveOAuthGrant(code, user.id, ask.client.id, ask.client.name, ask.redirect, ask.challenge, Date.now() + CODE_SECONDS * 1000, ask.scope);

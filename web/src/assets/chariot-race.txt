@@ -1,3 +1,5 @@
 chariot-race.png: the sign-in art, the same file as the hero on gespann.app (hero-chariot-race.png).
 Dithered into two colours for gespann from Jean-Léon Gérôme, The Chariot Race (1876), a painting in the
 public domain.
+chariot-race-night.png is the same file with the paper colour of its two-colour palette set to the night
+ink (#121126), for the dark theme.

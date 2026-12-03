@@ -59,6 +59,14 @@ test("a picked theme wins over the system, is remembered and paints first", asyn
   await page.emulateMedia({ colorScheme: "dark" });
   await expect.poll(() => isDark(page)).toBe(true);
   expect(await page.evaluate(() => localStorage.getItem("gespann-theme"))).toBe(null);
+  // Each theme-color meta holds its own media query's colour again, so the browser picks by the system.
+  const metas = () => page.locator('meta[name="theme-color"]').evaluateAll((all) => all.map((m) => `${m.media} ${m.content}`));
+  expect(await metas()).toEqual(["(prefers-color-scheme: light) #eeefe9", "(prefers-color-scheme: dark) #121126"]);
+  // Also after a reload with a picked theme, when theme.js wrote the metas before the app loaded.
+  await theme.getByRole("radio", { name: "Light" }).click();
+  await page.reload();
+  await theme.getByRole("radio", { name: "Same as system" }).click();
+  expect(await metas()).toEqual(["(prefers-color-scheme: light) #eeefe9", "(prefers-color-scheme: dark) #121126"]);
 });
 
 test("the rail switches the theme on a laptop", async ({ page, demo }) => {
@@ -85,3 +93,47 @@ test("text does not move when the fonts arrive", async ({ page, demo }) => {
     expect(await page.evaluate(() => window.shift), `layout shift on ${path}`).toBeLessThan(0.01);
   }
 });
+
+// Where you are must read at a glance and not by colour alone: the open page carries a bar, the current
+// project in the rail a ring, the selected theme a ring, each at 3:1 or more against what it sits on.
+async function cues(page) {
+  return page.evaluate(() => {
+    const rgba = (c) => { const [r, g, b, a = 1] = c.match(/[\d.]+/g).map(Number); return [r, g, b, a]; };
+    // A see-through fill (the night's accent) is measured as it shows over what lies under it.
+    const over = (top, under) => { const [r, g, b, a] = rgba(top); const u = rgba(under); return `rgb(${[r, g, b].map((v, i) => v * a + u[i] * (1 - a)).join(",")})`; };
+    const lum = (c) => rgba(c).slice(0, 3).map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return Math.round(((x + 0.05) / (y + 0.05)) * 100) / 100; };
+    // The visible colour in a box-shadow list (Tailwind puts transparent placeholders first).
+    const shadow = (el) => (getComputedStyle(el).boxShadow.match(/rgba?\([^)]*\)/g) ?? []).find((c) => rgba(c)[3] > 0);
+    const visible = (el) => el && el.checkVisibility();
+    const night = [...document.querySelectorAll("aside.night")].find(visible);
+    const ground = getComputedStyle(night).backgroundColor;
+    const fill = (el) => over(getComputedStyle(el).backgroundColor, ground);
+    const page = [...night.querySelectorAll('[aria-current="page"]')].find(visible);
+    const bar = getComputedStyle(page, "::before");
+    const out = { barOnFill: ratio(bar.backgroundColor, fill(page)), barOnNight: ratio(bar.backgroundColor, ground), barWidth: bar.width };
+    const chip = night.querySelector("a.ring-info");
+    if (visible(chip)) out.ringOnNight = ratio(shadow(chip), ground);
+    const radio = night.querySelector('[role="radio"][aria-checked="true"]');
+    if (visible(radio)) out.selectedRing = ratio(shadow(radio), fill(radio));
+    return out;
+  });
+}
+
+for (const scheme of ["light", "dark"]) {
+  test(`the open page, project and theme read at 3:1 or more in a ${scheme} theme`, async ({ page, demo }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    for (const width of [1600, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(`${demo.baseURL}/projects/${demo.projectId}/runs`);
+      await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+      const c = await cues(page);
+      expect(c.barWidth, `${width} bar`).toBe("3px");
+      expect(c.barOnFill, `${width} bar on the row`).toBeGreaterThanOrEqual(3);
+      expect(c.barOnNight, `${width} bar on the night`).toBeGreaterThanOrEqual(3);
+      if (width === 1600) expect(c.selectedRing, "selected theme").toBeGreaterThanOrEqual(3);
+      else expect(c.ringOnNight, "current project in the rail").toBeGreaterThanOrEqual(3);
+      test.info().annotations.push({ type: `${scheme} ${width}`, description: JSON.stringify(c) });
+    }
+  });
+}

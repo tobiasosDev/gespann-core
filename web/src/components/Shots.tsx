@@ -240,7 +240,7 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
           <span className="min-w-0 [overflow-wrap:anywhere]">{shot.caption}</span>
         </p>
         {many && (
-          <div className="mx-auto mt-3 flex max-w-3xl gap-2 overflow-x-auto pb-1">
+          <div className="mx-auto mt-2 flex max-w-3xl gap-2 overflow-x-auto p-1">
             {shots.map((s, i) => (
               <button
                 key={s.src}
@@ -252,7 +252,7 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
                 }}
                 aria-label={`Screenshot ${i + 1}: ${s.caption}`}
                 aria-current={i === index}
-                className={cn("relative h-12 w-20 shrink-0 cursor-pointer overflow-hidden rounded-sm border transition-opacity", i === index ? "border-stage-foreground opacity-100" : "border-stage-foreground/10 opacity-50 hover:opacity-90")}
+                className={cn("relative h-12 w-20 shrink-0 cursor-pointer overflow-hidden rounded-sm border", i === index ? "border-stage-foreground ring-2 ring-stage-foreground ring-offset-1 ring-offset-stage" : "border-stage-foreground/20 hover:border-stage-foreground/60")}
               >
                 <img src={s.src} alt="" className="size-full object-cover object-top" />
                 {s.result && <span className={cn("absolute inset-x-0 bottom-0 h-0.5", RESULT[s.result].bar)} />}

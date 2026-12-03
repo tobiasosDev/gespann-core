@@ -118,7 +118,10 @@ export function thumbOf(files: string[], file: string): string {
   return cutsOf(files, file).at(-1)?.file ?? file;
 }
 
-/** A row of thumbnails under the proof, one per item with a screenshot; the selected one is outlined. */
+/**
+ * A row of thumbnails under the proof, one per item with a screenshot. The selected one is outlined and its
+ * caption is in full colour; the images themselves are never dimmed or tinted, so a customer's colours stay true.
+ */
 export function ProofStrip({ items, selected, onSelect }: { items: { key: string; label: string; thumb: string; icon?: ReactNode }[]; selected: string; onSelect: (key: string) => void }) {
   return (
     <div className="flex gap-3 overflow-x-auto border-t border-border p-3">
@@ -130,9 +133,9 @@ export function ProofStrip({ items, selected, onSelect }: { items: { key: string
               src={it.thumb}
               alt=""
               loading="lazy"
-              className={cn("block aspect-video w-full rounded-md border border-border bg-mat p-0.5 object-cover object-left-top transition-opacity", on ? "ring-2 ring-info ring-offset-1 ring-offset-card" : "opacity-70 group-hover:opacity-100")}
+              className={cn("block aspect-video w-full rounded-md border bg-mat p-0.5 object-cover object-left-top", on ? "border-info ring-2 ring-info ring-offset-1 ring-offset-card" : "border-border group-hover:border-muted-foreground")}
             />
-            <span className={cn("mt-1.5 flex items-center gap-1.5 text-small", on ? "text-foreground" : "text-muted-foreground")}>
+            <span className={cn("mt-1.5 flex items-center gap-1.5 text-small", on ? "font-medium text-foreground" : "text-muted-foreground")}>
               {it.icon}
               <span className="truncate">{it.label}</span>
             </span>

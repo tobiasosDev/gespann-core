@@ -27,9 +27,13 @@ function apply(): void {
   root.classList.toggle("dark", dark);
   if (current === "system") delete root.dataset.theme;
   else root.dataset.theme = current;
-  // The browser's own bars take the page background of the theme now showing (index.css --background).
+  // The browser's own bars: a picked theme sets both metas to its background (index.css --background);
+  // "Same as system" gives each meta back its own value for its media query (index.html, kept in data-system).
   const background = getComputedStyle(root).getPropertyValue("--background").trim();
-  if (background) for (const meta of document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) meta.content = background;
+  for (const meta of document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) {
+    meta.dataset.system ??= meta.content;
+    meta.content = current === "system" ? meta.dataset.system : background || meta.content;
+  }
 }
 
 export function setTheme(choice: ThemeChoice): void {

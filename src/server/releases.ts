@@ -231,7 +231,7 @@ const paras = (s: string) =>
 
 /**
  * The public page of published notes: one file, no script, readable on a phone. It wears the app's
- * look (page-style.ts): paper or night as the reader's system says, the title in Geist Pixel, and each
+ * look (page-style.ts): paper or night as the reader's system says, the title (the user's words) in Archivo, and each
  * screenshot and video on a neutral mat so the customer's own colours are not tinted by the page.
  */
 export function releasePage(c: ReleaseContent, period: string, fileUrl: (file: string) => string, markdownUrl: string, fonts: PageFonts = {}): string {
@@ -247,7 +247,7 @@ export function releasePage(c: ReleaseContent, period: string, fileUrl: (file: s
 ${pageCss(fonts)}
 main{max-width:760px;margin:0 auto;padding:48px 16px 64px}
 header p{color:var(--muted-foreground);margin:8px 0 0}
-h1{font-size:2.25rem;line-height:1.15;margin:0}
+h1{font-size:2.25rem;line-height:1.15;font-weight:600;margin:0;overflow-wrap:anywhere}
 h2{font-size:1.375rem;line-height:1.3;font-weight:600;margin:0 0 8px}
 section{border-top:1px solid var(--border);padding:32px 0}
 .intro{margin-top:16px}
@@ -258,7 +258,7 @@ section>.mat{margin:16px 0}
 .shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px;margin-top:16px}
 figure{margin:0}figcaption{color:var(--muted-foreground);font-size:.875rem;margin-top:6px}
 footer{color:var(--muted-foreground);font-size:.875rem;border-top:1px solid var(--border);padding-top:16px}
-</style></head><body><main><header><h1 class="display">${esc(c.title)}</h1><p>${esc(period)}</p></header>${c.intro.trim() ? `<div class="intro">${paras(c.intro)}</div>` : ""}${features}${others}<footer>Screenshots and videos come from the acceptance test of each change · <a href="${esc(markdownUrl)}">Markdown</a></footer></main></body></html>`;
+</style></head><body><main><header><h1>${esc(c.title)}</h1><p>${esc(period)}</p></header>${c.intro.trim() ? `<div class="intro">${paras(c.intro)}</div>` : ""}${features}${others}<footer>Screenshots and videos come from the acceptance test of each change · <a href="${esc(markdownUrl)}">Markdown</a></footer></main></body></html>`;
 }
 
 /** `2026-11-01 – 2026-11-28`, or one day. */

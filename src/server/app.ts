@@ -87,7 +87,9 @@ h1{font-size:2rem;line-height:1.15;margin:0 0 1rem}
 p{color:var(--muted-foreground)}
 input{box-sizing:border-box;width:100%;margin:.4rem 0 1rem;border:1px solid var(--input);border-radius:6px;background:var(--card);color:var(--foreground)}
 input,button{font:inherit;padding:.6rem .75rem}
-button{border:0;border-radius:6px;background:var(--primary);color:var(--primary-foreground);font-weight:600;cursor:pointer}`;
+button{border:0;border-radius:6px;background:var(--primary);color:var(--primary-foreground);font-weight:600;cursor:pointer}
+p.error{display:flex;gap:.5rem;align-items:flex-start;color:var(--bad)}
+p.error svg{flex:none;margin-top:.25rem}`;
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -1333,7 +1335,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     c.header("Referrer-Policy", "same-origin");
     return c.html(html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann setup</title>
       <style>${raw(SETUP_CSS)}</style></head><body><main>
-      <h1 class="display">gespann setup</h1>${status === 401 ? html`<p>The administrator token was incorrect. Try again.</p>` : ""}
+      <h1 class="display">gespann setup</h1>${status === 401 ? html`<p class="error" role="alert"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.75 5.75l4.5 4.5m0-4.5l-4.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>The administrator token was incorrect. Check it and try again.</p>` : ""}
       <form method="post" action="${setupPath(c, "/setup/sign-in")}">
         <label>Administrator token <input type="password" name="token" required></label>
         <button type="submit">Sign in</button>

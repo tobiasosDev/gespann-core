@@ -21,12 +21,24 @@ All in `web/src/index.css`. Use them by name; never write a colour or a font siz
 | Lines | `border`, `input` (field border, 3:1 against `card`) |
 | Status | `ok`, `bad`, `warn`, `info`, each with a `-soft` fill (`bg-bad-soft text-bad`): the status colour reads at 4.5:1 or more on its soft fill, on `background` and on `card`, in both themes. Opacity tints (`border-bad/30`) are for lines only. |
 | Media | `mat` (the frame around a customer screenshot or video), `stage` / `stage-foreground` (the full-screen viewer, controls over media), `scrim` (behind a dialog or the mobile drawer, with opacity: `bg-scrim/50`) |
-| Art | `art`, `art-ink`: the two colours of the dithered sign-in art, the same in both themes |
+| Art | `art`, `art-ink`: the two colours of the dithered sign-in art and its credit line, the same in both themes. In dark the art itself swaps to `chariot-race-night.png` (paper turned night ink), so it is not the brightest thing on a dark screen. |
 | Type | `text-display` (gespann's page titles, with `font-display`), `text-title` (titles of a user's thing, dialog titles, parts of a page), `text-body` (almost everything), `text-small` (secondary text, column headers, code), `text-label` (badges, chart ticks) |
 | Fonts | `font-sans` (Archivo), `font-display` (Geist Pixel: page titles and verdict words only), `font-mono` (Fragment Mono: only what users copy, such as branches, ids, commands) |
 | Breakpoints | Tailwind's `sm` `md` `lg`, plus `sidebar` (90rem) and `panel` (112.5rem) |
 
 Light and dark use the same token names (`:root` and `.dark`), so a component never says which theme it is in. A scope can give its subtree other values under the same names: `.night` (the sidebar and the mobile drawer) does, so the sidebar's rows use `text-foreground`, `bg-accent` and `bg-primary` like any other. This works because the colours are declared `@theme inline`.
+
+### Where you are, and what is selected
+
+A state never rests on colour alone, and the cue that carries it measures 3:1 or more against what it sits on, in both themes:
+
+- The open page (sidebar row, rail icon) is filled with `primary` and carries the `ui-current` bar in `info` on its left edge (`components/ui/ui.css`): 4.5:1 against the fill by day, 5.5:1 by night, 7.5:1 or more against the night sidebar.
+- The current project is in semibold in the sidebar, and its chip in the rail has a 2 px `info` ring (7.5:1 or more).
+- The selected option of a `Segmented` (and of the building-block choice) has the 1.5 px `info` ring of `ui-selected` inside its fill (5.9:1 or more in every theme and in the sidebar).
+- Status marks have a shape as well as a colour: the badges' glyphs (✓ ✕ –) also sit inside a PR's run squares, and a project's mark is a dot (active), a ring around a dot (preparing), a cross (setup failed), a bar (paused) or an empty ring (setup not done).
+- One filled `primary` button per view: the step that moves the user on. A selection is never a filled button; use `Segmented`, `Chip` or `RadioList`.
+
+Customer media (screenshots, videos, thumbnails) are never dimmed, tinted or filtered to show a state, in either theme: mark the selected one with a ring and a stronger caption.
 
 Fonts are bundled from npm (`@fontsource-variable/archivo`, `@fontsource-variable/geist-pixel`, `@fontsource/fragment-mono`): no request leaves the instance, and the CSP allows fonts only from `'self'` (Vite never inlines them as `data:` URLs). The Latin files are preloaded from the HTML, and each family falls back to a local font resized to its metrics (`size-adjust`, `ascent-override`, measured in Chromium), so text does not move when the fonts arrive. `test/browser/theme.spec.mjs` checks the layout shift.
 
@@ -41,7 +53,7 @@ Pages never set colours: no hex, no `rgb()`, no palette colours (`bg-black`, `te
 
 ### Outside the app
 
-- Server-rendered pages (published release notes, instance setup, the agent sign-in for MCP clients) use `src/server/page-style.ts`: the same tokens, light or dark as the system says, and the app's own font files.
+- Server-rendered pages (published release notes, instance setup, the agent sign-in for MCP clients) use `src/server/page-style.ts`: the same tokens, light or dark as the system says, and the app's own font files. They hold no colour of their own: no inline `style`, no hex, only `var(--token)`. `test/page-style.test.ts` scans `src/` for it, and the browser suite runs axe on the published notes and the agent sign-in's Cancelled page in both themes.
 - The favicon is the black mark on a white tile, the same file as gespann.app, so it reads in light and dark tab strips.
 - The PR comment's buttons (`web/public/badges/`, drawn by `commentBadges()` in `web/src/brand.ts`, rendered with `node scripts/render-brand.ts`) are indigo: filled "View in gespann", outlined video buttons, each with a `-dark` twin for GitHub's dark theme. The status icons keep GitHub's colours, which read on both of GitHub's backgrounds.
 - Mails are plain text.
