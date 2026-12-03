@@ -244,6 +244,11 @@ create table if not exists jobs (
   created text not null, started text, finished text, error text, log text not null default '');
 create index if not exists jobs_status on jobs(status, id);
 create index if not exists jobs_run on jobs(run_id);
+-- Legacy servers can still enqueue after startup has repaired their run.
+create trigger if not exists ignore_duplicate_run_job before insert on jobs
+  when new.kind = 'run' and new.run_id is not null
+    and exists (select 1 from jobs where run_id = new.run_id and kind = 'run')
+  begin select raise(ignore); end;
 create table if not exists run_publications (
   run_id integer primary key references runs(id) on delete cascade,
   tries integer not null default 0, due text not null default '', error text);
@@ -821,7 +826,9 @@ export class Db {
   }
 
   enqueue(projectId: number, kind: JobKind, runId: number | null = null): number {
-    return this.run("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", projectId, kind, runId, now());
+    const id = this.run("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", projectId, kind, runId, now());
+    if (kind === "run" && runId !== null) return this.one<{ id: number }>("select id from jobs where run_id = ? and kind = 'run' order by id limit 1", runId)?.id ?? id;
+    return id;
   }
 
   /** How many jobs of the user's projects may run at once; null leaves it to the sandbox host. */
@@ -962,8 +969,9 @@ export class Db {
   }
 
   /** The run, worker job, supersession and check intent commit together. */
-  queueRun(r: Parameters<Db["createRun"]>[0]): { run: Run; joined: boolean; superseded: Run[] } {
+  queueRun(input: Omit<Parameters<Db["createRun"]>[0], "pr" | "branch"> & ({ pr: number; branch?: null } | { branch: string })): { run: Run; joined: boolean; superseded: Run[] } {
     return this.write(() => {
+      const r = { ...input, pr: "pr" in input ? input.pr : this.prForBranch(input.project_id, input.branch) };
       const live = this.liveRunForHead(r.project_id, r.pr, r.head);
       if (live?.base_ref === r.base_ref) return { run: live, joined: true, superseded: [] };
       const superseded = this.cancelRuns(r.project_id, r.pr, "superseded by a newer push", true);
@@ -984,8 +992,10 @@ export class Db {
   /** Restore queued rows left by versions that stored the run and job separately. */
   recoverRunQueue(): void {
     this.write(() => {
-      this.sql.exec(`insert into run_publications (run_id, tries)
-        select r.id, 1 from runs r join projects p on p.id = r.project_id
+      // The old server may still be finishing its check POST during a rolling upgrade.
+      this.sql.exec(`insert into run_publications (run_id, tries, due)
+        select r.id, 1, strftime('%Y-%m-%dT%H:%M:%fZ', r.created, '+120 seconds')
+        from runs r join projects p on p.id = r.project_id
         where r.status = 'queued' and p.source is null and r.check_run_id is null
           and not exists (select 1 from jobs where run_id = r.id)
         on conflict do nothing`);
@@ -1003,13 +1013,32 @@ export class Db {
     return this.one<{ tries: number }>("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? returning tries", new Date(Date.now() + 120_000).toISOString(), id, now());
   }
 
-  finishRunPublication(id: number): void {
-    this.run("delete from run_publications where run_id = ?", id);
+  ownsRunPublication(id: number, tries: number): boolean {
+    return !!this.one("select 1 from run_publications where run_id = ? and tries = ? and due > ?", id, tries, now());
+  }
+
+  setPublicationCheck(id: number, tries: number, previous: number | null, checkId: number | null): void {
+    this.run(`update runs set check_run_id = ? where id = ? and check_run_id is ?
+      and exists (select 1 from run_publications where run_id = ? and tries = ? and due > ?)`,
+    checkId, id, previous, id, tries, now());
+  }
+
+  canCreateRunCheck(run: Run): boolean {
+    return !!this.one(`select 1 from runs where id = ? and status != 'cancelled'
+      and not exists (select 1 from runs newer where newer.project_id = ? and newer.pr = ? and newer.head = ? and newer.id > ?)`,
+    run.id, run.project_id, run.pr, run.head, run.id);
+  }
+
+  finishRunPublication(id: number, tries: number, status: Run["status"]): void {
+    this.write(() => {
+      this.run("delete from run_publications where run_id = ? and tries = ? and (select status from runs where id = ?) = ?", id, tries, id, status);
+      this.run("update run_publications set due = '' where run_id = ? and tries = ?", id, tries);
+    });
   }
 
   retryRunPublication(id: number, tries: number, error: string): void {
     const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
-    this.run("update run_publications set due = ?, error = ? where run_id = ?", new Date(Date.now() + delay).toISOString(), error.slice(0, 400), id);
+    this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ?", new Date(Date.now() + delay).toISOString(), error.slice(0, 400), id, tries);
   }
 
   createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; branch?: string | null; summary?: string | null }): number {
@@ -1037,7 +1066,12 @@ export class Db {
          and (? is null or id = ?) returning *`,
       at, reason, projectId, pr, Number(running), only ?? null, only ?? null,
     );
-    for (const r of runs) this.run("update jobs set status = 'cancelled', finished = ? where run_id = ? and status = 'queued'", at, r.id);
+    for (const r of runs) {
+      this.run("update jobs set status = 'cancelled', finished = ? where run_id = ? and status = 'queued'", at, r.id);
+      if (running && !r.branch && r.check_run_id) {
+        this.run("insert into run_publications (run_id) values (?) on conflict do nothing", r.id);
+      }
+    }
     return runs;
   }
 

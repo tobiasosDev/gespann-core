@@ -132,4 +132,4 @@ It reads `DATA_DIR`, `SESSION_SECRET` and `BASE_URL` like `gespann serve`, the s
 `SANDBOX_PROVIDER_MACOS` with the same variables prefixed `MACOS_`), plus
 `UI_URL` and `HEALTH_PORT` (default 3001, `GET /healthz`). With Docker: [self-host.md](self-host.md#run).
 
-The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions and retries check creation against the same run URL.
+The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions. For fresh legacy runs, GitHub check recovery gives the previous server two minutes to finish its request. Recovery finds checks by the run URL, then publishes any verdict or cancellation already saved.
