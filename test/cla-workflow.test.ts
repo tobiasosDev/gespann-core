@@ -18,7 +18,8 @@ const signingSteps: Step[] = workflow.jobs.cla.steps;
 const signerIndex = signingSteps.findIndex(step => step.uses?.startsWith("contributor-assistant/github-action@"));
 const signer = signingSteps[signerIndex];
 const bundle = process.env.CLA_SIGNER_BUNDLE;
-const skip = bundle ? false : "Set CLA_SIGNER_BUNDLE to the pinned action's dist/index.js (see CONTRIBUTING.md)";
+const bundleRequired = "Set CLA_SIGNER_BUNDLE to the pinned action's dist/index.js (see CONTRIBUTING.md)";
+const skip = !bundle && !process.env.CI ? bundleRequired : false;
 const repo = "maintainer/project";
 const repository = { id: 100 };
 const contributor = { id: 42, login: "contributor", type: "User" };
@@ -41,7 +42,8 @@ for (const { reminderFirst, commits } of [
 ]) {
   const order = reminderFirst ? "reminder first" : "signature first";
   test(`CLA records the first signature (${order}, ${commits} commits)`, { skip }, async t => {
-    const actionCode = await readFile(bundle!);
+    assert.ok(bundle, bundleRequired);
+    const actionCode = await readFile(bundle);
     assert.ok(signer, "CLA Assistant step is missing");
     assert.equal(signer.uses?.split("@")[1], "ca4a40a7d1004f18d9960b404b97e5f30a505a08");
     assert.equal(createHash("sha256").update(actionCode).digest("hex"),

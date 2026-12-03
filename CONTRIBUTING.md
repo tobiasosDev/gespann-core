@@ -23,6 +23,7 @@ CLA_SIGNER_BUNDLE=/path/to/index.js node --test test/cla-workflow.test.ts
 ```
 
 The test verifies the bundle checksum and uses a local mock GitHub API. You need Bash and jq.
+Both CI jobs use `check.sh` to download the pinned signer and run all three replays. CI fails if the bundle is missing or its checksum differs.
 
 ## Commits and pull requests
 
