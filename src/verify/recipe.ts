@@ -397,14 +397,6 @@ export function parseRecipe(text: string): Recipe {
     }),
     cleanup: top.list("cleanup").map((s) => step(s)),
   };
-  // Match on case-insensitive filesystems too, and reserve logs the runner can write itself.
-  const files = new Map(["run", "mirror", ...uses.map((u) => `kit ${u.kit}`), ...recipe.access.filter((a) => a.proxy).map((a) => `proxy-${a.name}`)].map((n) => [stepFileName(n).toLowerCase(), n]));
-  for (const name of new Set([...services, ...alongside].map((step) => step.name).filter(Boolean))) {
-    const file = stepFileName(name).toLowerCase();
-    const old = files.get(file);
-    if (old !== undefined) problems.push(`"${old}" and "${name}" use the same file name (${file}.log); rename the background step`);
-    else files.set(file, name);
-  }
   const access = recipe.access.map((a) => a.name).filter(Boolean);
   for (const n of new Set(access.filter((n, i) => access.indexOf(n) !== i))) problems.push(`access "${n}" is listed twice`);
   const urls = recipe.access.flatMap((a) => (a.proxy?.url ? [a.proxy.url] : []));

@@ -60,6 +60,7 @@ export interface Finished {
 }
 
 const stateFile = (ctx: RunContext) => join(ctx.work, "state.json");
+const preparedFile = (ctx: RunContext) => join(ctx.work, "prepared.json");
 const envFile = (ctx: RunContext) => join(ctx.work, "env");
 const logFile = (ctx: RunContext) => join(ctx.work, "run.log");
 
@@ -482,19 +483,31 @@ function save(ctx: RunContext, s: State): void {
   writeJson(stateFile(ctx), s);
 }
 
-function load(ctx: RunContext): State | undefined {
+function readRunJson<T>(file: string): T | undefined {
   try {
-    const s = JSON.parse(readFileSync(stateFile(ctx), "utf8")) as State;
-    const group = (g: ProcessGroup) => typeof g?.name === "string" && Number.isSafeInteger(g.pid) && g.pid > 1;
-    if (!Array.isArray(s.services) || !s.services.every(group)) return undefined;
-    if (!Array.isArray(s.alongside) || !s.alongside.every((a) =>
-      group(a) && typeof a.statusFile === "string" && dirname(a.statusFile) === ctx.work && typeof a.required === "boolean")) return undefined;
-    if (s.active !== undefined && !group(s.active)) return undefined;
-    if ([s.upDone, s.tornDown].some((v) => v !== undefined && typeof v !== "boolean")) return undefined;
-    return s;
+    return JSON.parse(readFileSync(file, "utf8")) as T;
   } catch {
     return undefined;
   }
+}
+
+function load(ctx: RunContext): State | undefined {
+  const s = readRunJson<State>(stateFile(ctx));
+  const group = (g: ProcessGroup) => typeof g?.name === "string" && Number.isSafeInteger(g.pid) && g.pid > 1;
+  if (!Array.isArray(s?.services) || !s.services.every(group)) return undefined;
+  if (!Array.isArray(s.alongside) || !s.alongside.every((a) =>
+    group(a) && typeof a.statusFile === "string" && dirname(a.statusFile) === ctx.work && typeof a.required === "boolean")) return undefined;
+  if (s.active !== undefined && !group(s.active)) return undefined;
+  if ([s.upDone, s.tornDown].some((v) => v !== undefined && typeof v !== "boolean")) return undefined;
+  return s;
+}
+
+/** A run can have reached env.up even if its process list is unreadable. */
+function environmentMayBeUp(ctx: RunContext): boolean {
+  const state = readRunJson<Pick<State, "upDone" | "url">>(stateFile(ctx));
+  if (typeof state?.upDone === "boolean") return state.upDone;
+  if (typeof state?.url === "string" && isCopyUrl(state.url)) return true;
+  return readRunJson<Prepared>(preparedFile(ctx))?.ok === true;
 }
 
 function groupsStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
@@ -597,8 +610,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   const names = r.access.map((a) => a.name);
   const stored = takeKeys(keysFile, names);
   const keys = fork ? {} : stored;
-  const preparedFile = join(ctx.work, "prepared.json");
-  for (const file of [preparedFile, join(ctx.work, "result.json"), join(ctx.out, "verdict.json")]) rmSync(file, { force: true });
+  for (const file of [preparedFile(ctx), join(ctx.work, "result.json"), join(ctx.out, "verdict.json")]) rmSync(file, { force: true });
   if (existsSync(stateFile(ctx))) {
     useAccess(ctx, r, {});
     const errors = await teardown(ctx, r);
@@ -630,7 +642,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     const errors = await teardown(ctx, r);
     for (const note of errors) log(ctx, `✗ ${note}`);
     const prepared: Prepared = { ok: false, error };
-    writeJson(preparedFile, prepared);
+    writeJson(preparedFile(ctx), prepared);
     return prepared;
   };
   const stepError = async (step: Step, label: string): Promise<string | undefined> => {
@@ -680,9 +692,9 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     if (loaded) return fail(loaded);
   }
 
-  for (const a of r.alongside) {
+  for (const [index, a] of r.alongside.entries()) {
     if (!left(deadline)) return fail(`setup timed out before starting alongside check "${a.name}"`);
-    const statusFile = join(ctx.work, `${stepFileName(a.name)}.exit`);
+    const statusFile = join(ctx.work, `alongside-${index + 1}.exit`);
     const temp = shellQuote(`${statusFile}.tmp`);
     const pid = background(ctx, a.name, `(${a.run}); echo $? > ${temp} && mv -f -- ${temp} ${shellQuote(statusFile)}`);
     if (!pid) return fail(`alongside check "${a.name}" could not start`);
@@ -694,7 +706,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   if (!left(deadline)) return fail("setup timed out before the copy was ready");
   log(ctx, `✓ copy is up at ${url}`);
   const prepared: Prepared = { ok: true, url, ...(mirror ? { mirror } : {}) };
-  writeJson(preparedFile, prepared);
+  writeJson(preparedFile(ctx), prepared);
   return prepared;
 }
 
@@ -749,8 +761,7 @@ const CLEANUP_MS = 10 * 60_000;
 
 async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   const s = load(ctx);
-  if (!s) return ["cleanup status unknown: run state is missing or invalid"];
-  if (s.tornDown) return [];
+  if (s?.tornDown) return [];
   const deadline = performance.now() + CLEANUP_MS;
   const errors: string[] = [];
   const stop = async (groups: ProcessGroup[]) => {
@@ -758,21 +769,25 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
     errors.push(...pending.map(({ name }) => `cleanup status unknown: "${name}" did not stop`));
     return new Set(pending.map(({ pid }) => pid));
   };
-  const active = s.active ? [s.active] : [];
-  const checks = await stop([...s.alongside.filter((a) => !a.stopped), ...active]);
-  // Retain check results across repeated finish calls, but never signal an already stopped PID again.
-  for (const a of s.alongside) if (!checks.has(a.pid)) a.stopped = true;
-  if (s.active && !checks.has(s.active.pid)) delete s.active;
-  save(ctx, s);
-
-  if (s.upDone) {
-    const down = await runStep(ctx, { name: "environment down", run: r.env.down }, deadline);
-    if (down.ok) s.upDone = false;
-    else errors.push(down.timedOut ? "cleanup status unknown: env.down timed out" : "env.down failed");
+  if (s) {
+    const active = s.active ? [s.active] : [];
+    const checks = await stop([...s.alongside.filter((a) => !a.stopped), ...active]);
+    // Retain check results across repeated finish calls, but never signal an already stopped PID again.
+    for (const a of s.alongside) if (!checks.has(a.pid)) a.stopped = true;
+    if (s.active && !checks.has(s.active.pid)) delete s.active;
+    save(ctx, s);
   }
-  const services = await stop(s.services);
-  s.services = s.services.filter(({ pid }) => services.has(pid));
-  save(ctx, s);
+
+  if (s ? s.upDone : environmentMayBeUp(ctx)) {
+    const down = await runStep(ctx, { name: "environment down", run: r.env.down }, deadline);
+    if (!down.ok) errors.push(down.timedOut ? "cleanup status unknown: env.down timed out" : "env.down failed");
+    else if (s) s.upDone = false;
+  }
+  if (s) {
+    const services = await stop(s.services);
+    s.services = s.services.filter(({ pid }) => services.has(pid));
+    save(ctx, s);
+  }
   // `docker rm` whether or not the block came up: a container must never outlive its run.
   for (const u of r.uses) {
     const result = await runCaptured("bash", ["-c", u.stop], { cwd: ctx.root, env: env(ctx), timeout: Math.min(60_000, left(deadline)) });
@@ -784,7 +799,8 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
     if (result.timedOut) errors.push(`cleanup status unknown: cleanup "${c.name}" timed out`);
     else if (!result.ok) errors.push(`cleanup "${c.name}" failed`);
   }
-  if (!errors.length) save(ctx, { ...s, tornDown: true });
+  if (!s) errors.push("cleanup status unknown: run state is missing or invalid");
+  else if (!errors.length) save(ctx, { ...s, tornDown: true });
   return errors;
 }
 

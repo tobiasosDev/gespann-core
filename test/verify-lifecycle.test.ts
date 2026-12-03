@@ -72,13 +72,29 @@ test("a timed-out command kills descendants even if the leader exits on TERM", a
   assert.equal(readFileSync(join(root, "heartbeat"), "utf8"), before);
 });
 
-test("recipe validation rejects step names that share a log file", () => {
-  assert.throws(() => parseRecipe(BASE + `
-services:
-  - { name: "a b", run: "sleep 30" }
+for (const names of [["mirror", "run"], ["web server", "web-server"], ["API", "api"], ["kit postgres"]]) {
+  test(`recipes still accept service names ${names.join(", ")}`, () => {
+    const services = names.map((name) => ({ name, run: "sleep 30" }));
+    const r = parseRecipe(BASE + `uses: [postgres]\nservices: ${JSON.stringify(services)}\n`);
+    assert.deepEqual(r.services.map((s) => s.name), names);
+  });
+}
+
+test("alongside checks with similar names keep independent exit codes", async (t) => {
+  const c = context(t);
+  const r = parseRecipe(BASE + `
 alongside:
-  - { name: "a-b", run: "true" }
-`), /a b.*a-b.*same file name/);
+  - { name: "Smoke test", run: "exit 7" }
+  - { name: "Smoke-test", run: "exit 0" }
+  - { name: "smoke-test", run: "exit 3" }
+  - { name: "Smoke-test-2", run: "exit 4" }
+`);
+  assert.equal((await prepare(c, r)).ok, true);
+  writeFileSync(join(c.out, "verdict.json"), '{"verdict":"SKIP","summary":"No UI changes"}');
+  const result = await finish(c, r, 2000);
+  assert.deepEqual(result.alongside.map(({ exit }) => exit), [7, 0, 3, 4]);
+  assert.equal(result.outcome, "FAIL");
+  assert.deepEqual(result.teardownErrors, []);
 });
 
 test("reusing a run directory clears previous environment, check results and verdict", async (t) => {
@@ -110,11 +126,28 @@ services:
   assert.equal(existsSync(join(c.work, "stopped")), true);
 });
 
-test("finish reports cleanup as unknown when lifecycle state is missing or invalid", async (t) => {
-  const c = context(t);
-  mkdirSync(c.work);
-  const r = parseRecipe(BASE);
-  assert.match((await finish(c, r, 0)).teardownErrors.join(), /cleanup status unknown/);
-  writeFileSync(join(c.work, "state.json"), '{"services":false}');
-  assert.match((await finish(c, r, 0)).teardownErrors.join(), /cleanup status unknown/);
-});
+for (const { label, state, prepared, down } of [
+  { label: "missing", state: undefined, prepared: false, down: false },
+  { label: "missing after prepare", state: undefined, prepared: true, down: true },
+  { label: "malformed", state: "{", prepared: false, down: false },
+  { label: "invalid with a saved URL", state: '{"services":[{"name":"worker"}],"url":"http://localhost:3000"}', prepared: false, down: true },
+  { label: "invalid during env.up", state: '{"services":[{"name":"worker"}],"upDone":true}', prepared: false, down: true },
+]) {
+  test(`finish runs cleanup and reports unknown status when state is ${label}`, async (t) => {
+    const c = context(t);
+    mkdirSync(c.work);
+    if (state !== undefined) writeFileSync(join(c.work, "state.json"), state);
+    if (prepared) writeFileSync(join(c.work, "prepared.json"), '{"ok":true,"url":"http://localhost:3000"}');
+    const r = parseRecipe(BASE.replace('down: "true"', `down: 'echo down >> "$GESPANN_WORK/order"'`) + `
+uses: [postgres]
+cleanup:
+  - { name: tidy, run: 'echo cleanup >> "$GESPANN_WORK/order"' }
+`);
+    const kit = r.uses[0];
+    assert.ok(kit);
+    kit.stop = 'echo stop >> "$GESPANN_WORK/order"';
+    const { teardownErrors } = await finish(c, r, 0);
+    assert.deepEqual(teardownErrors, ["cleanup status unknown: run state is missing or invalid"]);
+    assert.equal(readFileSync(join(c.work, "order"), "utf8"), `${down ? "down\n" : ""}stop\ncleanup\n`);
+  });
+}
