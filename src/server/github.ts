@@ -71,7 +71,9 @@ function retryTime(headers: Headers | undefined, now: number): number {
 const CI_CACHE_MS = 20_000;
 const CI_CACHE_LIMIT = 1_000;
 const CI_PAGE_SIZE = 100;
-const CI_PAGE_LIMIT = 10;
+const CI_PAGE_LIMIT = 100;
+
+export class GithubCiPageLimit extends Error {}
 
 const b64url = (b: Buffer | string) => Buffer.from(b).toString("base64url");
 
@@ -140,12 +142,14 @@ export interface CheckRun {
   name: string;
   status: string;
   conclusion: string | null;
-  app?: { slug?: string } | null;
+  id?: number;
+  app?: { id?: number; slug?: string } | null;
 }
 
 export interface CommitStatus {
   context: string;
   state: string;
+  target_url?: string | null;
 }
 
 /** The PR head's other checks: the fast stages that must pass before an agent spends a sandbox on it. */
@@ -157,6 +161,7 @@ export interface OtherChecks {
   statuses: boolean;
   /** False when GitHub refused access to check runs. */
   checkRuns?: false;
+  ignored?: string[];
 }
 
 const FAILED = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale", "error"]);
@@ -176,6 +181,24 @@ export function otherChecks(runs: CheckRun[], statuses: CommitStatus[] | null, s
     else out.passed.push(s.context);
   }
   return out;
+}
+
+interface RequiredStatus { context: string; integration_id?: number | null }
+
+function withRequiredChecks(all: OtherChecks, required: RequiredStatus[], runs: CheckRun[], statuses: CommitStatus[] | null, slug: string): OtherChecks {
+  const upstream = required.filter((r) => r.context !== CHECK_NAME);
+  const green = upstream.length > 0 && upstream.every(({ context, integration_id }) => {
+    const appId = integration_id && integration_id > 0 ? integration_id : null;
+    const matching = runs.filter((r) => r.name === context && r.app?.slug !== slug && (!appId || r.app?.id === appId));
+    // A commit status does not carry its GitHub App ID. Only infer a match when the ruleset allows any producer.
+    const states = (statuses ?? []).filter((s) => s.context === context);
+    return matching.length + (appId ? 0 : states.length) > 0
+      && matching.every((r) => r.status === "completed" && ["success", "skipped", "neutral"].includes(r.conclusion ?? ""))
+      && states.every((s) => s.state === "success");
+  });
+  if (!green) return all;
+  const ignored = [...new Set([...all.failed, ...all.pending])];
+  return ignored.length ? { ...all, failed: [], pending: [], ignored } : all;
 }
 
 /**
@@ -229,8 +252,8 @@ export class Github {
     return r.token;
   }
 
-  async asInstallation<T>(installationId: number, method: string, path: string, body?: unknown): Promise<T> {
-    return request<T>(await this.installationToken(installationId), method, path, body, this.fetchImpl);
+  async asInstallation<T>(installationId: number, method: string, path: string, body?: unknown, signal?: AbortSignal, onResponse?: (headers: Headers) => void): Promise<T> {
+    return request<T>(await this.installationToken(installationId, false, signal), method, path, body, this.fetchImpl, signal, onResponse);
   }
 
   authorizeUrl(redirectUri: string, state: string): string {
@@ -409,14 +432,14 @@ export class Github {
   }
 
   /** Repeated jobs for the same commit share CI reads; a failed read never enters the cache. */
-  async otherChecks(installationId: number, repo: string, sha: string, db: Db): Promise<OtherChecks> {
-    const key = `${installationId}:${repo.toLowerCase()}:${sha}`;
+  async otherChecks(installationId: number, repo: string, sha: string, db: Db, baseRef?: string): Promise<OtherChecks> {
+    const key = JSON.stringify([installationId, repo.toLowerCase(), sha, baseRef]);
     const cached = this.ciCache.get(key);
     if (cached && cached.expires > Date.now()) return cached.checks;
     const active = this.ciReads.get(key);
     if (active) return active;
 
-    const read = this.readOtherChecks(installationId, repo, sha, db).then((checks) => {
+    const read = this.readOtherChecks(installationId, repo, sha, db, baseRef).then((checks) => {
       this.ciCache.delete(key);
       this.ciCache.set(key, { checks, expires: Date.now() + CI_CACHE_MS });
       if (this.ciCache.size > CI_CACHE_LIMIT) this.ciCache.delete(this.ciCache.keys().next().value!);
@@ -431,52 +454,164 @@ export class Github {
     if (until > Date.now()) throw new GithubRateLimited(until);
   }
 
-  private async readCiPages<T, K extends string>(installationId: number, token: string, path: string, key: K, db: Db): Promise<T[] | null> {
-    const out: T[] = [];
+  /**
+   * Read CI results in GitHub's order, retaining read pages for history when a later one fails.
+   * Permission denial on page one means an unavailable source. A later denial is an incomplete read.
+   */
+  private async readCiPages<T>(
+    installationId: number, token: string, path: string, out: T[], signal: AbortSignal, db: Db, key?: "check_runs" | "statuses",
+  ): Promise<boolean> {
     const url = new URL(path, API);
     url.searchParams.set("per_page", String(CI_PAGE_SIZE));
     let total = 0;
     for (let page = 1; page <= CI_PAGE_LIMIT; page++) {
+      signal.throwIfAborted();
       this.assertCiAvailable(installationId, db);
       url.searchParams.set("page", String(page));
       let hasNext = false;
-      try {
-        const result = await request<Record<K, T[]> & { total_count?: number }>(token, "GET", url.href, undefined, this.fetchImpl, undefined, (headers) => {
+      const result = await request<T[] | { check_runs?: T[]; statuses?: T[]; total_count?: number }>(
+        token, "GET", url.href, undefined, this.fetchImpl, signal, (headers) => {
           hasNext = /;\s*rel="next"/.test(headers.get("link") ?? "");
           const until = resetTime(headers);
           const now = Date.now();
           if (until > now) db.deferCiReads(installationId, now, until, false);
-        });
-        out.push(...result[key]);
-        total = Math.max(total, result.total_count ?? 0);
-        if (!hasNext && (out.length >= total && (result.total_count !== undefined || result[key].length < CI_PAGE_SIZE))) return out;
-        if (!hasNext && result[key].length === 0) break;
-      } catch (err) {
-        // Denial on the first page means an unavailable source. A later denial leaves a partial read.
-        if (err instanceof GithubError && (err.status === 403 || err.status === 404) && !isRateLimit(err) && page === 1) return null;
+        },
+      ).catch((err: unknown) => {
+        if (!(err instanceof GithubError)) throw err;
+        if (isRateLimit(err)) {
+          const now = Date.now();
+          const advertised = Math.max(resetTime(err.headers), retryTime(err.headers, now));
+          throw new GithubRateLimited(db.deferCiReads(installationId, now, advertised, true));
+        }
+        if (page === 1 && (err.status === 403 || err.status === 404)) return null;
         throw err;
+      });
+      if (result === null) return false;
+      const items = Array.isArray(result) ? (key ? undefined : result) : key && result[key];
+      if (!Array.isArray(items)) break;
+      const count = Array.isArray(result) ? undefined : result.total_count;
+      out.push(...items);
+      total = Math.max(total, count ?? 0);
+      if (!hasNext && out.length >= total && (count !== undefined || items.length < CI_PAGE_SIZE)) return true;
+      if (items.length === 0) break;
+      if (page === CI_PAGE_LIMIT) {
+        throw new GithubCiPageLimit(`GitHub's CI results exceed the ${CI_PAGE_LIMIT}-page limit for ${key ?? "status history"} (read ${out.length}${total ? ` of ${total}` : ""})`);
       }
     }
-    throw new Error(`GitHub did not list all CI results for ${key} (read ${out.length}${total ? ` of ${total}` : ""}).`);
+    throw new Error(`GitHub did not list all CI results for ${key ?? "status history"} (read ${out.length}${total ? ` of ${total}` : ""}).`);
   }
 
-  private async readOtherChecks(installationId: number, repo: string, sha: string, db: Db): Promise<OtherChecks> {
+  private async readOtherChecks(installationId: number, repo: string, sha: string, db: Db, baseRef?: string): Promise<OtherChecks> {
     this.assertCiAvailable(installationId, db);
     try {
-      const token = await this.installationToken(installationId);
+      const signal = AbortSignal.timeout(GITHUB_REQUEST_MS);
+      const token = await this.installationToken(installationId, false, signal);
       const path = `/repos/${repo}/commits/${sha}`;
-      const runs = await this.readCiPages<CheckRun, "check_runs">(installationId, token, `${path}/check-runs?filter=latest`, "check_runs", db);
-      const statuses = await this.readCiPages<CommitStatus, "statuses">(installationId, token, `${path}/status`, "statuses", db);
+      const runs: CheckRun[] = [];
+      const statuses: CommitStatus[] = [];
+      const runsAvailable = await this.readCiPages(installationId, token, path + "/check-runs?filter=latest", runs, signal, db, "check_runs");
+      const statusesAvailable = await this.readCiPages(installationId, token, path + "/status", statuses, signal, db, "statuses");
       const until = db.ciRetryAt(installationId);
       if (until && until <= Date.now()) db.clearExpiredCiBackoff(installationId, Date.now());
-      const checks = otherChecks(runs ?? [], statuses, this.app.slug);
-      return runs === null ? { ...checks, checkRuns: false } : checks;
+      const checks = otherChecks(runs, statusesAvailable ? statuses : null, this.app.slug);
+      if (!runsAvailable) return { ...checks, checkRuns: false };
+      if (!baseRef || !statusesAvailable || !checks.passed.length || !(checks.pending.length || checks.failed.length)) return checks;
+      const required = await this.requiredChecks(installationId, repo, baseRef, db).catch(() => null);
+      return required ? withRequiredChecks(checks, required, runs, statuses, this.app.slug) : checks;
     } catch (err) {
       if (!(err instanceof GithubError) || !isRateLimit(err)) throw err;
       const now = Date.now();
       const advertised = Math.max(resetTime(err.headers), retryTime(err.headers, now));
       throw new GithubRateLimited(db.deferCiReads(installationId, now, advertised, true));
     }
+  }
+
+  /** Both protection systems can require checks on the same branch. */
+  private async requiredChecks(installationId: number, repo: string, baseRef: string, db: Db): Promise<RequiredStatus[] | null> {
+    this.assertCiAvailable(installationId, db);
+    const ref = encodeURIComponent(baseRef);
+    const signal = AbortSignal.timeout(2500);
+    // The branch response includes classic status contexts without needing Administration access.
+    const branch = await this.asInstallation<{
+      protected: boolean;
+      protection?: { required_status_checks?: {
+        contexts: string[];
+        checks?: { context: string; app_id?: number | null }[];
+      } };
+    }>(installationId, "GET", `/repos/${repo}/branches/${ref}`, undefined, signal);
+    const required: RequiredStatus[] = [];
+    if (branch.protected !== false) {
+      const classic = branch.protection?.required_status_checks;
+      if (!Array.isArray(classic?.contexts)) return null;
+      for (const check of classic.checks ?? []) {
+        required.push({ context: check.context, integration_id: check.app_id ?? null });
+      }
+      for (const context of classic.contexts) {
+        if (!required.some((check) => check.context === context)) required.push({ context });
+      }
+    }
+
+    for (let page = 1; page <= 5; page++) {
+      this.assertCiAvailable(installationId, db);
+      const rules = await this.asInstallation<{ type: string; parameters?: { required_status_checks?: RequiredStatus[] } }[]>(
+        installationId, "GET", `/repos/${repo}/rules/branches/${ref}?per_page=100&page=${page}`, undefined, signal,
+      );
+      if (!Array.isArray(rules)) return null;
+      for (const rule of rules) {
+        if (rule.type === "workflows") return null; // These rules do not identify their required status contexts.
+        if (rule.type !== "required_status_checks") continue;
+        const checks = rule.parameters?.required_status_checks;
+        if (!Array.isArray(checks)) return null;
+        required.push(...checks);
+      }
+      if (rules.length < 100) return required;
+    }
+    return null; // Keep the existing gate if the rules exceed the page limit.
+  }
+
+  /** Earlier CI failures retained by GitHub for this head, before the newest result per context. */
+  async earlierCiFailures(installationId: number, repo: string, sha: string, db: Db): Promise<string[]> {
+    const path = `/repos/${repo}/commits/${sha}`;
+    const signal = AbortSignal.timeout(2500);
+    const checks: CheckRun[] = [];
+    const statuses: CommitStatus[] = [];
+    this.assertCiAvailable(installationId, db);
+    const token = await this.installationToken(installationId, false, signal);
+    const completed = await Promise.all([
+      this.readCiPages(installationId, token, path + "/check-runs?filter=all", checks, signal, db, "check_runs").catch(() => false),
+      this.readCiPages(installationId, token, path + "/statuses", statuses, signal, db).catch(() => false),
+    ]);
+    const results = new Map<string, { name: string; states: string[] }>();
+    const add = (key: string, name: string, state: string) => {
+      const entry = results.get(key);
+      if (entry) entry.states.push(state);
+      else results.set(key, { name, states: [state] });
+    };
+    for (const r of checks.sort((a, b) => (b.id ?? 0) - (a.id ?? 0))) {
+      if (r.name === CHECK_NAME || r.app?.slug === this.app.slug) continue;
+      const state = r.status === "completed" ? r.conclusion : "pending";
+      if (state) add(`check:${r.app?.slug}:${r.name}`, r.name, state);
+    }
+    const seen = new Set<string>();
+    for (const status of statuses) {
+      if (status.context === CHECK_NAME) continue;
+      const key = `status:${status.context}`;
+      // An older pending update is not a separate result. Keep it when it is the latest state.
+      if (status.state === "pending" && results.has(key)) continue;
+      // Buildkite publishes several status updates with the same build URL for a single attempt.
+      const attempt = `${key}:${status.target_url}:${FAILED.has(status.state) ? "failed" : status.state}`;
+      if (status.target_url && seen.has(attempt)) continue;
+      seen.add(attempt);
+      add(key, status.context, status.state);
+    }
+    const history = [...results.values()].flatMap(({ name, states }) => {
+      const earlier = states.slice(1).filter((state) => FAILED.has(state)).length;
+      if (!earlier) return [];
+      const displayName = name.replaceAll(/[\r\n`]/g, " ").slice(0, 150);
+      return [`- \`${displayName}\`: oldest visible result ${states.at(-1)}, latest result ${states[0]}, earlier failures ${earlier}`];
+    }).slice(0, 10);
+    if (!completed.every(Boolean)) history.unshift("CI history is incomplete. GitHub did not return all earlier results.");
+    return history;
   }
 
   async createCheck(installationId: number, repo: string, headSha: string, detailsUrl: string): Promise<number> {

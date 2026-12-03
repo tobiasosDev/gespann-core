@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { type GithubApp, loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
+import { runComment } from "../src/server/gate.ts";
 import { type CheckRun, Github, GithubRateLimited, type OtherChecks, otherChecks } from "../src/server/github.ts";
 import { awaitChecks, CI_GRACE_MS, CI_MAX_WAIT_MS, CI_POLL_MS, ciStep, report } from "../src/server/jobs.ts";
 import { judge } from "../src/verify/verdict.ts";
@@ -49,7 +50,7 @@ function setup(checks: OtherChecks | Error) {
   db.updateProject(p, { sandbox_id: "fresh", setup: "ready", recipe: "version: 1", active: 1 });
   const id = db.createRun({ project_id: p, pr: 4, title: "t", head: "h", base: "b", base_ref: "main", token: "0".repeat(32) });
   db.updateRun(id, { check_run_id: 11 });
-  const updates: { status?: string; conclusion?: string; title?: string }[] = [];
+  const updates: { status?: string; conclusion?: string; title?: string; summary?: string }[] = [];
   const pull = {
     number: 4,
     title: "t",
@@ -65,7 +66,7 @@ function setup(checks: OtherChecks | Error) {
       if (checks instanceof Error) throw checks;
       return checks;
     },
-    updateCheck: async (_i: number, _r: string, _id: number, f: { status?: string; conclusion?: string; title?: string }) => void updates.push(f),
+    updateCheck: async (_i: number, _r: string, _id: number, f: { status?: string; conclusion?: string; title?: string; summary?: string }) => void updates.push(f),
   } as unknown as Github;
   const job = db.job(db.enqueue(p, "run", id))!;
   startJob(db, job.id);
@@ -178,7 +179,8 @@ test("ci stage: an installation cooldown cannot hold the job past its one-hour f
   const deadline = now + 60_000;
   s.db.updateRun(s.id, { created: new Date(deadline - CI_MAX_WAIT_MS).toISOString() });
   let requests = 0;
-  const gh = new Github({} as GithubApp, async () => {
+  const gh = new Github({} as GithubApp, async (url) => {
+    if (!new URL(String(url)).pathname.includes("/commits/")) return new Response(null, { status: 404 });
     requests++;
     return new Response(null, { status: 429, headers: { "retry-after": "3600" } });
   });
@@ -189,7 +191,234 @@ test("ci stage: an installation cooldown cannot hold the job past its one-hour f
   assert.equal(s.db.job(s.job.id)?.not_before, new Date(deadline).toISOString());
   now = deadline;
   startJob(s.db, s.job.id);
-  assert.equal(await s.ask(), "go");
-  assert.match(s.db.job(s.job.id)?.log ?? "", /rate limiting this installation\): testing anyway/);
+  assert.equal(await s.ask(), "skipped");
+  assert.match(s.db.run_(s.id)?.error ?? "", /could not read the PR's other checks for an hour.*rate limiting/);
   assert.equal(requests, 1, "fallback does not poll GitHub during the cooldown");
+});
+
+test("required upstream rules let optional failed or cancelled checks coexist with a green build", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const key = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  let requiredApp = 123;
+  let requiredState = "success";
+  const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
+  const fetchImpl = (async (url: string) => {
+    const { pathname } = new URL(url);
+    if (pathname.endsWith("/access_tokens")) return json({ token: "t", expires_at: new Date(Date.now() + 3600_000).toISOString() });
+    if (pathname.endsWith("/check-runs")) return json({ check_runs: [
+      { ...run("ci/core", "completed", requiredState), app: { id: 123 } },
+      run("old auxiliary job", "completed", "cancelled"),
+    ] });
+    if (pathname.endsWith("/status")) return json({ statuses: [{ context: "optional status", state: "failure" }] });
+    if (pathname.endsWith("/rules/branches/main")) return json([
+      { type: "required_status_checks", parameters: { required_status_checks: [
+        { context: "ci/core", integration_id: requiredApp }, { context: "gespann/verify" },
+      ] } },
+    ]);
+    if (pathname.endsWith("/branches/main")) return json({
+      protected: true, protection: { required_status_checks: { enforcement_level: "off", contexts: [], checks: [] } },
+    });
+    return json({}, 404);
+  }) as typeof fetch;
+  const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
+  const db = new Db(":memory:");
+  const good = await gh.otherChecks(9, "acme/shop", "h", db, "main");
+  assert.deepEqual(good.failed, []);
+  assert.deepEqual(good.ignored, ["old auxiliary job", "optional status"]);
+  assert.equal(ciStep(good, 0).kind, "go");
+
+  requiredApp = 456;
+  assert.equal(ciStep(await gh.otherChecks(9, "acme/shop", "h2", db, "main"), 0).kind, "skip", "an unrelated app does not satisfy a rule");
+  requiredApp = 123;
+  requiredState = "failure";
+  assert.equal(ciStep(await gh.otherChecks(9, "acme/shop", "h3", db, "main"), 0).kind, "skip", "required failures still block");
+});
+
+test("failures required by classic branch protection or a later rules page always block", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const key = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  let classicState = "failure";
+  let extraRule = false;
+  let branchStatus = 200;
+  const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
+  const fetchImpl = (async (url: string) => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname.endsWith("/access_tokens")) return json({ token: "t", expires_at: new Date(Date.now() + 3600_000).toISOString() });
+    if (pathname.endsWith("/check-runs")) return json({ check_runs: [
+      run("ruleset build", "completed", "success"),
+      { ...run("classic tests", "completed", classicState), app: { id: 92 } },
+      run("later ruleset tests", "completed", "failure"),
+    ] });
+    if (pathname.endsWith("/status")) return json({ statuses: [] });
+    if (pathname.endsWith("/rules/branches/main")) {
+      const rule = (context: string) => ({ type: "required_status_checks", parameters: { required_status_checks: [{ context }] } });
+      if (searchParams.get("page") === "2") return json(extraRule ? [rule("later ruleset tests")] : []);
+      return json([rule("ruleset build"), ...Array.from({ length: 99 }, () => ({ type: "deletion" }))]);
+    }
+    if (pathname.endsWith("/branches/main")) return json({
+      protected: true,
+      protection: { required_status_checks: { contexts: ["classic tests"], checks: [{ context: "classic tests", app_id: 92 }] } },
+    }, branchStatus);
+    return json({}, 404);
+  }) as typeof fetch;
+  const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
+  const db = new Db(":memory:");
+  let read = 0;
+  const checks = () => gh.otherChecks(9, "acme/shop", `h${++read}`, db, "main");
+  assert.ok((await checks()).failed.includes("classic tests"));
+  classicState = "success";
+  assert.deepEqual((await checks()).ignored, ["later ruleset tests"]);
+  extraRule = true;
+  assert.ok((await checks()).failed.includes("later ruleset tests"));
+  extraRule = false;
+  branchStatus = 403;
+  assert.ok((await checks()).failed.includes("later ruleset tests"), "retain the existing gate when classic protection is unknown");
+});
+
+test("required commit statuses and check runs past the first pages still block admission", async (t) => {
+  const json = (value: unknown, status = 200, headers?: HeadersInit) => new Response(JSON.stringify(value), { status, headers });
+  for (const source of ["status", "check-runs"]) {
+    const last = source === "status" ? 2 : 6;
+    const required = "required CI";
+    let unread = false;
+    const gh = new Github({ slug: "gespann" } as GithubApp, async (url) => {
+      const { pathname, searchParams } = new URL(String(url));
+      if (pathname.endsWith("/branches/main")) return json(pathname.includes("/rules/")
+        ? [] : { protected: true, protection: { required_status_checks: { contexts: [required] } } });
+      if (pathname.endsWith("/status") || pathname.endsWith("/check-runs")) {
+        const status = pathname.endsWith("/status");
+        const key = status ? "statuses" : "check_runs";
+        if (!pathname.endsWith("/" + source)) return json({ total_count: 0, [key]: [] });
+        const page = Number(searchParams.get("page") ?? "1");
+        if (unread && page === last) return json({}, 429, { "retry-after": "120" });
+        const names = page === last ? [required] : Array.from({ length: 100 }, (_, n) => `CI ${page}/${n}`);
+        const state = page === last ? "failure" : "success";
+        return json({
+          total_count: (last - 1) * 100 + 1,
+          state: "failure",
+          [key]: names.map((name) => status ? { context: name, state } : run(name, "completed", state)),
+        });
+      }
+      return json([], 404);
+    });
+    t.mock.method(gh, "installationToken", async () => "test");
+    assert.equal(ciStep(await gh.otherChecks(9, "acme/shop", "other-head", new Db(":memory:"), "main"), 0).kind, "skip", source);
+    unread = true;
+    const job = setup(none);
+    job.deps.github = () => gh;
+    assert.equal(await job.ask(), "later", source);
+    assert.ok(Date.parse(job.db.job(job.job.id)?.not_before ?? "") > Date.now() + 110_000);
+    assert.deepEqual(job.updates, [], "do not update the check during GitHub's cooldown");
+    startJob(job.db, job.job.id);
+    job.db.sql.prepare("UPDATE runs SET created = ? WHERE id = ?").run(
+      new Date(Date.now() - CI_MAX_WAIT_MS - 1).toISOString(), job.id,
+    );
+    assert.equal(await job.ask(), "skipped", source);
+  }
+});
+
+test("a green commit with 1,001 statuses can start acceptance after reading page 11", async (t) => {
+  const job = setup(none);
+  const pages: number[] = [];
+  const gh = new Github({ slug: "gespann" } as GithubApp, async (url) => {
+    const { pathname, searchParams } = new URL(String(url));
+    if (pathname.endsWith("/check-runs")) return Response.json({ total_count: 0, check_runs: [] });
+    assert.ok(pathname.endsWith("/status"));
+    const page = Number(searchParams.get("page"));
+    pages.push(page);
+    return Response.json({
+      total_count: 1001,
+      statuses: Array.from({ length: page === 11 ? 1 : 100 }, (_, i) => ({ context: `CI ${page}/${i}`, state: "success" })),
+    });
+  });
+  t.mock.method(gh, "installationToken", async () => "test");
+  job.deps.github = () => gh;
+  assert.equal(await job.ask(), "go");
+  assert.deepEqual(pages, Array.from({ length: 11 }, (_, i) => i + 1));
+});
+
+test("reaching the page limit blocks acceptance and explains the incomplete CI read", async (t) => {
+  const job = setup(none);
+  let pages = 0;
+  const gh = new Github({ slug: "gespann" } as GithubApp, async (url) => {
+    const { pathname } = new URL(String(url));
+    if (pathname.endsWith("/check-runs")) return Response.json({ total_count: 0, check_runs: [] });
+    if (!pathname.endsWith("/status")) return new Response(null, { status: 404 });
+    pages++;
+    return Response.json({
+      total_count: 10_001,
+      statuses: Array.from({ length: 100 }, (_, i) => ({ context: `CI ${pages}/${i}`, state: "success" })),
+    });
+  });
+  t.mock.method(gh, "installationToken", async () => "test");
+  t.mock.method(gh, "updateCheck", job.deps.github().updateCheck);
+  job.deps.github = () => gh;
+  await job.ask();
+  assert.equal(pages, 100);
+  assert.equal(job.db.run_(job.id)?.outcome, "BLOCKED");
+  assert.equal(job.updates.at(-1)?.conclusion, "failure");
+  assert.match(job.updates.at(-1)?.summary ?? "", /100-page limit.*10000 of 10001/);
+});
+
+test("CI history preserves earlier failures during and after a retry and excludes acceptance itself", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const key = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  let retryPending = false;
+  let unread = false;
+  const json = (value: unknown, status = 200, headers?: HeadersInit) => new Response(JSON.stringify(value), { status, headers });
+  const fetchImpl = (async (url: string) => {
+    const request = new URL(url);
+    const later = request.searchParams.get("page") === "2";
+    if (request.pathname.endsWith("/access_tokens")) return json({ token: "t", expires_at: new Date(Date.now() + 3600_000).toISOString() });
+    if (request.pathname.endsWith("/check-runs")) {
+      assert.equal(request.searchParams.get("filter"), "all");
+      if (later && unread) return json({}, 502);
+      return json({ total_count: 101, check_runs: later ? [
+        { id: 1, ...run("tests", "completed", "failure") },
+      ] : [
+        { id: 2, ...run("tests", retryPending ? "in_progress" : "completed", retryPending ? null : "success") },
+        ...Array.from({ length: 99 }, (_, n) => ({ id: n + 3, ...run("gespann/verify", "completed", "failure") })),
+      ] });
+    }
+    if (request.pathname.endsWith("/statuses")) {
+      if (later) return json([
+        { context: "ci/core", state: "failure", target_url: "https://ci.example/builds/1" },
+        { context: "ci/core", state: "error", target_url: "https://ci.example/builds/1" },
+      ]);
+      const next = new URL(request);
+      next.searchParams.set("page", "2");
+      return json([
+        { context: "ci/core", state: retryPending ? "pending" : "success", target_url: "https://ci.example/builds/2" },
+      ], 200, { link: `<${next}>; rel="next"` });
+    }
+    return json({}, 404);
+  }) as typeof fetch;
+  const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
+  const db = new Db(":memory:");
+  assert.deepEqual(await gh.earlierCiFailures(9, "acme/shop", "h", db), [
+    "- `tests`: oldest visible result failure, latest result success, earlier failures 1",
+    "- `ci/core`: oldest visible result failure, latest result success, earlier failures 1",
+  ]);
+  retryPending = true;
+  assert.deepEqual(await gh.earlierCiFailures(9, "acme/shop", "h", db), [
+    "- `tests`: oldest visible result failure, latest result pending, earlier failures 1",
+    "- `ci/core`: oldest visible result failure, latest result pending, earlier failures 1",
+  ]);
+  unread = true;
+  const partial = await gh.earlierCiFailures(9, "acme/shop", "h", db);
+  assert.match(partial.join("\n"), /CI history is incomplete/);
+  assert.match(partial.join("\n"), /ci\/core.*earlier failures 1/);
+});
+
+test("a green retry's acceptance summary still links the same head's earlier failure", () => {
+  const t = setup(none);
+  const first = t.db.run_(t.id)!;
+  t.db.updateRun(t.id, { status: "done", outcome: "SKIP", error: "CI failed first" });
+  const newer = t.db.createRun({ project_id: first.project_id, pr: first.pr, title: "t", head: first.head, base: first.base, base_ref: first.base_ref, token: "1".repeat(32) });
+  t.db.updateRun(newer, { status: "done", outcome: "PASS" });
+  const latest = t.db.run_(newer)!;
+  const text = runComment("https://gespann.example", latest, null, [], "", t.db);
+  assert.match(text, /First \[SKIP\].*CI failed first.*Current \[PASS\]/);
+  assert.equal(t.db.completedAttempts({ ...latest, head: "new" }).length, 0);
+  assert.equal(t.db.completedAttempts({ ...latest, base_ref: "dev" }).length, 0);
 });

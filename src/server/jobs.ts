@@ -3,8 +3,8 @@ import { conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import type { Db, Job, Project, Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
-import { applyGate, approvedHead, automaticTestAllowed, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, runComment, upsertComment, withPrLock } from "./gate.ts";
-import { GithubRateLimited, type Github, type LinkedIssue, type OtherChecks } from "./github.ts";
+import { acceptanceHistory, applyGate, approvedHead, automaticTestAllowed, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, runComment, upsertComment, withPrLock } from "./gate.ts";
+import { GithubCiPageLimit, GithubRateLimited, type Github, type LinkedIssue, type OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
 import { linearIssues } from "./linear.ts";
@@ -101,6 +101,15 @@ export function issuesText(issues: LinkedIssue[]): string {
 /** What reporting a run needs. */
 export type ReportDeps = Pick<JobDeps, "db" | "github" | "config">;
 
+async function earlierCiFailures(d: ReportDeps, p: Project, run: Run): Promise<string> {
+  try {
+    const history = await d.github().earlierCiFailures(p.installation_id, p.repo, run.head, d.db);
+    return history.length ? "\n\nEarlier CI results for this head\n\n" + history.join("\n") : "";
+  } catch {
+    return "";
+  }
+}
+
 /** Gate, check and PR comment for a finished run. */
 export async function report(d: ReportDeps, started: Project, run: Run, judged: Judged | null, files: string[], log: (s: string) => void): Promise<void> {
   // A lite project has no pull request to report to.
@@ -131,7 +140,7 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
       }
       log(`merge gate: ${state}`);
     }
-    const body = runComment(d.config.baseUrl, run, judged, files, gateText);
+    const body = runComment(d.config.baseUrl, run, judged, files, gateText, d.db);
     const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
     const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
     const checkId = stored?.check_run_id ?? run.check_run_id;
@@ -144,7 +153,7 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
           status: "completed",
           conclusion,
           title: conflict ? conflict.title.slice(0, 200) : !judged?.verdict ? `gespann could not test this PR: ${(run.error ?? "no verdict").slice(0, 160)}` : `${outcome}${judged.verdict.summary ? `: ${judged.verdict.summary.slice(0, 200)}` : ""}`,
-          summary: body.slice(0, 60_000),
+          summary: (body + await earlierCiFailures(d, p, run)).slice(0, 60_000),
         })
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     }
@@ -183,7 +192,7 @@ export const CI_GRACE_MS = 30_000;
 /** Checks that still run after this long do not hold the test back any further. */
 export const CI_MAX_WAIT_MS = 60 * 60_000;
 
-export type CiStep = { kind: "go"; note?: string } | { kind: "wait"; ms: number; line: string } | { kind: "skip"; reason: string };
+export type CiStep = { kind: "go"; note?: string } | { kind: "wait"; ms: number; line: string } | { kind: "skip"; reason: string; unread?: true; blocked?: true };
 
 /**
  * gespann is the last and most expensive stage: types, lint, tests and build run first, and the agent
@@ -197,21 +206,26 @@ export function ciStep(c: OtherChecks, ageMs: number): CiStep {
     return { kind: "wait", ms: ageMs >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, line: `waiting for the PR's other checks: ${names(c.pending)}` };
   }
   if (!c.passed.length && ageMs < CI_GRACE_MS) return { kind: "wait", ms: CI_GRACE_MS - ageMs, line: "no other checks yet: waiting 30 s for CI to report" };
-  return { kind: "go" };
+  return c.ignored?.length ? { kind: "go", note: `the required upstream checks passed; optional checks did not hold the run (${names(c.ignored)})` } : { kind: "go" };
 }
 
 /** A run whose PR failed its other checks ends as SKIP, without a sandbox; a held PR stays held for a person. */
-async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: string, log: (s: string) => void): Promise<void> {
-  d.db.updateRun(run.id, { status: "done", outcome: "SKIP", error: reason, finished: new Date().toISOString() });
-  log(`skipped: ${reason}`);
+async function skipForChecks(d: ReportDeps, started: Project, run: Run, step: Extract<CiStep, { kind: "skip" }>, log: (s: string) => void): Promise<void> {
+  const { reason, unread, blocked } = step;
+  const title = blocked ? "Blocked: incomplete CI results" : unread ? "Skipped: could not read CI results" : "Skipped: other checks failed first";
+  const action = blocked ? "Reduce the number of CI results on this commit, then start gespann again." : unread ? "Start gespann again once GitHub's CI results are available." : "Fix them, then push or start gespann again.";
+  const outcome = blocked ? "BLOCKED" : "SKIP";
+  d.db.updateRun(run.id, { status: "done", outcome, error: reason, finished: new Date().toISOString() });
+  log(`${blocked ? "blocked" : "skipped"}: ${reason}`);
   const gate = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
   await withPrLock(started, run.pr, async () => {
     const p = d.db.project(started.id) ?? started; // the merge gate as it is now
     const checkId = d.db.run_(run.id)?.check_run_id ?? run.check_run_id;
+    const finished: Run = { ...run, outcome, error: reason };
     if (checkId)
       await d
         .github()
-        .updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: "skipped", title: "Skipped: other checks failed first", summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. Fix them, then push or start gespann again.` })
+        .updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: blocked ? (approvedHead(d.db, p, run.pr, run.head) ? "neutral" : "failure") : "skipped", title, summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. ${action}${acceptanceHistory(d.db, d.config.baseUrl, finished)}${await earlierCiFailures(d, p, run)}`.slice(0, 60_000) })
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     const pull = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
     if (pull && pull.state === "open" && gated(p, pull) && matchesPull(run, pull) && d.db.runsOfPr(p.id, run.pr, 1)[0]?.id === run.id) {
@@ -220,7 +234,7 @@ async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: 
         return null;
       });
       const line = state === "approved" ? gateLine(state, d.db.hold(p.id, run.pr)?.approved_by) : state ? gateLine("failed") : "";
-      const body = runComment(d.config.baseUrl, { ...run, outcome: "SKIP", error: reason }, null, [], line);
+      const body = runComment(d.config.baseUrl, finished, null, [], line, d.db);
       const commentId = await upsertComment(gate, p, run.pr, body).catch((err: Error) => {
         log(`could not comment on the PR: ${err.message}`);
         return null;
@@ -246,10 +260,12 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
   let checks: OtherChecks | null = null;
   let unread = "";
   let retryAt = 0;
+  let pageLimit = false;
   try {
-    checks = await d.github().otherChecks(p.installation_id, p.repo, run.head, d.db);
+    checks = await d.github().otherChecks(p.installation_id, p.repo, run.head, d.db, run.base_ref);
   } catch (err) {
     unread = (err as Error).message.slice(0, 200);
+    pageLimit = err instanceof GithubCiPageLimit;
     if (err instanceof GithubRateLimited) retryAt = err.retryAt;
   }
   if (d.db.run_(run.id)?.status === "cancelled") return "go";
@@ -259,9 +275,11 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
   const retryIn = retryAt ? retryAt - now + (job.id % 30) * 1000 : 0;
   const step: CiStep = checks
     ? ciStep(checks, age)
-    : age >= CI_MAX_WAIT_MS
-      ? { kind: "go", note: `could not read the PR's other checks for an hour (${unread}): testing anyway` }
-      : { kind: "wait", ms: Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn), line: `could not read the PR's other checks (${unread}): trying again` };
+    : pageLimit
+      ? { kind: "skip", blocked: true, reason: unread }
+      : age >= CI_MAX_WAIT_MS
+        ? { kind: "skip", unread: true, reason: `could not read the PR's other checks for an hour (${unread})` }
+        : { kind: "wait", ms: Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn), line: `could not read the PR's other checks (${unread}): trying again` };
   if (step.kind === "go") {
     if (step.note) log(step.note);
     if (checks?.checkRuns === false && !job.log.includes("could not read check runs")) log("the GitHub App could not read check runs: check its Checks permission");
@@ -269,7 +287,7 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
     return "go";
   }
   if (step.kind === "skip") {
-    await skipForChecks(d, p, run, step.reason, log);
+    await skipForChecks(d, p, run, step, log);
     return "skipped";
   }
   const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1) ?? "";
