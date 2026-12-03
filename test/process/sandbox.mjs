@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { listen } from "./child.mjs";
 import { b } from "./github.mjs";
@@ -20,7 +22,7 @@ function verdict(outcome) {
 
 // Same script and result protocol as jobs_takeover.rs, over the real remote provider.
 // Commands are matched as data. This fake never runs a shell or launches a model.
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 } = {}) {
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, runnerRoot } = {}) {
   const processes = new Map();
   const boxes = new Map();
   const latestRun = new Map();
@@ -81,7 +83,12 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         return result();
       }
       if (command.includes("gespann verify recipe")) return result('{"ok":true,"timeout":30,"prompt":null}');
-      if (command.includes("gespann verify access-format")) return result("2\n");
+      if (command.includes("gespann verify access-format")) {
+        if (!runnerRoot) return result("2\n");
+        // The real runner of that checkout answers, e.g. the previous release's, which has no such command.
+        const answer = spawnSync(process.execPath, [join(runnerRoot, "src/bin.ts"), "verify", "access-format"], { encoding: "utf8", env: { PATH: process.env.PATH } });
+        return result(answer.stdout, answer.status ?? 1);
+      }
       if (command.includes("curl -s -o /dev/null")) return result("200");
       if (command.includes("git cat-file -e HEAD:.gespann/verify.yml")) return result("", 3);
       if (/^test -[fs] /.test(command)) {
@@ -103,8 +110,9 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
       if (command.includes("gespann verify prepare")) {
         assert.ok(run, "prepare selects a CLI run ID");
         process.prepare = run;
-        const keyFile = command.match(/ --keys '([^']+)'/)[1];
-        process.access = JSON.parse(files.get(keyFile));
+        // Setup's check of the copy hands out no keys: it passes no key file.
+        const keyFile = command.match(/ --keys '([^']+)'/)?.[1];
+        if (keyFile) process.access = JSON.parse(files.get(keyFile));
         latestRun.set(id, run);
         prepares.push(process);
       }

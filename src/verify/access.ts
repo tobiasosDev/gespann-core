@@ -4,10 +4,11 @@ import type { AccessUse } from "./verdict.ts";
 import type { ProxyConfig } from "./proxy.ts";
 
 /**
- * The key file format the worker writes for `prepare --keys` (`{ policy, keys }`) and the server's access
- * policy. The worker sends it to the server and asks the sandbox runner for it (`gespann verify
- * access-format`): a part older than the others makes the run stop with "gespann versions do not match"
- * instead of dropping keys or letting the PR's recipe decide (docs/self-host.md#upgrading).
+ * The key protocol: the server serves the approved access policy and announces this number in a run's
+ * context, the worker sends it as a header and writes `{ policy, keys }` for `prepare --keys`, and the
+ * sandbox runner prints it (`gespann verify access-format`). Only when all three speak it is the approved
+ * policy in force; with an older part the run hands keys out as before and says so, and never stops
+ * (docs/self-host.md#upgrading).
  */
 export const ACCESS_FORMAT = 2;
 /** The header that carries ACCESS_FORMAT from the worker to the server. */
@@ -19,6 +20,8 @@ export interface AccessPolicy {
   uses: AccessUse[];
   grant: string[];
   instruction: string;
+  /** Which access list applied and how it was approved, for the run log (access-policy.ts `sourceLabel`). */
+  source?: string;
   notice?: string;
 }
 

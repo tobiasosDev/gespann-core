@@ -392,7 +392,7 @@ async fn ui_stub(refuse: Option<&'static str>, bundle: String, slow_ci: bool) ->
                     let policy = serde_json::json!({"access": [], "grant": [], "uses": [], "instruction": "review access"});
                     serde_json::json!({"pr": policy, "base": policy}).to_string()
                 } else if path.ends_with("/context") {
-                    r##"{"prText":"# Title\n\nBody\n","issues":[],"issuesMd":"","unread":null}"##.to_string()
+                    r##"{"prText":"# Title\n\nBody\n","issues":[],"issuesMd":"","unread":null,"accessFormat":2}"##.to_string()
                 } else {
                     "{}".to_string()
                 };

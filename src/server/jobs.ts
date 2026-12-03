@@ -534,6 +534,8 @@ export async function ended(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Pro
 async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project): Promise<void> {
   const j = d.db.job(job.id);
   if (!j?.started || !j.finished || j.ended_noted) return;
+  // A manager's first setup: its access list is the approved one from now on (docs/access.md#who-approves-the-list).
+  if (j.kind === "setup") d.db.settleFirstSetup(p.id);
   if (d.module?.jobEnded) {
     const seconds = Math.max(0, (Date.parse(j.finished) - Date.parse(j.started)) / 1000);
     const sandboxIntervals = d.db.sql.prepare("select ready_ms as readyMs, elapsed_ms as elapsedMs from sandbox_intervals where job_id = ? order by id")

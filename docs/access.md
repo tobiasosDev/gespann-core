@@ -32,21 +32,30 @@ Otherwise the variable is unset for every recipe command, even when the sandbox'
 
 A managed run takes its `access` list from the first of these that exists. The PR's own recipe never decides:
 
-1. The PR head's committed `.gespann/verify.yml`, when the **project owner** approved that exact head (see below).
+1. The PR head's committed `.gespann/verify.yml`, when a **project manager** approved that exact head (see below).
 2. `.gespann/verify.yml` on the repository's **default branch**, even when the PR targets a release branch.
-3. The **saved recipe's** list that the project owner approved. Setup writes it when it sets the project up from the default branch, and projects from before this policy keep the list their saved recipe had. A repair that changes the list does not change the approved one: the Setup page (Outside services) shows "not approved yet" and the owner approves the new list there.
+3. The **approved list** on the Setup page (Outside services).
 
-With none of them, the run gets no keys and says what to commit or approve. gespann reads the committed recipes and the changed paths outside the sandbox. The approved list controls the service name, path rules and, for a proxy, the address, authentication header, live-call rules and budget. The rest of the recipe still tests the proposed change. Whoever can merge to the default branch controls the key policy, so protect that branch.
+With none of them, the run gets no keys and says what to commit or approve. gespann reads the committed recipes and the changed paths outside the sandbox. The approved list controls the service name, path rules and, for a proxy, the address, authentication header, readiness check, live-call rules and budget. The rest of the recipe still tests the proposed change. Whoever can merge to the default branch controls the key policy, so protect that branch.
 
-When the run's recipe lists other access than the approved list, the run log says which list applied and the one step that applies the new one.
+### Who approves the list
 
-To try a committed access change before merge, the project owner reviews the PR and comments `/gespann test <full 40-character head SHA> with access`. This starts or joins a test. If a run already started with the old policy, rerun it once it finishes. A new head needs fresh approval. Ordinary test approvals and merge-gate overrides keep their existing meaning. Forks always receive zero project keys.
+Only an explicit action by a project manager changes the approved list. Until project roles exist, the project's manager is the person who added it.
 
-Lite reads the committed policy from the local default branch (the local branch named by `origin/HEAD`, otherwise `main` or `master`), then the saved recipe's approved list. Merge a reviewed access change there and rerun the feature branch.
+- **First setup.** When a manager starts a project's first setup through gespann (adding the project, the Setup page or the `setup_project` tool), the list that setup writes counts as approved by that manager when the setup ends. Zero-setup projects stay zero-click. In Lite you are the only user, and the list your first run saves counts as approved by you.
+- **Later changes.** Setup and repairs only propose. When the saved recipe lists other services or rules, the Setup page shows the proposed list next to the approved one, with what is new, changed or removed and where each key goes. Runs keep the approved list until a manager presses **Approve proposed list**. Switching a project's platform starts a new setup but keeps the approved list.
+- **One commit.** To try a committed access change before merge, a project manager reviews the PR and comments `/gespann test <full 40-character head SHA> with access`. This starts or joins a test. If a run already started with the old policy, rerun it once it finishes. A new head needs fresh approval. Ordinary test approvals and merge-gate overrides keep their existing meaning. Forks always receive zero project keys.
+- **Carried over at the upgrade.** The release that added the approved list carried each project's saved recipe list over, because that list was in force before. It keeps applying exactly as before, and nothing is blocked. The Setup page marks it *carried over at upgrade, not reviewed*, lists each key with the hosts it goes to, and offers **Confirm this list**. Where gespann's records show that a repair on a pull request, not setup, last wrote that recipe, the page and the run log say so. To change the list, remove a key or commit `.gespann/verify.yml` with `access` to the default branch.
+
+### What a run says
+
+Every run under the approved policy logs one line, `Key policy in force: …`, naming the list that applied: the default branch's file, the approved commit, the list a manager approved, the first setup's list, a carried-over list that is not reviewed, or none. When the run's recipe lists other access, the log also says the one step that applies the new list. When an older part of gespann hands the keys out the old way, the log says that the PR's own recipe decided ([self-host.md](self-host.md#upgrading)).
+
+Lite reads the committed policy from the local default branch (the local branch named by `origin/HEAD`, otherwise `main` or `master`), then the approved list. Merge a reviewed access change there and rerun the feature branch.
 
 The policy limits which keys a PR can get, not what the PR's code does with them: a direct (non-proxy) key still reaches the PR's code whenever the PR changes a file under that service's `paths`.
 
-**Upgrading.** Existing stored keys stay encrypted and require no re-entry. Projects keep their grants: a committed default-branch list as before, and the saved recipe's list for projects without one. Deploy the server, the worker and the sandbox runner from the same release ([self-host.md](self-host.md#upgrading)); a part that is older than the others makes the run stop with "gespann versions do not match" before any key is handed out.
+**Upgrading.** Existing stored keys stay encrypted and require no re-entry. Projects keep their grants. The approved policy is in force only when the server, the worker and the sandbox runner all run a release that has it; until then runs keep handing keys out as before and say so ([self-host.md](self-host.md#upgrading)).
 
 ## Recorded answers: gespann's proxy for HTTP APIs
 

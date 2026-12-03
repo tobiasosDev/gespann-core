@@ -20,3 +20,10 @@ fn webhook_to_github() {
 fn cross_process_migrations() {
     run_node_suite("test/process/migration.mjs");
 }
+
+#[test]
+fn mixed_versions() {
+    // The version matrix needs the previous release's server and worker (scripts/version-matrix.sh); without
+    // them it skips, and the setup check still runs.
+    run_node_suite("test/process/versions.mjs");
+}

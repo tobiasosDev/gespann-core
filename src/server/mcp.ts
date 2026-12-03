@@ -1,3 +1,4 @@
+import { managesAccess } from "./access-policy.ts";
 import { runSpans } from "./timings.ts";
 import { retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -662,7 +663,9 @@ const TOOLS: Tool[] = [
       const busy = p.setup === "running" || p.setup === "queued";
       if (!busy) {
         d.db.updateProject(p.id, { setup: "queued", setup_error: null });
-        d.db.enqueue(p.id, "setup");
+        const job = d.db.enqueue(p.id, "setup");
+        // A manager's first setup approves its access list (docs/access.md#who-approves-the-list).
+        if (!("operator" in v) && managesAccess(p, v.userId)) d.db.markFirstSetup(p.id, job, v.userId);
       }
       return json({ started: !busy, repo: p.repo, setup: busy ? p.setup : "queued", next: `the setup takes several minutes; follow it with setup_status and repo ${p.repo}` });
     },

@@ -91,6 +91,9 @@ class FakeGithub {
   async pull() {
     return this.current;
   }
+  async linkedIssues() {
+    return [];
+  }
   async matchChangedFiles() {
     return "match";
   }
@@ -141,9 +144,9 @@ function setup(providers: OrchestratorProvider[] = [DOCKER]) {
   };
   // The web app's own fetch calls, signed in as the owner, answered by this server.
   db.createSession("s".repeat(64), u.id);
-  const browser = <T>(fn: () => Promise<T>): Promise<T> => {
+  const browser = <T>(fn: () => Promise<T>, sid = "s".repeat(64)): Promise<T> => {
     const real = globalThis.fetch;
-    globalThis.fetch = ((url: string, init: RequestInit = {}) => server.request(url, { ...init, headers: { ...(init.headers as Record<string, string>), cookie: `gs=${"s".repeat(64)}` } })) as typeof fetch;
+    globalThis.fetch = ((url: string, init: RequestInit = {}) => server.request(url, { ...init, headers: { ...(init.headers as Record<string, string>), cookie: `gs=${sid}` } })) as typeof fetch;
     return fn().finally(() => {
       globalThis.fetch = real;
     });
@@ -151,7 +154,7 @@ function setup(providers: OrchestratorProvider[] = [DOCKER]) {
   const policy = async (runId: number, attempt: "pr" | "base" = "pr") => {
     const res = await server.request(`/internal/runs/${runId}/access-policy`, { headers: { host: "localhost", authorization: `Bearer ${internalToken(config.sessionSecret)}` } });
     assert.equal(res.status, 200);
-    return (await res.json() as Record<"pr" | "base", { grant: string[]; notice?: string; instruction: string }>)[attempt];
+    return (await res.json() as Record<"pr" | "base", { grant: string[]; notice?: string; instruction: string; source?: string }>)[attempt];
   };
   const internal = (path: string, headers: Record<string, string> = {}) =>
     server.request(path, { headers: { host: "localhost", authorization: `Bearer ${internalToken(config.sessionSecret)}`, ...headers } });
@@ -561,65 +564,136 @@ access:
 
 const withAccess = (...names: string[]) => `${RECIPE}\naccess:\n${names.map((n) => `  - { name: ${n}, about: ${n} service, paths: ["src/**"] }`).join("\n")}\n`;
 
-test("upgrade: a project on its generated recipe keeps its keys on a database written by main", async () => {
-  // A database as main wrote it: no approved-policy columns yet, a project set up by the agent (no
-  // committed .gespann/verify.yml on its default branch) whose saved recipe lists a service with a stored key.
+/** A database as main wrote it: none of the approved-policy columns yet. */
+function mainDatabase(build: (db: Db, owner: number) => void): string {
   const file = join(mkdtempSync(join(tmpdir(), "gespann-upgrade-")), "gespann.db");
   const old = new Db(file);
-  const u = old.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null });
-  const id = old.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
-  old.updateProject(id, { setup: "ready", active: 1, recipe: withAccess("LINEAR_API_KEY") });
-  old.setAccessKey(id, "LINEAR_API_KEY", "sealed", "hint");
+  build(old, old.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null }).id);
   const sql = (old as unknown as { sql: DatabaseSync }).sql;
-  for (const [table, column] of [["projects", "access_recipe"], ["holds", "access_owner"]] as const) {
+  for (const [table, column] of [["projects", "access_recipe"], ["projects", "access_origin"], ["projects", "access_by"], ["projects", "access_at"], ["projects", "access_setup_job"], ["holds", "access_owner"], ["runs", "access_mode"]] as const) {
     if (sql.prepare(`select 1 from pragma_table_info('${table}') where name = ?`).get(column)) sql.exec(`alter table ${table} drop column ${column}`);
   }
   sql.close();
+  return file;
+}
+
+test("upgrade: a carried-over list keeps applying, is marked not reviewed, says when a repair wrote it, and a manager confirms it", async () => {
+  // Two projects set up by the agent (no committed .gespann/verify.yml): one whose saved recipe setup wrote
+  // last, one whose saved recipe a repair on a pull request kept for the project afterwards.
+  let fromSetup = 0, fromRepair = 0;
+  const file = mainDatabase((old, owner) => {
+    const project = (repo: string, repoId: number) => {
+      const id = old.createProject({ owner_id: owner, installation_id: 9, repo, repo_id: repoId, default_branch: "main" });
+      old.updateProject(id, { setup: "ready", active: 1, recipe: withAccess("LINEAR_API_KEY") });
+      old.setAccessKey(id, "LINEAR_API_KEY", "sealed", "hint");
+      const setupJob = old.enqueue(id, "setup");
+      old.sql.prepare("update jobs set status = 'done', started = ?, finished = ? where id = ?").run("2026-11-01T00:00:00.000Z", "2026-11-01T00:10:00.000Z", setupJob);
+      return id;
+    };
+    fromSetup = project("o/r", 42);
+    fromRepair = project("o/s", 43);
+    const runJob = old.enqueue(fromRepair, "run");
+    old.sql.prepare("update jobs set status = 'done', started = ?, finished = ?, log = ? where id = ?")
+      .run("2026-11-02T00:00:00.000Z", "2026-11-02T00:10:00.000Z", "the fixed recipe works on main too and is kept for the project", runJob);
+  });
   const db = new Db(file);
-  const p = db.project(id)!;
+  assert.equal(db.project(fromSetup)!.access_origin, "carried-setup");
+  assert.equal(db.project(fromRepair)!.access_origin, "carried-repair");
   const gh = new FakeGithub();
   gh.current = forkPr("MEMBER", HEAD, { head: { sha: HEAD, ref: "topic", repo: { full_name: "o/r" } } });
   gh.defaultRecipe = null;
   gh.headRecipe = null;
-  const run = { id: 1, project_id: id, pr: 7, head: HEAD, base: gh.current.base.sha, base_ref: "main", fork: 0 } as unknown as Run;
-  const policy = await projectAccessPolicy(p, run, ["LINEAR_API_KEY"], false, () => gh as unknown as Github, "");
-  assert.deepEqual(policy.pr.grant, ["LINEAR_API_KEY"], "the saved recipe's list was the policy before the upgrade and stays it");
-  assert.equal(policy.pr.notice, undefined);
-  // The owner's approval of a head without a committed recipe changes nothing and claims nothing.
-  const approved = await projectAccessPolicy(p, run, ["LINEAR_API_KEY"], true, () => gh as unknown as Github, "");
+  const run = { id: 1, project_id: fromSetup, pr: 7, head: HEAD, base: gh.current.base.sha, base_ref: "main", fork: 0 } as unknown as Run;
+  const who = (id: number) => db.user(id)?.login;
+  // The second project's repository answers like the first.
+  const github = () => ({ asInstallation: (i: number, m: string, path: string) => gh.asInstallation(i, m, path.replace("/repositories/43/", "/repositories/42/")) }) as unknown as Github;
+  const policyOf = (id: number, head: { by: string } | null = null) => projectAccessPolicy(db.project(id)!, { ...run, project_id: id }, ["LINEAR_API_KEY"], head, github, "", who);
+  const carried = await policyOf(fromSetup);
+  assert.deepEqual(carried.pr.grant, ["LINEAR_API_KEY"], "the list applied before the upgrade and keeps applying: no outage");
+  assert.match(carried.pr.source ?? "", /^the access list carried over at the upgrade, not reviewed/);
+  assert.doesNotMatch(carried.pr.source ?? "", /repair/);
+  const repaired = await policyOf(fromRepair);
+  assert.deepEqual(repaired.pr.grant, ["LINEAR_API_KEY"]);
+  assert.match(repaired.pr.source ?? "", /not reviewed.*a repair on a pull request last wrote it/);
+  // A manager's approval of a head without a committed recipe changes nothing and claims nothing.
+  const approved = await policyOf(fromSetup, { by: "owner" });
   assert.deepEqual(approved.pr.grant, ["LINEAR_API_KEY"]);
   assert.doesNotMatch(approved.pr.instruction, /approved access list applies|\/gespann test/);
   // A committed recipe on the default branch wins over the saved list.
   gh.defaultRecipe = withAccess("OTHER_KEY");
-  assert.deepEqual((await projectAccessPolicy(p, run, ["LINEAR_API_KEY", "OTHER_KEY"], false, () => gh as unknown as Github, "")).pr.grant, ["OTHER_KEY"]);
+  assert.deepEqual((await projectAccessPolicy(db.project(fromSetup)!, run, ["LINEAR_API_KEY", "OTHER_KEY"], null, () => gh as unknown as Github, "", who)).pr.grant, ["OTHER_KEY"]);
+  gh.defaultRecipe = null;
+
+  // The Setup page shows the state with the list's entries and one action; confirming makes it the manager's.
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-upgrade-app-")), ADMIN_TOKEN: "adm" });
+  db.setRepos(1, [{ repo_id: 43, installation_id: 9, account: "o", full_name: "o/s", private: false, default_branch: "main" }]);
+  db.createSession("u".repeat(64), 1);
+  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true });
+  const call = async <T>(path: string, body?: unknown): Promise<T> => {
+    const headers: Record<string, string> = { cookie: `gs=${"u".repeat(64)}` };
+    const res = await server.request(`/api/projects/${fromRepair}${path}`, body === undefined ? { headers } : { method: "POST", body: JSON.stringify(body), headers: { ...headers, "x-gespann": "1", "content-type": "application/json" } });
+    assert.equal(res.status, 200, await res.clone().text());
+    return await res.json() as T;
+  };
+  type Page = { access_policy: { origin: string; repair: boolean; by: string | null; entries: { name: string; hosts: string[] }[] | null; confirm: { token: string } | null; proposed: unknown } };
+  const page = (await call<Page>("")).access_policy;
+  assert.equal(page.origin, "carried-repair");
+  assert.equal(page.repair, true);
+  assert.deepEqual(page.entries?.map((e) => e.name), ["LINEAR_API_KEY"]);
+  assert.equal(page.proposed, null);
+  assert.ok(page.confirm);
+  await call("/access-approve", { token: page.confirm.token, list: "approved" });
+  const confirmed = (await call<Page>("")).access_policy;
+  assert.deepEqual([confirmed.origin, confirmed.by, confirmed.confirm], ["manager", "owner", null]);
+  assert.match((await policyOf(fromRepair)).pr.source ?? "", /^the access list @owner approved on the Setup page$/);
 });
 
-test("a repair's new access list waits for the owner's approval on the Setup page; the run says so", async () => {
+test("only a manager changes the approved list: a manager's first setup approves it, later setups and repairs only propose", async () => {
   const { gh, db, say, runs, policy, browser, projectId } = setup();
   gh.current.head.repo = { full_name: "o/r" };
   gh.defaultRecipe = null;
   gh.headRecipe = null;
   for (const name of ["OLD_KEY", "NEW_KEY"]) db.setAccessKey(projectId, name, "sealed", "hint");
-  // Without an approved list: nothing granted, and the text names the real next step, never /gespann test.
-  db.updateProject(projectId, { recipe: withAccess("OLD_KEY"), access_recipe: null });
+  db.updateProject(projectId, { setup: "none", recipe: null });
+  db.setCodex(1, { codex_state: "connected" });
+  // The owner (manager) starts the project's first setup; the agent writes the recipe; the job ends.
+  await browser(() => api(`/projects/${projectId}/setup`, {}));
+  const finishSetup = (recipe: string) => {
+    const job = db.jobs(projectId).find((j) => j.kind === "setup" && j.status !== "done")!;
+    db.updateProject(projectId, { setup: "ready", recipe });
+    db.sql.prepare("update jobs set status = 'done', started = ?, finished = ? where id = ?").run(new Date().toISOString(), new Date().toISOString(), job.id);
+  };
+  finishSetup(withAccess("OLD_KEY"));
   await say("/gespann test", "MEMBER");
   const run = runs()[0]!;
-  const none = await policy(run.id);
-  assert.deepEqual(none.grant, []);
-  assert.match(none.instruction, /not approved yet: the project owner approves it on the Setup page/);
-  assert.doesNotMatch(none.instruction, /\/gespann test/);
-  // Setup (from the default branch) approved OLD_KEY; a repair then adds NEW_KEY to the saved recipe.
-  db.updateProject(projectId, { access_recipe: withAccess("OLD_KEY") });
-  db.updateProject(projectId, { recipe: withAccess("OLD_KEY", "NEW_KEY") });
-  const pending = await policy(run.id);
-  assert.deepEqual(pending.grant, ["OLD_KEY"]);
-  assert.match(pending.instruction, /approved on the Setup page.*not approved yet/);
-  const detail = await browser(() => api<{ access_pending: { token: string } | null }>(`/projects/${projectId}`));
-  assert.ok(detail.access_pending);
-  await assert.rejects(browser(() => api(`/projects/${projectId}/access-approve`, { token: "stale" })), /saved recipe changed/);
-  await browser(() => api(`/projects/${projectId}/access-approve`, { token: detail.access_pending!.token }));
+  const first = await policy(run.id);
+  assert.deepEqual(first.grant, ["OLD_KEY"], "first setup by a manager is zero-click");
+  assert.match(first.source ?? "", /first setup, approved by @owner, who started it/);
+  // A second setup, by anyone, and a repair only propose: runs keep the approved list.
+  db.updateProject(projectId, { setup: "none" });
+  await browser(() => api(`/projects/${projectId}/setup`, {}));
+  finishSetup(withAccess("OLD_KEY", "NEW_KEY"));
+  const proposed = await policy(run.id);
+  assert.deepEqual(proposed.grant, ["OLD_KEY"]);
+  assert.match(proposed.instruction, /saved recipe proposes another list: a project manager approves it on the Setup page/);
+  type Page = { access_policy: { proposed: { token: string; entries: { name: string }[] } | null; origin: string } };
+  const detail = await browser(() => api<Page>(`/projects/${projectId}`));
+  assert.deepEqual(detail.access_policy.proposed?.entries.map((e) => e.name), ["OLD_KEY", "NEW_KEY"]);
+  // A member who is not a manager cannot approve; a stale token cannot either.
+  const member = db.upsertUser({ github_id: 5, login: "member", name: null, avatar: null });
+  db.setRepos(member.id, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }]);
+  db.createSession("m".repeat(64), member.id);
+  await assert.rejects(browser(() => api(`/projects/${projectId}/access-approve`, { token: detail.access_policy.proposed!.token }), "m".repeat(64)), /only a project manager/);
+  await assert.rejects(browser(() => api(`/projects/${projectId}/access-approve`, { token: "stale" })), /list changed since the page loaded/);
+  assert.deepEqual((await policy(run.id)).grant, ["OLD_KEY"]);
+  await browser(() => api(`/projects/${projectId}/access-approve`, { token: detail.access_policy.proposed!.token }));
   assert.deepEqual((await policy(run.id)).grant, ["OLD_KEY", "NEW_KEY"]);
-  assert.equal((await browser(() => api<{ access_pending: unknown }>(`/projects/${projectId}`))).access_pending, null);
+  const after = await browser(() => api<Page>(`/projects/${projectId}`));
+  assert.deepEqual([after.access_policy.proposed, after.access_policy.origin], [null, "manager"]);
+  // Switching the platform resets the recipe, never the approved list: that stays a manager's to change.
+  db.sql.exec("update jobs set status = 'done' where status in ('queued', 'running')");
+  await browser(() => api(`/projects/${projectId}/platform`, { platform: "macos" }));
+  assert.deepEqual((await policy(run.id)).grant, ["OLD_KEY", "NEW_KEY"]);
 });
 
 test("a run keeps its keys when the target branch moves on after the merge", async () => {
@@ -635,16 +709,35 @@ test("a run keeps its keys when the target branch moves on after the merge", asy
   assert.equal(moved.notice, undefined);
 });
 
-test("a worker older than the server stops before keys instead of letting the PR's recipe decide", async () => {
-  const { gh, db, say, runs, internal, projectId } = setup();
+test("a worker older than the server keeps testing as before, and the run, the Setup page and the log say the policy is not in force", async () => {
+  const { gh, db, say, runs, internal, browser, projectId } = setup();
   gh.current.head.repo = { full_name: "o/r" };
+  db.setAccessKey(projectId, "RAW_KEY", "sealed", "hint");
   await say("/gespann test", "MEMBER");
   const run = runs()[0]!;
-  const context = (headers?: Record<string, string>) => internal(`/internal/runs/${run.id}/context`, headers);
-  assert.notEqual((await context()).status, 409, "a project without stored keys is not stopped");
-  db.setAccessKey(projectId, "RAW_KEY", "sealed", "hint");
-  const old = await context();
-  assert.equal(old.status, 409);
-  assert.match(((await old.json()) as { error: string }).error, /^gespann versions do not match: this worker is older than the server/);
-  assert.notEqual((await context({ "x-gespann-access-format": "2" })).status, 409);
+  const warnings: string[] = [];
+  const warn = console.warn;
+  console.warn = (line: string) => void warnings.push(line);
+  try {
+    const context = (headers?: Record<string, string>) => internal(`/internal/runs/${run.id}/context`, headers);
+    const current = await context({ "x-gespann-access-format": "2" });
+    assert.equal(current.status, 200);
+    assert.equal(((await current.json()) as { accessFormat: number }).accessFormat, 2, "the context announces the protocol to a current worker");
+    assert.equal(db.run_(run.id)!.access_mode, null);
+    type Page = { access_policy: { legacy_worker: string | null } };
+    assert.equal((await browser(() => api<Page>(`/projects/${projectId}`))).access_policy.legacy_worker, null);
+    const old = await context();
+    assert.equal(old.status, 200, "a project with stored keys is not stopped");
+    await context();
+    assert.equal(db.run_(run.id)!.access_mode, "legacy-worker");
+    assert.equal(warnings.length, 1, "one warning a day, not one per request");
+    assert.match(warnings[0]!, /Key rules from the pull request still apply until the worker is upgraded/);
+    assert.match((await browser(() => api<Page>(`/projects/${projectId}`))).access_policy.legacy_worker ?? "", /Key rules from the pull request still apply until the worker is upgraded/);
+    assert.match(db.jobOfRun(run.id)!.log, /Key rules from the pull request still apply/);
+    const { warnAtStart } = await import("../src/server/worker-protocol.ts");
+    warnAtStart(db);
+    assert.equal(warnings.length, 2, "and at start-up while such a worker is the last one seen");
+  } finally {
+    console.warn = warn;
+  }
 });

@@ -68,6 +68,10 @@ pub struct Context {
     /// Images that may show the intended result; the tester decides which do.
     #[serde(default)]
     pub references: Vec<Reference>,
+    /// The key protocol the server speaks (`ACCESS_FORMAT`); 0 from a server older than the approved key
+    /// policy, which serves no policy: the run then hands keys out as before (docs/self-host.md#upgrading).
+    #[serde(default)]
+    pub access_format: u32,
 }
 
 #[derive(Clone)]
@@ -103,9 +107,12 @@ impl std::fmt::Display for MissingTarget {
 
 impl std::error::Error for MissingTarget {}
 
-/// The key file format this worker writes and the server's access policy it needs (`ACCESS_FORMAT` in
-/// src/verify/access.ts). Sent with every call: a newer server stops a run of an older worker before keys.
+/// The key protocol this worker speaks (`ACCESS_FORMAT` in src/verify/access.ts): it asks the server for
+/// the approved key policy and writes `{ policy, keys }` for the sandbox runner. Sent with every call, so
+/// the server can tell an older worker, which hands keys out the old way, from this one.
 pub const ACCESS_FORMAT: &str = "2";
+/// `ACCESS_FORMAT` as a number, to compare with what the server and the sandbox runner announce.
+pub const ACCESS_FORMAT_NUMBER: u32 = 2;
 const ACCESS_FORMAT_HEADER: &str = "x-gespann-access-format";
 
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
@@ -277,15 +284,9 @@ impl Ui {
             _ => bail!("{path} answered no file: {v}"),
         }
     }
-    /// The run's approved key policy. A server from before the policy has no such route: the run stops
-    /// rather than handing out keys the PR's recipe asks for.
+    /// The run's approved key policy. Asked only of a server whose context announced `ACCESS_FORMAT`.
     pub async fn access_policy(&self, run_id: i64) -> Result<Value> {
-        match self.call(false, &format!("/internal/runs/{run_id}/access-policy"), Value::Null, Some(2)).await {
-            Err(e) if e.downcast_ref::<MissingTarget>().is_none() && e.to_string().contains("answered 404") => bail!(
-                "gespann versions do not match: the server is older than this worker and serves no approved access policy, so the run stopped before any project key was handed out. Update the server to the worker's release, then rerun."
-            ),
-            r => r,
-        }
+        self.call(false, &format!("/internal/runs/{run_id}/access-policy"), Value::Null, Some(2)).await
     }
 
     pub async fn context(&self, run_id: i64) -> Result<Context> {

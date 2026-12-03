@@ -16,7 +16,8 @@ import { parseProgress } from "../verify/progress.ts";
 import { DEFAULT_CHECKS } from "../verify/prompt.ts";
 import { catalog, KITS } from "../verify/kits.ts";
 import { ACCESS_NAME_RE, parseRecipe, type Access, type Trigger } from "../verify/recipe.ts";
-import { accessPending } from "./access-policy.ts";
+import { accessPending, approvedSaved, managesAccess, savedAccess } from "./access-policy.ts";
+import { legacyWorker, LEGACY_WORKER } from "./worker-protocol.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches, targetsBase } from "./branches.ts";
 import type { Config, GithubApp } from "./config.ts";
@@ -704,6 +705,34 @@ export function createApp(d: AppDeps): Hono<Env> {
   };
 
   /**
+   * What the Setup page shows about the approved access list (docs/access.md#who-approves-the-list): where it
+   * came from, its entries with the hosts their keys go to, a proposal that differs from it, and whether an
+   * older worker still lets each pull request's recipe decide. Never a key.
+   */
+  const accessPolicyOf = (p: Project) => {
+    const entry = (a: Access) => ({
+      name: a.name,
+      about: a.about,
+      paths: a.paths,
+      hosts: a.proxy ? [hostOf(a.proxy.upstream)] : [],
+      ...(a.proxy ? { proxy: { upstream: a.proxy.upstream, url: a.proxy.url, auth: a.proxy.auth, live: a.proxy.live, budget: a.proxy.budget, ready: a.proxy.ready ?? null } } : {}),
+    });
+    const carried = !!p.access_origin?.startsWith("carried");
+    return {
+      origin: p.access_origin,
+      by: p.access_by !== null && (p.access_origin === "manager" || p.access_origin === "first-setup") ? (db.user(p.access_by)?.login ?? null) : null,
+      at: p.access_at,
+      /** Where the server can tell: a repair on a pull request, not setup, last wrote the carried-over recipe. */
+      repair: p.access_origin === "carried-repair",
+      entries: p.access_recipe ? approvedSaved(p).map(entry) : null,
+      confirm: carried && p.access_recipe ? { token: recipeToken(p.access_recipe) } : null,
+      proposed: accessPending(p) && p.recipe ? { token: recipeToken(p.recipe), entries: (savedAccess(p) ?? []).map(entry) } : null,
+      first_setup: p.access_origin === null && p.access_setup_job !== null,
+      legacy_worker: legacyWorker(db) ? LEGACY_WORKER : null,
+    };
+  };
+
+  /**
    * The building block catalog (docs/kits.md), what the team chose for each and what the recipe uses now.
    * `chosen` leaves out blocks the setup decides on.
    */
@@ -724,6 +753,8 @@ export function createApp(d: AppDeps): Hono<Env> {
   };
 
   app.get("/api/projects/:id", (c) => {
+    // A first setup that ended since the last look becomes the approved list now (db.settleFirstSetup).
+    db.settleFirstSetup(project(c).id);
     const p = project(c);
     const { codex_login: _unused, codex: _old, tracker_policy: policy, jira_legacy_scope: legacyScope, ...rest } = p;
     const owner = db.codex(p.owner_id);
@@ -753,8 +784,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       recipe_branches: recipeTrigger(p.recipe)?.branches ?? [],
       proof: existsSync(join(config.dataDir, "projects", String(p.id), "setup-proof.png")),
       access: accessOf(p),
-      /** The saved recipe's access list differs from the approved one (docs/access.md): the owner approves it with this token. */
-      access_pending: accessPending(p) ? { token: recipeToken(p.recipe) } : null,
+      access_policy: accessPolicyOf(p),
       kits: kitsOf(p),
       trackerPolicy: p.owner_id === me(c).id ? trackerPolicy : null,
       trackerNotice: jira && jira.jira_url && jira.jira_token && !trackerPolicy.jiraProjects.length
@@ -852,14 +882,18 @@ export function createApp(d: AppDeps): Hono<Env> {
     return c.json({ ok: true, hint });
   });
 
-  // The saved recipe's access list becomes the key policy of runs without a committed recipe on the default
-  // branch (docs/access.md). Only the owner, whose keys it hands out, and only the list the page showed.
+  // The approved access list decides which stored keys runs get and where they go, when the default branch has
+  // no committed recipe (docs/access.md#who-approves-the-list). Only a manager changes it, and only to the list
+  // the page showed: the saved recipe's proposal, or the approved list as it stands (one carried over at the upgrade).
   app.post("/api/projects/:id/access-approve", async (c) => {
     const p = project(c);
-    if (p.owner_id !== me(c).id) throw new HttpError(403, "only the project's owner approves the access list");
-    const body = await c.req.json<{ token?: unknown }>();
-    if (!p.recipe || body.token !== recipeToken(p.recipe)) throw new HttpError(409, "the saved recipe changed since the page loaded; reload, check the list and approve again");
-    if (!db.approveAccessRecipe(p.id, p.recipe)) throw new HttpError(409, "the saved recipe changed since the page loaded; reload, check the list and approve again");
+    if (!managesAccess(p, me(c).id)) throw new HttpError(403, "only a project manager approves the access list");
+    const body = await c.req.json<{ token?: unknown; list?: unknown }>();
+    const list = body.list === "approved" ? "approved" : "proposed";
+    const recipe = list === "approved" ? p.access_recipe : p.recipe;
+    const stale = "the list changed since the page loaded; reload, check it and approve again";
+    if (!recipe || body.token !== recipeToken(recipe)) throw new HttpError(409, stale);
+    if (!db.approveAccess(p.id, list, recipe, me(c).id)) throw new HttpError(409, stale);
     return c.json({ ok: true });
   });
 
@@ -901,7 +935,9 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
     if (p.setup !== "running" && p.setup !== "queued") {
       db.updateProject(p.id, { setup: "queued", setup_error: null });
-      db.enqueue(p.id, "setup");
+      const job = db.enqueue(p.id, "setup");
+      // A manager's first setup approves its list (docs/access.md#who-approves-the-list); any later one proposes.
+      if (managesAccess(p, me(c).id)) db.markFirstSetup(p.id, job, me(c).id);
     }
     return c.json({ ok: true });
   });
@@ -1625,13 +1661,14 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, deli
     if (command === "approve") return approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
     const access = /^\s*\/gespann\s+test\s+([0-9a-f]{40})\s+with access\s*$/i.exec(body);
     if (access && !isFork(pr)) {
-      if (!sender.id || d.db.user(p.owner_id)?.github_id !== sender.id || access[1]?.toLowerCase() !== pr.head.sha) {
-        await d.github().comment(p.installation_id, p.repo, pr.number, "Access approval requires the project owner and the current full commit SHA.");
+      const manager = d.db.user(p.owner_id);
+      if (!sender.id || manager?.github_id !== sender.id || !managesAccess(p, manager.id) || access[1]?.toLowerCase() !== pr.head.sha) {
+        await d.github().comment(p.installation_id, p.repo, pr.number, "Access approval requires a project manager and the current full commit SHA.");
         return;
       }
       d.db.writeRunChange(() => {
         checkRunSnapshot(d.db, p.id, pr);
-        d.db.setHold(p.id, pr.number, { test_head: pr.head.sha, test_by: sender.login, access_owner: p.owner_id });
+        d.db.setHold(p.id, pr.number, { test_head: pr.head.sha, test_by: sender.login, access_owner: manager.id });
       });
     }
     await testOnRequest(d, p, pr, sender.login, testedSha(body), TEST_ANYWAY.test(body), delivery);
@@ -1783,6 +1820,15 @@ export function kitChoices(raw: string | null | undefined): Record<string, "use"
     return {};
   }
 }
+
+/** The host a proxied service's key goes to, as the Setup page names it. */
+const hostOf = (url: string) => {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+};
 
 /** Names one saved recipe text, so an approval applies to the list the page showed and no later one. */
 const recipeToken = (recipe: string | null) => createHash("sha256").update(recipe ?? "").digest("hex").slice(0, 32);

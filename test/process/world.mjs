@@ -31,7 +31,8 @@ export function dataDirectory() {
   return { dir, path: join(dir, "gespann.sqlite"), remove: () => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) };
 }
 
-export function startServer(t, dir, { port = 0, githubUrl, preload } = {}) {
+/** `root`: another checkout's server, e.g. the previous release's (versions.mjs). */
+export function startServer(t, dir, { port = 0, githubUrl, preload, root: cwd = root } = {}) {
   const imports = ["test/process/github-fetch.mjs", ...(preload ? [preload] : [])];
   const args = imports.flatMap((file) => ["--import", fileURLToPath(new URL(file, root))]);
   return start(t, process.execPath, [...args, "src/bin.ts", "serve"], {
@@ -39,12 +40,12 @@ export function startServer(t, dir, { port = 0, githubUrl, preload } = {}) {
     GITHUB_APP_ID: "1", GITHUB_APP_SLUG: "fixture", GITHUB_APP_PRIVATE_KEY: privateKey,
     GITHUB_WEBHOOK_SECRET: webhookSecret, TEST_GITHUB_URL: githubUrl ?? "",
     GITHUB_CLIENT_ID: "fixture-client", GITHUB_CLIENT_SECRET: "fixture-client-secret",
-  }, { pause: !!preload });
+  }, { pause: !!preload, cwd });
 }
 
-export function startWorker(t, dir, { origin = "", sandboxUrl = "" } = {}) {
-  assert.ok(workerBinary, "Run through cargo test --test process_integration");
-  return start(t, workerBinary, [], {
+export function startWorker(t, dir, { origin = "", sandboxUrl = "", binary = workerBinary } = {}) {
+  assert.ok(binary, "Run through cargo test --test process_integration");
+  return start(t, binary, [], {
     DATA_DIR: dir, BASE_URL: baseUrl, UI_URL: origin, HEALTH_PORT: "0",
     ...(sandboxUrl && { SANDBOX_PROVIDER: "remote", SANDBOX_REMOTE_URL: sandboxUrl, SANDBOX_REMOTE_TOKEN: sandboxToken, MAX_PARALLEL_JOBS: "1" }),
   });
@@ -68,9 +69,10 @@ export async function world(t, scenario) {
   });
   const project = seeded.createProject({ owner_id: u.id, installation_id: 9, repo: repo.full_name, repo_id: repo.id, default_branch: "main" });
   seeded.updateProject(project, { setup: "ready", active: 1, recipe });
-  if (scenario.accessRecipe) {
+  if (scenario.accessRecipe && !scenario.keyless) {
     for (const name of ["SHOP", "OTHER"]) seeded.setAccessKey(project, name + "_KEY", seal(sessionSecret, "GESPANN_FIXTURE_" + name), "hint");
   }
+  scenario.seed?.(seeded, project);
   seeded.sql.close();
   const sql = new DatabaseSync(data.path, { readOnly: true });
   sql.exec("pragma busy_timeout = 2000");
@@ -85,7 +87,7 @@ export async function world(t, scenario) {
   let port = 0;
   let origin;
   async function server() {
-    const child = startServer(t, data.dir, { port, githubUrl: gh.url });
+    const child = startServer(t, data.dir, { port, githubUrl: gh.url, ...(scenario.serverRoot && { root: scenario.serverRoot }) });
     children.push(child);
     const [, bound] = await child.wait(/gespann listening on (\d+)/);
     port = Number(bound);
@@ -93,7 +95,7 @@ export async function world(t, scenario) {
     return child;
   }
   async function worker() {
-    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url });
+    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, ...(scenario.workerBinary && { binary: scenario.workerBinary }) });
     children.push(child);
     await child.wait(/orchestrator \w+ started/);
     await until(() => sql.prepare("select value from settings where key = 'orchestrator'").get(), "worker to advertise sandbox capabilities");
@@ -113,5 +115,5 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  return { gh, sb, run, job, sql, server, worker, expirePublication, get origin() { return origin; } };
+  return { gh, sb, run, job, sql, server, worker, expirePublication, project, get origin() { return origin; } };
 }

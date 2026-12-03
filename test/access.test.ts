@@ -91,7 +91,7 @@ test("a PR that changes the service's code runs against the real service; the ke
   const prepared = await prepare(c, r, [], file);
   assert.ok(prepared.ok);
   // A plain key map comes from a worker older than the approved policy: the run says so instead of staying silent.
-  assert.match(prepared.accessNotice ?? "", /older than this runner and sent no approved access policy/);
+  assert.match(prepared.accessNotice ?? "", /approved key policy is not in force for this run: an older part of gespann sent the keys without it/);
   assert.equal(existsSync(file), false, "prepare deletes the keys at once");
   assert.equal(readFileSync(join(c.work, "seen"), "utf8"), `up saw ${KEY}\n`);
   const access = JSON.parse(readFileSync(join(c.work, "access.json"), "utf8"));

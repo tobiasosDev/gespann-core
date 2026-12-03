@@ -6,7 +6,7 @@ A recipe tells `gespann verify` how to bring up a production-near copy of one pu
 
 Commit `.gespann/verify.yml` and its scripts under `.gespann/` to use your own recipe. Project setup validates the default branch's recipe when present and skips recipe generation. Every PR uses the recipe and scripts from its merged checkout, including on the very first run. `$GESPANN_PROJECT` points to the copied recipe folder. An invalid recipe fails before the copy starts, with the validation error on the run and the GitHub check.
 
-The [access policy for stored keys](access.md#which-policy-a-run-uses) comes from the default branch or a project-owner-approved PR head.
+The [access policy for stored keys](access.md#which-policy-a-run-uses) comes from the default branch, the list a project manager approved, or a PR head a manager approved.
 
 If the merged checkout has no `.gespann/verify.yml`, the saved project recipe applies even when `.gespann/` holds other files. If there is no saved recipe, a branch run uses the default branch's recipe when present or asks the agent to write one. Outside contributors need maintainer approval for fork runs on eligible providers. Fork runs receive no project keys and never save a recipe for the project.
 

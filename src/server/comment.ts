@@ -328,7 +328,6 @@ const cap = (s: string) => `${s[0]?.toUpperCase() ?? ""}${s.slice(1)}`;
 export function stopCause(error: string): { title: string; what: string } {
   const e = error.toLowerCase();
   const rerun = "then use Rerun on the run page";
-  if (e.includes("gespann versions do not match")) return { title: "Could not test: gespann's parts run different versions", what: "Run the server, the worker and the sandbox runner from the same release (docs/self-host.md#upgrading), then use Rerun on the run page." };
   if (/spending limit|test minutes|trial (has )?ended|billing/.test(e)) return { title: "Could not test: the plan's test minutes are used up", what: `Raise the spending limit or change the plan in gespann's Settings, ${rerun}.` };
   if (/sandbox|\bvm\b|out of memory|\boom\b|no space left|docker/.test(e)) return { title: "Could not test: the test machine failed", what: `This is usually brief: use Rerun on the run page. If it fails again, the run page shows the log.` };
   if (/codex|claude|openrouter|anthropic|openai|sign-?in|usage limit|rate limit|\b429\b|unauthori[sz]ed|\b401\b/.test(e)) return { title: "Could not test: the tester could not run", what: `Check the tester's sign-in and usage limit in gespann's Settings, ${rerun}.` };

@@ -138,17 +138,20 @@ Restarting or redeploying either service never loses a job. Every long step runs
 
 ## Upgrading
 
-Run the server, the worker (orchestrator) and the sandbox runner from the same release. Sandboxes install gespann from `GESPANN_REF` (default `main`); pin it to the release tag you deploy, so a merge to `main` does not change the runner under a running deployment. Order: let active runs finish, pin `GESPANN_REF` to the new tag, then update the server and the worker in one deploy.
+Sandboxes install gespann from `GESPANN_REF` (default `main`). Pin it to the release tag you deploy, so a merge to `main` does not change the runner under a running deployment.
 
-Runs check the parts against each other before any project key is handed out (the approved key policy, [access.md](access.md#which-policy-a-run-uses)). A mismatch never hands out keys the PR's own recipe asks for and never drops them silently. The run stops with "Could not test: gespann's parts run different versions" and names the part to update:
+The server, the worker (orchestrator) and the sandbox runner can run different releases, in any order and for as long as an upgrade or a rollback takes. No combination stops a run. The approved key policy ([access.md](access.md#which-policy-a-run-uses)) is in force only when all three have it; otherwise every part falls back to what the other side understands, and the run says which:
 
-| Mismatch | What the run says |
-|---|---|
-| Worker older than the server, project has stored keys | update the worker |
-| Server older than the worker | update the server |
-| Sandbox runner older than the worker | update the sandbox runner (`GESPANN_REF` or the sandbox image) |
+| Server | Worker | Runner | Runs |
+|---|---|---|---|
+| old | old | old | Keys as before: the PR's own recipe decides. |
+| old | old | new | As before. With keys, the run log says the policy is not in force. |
+| old | new | old or new | As before. The worker logs that the server is older. |
+| new | old | old or new | As before. The run page, the run log and the Setup page say "Key rules from the pull request still apply until the worker is upgraded"; the server log warns at start-up and once a day while such a worker asks for runs. |
+| new | new | old | As before. The worker logs that the sandbox runner is older. |
+| new | new | new | The approved policy is in force. The run log names the list that applied. |
 
-A sandbox runner newer than an old worker and an old server keeps the old behaviour, and its run log says so.
+Projects without stored keys run the same in every row. Recommended order: update the server, then the worker, then let sandboxes pick up the new runner.
 
 ## Sandboxes
 

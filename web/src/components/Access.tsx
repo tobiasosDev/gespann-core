@@ -1,41 +1,80 @@
 import { KeyRound } from "lucide-react";
-import { useCallback, useState } from "react";
-import { api, ApiError, type AccessEntry } from "../api.ts";
+import { type ReactNode, useCallback, useState } from "react";
+import { api, ApiError, type AccessEntry, type AccessPolicyEntry, type AccessPolicyInfo } from "../api.ts";
 import { Badge, Button, Card, CardHeader, Empty, Input, Mono } from "./ui.tsx";
 
 /**
  * The project's outside services (docs/access.md): each one the copy fakes, and the key that lets PRs
- * changing its code test the real one. `focus` is the service a run page link points at.
+ * changing its code test the real one. `focus` is the service a run page link points at. On top, the
+ * approved list that decides which keys runs get and where they go, and a proposal waiting for a manager.
  */
-export function AccessCard({ projectId, entries, pending, own, focus, onChange }: { projectId: number; entries: AccessEntry[]; pending: { token: string } | null; own: boolean; focus: string | null; onChange: () => Promise<void> }) {
+export function AccessCard({ projectId, entries, policy, branch, own, focus, onChange }: { projectId: number; entries: AccessEntry[]; policy: AccessPolicyInfo; branch: string; own: boolean; focus: string | null; onChange: () => Promise<void> }) {
+  const approved = new Set((policy.entries ?? []).map((e) => e.name));
   return (
     <Card id="access" className="mb-6 scroll-mt-6">
       <CardHeader
         title="Outside services"
         description="The copy fakes every service it cannot reach, so PRs are tested without real accounts. Store a key to test the real service on PRs that change its code; every other PR keeps the fake. A service behind the recording proxy replays recorded answers instead; its row says when its key is used."
       />
-      {pending && <PendingApproval projectId={projectId} token={pending.token} own={own} onChange={onChange} />}
+      <KeyPolicy projectId={projectId} policy={policy} branch={branch} own={own} onChange={onChange} />
       {entries.length === 0 ? (
         <Empty>None yet. When a test needs an outside service, gespann builds a fake for it and lists it here.</Empty>
       ) : (
-        entries.map((e) => <AccessRow key={e.name} projectId={projectId} entry={e} own={own} focused={focus === e.name} onChange={onChange} />)
+        entries.map((e) => <AccessRow key={e.name} projectId={projectId} entry={e} approved={approved.has(e.name)} own={own} focused={focus === e.name} onChange={onChange} />)
       )}
     </Card>
   );
 }
 
+/** A state word in full-contrast text: the tinted warn and muted badges are too faint in light mode. */
+function Chip({ children }: { children: ReactNode }) {
+  return <span className="inline-flex min-h-6 min-w-0 items-center rounded-full border border-border px-2.5 py-0.5 font-mono text-label font-medium text-foreground">{children}</span>;
+}
+
+/** Where each key of a list may go, as the approval asks about it. */
+function PolicyEntries({ entries, compare }: { entries: AccessPolicyEntry[]; compare?: AccessPolicyEntry[] | null }) {
+  if (!entries.length) return <p className="text-small text-muted-foreground">No services: runs get no project keys.</p>;
+  const before = new Map((compare ?? []).map((e) => [e.name, e]));
+  return (
+    <ul className="grid gap-1.5">
+      {entries.map((e) => {
+        const old = before.get(e.name);
+        const mark = !compare ? null : !old ? "new" : JSON.stringify(old) !== JSON.stringify(e) ? "changed" : null;
+        return (
+          <li key={e.name} className="min-w-0 text-small">
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <Mono className="break-all">{e.name}</Mono>
+              <span className="text-muted-foreground">{e.about}</span>
+              {mark && <Chip>{mark}</Chip>}
+            </span>
+            <span className="block break-words text-muted-foreground">
+              {e.hosts.length ? `key goes to ${e.hosts.join(", ")}` : "the app uses the key itself"} · for PRs that change {e.paths.join(", ")}
+              {e.proxy && ` · sent as ${e.proxy.auth}, ${e.proxy.live === "never" ? "no live calls on other PRs" : `up to ${e.proxy.budget} live calls on other PRs`}${e.proxy.ready ? `, readiness check: ${e.proxy.ready}` : ""}`}
+            </span>
+          </li>
+        );
+      })}
+      {[...before.values()].filter((e) => !entries.some((n) => n.name === e.name)).map((e) => (
+        <li key={e.name} className="flex flex-wrap items-center gap-2 text-small text-muted-foreground">
+          <Mono className="break-all line-through">{e.name}</Mono> <Chip>removed</Chip>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /**
- * The saved recipe lists other services or rules than the approved list (a repair changed it). Runs keep
- * the approved list until the owner approves this one (docs/access.md#which-policy-a-run-uses).
+ * The approved list (docs/access.md#who-approves-the-list): how it came about, a carried-over list a manager
+ * should confirm, a proposal from setup or a repair, and whether an older worker still lets PRs decide.
  */
-function PendingApproval({ projectId, token, own, onChange }: { projectId: number; token: string; own: boolean; onChange: () => Promise<void> }) {
+function KeyPolicy({ projectId, policy, branch, own, onChange }: { projectId: number; policy: AccessPolicyInfo; branch: string; own: boolean; onChange: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const approve = async () => {
+  const approve = async (list: "approved" | "proposed", token: string) => {
     setBusy(true);
     setError(null);
     try {
-      await api(`/projects/${projectId}/access-approve`, { token });
+      await api(`/projects/${projectId}/access-approve`, { token, list });
       await onChange();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : String(err));
@@ -43,18 +82,63 @@ function PendingApproval({ projectId, token, own, onChange }: { projectId: numbe
       setBusy(false);
     }
   };
+  const carried = policy.origin?.startsWith("carried") ?? false;
+  const date = policy.at ? new Date(policy.at).toLocaleDateString() : null;
+  const committed = <>A committed <Mono>.gespann/verify.yml</Mono> on <Mono>{branch}</Mono> takes precedence over this list.</>;
+  const manager = !own && <> Only a project manager can approve it.</>;
   return (
-    <div className="flex flex-wrap items-start gap-x-3 gap-y-2 border-b border-border bg-warn/5 px-4 py-3">
-      <p className="min-w-60 flex-1 text-body">
-        This list is not approved yet. Runs keep the last approved list until you approve this one, unless <Mono>.gespann/verify.yml</Mono> on the default branch has its own.
-        {!own && " Only the project's owner can approve it."}
-      </p>
-      {own && (
-        <Button size="sm" disabled={busy} onClick={() => void approve()}>
-          Approve list
-        </Button>
+    <div className="grid min-w-0 gap-3 border-b border-border px-4 py-3">
+      {policy.legacy_worker && <p className="rounded-md border border-warn/40 px-3 py-2 text-body">{policy.legacy_worker}</p>}
+      {carried ? (
+        <div className="grid min-w-0 gap-2 rounded-md border border-warn/40 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-body font-medium">Approved key list</span>
+            <Chip>carried over at upgrade, not reviewed</Chip>
+          </div>
+          <p className="text-body">
+            This list applied before the upgrade and still applies, but no project manager has reviewed it.
+            {policy.repair && " gespann's records show that a repair on a pull request, not setup, last wrote it."} Check where each key goes, then confirm it. To change it, remove a key below, or commit the list to <Mono>{branch}</Mono>.{manager}
+          </p>
+          <PolicyEntries entries={policy.entries ?? []} />
+          {own && policy.confirm && (
+            <Button size="sm" className="justify-self-start" disabled={busy} onClick={() => void approve("approved", policy.confirm!.token)}>
+              Confirm this list
+            </Button>
+          )}
+        </div>
+      ) : (
+        <div className="grid gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-body font-medium">Approved key list</span>
+            {policy.origin ? <Badge tone="ok">approved</Badge> : <Chip>{policy.first_setup ? "set up first" : "none yet"}</Chip>}
+          </div>
+          <p className="text-body text-muted-foreground">
+            {policy.origin === "manager" && <>Approved by {policy.by ? `@${policy.by}` : "a project manager"}{date && ` on ${date}`}. </>}
+            {policy.origin === "first-setup" && <>Approved by {policy.by ? `@${policy.by}` : "a project manager"}{date && ` on ${date}`}: the project's first setup through gespann counts as approval by the manager who started it. </>}
+            {!policy.origin && (policy.first_setup
+              ? "The first setup is under way: when it ends, its list counts as approved by the project manager who started it. "
+              : "No list is approved yet: runs get no project keys until a project manager approves one. ")}
+            {committed}
+          </p>
+          {policy.entries && <PolicyEntries entries={policy.entries} />}
+        </div>
       )}
-      {error && <p className="w-full text-body text-bad">{error}</p>}
+      {policy.proposed && (
+        <div className="grid min-w-0 gap-2 rounded-md border border-border px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-body font-medium">Proposed list</span>
+            <Chip>waiting for a manager</Chip>
+          </div>
+          <p className="text-body text-muted-foreground">Setup or a repair proposes this list. Runs keep the approved list until a project manager approves this one.{manager}</p>
+          <PolicyEntries entries={policy.proposed.entries} compare={policy.entries ?? []} />
+          {own && (
+            <Button size="sm" className="justify-self-start" disabled={busy} onClick={() => void approve("proposed", policy.proposed!.token)}>
+              Approve proposed list
+            </Button>
+          )}
+        </div>
+      )}
+      {error && <p className="text-body text-bad">{error}</p>}
     </div>
   );
 }
@@ -71,7 +155,7 @@ function proxyUse(entry: AccessEntry): string {
   return ` · real for PRs that change ${paths}. All others replay recorded answers, and a call without one goes to the real service, up to ${entry.proxy?.budget ?? 0} per run.`;
 }
 
-function AccessRow({ projectId, entry, own, focused, onChange }: { projectId: number; entry: AccessEntry; own: boolean; focused: boolean; onChange: () => Promise<void> }) {
+function AccessRow({ projectId, entry, approved, own, focused, onChange }: { projectId: number; entry: AccessEntry; approved: boolean; own: boolean; focused: boolean; onChange: () => Promise<void> }) {
   const [open, setOpen] = useState(focused && !entry.key);
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -117,7 +201,9 @@ function AccessRow({ projectId, entry, own, focused, onChange }: { projectId: nu
                 : entry.key
                 ? ` · real for PRs that change ${entry.paths.join(", ")}; fake for all others.`
                 : ` · every PR runs against the fake. With a key, PRs that change ${entry.paths.join(", ")} test the real service.`
-              : " · the recipe no longer lists this service, so no run uses the key."}
+              : approved
+              ? " · the saved recipe no longer lists this service, but the approved list still does: runs keep using the key until a project manager approves the new list."
+              : " · neither the saved recipe nor the approved list names this service, so no run uses the key."}
           </p>
         </div>
         {own && !open && (

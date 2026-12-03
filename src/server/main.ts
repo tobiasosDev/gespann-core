@@ -1,3 +1,4 @@
+import { warnAtStart } from "./worker-protocol.ts";
 import { serve as listen } from "@hono/node-server";
 import { createApp, drainWebhooks, githubApp, sealStoredGithubApp, startCiRecovery } from "./app.ts";
 import { loadConfig } from "./config.ts";
@@ -36,6 +37,8 @@ export async function serve(): Promise<void> {
   const app = createApp(deps);
   // Lite has no GitHub App: no PR closes, so there is nothing to sync and no media to sweep by PR.
   db.recoverRunQueue();
+  // An older worker still lets each pull request's recipe decide its keys: the log says so at every start.
+  warnAtStart(db);
   if (!config.lite) {
     startPrSync({ db, github });
     startCiRecovery(deps);

@@ -10,38 +10,86 @@ const POLICY_FILE = ".gespann/verify.yml";
 /** Where a run's access list comes from, in this order (docs/access.md#which-policy-a-run-uses). */
 export type PolicyOrigin = "approved-head" | "default-branch" | "saved" | "none";
 
+/** A PR head whose access list a manager approved for exactly that commit, and who. */
+export interface HeadApproval {
+  by: string;
+}
+
 /**
- * The key policy of one run. The first that exists wins: the PR head's committed recipe when the project
- * owner approved that exact head, the default branch's committed `.gespann/verify.yml`, the saved recipe's
- * list the owner approved (`access_recipe`: setup, the upgrade, or Setup → Approve). Never the PR's own tree
- * and never a list a repair wrote without approval.
+ * Whether this person may change which stored keys runs get and where they go: the project's manager.
+ * Until project roles exist, the manager is the project's owner (the person who added it).
+ */
+export const managesAccess = (p: Pick<Project, "owner_id">, userId: number | undefined) => userId !== undefined && p.owner_id === userId;
+
+/**
+ * The key policy of one run. The first that exists wins: the PR head's committed recipe when a manager
+ * approved that exact head, the default branch's committed `.gespann/verify.yml`, the approved saved list
+ * (`access_recipe`). Never the PR's own tree and never a list setup or a repair only proposed. The source
+ * that decides must be read; the PR head is read only to explain a difference and may fail.
  */
 export async function projectAccessPolicy(
-  p: Project, run: Run, stored: string[], approved: boolean, github: () => Github, liteRoot: string,
+  p: Project, run: Run, stored: string[], head: HeadApproval | null, github: () => Github, liteRoot: string, who: (userId: number) => string | undefined,
 ): Promise<{ pr: AccessPolicy; base: AccessPolicy }> {
-  const empty = (instruction: string) => ({ access: [], uses: [], grant: [], instruction });
+  const empty = (instruction: string, source: string) => ({ access: [], uses: [], grant: [], instruction, source });
   if (run.fork) {
-    const fork = empty("A PR from a fork never receives the project's keys.");
+    const fork = empty("A PR from a fork never receives the project's keys.", "none: a pull request from a fork never receives the project's keys");
     return { pr: fork, base: fork };
   }
   try {
     const source = p.source ? await localPolicySource(liteRoot, p.source, run.base, run.head) : githubPolicySource(github(), p, run);
-    const [committed, head] = await Promise.all([source.recipe(), source.recipe(run.head)]);
-    const listOf = (recipe: string | null) => recipe === null ? null : parseRecipe(recipe).access;
-    // A PR head whose recipe does not parse proposes nothing: its run fails validation on its own.
-    const headAccess = accessOf(head);
-    const origin: PolicyOrigin = approved && headAccess ? "approved-head" : committed !== null ? "default-branch" : p.access_recipe ? "saved" : "none";
-    const access = (origin === "approved-head" ? headAccess : origin === "default-branch" ? listOf(committed) : origin === "saved" ? listOf(p.access_recipe) : null) ?? [];
-    const instruction = instructionFor(p, run, origin, access, headAccess);
+    let headAccess = head ? accessOf(await source.recipe(run.head)) : null;
+    let origin: PolicyOrigin;
+    let access: Access[];
+    if (head && headAccess) {
+      origin = "approved-head";
+      access = headAccess;
+    } else {
+      const committed = await source.recipe();
+      origin = committed !== null ? "default-branch" : p.access_recipe ? "saved" : "none";
+      access = (committed !== null ? parseRecipe(committed).access : accessOf(p.access_recipe)) ?? [];
+      // Advice only: what the PR proposes. Unreadable, it explains nothing and changes nothing.
+      if (!head) headAccess = accessOf(await source.recipe(run.head).catch(() => null));
+    }
+    const label = sourceLabel(p, run, origin, head, who);
+    const instruction = instructionFor(p, run, origin, access, headAccess, label);
     const keys = Object.fromEntries(stored.map((name) => [name, "stored"]));
     const changed = access.some((a) => keys[a.name]) ? await source.changed() : [];
-    return { pr: plan(access, keys, changed, instruction), base: plan(access, keys, [], instruction) };
+    return { pr: plan(access, keys, changed, instruction, label), base: plan(access, keys, [], instruction, label) };
   } catch {
     const unavailable = {
-      ...empty("Check that gespann can read the repository, then rerun."),
+      ...empty("Check that gespann can read the repository, then rerun.", "none: the approved access list could not be read"),
       notice: "The approved access policy or changed files could not be read. This run receives no project keys. Check the approved recipe and repository access, then rerun.",
     };
     return { pr: unavailable, base: unavailable };
+  }
+}
+
+/** Which access list applied, as the run log says it (docs/access.md#what-a-run-says). */
+export function sourceLabel(p: Project, run: Pick<Run, "head">, origin: PolicyOrigin, head: HeadApproval | null, who: (userId: number) => string | undefined): string {
+  const by = p.access_by !== null ? who(p.access_by) : undefined;
+  const person = by ? `@${by}` : "a project manager";
+  switch (origin) {
+    case "approved-head":
+      return `the access list committed in this pull request at ${run.head.slice(0, 7)}, approved for this commit by @${head?.by ?? "a project manager"}`;
+    case "default-branch":
+      return `the access list in .gespann/verify.yml on ${p.default_branch}`;
+    case "none":
+      return "none: no access list is approved for this project yet, so this run gets no project keys";
+    case "saved":
+      return savedLabel(p, person);
+  }
+}
+
+function savedLabel(p: Project, person: string): string {
+  switch (p.access_origin) {
+    case "manager":
+      return `the access list ${person} approved on the Setup page`;
+    case "first-setup":
+      return `the access list of the project's first setup, approved by ${person}, who started it`;
+    case "carried-repair":
+      return "the access list carried over at the upgrade, not reviewed (it applied before the upgrade too; a repair on a pull request last wrote it)";
+    default:
+      return "the access list carried over at the upgrade, not reviewed (it applied before the upgrade too)";
   }
 }
 
@@ -49,21 +97,20 @@ export async function projectAccessPolicy(
  * The next step when the run's recipe asks for other access than the policy grants (run.ts shows it then).
  * It names where the policy came from and the one change that applies the new list.
  */
-function instructionFor(p: Project, run: Run, origin: PolicyOrigin, access: Access[], headAccess: Access[] | null): string {
+function instructionFor(p: Project, run: Run, origin: PolicyOrigin, access: Access[], headAccess: Access[] | null, label: string): string {
   const branch = p.default_branch;
-  if (origin === "approved-head") return "This commit's approved access list applies. To change it, update the PR and have the project owner approve its new head.";
-  const uses = origin === "default-branch"
-    ? `This run uses the access list in .gespann/verify.yml on ${branch}.`
-    : origin === "saved" ? "This run uses the access list approved on the Setup page." : "No access list is approved for this project yet.";
-  // The PR's committed recipe proposes the change: the owner can approve that exact commit.
+  if (origin === "approved-head") return "This commit's approved access list applies. To change it, update the PR and have a project manager approve its new head.";
+  const uses = `This run uses ${label}.`;
+  // The PR's committed recipe proposes the change: a manager can approve that exact commit.
   if (headAccess && !isDeepStrictEqual(headAccess, access)) {
     if (p.source) return `${uses} Review and merge the access change into the local default branch, then rerun.`;
-    return `${uses} The project owner can comment /gespann test ${run.head} with access on the PR, then rerun this commit, or merge the change into ${branch}.`;
+    return `${uses} A project manager can comment /gespann test ${run.head} with access on the PR, then rerun this commit, or merge the change into ${branch}.`;
   }
-  // No committed change: the run's recipe is the saved one, which setup or a repair wrote.
+  // No committed change: the run's recipe is the saved one, which setup or a repair proposed.
   if (origin === "default-branch") return `${uses} The saved recipe's list does not apply; change the list there.`;
-  if (accessPending(p)) return `${uses} The saved recipe's access list is not approved yet: the project owner approves it on the Setup page (Outside services), then reruns.`;
-  return `${uses} Commit .gespann/verify.yml with access to ${branch}, or approve the saved recipe's list on the Setup page.`;
+  if (accessPending(p)) return `${uses} The saved recipe proposes another list: a project manager approves it on the Setup page (Outside services), then reruns.`;
+  if (origin === "saved" && p.access_origin?.startsWith("carried")) return `${uses} A project manager reviews and confirms it on the Setup page (Outside services), or commits .gespann/verify.yml with access to ${branch}.`;
+  return `${uses} Commit .gespann/verify.yml with access to ${branch}, or have a project manager approve the saved recipe's list on the Setup page.`;
 }
 
 const accessOf = (recipe: string | null): Access[] | null => {
@@ -75,22 +122,22 @@ const accessOf = (recipe: string | null): Access[] | null => {
   }
 };
 
-/** The saved recipe's access list as setup or a repair left it. */
+/** The saved recipe's access list as setup or a repair left it: the proposal. */
 export const savedAccess = (p: Pick<Project, "recipe">) => accessOf(p.recipe);
-/** The saved access list the owner approved; empty when none is. */
+/** The approved saved access list; empty when none is. */
 export const approvedSaved = (p: Pick<Project, "access_recipe">) => accessOf(p.access_recipe) ?? [];
-/** The saved recipe lists other services or rules than the approved list: the Setup page asks the owner. */
+/** The saved recipe proposes other services or rules than the approved list: the Setup page asks a manager. */
 export const accessPending = (p: Pick<Project, "recipe" | "access_recipe">) => {
   const saved = savedAccess(p);
   return !!saved && !isDeepStrictEqual(saved, approvedSaved(p));
 };
 
-function plan(access: Access[], keys: Record<string, string>, changed: string[], instruction: string): AccessPolicy {
+function plan(access: Access[], keys: Record<string, string>, changed: string[], instruction: string, source: string): AccessPolicy {
   const uses = accessUses(access, keys, changed);
   const grant = access.filter((a, i) => a.proxy
     ? a.proxy.budget > 0 && proxyMode(a, uses[i]!, keys, false) !== "none"
     : uses[i]!.real).map((a) => a.name);
-  return { access, uses, grant, instruction };
+  return { access, uses, grant, instruction, source };
 }
 
 function githubPolicySource(gh: Github, p: Project, run: Run) {

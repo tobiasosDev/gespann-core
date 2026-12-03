@@ -90,12 +90,19 @@ export interface Project {
   setup_error: string | null;
   recipe: string | null;
   /**
-   * The saved recipe whose `access` list the project owner approved for stored keys: written by setup
-   * (it reads the default branch), carried over from `recipe` on the upgrade that added it, or approved on
-   * the Setup page after a repair changed the list. The key policy when the default branch has no
-   * committed `.gespann/verify.yml` (access-policy.ts); a repair never writes it.
+   * The saved recipe whose `access` list is approved for stored keys: the key policy when the default
+   * branch has no committed `.gespann/verify.yml` (access-policy.ts). Only the server writes it, and only
+   * for a manager's explicit approval, the first setup a manager started, or the upgrade that added it
+   * (docs/access.md#who-approves-the-list). Setup and repair write `recipe`: they only propose.
    */
   access_recipe: string | null;
+  /** Where `access_recipe` came from (AccessOrigin); null while none is approved. */
+  access_origin: AccessOrigin | null;
+  /** The manager who approved it, or who started the first setup whose list counts as approved. */
+  access_by: number | null;
+  access_at: string | null;
+  /** The setup job whose result becomes the approved list when it ends (`settleFirstSetup`). */
+  access_setup_job: number | null;
   notes: string | null;
   /** Checks Codex proposed on request, until the user takes or dismisses them. */
   suggestion: string | null;
@@ -163,6 +170,14 @@ export interface Slot {
   fork: number;
 }
 
+/**
+ * How the approved access list came about: a manager approved it on the Setup page ("manager"), it is the
+ * result of the first setup a manager started ("first-setup"), or the upgrade that added the policy carried
+ * the saved recipe's list over without review ("carried"; "carried-setup" when setup last wrote that recipe,
+ * "carried-repair" when a repair on a pull request did).
+ */
+export type AccessOrigin = "manager" | "first-setup" | "carried" | "carried-setup" | "carried-repair";
+
 export interface Run {
   id: number;
   project_id: number;
@@ -205,6 +220,8 @@ export interface Run {
   conflict: string | null;
   /** 1 when the PR comes from a fork: the run never gets the project's keys for outside services (docs/access.md). */
   fork: number;
+  /** "legacy-worker": a worker from before the approved key policy ran it, so the PR's recipe decided its keys (worker-protocol.ts). */
+  access_mode: string | null;
   /** Lite: the branch this run tests (its `pr` is a stable number per branch); null for a pull request. */
   branch: string | null;
   /** Lite: the calling agent's summary of the change, which the tester reads as the PR text. */
@@ -513,10 +530,12 @@ export class Db {
     if (!pcols.has("private")) this.sql.exec("alter table projects add column private integer not null default 1");
     if (!pcols.has("branches")) this.sql.exec("alter table projects add column branches text");
     if (!pcols.has("access_recipe")) {
-      // Projects from before the approved key policy keep the access list their saved recipe had: it was
-      // the policy until now, and only setup and repair wrote it.
       this.sql.exec("alter table projects add column access_recipe text");
-      this.sql.exec("update projects set access_recipe = recipe where recipe is not null");
+      this.sql.exec("alter table projects add column access_origin text");
+      this.sql.exec("alter table projects add column access_by integer");
+      this.sql.exec("alter table projects add column access_at text");
+      this.sql.exec("alter table projects add column access_setup_job integer");
+      this.carryAccessOver();
     }
     if (!pcols.has("gate")) {
       // New projects start with the gate off; projects from before the setting keep the gate they had.
@@ -550,6 +569,7 @@ export class Db {
     if (!rcols.has("automatic")) this.sql.exec("alter table runs add column automatic integer not null default 0");
     if (!rcols.has("obsolete")) this.sql.exec("alter table runs add column obsolete integer not null default 0");
     if (!rcols.has("fork")) this.sql.exec("alter table runs add column fork integer not null default 0");
+    if (!rcols.has("access_mode")) this.sql.exec("alter table runs add column access_mode text");
     if (!pcols.has("jira_legacy_scope")) this.migrateJiraScope();
     const scols = new Set((this.sql.prepare("pragma table_info(slots)").all() as { name: string }[]).map((c) => c.name));
     if (!scols.has("fork")) this.sql.exec("alter table slots add column fork integer not null default 0");
@@ -1060,7 +1080,8 @@ export class Db {
     // Lite projects prepare their environment in their first run (no separate setup job).
     for (const p of this.all<Project>("select * from projects where owner_id = ? and setup = 'none' and source is null", ownerId)) {
       this.updateProject(p.id, { setup: "queued", setup_error: null });
-      this.enqueue(p.id, "setup");
+      // The owner (a manager) gets the setup without a click: its list counts as theirs (markFirstSetup).
+      this.markFirstSetup(p.id, this.enqueue(p.id, "setup"), ownerId);
     }
   }
 
@@ -1153,18 +1174,77 @@ export class Db {
   }
 
   /**
+   * A manager's approval on the Setup page (docs/access.md#who-approves-the-list): the saved recipe's
+   * proposed list (`list` "proposed"), or the approved list as it stands ("approved", e.g. one carried over
+   * at the upgrade). Only while the recipe text is the one the page showed; false when it changed meanwhile.
+   */
+  approveAccess(projectId: number, list: "proposed" | "approved", recipe: string, userId: number): boolean {
+    const sql = list === "proposed"
+      ? "update projects set access_recipe = recipe, access_origin = 'manager', access_by = ?, access_at = ?, access_setup_job = null where id = ? and recipe = ?"
+      : "update projects set access_origin = 'manager', access_by = ?, access_at = ? where id = ? and access_recipe = ?";
+    return Number(this.sql.prepare(sql).run(userId, now(), projectId, recipe).changes) > 0;
+  }
+
+  /**
+   * A manager starts the project's first setup through gespann: its result counts as their approval of the
+   * access list (`settleFirstSetup`). Nothing once a list was ever approved: a later setup only proposes.
+   */
+  markFirstSetup(projectId: number, jobId: number, userId: number): void {
+    this.run("update projects set access_setup_job = ?, access_by = ? where id = ? and access_origin is null and access_recipe is null", jobId, userId, projectId);
+  }
+
+  /**
+   * The first setup's list becomes the approved one once that setup job is done, as long as no run (which
+   * may repair the recipe) finished after it. Lite: the only user started the project's first run, which
+   * prepared it. Idempotent; true when it approved a list now.
+   */
+  settleFirstSetup(projectId: number): boolean {
+    const settled = this.sql.prepare(
+      `update projects set access_recipe = recipe, access_origin = case when access_by is null then 'carried-setup' else 'first-setup' end, access_at = ?, access_setup_job = null
+       where id = ? and access_recipe is null and access_origin is null and recipe is not null and access_setup_job is not null
+         and exists (select 1 from jobs j where j.id = projects.access_setup_job and j.kind = 'setup' and j.status = 'done' and j.finished is not null
+           and not exists (select 1 from jobs r where r.project_id = projects.id and r.kind = 'run' and r.finished is not null and r.finished > j.finished))`,
+    ).run(now(), projectId);
+    if (Number(settled.changes) > 0) return true;
+    const lite = this.sql.prepare(
+      "update projects set access_recipe = recipe, access_origin = 'first-setup', access_by = owner_id, access_at = ? where id = ? and source is not null and access_recipe is null and access_origin is null and recipe is not null",
+    ).run(now(), projectId);
+    return Number(lite.changes) > 0;
+  }
+
+  /**
+   * The upgrade that added the approved key policy: each project keeps its saved recipe's list, which was in
+   * force until then, marked as not reviewed. What last wrote that recipe is told by the jobs: a setup, or a
+   * run whose repair kept its fixed recipe for the project. A setup still queued or running counts like one
+   * that ended before: its result is carried over when it ends.
+   */
+  private carryAccessOver(): void {
+    const projects = this.all<{ id: number; recipe: string | null }>("select id, recipe from projects");
+    for (const p of projects) {
+      if (p.recipe === null) {
+        const pending = this.one<{ id: number }>("select id from jobs where project_id = ? and kind = 'setup' and status in ('queued', 'running') order by id desc limit 1", p.id);
+        if (pending) this.run("update projects set access_setup_job = ? where id = ?", pending.id, p.id);
+        continue;
+      }
+      const last = this.one<{ kind: string; log: string }>(
+        `select kind, log from jobs where project_id = ? and status = 'done' and finished is not null
+           and (kind = 'setup' or (kind = 'run' and (log like '%is kept for the project%' or log like '%preparing the environment again before the test%')))
+         order by finished desc, id desc limit 1`,
+        p.id,
+      );
+      const origin = !last ? "carried" : last.kind === "run" && last.log.includes("is kept for the project") ? "carried-repair" : "carried-setup";
+      this.run("update projects set access_recipe = recipe, access_origin = ?, access_at = ? where id = ?", origin, now(), p.id);
+    }
+  }
+
+  /**
    * Moves the project to another platform and resets what belonged to the old one (setup, recipe, its
    * sandbox), unless a job of it is queued or running. In one statement, so no job starts in between.
    */
-  /** The owner approves the saved recipe's access list; false when a repair saved another recipe meanwhile. */
-  approveAccessRecipe(projectId: number, recipe: string): boolean {
-    return Number(this.sql.prepare("update projects set access_recipe = recipe where id = ? and recipe = ?").run(projectId, recipe).changes) > 0;
-  }
-
   switchPlatform(projectId: number, platform: Platform): boolean {
     const r = this.sql
       .prepare(
-        `update projects set platform = ?, setup = 'none', setup_error = null, recipe = null, access_recipe = null, notes = null, bundle = 0, sandbox_id = null
+        `update projects set platform = ?, setup = 'none', setup_error = null, recipe = null, notes = null, bundle = 0, sandbox_id = null
          where id = ? and not exists (select 1 from jobs where project_id = ? and status in ('queued', 'running'))`,
       )
       .run(platform, projectId, projectId);

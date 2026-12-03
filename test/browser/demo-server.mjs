@@ -93,6 +93,16 @@ export async function startDemoServer() {
       criteria: "Open the demo page and check its welcome heading.",
       notes: "This is the seeded demo project. Its recipe starts the local HTML page.",
     });
+    // Outside services: a list carried over at the upgrade (a repair last wrote it), a stored key, and a
+    // repair's proposal that adds a service, so the Setup page shows every part of the key policy.
+    const fixtureRecipe = readFileSync(new URL("fixture-recipe.yml", fixtureDir), "utf8");
+    const service = '  - { name: OPENAI_API_KEY, about: Answer drafts, paths: ["src/answers/**"], proxy: openai }\n';
+    const extra = '  - { name: MAPS_API_KEY, about: Store locator map, paths: ["src/stores/**", "src/locator/**"] }\n';
+    db.updateProject(projectId, { recipe: `${fixtureRecipe.trimEnd()}\naccess:\n${service}${extra}` });
+    db.sql.prepare("update projects set access_recipe = ?, access_origin = 'carried-repair', access_at = ? where id = ?")
+      .run(`${fixtureRecipe.trimEnd()}\naccess:\n${service}`, `${mergedDay}T12:00:00.000Z`, projectId);
+    db.setAccessKey(projectId, "OPENAI_API_KEY", "sealed-fixture-value", "…f1x7");
+    db.setAccessKey(projectId, "MAPS_API_KEY", "sealed-fixture-value", "…m4p5");
     const at = `${mergedDay}T12:00:00.000Z`;
     const summary = "The demo page now shows a clear welcome heading.";
     const verdict = {

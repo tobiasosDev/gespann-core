@@ -637,20 +637,37 @@ fn fetch_command(repo: &str, run: &Run, tracking: &str) -> String {
     )
 }
 
-/// What a run says when the sandbox's gespann is older than the worker (docs/self-host.md#upgrading).
-const RUNNER_TOO_OLD: &str = "gespann versions do not match: the sandbox runner is older than this worker and cannot apply the approved access policy, so the run stopped before any project key was handed out. Update the sandbox runner (GESPANN_REF, or the gespann in the sandbox image) to the worker's release, then rerun.";
-
-/// The sandbox runner reads `{ policy, keys }`: `gespann verify access-format` printed this worker's format last.
+/// The sandbox runner reads `{ policy, keys }`: `gespann verify access-format` printed this worker's format
+/// or a newer one last. A runner from before the approved key policy has no such command.
 fn runner_reads_policy(exit: Option<i32>, stdout: &str) -> bool {
-    exit == Some(0) && stdout.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some(crate::ui::ACCESS_FORMAT)
+    exit == Some(0) && stdout.lines().map(str::trim).rfind(|l| !l.is_empty()).and_then(|l| l.parse::<u32>().ok()).is_some_and(|f| f >= crate::ui::ACCESS_FORMAT_NUMBER)
 }
 
-/// The project's keys for prepare, by variable, and the services whose stored key does not open. None
-/// for a PR from a fork: its code runs as the sandbox's user and could read them (docs/access.md).
-fn run_keys(grant: &[String], stored: Vec<(String, String)>, open: impl Fn(&str) -> Result<String>) -> (serde_json::Map<String, Value>, Vec<String>) {
+/// Why this run hands keys out the old way: the part of gespann that does not speak the approved key
+/// policy yet. Server, worker and sandbox runner each fall back to what the other side understands, so
+/// mixed versions never stop a run (docs/self-host.md#upgrading).
+fn legacy_reason(server: u32, runner: bool) -> Option<&'static str> {
+    if server < crate::ui::ACCESS_FORMAT_NUMBER {
+        Some("the gespann server is older than this worker")
+    } else if !runner {
+        Some("the gespann runner in the sandbox is older than this worker")
+    } else {
+        None
+    }
+}
+
+/// The run log line for a run whose keys follow the pull request's own recipe, as before the approved key policy.
+fn legacy_line(why: &str) -> String {
+    format!("key rules from the pull request still apply in this run: {why}, so the approved key policy is not in force and this run's own recipe decides which stored keys it uses and where they go. Upgrade every part of gespann to the same release (docs/self-host.md#upgrading).")
+}
+
+/// The project's keys for prepare, by variable, and the services whose stored key does not open: those
+/// the grant names, or every stored key when `grant` is None (the old protocol). A PR from a fork never
+/// gets here: its code runs as the sandbox's user and could read them (docs/access.md).
+fn run_keys(grant: Option<&[String]>, stored: Vec<(String, String)>, open: impl Fn(&str) -> Result<String>) -> (serde_json::Map<String, Value>, Vec<String>) {
     let (mut keys, mut unopened) = (serde_json::Map::new(), vec![]);
     for (name, sealed) in stored {
-        if !grant.contains(&name) {
+        if grant.is_some_and(|g| !g.contains(&name)) {
             continue;
         }
         match open(&sealed) {
@@ -1143,21 +1160,39 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 cx.log("the PR comes from a fork: it never gets the project's keys, every outside service runs as a fake");
                 json!({})
             } else {
-                // A runner from before the approved key policy reads the key file differently and would run every
-                // service as a fake without saying why: it has no `verify access-format` and the run stops.
-                let format = sb.exec(&b.id, &with_env(b, "gespann verify access-format 2>/dev/null"), 60).await?;
-                if !runner_reads_policy(format.exit_code, &format.stdout) {
-                    bail!("{RUNNER_TOO_OLD}");
-                }
-                let policies: Value = cx.jr.step("access.policy", || cx.ctx.ui.access_policy(run.id)).await?;
-                let policy = &policies[if claims.is_some() { "base" } else { "pr" }];
-                let grant: Vec<String> = serde_json::from_value(policy["grant"].clone()).context("could not read approved project access; update the server and rerun")?;
-                let stored = if grant.is_empty() { vec![] } else { db.access_keys(p.id)? };
-                let (keys, unopened) = run_keys(&grant, stored, |sealed| crate::codex::open(&cx.ctx.cfg.session_secret, sealed));
+                // The approved key policy needs all three parts: the server serves it, this worker reads it and the
+                // sandbox runner applies it. With an older one of them the run hands keys out as before and says so.
+                let runner = pr.access_format >= crate::ui::ACCESS_FORMAT_NUMBER && {
+                    let format = sb.exec(&b.id, &with_env(b, "gespann verify access-format 2>/dev/null"), 60).await?;
+                    runner_reads_policy(format.exit_code, &format.stdout)
+                };
+                let open = |sealed: &str| crate::codex::open(&cx.ctx.cfg.session_secret, sealed);
+                let (payload, unopened) = match legacy_reason(pr.access_format, runner) {
+                    Some(why) => {
+                        cx.log(&legacy_line(why));
+                        let (keys, unopened) = run_keys(None, db.access_keys(p.id)?, open);
+                        (Value::Object(keys), unopened)
+                    }
+                    None => match cx.ctx.ui.access_policy(run.id).await {
+                        Ok(policies) => {
+                            let policy = &policies[if claims.is_some() { "base" } else { "pr" }];
+                            let grant: Vec<String> = serde_json::from_value(policy["grant"].clone()).unwrap_or_default();
+                            let stored = if grant.is_empty() { vec![] } else { db.access_keys(p.id)? };
+                            let (keys, unopened) = run_keys(Some(&grant), stored, open);
+                            (json!({ "policy": policy, "keys": keys }), unopened)
+                        }
+                        // The server answered the context but not the policy (it went down, or was rolled back meanwhile):
+                        // the run goes on without project keys rather than stop or hand them out by the PR's recipe.
+                        Err(e) => {
+                            cx.log(&format!("✗ could not read the approved key policy ({e:#}): this run gets no project keys and every outside service runs as a fake. Rerun once the server answers."));
+                            (json!({}), vec![])
+                        }
+                    },
+                };
                 for name in unopened {
                     cx.log(&format!("✗ the key for {name} cannot be opened; that service runs as a fake. Store it again on the Setup page."));
                 }
-                json!({ "policy": policy, "keys": keys })
+                payload
             };
             let path = q(keys_file);
             let created = sb.exec(&b.id, &format!("rm -f {path} && (umask 077 && set -C && : > {path})"), 30).await?;
@@ -1576,25 +1611,34 @@ mod tests {
     }
 
     #[test]
-    fn an_older_sandbox_runner_stops_the_run_instead_of_dropping_keys() {
+    fn an_older_part_hands_keys_out_the_old_way_instead_of_stopping() {
         // A runner from before the policy has no `verify access-format`: it prints its usage and fails.
         assert!(!runner_reads_policy(Some(1), "usage: gespann verify prepare|finish|flag|recipe|prompt"));
         assert!(!runner_reads_policy(Some(0), "1\n"));
         assert!(!runner_reads_policy(None, ""));
         assert!(runner_reads_policy(Some(0), "2\n"));
+        assert!(runner_reads_policy(Some(0), "3\n"));
         assert!(runner_reads_policy(Some(0), "env noise\n2\n"));
-        assert!(RUNNER_TOO_OLD.starts_with("gespann versions do not match"));
+        assert_eq!(legacy_reason(0, true), Some("the gespann server is older than this worker"));
+        assert_eq!(legacy_reason(0, false), Some("the gespann server is older than this worker"));
+        assert_eq!(legacy_reason(2, false), Some("the gespann runner in the sandbox is older than this worker"));
+        assert_eq!(legacy_reason(2, true), None);
+        assert!(legacy_line("x").starts_with("key rules from the pull request still apply in this run"));
     }
 
     #[test]
     fn only_granted_keys_are_opened() {
         let stored = || vec![("MAC_PROVIDER_TOKEN".to_string(), "sealed-mac".to_string()), ("BROKEN".to_string(), "bad".to_string())];
         let open = |s: &str| if s == "bad" { bail!("does not open") } else { Ok(format!("key-of-{s}")) };
-        let (keys, unopened) = run_keys(&["MAC_PROVIDER_TOKEN".into(), "BROKEN".into()], stored(), open);
+        let (keys, unopened) = run_keys(Some(&["MAC_PROVIDER_TOKEN".into(), "BROKEN".into()]), stored(), open);
         assert_eq!(Value::Object(keys), json!({ "MAC_PROVIDER_TOKEN": "key-of-sealed-mac" }));
         assert_eq!(unopened, ["BROKEN"]);
-        let (keys, unopened) = run_keys(&[], stored(), |_| panic!("an empty grant opens no key"));
+        let (keys, unopened) = run_keys(Some(&[]), stored(), |_| panic!("an empty grant opens no key"));
         assert!(keys.is_empty() && unopened.is_empty());
+        // The old protocol: every stored key, as a worker before the approved key policy handed them out.
+        let (keys, unopened) = run_keys(None, stored(), open);
+        assert_eq!(Value::Object(keys), json!({ "MAC_PROVIDER_TOKEN": "key-of-sealed-mac" }));
+        assert_eq!(unopened, ["BROKEN"]);
     }
 
     #[test]

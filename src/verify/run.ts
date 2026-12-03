@@ -770,9 +770,13 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   save(ctx, state);
   // `gespann verify flag` runs recipe commands for this run later, from the work dir alone.
   writeJson(join(ctx.work, "context.json"), ctx);
-  const accessNotice = policy?.notice ?? (policy && !isDeepStrictEqual(proposed, policy.access)
-    ? `The access list in this run's recipe is not the approved one and does not apply. ${policy.instruction}`
-    : legacy ? "The worker that started this run is older than this runner and sent no approved access policy, so this run's own recipe decides which stored keys it uses. Update the worker and the server to the runner's release." : undefined);
+  // The run log says which access list applied: under the approved policy always, also when it grants
+  // nothing; with keys sent the old way (an older part of gespann), that the policy is not in force.
+  const accessNotice = [
+    policy && !fork ? `Key policy in force: ${policy.source ?? "the approved access list"}.` : undefined,
+    policy?.notice ?? (policy && !isDeepStrictEqual(proposed, policy.access) ? `The access list in this run's recipe is not the approved one and does not apply. ${policy.instruction}` : undefined),
+    legacy ? "The approved key policy is not in force for this run: an older part of gespann sent the keys without it, so this run's own recipe decides which stored keys it uses and where they go. Upgrade every part of gespann to the same release (docs/self-host.md#upgrading)." : undefined,
+  ].filter(Boolean).join(" ") || undefined;
   if (policy) writeJson(join(ctx.work, "approved-access.json"), policy.access);
   if (accessNotice) log(ctx, accessNotice);
   const plain = policy && !fork

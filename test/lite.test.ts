@@ -241,7 +241,7 @@ test("internal API for a lite run: no GitHub, the summary as PR text, a bundle o
   assert.deepEqual((await internal("POST", `/internal/runs/${run}/skip-closed`)).body, { skipped: false });
   assert.deepEqual((await internal("POST", `/internal/runs/${run}/await-checks`, { jobId: job })).body, { step: "go" });
   assert.deepEqual((await internal("POST", `/internal/runs/${run}/check`, { title: "t", summary: "s" })).body, {});
-  assert.deepEqual((await internal("GET", `/internal/runs/${run}/context`)).body, { prText: "# Add pay button\n\nAdd pay button\n\nThe cart shows Pay.\n", issues: [], issuesMd: "", references: [], unread: null });
+  assert.deepEqual((await internal("GET", `/internal/runs/${run}/context`)).body, { prText: "# Add pay button\n\nAdd pay button\n\nThe cart shows Pay.\n", issues: [], issuesMd: "", references: [], unread: null, accessFormat: 2 });
   assert.deepEqual((await internal("POST", `/internal/runs/${run}/report`, { jobId: job, judged: null, files: [] })).body, {});
   assert.equal((await internal("POST", `/internal/projects/${p}/git-token`)).status, 409);
   assert.deepEqual((await internal("POST", `/internal/jobs/${job}/admit`)).body, { refused: null });
