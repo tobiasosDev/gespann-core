@@ -23,7 +23,7 @@ const SECRET: &str = "a-session-secret-of-at-least-32-characters";
 fn ctx(sb: Arc<Fake>, ui: &str, max_parallel: Option<u32>) -> Arc<Ctx> {
     let cfg = Config { session_secret: SECRET.into(), max_parallel, ..Default::default() };
     let pool = Pool::single(sb, worker::Parallel { jobs: 0, why: "test".into() });
-    Arc::new(Ctx { db: Db::memory().unwrap(), pool, ui: Ui::new(ui, SECRET), cfg, locks: Locks::default() })
+    Arc::new(Ctx { db: Db::memory().unwrap(), pool, ui: Ui::new(ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() })
 }
 
 fn user(db: &Db) -> (i64, i64) {
@@ -430,7 +430,8 @@ async fn a_due_sign_in_is_refreshed_ahead_so_no_branch_step_holds_the_refresh_wh
     assert_eq!(open(SECRET, &c.db.codex_auth(u).unwrap().unwrap()).unwrap(), refreshed);
     assert_eq!(sb.removed.lock().unwrap().clone(), vec![format!("gespann-refresh-{u}-x1")], "refreshed in a sandbox of its own, then deleted");
 
-    // When that refresh fails, the step still runs, as before, on the sign-in it has.
+    // When that refresh fails, the step still runs, as before, on the sign-in it has, and later steps on
+    // the same sign-in back off instead of creating another refresh sandbox every time.
     c.db.set_codex(u, &[("codex_auth", text(seal(SECRET, &due)))]).unwrap();
     sb.exec_writes.lock().unwrap().clear();
     with_codex(&c, &Journal::new(c.db.clone(), 10), "a1.tester", u, sb.as_ref(), "box", || async {
@@ -439,6 +440,27 @@ async fn a_due_sign_in_is_refreshed_ahead_so_no_branch_step_holds_the_refresh_wh
     })
     .await
     .unwrap();
+    assert_eq!(sb.removed.lock().unwrap().len(), 2, "one failed refresh sandbox");
+
+    with_codex(&c, &Journal::new(c.db.clone(), 11), "a1.tester", u, sb.as_ref(), "box", || async {
+        assert_eq!(sb.file(file).as_deref(), Some(due.as_str()));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(sb.removed.lock().unwrap().len(), 2, "backed off: no second refresh sandbox for the same sign-in");
+
+    // A different sign-in (new last_refresh) is tried again, and fork runs never skip their required refresh.
+    let other_due = codex_auth(now - chrono::Duration::hours(191), now + chrono::Duration::days(3), "r0b");
+    c.db.set_codex(u, &[("codex_auth", text(seal(SECRET, &other_due)))]).unwrap();
+    sb.exec_writes.lock().unwrap().insert("codex exec --json --skip-git-repo-check".into(), (file.into(), refreshed.clone()));
+    with_codex(&c, &Journal::new(c.db.clone(), 12), "a1.tester", u, sb.as_ref(), "box", || async {
+        assert_eq!(sb.file(file).as_deref(), Some(refreshed.as_str()));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(sb.removed.lock().unwrap().len(), 3, "a different due sign-in refreshes again");
 }
 
 #[tokio::test]
@@ -721,7 +743,7 @@ async fn with_codex_on_the_own_endpoint_needs_no_sign_in_and_keeps_the_key_off_c
     let api = CodexApi { base_url: "http://llm.local/v1".into(), key: Some("sk-local-1".into()), model: None };
     let cfg = Config { session_secret: SECRET.into(), codex_api: Some(api), ..Default::default() };
     let pool = Pool::single(sb.clone(), worker::Parallel { jobs: 0, why: "test".into() });
-    let c = Arc::new(Ctx { db: Db::memory().unwrap(), pool, ui: Ui::new("http://127.0.0.1:1", SECRET), cfg, locks: Locks::default() });
+    let c = Arc::new(Ctx { db: Db::memory().unwrap(), pool, ui: Ui::new("http://127.0.0.1:1", SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     let (u, _) = user(&c.db);
     let env = "/home/user/gespann/env.sh";
     sb.set_file(env, "export FROM_PROVIDER=1\n");

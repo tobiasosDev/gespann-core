@@ -25,6 +25,7 @@ pub struct Ctx {
     pub ui: ui::Ui,
     pub cfg: config::Config,
     pub locks: Locks,
+    pub refresh_backoff: codex::RefreshBackoff,
 }
 
 impl Ctx {

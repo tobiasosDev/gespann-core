@@ -12,6 +12,7 @@
 //! user while Codex runs (its process environment), which is why a PR from a fork is tested only when
 //! its author has access to the repository or a maintainer approved its head (docs/access.md).
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -413,13 +414,39 @@ pub async fn sweep_doomed(ctx: &Ctx) {
     }
 }
 
+/// How long `refresh_ahead` backs off for an owner after a failed attempt on the same sign-in, so
+/// repeated Codex steps do not keep spawning throwaway refresh sandboxes when Codex does not refresh.
+pub const REFRESH_AHEAD_COOLDOWN_MS: i64 = 60 * 60_000;
+
+/// Remembers a failed `refresh_ahead` per owner and sign-in `last_refresh` timestamp.
+#[derive(Default)]
+pub struct RefreshBackoff {
+    /// owner_id -> (refreshed_at_ms, retry_after_ms)
+    map: Mutex<HashMap<i64, (i64, i64)>>,
+}
+
+impl RefreshBackoff {
+    pub fn active(&self, owner_id: i64, auth_refreshed_at: i64, now_ms: i64) -> bool {
+        let map = self.map.lock().expect("refresh backoff");
+        map.get(&owner_id).is_some_and(|&(at, until)| at == auth_refreshed_at && now_ms < until)
+    }
+
+    pub fn record(&self, owner_id: i64, auth_refreshed_at: i64, now_ms: i64) {
+        self.map.lock().expect("refresh backoff").insert(owner_id, (auth_refreshed_at, now_ms + REFRESH_AHEAD_COOLDOWN_MS));
+    }
+
+    pub fn clear(&self, owner_id: i64) {
+        self.map.lock().expect("refresh backoff").remove(&owner_id);
+    }
+}
+
 /// Before a fork run's Codex step of up to `step_ms`: refreshes the owner's sign-in unless it is
 /// `fork_ready`, in a fresh sandbox that never sees PR code (like the sign-in sandbox). There Codex runs
 /// one tiny prompt on a full copy marked as due, its refreshed sign-in is kept, and the sandbox is
 /// deleted; it is listed until the delete worked (`sweep_doomed`). An error means the fork run must not
 /// start Codex.
 pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, step_ms: i64) -> Result<()> {
-    refresh_in_own_sandbox(ctx, owner_id, sb, |auth| fork_ready(auth, now_ms(), step_ms), &format!("its access token does not last this step ({} hours with margin), or its expiry cannot be read", (step_ms + FORK_MARGIN_MS) / 3_600_000))
+    refresh_in_own_sandbox(ctx, owner_id, sb, |auth| fork_ready(auth, now_ms(), step_ms), &format!("its access token does not last this step ({} hours with margin), or its expiry cannot be read", (step_ms + FORK_MARGIN_MS) / 3_600_000), false)
         .await
         .map_err(|e: anyhow::Error| anyhow!("the Codex sign-in is due for a refresh, which gespann does outside a fork PR's sandbox, and that failed: {e:#}. Run the test again, or sign in to Codex again in Settings."))
 }
@@ -428,21 +455,27 @@ pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, s
 /// a fork run does (`refresh_before_fork`), in a sandbox of its own, in about a minute. Otherwise the first
 /// Codex step of the owner held the refresh for as long as it ran, often without Codex refreshing (it does
 /// at 8 days, gespann counts a sign-in due 3 hours before), and every other run of the owner waited for
-/// that step to end: a tester waited 8 minutes for another run's repair. An error leaves the old way.
+/// that step to end: a tester waited 8 minutes for another run's repair. An error leaves the old way and
+/// backs off for an hour on the same sign-in so later steps do not keep spawning refresh sandboxes.
 pub async fn refresh_ahead(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes) -> Result<()> {
-    refresh_in_own_sandbox(ctx, owner_id, sb, |auth| !refresh_due(auth, now_ms()), "it is still due after the refresh").await
+    refresh_in_own_sandbox(ctx, owner_id, sb, |auth| !refresh_due(auth, now_ms()), "it is still due after the refresh", true).await
 }
 
 /// Refreshes the owner's sign-in unless it is `fresh`, in a fresh sandbox that never sees PR code (like the
 /// sign-in sandbox): Codex runs one tiny prompt on a full copy marked as due, its refreshed sign-in is kept,
 /// and the sandbox is deleted; it is listed until the delete worked (`sweep_doomed`). `stale` says why a
 /// stored refresh is still not `fresh`.
-async fn refresh_in_own_sandbox(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, fresh: impl Fn(&str) -> bool, stale: &str) -> Result<()> {
+async fn refresh_in_own_sandbox(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, fresh: impl Fn(&str) -> bool, stale: &str, backoff: bool) -> Result<()> {
     let current = || -> Result<String> {
         let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;
         open(&ctx.cfg.session_secret, &sealed)
     };
-    if fresh(&current()?) {
+    let initial = current()?;
+    if fresh(&initial) {
+        ctx.refresh_backoff.clear(owner_id);
+        return Ok(());
+    }
+    if backoff && ctx.refresh_backoff.active(owner_id, refreshed_at(&initial), now_ms()) {
         return Ok(());
     }
     // The provider as the sweep finds it again: a sandbox it cannot attribute is not made.
@@ -451,6 +484,11 @@ async fn refresh_in_own_sandbox(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, fr
     let _guard = ctx.locks.lock("codex-refresh", owner_id).await;
     let before = current()?;
     if fresh(&before) {
+        ctx.refresh_backoff.clear(owner_id);
+        return Ok(());
+    }
+    let before_at = refreshed_at(&before);
+    if backoff && ctx.refresh_backoff.active(owner_id, before_at, now_ms()) {
         return Ok(());
     }
     let id = sb.create(CreateOpts { name: format!("gespann-refresh-{owner_id}"), purpose: Purpose::Login, labels: vec![("gespann_login".into(), owner_id.to_string())], ttl_seconds: Some(900) }).await?;
@@ -463,7 +501,7 @@ async fn refresh_in_own_sandbox(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, fr
         sb.write_file(&id, &file, backdated(&before)?.as_bytes()).await?;
         let r = sb.exec(&id, "codex exec --json --skip-git-repo-check -c model_reasoning_effort=low 'Reply with OK.' < /dev/null > /dev/null 2>&1", 300).await?;
         let after = sb.read_file(&id, &file).await?.unwrap_or_default();
-        if refreshed_at(&after) <= refreshed_at(&before) {
+        if refreshed_at(&after) <= before_at {
             bail!("Codex did not refresh it (exit {})", r.exit_code.map_or_else(|| "none".into(), |c| c.to_string()));
         }
         // Another job may have stored a newer one meanwhile; then that one is fresh.
@@ -487,6 +525,11 @@ async fn refresh_in_own_sandbox(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, fr
             let _ = ctx.db.undoom_sandbox(&provider, &id);
         }
         Err(e) => crate::log("warn", &format!("could not delete the refresh sandbox {id} yet; it is tried again: {e:#}")),
+    }
+    if refreshed.is_ok() {
+        ctx.refresh_backoff.clear(owner_id);
+    } else if backoff {
+        ctx.refresh_backoff.record(owner_id, before_at, now_ms());
     }
     refreshed
 }
