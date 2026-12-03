@@ -4,6 +4,7 @@ From that run, click Pull request and confirm gespann/verify shows success on th
 While signed in as acceptance-tester, reproduce the behavior described by the PR diff on the affected Projects (/projects), Setup (/projects/1/setup), Runs (/projects/1/runs), or Settings (/settings) page.
 For media retention, use local PRs #54 and #55 to exercise aged closure with unpublished media and closure from a replacement repository.
 If Setup or building blocks changed, follow the Building blocks and Prepare checks in NOTES.md.
+Use /fixture/restart in the external worker profile to fail PR #51's repair restore or fail one PR #42 job completion write and exercise recovery.
 If instance administration changed, open /setup, sign in with `gespann-fixture-admin`, check the change with the connected gespann-fixture GitHub App, then click Open gespann and confirm Projects opens.
 Check the closest related flow. Confirm Codex is connected in /settings, or open /projects/new, filter for extra-demo, add it, and wait for Setup to show Recipe ready. In the Rust profile its clean Git checkout uses the fixture HTTPS endpoint and a repository-scoped read token. The offline probe checks anonymous, wrong-repository, and revoked requests, as well as a public checkout.
 Use /fixture/github/lifecycle to revoke a linked GitHub token, remove a member's repository access, or remove a repository from its installation.

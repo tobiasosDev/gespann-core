@@ -280,6 +280,10 @@ In the **Default fixture**, test demo PR #51 from **Runs**. The first attempt pa
 
 Open the completed run and inspect **Log** for `the second test runs the 1 blocked check again; the first test's other 2 stand`. The final outcome is **FAIL**. In **Checks**, open the overview and checkout screenshots carried from the first attempt and the release-record screenshot from the retest. Use **Pull request** to inspect the published verdict and proof on the local PR #51. On revisions without blocked-only retests, the copy omits this PR.
 
+In the external worker profile with fixture Codex, select **Fail the next PR #51 repair restore** at `/fixture/restart`. The data repair still succeeds, but the next merged checkout fails once. Check the restore error, the first verdict and its proof, and the absence of a second tester attempt.
+
+For database recovery in the external worker profile, use an idle copy. Select **Fail the next PR #42 job completion write**, then test demo PR #42. The fixture selects one demo job and rejects its completion transaction. It removes the SQLite triggers when the worker logs the failure, retrying cleanup if SQLite is busy. Restarting the fixture supervisor clears an armed fault before the worker starts. The restart page shows **failed once; writes restored**. Give the same orchestrator time to pick up the expired job lease and check that the next run can start without restarting it.
+
 ## Deferred base validation of a setup repair
 
 In the **Default fixture**, open `/fixture/restart` and test demo PR #52 from **Runs**. Its release-summary check blocks until the repair adds **Load the demo release summary when present** to the candidate recipe. The PR retest passes and publishes its verdict to the local pull request with a screenshot of the summary.
