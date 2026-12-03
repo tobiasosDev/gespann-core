@@ -237,8 +237,8 @@ const paras = (s: string) =>
 export function releasePage(c: ReleaseContent, period: string, fileUrl: (file: string) => string, markdownUrl: string, fonts: PageFonts = {}): string {
   const features = c.features
     .map(
-      (f) => `<section><h2>${esc(f.title)}</h2>${paras(f.text)}${f.video ? `<div class="mat"><video src="${esc(fileUrl(f.video))}" controls playsinline preload="metadata"></video></div>` : ""}${
-        f.shots.length ? `<div class="shots">${f.shots.map((s) => `<figure><a class="mat" href="${esc(fileUrl(s.file))}"><img src="${esc(fileUrl(s.file))}" alt="${esc(s.caption || f.title)}" loading="lazy"></a>${s.caption ? `<figcaption>${esc(s.caption)}</figcaption>` : ""}</figure>`).join("")}</div>` : ""
+      (f) => `<section><h2>${esc(f.title)}</h2>${paras(f.text)}${f.video ? `<div class="mat" data-media-frame="mat"><video src="${esc(fileUrl(f.video))}" controls playsinline preload="metadata"></video></div>` : ""}${
+        f.shots.length ? `<div class="shots">${f.shots.map((s) => `<figure><a class="mat" data-media-frame="mat" href="${esc(fileUrl(s.file))}"><img src="${esc(fileUrl(s.file))}" alt="${esc(s.caption || f.title)}" loading="lazy"></a>${s.caption ? `<figcaption>${esc(s.caption)}</figcaption>` : ""}</figure>`).join("")}</div>` : ""
       }</section>`,
     )
     .join("");
@@ -252,8 +252,7 @@ h2{font-size:1.375rem;line-height:1.3;font-weight:600;margin:0 0 8px}
 section{border-top:1px solid var(--border);padding:32px 0}
 .intro{margin-top:16px}
 .mat{display:block;padding:4px;border:1px solid var(--border);border-radius:8px;background:var(--mat)}
-video,img{display:block;width:100%;border-radius:4px}
-video{background:var(--stage)}
+video,img{display:block;width:100%;border-radius:4px;background:transparent}
 section>.mat{margin:16px 0}
 .shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px;margin-top:16px}
 figure{margin:0}figcaption{color:var(--muted-foreground);font-size:.875rem;margin-top:6px}

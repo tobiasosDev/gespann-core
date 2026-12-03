@@ -2,7 +2,7 @@ import { ExternalLink, Maximize2 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useState } from "react";
 import { aspect, cutsOf, type Size } from "../sizes.ts";
 import { type Shot, type ShotResult, ShotViewer } from "./Shots.tsx";
-import { cn } from "./ui.tsx";
+import { cn, MediaFrame, MediaImage } from "./ui.tsx";
 
 /**
  * One size in a row of sizes. From a small tablet up, every size of a row has the same height and each is as wide as
@@ -73,7 +73,7 @@ export function ProofShots({ shots, files, src, label }: { shots: ProofShot[]; f
                         <span className="block truncate font-mono">{`${c.size.width}x${c.size.height}`}</span>
                       </figcaption>
                       <Zoom label={`View full screen: ${c.size.name}, ${shot.caption}`} onClick={() => setOpen(first + i)}>
-                        <img src={src(c.file)} alt={`${c.size.name}: ${shot.caption}`} loading="lazy" className="block h-auto w-full" />
+                        <MediaImage src={src(c.file)} alt={`${c.size.name}: ${shot.caption}`} loading="lazy" className="h-auto w-full" />
                       </Zoom>
                     </figure>
                   ))}
@@ -86,7 +86,7 @@ export function ProofShots({ shots, files, src, label }: { shots: ProofShot[]; f
             <div key={shot.file}>
               {heading}
               <Zoom label={`View full screen: ${shot.caption}`} onClick={() => setOpen(at)}>
-                <img src={src(shot.file)} alt={shot.caption} loading="lazy" className="block h-auto w-full" />
+                <MediaImage src={src(shot.file)} alt={shot.caption} loading="lazy" className="h-auto w-full" />
               </Zoom>
             </div>
           );
@@ -99,17 +99,12 @@ export function ProofShots({ shots, files, src, label }: { shots: ProofShot[]; f
 
 function Zoom({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={label}
-      className="group relative block w-full cursor-zoom-in overflow-hidden rounded-md border border-border bg-mat p-1 transition-colors hover:border-info/60"
-    >
+    <MediaFrame as="button" type="button" onClick={onClick} aria-label={label} className="group relative w-full cursor-zoom-in transition-colors hover:border-info/60">
       {children}
       <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-stage-foreground/15 bg-stage/60 text-stage-foreground backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
         <Maximize2 className="size-4" />
       </span>
-    </button>
+    </MediaFrame>
   );
 }
 
@@ -129,11 +124,12 @@ export function ProofStrip({ items, selected, onSelect }: { items: { key: string
         const on = it.key === selected;
         return (
           <button key={it.key} type="button" aria-pressed={on} onClick={() => onSelect(it.key)} className="group w-36 shrink-0 cursor-pointer text-left">
-            <img
+            <MediaImage
               src={it.thumb}
               alt=""
               loading="lazy"
-              className={cn("block aspect-video w-full rounded-md border bg-mat p-0.5 object-cover object-left-top", on ? "border-info ring-2 ring-info ring-offset-1 ring-offset-card" : "border-border group-hover:border-muted-foreground")}
+              className="aspect-video w-full object-cover object-left-top"
+              frameClassName={cn("p-0.5", on ? "border-info ring-2 ring-info ring-offset-1 ring-offset-card" : "group-hover:border-muted-foreground")}
             />
             <span className={cn("mt-1.5 flex items-center gap-1.5 text-small", on ? "font-medium text-foreground" : "text-muted-foreground")}>
               {it.icon}

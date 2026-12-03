@@ -4,7 +4,7 @@ import { api, type Me, type ProjectRow } from "../api.ts";
 import { usePath } from "../live.ts";
 import { landing, Link, Lockup, Logo } from "../nav.tsx";
 import { ThemeCycle, ThemeSwitch } from "./ThemeSwitch.tsx";
-import { cn } from "./ui.tsx";
+import { Artwork, cn } from "./ui.tsx";
 
 function logout(): void {
   void api("/logout", {}).then(() => {
@@ -188,7 +188,7 @@ export function Sidebar({ me, section, projects }: { me: Me; section: Section; p
         </div>
         {me.user && (
           <div className="flex items-center gap-2.5 px-2 pt-2">
-            {me.user.avatar ? <img src={me.user.avatar} alt="" className="size-5 rounded-full" /> : <span className="size-5 rounded-full bg-muted" />}
+            {me.user.avatar ? <Artwork src={me.user.avatar} alt="" className="size-5 rounded-full" /> : <span className="size-5 rounded-full bg-muted" />}
             <span className="min-w-0 flex-1 truncate font-mono text-small text-muted-foreground">{me.user.login}</span>
             {/* Lite has one local user and no sign-in, so there is nothing to sign out of. */}
             {!me.lite && <button

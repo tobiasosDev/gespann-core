@@ -2,7 +2,7 @@ import { ArrowDown, ArrowUp, Copy, ExternalLink, Loader2, Sparkles, Trash2, X } 
 import { useState } from "react";
 import { ago, api, canRun, type ProjectRole, type ReleaseContent, type ReleaseDetail, type ReleaseRow } from "../api.ts";
 import { PageState } from "../components/states.tsx";
-import { Badge, Button, Card, CardHeader, Empty, Input, Textarea } from "../components/ui.tsx";
+import { Badge, Button, Card, CardHeader, Empty, Input, MediaImage, MediaVideo, Textarea } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { Link } from "../nav.tsx";
 
@@ -263,7 +263,7 @@ export function Release({ id }: { id: number }) {
             <Textarea aria-label="Feature text" className="min-h-24 font-sans" value={f.text} maxLength={4000} disabled={locked} onChange={(e) => changeFeature(i, { text: e.target.value })} />
             {f.video && (
               <div className="relative">
-                <video className="w-full rounded-md border border-border bg-stage" src={media(f.video)} controls playsInline preload="metadata" />
+                <MediaVideo className="w-full" src={media(f.video)} controls playsInline preload="metadata" />
                 <RemoveButton disabled={locked} label="Remove the video" onClick={() => changeFeature(i, { video: null })} />
               </div>
             )}
@@ -271,7 +271,7 @@ export function Release({ id }: { id: number }) {
               <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
                 {f.shots.map((s) => (
                   <figure key={s.file} className="relative">
-                    <img className="w-full rounded-md border border-border bg-mat p-1" src={media(s.file)} alt={s.caption || f.title} loading="lazy" />
+                    <MediaImage className="w-full" src={media(s.file)} alt={s.caption || f.title} loading="lazy" />
                     <RemoveButton disabled={locked} label="Remove the screenshot" onClick={() => changeFeature(i, { shots: f.shots.filter((x) => x.file !== s.file) })} />
                     {s.caption && <figcaption className="mt-1 text-small text-muted-foreground">{s.caption}</figcaption>}
                   </figure>

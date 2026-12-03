@@ -18,7 +18,7 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export type Rule = "colour" | "font-size" | "arbitrary" | "control";
+export type Rule = "colour" | "font-size" | "arbitrary" | "control" | "media";
 
 const PALETTE = "slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|black|white";
 const UTIL = "bg|text|border|border-[trblxy]|from|via|to|fill|stroke|ring|ring-offset|outline|divide|shadow|decoration|accent|caret|placeholder";
@@ -51,6 +51,10 @@ export const RULES: Record<Rule, { patterns: RegExp[]; fix: string }> = {
   control: {
     patterns: [/<(?:button|input|select|textarea|dialog)\b/g, /\brole=["'](?:tab|tablist|radio|radiogroup|switch|checkbox|dialog)["']/g],
     fix: "use Button, Input, Select, Textarea, Switch, Checkbox, Segmented, Chip, RadioList, Tabs or Dialog from components/ui.tsx",
+  },
+  media: {
+    patterns: [/<(?:img|video)\b/g],
+    fix: "show customer media with MediaImage or MediaVideo (in a MediaFrame when the frame is a button or link), so it sits on the neutral mat; gespann's own art and avatars use Artwork",
   },
 };
 
@@ -162,7 +166,7 @@ export function serialise(allow: Allow): string {
 
 /** Allowed violations per rule, for the summary and the never-rises check. */
 export function totals(allow: Allow): Record<Rule, number> {
-  const t = { colour: 0, "font-size": 0, arbitrary: 0, control: 0 };
+  const t = { colour: 0, "font-size": 0, arbitrary: 0, control: 0, media: 0 };
   for (const entries of Object.values(allow)) for (const [rule] of entries) t[rule]++;
   return t;
 }

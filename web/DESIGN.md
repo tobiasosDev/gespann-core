@@ -8,7 +8,9 @@ The app wears the look of gespann.app, so the landing page and the product read 
 
 The theme follows the system. The switch at the foot of the sidebar (a single button in the rail) picks light or dark and is remembered in this browser (`localStorage` key `gespann-theme`, `web/src/theme.ts`). `web/public/theme.js` runs in the `<head>` before the first paint and sets the `dark` class, so a reload never flashes the other theme; it is a file, not inline, because the CSP allows no inline script. Changing the theme has no transition, so it also respects reduced motion.
 
-Customer screenshots and videos never sit straight on the tinted paper or night: they sit on a neutral `mat` (white by day, neutral grey by night) inside a `border-border` frame, and full-screen media play on the dark `stage`. The screenshot viewer carries the `dark` class, so its status icons and text use the night values in both themes.
+Customer media never sit straight on the tinted paper or night: every screenshot, recording, GIF, size cut, "all sizes" view, thumbnail and setup screenshot sits on a neutral `mat` (white by day, neutral grey by night) inside a `border-border` frame, and so does the gap before it loads, its letterbox bars and a broken file. One frame does this for all of them: `MediaImage`, `MediaVideo` and `MediaFrame` (`components/ui/media.tsx`); a new kind of media uses them and cannot land on the wrong ground. The public release notes page (`src/server/releases.ts`) uses the same mat. `test/browser/media.spec.mjs` walks every image and video of a completed run and of the notes page in both themes and checks the ground against the two mat values.
+
+The full-screen screenshot viewer is the one exception, on purpose: it is the dark `stage` in both themes, because a screenshot at full size reads best on dark and the dark surround does not compete with the customer's colours. It carries the `dark` class, so its status icons and text use the night values in both themes, and its frames say `surface="stage"`.
 
 ## Tokens
 
@@ -20,7 +22,7 @@ All in `web/src/index.css`. Use them by name; never write a colour or a font siz
 | Text | `foreground`, `muted-foreground` (secondary text), `primary` / `primary-foreground` (main button, the open page in the sidebar) |
 | Lines | `border`, `input` (field border, 3:1 against `card`) |
 | Status | `ok`, `bad`, `warn`, `info`, each with a `-soft` fill (`bg-bad-soft text-bad`): the status colour reads at 4.5:1 or more on its soft fill, on `background` and on `card`, in both themes. Opacity tints (`border-bad/30`) are for lines only. |
-| Media | `mat` (the frame around a customer screenshot or video), `stage` / `stage-foreground` (the full-screen viewer, controls over media), `scrim` (behind a dialog or the mobile drawer, with opacity: `bg-scrim/50`) |
+| Media | `mat` (the frame around customer media, through `MediaFrame`), `stage` / `stage-foreground` (the full-screen viewer, controls over media), `scrim` (behind a dialog or the mobile drawer, with opacity: `bg-scrim/50`) |
 | Art | `art`, `art-ink`: the two colours of the dithered sign-in art and its credit line, the same in both themes. In dark the art itself swaps to `chariot-race-night.png` (paper turned night ink), so it is not the brightest thing on a dark screen. |
 | Type | `text-display` (gespann's page titles, with `font-display`), `text-title` (titles of a user's thing, dialog titles, parts of a page), `text-body` (almost everything), `text-small` (secondary text, column headers, code), `text-label` (badges, chart ticks) |
 | Fonts | `font-sans` (Archivo), `font-display` (Geist Pixel: page titles and verdict words only), `font-mono` (Fragment Mono: only what users copy, such as branches, ids, commands) |
@@ -89,6 +91,10 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `ErrorState` | Loading failed, said by its HTTP `status`: offline and server errors get Try again (amber, never red), a 401 "You are signed out" with Sign in again, a 404 or 403 the way back you pass in `back`. `what` names the thing with its article ("the run", "your settings"); `page` makes it the page's `h1`. |
 | `Loading` | Placeholder lines, invisible for the first 300 ms. Replaces "Loading…". `page` is the shape of a whole page. |
 | `Mono`, `Log` | Something to copy inline; raw output in a scrolling block. |
+| `MediaImage`, `MediaVideo` | Every customer screenshot, GIF and recording. Alone each brings its mat frame; inside a `MediaFrame` it uses that one. `className` sizes the media, `frameClassName` the frame it brings. |
+| `MediaFrame` | The mat frame itself, when the frame is the control: `as="button"` (opens the viewer), `as="a"`. `surface="stage"` only inside the full-screen viewer. |
+| `VideoLength` | Reads a recording's length without showing it (a tab label). |
+| `Artwork` | gespann's own pictures and people's avatars: no mat, because they are not customer media. |
 
 ## Outcome vocabulary
 
@@ -113,7 +119,7 @@ Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Cap
 ## Rules
 
 1. Colours, font sizes and radii come from tokens. No hex, `rgb()`, Tailwind palette colours (`bg-red-500`, `text-white`, `bg-black/50`) or `text-sm`/`text-xl`/`text-[…]` outside `index.css`. Media overlays use `stage`, `stage-foreground` and `scrim`.
-2. Pages build no controls of their own: no raw `<button>`, `<input>`, `<select>`, `<textarea>`, `<dialog>` or `role="tab|radio|switch"`. If a primitive is missing, add it to `components/ui/` with a gallery entry, then use it.
+2. Pages build no controls of their own: no raw `<button>`, `<input>`, `<select>`, `<textarea>`, `<dialog>` or `role="tab|radio|switch"`, and no raw `<img>` or `<video>` (customer media go through `MediaImage` / `MediaVideo`, our own pictures through `Artwork`). If a primitive is missing, add it to `components/ui/` with a gallery entry, then use it.
 3. Arbitrary values and properties (`w-[…]`, `pl-[…]`, `bg-foreground/[0.04]`, `[overflow-wrap:anywhere]`) belong in primitives, not in pages. Grid templates (`grid-cols-[…]`) and container-query breakpoints (`@min-[40rem]:`) are layout and fine in pages.
 4. Every page and block that loads has all three states: `Loading`, `ErrorState` (with Try again), and an `EmptyState` that says what to do. A page or block that reads one `useResource` path gets the first two from `PageState` (`components/states.tsx`) in one line; `NotFound` is the page for an address that shows nothing.
 5. Every primitive works from 320 px to wide screens, by keyboard, with the visible focus ring (`index.css`), and with reduced motion. On phones everything a thumb taps is at least 44 × 44 px: fields and `md` buttons grow, smaller controls carry the invisible hit area `ui-hit` (`ui.css`).

@@ -8,7 +8,7 @@ import { type ProofShot, ProofShots, ProofStrip, sizeCell, thumbOf } from "../co
 import { navigate, useResource, useTick } from "../live.ts";
 import { cutsOf, sizeOfFile } from "../sizes.ts";
 import { PageState } from "../components/states.tsx";
-import { Badge, Button, Card, CardHeader, Empty, LinkButton, Log, Mono } from "../components/ui.tsx";
+import { Badge, Button, Card, CardHeader, Empty, LinkButton, Log, MediaImage, MediaVideo, Mono, VideoLength } from "../components/ui.tsx";
 import { cn } from "../cn.ts";
 import { Link, RunStatus } from "../nav.tsx";
 
@@ -268,7 +268,7 @@ export function Run({ id }: { id: number }) {
   const pane = tab ?? (strip.length || !hasVideo ? "shots" : "video");
 
   const playVideo = (file: string, className: string, poster = images[0] ? src(images[0]) : undefined) => (
-    <video
+    <MediaVideo
       key={file}
       onLoadedMetadata={(e) => {
         const d = e.currentTarget.duration;
@@ -301,7 +301,7 @@ export function Run({ id }: { id: number }) {
                 <span>{stateLabel(st)}</span>
                 {lengths[file] ? <span className="ml-auto font-mono text-small font-normal text-muted-foreground">{minutes(lengths[file])}</span> : null}
               </figcaption>
-              {playVideo(file, "aspect-video max-h-[60vh] w-full rounded-md border border-border bg-stage object-contain", still ? src(still) : undefined)}
+              {playVideo(file, "aspect-video max-h-[60vh] w-full object-contain", still ? src(still) : undefined)}
             </figure>
           );
         })}
@@ -321,7 +321,7 @@ export function Run({ id }: { id: number }) {
                   {lengths[c.file] ? `, ${minutes(lengths[c.file] ?? 0)}` : ""}
                 </span>
               </figcaption>
-              {playVideo(c.file, "block h-auto max-h-[70vh] w-full rounded-md border border-border bg-stage object-contain", still ? src(still.file) : undefined)}
+              {playVideo(c.file, "h-auto max-h-[70vh] w-full object-contain", still ? src(still.file) : undefined)}
             </figure>
           );
         })}
@@ -331,7 +331,7 @@ export function Run({ id }: { id: number }) {
         {/* Asks the browser to buffer the whole recording up front (7 minutes are about 1.5 MB): with only the
             metadata it fetches each spot on a seek. Smooth scrubbing also needs the keyframe every 5 s that
             videos_script (orchestrator/src/sandbox/scripts.rs) gives the recording. */}
-        {playVideo(video, "max-h-[70vh] w-full rounded-md border border-border bg-stage object-contain")}
+        {playVideo(video, "max-h-[70vh] w-full object-contain")}
       </div>
     ) : null;
 
@@ -396,8 +396,8 @@ export function Run({ id }: { id: number }) {
               <span className="font-medium text-foreground">Target</span> {x.why}
             </p>
             {has(x.image) ? (
-              <a href={src(x.image)} target="_blank" rel="noreferrer">
-                <img src={src(x.image)} alt={`Target: ${x.why}`} className="block max-h-[50vh] max-w-full rounded-md border border-border bg-mat p-1" />
+              <a href={src(x.image)} target="_blank" rel="noreferrer" className="block w-fit max-w-full">
+                <MediaImage src={src(x.image)} alt={`Target: ${x.why}`} className="max-h-[50vh] max-w-full" />
               </a>
             ) : (
               <p className="text-body text-muted-foreground">An image of a private issue, shown only to the tester.</p>
@@ -644,15 +644,7 @@ export function Run({ id }: { id: number }) {
           {hasVideo && (
             <Tab on={pane === "video"} onClick={() => setTab("video")}>
               {lengthFile && !lengths[lengthFile] && pane !== "video" && (
-                <video
-                  hidden
-                  preload="metadata"
-                  src={src(lengthFile)}
-                  onLoadedMetadata={(e) => {
-                    const d = e.currentTarget.duration;
-                    if (Number.isFinite(d)) setLengths((l) => ({ ...l, [lengthFile]: d }));
-                  }}
-                />
+                <VideoLength src={src(lengthFile)} onLength={(d) => setLengths((l) => ({ ...l, [lengthFile]: d }))} />
               )}
               <Play className="size-4" aria-hidden /> Recording
               {videoLength ? <span className="font-mono text-small text-muted-foreground">{minutes(videoLength)}</span> : null}

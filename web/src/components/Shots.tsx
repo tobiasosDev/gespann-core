@@ -1,7 +1,7 @@
 import { Check, ChevronLeft, ChevronRight, ExternalLink, Maximize2, Minus, Scan, X } from "lucide-react";
 import { type ReactNode, useCallback, useRef, useState } from "react";
 import { aspect, type Size } from "../sizes.ts";
-import { cn } from "./ui.tsx";
+import { cn, MediaFrame, MediaImage } from "./ui.tsx";
 
 export type ShotResult = "pass" | "fail" | "blocked" | "not_applicable";
 
@@ -36,17 +36,18 @@ export function ShotList({ shots, className }: { shots: Shot[]; className?: stri
       <div className={cn("grid grid-cols-1 gap-6", className)}>
         {shots.map((s, i) => (
           <figure key={s.src} className="min-w-0">
-            <button
+            <MediaFrame
+              as="button"
               type="button"
               onClick={() => setOpen(i)}
               aria-label={`View full screen: ${s.caption}`}
-              className="group relative block w-full cursor-zoom-in overflow-hidden rounded-md border border-border bg-mat p-1 transition-colors hover:border-info/60"
+              className="group relative w-full cursor-zoom-in transition-colors hover:border-info/60"
             >
-              <img src={s.src} alt={s.caption} loading="lazy" className="block h-auto w-full" />
+              <MediaImage src={s.src} alt={s.caption} loading="lazy" className="h-auto w-full" />
               <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-stage-foreground/15 bg-stage/60 text-stage-foreground backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
                 <Maximize2 className="size-4" />
               </span>
-            </button>
+            </MediaFrame>
             <figcaption className="mt-2 flex gap-2 text-body leading-snug">
               <ResultIcon result={s.result} />
               <span className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">{s.caption}</span>
@@ -94,17 +95,18 @@ export function SizeShots({ rows, className }: { rows: SizeRow[]; className?: st
                   <figcaption className="mb-1 truncate text-small text-muted-foreground">
                     {c.size.name} <span className="font-mono">{`${c.size.width}x${c.size.height}`}</span>
                   </figcaption>
-                  <button
+                  <MediaFrame
+                    as="button"
                     type="button"
                     onClick={() => setOpen((first[ri] ?? 0) + ci)}
                     aria-label={`View full screen: ${c.size.name}, ${r.caption}`}
-                    className="group relative block w-full cursor-zoom-in overflow-hidden rounded-md border border-border bg-mat p-1 transition-colors hover:border-info/60"
+                    className="group relative w-full cursor-zoom-in transition-colors hover:border-info/60"
                   >
-                    <img src={c.src} alt={`${c.size.name}: ${r.caption}`} loading="lazy" className="block h-auto w-full" />
+                    <MediaImage src={c.src} alt={`${c.size.name}: ${r.caption}`} loading="lazy" className="h-auto w-full" />
                     <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-stage-foreground/15 bg-stage/60 text-stage-foreground backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
                       <Maximize2 className="size-4" />
                     </span>
-                  </button>
+                  </MediaFrame>
                 </figure>
               ))}
             </div>
@@ -204,13 +206,14 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
           if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(e.clientY - s.y) * 1.5) go(dx < 0 ? 1 : -1);
         }}
       >
-        <div
+        <MediaFrame
+          surface="stage"
           className={cn("flex min-h-full min-w-full", actual ? "w-max items-start justify-start p-4" : "absolute inset-0 items-center justify-center px-2 pb-2 sm:px-16")}
           onClick={(e) => {
             if (e.target === e.currentTarget) ref.current?.close();
           }}
         >
-          <img
+          <MediaImage
             key={shot.src}
             src={shot.src}
             alt={shot.caption}
@@ -221,7 +224,7 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
             )}
             draggable={false}
           />
-        </div>
+        </MediaFrame>
         {many && (
           <>
             <ViewerButton label="Previous screenshot" onClick={() => go(-1)} className="absolute top-1/2 left-3 hidden -translate-y-1/2 border border-stage-foreground/10 bg-stage/50 sm:inline-flex">
@@ -242,7 +245,9 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
         {many && (
           <div className="mx-auto mt-2 flex max-w-3xl gap-2 overflow-x-auto p-1">
             {shots.map((s, i) => (
-              <button
+              <MediaFrame
+                as="button"
+                surface="stage"
                 key={s.src}
                 ref={i === index ? current : undefined}
                 type="button"
@@ -254,9 +259,9 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
                 aria-current={i === index}
                 className={cn("relative h-12 w-20 shrink-0 cursor-pointer overflow-hidden rounded-sm border", i === index ? "border-stage-foreground ring-2 ring-stage-foreground ring-offset-1 ring-offset-stage" : "border-stage-foreground/20 hover:border-stage-foreground/60")}
               >
-                <img src={s.src} alt="" className="size-full object-cover object-top" />
+                <MediaImage src={s.src} alt="" className="size-full object-cover object-top" />
                 {s.result && <span className={cn("absolute inset-x-0 bottom-0 h-0.5", RESULT[s.result].bar)} />}
-              </button>
+              </MediaFrame>
             ))}
           </div>
         )}

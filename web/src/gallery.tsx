@@ -18,6 +18,8 @@ import {
   Input,
   LinkButton,
   List,
+  MediaFrame,
+  MediaImage,
   ListRow,
   Loading,
   Log,
@@ -40,6 +42,7 @@ import {
 import { OUTCOMES, type OutcomeKey, VERDICTS } from "./outcome.ts";
 import "./index.css";
 import { ThemeSwitch } from "./components/ThemeSwitch.tsx";
+import sample from "./assets/chariot-race.png";
 
 
 const ALL = Object.keys(OUTCOMES) as OutcomeKey[];
@@ -86,6 +89,7 @@ const SECTIONS = [
   ["states", "States"],
   ["dialog", "Dialog"],
   ["text", "Mono, Log"],
+  ["media", "MediaImage, MediaFrame"],
 ] as const;
 
 function Gallery() {
@@ -437,6 +441,15 @@ function Gallery() {
             The run tested <Mono>4f2a9c1</Mono> of <Mono>feature/coupons</Mono>.
           </p>
           <Log className="mt-3" text={"$ npm ci\nnpm ERR! code ERESOLVE\nnpm ERR! ERESOLVE could not resolve\nnpm ERR! While resolving: checkout-web@1.4.0\nnpm ERR! Found: react@19.3.1"} />
+        </Spec>
+
+        <Spec id="media" name="MediaImage, MediaFrame" use="Every customer screenshot and recording, on the neutral mat in both themes. MediaFrame as a button when the frame opens the viewer.">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <MediaImage src={sample} alt="A screenshot on its own mat" className="h-auto w-full" />
+            <MediaFrame as="button" type="button" aria-label="View full screen" className="cursor-zoom-in hover:border-info/60">
+              <MediaImage src={sample} alt="A screenshot in a frame that opens the viewer" className="h-auto w-full" />
+            </MediaFrame>
+          </div>
         </Spec>
       </div>
     </div>
