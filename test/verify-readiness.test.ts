@@ -12,7 +12,7 @@ import { finish, prepare, type RunContext } from "../src/verify/run.ts";
 
 function context(t: TestContext): RunContext {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gespann-readiness-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   return { root, recipeFile: join(root, "verify.yml"), pr: "1", head: "head", base: "base", run: "0123456789ab", work: join(root, "work"), out: join(root, "out") };
 }
 

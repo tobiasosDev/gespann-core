@@ -1,3 +1,4 @@
+import { writeProgress } from "./verify/timings.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -271,6 +272,7 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
                                          run one agent step with a tester agent other than Codex
                                          (used by the orchestrator)
   shot <file.png>                        save a screenshot of the desktop (for the tester)
+  progress <work>                        timestamp and save tester progress from JSON on stdin
   serve                                  run the gespann web service (see docs/self-host.md)
 
   lite start [--port 3737] [--root ~] [--source dir|git-url] [--build]
@@ -295,6 +297,7 @@ export async function main(argv: string[]): Promise<void> {
   }
   if (!cmd || cmd === "help" || args.flags.help) return say(HELP);
   if (cmd === "hook") return runHook(need(args._[1], "agent"), need(args._[2], "event"));
+  if (cmd === "progress") return writeProgress(need(args._[1], "work directory"), readFileSync(0, "utf8"));
   if (cmd === "shot") {
     if (!screenshot(need(args._[1], "file"))) throw new Error("no screenshot tool worked (import, scrot, ffmpeg, xwd)");
     return say(resolve(args._[1] as string));

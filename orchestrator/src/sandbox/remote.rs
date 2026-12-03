@@ -127,6 +127,10 @@ impl Remote {
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
         let (status, bytes) = self.send(method.clone(), path, body.as_ref()).await?;
         let text = String::from_utf8_lossy(&bytes);
+        let reports_timing = method == Method::POST && (path == "/sandboxes" || path.ends_with("/running"));
+        if let Some(body) = reports_timing.then(|| serde_json::from_str(&text).ok()).flatten() {
+            crate::timing::provider_events(&body);
+        }
         if !status.is_success() {
             bail!("sandbox service {method} {path}: {status} {}", error_text(&text));
         }

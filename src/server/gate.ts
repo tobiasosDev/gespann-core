@@ -1,4 +1,5 @@
 import { sizeVideoNotices } from "./size-video-notices.ts";
+import { logTimings, publishPhase } from "./timings.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { recipeTrigger, targetBranches, targetsBase } from "./branches.ts";
 import { renderComment } from "./comment.ts";
@@ -65,11 +66,10 @@ export async function skipClosedRuns(d: Pick<GateDeps, "db" | "github">, p: Proj
   const what = pr.merged ? "merged" : "closed";
   const runs = d.db.cancelQueuedRuns(p.id, pr.number, `the PR was ${what} before its test started`, only);
   for (const r of runs) {
-    if (!r.check_run_id) continue;
-    await d
-      .github()
-      .updateCheck(p.installation_id, p.repo, r.check_run_id, { status: "completed", conclusion: "skipped", title: `Skipped: the PR was ${what}`, summary: `The PR was ${what} before gespann started its test.` })
+    const check = r.check_run_id;
+    if (check) await publishPhase(d.db, r.id, "Publish check", () => d.github().updateCheck(p.installation_id, p.repo, check, { status: "completed", conclusion: "skipped", title: `Skipped: the PR was ${what}`, summary: `The PR was ${what} before gespann started its test.` }))
       .catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "skip-check", message: err.message })));
+    logTimings(d.db, r.id);
   }
   return runs;
 }
@@ -172,7 +172,7 @@ export function trackerTitles(p: Project, run: Run, judged: Judged | null): Trac
 }
 
 export function runComment(baseUrl: string, run: Run, judged: Judged | null, files: string[], gate: string, log = "", titles?: TrackerIssueTitle[] | null): string {
-  return renderComment({
+  const body = renderComment({
     outcome: run.outcome ?? "FAIL",
     judged,
     error: run.error,
@@ -189,6 +189,8 @@ export function runComment(baseUrl: string, run: Run, judged: Judged | null, fil
     trackerTitles: titles,
     trackerNotice: run.tracker_notice,
   });
+  const seconds = run.finished && run.started ? Math.round((Date.parse(run.finished) - Date.parse(run.started)) / 1000) : NaN;
+  return !titles && !run.tracker_notice && seconds >= 0 ? body + "\n\nTest duration: " + seconds + " s." : body;
 }
 
 /** Edits gespann's one comment on the PR, or writes it; remembers its id for the PR. */

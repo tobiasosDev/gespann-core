@@ -1,3 +1,4 @@
+import { TIMING_SCHEMA, waitPhase } from "./timings.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -384,7 +385,9 @@ export interface BoxTime {
 export class Db {
   readonly sql: DatabaseSync;
 
+  readonly path: string;
   constructor(path: string) {
+    this.path = path;
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.sql = new DatabaseSync(path);
     try {
@@ -405,6 +408,7 @@ export class Db {
     if (!this.sql.prepare("select 1 from pragma_table_info('oauth_grants') where name = 'scope'").get()) {
       this.sql.exec("alter table oauth_grants add column scope text not null default 'read write'");
     }
+    this.sql.exec(TIMING_SCHEMA);
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
@@ -1055,7 +1059,7 @@ export class Db {
   }
 
   createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null }): number {
-    return this.run(
+    const id = this.run(
       "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork, automatic, branch, summary) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
       r.project_id,
       r.pr,
@@ -1070,6 +1074,8 @@ export class Db {
       r.branch ?? null,
       r.summary ?? null,
     );
+    waitPhase(this,id,"Queue wait");
+    return id;
   }
 
   /** Cancels the PR's queued runs: a newer push supersedes them, or the PR was merged or closed. */

@@ -66,7 +66,10 @@ impl Journal {
         if let Some(stored) = self.db.step_get(self.job_id, key)? {
             return serde_json::from_str(&stored).map_err(|e| anyhow::anyhow!("journal step {key} of job {}: {e}", self.job_id));
         }
-        let value = f().await?;
+        let value = match crate::timing::step(key) {
+            Some((n, phase)) => crate::timing::measured(n, phase, f()).await?,
+            None => f().await?,
+        };
         self.db.step_put(self.job_id, key, &serde_json::to_string(&value)?)?;
         Ok(value)
     }
@@ -77,6 +80,24 @@ impl Journal {
         if let Some(stored) = self.db.step_get(self.job_id, key)? {
             return serde_json::from_str(&stored).map_err(|e| anyhow::anyhow!("journal step {key} of job {}: {e}", self.job_id));
         }
+        let span = crate::timing::step(key).map(|(n, phase)| crate::timing::Span::start(n, phase));
+        let done = opts.done;
+        let result = self.wait_process(sb, sandbox_id, key, command, opts).await;
+        if result.as_ref().is_ok_and(|r| r.tail.lines().any(|line| line == "Timing incomplete")) {
+            crate::timing::incomplete();
+        }
+        if let Some(span) = span {
+            span.end(match &result {
+                Ok(r) if r.timed_out => "stopped",
+                Ok(r) if r.exit_code == Some(0) => "ok",
+                Ok(r) if r.exit_code.is_none() && done.is_some_and(|f| f(&r.tail)) && crate::timing::successful_prepare(&r.tail) => "ok",
+                _ => "error",
+            });
+        }
+        result
+    }
+
+    async fn wait_process(&self, sb: &dyn Sandboxes, sandbox_id: &str, key: &str, command: &str, opts: Long<'_>) -> Result<LongResult> {
         let proc = match self.db.proc_get(self.job_id, key)? {
             // Confirmed, or past its time (a long outage, its records on the host may be gone): never
             // started again. The wait below takes the result of one that ran, stops one still running,

@@ -112,7 +112,7 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
             s
         }
     };
-    sb.ensure_running(&slot.sandbox_id).await?;
+    crate::timing::measured(1, "Sandbox start", sb.ensure_running(&slot.sandbox_id)).await?;
     let b = sbx(cx, slot);
     if let Err(e) = install_gespann(cx, &b, key).await {
         stop_sandbox(cx, &b).await;
@@ -217,7 +217,9 @@ pub(crate) fn prepare_limit(recipe_minutes: f64) -> Duration {
 pub(crate) async fn long_prepare(cx: &Cx<'_>, b: &Sbx, key: &str, command: &str, run: &str, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<LongResult> {
     let timeout = recipe_check(cx, b, &b.recipe).await.map_or(Duration::from_secs(60 * 60), |r| prepare_limit(r.timeout));
     let done = |tail: &str| prepared(tail, run);
-    cx.jr.long(cx.sb(), &b.id, key, command, Long { timeout, cancelled, on_tick: None, done: Some(&done) }).await
+    let observe = crate::timing::prepare_observer(key);
+    let tick = |tail| { observe(tail); Box::pin(std::future::ready(())) as futures::future::BoxFuture<'_, ()> };
+    cx.jr.long(cx.sb(), &b.id, key, command, Long { timeout, cancelled, on_tick: Some(&tick), done: Some(&done) }).await
 }
 
 /// Sourced before every recipe and Codex command: the provider's job script may set variables there.
@@ -419,7 +421,7 @@ pub(crate) fn bundle_fetch_script(repo: &str, bundle: &str) -> String {
 
 /// Stops the sandbox after its job; the next job that takes it starts it again.
 pub(crate) async fn stop_sandbox(cx: &Cx<'_>, b: &Sbx) {
-    let _ = cx.sb().stop(&b.id).await;
+    let _ = crate::timing::measured(0, "Sandbox stop", cx.sb().stop(&b.id)).await;
 }
 
 /// The folder of the project's recipe bundles on the server.

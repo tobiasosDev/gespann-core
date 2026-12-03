@@ -60,6 +60,10 @@ struct State {
     claim: Option<bool>,
     /// The second test's tester runs until this is unset.
     hold_second: bool,
+    broken_second_json: bool,
+    stall_timing: bool,
+    fail_base_checkout: bool,
+    cancel_base: bool,
     /// What the first test's result is (`judged`), instead of the one `gap` and `mixed` give.
     first: Option<serde_json::Value>,
     /// What the second test's result is (`judged`), instead of a PASS.
@@ -156,6 +160,13 @@ impl Sandboxes for FakeSandboxes {
             s.execs.push(command.into());
             s.exec_ids.push(id.into());
         });
+        if command.contains("timings.jsonl") && self.state(|s| s.stall_timing) { std::future::pending::<()>().await; }
+        if command.contains("2>&1 && git clean -fdq 2>&1") && self.state(|s| s.fail_base_checkout) {
+            if let Some(db) = self.state(|s| if s.cancel_base { s.db.clone() } else { None }) {
+                db.with(|c| c.execute("update runs set status='cancelled',error='superseded by a newer push' where id=1", []))?;
+            }
+            return Ok(CommandResult { exit_code:Some(1), ..ok("checkout failed") });
+        }
         if command.contains(&format!("checkout --quiet --force --detach {}", "c".repeat(40))) {
             match self.state(|s| s.checkout_fault) {
                 Some("transport") => anyhow::bail!("provider connection lost"),
@@ -218,7 +229,12 @@ impl Sandboxes for FakeSandboxes {
                     ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
                 }
             } else if command.contains("verify prepare") {
-                exited(&format!("copy coming up\n{{\"ok\":true,\"url\":\"http://127.0.0.1:4000/\",\"run\":\"{run}\"}}\n"))
+                let start = serde_json::json!({"key":"12345678-1234-1234-1234-123456789abc","phase":"Prepare step","detail":"Build","started":chrono::Utc::now().timestamp_millis()});
+                let mut end = start.clone();
+                end["ended"] = start["started"].clone();
+                end["outcome"] = "ok".into();
+                end["cache"] = "hit".into();
+                exited(&format!("gespann-span {start}\ngespann-span {end}\n{{\"ok\":true,\"url\":\"http://127.0.0.1:4000/\",\"run\":\"{run}\"}}\n"))
             } else if command.contains("verify finish") {
                 let missing = s.finish_without_summary && (command.contains("--wait 5") || run == "0123456789ab");
                 let summary = format!("{{\"outcome\":\"FAIL\",\"teardownErrors\":[],\"run\":\"{run}\"}}\n");
@@ -235,6 +251,7 @@ impl Sandboxes for FakeSandboxes {
         Ok(())
     }
     async fn read_file(&self, _id: &str, path: &str) -> Result<Option<String>> {
+        if path.ends_with("cdef01234567/work/result.json") && self.state(|s| s.broken_second_json) { return Ok(Some("{".into())); }
         if path.ends_with("cdef01234567/work/result.json") && self.state(|s| s.no_second) {
             return Ok(None);
         }
@@ -483,6 +500,12 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     let progress_file = format!("{dir}/work/progress.json");
     let planned = serde_json::json!({"id":"save","expect":"Save invoice","result":"fail","flag":"new-cart","state":"off","focus":true});
     let observed = serde_json::json!({"checks":[planned],"now":"Saving the invoice"});
+    w.ctx.db.with(|c| c.execute_batch("
+        create table timing_writes (attempt integer);
+        create trigger count_observed_timing before insert on run_spans
+        when new.phase = 'Check' and new.detail = 'Save invoice'
+        begin insert into timing_writes values (new.attempt); end;
+    ")).unwrap();
     w.sb.state(|s| s.files.insert(progress_file.clone(), observed.to_string().into_bytes()));
     let job = w.ctx.db.job(1).unwrap().unwrap();
     let first = tokio::spawn(process(w.ctx.clone(), job));
@@ -491,8 +514,11 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     until("the tester reports the planned check", 60, || {
         w.ctx.db.run(1).unwrap().unwrap().progress.is_some_and(|p| p.contains("Save invoice"))
     }).await;
-    // The file disappears after the first worker observed it. The replacement must still pass it to finish.
-    w.sb.state(|s| s.files.remove(&progress_file));
+    let cache: String = w.ctx.db.with(|c| c.query_row("select cache from run_spans where run_id=1 and phase='Prepare step' and detail='Build'", [], |r| r.get(0))).unwrap();
+    assert_eq!(cache, "hit", "the prepare span is in SQLite before the tester or worker exits");
+    until("the first worker records check timing", 60, || {
+        w.ctx.db.with(|c| c.query_row("select count(*) from timing_writes", [], |r| r.get::<_, i64>(0))).unwrap() >= 1
+    }).await;
     first.abort();
     let _ = first.await;
     assert_eq!(w.sb.state(|s| s.stops), 0, "the sandbox keeps running while its tester works");
@@ -503,14 +529,26 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     assert_eq!(job.status, "running");
     let polls = w.sb.state(|s| s.tester_polls);
     let second = tokio::spawn(process(w.ctx.clone(), job));
-    until("the new orchestrator watches the tester", 60, || w.sb.state(|s| s.tester_polls) > polls).await;
+    until("the new orchestrator watches the tester", 60, || w.sb.state(|s| s.tester_polls) > polls + 1).await;
+    // The next worker sees the same plan before the tester loses its final file.
+    w.sb.state(|s| s.files.remove(&progress_file));
     assert_eq!(w.sb.state(|s| s.stops), 0, "the takeover does not stop the sandbox under the tester");
     w.sb.state(|s| s.tester_done = true);
     tokio::time::timeout(Duration::from_secs(60), second).await.expect("the job ends once the tester exited").unwrap();
 
+    until("timing writer finishes", 5, || w.ctx.db.with(|c| c.query_row(
+        "select count(*) from run_spans where run_id=1 and source_key='worker-finished'", [], |r| r.get::<_, i64>(0)
+    )).unwrap() == 1).await;
+    let observations = w.ctx.db.with(|c| c.query_row("select count(*) from timing_writes", [], |r| r.get::<_, i64>(0))).unwrap();
+    assert_eq!(observations, 1, "an unchanged plan is not submitted to the timing writer on takeover");
     let snapshots = w.sb.state(|s| s.files.get(&format!("{dir}/work/progress-observed.json")).cloned()).unwrap();
     let snapshots: serde_json::Value = serde_json::from_slice(&snapshots).unwrap();
     assert_eq!(snapshots, serde_json::json!([{"checks":[planned]}]));
+    let (observations, open): (i64,i64) = w.ctx.db.with(|c| c.query_row(
+        "select count(*),sum(ended is null) from run_spans where run_id=1 and attempt=1 and phase='Tester'", [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+    assert_eq!((observations,open), (2,1), "the first worker never ended its span; takeover kept both observations");
+    let abandoned: String = w.ctx.db.with(|c| c.query_row("select outcome from run_spans where phase='Tester' and ended is null",[],|r|r.get(0))).unwrap();
+    assert_eq!(abandoned, "interrupted");
     assert_eq!(w.sb.started("codex exec"), 1, "the tester started once");
     assert_eq!(w.sb.state(|s| s.kills.clone()), Vec::<u64>::new(), "nothing was killed");
     assert_eq!(w.sb.started("verify prepare"), 1, "the copy came up once");
@@ -795,6 +833,7 @@ async fn claimed_run(same: bool) -> World {
     assert_eq!(w.sb.executed(&format!("git checkout --quiet --force --detach '{main}' 2>&1 && git clean -fdq")), 1, "the checkout went back to main alone");
     assert_eq!(w.sb.executed("gespann verify prompt base"), 1, "the base tester got its prompt once");
     assert_eq!(w.sb.started("codex exec"), 2, "the PR's tester, then the base's");
+    assert_eq!(w.sb.executed("timings.jsonl"), 0, "neither attempt makes a timing request");
     assert_eq!(w.sb.started(&format!("verify prepare --recipe /sb/1/gespann/project/verify.yml --pr 4 --head {main} --base {main} --run 00000000ba5e ")), 1, "a copy of main came up");
     assert_eq!(w.sb.state(|s| s.recordings), 1, "the base test is not recorded");
     let prompt = w.sb.state(|s| s.files.iter().find(|(k, _)| k.contains("/runs/00000000ba5e/work/prompt.input.json")).map(|(_, v)| String::from_utf8_lossy(v).into_owned())).expect("the base prompt's input");
@@ -1140,4 +1179,35 @@ async fn a_fork_job_is_refused_when_the_current_docker_configuration_is_shared()
     assert!(w.ctx.db.run(1).unwrap().unwrap().error.unwrap().contains("does not allow fork PRs"));
     assert_eq!(w.sb.state(|s| s.creates), 0);
     assert!(w.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_retest_closes_even_when_timing_collection_stalls() {
+    let w = repaired_world(None).await;
+    w.sb.state(|s| {
+        s.broken_second_json = true;
+        s.stall_timing = true;
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("timing must not hold the verdict");
+    until("failed retest timing", 2, || w.ctx.db.with(|c| c.query_row("select count(*) from run_spans where phase='Retest' and ended is not null and outcome='error'", [], |r| r.get::<_,i64>(0))).unwrap() == 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_base_checkout_and_a_superseded_comparison_have_distinct_outcomes() {
+    for cancel in [false, true] {
+        let w = world("run", None).await;
+        w.sb.state(|s| {
+            s.claim = Some(true);
+            s.tester_done = true;
+            s.fail_base_checkout = true;
+            s.cancel_base = cancel;
+            s.db = Some(w.ctx.db.clone());
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        jobs::process(w.ctx.clone(), job).await;
+        for (phase,outcome) in [("Base checkout", "error"), ("Base comparison", if cancel { "superseded" } else { "error" })] {
+            until(phase,2,|| w.ctx.db.with(|c| c.query_row("select count(*) from run_spans where phase=? and outcome=? and ended is not null", [phase,outcome], |r| r.get::<_,i64>(0))).unwrap()==1).await;
+        }
+    }
 }
