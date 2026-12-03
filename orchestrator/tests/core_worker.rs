@@ -85,17 +85,53 @@ async fn a_stale_job_of_another_instance_is_adopted() {
 }
 
 #[tokio::test]
-async fn the_loop_signs_in_delivers_the_outbox_publishes_and_drains() {
+async fn the_worker_recovers_its_job_after_finish_rolls_back() {
+    let (base, _) = ui_server().await;
+    let c = ctx(Arc::new(Fake::default()), &base, Some(2));
+    let (_, project) = user(&c.db);
+    // This legacy job fails without touching a sandbox. Fail after its status update, so the
+    // transaction rolls back and leaves a running lease even though the task returned.
+    let job = c.db.enqueue(project, "login", None).unwrap();
+    c.db.claim_job(job, "old").unwrap();
+    c.db.release_leases("old").unwrap();
+    c.db.with(|x| x.execute_batch(
+        "create trigger fail_finish before insert on outbox begin select raise(abort, 'temporary write failure'); end;",
+    )).unwrap();
+
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::run(c.clone(), "me".into(), stop.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !c.db.job_log(job).unwrap().unwrap().contains("Codex sign-in moved to Settings") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("the job reached its failure path");
+    assert_eq!(c.db.job(job).unwrap().unwrap().status, "running");
+    c.db.with(|x| x.execute_batch("drop trigger fail_finish")).unwrap();
+    let recovered = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = c.db.job(job).unwrap().unwrap();
+            if state.status == "failed" {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await;
+    stop.cancel();
+    task.await.unwrap();
+    let recovered = recovered.expect("the same worker should resume its stranded job");
+    assert_eq!(recovered.owner, None);
+    assert_eq!(recovered.restarts, 2);
+}
+
+#[tokio::test]
+async fn the_loop_signs_in_delivers_the_outbox_and_publishes() {
     let sb = Arc::new(Fake::default());
     let (base, seen) = ui_server().await;
     let c = ctx(sb.clone(), &base, Some(2));
-    let (u, p) = user(&c.db);
+    let (u, _) = user(&c.db);
     // A Codex sign-in the UI started, and a job end the UI has not heard of yet.
     c.db.set_codex(u, &[("codex_state", text("pending"))]).unwrap();
     c.db.outbox_add("ended", r#"{"jobId":42}"#).unwrap();
-    // A running job this instance holds (not taken over, so no job steps run): its lease goes on shutdown.
-    let j = c.db.enqueue(p, "run", None).unwrap();
-    c.db.claim_job(j, "me").unwrap();
     let auth = r#"{"tokens":{"account_id":"acc"},"last_refresh":"2026-11-26T08:00:00Z"}"#;
     sb.set_file("/home/user/.codex/auth.json", auth);
     *sb.output.lock().unwrap() = "Open https://auth.openai.com/codex/device and enter AB12-CD345".into();
@@ -126,7 +162,6 @@ async fn the_loop_signs_in_delivers_the_outbox_publishes_and_drains() {
 
     stop.cancel();
     tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap();
-    assert_eq!(c.db.job(j).unwrap().unwrap().owner, None, "lease released");
 }
 
 #[tokio::test]

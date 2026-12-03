@@ -92,9 +92,8 @@ impl Running {
         self.jobs.insert(handle.id(), id);
         self.provider.insert(id, provider);
     }
-    /// Forgets the jobs whose task ended. A task that panicked loses its lease, so the job is
-    /// picked up again (and fails once it was taken over `MAX_TAKEOVERS` times).
-    fn reap(&mut self, ctx: &Ctx, instance: &str) {
+    /// Forgets finished tasks. The next queue pass reconciles their durable state.
+    fn reap(&mut self) {
         while let Some(done) = self.tasks.try_join_next_with_id() {
             let (task, panic) = match done {
                 Ok((task, ())) => (task, None),
@@ -104,7 +103,6 @@ impl Running {
             self.provider.remove(&job);
             if let Some(p) = panic {
                 crate::log("error", &format!("job {job} crashed the orchestrator's task: {p}"));
-                let _ = ctx.db.with(|c| c.execute("update jobs set owner = null, heartbeat = null where id = ? and owner = ? and status = 'running'", rusqlite::params![job, instance]));
             }
         }
     }
@@ -143,7 +141,7 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
             _ = shutdown.cancelled() => break,
             _ = timer.tick() => {}
         }
-        running.reap(&ctx, &instance);
+        running.reap();
         while let Some(done) = logins.try_join_next_with_id() {
             let task = match done {
                 Ok((task, ())) => task,
@@ -209,7 +207,9 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
 
 /// One pass: beat, take over stale jobs, claim queued ones.
 fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result<()> {
-    ctx.db.beat(instance, &running.ids())?;
+    let live = running.ids();
+    ctx.db.beat(instance, &live)?;
+    ctx.db.release_untracked(instance, &live)?;
     // By project: its owner and its platform pick the provider.
     let mut projects: HashMap<i64, Option<usize>> = HashMap::new();
     let mut provider_of = |project: i64| -> anyhow::Result<Option<usize>> {
