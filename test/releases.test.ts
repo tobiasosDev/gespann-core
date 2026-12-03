@@ -180,6 +180,7 @@ test("release notes: merged PRs of the period become features with their passing
 
     // Someone without access to the project sees nothing.
     const eve = s.db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
+    s.db.setRepos(eve.id, []);
     s.db.createSession("e".repeat(64), eve.id);
     const asEve = { Cookie: `gs=${"e".repeat(64)}`, "x-gespann": "1" };
     assert.equal((await s.server.request(`/api/releases/${id}`, { headers: asEve })).status, 404);

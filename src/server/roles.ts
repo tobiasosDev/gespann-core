@@ -19,9 +19,23 @@ export const roleNeeded = {
   add: "A GitHub repository admin must add this project.",
 };
 
+export const GRANT_CHECK_MESSAGE = "Could not check your GitHub access. Try again.";
+
 export class GrantCheckError extends Error {
-  constructor() {
-    super("Could not check your GitHub access. Try again.");
+  constructor(cause?: unknown) {
+    super(GRANT_CHECK_MESSAGE, { cause });
+  }
+}
+
+export function collaboratorRole(permission: string): ProjectRole | null {
+  switch (permission) {
+    case "admin": return "manage";
+    case "maintain":
+    case "write": return "run";
+    case "triage":
+    case "read": return "read";
+    case "none": return null;
+    default: throw new GrantCheckError();
   }
 }
 
@@ -34,24 +48,17 @@ export function grantResolver(db: Db, github: () => Github) {
     let permission;
     try {
       const gh = github();
+      const signal = AbortSignal.timeout(5_000);
       // A renamed repository's old name may now belong to another repository.
-      const current = await gh.asInstallation<{ id: number; full_name: string }>(repo.installation_id, "GET", `/repositories/${repo.repo_id}`);
+      const current = await gh.asInstallation<{ id: number; full_name: string }>(repo.installation_id, "GET", `/repositories/${repo.repo_id}`, undefined, signal);
       if (current.id !== repo.repo_id) throw new GrantCheckError();
-      const grant = await gh.collaboratorPermission(repo.installation_id, current.full_name, user.login);
+      const grant = await gh.collaboratorPermission(repo.installation_id, current.full_name, user.login, signal);
       if (grant.user?.id !== user.github_id) throw new GrantCheckError();
       permission = grant.permission;
-    } catch {
-      throw new GrantCheckError();
+    } catch (err) {
+      throw new GrantCheckError(err);
     }
-    switch (permission) {
-      case "admin": return db.cacheGrant(userId, repo, "manage");
-      case "maintain":
-      case "write": return db.cacheGrant(userId, repo, "run");
-      case "triage":
-      case "read": return db.cacheGrant(userId, repo, "read");
-      case "none": return db.cacheGrant(userId, repo, null);
-      default: throw new GrantCheckError();
-    }
+    db.cacheGrant(userId, repo, collaboratorRole(permission));
   }
   return async (userId: number, repoId: number) => {
     const repo = db.unknownGrant(userId, repoId);

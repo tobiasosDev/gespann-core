@@ -9,6 +9,10 @@ function owner(db: Db, id: number, login: string) {
   const u = db.upsertUser({ github_id: id, login, name: null, avatar: null });
   const a = db.createProject({ owner_id: u.id, installation_id: 9, repo: `${login}/a`, repo_id: id * 10 + 1, default_branch: "main" });
   const b = db.createProject({ owner_id: u.id, installation_id: 9, repo: `${login}/b`, repo_id: id * 10 + 2, default_branch: "main" });
+  db.setRepos(u.id, [a, b].map((id) => {
+    const p = db.project(id)!;
+    return { role: "manage" as const, repo_id: p.repo_id, installation_id: 9, full_name: p.repo, default_branch: "main", account: login, private: true };
+  }));
   return { u, a, b };
 }
 

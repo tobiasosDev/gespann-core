@@ -41,6 +41,8 @@ export interface User {
   avatar: string | null;
   /** When GitHub last reported this user's repositories (sign-in). */
   repos_synced?: string | null;
+  repos_dirty?: string | null;
+  repos_outage?: number;
   /** Where gespann sends this user's mail; null until a sign-in brought one or the user confirmed one. */
   email?: string | null;
   /** Who vouched for `email`: `github`, another sign-in's id, or `user` (confirmed by a link in a mail). */
@@ -60,6 +62,18 @@ export interface AlertRule {
 export interface AlertStreak {
   count: number;
   mailed: number;
+}
+
+export const REPO_MAX_AGE = 5 * 60_000;
+export const REPO_READ_GRACE = 60 * 60_000;
+
+// Check expiry inside grant queries as well, including callers outside HTTP middleware.
+function readableGrants(alias: string) {
+  return `${alias}.repos_synced > ? and (${alias}.repos_outage = 1 or ${alias}.repos_synced > ?)`;
+}
+function readCutoffs() {
+  const at = Date.now();
+  return [new Date(at - REPO_READ_GRACE).toISOString(), new Date(at - REPO_MAX_AGE).toISOString()];
 }
 
 export interface UserRepo {
@@ -481,6 +495,8 @@ export class Db {
       ["codex_account", "text"],
       ["codex_model", "text"],
       ["repos_synced", "text"],
+      ["repos_dirty", "text"],
+      ["repos_outage", "integer not null default 0"],
       ["max_jobs", "integer"],
       ["job_cap", "integer"],
       ["job_priority", "integer"],
@@ -850,7 +866,7 @@ export class Db {
     ).run(provider, subject, userId, email, now()).changes) > 0;
   }
 
-  /** The user's GitHub token, sealed; kept only on instances with other sign-ins, to re-read repositories. */
+  /** The user's GitHub token, sealed for repository access checks. */
   githubToken(userId: number): string | null {
     return this.one<{ github_token: string | null }>("select github_token from users where id = ?", userId)?.github_token ?? null;
   }
@@ -864,24 +880,75 @@ export class Db {
     return Number(this.sql.prepare("update users set github_token = ? where id = ? and github_token = ?").run(to, userId, from).changes) > 0;
   }
 
-  /** The repositories this user can access through the app, as GitHub reported at sign-in. */
-  setRepos(userId: number, list: UserRepo[]): void {
-    this.run("delete from user_repos where user_id = ?", userId);
-    this.run("update users set repos_synced = ? where id = ?", now(), userId);
-    for (const r of list) {
-      this.run(
-        "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch, role) values (?, ?, ?, ?, ?, ?, ?, ?)",
-        userId,
-        r.repo_id,
-        r.installation_id,
-        r.account,
-        r.full_name,
-        r.private ? 1 : 0,
-        r.default_branch,
-        r.role,
-      );
-      this.reconcileRepo(r);
+  /** Atomically replace the complete grant list after a successful GitHub read. */
+  setRepos(userId: number, list: UserRepo[], snapshot?: { revision?: string; previous?: string | null; dirty?: string | null; started: number }): void {
+    this.sql.exec("begin immediate");
+    try {
+      const user = this.user(userId);
+      if (snapshot && (snapshot.dirty !== user?.repos_dirty || snapshot.revision !== this.setting("access_revision") || snapshot.previous !== user?.repos_synced || Date.now() - snapshot.started >= REPO_MAX_AGE)) {
+        throw new Error("Repository access changed during the check. Try again.");
+      }
+      this.run("delete from user_repos where user_id = ?", userId);
+      this.run("update users set repos_synced = ?, repos_dirty = null, repos_outage = 0 where id = ?", snapshot ? new Date(snapshot.started).toISOString() : now(), userId);
+      for (const r of list) {
+        this.run(
+          "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch, role) values (?, ?, ?, ?, ?, ?, ?, ?)",
+          userId,
+          r.repo_id,
+          r.installation_id,
+          r.account,
+          r.full_name,
+          r.private ? 1 : 0,
+          r.default_branch,
+          r.role ?? null,
+        );
+        this.reconcileRepo(r);
+      }
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
     }
+  }
+
+  invalidateAccess(): void {
+    this.setSetting("access_revision", randomBytes(16).toString("hex"));
+  }
+
+  /** The deletion and refresh marker must become visible together, including to other server processes. */
+  removeMember(githubId: number, scope?: { repoId?: number; installation?: number; account?: string }): void {
+    const user = this.one<User>("select * from users where github_id = ?", githubId);
+    if (!user) return;
+    this.sql.exec("begin immediate");
+    try {
+      this.run("update users set repos_dirty = ? where id = ?", randomBytes(16).toString("hex"), user.id);
+      this.run("delete from user_repos where user_id = ? and (? is null or repo_id = ?) and (? is null or installation_id = ?) and (? is null or account = ? collate nocase)",
+        user.id, scope?.repoId ?? null, scope?.repoId ?? null, scope?.installation ?? null, scope?.installation ?? null, scope?.account ?? null, scope?.account ?? null);
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  privatizeRepo(repoId: number): void {
+    this.sql.exec("begin immediate");
+    try {
+      this.invalidateAccess();
+      this.run("update users set repos_dirty = ? where id in (select user_id from user_repos where repo_id = ?)", randomBytes(16).toString("hex"), repoId);
+      this.run("delete from user_repos where repo_id = ?", repoId);
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  revokeUserAccess(githubId: number): void {
+    this.removeMember(githubId);
+    this.run("delete from sessions where user_id = (select id from users where github_id = ?)", githubId);
+    this.run("delete from api_tokens where user_id = (select id from users where github_id = ?)", githubId);
+    this.run("update users set github_token = null, repos_synced = null where github_id = ?", githubId);
   }
 
   /** GitHub identified the repository by id. Its old name may already belong to another repo. */
@@ -897,6 +964,7 @@ export class Db {
   }
 
   disconnectInstallation(installation: number, repoId: number | null): void {
+    this.invalidateAccess();
     this.run("delete from user_repos where installation_id = ? and (? is null or repo_id = ?)", installation, repoId, repoId);
     this.run("update projects set installation_id = 0, private = 1 where installation_id = ? and (? is null or repo_id = ?)", installation, repoId, repoId);
   }
@@ -908,7 +976,12 @@ export class Db {
   }
 
   repos(userId: number): UserRepo[] {
-    return this.all<UserRepo>("select repo_id, installation_id, account, full_name, private, default_branch, role from user_repos where user_id = ? order by account, full_name", userId);
+    return this.all<UserRepo>(`select repo_id, installation_id, account, full_name, private, default_branch, role from user_repos where user_id = ? and exists (select 1 from users u where u.id = user_id and ${readableGrants("u")}) order by account, full_name`, userId, ...readCutoffs());
+  }
+
+  /** Candidates for an independent GitHub check. These may already have expired. */
+  grantCandidates(userId: number) {
+    return this.all<Pick<UserRepo, "repo_id" | "installation_id">>("select repo_id, installation_id from user_repos where user_id = ?", userId);
   }
 
   unknownGrant(userId: number, repoId: number): UserRepo | undefined {
@@ -934,9 +1007,10 @@ export class Db {
    */
   projects(userId: number): Project[] {
     return this.all<Project>(
-      "select p.* from projects p where (p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r where r.repo_id = p.repo_id and r.user_id = ?)) order by p.repo",
+      `select p.* from projects p where (p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r join users u on u.id = r.user_id where r.repo_id = p.repo_id and r.user_id = ? and ${readableGrants("u")})) order by p.repo`,
       userId,
       userId,
+      ...readCutoffs(),
     );
   }
 
@@ -959,7 +1033,7 @@ export class Db {
 
   projectRole(userId: number, p: Project): ProjectRole | null {
     if (p.source !== null) return p.owner_id === userId ? "manage" : null;
-    const grant = this.one<{ role: ProjectRole | null }>("select role from user_repos where user_id = ? and repo_id = ?", userId, p.repo_id);
+    const grant = this.one<{ role: ProjectRole | null }>(`select role from user_repos r join users u on u.id = r.user_id where user_id = ? and repo_id = ? and ${readableGrants("u")}`, userId, p.repo_id, ...readCutoffs());
     if (!grant) return null;
     return p.owner_id === userId ? "manage" : (grant.role ?? "read");
   }
@@ -1069,9 +1143,10 @@ export class Db {
 
   /** Queues the one-time setup for projects that never had one: it needs nothing from the user but a ready agent. */
   autoSetup(ownerId: number): void {
-    if (!this.agentReady(ownerId)) return;
+    if (!this.agentReady(ownerId) || !(Date.parse(this.user(ownerId)?.repos_synced ?? "") > Date.now() - REPO_MAX_AGE)) return;
     // Lite projects prepare their environment in their first run (no separate setup job).
-    for (const p of this.all<Project>("select * from projects where owner_id = ? and setup = 'none' and source is null", ownerId)) {
+    for (const p of this.projects(ownerId)) {
+      if (p.owner_id !== ownerId || p.setup !== "none" || p.source) continue;
       this.updateProject(p.id, { setup: "queued", setup_error: null });
       this.enqueue(p.id, "setup");
     }
@@ -1115,7 +1190,7 @@ export class Db {
     return this.all<RunningBox>(
       `select j.id as job_id, j.kind, j.project_id, p.repo, r.pr, (select s.sandbox_id from slots s where s.job_id = j.id order by s.id limit 1) as sandbox_id, j.started
          from jobs j join projects p on p.id = j.project_id left join runs r on r.id = j.run_id
-        where p.owner_id = ? and j.status = 'running' and j.started is not null order by j.started, j.id`,
+        where p.owner_id = ? and (p.source is not null or exists (select 1 from user_repos r where r.user_id = p.owner_id and r.repo_id = p.repo_id)) and j.status = 'running' and j.started is not null order by j.started, j.id`,
       userId,
     );
   }
@@ -1562,7 +1637,15 @@ export class Db {
   }
 
   /** Consumes the grant and issues tokens together under the SQLite write lock. */
-  exchangeOAuthGrant(code: string, client: string, redirect: string, challenge: string | null, requested?: OAuthScope): OAuthTokens | "unknown" | "redirect" | "verifier" | "scope" {
+  oauthGrantUser(code: string, client: string, challenge: string): User | undefined {
+    const grant = this.one<{ user_id: number }>(
+      "select user_id from oauth_grants where hash = ? and client = ? and challenge = ? and expires > ?",
+      tokenHash(code), client, challenge, Date.now(),
+    );
+    return grant ? this.user(grant.user_id) : undefined;
+  }
+
+  exchangeOAuthGrant(code: string, client: string, redirect: string, challenge: string | null, requested: OAuthScope | undefined, allowedUserId: number | undefined): OAuthTokens | "unknown" | "redirect" | "verifier" | "scope" | "access" {
     return this.oauthWrite(() => {
       const grant = this.one<{ user_id: number; client: string; name: string; redirect: string; challenge: string; expires: number; scope: OAuthScope }>(
         "delete from oauth_grants where hash = ? returning user_id, client, name, redirect, challenge, expires, scope",
@@ -1572,6 +1655,7 @@ export class Db {
       if (redirect && redirect !== grant.redirect) return "redirect";
       if (challenge !== grant.challenge) return "verifier";
       if (requested && requested !== grant.scope) return "scope";
+      if (grant.user_id !== allowedUserId) return "access";
       return this.createOAuthToken(grant.user_id, client, grant.name, grant.scope);
     });
   }
@@ -1609,6 +1693,10 @@ export class Db {
     const refresh = refreshToken(id, family);
     this.run("update api_tokens set refresh_hash = ?, family = ? where id = ?", tokenHash(refresh), tokenHash(family), id);
     return { access, refresh, scope };
+  }
+
+  oauthRefreshUser(raw: string, client: string): User | undefined {
+    return this.one<User>("select u.* from users u join api_tokens t on u.id = t.user_id where t.refresh_hash = ? and t.client = ? and t.expires >= ?", tokenHash(raw), client, new Date(Date.now() - REFRESH_DAYS * 86_400_000).toISOString());
   }
 
   /**

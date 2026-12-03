@@ -209,6 +209,7 @@ test("setup starts by itself once the owner's Codex is connected", () => {
   const db = new Db(":memory:");
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
+  db.setRepos(u.id, [{ role: "manage", repo_id: 1, installation_id: 9, full_name: "o/a", account: "o", private: true, default_branch: "main" }]);
   db.autoSetup(u.id);
   assert.equal(db.project(p)?.setup, "none", "no Codex, no setup");
   db.setCodex(u.id, { codex_state: "connected" });

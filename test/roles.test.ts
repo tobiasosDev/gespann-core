@@ -157,6 +157,8 @@ test("an earlier read-default database rechecks ambiguous readers and preserves 
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "old.sqlite");
   const old = new Db(path);
+  const user = old.upsertUser({ github_id: 1, login: "member", name: null, avatar: null });
+  old.setRepos(user.id, []);
   old.sql.exec(`alter table user_repos drop column role;
     alter table user_repos add column role text not null default 'read';
     insert into user_repos values (1, 1, 9, 'org', 'org/a', 1, 'main', 'read'),
