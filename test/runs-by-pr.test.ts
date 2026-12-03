@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 import { counts, groupByPr, keepWithOlder, mergeRuns, result, type RunLike, total, usualSeconds } from "../web/src/runs.ts";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
+import { withPrLock } from "../src/server/gate.ts";
 import type { Github } from "../src/server/github.ts";
 import { syncClosedPrs } from "../src/server/pulls.ts";
 
@@ -103,7 +105,7 @@ test("a run gespann broke off is an error, not the PR's FAIL", () => {
   assert.deepEqual([counts([broken]).error, counts([broken]).fail], [1, 0]);
 });
 
-test("the sync marks PRs merged or closed before gespann stored it, and asks only about the open ones", async () => {
+test("the sync marks PRs merged or closed before gespann stored it, and tracks unmerged closures until they reopen", async () => {
   const db = new Db(":memory:");
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
@@ -115,7 +117,8 @@ test("the sync marks PRs merged or closed before gespann stored it, and asks onl
     4: { state: "closed", merged: true, closed_at: "2026-11-26T08:00:00Z" },
   };
   const asked: number[] = [];
-  const github = { pull: async (_i: number, _r: string, pr: number) => (asked.push(pr), { number: pr, base: { repo: { id: pr === 4 ? 2 : 1 } }, ...state[pr] }) } as unknown as Github;
+  let repoId = 1;
+  const github = { pull: async (_i: number, _r: string, pr: number) => (asked.push(pr), { number: pr, base: { repo: { id: pr === 4 ? 2 : repoId } }, ...state[pr] }) } as unknown as Github;
   assert.equal(await syncClosedPrs({ db, github: () => github }), 2);
   assert.deepEqual(asked, [1, 2, 3, 4], "one call per PR, not per run");
   assert.deepEqual(db.closedPrs(p), [
@@ -124,7 +127,92 @@ test("the sync marks PRs merged or closed before gespann stored it, and asks onl
   ]);
   asked.length = 0;
   await syncClosedPrs({ db, github: () => github });
-  assert.deepEqual(asked, [3, 4], "PRs already marked closed are not asked about again");
+  assert.deepEqual(asked, [2, 3, 4], "merged PRs are final; unmerged closures can reopen");
+
+  state[2] = { state: "open", merged: false, closed_at: null };
+  repoId = 9;
+  assert.equal(await syncClosedPrs({ db, github: () => github }), 0, "another repository cannot reopen this PR");
+  assert.deepEqual(db.closedPrs(p), [{ pr: 1, merged: true }, { pr: 2, merged: false }]);
+  repoId = 1;
+  // The GitHub read has to wait for any in-flight webhook work for that PR.
+  let release!: () => void;
+  const busy = new Promise<void>((resolve) => { release = resolve; });
+  const locked = withPrLock(db.project(p)!, 2, () => busy);
+  let reached!: () => void;
+  const atCandidate = new Promise<void>((resolve) => { reached = resolve; });
+  const project = db.project.bind(db);
+  let candidates = 0;
+  db.project = (id) => {
+    if (++candidates === 1) reached(); // PR 2 is the first candidate after the known merge.
+    return project(id);
+  };
+  asked.length = 0;
+  const sync = syncClosedPrs({ db, github: () => github });
+  try {
+    await atCandidate;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(asked.includes(2), false, "the sync reached PR 2 but cannot read it under the held lock");
+  } finally {
+    release();
+    await locked;
+  }
+  assert.equal(await sync, 1);
+  assert.deepEqual(db.closedPrs(p), [{ pr: 1, merged: true }]);
+});
+
+test("a sync snapshot cannot restore a closure another server already cleared", { timeout: 10_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-pr-state-"));
+  const path = join(dir, "test.sqlite");
+  const db = new Db(path);
+  const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
+  const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
+  db.createRun({ project_id: p, pr: 2, title: "t", head: "h", base: "b", base_ref: "main", token: "test" });
+
+  let entered!: () => void;
+  let release!: () => void;
+  const reading = new Promise<void>((resolve) => { entered = resolve; });
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const closed = { head: { sha: "h" }, number: 2, state: "closed", merged: false, closed_at: "2026-11-26T08:00:00Z", base: { repo: { id: 1 } } };
+  let reads = 0;
+  const github = { pull: async () => { if (++reads > 1) return { ...closed, state: "open", closed_at: null }; entered(); await blocked; return closed; } } as unknown as Github;
+  const sync = syncClosedPrs({ db, github: () => github });
+  await reading;
+
+  // A second process sees a close, then a reopen, while the original closed snapshot is in flight.
+  const worker = new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads");
+    (async () => {
+      const { Db } = await import(workerData.db);
+      const { syncClosedPrs } = await import(workerData.pulls);
+      const db = new Db(workerData.path);
+      let snapshot = workerData.closed;
+      const deps = { db, github: () => ({ pull: async () => snapshot }) };
+      await syncClosedPrs(deps);
+      snapshot = { ...snapshot, state: "open", closed_at: null };
+      await syncClosedPrs(deps);
+      db.sql.close();
+      parentPort.postMessage(true);
+    })().catch((err) => { throw err; });
+  `, { eval: true, workerData: {
+    db: new URL("../src/server/db.ts", import.meta.url).href,
+    pulls: new URL("../src/server/pulls.ts", import.meta.url).href,
+    path, closed,
+  } });
+  t.after(async () => {
+    release();
+    await sync;
+    await worker.terminate();
+    db.sql.close();
+    rmSync(dir, { force: true, recursive: true });
+  });
+  await new Promise((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+  });
+  assert.deepEqual(db.closedPrs(p), []);
+  release();
+  assert.equal(await sync, 0);
+  assert.deepEqual(db.closedPrs(p), []);
 });
 
 test("the runs list pages through every run: filters by result and PR, counts agree with the web app, nothing drops off", () => {
@@ -256,6 +344,7 @@ test("API: the project says how many runs it has, and /runs pages through the re
 
   // Another user, signed in, sees neither the project nor its runs.
   const other = db.upsertUser({ github_id: 2, login: "x", name: null, avatar: null });
+  db.setRepos(other.id, []);
   db.createSession("o".repeat(64), other.id);
   const theirs = await server.request(`/api/projects/${p}/runs`, { headers: { Cookie: `gs=${"o".repeat(64)}`, "x-gespann": "1" } });
   assert.equal(theirs.status, 404);

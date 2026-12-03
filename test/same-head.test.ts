@@ -179,6 +179,19 @@ test("unrelated webhook events do not look up a renamed repository", async () =>
   assert.equal(gh.repositoryLookups, 0);
 });
 
+test("a new push reconciles the open state after a missed reopen webhook", async () => {
+  const { db, gh, webhook, start, runs } = setup();
+  await start();
+  const projectId = runs()[0]!.project_id;
+  gh.current = { ...pr(), state: "closed" };
+  await webhook("closed");
+  assert.deepEqual(db.closedPrs(projectId), [{ pr: 7, merged: false }]);
+  gh.current = pr("c".repeat(40));
+  await webhook("synchronize");
+  assert.equal(runs()[0]?.head, gh.current.head.sha);
+  assert.deepEqual(db.closedPrs(projectId), []);
+});
+
 test("a second start for the PR head that is already being tested joins that run instead of starting another", async () => {
   const { db, gh, webhook, start, runs } = setup();
   await webhook("opened");
@@ -471,3 +484,49 @@ for (const blockedRead of [1, 2]) test(`webhook read ${blockedRead} cannot super
   assert.deepEqual(runs().map((run) => [run.id, run.head, run.status]), [[result.body.runId, newer.head.sha, "queued"]]);
   assert.ok(reads > 2, "a stale generation forces a fresh GitHub read");
 });
+
+for (const state of ["open", "closed"] as const) {
+  for (const olderFinishesFirst of [false, true]) {
+    test(`a current ${state} webhook survives an older sync finishing ${olderFinishesFirst ? "first" : "last"}`, async (t) => {
+      const { db, gh, webhook, path, id, config } = setup();
+      const run = db.createRun({ project_id: id, pr: 7, title: "test", head: HEAD, base: pr().base.sha, base_ref: "main", token: "race" });
+      db.updateProject(id, { active: 0 });
+      const old = { ...pr(), state: state === "open" ? "closed" : "open", updated_at: "2026-12-01T00:00:00Z" };
+      if (old.state === "closed") db.setPrClosed(id, 7, { at: old.updated_at, merged: false });
+      const current = { ...pr(), state, updated_at: "2026-12-01T00:00:01Z" };
+      const worker = new Worker(`
+        const { parentPort, workerData: w } = require("node:worker_threads");
+        (async () => {
+          const { Db } = await import(w.db);
+          const { syncClosedPrs } = await import(w.pulls);
+          const db = new Db(w.path);
+          let first = true;
+          await syncClosedPrs({ db, github: () => ({ pull: async () => {
+            if (!first) return w.current;
+            first = false;
+            parentPort.postMessage("reading");
+            await new Promise(r => parentPort.once("message", r));
+            return w.old;
+          } }) });
+          db.sql.close();
+        })().catch(e => { throw e; });
+      `, { eval: true, workerData: { path, old, current, db: new URL("../src/server/db.ts", import.meta.url).href, pulls: new URL("../src/server/pulls.ts", import.meta.url).href } });
+      const ended = new Promise<void>((resolve, reject) => { worker.once("error", reject); worker.once("exit", (code) => code ? reject(Error(String(code))) : resolve()); });
+      t.after(async () => { await worker.terminate(); db.sql.close(); rmSync(config.dataDir, { force: true, recursive: true }); });
+      await new Promise((r) => worker.once("message", r));
+      let entered!: () => void, release!: () => void;
+      const reading = new Promise<void>(r => { entered = r; });
+      const blocked = new Promise<void>(r => { release = r; });
+      gh.current = current;
+      gh.pull = async () => { entered(); await blocked; return current; };
+      const event = webhook(state === "open" ? "reopened" : "closed");
+      await reading;
+      if (olderFinishesFirst) { worker.postMessage("apply"); await ended; }
+      release();
+      await event;
+      if (!olderFinishesFirst) { worker.postMessage("apply"); await ended; }
+      assert.deepEqual(db.closedPrs(id), state === "open" ? [] : [{ pr: 7, merged: false }]);
+      if (state === "closed") assert.equal(db.run_(run)?.status, "cancelled");
+    });
+  }
+}
