@@ -1,0 +1,14 @@
+/* Only what Tailwind classes cannot say. Tokens come from web/src/index.css. */
+
+/* Loading shows after 300 ms, so a fast answer never flashes a placeholder. No timer needed. */
+.ui-appear-late {
+  animation: ui-appear 0s linear 300ms both;
+}
+@keyframes ui-appear {
+  from {
+    visibility: hidden;
+  }
+  to {
+    visibility: visible;
+  }
+}

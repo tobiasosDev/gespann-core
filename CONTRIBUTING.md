@@ -24,6 +24,7 @@ CI runs exactly these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/chec
   - `fix: the mail address dialog no longer hangs when the mail server does not answer`
 - The PR description says what changes for users, how you tested it and anything a reviewer should look at closely. Update the docs in `docs/` and the README when behaviour changes.
 - PRs are squash-merged into `main`, so the PR title becomes the commit on `main`.
+- UI changes in `web/` follow [web/DESIGN.md](web/DESIGN.md): tokens, the shared primitives, the outcome words.
 
 ## What tests your PR
 
