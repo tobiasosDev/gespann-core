@@ -18,7 +18,19 @@ CI runs exactly these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/chec
 
 ## Package a CLI version
 
-From a clean checkout of the source commit for the new version, run `npm ci`, `npm run build` and `bash scripts/package-cli.sh /absolute/path/to/new-directory`. The script creates a standalone Git repo with the CLI, web build and runtime manifest on `cli-v<version>`. Push that branch from the package directory to `https://github.com/tobiasosDev/gespann-core.git` and update the README install command. Keep existing version branches intact so their install commands continue to install the same build.
+For a local tarball, start with `npm ci`, then run `npm pack`. Packing builds the CLI and web app before creating the archive.
+
+For a GitHub release, pick and record the full source commit SHA. Check it out cleanly using Node 24, run `npm ci` and `npm run build`, then run `bash scripts/package-cli.sh /absolute/path/to/new-directory`. The script creates a standalone Git repo with the CLI, web build and runtime manifest on `cli-v<version>`.
+
+Keep an active GitHub branch ruleset for `cli-v*` that restricts updates and deletions, with no bypass actors. This still allows new version branches. Verify the package, push the new branch, then verify what GitHub serves before updating the README install command. Set `source_sha`, `version`, and `package_dir` to the chosen source commit, package version and absolute package directory.
+
+```bash
+ref="refs/heads/cli-v$version"
+remote=https://github.com/tobiasosDev/gespann-core.git
+bash scripts/verify-cli-release.sh "$source_sha" "$package_dir" "$ref"
+git -C "$package_dir" push --force-with-lease="$ref:" "$remote" "$ref:$ref"
+bash scripts/verify-cli-release.sh "$source_sha" "$remote" "$ref"
+```
 
 ## Commits and pull requests
 

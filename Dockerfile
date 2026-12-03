@@ -14,9 +14,11 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json ./
 COPY docs ./docs
-RUN mkdir -p /data && chown node:node /data
+RUN chmod +x dist/bin.js && ln -s /app/dist/bin.js /usr/local/bin/gespann \
+    && mkdir -p /data && chown node:node /data
 USER node
+RUN gespann --help >/dev/null && test -s dist/web/index.html
 EXPOSE 3000
 VOLUME /data
 HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-CMD ["node", "dist/bin.js", "serve"]
+CMD ["gespann", "serve"]

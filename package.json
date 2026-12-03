@@ -21,13 +21,15 @@
     "url": "git+https://github.com/tobiasosDev/gespann-core.git"
   },
   "scripts": {
-    "build": "npm run build:runner && vite build --config web/vite.config.ts",
+    "build": "tsc -p tsconfig.build.json && vite build --config web/vite.config.ts",
     "build:runner": "tsc -p tsconfig.build.json",
+    "prepare": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json",
     "test": "node --test 'test/**/*.test.ts'",
     "lint": "eslint . --max-warnings 0",
     "check": "npm run lint && npm run typecheck && npm test",
-    "dev:web": "vite --config web/vite.config.ts"
+    "dev:web": "vite --config web/vite.config.ts",
+    "prepack": "node scripts/prepack-cli.mjs"
   },
   "devDependencies": {
     "@fontsource-variable/geist": "^5.3.0",

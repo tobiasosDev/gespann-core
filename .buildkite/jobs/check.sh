@@ -22,12 +22,13 @@ echo "+++ built CLI prints the package version"
 test "$(node dist/bin.js --version)" = "$(node -p "require('./package.json').version")"
 echo "+++ prebuilt CLI installs from Git"
 package_test_dir=$(mktemp -d)
-trap 'rm -rf "$package_test_dir"' EXIT
+image="gespann-cli-smoke:$(basename "$package_test_dir")"
+trap 'docker image rm "$image" >/dev/null 2>&1 || true; rm -rf "$package_test_dir"' EXIT
 version=$(node -p "require('./package.json').version")
 repo="$package_test_dir/package"
 bash scripts/package-cli.sh "$repo"
 
-check_git_install() {
+check_install() {
   local spec=$1
   local prefix=$2
   local -a options=(--prefix "$prefix" --cache "$prefix/cache" --no-audit --no-fund)
@@ -44,5 +45,26 @@ check_git_install() {
   )
 }
 
-check_git_install "git+file://$repo#cli-v$version" "$package_test_dir/from-build"
-check_git_install "github:tobiasosDev/gespann-core#cli-v$version" "$package_test_dir/from-github"
+check_install "git+file://$repo#cli-v$version" "$package_test_dir/from-build"
+check_install "github:tobiasosDev/gespann-core#cli-v$version" "$package_test_dir/from-github"
+
+echo "+++ npm pack builds an installable tarball from clean source"
+source_dir="$package_test_dir/source"
+mkdir "$source_dir"
+git archive HEAD | tar -x -C "$source_dir"
+(
+  cd "$source_dir"
+  if npm pack >"$package_test_dir/pack.log" 2>&1; then
+    echo "Packing with missing build dependencies unexpectedly succeeded." >&2
+    exit 1
+  fi
+  grep -F 'Run npm ci to install build dependencies' "$package_test_dir/pack.log"
+)
+ln -s "$PWD/node_modules" "$source_dir/node_modules"
+(cd "$source_dir" && npm pack --pack-destination "$package_test_dir")
+check_install "$package_test_dir/gespann-$version.tgz" "$package_test_dir/from-tarball"
+
+echo "+++ the Docker image ships the CLI and web build"
+docker build --tag "$image" .
+test "$(docker run --rm "$image" gespann --version)" = "$version"
+docker run --rm "$image" gespann --help
