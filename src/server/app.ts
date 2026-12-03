@@ -1162,6 +1162,11 @@ const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
   }
 };
 
+function checkTriggerSettings(db: Db, p: Project): void {
+  const current = db.project(p.id);
+  if (!current || current.gate !== p.gate || current.branches !== p.branches || current.recipe !== p.recipe) throw new StaleRunSnapshot();
+}
+
 async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = false): Promise<number> {
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
@@ -1170,7 +1175,10 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = fal
   // has access to the repository or a maintainer approved exactly this head (fork.ts).
   const fork = forkGate(d.db, p, pr);
   if (fork.refused) throw new HttpError(409, fork.refused);
-  using change = d.db.beginRunChange(() => checkRunSnapshot(d.db, p.id, pr));
+  using change = d.db.beginRunChange(() => {
+    checkRunSnapshot(d.db, p.id, pr);
+    if (automatic) checkTriggerSettings(d.db, p);
+  });
   const currentRun = d.db.liveRunForHead(p.id, pr.number, pr.head.sha);
   if (currentRun?.base_ref === pr.base.ref) change.commitOnDispose();
   // A start for the head that is already queued or running joins that run: one test per head. A PR
@@ -1248,17 +1256,18 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
   if (!ACTIONS.has(action) || !event || event.state !== "open") return;
   // Of the edits, only a new target branch matters: the PR may now go into a tested branch, or out of one.
   if (action === "edited" && !(payload.changes as { base?: unknown } | undefined)?.base) return;
-  const p = d.db.projectByRepoId(repo.id);
-  if (!p || !p.active || p.setup !== "ready" || !p.recipe) return;
-  const fromRecipe = parseRecipe(p.recipe).trigger;
-  // The target branches set on the project page take the place of the recipe's.
-  const trigger: Trigger = { ...fromRecipe, branches: targetBranches(p, fromRecipe.branches) };
-  const label = (payload.label as { name?: string } | undefined)?.name;
-  if ((action === "labeled" || action === "unlabeled") && label !== trigger.label && label !== GATE_LABEL) return;
+  const project = d.db.projectByRepoId(repo.id);
+  if (!project) return;
   const deps = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
-  await withPrLock(p, event.number, () => retryRunSnapshot(async () => {
-    // Events arrive out of order: act on the PR as it is now, not on the event's snapshot.
+  await withPrLock(project, event.number, () => retryRunSnapshot(async () => {
+    const p = d.db.project(project.id);
+    if (!p?.active || p.setup !== "ready" || !p.recipe) return;
+    const fromRecipe = parseRecipe(p.recipe).trigger;
+    const trigger: Trigger = { ...fromRecipe, branches: targetBranches(p, fromRecipe.branches) };
+    const label = (payload.label as { name?: string } | undefined)?.name;
+    if ((action === "labeled" || action === "unlabeled") && label !== trigger.label && label !== GATE_LABEL) return;
     let { pr } = await readPrState(d, p, event.number);
+    checkTriggerSettings(d.db, p);
     // Found by the repository's id, fetched by its stored name: only the same repository counts.
     if (!sameRepository(p, pr)) return logError("webhook", new Error(`${p.repo}#${event.number} is in another repository than the event`));
     if (pr.state !== "open") return;
@@ -1272,6 +1281,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     }
     const { retargeted, obsolete } = d.db.writeRunChange(() => {
       checkRunSnapshot(d.db, p.id, pr);
+      checkTriggerSettings(d.db, p);
       const latest = d.db.runsOfPr(p.id, pr.number, 1)[0];
       const previousTarget = hold?.target_branch ?? latest?.base_ref;
       const retargeted = previousTarget !== undefined && previousTarget !== pr.base.ref;
@@ -1343,6 +1353,7 @@ async function waitForMaintainer(d: AppDeps, p: Project, pr: PullRequest, fork: 
   if (!force && hold?.wait_head === pr.head.sha && hold.wait_check) return;
   const { superseded, generation } = d.db.writeRunChange(() => {
     checkRunSnapshot(d.db, p.id, pr);
+    if (!force) checkTriggerSettings(d.db, p);
     d.db.advanceRunGeneration(p.id, pr.number);
     return { superseded: d.db.supersedeRuns(p.id, pr.number), generation: d.db.runGeneration(p.id, pr.number) };
   });
