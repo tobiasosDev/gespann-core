@@ -1,5 +1,5 @@
 import { serve as listen } from "@hono/node-server";
-import { createApp, githubApp, sealStoredGithubApp } from "./app.ts";
+import { createApp, drainWebhooks, githubApp, sealStoredGithubApp } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { AGENT_READY, Db } from "./db.ts";
 import { capFor, loadServerModule, priorityFor } from "./extension.ts";
@@ -31,7 +31,8 @@ export async function serve(): Promise<void> {
   if (serverModule) console.log(JSON.stringify({ level: "info", message: `server module: ${serverModule.name}` }));
   const mailer = createMailer(config.mail);
   console.log(JSON.stringify({ level: "info", message: config.mail.smtpUrl ? `mail: over ${new URL(config.mail.smtpUrl).hostname} from ${config.mail.from}` : "mail: off (no SMTP_URL), mails only go to this log" }));
-  const app = createApp({ config, db, github, githubReady: () => !!githubApp(config, db), module: serverModule, mailer });
+  const deps = { config, db, github, githubReady: () => !!githubApp(config, db), module: serverModule, mailer };
+  const app = createApp(deps);
   // Lite has no GitHub App: no PR closes, so there is nothing to sync and no media to sweep by PR.
   db.recoverRunQueue();
   if (!config.lite) {
@@ -39,6 +40,9 @@ export async function serve(): Promise<void> {
     const retry = () => void drainRunPublications({ db, github, config }).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "publish runs", message: err.message })));
     retry();
     setInterval(retry, 5000).unref();
+    const replay = () => void drainWebhooks(deps).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "replay webhooks", message: err.message })));
+    replay();
+    setInterval(replay, 5000).unref();
   }
   // The orchestrator cannot ask the server module: caps and priorities go into the database (every 10 s, plans change rarely).
   const publish = () => db.publishJobCaps((owner) => capFor(serverModule, owner)?.jobs ?? null, (owner) => priorityFor(serverModule, owner));
