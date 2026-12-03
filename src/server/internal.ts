@@ -11,6 +11,7 @@ import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
 import { type ImageNet, saveImages } from "./references.ts";
 import { open } from "./openrouter.ts";
 import { liteContext, writeBundle } from "./local.ts";
+import { removeTrackerInputs } from "./retention.ts";
 
 /**
  * The internal API the orchestrator calls (docs/orchestrator.md): everything a job needs that talks
@@ -192,6 +193,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = jobOf(c);
     if (!found) return notFound(c, "job");
     try {
+      if (found.job.finished && found.job.run_id !== null) removeTrackerInputs(config.dataDir, found.job.run_id);
       await ended(d, found.job, found.p);
     } catch (err) {
       // Not taken: the orchestrator keeps the end in its outbox and sends it again.

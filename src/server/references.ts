@@ -25,6 +25,8 @@ export interface ImageLink {
   private?: boolean;
 }
 
+export const TRACKER_INPUTS = ".tracker-inputs";
+
 export type Tracker = "linear" | "jira";
 
 /** A saved image, as the tester and the orchestrator get it. */
@@ -192,9 +194,11 @@ export async function saveImages(dir: string, links: ImageLink[], net: ImageNet 
       failed.push(`an image of ${l.from === "PR" ? "the PR text" : l.from} from ${l.parsed.host}: ${(err?.message ?? "").slice(0, 120)}`);
       continue;
     }
-    const file = `${l.private && publicRepo ? "private-" : ""}reference-${images.length + 1}.${r.type}`;
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, file), r.data);
+    const privateInput = l.private && publicRepo;
+    const file = `${privateInput ? "private-" : ""}reference-${images.length + 1}.${r.type}`;
+    const dest = privateInput ? join(dir, TRACKER_INPUTS) : dir;
+    mkdirSync(dest, { recursive: true, mode: privateInput ? 0o700 : 0o755 });
+    writeFileSync(join(dest, file), r.data, { mode: privateInput ? 0o600 : 0o644 });
     images.push({ file, from: l.from, alt: l.alt.replace(/\s+/g, " ").trim().slice(0, 200) });
   }
   if (wanted.length > MAX_IMAGES) failed.push(`${wanted.length - MAX_IMAGES} more images left out (at most ${MAX_IMAGES})`);

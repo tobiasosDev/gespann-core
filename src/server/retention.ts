@@ -1,9 +1,10 @@
-import { readdirSync, rmSync } from "node:fs";
+import { type Dir, lstatSync, opendirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Db } from "./db.ts";
 import { now } from "./db.ts";
 import { sameRepository } from "./fork.ts";
 import type { Github } from "./github.ts";
+import { MAX_IMAGES, TRACKER_INPUTS } from "./references.ts";
 
 /** Screenshots and recordings; verdict.json and other data files stay. */
 const MEDIA = /\.(png|jpe?g|gif|webp|mp4|webm)$/i;
@@ -34,6 +35,49 @@ function mediaIn(dir: string): string[] {
 }
 
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
+
+/** Temporary inputs have no entry in the published file list. Remove both current and older paths. */
+export function removeTrackerInputs(dataDir: string, runId: number): void {
+  const dir = join(dataDir, "runs", String(runId));
+  if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+  rmSync(join(dir, TRACKER_INPUTS), { recursive: true, force: true });
+  for (let n = 1; n <= MAX_IMAGES; n++) {
+    for (const ext of ["png", "jpg", "gif", "webp"]) rmSync(join(dir, `private-reference-${n}.${ext}`), { force: true });
+  }
+}
+
+/** Scans a bounded batch each tick, keeping its place until all run directories have been visited. */
+export function privateInputSweep(d: Pick<MediaSweepDeps, "db" | "dataDir">): () => boolean {
+  let scan: Dir | undefined;
+  return () => {
+    try {
+      scan ??= opendirSync(join(d.dataDir, "runs"));
+      for (let i = 0; i < 256; i++) {
+        const entry = scan.readSync();
+        if (!entry) {
+          scan.closeSync();
+          scan = undefined;
+          return false;
+        }
+        if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
+        const id = Number(entry.name);
+        const run = d.db.run_(id);
+        if (run?.status === "running" || run?.status === "queued") continue;
+        try {
+          removeTrackerInputs(d.dataDir, id);
+        } catch (err) {
+          logError(`tracker input sweep run ${id}`, err as Error);
+        }
+      }
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") logError("tracker input sweep", err as Error);
+      scan?.closeSync();
+      scan = undefined;
+      return false;
+    }
+  };
+}
 
 /**
  * Deletes the screenshots and recordings of every PR that was merged more than `mergedDays` ago, or
@@ -87,8 +131,13 @@ export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
   return cleared;
 }
 
-/** Sweeps a minute after start, then every six hours; does nothing when both limits are off. */
+/** Schedules the tracker-input sweep independently of the closed-PR media retention limits. */
 export function startMediaSweep(d: MediaSweepDeps): void {
+  const privateBatch = privateInputSweep(d);
+  const sweepInputs = () => {
+    setTimeout(sweepInputs, privateBatch() ? 60_000 : EVERY).unref();
+  };
+  setTimeout(sweepInputs, 60_000).unref();
   if (d.days === null && d.mergedDays === null) return;
   const sweep = () =>
     void sweepMedia(d).then(
