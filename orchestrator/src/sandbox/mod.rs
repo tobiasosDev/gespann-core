@@ -203,7 +203,7 @@ pub async fn from_spec(cfg: &Config, platform: Platform, spec: &str) -> Result<O
             Ok(Some(Arc::new(if cfg.docker_isolated() { docker } else { docker.trusted_code() })))
         }
         "ssh" => Ok(Some(Arc::new(ssh::Ssh::new(ssh_options(&cfg.data_dir, dir, ssh)?)))),
-        "remote" => Ok(Some(Arc::new(remote::Remote::connect(&remote.url, &remote.token).await?))),
+        "remote" => Ok(Some(Arc::new(remote::Remote::connect(&remote.url, &remote.token).await?.with_signing_secret(&cfg.session_secret)))),
         _ => Ok(None),
     }
 }

@@ -96,7 +96,7 @@ async fn run() -> i32 {
     if pool.index_for(None, sandbox::Platform::Linux).is_none() {
         log("warn", "no default Linux sandbox provider: jobs from owners without an eligible Linux provider stay queued");
     }
-    let ui = Ui::new(&cfg.ui_url, &cfg.session_secret);
+    let ui = Ui::new(&cfg.ui_url, &cfg.session_secret).with_internal_tokens(cfg.internal_tokens.as_ref());
     let ctx = Arc::new(Ctx { db, pool, ui, cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     log("info", &format!("orchestrator {instance} started"));
     match worker::run_with_readiness(ctx, instance, shutdown, ready).await {
