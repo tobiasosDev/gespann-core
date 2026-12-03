@@ -6,6 +6,8 @@ export PATH="/opt/gespann-ci/node24/bin:${PATH}"
 cd "$(git rev-parse --show-toplevel)"
 echo "--- toolchain"
 echo "node $(node --version), npm $(npm --version)"
+echo "+++ scan new commits for secrets"
+.buildkite/jobs/scan-secrets.sh
 echo "--- npm ci"
 npm ci --no-audit --no-fund
 echo "+++ audit (runtime dependencies)"

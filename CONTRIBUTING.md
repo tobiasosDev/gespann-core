@@ -14,7 +14,7 @@ cargo test --manifest-path orchestrator/Cargo.toml   # the orchestrator (Rust)
 cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets -- -D warnings
 ```
 
-CI runs exactly these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/check.sh) and [.buildkite/jobs/orchestrator.sh](.buildkite/jobs/orchestrator.sh), plus `npm audit` for runtime dependencies. Run them before you push. [README.md](README.md#develop) shows how to start the UI and the orchestrator locally.
+CI runs exactly these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/check.sh) and [.buildkite/jobs/orchestrator.sh](.buildkite/jobs/orchestrator.sh), plus a secret scan of new commits and `npm audit` for runtime dependencies. Run them before you push. [README.md](README.md#develop) shows how to start the UI and the orchestrator locally.
 
 ## Commits and pull requests
 
