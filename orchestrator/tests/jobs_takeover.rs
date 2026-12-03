@@ -382,6 +382,33 @@ async fn process(ctx: Arc<Ctx>, job: Job) {
     jobs::process_with_poll(ctx, job, Duration::from_millis(5)).await;
 }
 
+#[tokio::test]
+async fn a_recovered_job_waits_for_the_shared_mac() {
+    use gespann_orchestrator::sandbox::pool::{Pool, Provider};
+    use gespann_orchestrator::sandbox::Platform;
+    use gespann_orchestrator::worker::Parallel;
+
+    let mut w = world("login", None).await;
+    let ctx = Arc::get_mut(&mut w.ctx).unwrap();
+    ctx.db.with(|c| c.execute("update projects set platform = 'macos' where id = 1", [])).unwrap();
+    ctx.pool = Pool::new(vec![Provider {
+        spec: "ssh".into(),
+        platform: Platform::Macos,
+        sb: w.sb.clone(),
+        parallel: Parallel { jobs: 1, why: "shared Mac".into() },
+        logins: vec![],
+        default: true,
+    }]);
+    let busy = ctx.locks.lock("macos-ssh-job", 0).await;
+    let job = ctx.db.job(1).unwrap().unwrap();
+    let mut recovery = tokio::spawn(jobs::process(w.ctx.clone(), job));
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut recovery).await.is_err());
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "running");
+    drop(busy);
+    tokio::time::timeout(Duration::from_secs(1), recovery).await.unwrap().unwrap();
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
+}
+
 async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(secs), async {
         while !f() {
