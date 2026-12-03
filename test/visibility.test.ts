@@ -143,7 +143,7 @@ test("the visibility lookup has one deadline for the token and the lookup; past 
   assert.ok(Date.now() - started < 1000, "answered at the deadline");
   assert.equal(signal?.aborted, true, "the lookup is told to stop");
 
-  // The real client hands the one signal to the token request and the lookup.
+  // The caller can cancel both the token request and the lookup, including their own deadlines.
   const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   const signals: (AbortSignal | undefined)[] = [];
   const fetchImpl = (async (url: string, init: RequestInit) => {
@@ -154,5 +154,8 @@ test("the visibility lookup has one deadline for the token and the lookup; past 
   const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
   const ac = new AbortController();
   assert.equal(await gh.repoPrivate(9, 11, ac.signal), false);
-  assert.deepEqual(signals, [ac.signal, ac.signal]);
+  assert.equal(signals.length, 2);
+  assert.ok(signals.every((s) => s?.aborted === false));
+  ac.abort();
+  assert.ok(signals.every((s) => s?.reason === ac.signal.reason));
 });

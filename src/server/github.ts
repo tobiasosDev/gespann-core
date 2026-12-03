@@ -6,6 +6,13 @@ import type { DiffFile } from "./scan.ts";
 const API = "https://api.github.com";
 const HEADERS = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "gespann" };
 
+const GITHUB_REQUEST_MS = 20_000;
+
+function githubRequestSignal(signal?: AbortSignal): AbortSignal {
+  const deadline = AbortSignal.timeout(GITHUB_REQUEST_MS);
+  return signal ? AbortSignal.any([deadline, signal]) : deadline;
+}
+
 /** A user's GitHub token. `refresh` is null when the app's user tokens do not expire. */
 export interface UserToken {
   access: string;
@@ -23,7 +30,7 @@ export class GithubError extends Error {
 async function request<T>(token: string, method: string, path: string, body?: unknown, fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<T> {
   const res = await fetchImpl(path.startsWith("http") ? path : `${API}${path}`, {
     method,
-    ...(signal ? { signal } : {}),
+    signal: githubRequestSignal(signal),
     headers: { ...HEADERS, Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
@@ -207,11 +214,15 @@ export class Github {
   private async userToken(grant: Record<string, string>): Promise<UserToken> {
     const res = await this.fetchImpl("https://github.com/login/oauth/access_token", {
       method: "POST",
+      signal: githubRequestSignal(),
       headers: { Accept: "application/json", "Content-Type": "application/json", "User-Agent": "gespann" },
       body: JSON.stringify({ client_id: this.app.clientId, client_secret: this.app.clientSecret, ...grant }),
     });
     // GitHub answers a refused code or refresh token with 200 and `error`; other statuses are outages.
-    const body: unknown = await res.json().catch(() => null);
+    const body: unknown = await res.json().catch((err: unknown) => {
+      if (err instanceof SyntaxError) return null;
+      throw err;
+    });
     const r = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
     const text = (v: unknown) => (typeof v === "string" && v ? v : null);
     if (!res.ok) throw new GithubError(res.status, text(r.error_description) ?? "token endpoint failed");
@@ -296,7 +307,7 @@ export class Github {
    */
   async bodyHtml(installationId: number, repo: string, number: number): Promise<string> {
     const token = await this.installationToken(installationId);
-    const res = await this.fetchImpl(`${API}/repos/${repo}/issues/${number}`, { headers: { ...HEADERS, Accept: "application/vnd.github.full+json", Authorization: `Bearer ${token}` } });
+    const res = await this.fetchImpl(`${API}/repos/${repo}/issues/${number}`, { signal: githubRequestSignal(), headers: { ...HEADERS, Accept: "application/vnd.github.full+json", Authorization: `Bearer ${token}` } });
     const text = await res.text();
     if (!res.ok) throw new GithubError(res.status, `GET /repos/${repo}/issues/${number}: ${text.slice(0, 300)}`);
     return String((JSON.parse(text) as { body_html?: unknown }).body_html ?? "");
@@ -444,7 +455,7 @@ export function appManifest(baseUrl: string, name: string): Record<string, unkno
 }
 
 export async function convertManifest(code: string, fetchImpl: typeof fetch = fetch): Promise<{ id: number; slug: string; pem: string; webhook_secret: string; client_id: string; client_secret: string }> {
-  const res = await fetchImpl(`${API}/app-manifests/${encodeURIComponent(code)}/conversions`, { method: "POST", headers: HEADERS });
+  const res = await fetchImpl(`${API}/app-manifests/${encodeURIComponent(code)}/conversions`, { method: "POST", headers: HEADERS, signal: githubRequestSignal() });
   if (!res.ok) throw new GithubError(res.status, (await res.text()).slice(0, 300));
   return (await res.json()) as { id: number; slug: string; pem: string; webhook_secret: string; client_id: string; client_secret: string };
 }
