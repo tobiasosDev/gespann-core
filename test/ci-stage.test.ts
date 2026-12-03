@@ -159,3 +159,12 @@ test("deferred CI keeps a single wait, distinct from the queue after green", asy
   assert.ok(spans[0]?.ended && spans[1]?.ended);
   assert.equal(spans[2]?.ended, null);
 });
+
+test("timing storage failure leaves CI admission and run completion available", async () => {
+  const t = setup({ ...none, passed: ["build"] });
+  t.db.sql.exec("drop table run_spans");
+  assert.equal(await t.ask(), "go");
+  t.db.updateRun(t.id, {status: "running", started: new Date().toISOString()});
+  const { runSpans } = await import("../src/server/timings.ts");
+  assert.ok(runSpans(t.db,t.id).some(s => s.phase === "Timing incomplete"));
+});

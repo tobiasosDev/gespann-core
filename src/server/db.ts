@@ -1,4 +1,4 @@
-import { TIMING_SCHEMA } from "./timings.ts";
+import { TIMING_SCHEMA, waitPhase } from "./timings.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -361,7 +361,9 @@ export interface BoxTime {
 export class Db {
   readonly sql: DatabaseSync;
 
+  readonly path: string;
   constructor(path: string) {
+    this.path = path;
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.sql = new DatabaseSync(path);
     this.sql.exec("pragma journal_mode = wal; pragma foreign_keys = on; pragma busy_timeout = 5000;");
@@ -948,7 +950,7 @@ export class Db {
   }
 
   createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; branch?: string | null; summary?: string | null }): number {
-    return this.run(
+    const id = this.run(
       "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork, branch, summary) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
       r.project_id,
       r.pr,
@@ -962,6 +964,8 @@ export class Db {
       r.branch ?? null,
       r.summary ?? null,
     );
+    waitPhase(this,id,"Queue wait");
+    return id;
   }
 
   /** Cancels the PR's queued runs: a newer push supersedes them, or the PR was merged or closed. */

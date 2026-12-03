@@ -183,8 +183,8 @@ export class Github {
     return r.token;
   }
 
-  async asInstallation<T>(installationId: number, method: string, path: string, body?: unknown): Promise<T> {
-    return request<T>(await this.installationToken(installationId), method, path, body, this.fetchImpl);
+  async asInstallation<T>(installationId: number, method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    return request<T>(await this.installationToken(installationId, false, signal), method, path, body, this.fetchImpl, signal);
   }
 
   authorizeUrl(redirectUri: string, state: string): string {

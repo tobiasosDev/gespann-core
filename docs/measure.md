@@ -77,7 +77,11 @@ Open **Run timeline** on a run, read `spans` in `GET /api/runs/:id` or use MCP
 `get_run`. Attempt 1 tests the PR, 2 repairs and retests it, 3 checks the base,
 and 0 covers final publication and artifact transfer. Endpoints are Unix
 milliseconds. A null end means the worker never recorded completion, including
-after takeover. An older tester writing progress directly may finish between
+after takeover. Known failures and cancellations retain their outcome. The PR comment shows elapsed test time from start to finish.
+
+Timing uses bounded background writers. If a writer is busy, a sandbox read times out or
+a worker stops before its observations are complete, the timeline shows **Timing incomplete**.
+The verdict can arrive before the final observations. An older tester writing progress directly may finish between
 polls, leaving its check start unknown. The tester's `gespann progress WORK`
 command stamps updates at source. A recipe step can print exactly
 `gespann-cache: hit` or `gespann-cache: miss` on stdout when it knows the

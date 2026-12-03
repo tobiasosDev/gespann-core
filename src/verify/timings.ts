@@ -1,6 +1,38 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+import { BestEffortWriter } from "../best-effort-writer.ts";
+
+const writer = new BestEffortWriter<{ file: string; line?: string }, string>(
+  new URL(import.meta.url.endsWith(".ts") ? "./timing-worker.ts" : "./timing-worker.js", import.meta.url),
+  undefined,
+  () => {
+    if (!warned) {
+      warned = true;
+      process.stderr.write("Timing incomplete\n");
+    }
+  },
+);
+let warned = false;
+process.once("beforeExit", () => {
+  if (writer.hasPending && !warned) process.stderr.write("Timing incomplete\n");
+});
+/** Ask once while finish judges and tears down. A slow or unavailable file never delays
+ * result.json. Teardown observations made after the snapshot travel in the same response. */
+const finishing = new AsyncLocalStorage<{ tail: string; truncated: boolean }>();
+export function snapshotTimings(work: string) {
+  const observed = { tail: "", truncated: false };
+  let snapshot: string | undefined;
+  writer.send({ file: join(work, "timings.jsonl") }, (raw) => {
+    snapshot = raw;
+  });
+  return {
+    during: <T>(f: () => T) => finishing.run(observed, f),
+    result: () => ({ events: (snapshot ?? "") + observed.tail, complete: snapshot !== undefined && !observed.truncated && !warned }),
+  };
+}
 
 /** The CLI runs inside the sandbox, sometimes in another process (shot). One append per boundary,
  * no agent or network call. An interrupted command leaves its start for the worker to import. */
@@ -11,8 +43,13 @@ export function localSpan(work: string, phase: string, detail: string) {
   const append = (fields: object) => {
     try {
       const line = JSON.stringify({ ...event, ...fields }) + "\n";
-      appendFileSync(file, line);
-      if (process.env.GESPANN_STREAM_TIMINGS === "1") process.stdout.write("gespann-span " + line);
+      const observed = finishing.getStore();
+      if (observed) {
+        if (observed.tail.length + line.length <= 8192) observed.tail += line;
+        else observed.truncated = true;
+      }
+      writer.send({ file, line });
+      if (process.env.GESPANN_STREAM_TIMINGS === "1" && process.stdout.writableLength < 16384) process.stdout.write("gespann-span " + line);
     } catch {
       // Timing must never turn an otherwise successful command into a failed test.
     }

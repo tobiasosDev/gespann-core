@@ -363,6 +363,7 @@ fn pragmas(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<rusqlite::Connection>>,
+    pub(crate) timings: crate::timing::Writer,
 }
 
 impl Db {
@@ -374,7 +375,7 @@ impl Db {
             anyhow::bail!("no gespann tables yet: start the UI (gespann serve) first, it creates them");
         }
         ensure_own(&conn)?;
-        Ok(Db { conn: Arc::new(Mutex::new(conn)) })
+        Ok(Db { conn: Arc::new(Mutex::new(conn)), timings: crate::timing::Writer::file(path.to_owned()) })
     }
 
     /// For tests: a fresh database with the UI's tables as `src/server/db.ts` makes them (the columns the orchestrator uses).
@@ -383,7 +384,8 @@ impl Db {
         pragmas(&conn)?;
         conn.execute_batch(UI_SCHEMA)?;
         ensure_own(&conn)?;
-        Ok(Db { conn: Arc::new(Mutex::new(conn)) })
+        let conn = Arc::new(Mutex::new(conn));
+        Ok(Db { timings: crate::timing::Writer::memory(conn.clone()), conn })
     }
 
     /// Runs `f` with the connection (tests and one-off queries).

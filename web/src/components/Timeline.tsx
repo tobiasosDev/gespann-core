@@ -14,12 +14,13 @@ export function Timeline({ spans }: { spans: RunSpan[] }) {
   const points = spans.flatMap((s) => [s.started, s.ended]).filter((t): t is number => t !== null);
   const first = points.reduce((min, t) => Math.min(min, t), points[0] ?? 0);
   const width = Math.max(1, points.reduce((max, t) => Math.max(max, t), first) - first);
-  const slow = spans.reduce<RunSpan | undefined>((a, b) => ((b.elapsed_ms ?? -1) > (a?.elapsed_ms ?? -1) ? b : a), undefined);
+  const slow = spans.filter(s => s.elapsed_ms !== null).reduce<RunSpan | undefined>((a, b) => ((b.elapsed_ms ?? -1) > (a?.elapsed_ms ?? -1) ? b : a), undefined);
   return (
     <Card className="mb-4 min-w-0">
       <details>
         <summary className="cursor-pointer px-4 py-3 text-body font-medium">
           Run timeline
+          {spans.some(s => s.phase === "Timing incomplete") && <span className="ml-2 text-small text-muted-foreground">Timing incomplete</span>}
           {slow && (
             <span className="ml-2 text-small font-normal text-muted-foreground">
               Longest: {slow.phase} · {spanTime(slow.elapsed_ms)}
@@ -27,7 +28,7 @@ export function Timeline({ spans }: { spans: RunSpan[] }) {
           )}
         </summary>
         <ol className="divide-y divide-border border-t border-border">
-          {spans.map((s) => {
+          {spans.filter(s => s.phase !== "Timing incomplete").map((s) => {
             const start = s.started ?? s.ended ?? first;
             const end = s.ended ?? start;
             return (

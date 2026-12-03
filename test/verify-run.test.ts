@@ -67,6 +67,14 @@ test("prepare brings the copy up, passes values through GESPANN_ENV, finish tear
   assert.deepEqual(f.alongside, [{ name: "golden", exit: 0, required: true }]);
   assert.equal(readFileSync(join(c.work, "order"), "utf8"), "up\ndown\ncleanup\n");
   assert.ok(existsSync(join(c.work, "result.json")));
+  const envelope = JSON.parse(readFileSync(join(c.work, "result.json"), "utf8")).timing;
+  assert.match(envelope.events, /"phase":"Teardown"/, "the result carries observations without a second sandbox request");
+  // The CLI never waits for the optional timing writer.
+  for (const until = Date.now() + 3000; Date.now() < until; ) {
+    const file = join(c.work, "timings.jsonl");
+    if (existsSync(file) && readFileSync(file, "utf8").split("\n").some(l => l.includes('"detail":"bye"') && l.includes('"ended":'))) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
   const spans = readFileSync(join(c.work, "timings.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
   for (const [phase, detail] of [["Prepare step","port"], ["Readiness","svc"], ["Teardown","bye"]]) {
     const [start,end] = spans.filter(s => s.phase === phase && s.detail === detail);

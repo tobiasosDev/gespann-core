@@ -83,6 +83,9 @@ impl Journal {
         let span = crate::timing::step(key).map(|(n, phase)| crate::timing::Span::start(n, phase));
         let done = opts.done;
         let result = self.wait_process(sb, sandbox_id, key, command, opts).await;
+        if result.as_ref().is_ok_and(|r| r.tail.lines().any(|line| line == "Timing incomplete")) {
+            crate::timing::incomplete();
+        }
         if let Some(span) = span {
             span.end(match &result {
                 Ok(r) if r.timed_out => "stopped",

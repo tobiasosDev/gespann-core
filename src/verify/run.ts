@@ -1,4 +1,4 @@
-import { localSpan } from "./timings.ts";
+import { localSpan, snapshotTimings } from "./timings.ts";
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -643,6 +643,7 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
 }
 
 export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): Promise<Finished> {
+  const timing = snapshotTimings(ctx.work);
   useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
   const s = load(ctx);
   const until = Date.now() + waitMs;
@@ -676,7 +677,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
       if (from) r.from = from;
     }
   } finally {
-    teardownErrors = await teardown(ctx, r);
+    teardownErrors = await timing.during(() => teardown(ctx, r));
   }
   const failedRequired = alongside.filter((a) => a.required && a.exit !== 0);
   let outcome = judged.outcome;
@@ -690,7 +691,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
   const result: Finished = { judged, alongside, outcome, teardownErrors };
-  writeFileSync(join(ctx.work, "result.json"), `${JSON.stringify(result, null, 2)}\n`);
+  writeFileSync(join(ctx.work, "result.json"), `${JSON.stringify({...result, timing:timing.result()}, null, 2)}\n`);
   return result;
 }
 

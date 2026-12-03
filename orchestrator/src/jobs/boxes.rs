@@ -347,7 +347,7 @@ pub(crate) fn bundle_fetch_script(repo: &str, bundle: &str) -> String {
 
 /// Stops the sandbox after its job; the next job that takes it starts it again.
 pub(crate) async fn stop_sandbox(cx: &Cx<'_>, b: &Sbx) {
-    let _ = cx.sb().stop(&b.id).await;
+    let _ = crate::timing::measured(0, "Sandbox stop", cx.sb().stop(&b.id)).await;
 }
 
 /// The folder of the project's recipe bundles on the server.

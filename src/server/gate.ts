@@ -152,7 +152,7 @@ export function gateLine(state: GateState, approvedBy?: string | null): string {
 
 /** The result comment for a finished run, with the gate as it is now. */
 export function runComment(baseUrl: string, run: Run, judged: Judged | null, files: string[], gate: string): string {
-  return renderComment({
+  const body = renderComment({
     outcome: run.outcome ?? "FAIL",
     judged,
     error: run.error,
@@ -166,6 +166,8 @@ export function runComment(baseUrl: string, run: Run, judged: Judged | null, fil
     conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null,
     fork: run.fork === 1,
   });
+  const seconds = run.finished && run.started ? Math.round((Date.parse(run.finished) - Date.parse(run.started)) / 1000) : NaN;
+  return seconds >= 0 ? body + "\n\nTest duration: " + seconds + " s." : body;
 }
 
 /** Edits gespann's one comment on the PR, or writes it; remembers its id for the PR. */

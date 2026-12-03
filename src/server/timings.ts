@@ -1,3 +1,5 @@
+import { BestEffortWriter } from "../best-effort-writer.ts";
+import { applyTiming, type Event } from "./timing-store.ts";
 import type { Db } from "./db.ts";
 import type { Github, PullRequest } from "./github.ts";
 
@@ -15,14 +17,8 @@ when new.phase='Publish check' and new.detail='Tester verdict' and new.outcome='
   insert into run_clocks(run_id,published) values(new.run_id,new.ended)
   on conflict(run_id) do update set published=coalesce(published,excluded.published);
 end;
-create trigger if not exists span_queued after insert on runs when new.status='queued' begin
-  insert into run_spans(run_id,attempt,phase,started) values(new.id,1,'Queue wait',cast(round(unixepoch(new.created,'subsec')*1000) as integer));
-end;
-create trigger if not exists span_dequeued after update of status on runs when old.status='queued' and new.status!='queued' begin
-  update run_spans set ended=cast(round(unixepoch(coalesce(new.started,new.finished),'subsec')*1000) as integer),
-    outcome=case when new.status='running' then 'ok' when new.outcome='SKIP' then 'skipped' else new.status end
-    where run_id=new.id and phase in ('Queue wait','Upstream CI') and ended is null;
-end;`;
+drop trigger if exists span_queued;
+drop trigger if exists span_dequeued;`;
 
 export interface RunSpan {
   id: number;
@@ -39,104 +35,137 @@ export interface RunSpan {
 const elapsed = "coalesce(elapsed_ms,max(0,ended-started))";
 
 export function runSpans(db: Db, run: number): RunSpan[] {
-  return db.sql
-    .prepare(
-      `select id,attempt,phase,detail,started,ended,${elapsed} elapsed_ms,outcome,cache
-    from run_spans where run_id=? order by coalesce(started,ended),id`,
-    )
-    .all(run) as unknown as RunSpan[];
+  const rows: RunSpan[] = [];
+  let incomplete = dropped.get(db)?.has(run) ?? false;
+  try {
+    rows.push(
+      ...(db.sql
+        .prepare(
+          `select id,attempt,phase,detail,started,ended,${elapsed} elapsed_ms,outcome,cache
+      from run_spans where run_id=? order by coalesce(started,ended),id`,
+        )
+        .all(run) as unknown as RunSpan[]),
+    );
+    const r = db.run_(run);
+    const admitted = r?.started ?? r?.finished;
+    const ended = !!r?.finished && !db.sql.prepare("select 1 from jobs where run_id=? and status='running' limit 1").get(run);
+    for (const s of rows) {
+      if (s.ended !== null || s.outcome) continue;
+      if (admitted && s.started !== null && ["Queue wait", "Upstream CI"].includes(s.phase)) {
+        s.ended = Date.parse(admitted);
+        s.elapsed_ms = Math.max(0, s.ended - s.started);
+        s.outcome = r?.started ? "ok" : (r?.status ?? null);
+      } else if (ended && r) {
+        s.outcome = r.status === "cancelled" ? (r.error?.includes("superseded") ? "superseded" : "cancelled") : "interrupted";
+        incomplete = true;
+      }
+    }
+    const ack = rows.findIndex((s) => s.phase === "Timing collection");
+    if (ended && r?.started && (ack === -1 || rows[ack]?.outcome !== "ok")) incomplete = true;
+    if (ack !== -1) rows.splice(ack, 1);
+    if (rows.some((s) => ["incomplete", "interrupted"].includes(s.outcome ?? ""))) incomplete = true;
+  } catch {
+    incomplete = true;
+  }
+  if (incomplete && !rows.some((s) => s.phase === "Timing incomplete"))
+    rows.push({
+      id: -1,
+      attempt: 0,
+      phase: "Timing incomplete",
+      detail: null,
+      started: null,
+      ended: null,
+      elapsed_ms: null,
+      outcome: "incomplete",
+      cache: null,
+    });
+  return rows;
 }
 
-/** Transfer the one waiting interval at an observed CI boundary. Repeated polls do no writes. */
-export function waitPhase(db: Db, run: number, next: "Upstream CI" | "Queue wait", outcome = "ok"): void {
-  const current = db.sql.prepare("select id,phase from run_spans where run_id=? and phase in ('Queue wait','Upstream CI') and ended is null").get(run);
-  if (!current || current.phase === next) return;
-  const at = Date.now();
-  db.sql.exec("savepoint wait_phase");
-  try {
-    if (!db.sql.prepare("update run_spans set ended=?,outcome=? where id=? and ended is null").run(at, outcome, current.id!).changes) return;
-    db.sql.prepare("insert into run_spans(run_id,attempt,phase,started) values(?,1,?,?)").run(run, next, at);
-  } catch (err) {
-    db.sql.exec("rollback to wait_phase");
-    throw err;
-  } finally {
-    db.sql.exec("release wait_phase");
-  }
+const dropped = new WeakMap<Db, Set<number>>();
+function mark(db: Db, run: number) {
+  const ids = dropped.get(db) ?? new Set<number>();
+  if (ids.has(run)) return;
+  if (ids.size >= 1024) ids.delete(ids.values().next().value!);
+  ids.add(run);
+  dropped.set(db, ids);
+  console.warn(JSON.stringify({ at: "run timing", run, message: "Timing incomplete" }));
 }
 
-/** A timing write must never prevent a check or comment from reaching GitHub. */
-function observe<T>(write: () => T): T | undefined {
-  try {
-    return write();
-  } catch (err) {
-    console.warn(JSON.stringify({ level: "warn", at: "run timing", message: String(err) }));
-    return undefined;
+type Observation = { event: Event; incomplete: boolean };
+const writers = new WeakMap<Db, BestEffortWriter<Observation>>();
+function submit(db: Db, event: Event) {
+  if (db.path === ":memory:") {
+    try {
+      applyTiming(db.sql, event);
+    } catch {
+      mark(db, event.run);
+    }
+    return;
   }
+  let writer = writers.get(db);
+  if (!writer) {
+    writer = new BestEffortWriter<Observation>(
+      new URL(import.meta.url.endsWith(".ts") ? "./timing-worker.ts" : "./timing-worker.js", import.meta.url),
+      db.path,
+      ({ event }) => mark(db, event.run),
+    );
+    writers.set(db, writer);
+  }
+  writer.send({ event, incomplete: dropped.get(db)?.has(event.run) ?? false });
+}
+
+export function waitPhase(db: Db, run: number, next: "Upstream CI" | "Queue wait", outcome = "ok") {
+  submit(db, { kind: "wait", run, next, outcome, at: Date.now() });
 }
 
 export async function publishPhase<T>(db: Db, run: number, phase: string, action: () => Promise<T>, verdict = false): Promise<T> {
-  const id = observe(
-    () =>
-      db.sql.prepare("insert into run_spans(run_id,attempt,phase,detail,started) values(?,0,?,?,?)").run(run, phase, verdict ? "Tester verdict" : null, Date.now())
-        .lastInsertRowid,
-  );
-  const start = performance.now();
+  const key = crypto.randomUUID();
+  const clock = performance.now();
+  submit(db, { kind: "start", run, key, phase, at: Date.now(), verdict });
   let outcome = "error";
   try {
     const result = await action();
     outcome = "ok";
     return result;
   } finally {
-    if (id !== undefined)
-      observe(() =>
-        db.sql.prepare("update run_spans set ended=?,elapsed_ms=?,outcome=? where id=?").run(Date.now(), Math.round(performance.now() - start), outcome, id),
-      );
+    submit(db, { kind: "end", run, key, at: Date.now(), ms: Math.round(performance.now() - clock), outcome });
   }
 }
+
+let activityRequests = 0;
 
 /** GitHub commit dates can predate the push by days. Only use an exact repository activity. */
 export async function recordPush(db: Db, gh: Github, installation: number, pr: PullRequest, run: number): Promise<void> {
   const repo = pr.head.repo?.full_name;
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return;
-  const ref = `refs/heads/${pr.head.ref}`;
-  const created = Date.parse(db.run_(run)!.created);
-  const rows = await gh.asInstallation<{ ref: string; after: string; timestamp: string; activity_type: string }[]>(
-    installation,
-    "GET",
-    `/repos/${repo}/activity?ref=${encodeURIComponent(ref)}&direction=desc&per_page=100`,
-  );
-  const push = rows.find(
-    (r) =>
-      r.ref === ref &&
-      r.after === pr.head.sha &&
-      ["push", "force_push", "branch_creation", "pr_merge", "merge_queue_merge"].includes(r.activity_type) &&
-      Date.parse(r.timestamp) <= created,
-  );
-  if (push)
-    db.sql
-      .prepare("insert into run_clocks(run_id,pushed) values(?,?) on conflict(run_id) do update set pushed=excluded.pushed")
-      .run(run, Date.parse(push.timestamp));
+  if (activityRequests >= 8) { mark(db, run); return; }
+  activityRequests++;
+  try {
+    const ref = `refs/heads/${pr.head.ref}`;
+    const created = Date.parse(db.run_(run)!.created);
+    const rows = await gh.asInstallation<{ ref: string; after: string; timestamp: string; activity_type: string }[]>(
+      installation,
+      "GET",
+      `/repos/${repo}/activity?ref=${encodeURIComponent(ref)}&direction=desc&per_page=100`, undefined, AbortSignal.timeout(3000),
+    );
+    const push = rows.find(
+      (r) =>
+        r.ref === ref &&
+        r.after === pr.head.sha &&
+        ["push", "force_push", "branch_creation", "pr_merge", "merge_queue_merge"].includes(r.activity_type) &&
+        Date.parse(r.timestamp) <= created,
+    );
+    if (push) submit(db, { kind: "push", run, at: Date.parse(push.timestamp) });
+  } catch {
+    mark(db,run);
+  } finally {
+    activityRequests--;
+  }
 }
 
 export function logTimings(db: Db, run: number): void {
-  observe(() => logOnce(db, run));
-}
-
-function logOnce(db: Db, run: number): void {
-  const row = db.run_(run);
-  if (!row?.finished) return;
-  if (!db.sql.prepare("insert into run_clocks(run_id,logged) values(?,1) on conflict(run_id) do update set logged=1 where logged is null").run(run).changes) return;
-  const totals = db.sql.prepare(`select phase,sum(${elapsed}) ms from run_spans where run_id=? group by phase`).all(run);
-  console.log(
-    JSON.stringify({
-      event: "run_phase_totals",
-      run,
-      project: row.project_id,
-      head: row.head,
-      outcome: row.outcome ?? row.status,
-      phase_ms: Object.fromEntries(totals.map((r) => [r.phase, r.ms])),
-    }),
-  );
+  submit(db, { kind: "log", run });
 }
 
 export function weeklyTimings(db: Db, project: number, from: number, to: number) {
