@@ -50,7 +50,8 @@ function SignIn({ me }: { me: Me }) {
           </>
         )}
         {q.has("closed") && <p className="mb-4 text-body text-warn">Sign-in is limited to invited accounts for now. Your GitHub account is not on the list.</p>}
-        {q.has("signin") && <p className="mb-4 text-body text-warn">That sign-in did not work. Please try again.</p>}
+        {linking && q.get("account") && <p className="mb-4 text-body text-warn">Reconnect as @{q.get("account")}. If you lost access, contact your instance operator for account or billing help.</p>}
+        {q.get("signin") === "github-unavailable" ? <p className="mb-4 text-body text-warn">GitHub access could not be checked. Try again later or contact your instance operator for billing help.</p> : q.has("signin") && <p className="mb-4 text-body text-warn">That sign-in did not work. Please try again.</p>}
         {me.githubReady ? (
           <div className="flex flex-col gap-2">
             <LinkButton href={linking ? "/auth/github?link=1" : "/auth/github"} className="w-full">
