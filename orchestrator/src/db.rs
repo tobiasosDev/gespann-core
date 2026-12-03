@@ -403,6 +403,12 @@ fn add_columns<'a>(
 /// The orchestrator's tables and the worker columns an older UI may lack.
 fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // An unreleased build kept one credential_writes row per step (a retry overwrote it). Its rows move
+    // aside; the jobs they belong to have no lease rows either, so their runs stay unknown.
+    let one_row_per_step: i64 = tx.query_row("select count(*) from pragma_table_info('credential_writes') where name = 'key' and not exists (select 1 from pragma_table_info('credential_writes') where name = 'id')", [], |r| r.get(0))?;
+    if one_row_per_step > 0 {
+        tx.execute_batch("drop table if exists credential_writes_unreleased; alter table credential_writes rename to credential_writes_unreleased;")?;
+    }
     tx.execute_batch(OWN_SCHEMA)?;
     add_columns(&tx, "jobs", ["owner text"])?;
     add_columns(
@@ -1358,6 +1364,20 @@ mod tests {
 
     fn set(db: &Db, sql: &str, p: impl rusqlite::Params) {
         db.with(|c| c.execute(sql, p)).unwrap();
+    }
+
+    #[test]
+    fn an_unreleased_one_row_per_step_credential_table_moves_aside() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        pragmas(&conn).unwrap();
+        conn.execute_batch(UI_SCHEMA).unwrap();
+        conn.execute_batch("create table credential_writes (job integer not null, key text not null, what text not null, class text not null, state text not null, primary key (job, key)); insert into credential_writes values (1, 'a.key', 'x', 'reusable', 'pending');").unwrap();
+        ensure_own(&mut conn).unwrap();
+        let has_id: i64 = conn.query_row("select count(*) from pragma_table_info('credential_writes') where name = 'id'", [], |r| r.get(0)).unwrap();
+        let kept: i64 = conn.query_row("select count(*) from credential_writes_unreleased", [], |r| r.get(0)).unwrap();
+        assert_eq!((has_id, kept), (1, 1));
+        // A second start changes nothing.
+        ensure_own(&mut conn).unwrap();
     }
 
     #[test]
