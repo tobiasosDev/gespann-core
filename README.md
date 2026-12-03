@@ -7,6 +7,7 @@ Acceptance testing for pull requests. For every PR, gespann starts a production-
 - Sandboxes: one per project, kept between jobs, so later PRs start fast; PRs are tested side by side. Settings shows your running sandboxes and your sandbox time per month, and lets you run fewer jobs at once.
 - Agent: Codex on each user's own ChatGPT plan (`codex login --device-auth`) or on any OpenRouter model that calls tools and reads images (the user's OpenRouter key); or Claude Code (an Anthropic API key or the `claude setup-token` token of a Claude Pro or Max plan), the GitHub Copilot CLI (a GitHub token of an account with Copilot) or the Grok CLI (an xAI API key). Every option runs on the user's own account, so there is no model bill from gespann.
 - Environment: a recipe ([docs/recipe.md](docs/recipe.md)) that Codex writes once per repo; `gespann verify prepare|finish` runs it.
+- CI reads share results for the same commit and pause when GitHub rate limits the installation.
 - Gaps heal themselves: when the tester is blocked only because the copy lacks something (a site not built, a provider not faked), Codex adds it to the recipe, the copy is checked, and the test runs once more. The PR gets the second result. A fix that does not work is rolled back.
 - Building blocks: a database, Redis, a mail inbox and an OAuth sign-in provider start from one line in the recipe (`uses: [postgres, mail]`), and the Setup page chooses which ones a project uses: [docs/kits.md](docs/kits.md).
 - Outside services (a payment provider, a third-party account, a Mac) run as fakes, and the run says so. Store a key on the Setup page and PRs that change that service's code test the real one: [docs/access.md](docs/access.md).
@@ -24,7 +25,6 @@ Acceptance testing for pull requests. For every PR, gespann starts a production-
   codex mcp add gespann --url https://app.gespann.app/mcp && codex mcp login gespann
   ```
 - New here? Your coding agent can set gespann up for you over the same MCP connection. Ask it to "set up gespann for this repo": it calls `setup_status` and follows its next step. It sends you the link that installs the GitHub App, signs in your tester (Codex, Copilot or Grok) and gives you a link and a code to confirm in the browser, adds the repository, follows the environment's preparation and, once the copy runs, turns on PR testing (switching it off stays with you, on the project page). Keys (Claude Code, OpenRouter, keys of outside services) never go through the chat: you paste them in Settings or on the project page.
-- CI reads share results for the same commit and pause when GitHub rate limits the installation.
 - How pilots count results: [docs/measure.md](docs/measure.md).
 
 All of gespann's source is public under the Functional Source License (FSL-1.1-ALv2): use, change and self-host it freely, but don't offer it as a competing service. Each version becomes Apache-2.0 two years after its release. Versions up to v0.2.0 remain Apache-2.0.
