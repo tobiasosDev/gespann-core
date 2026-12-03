@@ -575,13 +575,13 @@ async fn a_cancelled_fork_run_still_deletes_its_sandbox_and_a_left_over_one_is_n
     w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
     tokio::time::timeout(Duration::from_secs(60), running).await.expect("the job ends").unwrap();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
-    assert_eq!(w.sb.state(|s| s.removes.clone()), vec!["/sb/left".to_string(), SB.to_string()], "the left-over one first, then this run's own");
+    assert_eq!(w.sb.state(|s| s.removes.clone()), vec![SB.to_string()], "the job deletes its own sandbox");
     let left: i64 = w.ctx.db.with(|c| c.query_row("select count(*) from slots", [], |r| r.get(0))).unwrap();
-    assert_eq!(left, 0);
+    assert_eq!(left, 1, "the earlier fork remains for the sweep");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_and_is_deleted_by_the_next_job() {
+async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_for_the_sweep() {
     let w = world("run", None).await;
     w.sb.state(|s| {
         s.tester_done = true;
@@ -597,7 +597,7 @@ async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_and_is_deleted
     assert!(w.ctx.db.take_slot(1, 99).unwrap().is_none(), "and never handed to another job");
     assert!(!w.ctx.db.drop_slot_if(1, "/sb/other").unwrap(), "a record is only forgotten for the sandbox it names");
 
-    // The project's next job (a branch run) deletes it first.
+    // The next branch run can proceed while the previous fork still awaits the sweep.
     w.sb.state(|s| s.fail_remove = false);
     w.ctx
         .db
@@ -608,8 +608,8 @@ async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_and_is_deleted
         .unwrap();
     let job = w.ctx.db.job(2).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the next job ends");
-    assert_eq!(w.sb.state(|s| s.removes.first().cloned()), Some(SB.to_string()), "the left-over fork sandbox is deleted");
-    assert_eq!(fork_slots(), 0);
+    assert!(w.sb.state(|s| s.removes.is_empty()), "job startup does not race the cleanup sweep");
+    assert_eq!(fork_slots(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

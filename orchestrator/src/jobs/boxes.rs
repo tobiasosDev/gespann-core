@@ -62,17 +62,6 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
     if db.slots(p.id)?.iter().any(|slot| slot.job_id == Some(cx.job.id) && !on_provider(slot)) {
         bail!("This job's sandbox belongs to a different provider. Start a new run on the current provider.");
     }
-    // Fork sandboxes a stopped job left behind, or that could not be deleted then, go first; nothing ever
-    // reuses them. One that still cannot be deleted stays marked and is tried again next time.
-    for s in db.orphan_fork_slots(p.id)?.into_iter().filter(on_provider) {
-        let _ = sb.stop(&s.sandbox_id).await;
-        match sb.remove(&s.sandbox_id).await {
-            Ok(()) => {
-                db.drop_slot_if(s.id, &s.sandbox_id)?;
-            }
-            Err(e) => crate::log("warn", &format!("could not delete the fork sandbox {} yet: {e:#}", s.sandbox_id)),
-        }
-    }
     let take = || if fork { db.own_fork_slot(p.id, cx.job.id) } else { db.take_slot_on(p.id, cx.job.id, Some(&provider)) };
     let mut slot = take()?;
     // A sandbox deleted by hand, or made by the provider the instance used before, is replaced.
