@@ -146,9 +146,11 @@ Once teardown is confirmed and the server has the proof, the sandbox drops its c
 proof and bulky logs. It keeps the result and state files for a worker takeover. The next
 run removes completed directories whose proof was copied. Completed directories with
 uncopied proof are kept for up to seven days and share a 1 GiB budget per reused sandbox.
-The current run and directories with unconfirmed teardown are preserved. Service logs
-are limited to 16 MiB per background command. If the disk still has less than 128 MiB
-available, the job asks the operator to check the sandbox disk before starting another run.
+The current run and directories with unconfirmed teardown are preserved. If this cleanup
+fails, the run goes on and the next run tries again. Each background command's log stays
+under 16 MiB: past that, gespann keeps its first 256 KiB and its newest output, with a line
+that says how much was dropped, so a crash's last lines still reach the run. If the disk
+still has less than 128 MiB available after the cleanup, the run stops and says so.
 
 ## Parallel jobs
 

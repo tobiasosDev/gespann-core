@@ -486,16 +486,48 @@ async function runStep(ctx: RunContext, step: Step, timeoutMs: number, state?: S
   return { ok, timedOut: expired, stdout: scrub(r.stdout), status };
 }
 
-const SERVICE_LOG_BYTES = 16 * 1024 * 1024;
+/** A background command's log stays under `bytes`: its first `headBytes` and its newest output. */
+export const serviceLog = { bytes: 16 * 1024 * 1024, headBytes: 256 * 1024 };
+
+// Reads the command's output and appends it to the log. Once the log passes its limit, the middle
+// goes: the head stays for context, then a line says how much was dropped, then the newest output,
+// where a crash leaves its error. Never exits early, so a noisy service keeps running.
+const LOG_DRAIN = `const fs = require("fs");
+const [file, cap, head] = [process.argv[1], Number(process.argv[2]), Number(process.argv[3])];
+const keep = Math.max(4096, Math.floor((cap - head) / 2));
+const fd = fs.openSync(file, "a+");
+let size = fs.fstatSync(fd).size, dropped = 0, marker = 0;
+process.stdin.on("data", (chunk) => {
+  try {
+    fs.writeSync(fd, chunk);
+    size += chunk.length;
+    if (size <= cap) return;
+    const start = Math.max(head + marker, size - keep);
+    const tail = Buffer.alloc(size - start);
+    fs.readSync(fd, tail, 0, tail.length, start);
+    const newline = tail.indexOf(10);
+    const cut = newline >= 0 && newline < 4096 ? newline + 1 : 0;
+    dropped += start + cut - head - marker;
+    const note = Buffer.from("\\n[gespann: " + dropped + " bytes of this log were dropped here to keep it under " + Math.round(cap / 1048576) + " MiB; the newest output follows]\\n");
+    fs.ftruncateSync(fd, head);
+    fs.writeSync(fd, note);
+    fs.writeSync(fd, tail.subarray(cut));
+    marker = note.length;
+    size = head + marker + tail.length - cut;
+  } catch {}
+});
+process.stdin.on("error", () => {});`;
 
 /** Starts a long-running command in its own process group so teardown can stop all of it. */
 function background(ctx: RunContext, name: string, command: string): ChildProcess {
   const up = localSpan(ctx.work, "Prepare step", scrub(name));
   const file = join(ctx.work, `${stepFileName(name)}.log`);
   const fd = openSync(file, "a");
-  // Keep draining output after the log fills, so a noisy service can keep running.
-  const bounded = 'exec bash -c "$1" > >({ head -c "$2"; cat >/dev/null; } >&2) 2>&1';
-  const child = spawn("bash", ["-c", bounded, "gespann-log", command, String(Math.max(0, SERVICE_LOG_BYTES - fstatSync(fd).size))], { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
+  // Ends once the drain wrote the end of the output, with the command's status or its signal.
+  const bounded = 'exec 2>/dev/null; bash -c "$1" > >(exec "$2" -e "$3" "$4" "$5" "$6") 2>&1; s=$?; wait "$!"; ' +
+    'if [ "$s" -gt 128 ]; then trap - "$((s - 128))"; kill -"$((s - 128))" "$$"; fi; exit "$s"';
+  const limits = [String(serviceLog.bytes), String(Math.min(serviceLog.headBytes, serviceLog.bytes))];
+  const child = spawn("bash", ["-c", bounded, "gespann-log", command, process.execPath, LOG_DRAIN, file, ...limits], { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
   closeSync(fd);
   child.on("error", (error) => log(ctx, `✗ ${name}: ${error.message}`));
   child.unref();

@@ -326,7 +326,13 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     };
     if !cancelled() {
         let base = base_id(run);
-        cx.jr.step("prune.runs", || prune_runs(cx, b, [&first, &again, &base])).await?;
+        // Housekeeping never fails the run: only a full disk does. The next run's prune tries again.
+        if let Err(e) = cx.jr.step("prune.runs", || prune_runs(cx, b, [&first, &again, &base])).await {
+            if e.is::<DiskFull>() {
+                return Err(e);
+            }
+            cx.log(&format!("could not reclaim old run data in the sandbox; the next run tries again: {e:#}"));
+        }
     }
     let first_dir = format!("{}/runs/{first}", b.gespann);
     let mut dir = first_dir.clone();
@@ -1436,11 +1442,24 @@ async fn prune_runs(cx: &Cx<'_>, b: &Sbx, active: [&str; 3]) -> Result<()> {
     let [first, again, base] = active.map(q);
     let command = format!("node -e {} {} {first} {again} {base}", q(include_str!("prune-runs.cjs")), q(&b.gespann));
     let r = cx.sb().exec(&b.id, &with_env(b, &command), 30).await?;
-    if r.exit_code != Some(0) {
-        bail!("Could not reclaim space for this run. Check the sandbox disk and start a new run. {}", tail(&r.stderr, 400));
+    match r.exit_code {
+        Some(0) => Ok(()),
+        Some(3) => Err(DiskFull.into()),
+        _ => bail!("the cleanup script failed: {}", tail(&format!("{}{}", r.stdout, r.stderr), 400)),
     }
-    Ok(())
 }
+
+/// The sandbox disk stays almost full after old run data went.
+#[derive(Debug)]
+struct DiskFull;
+
+impl std::fmt::Display for DiskFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The sandbox disk has less than 128 MiB free, even after old run data was removed, so this run could not start. Start a new run. If this happens again, the sandbox disk needs more space: on a self-hosted instance, check the sandbox's disk; on app.gespann.app, contact support.")
+    }
+}
+
+impl std::error::Error for DiskFull {}
 
 /// The server has the proof and teardown finished. Drop bulky data while retaining
 /// control files such as result.json for a worker that takes over before publication.

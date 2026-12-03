@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { probe } from "../src/verify/readiness.ts";
 import { VIEWPORTS } from "../src/verify/viewports.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
-import { finish, prepare, type RunContext } from "../src/verify/run.ts";
+import { finish, prepare, serviceLog, type RunContext } from "../src/verify/run.ts";
 
 function context(t: TestContext): RunContext {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gespann-readiness-")));
@@ -119,6 +119,29 @@ services:
       assert.equal(p.prepareFailure?.code, "service-exited");
     });
   }
+});
+
+test("a noisy service that crashes past the log limit still reports its last lines", async (t) => {
+  const limits = { ...serviceLog };
+  Object.assign(serviceLog, { bytes: 256 * 1024, headBytes: 16 * 1024 });
+  t.after(() => Object.assign(serviceLog, limits));
+  const web = await server(t, (_, res) => { res.end("ok"); });
+  const c = context(t);
+  const r = parseRecipe(recipe(web, `  readiness:
+    - {name: Worker, url: ${web}/worker/health}
+services:
+  - name: Worker
+    run: 'touch "$GESPANN_WORK/ready"; while [ ! -f "$GESPANN_WORK/up" ]; do sleep 0.02; done; seq -f "noise line %g" 1 60000; echo "FATAL: database connection refused" >&2; exit 3'
+    ready: 'test -f "$GESPANN_WORK/ready"'
+`).replace('touch "$GESPANN_WORK/up"', 'touch "$GESPANN_WORK/up"; sleep 1'));
+  const p = await prepare(c, r);
+  assert.equal(p.prepareFailure?.code, "service-exited");
+  assert.match(p.error ?? "", /exit 3.*FATAL: database connection refused/s);
+  const log = readFileSync(join(c.work, "Worker.log"), "utf8");
+  assert.ok(Buffer.byteLength(log) <= 256 * 1024, `the log stays under its limit: ${Buffer.byteLength(log)} bytes`);
+  assert.ok(log.startsWith("noise line 1\n"), "the head stays for context");
+  assert.match(log, /\[gespann: \d+ bytes of this log were dropped here/);
+  assert.ok(log.trimEnd().endsWith("FATAL: database connection refused"), "the end of the log is kept");
 });
 
 test("a hung probe reports the URL when its own deadline runs out", async (t) => {

@@ -54,6 +54,8 @@ struct State {
     default_recipe_only: bool,
     invalid_repo_recipe: bool,
     missing_saved_recipe: bool,
+    /// How the run-data cleanup answers: "error" (its script fails), "transport" (no answer) or "full".
+    prune_fault: Option<&'static str>,
     /// The provider fails to delete sandboxes.
     fail_remove: bool,
     fail_start: bool,
@@ -165,6 +167,14 @@ impl Sandboxes for FakeSandboxes {
             s.exec_ids.push(id.into());
         });
         if command.contains("timings.jsonl") && self.state(|s| s.stall_timing) { std::future::pending::<()>().await; }
+        if command.contains("tornDown") {
+            match self.state(|s| s.prune_fault) {
+                Some("transport") => anyhow::bail!("sandbox service POST /exec: connection reset"),
+                Some("error") => return Ok(CommandResult { exit_code: Some(1), stdout: String::new(), stderr: "EACCES: permission denied".into(), timed_out: false }),
+                Some("full") => return Ok(CommandResult { exit_code: Some(3), stdout: String::new(), stderr: "less than 128 MiB free".into(), timed_out: false }),
+                _ => {}
+            }
+        }
         if command.contains("2>&1 && git clean -fdq 2>&1") && self.state(|s| s.fail_base_checkout) {
             if let Some(db) = self.state(|s| if s.cancel_base { s.db.clone() } else { None }) {
                 db.with(|c| c.execute("update runs set status='cancelled',error='superseded by a newer push' where id=1", []))?;
@@ -1308,4 +1318,35 @@ async fn a_completed_test_reclaims_its_bulky_work_after_collecting_proof() {
     let cleanup = commands.iter().find(|cmd| cmd.contains("rm -rf") && cmd.contains("recording.raw.mp4")).unwrap();
     assert!(cleanup.contains("work/codex.jsonl") && cleanup.contains("work/*.log"), "{cleanup}");
     assert!(!cleanup.contains("work/state.json"), "state is needed after a worker takeover");
+}
+
+#[tokio::test]
+async fn a_failed_run_data_cleanup_does_not_fail_the_run() {
+    for fault in ["error", "transport"] {
+        let w = world("run", None).await;
+        w.sb.state(|s| {
+            s.tester_done = true;
+            s.prune_fault = Some(fault);
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        process(w.ctx.clone(), job).await;
+        assert_eq!(result_of(&w).0.as_deref(), Some("PASS"), "{fault}");
+        assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{fault}");
+        let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+        assert!(log.contains("could not reclaim old run data in the sandbox; the next run tries again"), "{fault}: {log}");
+    }
+}
+
+#[tokio::test]
+async fn a_full_sandbox_disk_stops_the_run_with_what_to_do() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.prune_fault = Some("full");
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    process(w.ctx.clone(), job).await;
+    let error: String = w.ctx.db.with(|c| c.query_row("select coalesce(error, '') from jobs where id = 1", [], |r| r.get(0))).unwrap();
+    assert!(error.contains("less than 128 MiB free") && error.contains("Start a new run"), "{error}");
+    assert_eq!(w.sb.started("codex exec"), 0, "nothing is tested on a full disk");
 }
