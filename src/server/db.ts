@@ -1147,10 +1147,6 @@ export class Db {
         return "stale";
       }
       const previous = this.prClosure(projectId, pr);
-      if (previous?.merged) {
-        this.sql.exec("commit");
-        return "unchanged";
-      }
       this.run("insert into pr_state_revisions (project_id, pr, revision) values (?, ?, 1) on conflict (project_id, pr) do update set revision = revision + 1", projectId, pr);
       if (!closed) this.run("delete from pulls where project_id = ? and pr = ?", projectId, pr);
       else
@@ -1163,7 +1159,7 @@ export class Db {
           closed.title ?? null,
         );
       this.sql.exec("commit");
-      return !!previous !== !!closed || closed?.merged ? "changed" : "unchanged";
+      return !!previous !== !!closed || !!previous?.merged !== !!closed?.merged ? "changed" : "unchanged";
     } catch (err) {
       this.sql.exec("rollback");
       throw err;
