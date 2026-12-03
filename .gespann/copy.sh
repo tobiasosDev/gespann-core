@@ -42,6 +42,7 @@ case "${1:?expected build, provider, server-module, allowlist, up or down}" in
     revision=$(git rev-parse --short=12 HEAD)
     production="gespann-acceptance:$revision"
     image="gespann-acceptance-runtime:$revision"
+    cp -R "$GESPANN_PROJECT/fixture-tools" "$core_context/fixture-tools"
     install -d "$core_context/comment-renderer"
     cp "$GESPANN_PROJECT"/comment-renderer/{package.json,package-lock.json,comment-markdown.mjs} "$core_context/comment-renderer/"
     node "$GESPANN_PROJECT/cache-build.mjs" Dockerfile > "$build_dir/App.Dockerfile"

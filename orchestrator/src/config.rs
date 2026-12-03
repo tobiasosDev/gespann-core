@@ -260,7 +260,7 @@ impl Config {
             remote,
             macos,
             max_parallel,
-            gespann_ref: nonempty("GESPANN_REF").unwrap_or_else(|| "main".into()),
+            gespann_ref: nonempty("GESPANN_REF").unwrap_or_default(),
             lite_bundled_runner: lite && nonempty("GESPANN_REF").is_none(),
             codex_api,
             health_port,
