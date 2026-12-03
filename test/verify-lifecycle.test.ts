@@ -5,6 +5,9 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { finish, prepare, runCaptured, type RunContext } from "../src/verify/run.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 function context(t: TestContext): RunContext {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gespann-lifecycle-")));
@@ -15,7 +18,7 @@ function context(t: TestContext): RunContext {
 const BASE = `
 version: 1
 trigger: { paths: ["**"] }
-env: { up: "true", down: "true", url: "ios-simulator://test.copy" }
+env: { up: "true", down: "true", url: $TEST_COPY_URL }
 `;
 
 test("a setup step that exits zero after the deadline still fails and cleanup runs", async (t) => {

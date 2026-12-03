@@ -11,6 +11,9 @@ import { testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { finish, prepare } from "../src/verify/run.ts";
 import { judge } from "../src/verify/verdict.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 // A throwaway RSA key, only to sign the app JWT for the fake GitHub below.
 const TEST_KEY = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
@@ -102,7 +105,7 @@ test("finish requires a goal for each issue in issues.json", async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-issues-")));
   writeFileSync(join(dir, "verify.yml"), "");
   const c = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
-  const r = parseRecipe("version: 1\ntrigger: { paths: [\"**\"] }\nenv:\n  up: \"true\"\n  down: \"true\"\n  url: http://localhost:1\n");
+  const r = parseRecipe("version: 1\ntrigger: { paths: [\"**\"] }\nenv:\n  up: \"true\"\n  down: \"true\"\n  url: $TEST_COPY_URL\n");
   assert.ok((await prepare(c, r)).ok);
   mkdirSync(c.out, { recursive: true });
   writeFileSync(join(c.work, "issues.json"), JSON.stringify([{ ref: "#12", url: "u" }]));

@@ -14,6 +14,9 @@ import { open as openKey, seal as sealKey } from "../src/server/openrouter.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { finish, prepare } from "../src/verify/run.ts";
 import { judge } from "../src/verify/verdict.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 const KEY = `lin_api_${"a".repeat(40)}`;
 
@@ -180,7 +183,7 @@ test("a Linear goal links to its issue: finish adds the url, the PR comment link
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-linear-")));
   writeFileSync(join(dir, "verify.yml"), "");
   const c = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
-  const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:1\n');
+  const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: $TEST_COPY_URL\n');
   assert.ok((await prepare(c, r)).ok);
   mkdirSync(c.out, { recursive: true });
   writeFileSync(join(c.work, "issues.json"), JSON.stringify([{ ref: "#2", url: "https://github.com/acme/shop/issues/2" }, { ref: "ENG-12", url: "https://linear.app/acme/issue/ENG-12/x" }]));

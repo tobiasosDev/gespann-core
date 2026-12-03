@@ -7,6 +7,9 @@ import { parseRecipe } from "../src/verify/recipe.ts";
 import { contextOf, expand, finish, prepare, readEnvFile, runCaptured, switchFlag, withSettled, type RunContext } from "../src/verify/run.ts";
 import { judge, mergeSettled } from "../src/verify/verdict.ts";
 import { DEFAULT_CHECKS, setupPrompt, suggestPrompt, testerPrompt } from "../src/verify/prompt.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 function ctx(): RunContext {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-run-")));
@@ -28,7 +31,7 @@ flags: { run: 'echo "flag-a: on"' }
 env:
   up: 'echo up >> "$GESPANN_WORK/order"'
   down: 'echo down >> "$GESPANN_WORK/order"'
-  url: http://127.0.0.1:$PORT/
+  url: $TEST_COPY_URL
 alongside:
   - { name: golden, run: 'echo "golden ok" > "$GESPANN_WORK/golden.md"', output: golden.md }
 cleanup:
@@ -57,7 +60,7 @@ test("prepare brings the copy up, passes values through GESPANN_ENV, finish tear
   const c = ctx();
   const r = parseRecipe(RECIPE);
   const p = await prepare(c, r);
-  assert.deepEqual(p, { ok: true, url: "http://127.0.0.1:4321/" });
+  assert.deepEqual(p, { ok: true, url: process.env.TEST_COPY_URL });
   assert.equal(readEnvFile(join(c.work, "env")).PR, "7");
   assert.equal(readFileSync(join(c.work, "flags.md"), "utf8").trim(), "flag-a: on");
   writeFileSync(join(c.out, "home.png"), Buffer.from("89504e470d0a1a0a0000000d", "hex"));
@@ -482,12 +485,12 @@ test("a step that ignores SIGTERM ends by SIGKILL soon after its timeout", async
 test("a daemon a step leaves behind neither holds the step nor dies of its closed pipe", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gespann-daemon-"));
   const t0 = Date.now();
-  const r = await runCaptured("bash", ["-c", "(while true; do echo spam; sleep 0.01; done) & echo $!; echo started"], { cwd: dir, env: process.env, timeout: 30_000, max: 1000 });
-  const pid = Number(r.stdout.split("\n")[0]);
+  const r = await runCaptured("bash", ["-c", "(while true; do echo spam; sleep 0.01; done) & echo $! >&2; echo started >&2"], { cwd: dir, env: process.env, timeout: 30_000, max: 1000 });
+  const pid = Number(r.stderr.split("\n")[0]);
   try {
     assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
     assert.equal(r.status, 0);
-    assert.match(r.stdout, /started/);
+    assert.match(r.stderr, /started/);
     await new Promise((d) => setTimeout(d, 500));
     assert.doesNotThrow(() => process.kill(pid, 0), "the daemon still writes, into /dev/null");
     assert.deepEqual(readdirSync(dir), [], "nothing it writes is kept");

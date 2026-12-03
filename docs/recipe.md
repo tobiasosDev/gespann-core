@@ -51,8 +51,15 @@ env:
   up: |
     docker compose -p "verify-$GESPANN_RUN" up -d --wait
     echo "WEB_URL=http://127.0.0.1:$(docker compose -p "verify-$GESPANN_RUN" port web 3000 | cut -d: -f2)" >> "$GESPANN_ENV"
+    echo "WORKER_URL=http://127.0.0.1:$(docker compose -p "verify-$GESPANN_RUN" port worker 3001 | cut -d: -f2)" >> "$GESPANN_ENV"
   down: docker compose -p "verify-$GESPANN_RUN" down -v
   url: $WEB_URL
+  readiness:
+    - name: API
+      url: $WEB_URL/api/health
+    - name: Worker
+      url: $WORKER_URL/health
+  # origins: [$TEST_LOGIN_ORIGIN]  # optional extra origin for a test sign-in provider
 
 replay:
   misses: $GESPANN_WORK/misses
@@ -90,7 +97,7 @@ Then a run executes the recipe in this order. Steps marked *always* run even whe
 2. `services` start; each waits for its `ready` command
 3. `flags`
 4. `env.up`, then the repair's data script for this run (`--data`, second attempt only)
-5. `alongside` checks start in the background
+5. gespann checks that the copy is ready, then starts the `alongside` checks in the background
 6. the tester works against `env.url`
 7. the run waits for the `alongside` checks
 8. `verdict.json` is validated. When the PR resolves GitHub issues (`Fixes #12`, or linked in the PR sidebar) or, with Linear or Jira connected in Settings, Linear or Jira issues (`ENG-123` in the branch or title, `Fixes ENG-123` in the description, or for Linear the PR attached in Linear), the server writes their title and description to `$GESPANN_WORK/issues.md` (for a Jira Cloud issue also the text of up to 3 Confluence pages it links, in its description or as a Jira link, read with the Jira credentials) and their refs to `issues.json`; the tester then judges each issue's goal (`goals` in `verdict.json`: met, missed or blocked), and a missed goal fails the run
@@ -102,6 +109,14 @@ Each foreground prepare command gets the time remaining on the shared `timeout` 
 The runner gives `env.down` and each `cleanup` command up to ten minutes each. Each building-block removal gets up to one minute. The next command still runs after a timeout. Process groups get a short, bounded wait to stop. If gespann cannot read the run state, finish still removes building-block containers and runs `cleanup`. It also runs `env.down` if it finds evidence that `env.up` ran. Finish reports cleanup as unknown when it cannot confirm the process groups stopped.
 
 Each alongside check has its own exit status file, even if two names produce the same log filename. Reusing a run directory tears down the previous copy and clears its work and output files before starting the next one.
+
+## Readiness
+
+After `env.up` and any repair data script, gespann requests `env.url` and every URL in `env.readiness` in parallel. Add one named entry per critical HTTP dependency, such as an API or a worker with a health endpoint. URLs can use variables written to `GESPANN_ENV`. Each must answer an unauthenticated GET with HTTP 2xx. Transient startup failures are retried within a shared five-second window, or the remaining setup time if shorter.
+
+Redirects can lead to any origin already declared by a probe URL, or one of the extra test origins in `env.origins`. An origin includes the scheme, host and port. Use those extra origins for a separate sign-in service on the test copy. For `ios-simulator://<bundle id>`, gespann checks the app is running in the booted simulator and also requests any declared HTTP readiness URLs.
+
+A declared background service must still be running when the tester starts. Its existing `ready` command runs at startup and can export variables. If the service exits, gespann reports its last log lines and includes its readiness URL when the check has the same name. A failed probe blocks the run before the tester starts and records the check name, failing address when available and reason in `prepareFailure`.
 
 ## When the copy lacks something
 
@@ -155,7 +170,9 @@ Every command runs with `sh -c` in the repo root. These variables are set:
 | `setup[]` | | `{name, run}` |
 | `services[]` | | `{name, run, ready?, readyTimeout?}`: background processes for the whole run. `ready` is polled every second until it exits 0 (default 60 s). |
 | `flags` | | `{run, admin?, switch?}`: `run` prints the flag state the tester judges against; `admin` is the page where it switches a flag; `switch` is a command that switches one flag on the running copy, with `GESPANN_FLAG` (the key) and `GESPANN_FLAG_STATE` (`on` or `off`), and exits 0 once the copy runs in that state. See [Feature flags](#feature-flags). |
-| `env` | yes | `{up, down, url}`: `url` is where the tester finds the copy, `http(s)://…`, or for an iOS app in a macOS sandbox `ios-simulator://<bundle id>` (the app on the booted simulator) |
+| `env` | yes | `{up, down, url, readiness?, origins?}`: `url` is where the tester finds the copy, `http(s)://…`, or for an iOS app in a macOS sandbox `ios-simulator://<bundle id>` (the app on the booted simulator) |
+| `env.readiness[]` | | `{name, url}`: additional health endpoints required before testing. |
+| `env.origins` | | additional HTTP(S) test origins allowed as redirect targets. |
 | `replay.misses` | | directory where your own replay layer writes one file per request it had no recording for. A replay miss is never a failed check. gespann's own proxy (`access[].proxy`) needs no such entry. |
 | `alongside[]` | | `{name, run, output?, required?}`: scripted checks beside the tester. `output` is a file in `GESPANN_WORK` the tester reads. With `required` (default true) a non-zero exit fails the run. |
 | `login` | | `{user, password, path?, note?}`: an account that exists only on the copy. Never a real credential. |

@@ -108,6 +108,10 @@ export interface Environment {
   down: string;
   /** Base URL of the app under test; `$VAR` refers to $GESPANN_ENV or the process environment. */
   url: string;
+  /** Other test origins that readiness requests may follow redirects to. */
+  origins?: string[];
+  /** Additional HTTP endpoints that must answer before testing. */
+  readiness?: { name: string; url: string }[];
 }
 
 export interface Alongside extends Step {
@@ -355,8 +359,25 @@ export function parseRecipe(text: string): Recipe {
   if (label) trigger.label = label;
   if (t && trigger.paths.length === 0 && !label) problems.push("trigger: needs paths or a label, or no PR would ever run");
 
-  const e = top.obj("env", true)?.fields(["up", "down", "url"]);
-  const env: Environment = { up: e?.str("up", true) ?? "", down: e?.str("down", true) ?? "", url: e?.str("url", true) ?? "" };
+  const e = top.obj("env", true)?.fields(["up", "down", "url", "origins", "readiness"]);
+  const readiness = e?.list("readiness").map((check) => {
+    check.fields(["name", "url"]);
+    return { name: check.str("name", true), url: check.str("url", true) };
+  }) ?? [];
+  const checkNames = new Set(["env.url"]);
+  for (const { name } of readiness) {
+    if (!name) continue;
+    if (checkNames.has(name)) problems.push(`env.readiness: duplicate check name "${name}"`);
+    checkNames.add(name);
+  }
+  const origins = e?.strings("origins") ?? [];
+  const env: Environment = {
+    up: e?.str("up", true) ?? "",
+    down: e?.str("down", true) ?? "",
+    url: e?.str("url", true) ?? "",
+    ...(origins.length ? { origins } : {}),
+    ...(readiness.length ? { readiness } : {}),
+  };
 
   const services = top.list("services").map((s) => {
     const base = step(s, ["ready", "readyTimeout"]);
