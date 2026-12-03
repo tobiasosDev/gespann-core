@@ -49,7 +49,7 @@ export interface LiteDeps {
   codexReady: (userId: number) => boolean;
 }
 
-const VERSION = "0.3.1";
+const VERSION = "0.3.2";
 /** From 2025-06-18 on: tool results use resource_link for the recording. */
 const PROTOCOLS = ["2025-11-25", "2025-06-18"];
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };

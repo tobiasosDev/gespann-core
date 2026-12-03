@@ -39,3 +39,77 @@ echo "+++ browser layout, keyboard and accessibility"
 npm ci --prefix .gespann/comment-renderer --no-audit --no-fund
 PLAYWRIGHT_SKIP_BROWSER_GC=1 npx --no-install playwright install --only-shell chromium
 npm run test:browser
+echo "+++ prebuilt CLI installs from Git"
+package_test_dir=$(mktemp -d)
+image="gespann-cli-smoke:$(basename "$package_test_dir")"
+trap 'docker image rm "$image" >/dev/null 2>&1 || true; rm -rf "$package_test_dir"' EXIT
+version=$(node -p "require('./package.json').version")
+repo="$package_test_dir/package"
+bash scripts/package-cli.sh "$repo"
+
+check_installed_cli() {
+  local prefix=$1
+  local expected_version=$2
+  "$prefix/bin/gespann" --help
+  test "$("$prefix/bin/gespann" --version)" = "$expected_version"
+  "$prefix/bin/gespann" lite start --help
+  test -s "$prefix/lib/node_modules/gespann/dist/web/index.html"
+}
+
+check_install() {
+  local spec=$1
+  local prefix=$2
+  local expected_version=$3
+  local -a options=(--prefix "$prefix" --cache "$prefix/cache" --no-audit --no-fund)
+  if [[ "$(npm --version | cut -d. -f1)" -ge 12 ]]; then
+    options+=(--allow-git=root)
+  fi
+  (
+    cd "$package_test_dir"
+    npm i -g "$spec" "${options[@]}"
+    check_installed_cli "$prefix" "$expected_version"
+  )
+}
+
+check_install "git+file://$repo#cli-v$version" "$package_test_dir/from-build" "$version"
+
+echo "+++ the README install command works"
+install=$(node scripts/read-cli-release.mjs < README.md)
+(
+  export npm_config_prefix="$package_test_dir/from-readme"
+  export npm_config_cache="$package_test_dir/from-readme-cache"
+  expected_version=$version
+  if [[ "$install" == "git clone "* ]]; then
+    # Exercise the documented clone and install against the commit under test.
+    export GIT_CONFIG_COUNT=1
+    export GIT_CONFIG_KEY_0="url.file://$PWD.insteadOf"
+    export GIT_CONFIG_VALUE_0=https://github.com/tobiasosDev/gespann-core.git
+  else
+    expected_version=${install#*#cli-v}
+    expected_version=${expected_version%% *}
+  fi
+  cd "$package_test_dir"
+  bash -euo pipefail -c "$install"
+  check_installed_cli "$npm_config_prefix" "$expected_version"
+)
+
+echo "+++ npm pack builds an installable tarball from clean source"
+source_dir="$package_test_dir/source"
+mkdir "$source_dir"
+git archive HEAD | tar -x -C "$source_dir"
+(
+  cd "$source_dir"
+  if npm pack >"$package_test_dir/pack.log" 2>&1; then
+    echo "Packing with missing build dependencies unexpectedly succeeded." >&2
+    exit 1
+  fi
+  grep -F 'Run npm ci to install build dependencies' "$package_test_dir/pack.log"
+)
+ln -s "$PWD/node_modules" "$source_dir/node_modules"
+(cd "$source_dir" && npm pack --pack-destination "$package_test_dir")
+check_install "$package_test_dir/gespann-$version.tgz" "$package_test_dir/from-tarball" "$version"
+
+echo "+++ the Docker image ships the CLI and web build"
+docker build --tag "$image" .
+test "$(docker run --rm "$image" gespann --version)" = "$version"
+docker run --rm "$image" gespann --help

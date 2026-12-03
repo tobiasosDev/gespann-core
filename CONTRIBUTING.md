@@ -53,6 +53,20 @@ and unused exemptions. When you fix a violation, delete its line.
 
 See [how CI reviews allowlist changes](test/browser/README.md).
 
+## Package a CLI version
+
+For a local tarball, start with `npm ci`, then run `npm pack`. Packing builds the CLI and web app before creating the archive.
+
+Merge the changes and the version bump to `main` first. Update `package.json` and the lockfile with `npm version <version> --no-git-tag-version` and set the same version in `src/cli.ts` and `src/server/mcp.ts`. Build releases only from merged source on `main`. Keep the active GitHub branch ruleset for `cli-v*` that restricts updates and deletions with no bypass actors. This still allows creating a branch for a new version.
+
+With Node 24, check out the merged commit for that version in a clean working tree. Run:
+
+```bash
+bash scripts/release-cli.sh <version>
+```
+
+Open a follow-up PR with the README install line printed by the script. CI runs the documented install and tests the Git package and tarball built from the PR's own source.
+
 ## Commits and pull requests
 
 - One topic per PR. Add or change tests with the code.
