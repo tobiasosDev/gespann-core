@@ -42,6 +42,20 @@ fn excluded(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
+/// Every token of `tokens`, groups opened, each group also kept whole (for what follows a name).
+fn flatten(tokens: proc_macro2::TokenStream) -> Vec<proc_macro2::TokenTree> {
+    let mut out = Vec::new();
+    for t in tokens {
+        if let proc_macro2::TokenTree::Group(g) = &t {
+            out.push(t.clone());
+            out.extend(flatten(g.stream()));
+        } else {
+            out.push(t);
+        }
+    }
+    out
+}
+
 fn text<T: ToTokens>(t: &T) -> String {
     t.to_token_stream().to_string()
 }
@@ -117,6 +131,43 @@ impl<'ast> Visit<'ast> for Body<'_> {
 
     // A closure or block inside a function is that function's; a nested `fn` or `impl` is its own.
     fn visit_item(&mut self, _: &'ast syn::Item) {}
+
+    /// A macro's tokens (`format!`, `json!`, `tokio::select!`, …) are code too: read as expressions where
+    /// they are (`format!("…", a.b())`), otherwise searched token by token, so nothing hides inside one.
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        use syn::punctuated::Punctuated;
+        if let Ok(exprs) = m.parse_body_with(Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated) {
+            for e in &exprs {
+                self.visit_expr(e);
+            }
+            return;
+        }
+        let tokens: Vec<proc_macro2::TokenTree> = flatten(m.tokens.clone());
+        for (i, t) in tokens.iter().enumerate() {
+            let proc_macro2::TokenTree::Ident(name) = t else { continue };
+            let name = name.to_string();
+            let dot_before = i > 0 && matches!(&tokens[i - 1], proc_macro2::TokenTree::Punct(p) if p.as_char() == '.');
+            let call_after = matches!(tokens.get(i + 1), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis);
+            if READERS.contains(&name.as_str()) && call_after {
+                self.add(format!("reads {name}"));
+            }
+            if SINKS.contains(&name.as_str()) && dot_before && call_after {
+                self.add(format!("sends {name} (inside a macro)"));
+            }
+            if name == "deliver" && call_after {
+                self.add("delivers".into());
+            }
+            if name == "open" && call_after && tokens.get(i + 1).is_some_and(|g| g.to_string().contains("secret")) {
+                self.add("reads open".into());
+            }
+            if name == "key" && dot_before && !call_after && self.endpoint {
+                self.add("reads the endpoint key".into());
+            }
+            if name == "Direct" && matches!(tokens.get(i + 1), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Brace) {
+                self.add("makes Direct".into());
+            }
+        }
+    }
 }
 
 /// The production code of the crate whose sources `read` returns (`None`: no such file), starting at `roots`.
@@ -392,7 +443,9 @@ fn the_scan_finds_a_second_write_path_wherever_it_sits() {
         (
             PathBuf::from("/c/src/jobs/boxes.rs"),
             "fn before() {}\n#[cfg(test)]\nfn helper() {}\nasync fn after(db: Db, sb: S) { let k = db.agent_key(1, p); sb.write_file(id, &key_file, k.as_bytes()).await; }\n\
-             fn outer() { fn inner(sb: S) { sb.exec(id, &cmd, 30); } }\n#[test]\nfn not_this() { sb.write_file(id, \"x\", b\"\"); }\n",
+             fn outer() { fn inner(sb: S) { sb.exec(id, &cmd, 30); } }\n#[test]\nfn not_this() { sb.write_file(id, \"x\", b\"\"); }\n\
+             async fn hidden(sb: S, db: Db) { tokio::select! { _ = sb.write_file(id, &in_macro, b\"\") => {}, _ = tick() => {} } }\n\
+             fn said(cfg: Config) -> J { json!({ \"k\": cfg.codex_api.as_ref().map(|a| a.key.clone()), \"g\": db.grok_auth(1) }) }\n",
         ),
         (PathBuf::from("/c/src/jobs/live.rs"), "trait T { fn put(&self, sb: S) { sb.write_file(id, &other, b\"\"); } }\n"),
     ]
@@ -406,6 +459,9 @@ fn the_scan_finds_a_second_write_path_wherever_it_sits() {
         ("jobs::boxes::after", "sends write_file & key_file"),
         ("jobs::boxes::outer::inner", "sends exec & cmd"),
         ("jobs::live::T::put", "sends write_file & other"),
+        ("jobs::boxes::hidden", "sends write_file (inside a macro)"),
+        ("jobs::boxes::said", "reads the endpoint key"),
+        ("jobs::boxes::said", "reads grok_auth"),
     ] {
         assert!(found.contains(&(at.to_string(), what.to_string())), "{at}: {what} not found in {found:#?}");
     }
