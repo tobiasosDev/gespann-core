@@ -276,10 +276,9 @@ if (!external) {
     worker.startWorker({ ...deps, sandboxes }, parallel);
   }
 }
-const app = createApp({
-  ...deps, ...appProviders, githubReady: () => !!githubApp(config, db),
-  fetch: fixtureFetch,
-});
+const githubReady = () => !!githubApp(config, db);
+const app = createApp({ ...deps, ...appProviders, githubReady });
+appModule.startCiRecovery?.({ ...deps, githubReady });
 if (rustOnly) {
   const { capFor, priorityFor } = await import("/app/dist/server/extension.js");
   const { startPrSync } = await import("/app/dist/server/pulls.js");
