@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { json } from "node:stream/consumers";
-import { gitEnv } from "./fixture-git.mjs";
+import { fixtureCheckoutCommand, gitEnv } from "./fixture-git.mjs";
 
 const home = "/fixture-home";
 const maxOutputBytes = 64 * 1024;
@@ -15,7 +15,7 @@ const maxOutputBytes = 64 * 1024;
 function startCommand(sandbox, command, kind) {
   const cwd = sandbox.directory;
   const prefix = join(cwd, ".npm-global");
-  const child = spawn("bash", ["-c", backingPaths(command, sandbox)], {
+  const child = spawn("bash", ["-c", backingPaths(fixtureCheckoutCommand(command), sandbox)], {
     cwd,
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -27,6 +27,7 @@ function startCommand(sandbox, command, kind) {
       NPM_CONFIG_CACHE: "/opt/fixture/npm-cache",
       NPM_CONFIG_OFFLINE: "true",
       GIT_CONFIG_GLOBAL: gitEnv.GIT_CONFIG_GLOBAL,
+      GESPANN_FIXTURE_GIT_CONFIG: gitEnv.GIT_CONFIG_GLOBAL,
       GIT_CONFIG_NOSYSTEM: gitEnv.GIT_CONFIG_NOSYSTEM,
       GIT_ALLOW_PROTOCOL: gitEnv.GIT_ALLOW_PROTOCOL,
       GIT_TERMINAL_PROMPT: gitEnv.GIT_TERMINAL_PROMPT,

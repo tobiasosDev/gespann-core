@@ -21,6 +21,14 @@ export const gitEnv = {
   GIT_TERMINAL_PROMPT: "0",
 };
 
+// The network-isolated fixture deliberately replaces GitHub with its local bare repositories.
+export function fixtureCheckoutCommand(command) {
+  return command.replace(
+    "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https",
+    'GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$GESPANN_FIXTURE_GIT_CONFIG" GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=file',
+  );
+}
+
 export function fixtureCoreRevision() {
   return execFileSync("git", ["--git-dir", coreRemote, "rev-parse", "refs/heads/main"], {
     encoding: "utf8", env: gitEnv,

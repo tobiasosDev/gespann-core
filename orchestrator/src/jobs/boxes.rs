@@ -279,30 +279,79 @@ pub(crate) fn last_json<T: DeserializeOwned>(text: &str) -> Option<T> {
     text.trim().split('\n').rev().filter(|l| l.starts_with('{')).find_map(|l| serde_json::from_str(l).ok())
 }
 
-/// Fetches with a short-lived installation token that never appears on a command line.
+/// Use a clean Git configuration for network operations on a reused checkout. Keep the
+/// filesystem settings detected by clone and the standard origin used by the rest of the job.
+fn github_git_script(b: &Sbx, url: &str, command: &str, token: &str) -> String {
+    let dot_git = format!("{}/.git", b.repo);
+    let legacy_token = format!("{}/.git-token", b.gespann);
+    format!(
+        r#"set +x
+set -e
+for name in $(env | LC_ALL=C sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do
+    unset "$name"
+done
+unset GESPANN_GIT_TOKEN
+# Older Git also looks under HOME and XDG_CONFIG_HOME for global configuration.
+export HOME=/dev/null XDG_CONFIG_HOME=/dev/null
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
+rm -f -- {legacy_token}
+repo={repo}
+dot_git={dot_git}
+test ! -L "$repo" && test ! -L "$dot_git" || exit 1
+if [ -d "$dot_git" ]; then
+    cfg="$dot_git/config"
+    test ! -d "$cfg"
+    clean=$(mktemp "$dot_git/config.gespann.XXXXXX")
+    trap 'rm -f -- "$clean"' EXIT
+    {{
+        printf '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\thooksPath = /dev/null\n'
+        git config --file "$cfg" --no-includes --type=bool --get-regexp '^core\.(filemode|ignorecase|precomposeunicode|symlinks|logallrefupdates)$' |
+            while read -r key value; do printf '\t%s = %s\n' "${{key#core.}}" "$value"; done
+        printf '[remote "origin"]\n\turl = "%s"\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n' {url}
+    }} > "$clean"
+    mv -f -- "$clean" "$cfg"
+fi
+# Pass the password through the environment to a helper scoped to GitHub HTTPS.
+GESPANN_GIT_TOKEN={token} git -c core.hooksPath=/dev/null -c credential.helper= \
+    -c 'credential.https://github.com.helper=!f() {{ if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$GESPANN_GIT_TOKEN"; fi; }}; f' \
+    -c http.followRedirects=false {command} 2>&1"#,
+        legacy_token = q(&legacy_token),
+        repo = q(&b.repo),
+        dot_git = q(&dot_git),
+        url = q(url),
+        token = q(token),
+    )
+}
+
+/// Use a fresh checkout token for this command, then attempt revocation before returning, even on
+/// a transport error or failed fetch. The credential goes to Git in its environment.
 pub(crate) async fn git(cx: &Cx<'_>, b: &Sbx, p: &Project, command: &str, timeout: u64) -> Result<()> {
-    let sb = cx.sb();
     let token = cx.ctx.ui.git_token(p.id).await?;
-    let token_file = format!("{}/.git-token", b.gespann);
-    sb.exec(&b.id, &format!("mkdir -p {} && umask 077 && : > {token_file}", b.gespann), 30).await?;
-    let ran = async {
-        sb.write_file(&b.id, &token_file, token.as_bytes()).await?;
-        let helper = format!("!f() {{ echo username=x-access-token; echo password=$(cat {token_file}); }}; f");
-        let r = sb.exec(&b.id, &format!("git -c credential.helper= -c credential.helper={} {command} 2>&1", q(&helper)), timeout).await?;
-        if r.exit_code != Some(0) {
-            bail!("git {} failed: {}", command.split(' ').next().unwrap_or(""), tail(&r.stdout, 1500));
-        }
-        Ok(())
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+    let url = github_url(p);
+    let script = github_git_script(b, &url, command, &token);
+    let result = cx.sb().exec(&b.id, &script, timeout).await;
+    if !cx.ctx.ui.revoke_git_token(&token).await {
+        cx.log("Warning: GitHub checkout token revocation failed. The read-only token expires within one hour.");
     }
-    .await;
-    let _ = sb.exec(&b.id, &format!("rm -f {token_file}"), 30).await;
-    ran
+    // A provider error can echo the script it was asked to run.
+    let r = result.map_err(|_| anyhow!("The sandbox did not finish the GitHub checkout command. Try the run again."))?;
+    if r.exit_code != Some(0) {
+        let output = format!("{}{}", r.stdout, r.stderr).replace(&basic, "[redacted]").replace(&token, "[redacted]");
+        bail!("GitHub checkout failed: {}", tail(&output, 1500));
+    }
+    Ok(())
+}
+
+fn github_url(p: &Project) -> String {
+    format!("https://github.com/{}.git", p.repo)
 }
 
 pub(crate) async fn ensure_repo(cx: &Cx<'_>, b: &Sbx, p: &Project) -> Result<()> {
-    let present = cx.sb().exec(&b.id, &format!("test -d {}/.git", b.repo), 30).await?;
+    let present = cx.sb().exec(&b.id, &format!("test -d {}", q(&format!("{}/.git", b.repo))), 30).await?;
     if present.exit_code != Some(0) {
-        git(cx, b, p, &format!("clone --quiet https://github.com/{}.git {}", p.repo, b.repo), 600).await?;
+        let command = format!("clone --quiet --no-checkout --template='' -c core.hooksPath=/dev/null -- {} {}", q(&github_url(p)), q(&b.repo));
+        git(cx, b, p, &command, 600).await?;
     }
     Ok(())
 }
@@ -315,7 +364,7 @@ pub(crate) async fn fetch_branch(cx: &Cx<'_>, b: &Sbx, p: &Project, branch: &str
         return Ok(q(&format!("refs/remotes/origin/{branch}")));
     }
     ensure_repo(cx, b, p).await?;
-    git(cx, b, p, &format!("-C {} fetch --quiet origin {}", b.repo, q(branch)), 600).await?;
+    git(cx, b, p, &format!("-C {} fetch --quiet -- origin {}", q(&b.repo), q(branch)), 600).await?;
     Ok("FETCH_HEAD".into())
 }
 
@@ -756,9 +805,12 @@ mod tests {
         assert!(!agent_exec(&b, "/p", "/l", "/j", &or, "high", Some(&api)).contains("model_providers.gespann"), "OpenRouter keeps its own provider");
     }
 
-    /// Runs `script` with bash in `dir`, as a sandbox would; its output on failure.
     fn sh(dir: &Path, script: &str) -> String {
-        let out = std::process::Command::new("bash")
+        run_shell("bash", dir, script)
+    }
+
+    fn run_shell(shell: &str, dir: &Path, script: &str) -> String {
+        let out = std::process::Command::new(shell)
             .arg("-c")
             .arg(script)
             .current_dir(dir)
@@ -772,6 +824,63 @@ mod tests {
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success(), "{script}\n{text}");
         text.trim().to_string()
+    }
+
+    #[test]
+    fn checkout_keeps_git_objects_but_leaves_no_credential_in_the_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("box");
+        let remote = root.join("upstream");
+        let b = Sbx {
+            id: String::new(),
+            slot: Slot::default(),
+            repo: home.join("repo").to_string_lossy().into_owned(),
+            gespann: home.join("gespann").to_string_lossy().into_owned(),
+            project: String::new(),
+            recipe: String::new(),
+            core: String::new(),
+        };
+        std::fs::create_dir_all(&b.gespann).unwrap();
+        std::fs::create_dir(&remote).unwrap();
+        sh(&remote, "git init --quiet -b main && git commit --quiet --allow-empty -m first");
+        let fetch_script = |command: &str| {
+            github_git_script(&b, "https://github.com/example/repository.git", command, "fixture-token")
+                .replace("GIT_ALLOW_PROTOCOL=https", "GIT_ALLOW_PROTOCOL=file")
+        };
+        let remote = q(remote.to_str().unwrap());
+        let repo = q(&b.repo);
+        // Hosted providers may run the command with POSIX sh (dash on Debian and Ubuntu).
+        run_shell("sh", root, &fetch_script(&format!("clone --quiet --no-checkout --template='' -- {remote} {repo}")));
+        let legacy = Path::new(&b.gespann).join(".git-token");
+        std::fs::write(&legacy, "old-token").unwrap();
+        sh(root, &format!("git -C {repo} config remote.origin.url /obsolete && git -C {repo} config credential.helper example"));
+        run_shell("sh", root, &fetch_script(&format!("-C {repo} fetch --quiet {remote} main")));
+        assert_eq!(sh(root, &format!("git -C {repo} rev-parse FETCH_HEAD")), sh(root, &format!("git -C {remote} rev-parse HEAD")));
+        assert!(!legacy.exists());
+        let cfg = sh(root, &format!("git -C {repo} config --local --list"));
+        assert!(cfg.contains("remote.origin.url=https://github.com/example/repository.git"));
+        assert!(cfg.contains("core.hookspath=/dev/null"));
+        assert!(!cfg.contains("credential.") && !cfg.contains("extraheader"));
+        sh(&home, "! grep -R -a -l -E 'fixture-token|old-token' .");
+    }
+
+    #[test]
+    fn checkout_credential_is_available_to_gits_command_line_helper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut b = test_sbx();
+        b.repo = root.join("repo").to_string_lossy().into_owned();
+        b.gespann = root.to_string_lossy().into_owned();
+        let script = github_git_script(
+            &b,
+            "https://github.com/example/repository.git",
+            "credential fill",
+            "fixture-token",
+        );
+        let credential = sh(root, &format!("exec <<'EOF'\nprotocol=https\nhost=github.com\n\nEOF\n{script}"));
+        assert!(credential.contains("username=x-access-token"));
+        assert!(credential.contains("password=fixture-token"));
     }
 
     /// The lite flow with real git: the UI's `git bundle create --branches` on the host's repository, the
