@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import { type CheckRun, Github, type OtherChecks, otherChecks } from "../src/server/github.ts";
+import { type CheckRun, Github, GithubRateLimited, type OtherChecks, otherChecks } from "../src/server/github.ts";
 import { awaitChecks, CI_GRACE_MS, CI_MAX_WAIT_MS, CI_POLL_MS, ciStep, report } from "../src/server/jobs.ts";
 import { judge } from "../src/verify/verdict.ts";
 import { startJob } from "./jobs.ts";
@@ -32,7 +32,7 @@ const none: OtherChecks = { pending: [], failed: [], passed: [], statuses: true 
 
 test("ci stage: a red check skips, a running one waits, green goes; no checks get a minute to appear; a stuck check stops holding after an hour", () => {
   assert.deepEqual(ciStep({ ...none, failed: ["check"], pending: ["e2e"] }, 0), { kind: "skip", reason: "the PR's other checks failed first (check); gespann tests once they pass" });
-  assert.deepEqual(ciStep({ ...none, pending: ["check"] }, 5 * 60_000), { kind: "wait", ms: CI_POLL_MS, line: "waiting for the PR's other checks: check" });
+  assert.deepEqual(ciStep({ ...none, pending: ["check"] }, 60_000), { kind: "wait", ms: CI_POLL_MS, line: "waiting for the PR's other checks: check" });
   assert.deepEqual(ciStep({ ...none, passed: ["check"] }, 0), { kind: "go" });
   assert.deepEqual(ciStep(none, 20_000), { kind: "wait", ms: CI_GRACE_MS - 20_000, line: "no other checks yet: waiting 30 s for CI to report" });
   assert.deepEqual(ciStep(none, CI_GRACE_MS), { kind: "go" });
@@ -129,9 +129,9 @@ test("github: a source GitHub refuses for good (404) counts as none; a 502 throw
     return json({ message: "Not Found" }, 404);
   }) as typeof fetch;
   const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
-  assert.deepEqual(await gh.otherChecks(9, "acme/shop", "h"), { pending: [], failed: [], passed: ["buildkite/acme"], statuses: true });
+  assert.deepEqual(await gh.otherChecks(9, "acme/shop", "h"), { pending: [], failed: [], passed: ["buildkite/acme"], statuses: true, checkRuns: false });
   statusCode = 502;
-  await assert.rejects(gh.otherChecks(9, "acme/shop", "h"), /GitHub 502/);
+  await assert.rejects(gh.otherChecks(9, "acme/shop", "different-head"), /GitHub 502/);
 });
 
 test("ci stage: a merge gate switched off while the test runs makes its FAIL neutral, and switched on makes it fail", async () => {
@@ -144,4 +144,14 @@ test("ci stage: a merge gate switched off while the test runs makes its FAIL neu
     await report(t.deps, started, { ...t.db.run_(t.id)!, status: "done", outcome: "FAIL" }, judged, ["a.png"], () => undefined);
     assert.equal(t.updates.at(-1)?.conclusion, conclusion, `gate ${atStart} at the start, ${atEnd} at the end`);
   }
+});
+
+test("ci stage: a throttled read defers until GitHub's retry time and sends no check write", async () => {
+  const retryAt = Date.now() + 180_000;
+  const t = setup(new GithubRateLimited(retryAt));
+  assert.equal(await t.ask(), "later");
+  const job = t.db.job(t.job.id)!;
+  assert.ok(Date.parse(job.not_before!) >= retryAt);
+  assert.match(job.log, /GitHub is rate limiting this installation/);
+  assert.deepEqual(t.updates, []);
 });

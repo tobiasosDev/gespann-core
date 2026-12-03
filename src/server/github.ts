@@ -14,13 +14,15 @@ export interface UserToken {
 
 export class GithubError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly headers?: Headers;
+  constructor(status: number, message: string, headers?: Headers) {
     super(`GitHub ${status}: ${message}`);
     this.status = status;
+    this.headers = headers;
   }
 }
 
-async function request<T>(token: string, method: string, path: string, body?: unknown, fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<T> {
+async function request<T>(token: string, method: string, path: string, body?: unknown, fetchImpl: typeof fetch = fetch, signal?: AbortSignal, onResponse?: (headers: Headers) => void): Promise<T> {
   const res = await fetchImpl(path.startsWith("http") ? path : `${API}${path}`, {
     method,
     ...(signal ? { signal } : {}),
@@ -28,9 +30,40 @@ async function request<T>(token: string, method: string, path: string, body?: un
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const text = await res.text();
-  if (!res.ok) throw new GithubError(res.status, `${method} ${path}: ${text.slice(0, 300)}`);
+  if (!res.ok) throw new GithubError(res.status, `${method} ${path}: ${text.slice(0, 300)}`, res.headers);
+  onResponse?.(res.headers);
   return (text ? JSON.parse(text) : {}) as T;
 }
+
+export class GithubRateLimited extends Error {
+  readonly retryAt: number;
+  constructor(retryAt: number) {
+    super("GitHub is rate limiting this installation");
+    this.retryAt = retryAt;
+  }
+}
+
+function isRateLimit(err: GithubError): boolean {
+  const { status, headers, message } = err;
+  return status === 429 || (status === 403 && (headers?.has("retry-after") || headers?.get("x-ratelimit-remaining") === "0" || /rate limit|abuse detection/i.test(message)));
+}
+
+function resetTime(headers: Headers | undefined): number {
+  const reset = Number(headers?.get("x-ratelimit-reset"));
+  return headers?.get("x-ratelimit-remaining") === "0" && Number.isFinite(reset) ? reset * 1000 : 0;
+}
+
+function retryTime(headers: Headers | undefined, now: number): number {
+  const retry = headers?.get("retry-after")?.trim();
+  if (!retry) return 0;
+  if (/^\d+$/.test(retry)) return now + Number(retry) * 1000;
+  return Date.parse(retry) || 0;
+}
+
+const CI_CACHE_MS = 20_000;
+const CI_CACHE_LIMIT = 1_000;
+const CI_PAGE_SIZE = 100;
+const CI_PAGE_LIMIT = 10;
 
 const b64url = (b: Buffer | string) => Buffer.from(b).toString("base64url");
 
@@ -114,6 +147,8 @@ export interface OtherChecks {
   passed: string[];
   /** False when the app may not read commit statuses (permission "Commit statuses: read"); only check runs count then. */
   statuses: boolean;
+  /** False when GitHub refused access to check runs. */
+  checkRuns?: false;
 }
 
 const FAILED = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale", "error"]);
@@ -155,6 +190,10 @@ export class Github {
   private readonly app: GithubApp;
   private readonly fetchImpl: typeof fetch;
   private readonly tokens = new Map<string, { token: string; expires: number }>();
+
+  private readonly ciReads = new Map<string, Promise<OtherChecks>>();
+  private readonly ciCache = new Map<string, { checks: OtherChecks; expires: number }>();
+  private readonly ciBackoff = new Map<number, { retryAt: number; failures: number }>();
 
   constructor(app: GithubApp, fetchImpl: typeof fetch = fetch) {
     this.app = app;
@@ -358,23 +397,78 @@ export class Github {
     return (r.files ?? []).map((f) => ({ filename: f.filename, status: f.status, ...(f.patch === undefined ? {} : { patch: f.patch }) }));
   }
 
-  /**
-   * Check runs (newest per name) and commit statuses on a commit, without gespann's own. A source GitHub
-   * refuses for good (403, 404) counts as none; any other error throws, so the caller asks again later.
-   */
+  /** Repeated jobs for the same commit share CI reads; a failed read never enters the cache. */
   async otherChecks(installationId: number, repo: string, sha: string): Promise<OtherChecks> {
-    const refused = (err: unknown) => {
-      if (err instanceof GithubError && (err.status === 403 || err.status === 404)) return null;
-      throw err;
-    };
-    const runs: CheckRun[] = [];
-    for (let page = 1; page <= 5; page++) {
-      const r = await this.asInstallation<{ check_runs: CheckRun[] }>(installationId, "GET", `/repos/${repo}/commits/${sha}/check-runs?filter=latest&per_page=100&page=${page}`).catch(refused);
-      runs.push(...(r?.check_runs ?? []));
-      if ((r?.check_runs.length ?? 0) < 100) break;
+    const key = `${installationId}:${repo.toLowerCase()}:${sha}`;
+    const cached = this.ciCache.get(key);
+    if (cached && cached.expires > Date.now()) return cached.checks;
+    const active = this.ciReads.get(key);
+    if (active) return active;
+
+    const read = this.readOtherChecks(installationId, repo, sha).then((checks) => {
+      this.ciCache.delete(key);
+      this.ciCache.set(key, { checks, expires: Date.now() + CI_CACHE_MS });
+      if (this.ciCache.size > CI_CACHE_LIMIT) this.ciCache.delete(this.ciCache.keys().next().value!);
+      return checks;
+    }).finally(() => this.ciReads.delete(key));
+    this.ciReads.set(key, read);
+    return read;
+  }
+
+  private assertCiAvailable(installationId: number): void {
+    const until = this.ciBackoff.get(installationId)?.retryAt ?? 0;
+    if (until > Date.now()) throw new GithubRateLimited(until);
+  }
+
+  private async readCiPages<T, K extends string>(installationId: number, token: string, path: string, key: K): Promise<T[] | null> {
+    const out: T[] = [];
+    const url = new URL(path, API);
+    url.searchParams.set("per_page", String(CI_PAGE_SIZE));
+    let total = 0;
+    for (let page = 1; page <= CI_PAGE_LIMIT; page++) {
+      this.assertCiAvailable(installationId);
+      url.searchParams.set("page", String(page));
+      let hasNext = false;
+      try {
+        const result = await request<Record<K, T[]> & { total_count?: number }>(token, "GET", url.href, undefined, this.fetchImpl, undefined, (headers) => {
+          hasNext = /;\s*rel="next"/.test(headers.get("link") ?? "");
+          const until = resetTime(headers);
+          if (until > Math.max(Date.now(), this.ciBackoff.get(installationId)?.retryAt ?? 0)) this.ciBackoff.set(installationId, { retryAt: until, failures: 0 });
+        });
+        out.push(...result[key]);
+        total = Math.max(total, result.total_count ?? 0);
+        if (!hasNext && (out.length >= total && (result.total_count !== undefined || result[key].length < CI_PAGE_SIZE))) return out;
+        if (!hasNext && result[key].length === 0) break;
+      } catch (err) {
+        // Denial on the first page means an unavailable source. A later denial leaves a partial read.
+        if (err instanceof GithubError && (err.status === 403 || err.status === 404) && !isRateLimit(err) && page === 1) return null;
+        throw err;
+      }
     }
-    const statuses = await this.asInstallation<{ statuses: CommitStatus[] }>(installationId, "GET", `/repos/${repo}/commits/${sha}/status?per_page=100`).then((r) => r.statuses, refused);
-    return otherChecks(runs, statuses, this.app.slug);
+    throw new Error(`GitHub did not list all CI results for ${key} (read ${out.length}${total ? ` of ${total}` : ""}).`);
+  }
+
+  private async readOtherChecks(installationId: number, repo: string, sha: string): Promise<OtherChecks> {
+    this.assertCiAvailable(installationId);
+    try {
+      const token = await this.installationToken(installationId);
+      const path = `/repos/${repo}/commits/${sha}`;
+      const runs = await this.readCiPages<CheckRun, "check_runs">(installationId, token, `${path}/check-runs?filter=latest`, "check_runs");
+      const statuses = await this.readCiPages<CommitStatus, "statuses">(installationId, token, `${path}/status`, "statuses");
+      if ((this.ciBackoff.get(installationId)?.retryAt ?? 0) <= Date.now()) this.ciBackoff.delete(installationId);
+      const checks = otherChecks(runs ?? [], statuses, this.app.slug);
+      return runs === null ? { ...checks, checkRuns: false } : checks;
+    } catch (err) {
+      if (!(err instanceof GithubError) || !isRateLimit(err)) throw err;
+      const now = Date.now();
+      const prior = this.ciBackoff.get(installationId);
+      // Concurrent responses can report different retry times. Keep the latest deadline.
+      const failures = (prior?.failures ?? 0) + (prior && prior.retryAt > now ? 0 : 1);
+      const advertised = Math.max(resetTime(err.headers), retryTime(err.headers, now));
+      const retryAt = Math.max(prior?.retryAt ?? 0, advertised > now ? advertised : now + 60_000 * 2 ** Math.min(Math.max(0, failures - 1), 4));
+      this.ciBackoff.set(installationId, { retryAt, failures });
+      throw new GithubRateLimited(retryAt);
+    }
   }
 
   async createCheck(installationId: number, repo: string, headSha: string, detailsUrl: string): Promise<number> {
