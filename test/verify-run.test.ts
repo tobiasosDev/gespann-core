@@ -830,3 +830,21 @@ test("a quick check keeps both clocks even when no worker polled it while it ran
   assert.equal(snapshot.plannedMs, 1000);
   assert.deepEqual(snapshot.checks, [{ expect: "visible", result: "pass", startedMs: 1050, endedMs: 1150 }]);
 });
+
+test("a proven repair can clear a failure caused by the same gap", () => {
+  const settled = { checks: [
+    { id: "send", expect: "send", result: "blocked", fix: "start mail", observed: "offline" },
+    { id: "inbox", expect: "inbox", result: "fail", observed: "empty", proof: ["first-empty.png"] },
+  ], proof: ["first-empty.png"] };
+  const checks = [
+    { id: "send", expect: "send message", result: "pass", observed: "sent", proof: ["sent.png"] },
+    { id: "inbox", expect: "open inbox", result: "pass", observed: "arrived", repairedGap: "send", proof: ["inbox.png"] },
+  ];
+  const second = { verdict: "PASS", checks, proof: ["sent.png", "inbox.png"] };
+  const result = mergeSettled(settled, second);
+  assert.equal(result.verdict, "PASS");
+  assert.deepEqual(mergeSettled(settled, result), result);
+  assert.match(JSON.stringify(result.checks), /empty/);
+  assert.equal(mergeSettled(settled, { ...second, checks: checks.slice(1) }).verdict, "FAIL");
+  assert.equal(mergeSettled(settled, { ...second, checks: [checks[0], { ...checks[1], proof: ["first-empty.png"] }] }).verdict, "FAIL");
+});

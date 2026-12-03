@@ -19,6 +19,19 @@ async fn checkout(cx: &Cx<'_>, b: &Sbx, sha: &str) -> Result<CommandResult> {
     cx.sb().exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {sha} && git clean -fdq 2>&1", b.repo), 120).await
 }
 
+async fn restore_recipe(cx: &Cx<'_>, b: &Sbx, backup: &str) -> Result<()> {
+    let restored = cx.jr.step("repair.restore.checked", || async {
+        let restored = cx.sb().exec(&b.id, &format!("rm -rf {} && cp -a {backup} {}", b.project, b.project), 120).await?;
+        if restored.timed_out || restored.exit_code != Some(0) { bail!("could not restore the previous recipe"); }
+        Ok(())
+    }).await;
+    if let Err(e) = restored {
+        cx.ctx.db.set_slot_bundle(b.slot.id, 0)?;
+        cx.log(&format!("Could not restore the previous recipe: {e:#}. The next run will reload it."));
+    }
+    Ok(())
+}
+
 /// How long the agent may work on a repair.
 const REPAIR_LIMIT: Duration = Duration::from_secs(20 * 60);
 
@@ -78,13 +91,7 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
             cx.log(&format!("✗ could not fix the copy: {e:#}. The result of the first test stands."));
             let _ = tear_down(cx, b, "repair.undo.teardown", None).await;
             if saved {
-                let _ = cx
-                    .jr
-                    .step("repair.restore", || async move {
-                        let _ = sb.exec(&b.id, &format!("rm -rf {} && cp -a {backup} {}", b.project, b.project), 120).await;
-                        Ok(())
-                    })
-                    .await;
+                restore_recipe(cx, b, backup).await?;
             }
             None
         }
@@ -286,7 +293,7 @@ pub(crate) async fn keep_fixed(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, bas
         cx.jr
             .step("repair.base", || async move {
                 let co = checkout(cx, b, &run.base).await?;
-                if co.exit_code != Some(0) {
+                if co.timed_out || co.exit_code != Some(0) {
                     bail!("checkout of {} failed: {}", run.base_ref, tail(&co.stdout, 300));
                 }
                 // The check runs the fix as the repair left it.
@@ -317,13 +324,7 @@ pub(crate) async fn keep_fixed(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, bas
         Err(e) => {
             cx.log(&format!("✗ the fixed recipe is not kept for the project: {e:#}. This run's result stands."));
             let _ = tear_down(cx, b, "repair.undo.teardown", None).await;
-            let _ = cx
-                .jr
-                .step("repair.restore", || async move {
-                    let _ = sb.exec(&b.id, &format!("rm -rf {} && cp -a {backup} {}", b.project, b.project), 120).await;
-                    Ok(())
-                })
-                .await;
+            restore_recipe(cx, b, backup).await?;
         }
     }
     Ok(())

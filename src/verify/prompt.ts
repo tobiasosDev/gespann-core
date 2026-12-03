@@ -60,6 +60,7 @@ export interface TesterInput {
   platform?: Platform;
   /** A second test after the copy was fixed: only what the copy blocked before is tested again. */
   retest?: Retest;
+  previousVerdict?: string;
 }
 
 /**
@@ -67,7 +68,8 @@ export interface TesterInput {
  * blocked, the issues and target images it could not judge, and the checks that stand as they are.
  */
 export interface Retest {
-  checks: { expect: string; observed: string; fix?: string | null; flag?: string | null; state?: string | null }[];
+  failures?: { id?: string; expect: string; observed: string; flag?: string; state?: string }[];
+  checks: { id?: string; expect: string; observed: string; fix?: string | null; flag?: string | null; state?: string | null }[];
   settled: { expect: string; result: string }[];
   goals: string[];
   references: string[];
@@ -77,13 +79,17 @@ export interface Retest {
 function retestRules(t: TesterInput, r: Retest): string[] {
   return [
     ...(r.settled.length
-      ? ["This is the second test of this PR. The first test ran on the copy before gespann fixed it. These checks it settled stand as they are, with their proof; do not run them again:", ...r.settled.map((c) => `- ${c.expect} (${c.result})`)]
+      ? ["This is the second test of this PR. The first test ran on the copy before gespann fixed it. These checks it settled stand as they are, with their proof, except for failures tied to the repaired dependency below:", ...r.settled.map((c) => `- ${c.expect} (${c.result})`)]
       : ["This is the second test of this PR. The first test ran on the copy before gespann fixed it; the copy blocked every check it planned."]),
-    "The copy blocked these checks, and gespann has fixed it for them. Test only these, each with the same text in expect and the same flag and state:",
-    ...r.checks.map((c) => `- ${c.expect}${c.flag && c.state ? ` (flag ${c.flag}, ${c.state})` : ""}. Before: ${c.observed}${c.fix ? ` The copy lacked: ${c.fix}` : ""}`),
+    "The copy blocked these checks, and gespann has fixed it for them. Use each original ID, screen size, flag and state. For a check without an ID, keep its exact expectation:",
+    ...r.checks.map((c) => `- ${c.expect}${c.id ? ` (ID ${c.id})` : ""}${c.flag && c.state ? ` (flag ${c.flag}, ${c.state})` : ""}. Before: ${c.observed}${c.fix ? ` The copy lacked: ${c.fix}` : ""}`),
+    ...(r.failures?.length ? [
+      "Check whether any earlier failure depended on the same broken service or data. Rerun only those failures in the original state. If a rerun passes, explain how the repair fixed it in observed, attach a fresh screenshot, and set repairedGap to the ID (or exact expectation without an ID) of the blocked check you also passed with fresh proof. Keep the original check IDs.",
+      ...r.failures.map((c) => `- ${c.expect} (ID ${c.id ?? "absent"}${c.flag ? `, flag ${c.flag} ${c.state}` : ""}): ${c.observed}`),
+    ] : []),
     ...(r.goals.length ? [`Of the issue goals, judge only ${r.goals.join(", ")}; the first test judged the others.`] : t.issues?.length ? ["The first test judged every issue goal: write no goals."] : []),
     ...(r.references.length ? [`Of the images, compare only ${r.references.join(", ")}; the first test judged the others.`] : t.references?.length ? ["The first test judged every image: write no references."] : []),
-    `Your plan in progress.json and the checks in verdict.json are these checks only; "flags" lists only the flags of these checks. gespann adds what the first test settled to your verdict and works out the result from both. Steps 1 and 2 below shrink to reading the diff once and planning these checks.`,
+    `Your plan in progress.json and the checks in verdict.json cover the blocked checks and any related failures you rerun; "flags" lists only the flags of these checks. gespann adds what the first test settled to your verdict and works out the result from both. Steps 1 and 2 below shrink to reading the diff once and planning these checks.`,
     "",
   ];
 }
@@ -244,6 +250,7 @@ export function testerPrompt(t: TesterInput): string {
     ...flagRules(t, site),
     ...referenceRules(t),
     ...(t.retest ? retestRules(t, t.retest) : []),
+    ...(t.previousVerdict ? [`This is a full retest. Read ${t.previousVerdict} for the blocked checks and their original IDs. Include them in your plan and keep their IDs when you test them again.`] : []),
     "Steps:",
     `1. Read the PR text in ${t.work}/pr.md${issues.length ? `, ${t.work}/issues.md,` : ""} and the change with \`git diff ${t.base}...${t.head}\` in one command. Write down in one sentence what the PR sets out to achieve (its goal), and whether the copy can show it: speed, cost, load and the behaviour of real outside services cannot be judged on a copy that runs on fakes. Decide which behaviour a user can observe. If nothing observable changed (CI, tests, tooling, docs only), write SKIP with the reason in summary and stop after step 5. If all the checks left out are smoke checks already covered by CI, name that coverage in summary.`,
     ...(issues.length
@@ -252,7 +259,7 @@ export function testerPrompt(t: TesterInput): string {
         ]
       : []),
     `2. Write a short test plan from the diff and the criteria above${issues.length ? ", and at least one check per issue goal" : ""}${t.references?.length ? ", and one check per target image" : ""}, not from the PR text alone: the checks that matter, usually 3 to 5 and at most 5 focus checks, not every variant. Do not read unrelated source files once the diff is clear, and do not explore pages or flows the diff does not reach. Before each action, state the result you expect.`,
-    `   Before you start, pipe the plan as JSON on stdin to \`gespann progress ${t.work}\` to write ${t.work}/progress.json with check timestamps, in this shape: {"checks":[{"id":"${t.retest ? "retest-1" : "check-1"}","expect":"...","result":null,"flag":"only for checks of a feature flag: its key","state":"only for checks of a feature flag: off or on"}],"now":"what you are doing, in a few plain words"}. Use a unique ID per check, including each separately tested size and each flag state. Keep the ID when you reword a check. You can remove a check before you start it. Use the same command when a check starts or retries ("result": "running") and finishes (with its final result and "observed"). Combine the screenshot and progress update in one shell command.`,
+    `   Before you start, pipe the plan as JSON on stdin to \`gespann progress ${t.work}\` to write ${t.work}/progress.json with check timestamps, in this shape: {"checks":[{"id":"${t.retest ? t.retest.checks[0]?.id ?? "retest-1" : "check-1"}","expect":"...","result":null,"flag":"only for checks of a feature flag: its key","state":"only for checks of a feature flag: off or on"}],"now":"what you are doing, in a few plain words"}. Use a unique ID per check, including each separately tested size and each flag state. Keep the ID when you reword a check. You can remove a check before you start it. Use the same command when a check starts or retries ("result": "running") and finishes (with its final result and "observed"). Combine the screenshot and progress update in one shell command.`,
     `   Add "focus": true to the checks that show what this PR changes, not to a smoke test or the neighbouring flow. The run page and the PR comment lead with a short video of the recording from the first of them to the last, so a reviewer sees only the change: run the focus checks one after the other. Before you set a focus check "running", do what only leads to it (sign in, load seed data, open the page where the change starts), so that video starts where the change does; when the PR changes sign-in or setup itself, that is part of the check.`,
     ios
       ? `3. Drive the change in the app the way a user would, in ${SIMULATOR}: look, tap, type, look again. Move between screens through the app's own navigation. Check the changed behaviour. Add one neighbouring flow it could break that the repo's own tests do not cover only when the diff touches code other flows share (a shared component, layout, routing, the data model, an API several pages use); a change that stays on its own page gets no such check.`

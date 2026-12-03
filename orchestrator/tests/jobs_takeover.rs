@@ -983,6 +983,7 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
         s.tester_done = true;
         s.gap = true;
         s.mixed = true;
+        s.second = Some(serde_json::json!({"outcome":"PASS","problems":[],"verdict":{"verdict":"PASS","summary":"mail arrived","checks":[{"expect":"a mail is sent","result":"pass","observed":"mail arrived","proof":["mail.png"]}],"proof":["mail.png"]}}));
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
@@ -990,7 +991,7 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
     assert_eq!(w.sb.started("repair-prompt.txt"), 1, "the copy was repaired: {log}");
     assert!(w.sb.started("repair-prompt.txt") == w.sb.started("model_reasoning_effort=medium -o '/sb/1/gespann/repair-last.txt'"), "the repair thinks at medium effort");
-    assert!(log.contains("the second test runs the 1 blocked check again; the first test's other 2 stand"), "{log}");
+    assert!(log.contains("the second test reruns 1 blocked check"), "{log}");
     // The second tester gets only the blocked check; the first test's pass and failure stand, with their proof.
     let again = format!("{SB}/gespann/runs/cdef01234567");
     let input = w.sb.state(|s| s.files.get(&format!("{again}/work/prompt.input.json")).map(|b| String::from_utf8_lossy(b).into_owned())).expect("the second prompt's input");
@@ -1013,11 +1014,11 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
     assert!(log.contains("is kept for the project"), "{log}");
     assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 2, "one version on from the one the repair started from");
     assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
-    // The second tester tested something else and never the blocked check: it stays blocked, the failure stands.
+    // Mail now works. The unrelated cart failure still stands.
     let (outcome, verdict) = result_of(&w);
     assert_eq!(outcome.as_deref(), Some("FAIL"));
     let results: Vec<(&str, &str)> = verdict["verdict"]["checks"].as_array().unwrap().iter().map(|c| (c["expect"].as_str().unwrap(), c["result"].as_str().unwrap())).collect();
-    assert_eq!(results, [("sign in", "pass"), ("the cart opens", "fail"), ("a mail is sent", "blocked"), ("e", "pass")]);
+    assert_eq!(results, [("sign in", "pass"), ("the cart opens", "fail"), ("a mail is sent", "pass")]);
     // The published verdict.json is the one that counts.
     let published = w.sb.state(|s| s.files.get(&format!("{again}/out/verdict.json")).map(|b| String::from_utf8_lossy(b).into_owned())).expect("verdict.json");
     assert_eq!(serde_json::from_str::<serde_json::Value>(&published).unwrap(), verdict["verdict"]);
@@ -1163,7 +1164,7 @@ async fn the_first_tests_videos_are_made_after_all_when_its_result_stands() {
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
-    assert!(log.contains("the second test produced no verdict; the result of the first test stands"), "{log}");
+    assert!(log.contains("the second test did not produce a validated result for the blocked checks; the result of the first test stands"), "{log}");
     assert!(log.contains("the first test's result stands: its videos took"), "{log}");
     // Both tests' videos: the second's alongside its finish, then the first's, which the PR gets.
     assert_eq!(w.sb.started(&format!("cd '{SB}/gespann/runs/0123456789ab/out'")), 1, "{log}");
@@ -1192,6 +1193,18 @@ async fn repaired_world(second: Option<serde_json::Value>) -> World {
     w
 }
 
+#[tokio::test]
+async fn a_rejected_retest_preserves_the_first_verdict_and_recipe() {
+    let w = repaired_world(Some(serde_json::json!({
+        "outcome":"FAIL","problems":["screenshot is missing"],
+        "verdict":{"verdict":"PASS","checks":[{"expect":"a mail is sent","result":"pass","proof":["missing.png"]}]}
+    }))).await;
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (_, result) = result_of(&w);
+    assert_eq!(result["verdict"]["summary"], "the cart breaks");
+    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_test_that_skips_leaves_the_blocked_check_blocked_never_passed() {
     // Astra's case: the first test passed one check and was blocked on another; the second wrote SKIP without checks.
@@ -1208,17 +1221,18 @@ async fn a_second_test_that_skips_leaves_the_blocked_check_blocked_never_passed(
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
-    assert!(log.contains("the second test runs the 1 blocked check again; the first test's other 1 stand"), "{log}");
+    assert!(log.contains("the second test reruns 1 blocked check"), "{log}");
     let (outcome, verdict) = result_of(&w);
     assert_eq!(outcome.as_deref(), Some("BLOCKED"), "never PASS: {log}");
     let results: Vec<(&str, &str)> = verdict["verdict"]["checks"].as_array().unwrap().iter().map(|c| (c["expect"].as_str().unwrap(), c["result"].as_str().unwrap())).collect();
     assert_eq!(results, [("sign in", "pass"), ("a mail is sent", "blocked")]);
     assert_eq!(verdict["verdict"]["proof"], serde_json::json!(["first-login.png"]));
+    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 1, "a skipped gap cannot promote the candidate recipe");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repair_marks_its_sandbox_unsaved_first_holds_no_lock_while_testing_and_never_replaces_a_newer_recipe() {
-    let w = repaired_world(None).await;
+    let w = repaired_world(Some(serde_json::json!({"outcome":"PASS","problems":[],"verdict":{"verdict":"PASS","summary":"mail arrived","checks":[{"expect":"a mail is sent","result":"pass","observed":"mail arrived","proof":["mail.png"]}],"proof":["mail.png"]}}))).await;
     w.sb.state(|s| s.hold_second = true);
     let job = w.ctx.db.job(1).unwrap().unwrap();
     let task = tokio::spawn(process(w.ctx.clone(), job));

@@ -446,7 +446,7 @@ pub fn with_aliases(j: &Value, alias: &BTreeMap<String, String>) -> Value {
 
 // ---- verdict.ts
 
-fn clean(j: &Value) -> bool {
+pub(crate) fn clean(j: &Value) -> bool {
     j.get("verdict").is_some_and(Value::is_object) && j.get("problems").and_then(Value::as_array).map_or(0, Vec::len) == 0
 }
 
@@ -648,12 +648,19 @@ pub fn settle(first: &Value) -> Option<Settled> {
         verdict["flags"] = flags.clone();
     }
     let short = |c: &Value| serde_json::json!({ "expect": c["expect"], "result": c["result"] });
-    let retest = serde_json::json!({
-        "checks": open_checks.iter().map(|c| serde_json::json!({ "expect": c["expect"], "observed": c["observed"], "fix": c.get("fix").cloned().unwrap_or(Value::Null), "flag": c.get("flag").cloned().unwrap_or(Value::Null), "state": c.get("state").cloned().unwrap_or(Value::Null) })).collect::<Vec<_>>(),
+    let pending: Vec<_> = open_checks.into_iter().map(|c| {
+        let mut row = serde_json::json!({"expect":c["expect"], "observed":c["observed"], "fix":c["fix"], "flag":c["flag"], "state":c["state"]});
+        if let Some(id) = c.get("id") { row["id"] = id.clone(); }
+        row
+    }).collect();
+    let mut retest = serde_json::json!({
+        "checks": pending,
         "settled": checks.iter().filter(|c| !is_blocked(c)).map(short).collect::<Vec<_>>(),
         "goals": goals.iter().filter(|g| is_blocked(g)).map(|g| g["issue"].clone()).collect::<Vec<_>>(),
         "references": refs.iter().filter(|r| open_reference(r)).map(|r| r["image"].clone()).collect::<Vec<_>>(),
     });
+    let failures: Vec<_> = checks.iter().filter(|c| c["result"] == "fail").collect();
+    if !failures.is_empty() { retest["failures"] = serde_json::json!(failures); }
     Some(Settled { verdict, files, retest })
 }
 
@@ -665,6 +672,46 @@ fn check_key(c: &Value) -> (String, String, String) {
     let t = c["expect"].as_str().unwrap_or("");
     let part = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     (t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(), part("flag"), part("state"))
+}
+
+/// IDs survive rewording. Older testers used the full expectation, flag and state.
+fn same_retest(a: &Value, b: &Value) -> bool {
+    let (text, flag, state) = check_key(a);
+    let (other, other_flag, other_state) = check_key(b);
+    if flag != other_flag || state != other_state { return false; }
+    match (a["id"].as_str(), b["id"].as_str()) {
+        (Some(id), Some(next)) => id == next && text.strip_prefix('[').and_then(|t| t.split_once(']')).map(|p| p.0)
+            == other.strip_prefix('[').and_then(|t| t.split_once(']')).map(|p| p.0),
+        _ => text == other,
+    }
+}
+
+fn fresh_screenshot(check: &Value) -> bool {
+    check["proof"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|f|
+        !f.starts_with(FIRST) && [".png", ".webp", ".jpg", ".jpeg", ".gif"].iter().any(|ext| f.to_ascii_lowercase().ends_with(ext)))
+}
+
+fn passed_gap(gap: &Value, checks: &[Value], require_screenshot: bool) -> bool {
+    let mut matches = checks.iter().filter(|c| same_retest(c, gap));
+    let Some(check) = matches.next() else { return false };
+    check["result"] == "pass" && matches.next().is_none() && (!require_screenshot || fresh_screenshot(check))
+}
+
+/// A full retest must answer the intended gaps. Saving a repair also needs fresh proof for each.
+pub(crate) fn gaps_resolved(gaps: &[Value], judged: &Value, require_screenshot: bool) -> bool {
+    let Some(checks) = judged["verdict"]["checks"].as_array() else { return false };
+    gaps.iter().enumerate().all(|(i, gap)| {
+        !gaps[..i].iter().any(|earlier| same_retest(earlier, gap)) && passed_gap(gap, checks, require_screenshot)
+    })
+}
+
+/// Both checks must have passed on the repaired copy, with separate identities and fresh proof.
+fn repaired_failure(first: &Value, next: &Value, gaps: &[Value], answers: &[Value]) -> bool {
+    let Some(gap_id) = next["repairedGap"].as_str() else { return false };
+    if next["result"] != "pass" || !fresh_screenshot(next) || !same_retest(first, next) { return false; }
+    let mut named = gaps.iter().filter(|g| is_blocked(g) && g["fix"].is_string() && g["id"].as_str().or(g["expect"].as_str()) == Some(gap_id));
+    let Some(gap) = named.next() else { return false };
+    named.next().is_none() && !same_retest(first, gap) && passed_gap(gap, answers, true)
 }
 
 fn same_ref(a: &Value, b: &Value) -> bool {
@@ -692,9 +739,8 @@ fn merge_by(first: &[Value], next: &[Value], id: &str, open: fn(&Value) -> bool,
 }
 
 /// The run's result after a second test of only what the copy blocked: the first test's settled verdict
-/// (`Settled::verdict`) with the second test's judged result (`second`) added. Every check that passed or
-/// failed stays as it was, a failure included: the second test never replaces it; one it ran again with the
-/// same result counts once. Every blocked check, goal and target image takes the second test's result for
+/// (`Settled::verdict`) with the second test's judged result (`second`) added. A failure stands unless the retest proves it depended on a repaired gap. Checks
+/// that stayed the same count once. Every blocked check, goal and target image takes the second test's result for
 /// it, and stays blocked when the second test has none (a second test that skipped or wrote no checks
 /// leaves them blocked, never passed). The verdict and outcome follow from all entries together. The
 /// result is the same whether or not the second test's `finish` already merged them (`mergeSettled` in
@@ -727,13 +773,22 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     let mut checks: Vec<Value> = vec![];
     for f in &first_checks {
         if !is_blocked(f) {
+            if f["result"] == "fail" {
+                let retry = next_checks.iter().enumerate().find(|(i, n)|
+                    !used[*i] && repaired_failure(f, n, &first_checks, &next_checks));
+                if let Some((i, n)) = retry {
+                    used[i] = true;
+                    let prefix = format!("{} After repair: ", f["observed"].as_str().unwrap_or(""));
+                    checks.push(noted(n, &prefix));
+                    continue;
+                }
+            }
             checks.push(f.clone());
             continue;
         }
-        let key = check_key(f);
-        let mut found: Vec<usize> = (0..next_checks.len()).filter(|&i| !used[i] && check_key(&next_checks[i]) == key).collect();
+        let mut found: Vec<usize> = (0..next_checks.len()).filter(|&i| !used[i] && same_retest(f, &next_checks[i])).collect();
         if found.is_empty() {
-            found.extend((0..next_checks.len()).find(|&i| copy[i] && check_key(&next_checks[i]) == key));
+            found.extend((0..next_checks.len()).find(|&i| copy[i] && same_retest(f, &next_checks[i])));
         }
         for &i in &found {
             used[i] = true;
@@ -745,9 +800,8 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
         }
     }
     for f in first_checks.iter().filter(|f| !is_blocked(f)) {
-        let key = check_key(f);
         for (i, n) in next_checks.iter().enumerate() {
-            if !used[i] && check_key(n) == key && n["result"] == f["result"] {
+            if !used[i] && same_retest(f, n) && n["result"] == f["result"] {
                 used[i] = true;
             }
         }
@@ -1262,6 +1316,25 @@ mod tests {
 
     fn judged_of(verdict: Value) -> Value {
         json!({ "verdict": verdict, "outcome": verdict["verdict"], "problems": [] })
+    }
+
+    #[test]
+    fn the_merged_result_requires_evidence_for_the_failure_and_the_gap() {
+        let first = json!({"checks":[
+            {"id":"invoice", "expect":"show invoice", "observed":"500", "result":"fail", "proof":["first-error.png"]},
+            {"id":"mail", "expect":"send", "result":"blocked", "fix":"start mail"}
+        ], "proof":["first-error.png"]});
+        let second = json!({"problems":[], "outcome":"PASS", "verdict":{"summary":"works", "checks":[
+            {"id":"invoice", "expect":"open invoice", "result":"pass", "repairedGap":"mail", "observed":"visible", "proof":["invoice.png"]},
+            {"id":"mail", "expect":"send mail", "result":"pass", "observed":"sent", "proof":["sent.png"]}
+        ], "proof":["invoice.png","sent.png"]}});
+        let merged = merge_settled(&first, &second);
+        assert_eq!(merged["outcome"], "PASS");
+        assert_eq!(merged["verdict"]["checks"][0]["observed"], "500 After repair: visible");
+        assert_eq!(merge_settled(&first, &merged), merged);
+        let mut stale = second;
+        stale["verdict"]["checks"][1]["proof"] = json!(["first-error.png"]);
+        assert_eq!(merge_settled(&first, &stale)["outcome"], "FAIL");
     }
 
     fn results(j: &Value) -> Vec<(String, String)> {

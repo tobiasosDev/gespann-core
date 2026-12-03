@@ -5,6 +5,8 @@ export type GoalResult = "met" | "missed" | "blocked";
 export interface Check {
   /** A stable ID from this attempt's progress.json. */
   id?: string;
+  /** The repaired blocked check whose dependency caused this earlier failure. */
+  repairedGap?: string;
   expect: string;
   observed: string;
   result: CheckResult;
@@ -351,6 +353,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (!!flag !== (state !== undefined)) problems.push("a flag check needs both flag and state");
     checks.push({
       ...(id ? { id } : {}),
+      ...(nonempty(c.repairedGap) ? { repairedGap: string(c.repairedGap) } : {}),
       expect: string(c.expect),
       observed: string(c.observed),
       result: result as CheckResult,
@@ -471,13 +474,28 @@ const noted = (e: Entry, prefix: string): Entry => {
  * included, without case or extra spaces, and its flag and state. The same text at two screen sizes or in two flag states stays two
  * checks: a desktop pass never answers a check the copy blocked on the phone.
  */
-const checkKey = (c: Entry) => JSON.stringify([String(c.expect ?? "").replace(/\s+/g, " ").trim().toLowerCase(), typeof c.flag === "string" ? c.flag : "", typeof c.state === "string" ? c.state : ""]);
+function sameRetest(a: Entry, b: Entry): boolean {
+  if ((a.flag ?? "") !== (b.flag ?? "") || (a.state ?? "") !== (b.state ?? "")) return false;
+  const text = (c: Entry) => String(c.expect ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+  if (checkId(a.id) && checkId(b.id)) return checkId(a.id) === checkId(b.id) && /^\[([^\]]+)\]/.exec(text(a))?.[1] === /^\[([^\]]+)\]/.exec(text(b))?.[1];
+  return text(a) === text(b);
+}
+const freshScreenshot = (c: Entry) => proofFiles(c.proof).some((f) => !f.startsWith("first-") && IMAGE.test(f));
+
+function repairedFailure(first: Entry, next: Entry, gaps: Entry[], answers: Entry[]): boolean {
+  if (typeof next.repairedGap !== "string" || next.result !== "pass" || !freshScreenshot(next) || !sameRetest(first, next)) return false;
+  const named = gaps.filter((g) => blocked(g) && g.fix && (g.id ?? g.expect) === next.repairedGap);
+  const gap = named[0];
+  if (named.length !== 1 || !gap || sameRetest(first, gap)) return false;
+  const passed = answers.filter((c) => sameRetest(gap, c));
+  return passed.length === 1 && passed[0]?.result === "pass" && freshScreenshot(passed[0]);
+}
+
 
 /**
  * The second test's verdict.json added to what the first test settled (`settle` in orchestrator/src/verify.rs,
- * the first test's whole verdict): the second test ran only what the copy blocked before. Every check that
- * passed or failed stays as it was, a failure included: the second test never replaces it; one it ran again
- * with the same result counts once. Every blocked check, goal and target image takes the second test's
+ * the first test's whole verdict): the second test ran only what the copy blocked before. A failure stands unless the retest proves it depended on a repaired gap. Checks
+ * that stayed the same count once. Every blocked check, goal and target image takes the second test's
  * result, and stays blocked when the second test has none, so a second test that skipped never passes it.
  * A flag takes the second test's entry, unless only the first test tested it. The verdict follows from all
  * entries together; `judge` then holds it to the rules. The orchestrator's `merge_settled` does the same
@@ -504,18 +522,23 @@ export function mergeSettled(settled: Entry, second: Entry): Entry {
     if (i >= 0) used[i] = true;
   }
   const answers = first.map((f) => {
+    if (f.result === "fail") {
+      const i = next.findIndex((n, j) => !used[j] && repairedFailure(f, n, first, next));
+      if (i >= 0) {
+        used[i] = true;
+        return [noted(next[i] as Entry, `${String(f.observed)} After repair: `)];
+      }
+    }
     if (!blocked(f)) return [f];
-    const key = checkKey(f);
-    let found = next.flatMap((n, i) => (!used[i] && checkKey(n) === key ? [i] : []));
-    if (!found.length) found = next.flatMap((n, i) => (copy[i] && checkKey(n) === key ? [i] : [])).slice(0, 1);
+    let found = next.flatMap((n, i) => (!used[i] && sameRetest(f, n) ? [i] : []));
+    if (!found.length) found = next.flatMap((n, i) => (copy[i] && sameRetest(f, n) ? [i] : [])).slice(0, 1);
     for (const i of found) used[i] = true;
     for (const i of found) copy[i] = false;
     return found.length ? found.map((i) => next[i] as Entry) : [noted(f, NOT_AGAIN)];
   });
   for (const f of first.filter((f) => !blocked(f))) {
-    const key = checkKey(f);
     next.forEach((n, i) => {
-      if (!used[i] && checkKey(n) === key && n.result === f.result) used[i] = true;
+      if (!used[i] && sameRetest(f, n) && n.result === f.result) used[i] = true;
     });
   }
   const checks: Entry[] = [...answers.flat(), ...next.filter((_, i) => !used[i])];

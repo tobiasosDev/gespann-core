@@ -24,7 +24,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, clean as valid_verdict, gaps_resolved, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -373,7 +373,6 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                 }
             };
             crate::timing::boundary(2, "Repair", Some(if fixed.is_some() { "ok" } else { "error" }));
-            keep = fixed.as_ref().filter(|f| f.keep).map(|f| f.base);
             if fixed.is_some() {
                 check(cx, run, "check.again", "Testing the change again", "The copy was fixed; the agent tests this PR again.").await;
             }
@@ -394,13 +393,15 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                 let settled: Option<Settled> = cx.jr.step("a2.settle", || async move { Ok(first_judged.and_then(settle)) }).await?;
                 if let Some(s) = &settled {
                     let n = s.retest["checks"].as_array().map_or(0, Vec::len);
-                    cx.note("a2.log.retest", &format!("the second test runs the {n} blocked {} again; the first test's other {} stand", if n == 1 { "check" } else { "checks" }, s.retest["settled"].as_array().map_or(0, Vec::len))).await;
+                    cx.note("a2.log.retest", &format!("the second test reruns {n} blocked {} and any failures tied to the same gap", if n == 1 { "check" } else { "checks" })).await;
                 }
                 crate::timing::boundary(2, "Retest", None);
                 let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str()))).await;
                 crate::timing::boundary(2, "Retest", Some(second.as_ref().map_or("error", |a| a.outcome.as_str())));
                 let second = second?;
-                if has_verdict(second.judged.as_ref()) {
+                let valid = second.judged.as_ref().filter(|j| valid_verdict(j) && j["problems"].is_array());
+                if let Some(result) = valid.filter(|j| second.retest || matches!(second.outcome.as_str(), "FAIL" | "BLOCKED") || gaps_resolved(&gaps, j, false)) {
+                    let proved_repair = gaps_resolved(&gaps, result, true);
                     match (settled.as_ref().filter(|_| second.retest), second.judged.as_ref()) {
                         // The second test ran only what the copy blocked: the result is both tests' together.
                         (Some(s), Some(judged)) => {
@@ -430,15 +431,21 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                             }
                         }
                     }
+                    if proved_repair && a.judged.as_ref().is_some_and(|j| valid_verdict(j) && gaps_resolved(&gaps, j, true)) {
+                        keep = fixed.as_ref().filter(|f| f.keep).map(|f| f.base);
+                    }
                     dir = again_dir;
                     data = fixed.as_ref().and_then(|f| f.data.clone());
                 } else {
                     a.clean &= second.clean;
-                    cx.log("the second test produced no verdict; the result of the first test stands");
+                    cx.log("the second test did not produce a validated result for the blocked checks; the result of the first test stands");
                     if !cancelled() {
                         db.update_run(run.id, &[("error", opt_text(before))])?;
                     }
                 }
+            }
+            if fixed.as_ref().is_some_and(|f| f.keep) && keep.is_none() {
+                cx.log("The candidate recipe stays local because the retest did not demonstrate that it fixed the reported gaps.");
             }
         }
     }
@@ -1222,6 +1229,8 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             }
             if let Some((s, _)) = settled.filter(|_| retest) {
                 input["retest"] = s.retest.clone();
+            } else if n == 2 {
+                input["previousVerdict"] = json!(format!("{}/runs/{}/out/verdict.json", b.gespann, gespann_ids(run).0));
             }
             write_prompt(cx, b, if claims.is_some() { "base" } else { "tester" }, &input, &format!("{dir}/work/prompt.txt")).await?;
             Ok(minutes)
