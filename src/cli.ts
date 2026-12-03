@@ -220,8 +220,9 @@ async function cmdVerify(root: string, args: Args) {
     const ctx = runContext(root, args, false);
     const wait = Number(str(args, "wait") ?? 600);
     // The summary acknowledges this run's result; result.json takes the result only after it.
-    const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000, (f) =>
-      say(JSON.stringify({ outcome: f.outcome, problems: f.judged.problems, notes: f.judged.notes, alongside: f.alongside, teardownErrors: f.teardownErrors, ...(f.prepareFailure ? { prepareFailure: f.prepareFailure } : {}), run: ctx.run })));
+    const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000, {
+      acknowledge: (f) => say(JSON.stringify({ outcome: f.outcome, problems: f.judged.problems, notes: f.judged.notes, alongside: f.alongside, teardownErrors: f.teardownErrors, ...(f.prepareFailure ? { prepareFailure: f.prepareFailure } : {}), run: ctx.run })),
+    });
     if (f.outcome === "FAIL" || f.teardownErrors.length) process.exitCode = 1;
     return;
   }

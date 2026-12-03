@@ -124,10 +124,10 @@ test("#205 row 5: result.json holds a result only after finish acknowledged it",
   writeFileSync(join(c.work, TESTER_STATUS), '{"exit":0}');
   // An earlier finish of this run left a PASS behind.
   writeFileSync(join(c.work, "result.json"), JSON.stringify({ outcome: "PASS", judged: { outcome: "PASS", problems: [] } }));
-  await assert.rejects(finish(c, r, 10_000, () => {
+  await assert.rejects(finish(c, r, 10_000, { acknowledge: () => {
     assert.equal(result(c).outcome, "BLOCKED", "while finish runs, the file says it did not complete");
     throw new Error("lost before the summary");
-  }));
+  } }));
   assert.equal(result(c).outcome, "BLOCKED");
   assert.equal(result(c).judged.verdict, null);
   assert.match(result(c).judged.problems[0] ?? "", /stopped while finishing/);
