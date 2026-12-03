@@ -16,8 +16,9 @@ notify:
 
 steps:
   - key: check
-    label: Audit, lint, typecheck, tests, build
+    label: Audit, lint, typecheck, tests, build, browser
     command: .buildkite/jobs/check.sh
+    artifact_paths: "test-results/browser/**/*.png"
     timeout_in_minutes: 15
 
   - key: orchestrator
