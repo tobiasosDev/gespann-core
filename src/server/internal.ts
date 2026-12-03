@@ -1,3 +1,4 @@
+import { assignedRoute, workerAssignment } from "./assignment.ts";
 import { checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { readPrState } from "./pulls.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -177,7 +178,10 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       return c.json({ error: "invalid path" }, 400);
     }
     const git = path === "/internal/git-token/revoke" || /^\/internal\/projects\/[^/]+\/(?:git-token|bundle)$/.test(path);
-    if (!matches(git ? checkout : control) && !(config.sessionSecret && (!scoped || scoped.allowLegacy) && matches(legacy))) {
+    if (matches(git ? checkout : control) && scoped) {
+      const assignment = workerAssignment(c.req.header("x-gespann-assignment"), config.sessionSecret, git ? scoped.checkout : scoped.control, c.req.method, path);
+      if (!assignedRoute(db, assignment, path)) return c.json({ error: "worker assignment expired or does not cover this request" }, 403);
+    } else if (!(config.sessionSecret && (!scoped || scoped.allowLegacy) && matches(legacy))) {
       return c.json({ error: "unauthorized" }, 401);
     }
     return next();

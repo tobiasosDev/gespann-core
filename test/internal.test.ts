@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -553,10 +553,18 @@ test("internal credentials are split by purpose and legacy access is opt-in duri
     const t = setup({ env: {
       GESPANN_CONTROL_TOKEN: control, GESPANN_CHECKOUT_TOKEN: checkout, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: legacy ? "1" : "0",
     } });
-    const status = async (token: string, path: string, method = "GET") =>
-      (await t.server.request(path, { method, headers: { Authorization: `Bearer ${token}` } })).status;
+    t.db.sql.exec("alter table jobs add column owner text");
+    const job = t.db.enqueue(t.p, "run", t.run);
+    t.db.sql.prepare("update jobs set owner='fixture', status='running', heartbeat=? where id=?").run(new Date().toISOString(), job);
+    const status = async (token: string, path: string, method = "GET", assignment = job) => {
+      const payload = Buffer.from(JSON.stringify([["job", assignment, "fixture", 0], Math.floor(Date.now()/1000)+30, method, path])).toString("base64url");
+      const tag = createHmac("sha256", SECRET).update(`gespann-request-v1:${token}:${payload}`).digest("hex");
+      return (await t.server.request(path, { method, headers: { Authorization: `Bearer ${token}`, "x-gespann-assignment": `${payload}.${tag}` } })).status;
+    };
     const pull = `/internal/runs/${t.run}/pull`;
     const git = `/internal/projects/${t.p}/git-token`;
+    assert.equal(await status(control, pull, "GET", job+1), 403);
+    assert.equal(await status(checkout, git, "POST", job+1), 403);
     assert.equal(await status(control, pull), 200);
     assert.equal(await status(checkout, pull), 401);
     assert.equal(await status(checkout, git, "POST"), 200);

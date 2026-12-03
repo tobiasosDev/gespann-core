@@ -75,6 +75,7 @@ pub struct Ui {
     base: String,
     token: String,
     checkout_token: Option<String>,
+    signing_secret: String,
     http: reqwest::Client,
     /// How long a call keeps retrying while the UI does not answer.
     patience: std::time::Duration,
@@ -111,8 +112,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Ui {
     pub fn new(base: &str, session_secret: &str) -> Ui {
-        let http = crate::http().timeout(REQUEST_TIMEOUT).build().unwrap_or_default();
-        Ui { base: base.trim_end_matches('/').to_string(), token: internal_token(session_secret), checkout_token: None, http, patience: std::time::Duration::from_secs(20 * 60) }
+        let http = crate::http().redirect(reqwest::redirect::Policy::none()).timeout(REQUEST_TIMEOUT).build().expect("worker HTTP client");
+        Ui { base: base.trim_end_matches('/').to_string(), token: internal_token(session_secret), checkout_token: None, signing_secret: session_secret.into(), http, patience: std::time::Duration::from_secs(20 * 60) }
     }
 
     pub fn with_internal_tokens(mut self, tokens: Option<&(String, String)>) -> Self {
@@ -135,6 +136,9 @@ impl Ui {
         let checkout = path == "/internal/git-token/revoke"
             || (path.starts_with("/internal/projects/") && (path.ends_with("/git-token") || path.ends_with("/bundle")));
         let token = if checkout { self.checkout_token.as_ref().unwrap_or(&self.token) } else { &self.token };
+        let req = if self.checkout_token.is_some() {
+            req.header("x-gespann-assignment", crate::authority::proof(&self.signing_secret, token, if post { "POST" } else { "GET" }, path))
+        } else { req };
         let res = req.bearer_auth(token).send().await.map_err(|e| Failure::Retry(anyhow!("{} {path}: {e}", if post { "POST" } else { "GET" })))?;
         let status = res.status();
         let text = res.text().await.map_err(|e| Failure::Retry(anyhow!("{path}: reading the answer: {e}")))?;

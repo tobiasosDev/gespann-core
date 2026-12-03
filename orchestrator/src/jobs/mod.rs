@@ -101,14 +101,14 @@ enum Flow {
 /// Never panics on job errors: they end the job as failed, as in TypeScript.
 pub async fn process(ctx: Arc<Ctx>, job: Job) {
     let journal = Journal::new(ctx.db.clone(), job.id);
-    process_with_journal(ctx, job, journal).await;
+    crate::authority::job(&job, process_with_journal(ctx, job.clone(), journal)).await;
 }
 
 /// Runs the same job loop with shorter process polling in sandbox tests.
 #[doc(hidden)]
 pub async fn process_with_poll(ctx: Arc<Ctx>, job: Job, poll: Duration) {
     let journal = Journal::new(ctx.db.clone(), job.id).with_poll(poll);
-    process_with_journal(ctx, job, journal).await;
+    crate::authority::job(&job, process_with_journal(ctx, job.clone(), journal)).await;
 }
 
 async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {

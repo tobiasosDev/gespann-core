@@ -243,3 +243,14 @@ It returns 503 while the queue is waiting or draining. With Docker: [self-host.m
 The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions. For fresh legacy runs, GitHub check recovery gives the previous server two minutes to finish its request. Recovery finds checks by the run URL, then publishes any verdict or cancellation already saved.
 
 Webhook deliveries for connected projects are stored before acknowledgement. Ordinary PR comments are ignored. Failed deliveries are retried after a restart. The server discards payloads when a delivery succeeds or runs out of retries, and keeps IDs for up to seven days to recognize redeliveries.
+
+Scoped requests carry a 30-second proof of their route and assignment. A job
+must still own the lease for the target project or run. Queued publication and
+billing events use their own outbox assignment. Server and worker keep the same
+instance key. During a rolling server upgrade, leave existing credentials in
+place until all replicas have updated. Change worker credentials only after
+that, and disable legacy access after the last old worker exits.
+
+Use verified HTTPS for worker endpoints across hosts. For services on one
+machine, set `GESPANN_SAME_HOST_HTTP_ORIGIN` to the exact private HTTP origin
+(scheme, hostname and port). Loopback HTTP works without a setting.
