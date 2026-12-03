@@ -197,7 +197,7 @@ test("a Linear goal links to its issue: finish adds the url, the PR comment link
   assert.deepEqual(f.judged.verdict?.goals?.map((g) => g.url), ["https://github.com/acme/shop/issues/2", "https://linear.app/acme/issue/ENG-12/x"]);
 
   const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["a.png"], fileUrl: (x) => `https://x/${x}`, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" });
-  assert.match(body, /\| <img [^|]*alt="Met"> \| \[eng-12\]\(https:\/\/linear\.app\/acme\/issue\/ENG-12\/x\) \| it works \|/);
+  assert.match(body, /\| <img [^|]*alt="Met"> \[eng-12\]\(https:\/\/linear\.app\/acme\/issue\/ENG-12\/x\): it works \|/);
   const old = judge(JSON.stringify({ verdict: "PASS", summary: "s", checks: [check], goals: [goal("#2")], proof: ["a.png"] }), () => true, ["#2"]);
-  assert.match(renderComment({ outcome: old.outcome, judged: old, files: [], fileUrl: (x) => x, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" }), /\| #2 \| it works/, "a goal without url stays plain");
+  assert.match(renderComment({ outcome: old.outcome, judged: old, files: [], fileUrl: (x) => x, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" }), /> #2: it works \|/, "a goal without url stays plain");
 });

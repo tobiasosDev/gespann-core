@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { until, waitMs } from "./child.mjs";
 import { a, c } from "./github.mjs";
-import { png, summaries } from "./sandbox.mjs";
+import { png } from "./sandbox.mjs";
 import { world } from "./world.mjs";
 
 const cases = [
@@ -67,10 +67,10 @@ async function assertReport(w, outcome, conclusion, expectedHistory = history(w.
   if (outcome === "crash") {
     assert.equal(run.verdict, null);
     assert.deepEqual(w.gh.comments, []);
-    assert.equal(check.output.title, "gespann could not test this PR: no verdict");
+    assert.equal(check.output.title, "Could not test: gespann stopped before a verdict");
     return;
   }
-  assert.equal(check.output.title, `${outcome}: ${summaries[outcome]}`);
+  assert.equal(check.output.title, outcome === "PASS" ? "Passed: 1 check" : "Failed: 1 of 1 check");
   assert.equal(check.output.summary, await assertVerdict(w, run, outcome));
 }
 

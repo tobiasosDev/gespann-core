@@ -1,5 +1,5 @@
 import { alertJobEnded } from "./alerts.ts";
-import { conflictNote } from "./comment.ts";
+import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import type { Db, Job, Project, Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
@@ -143,7 +143,8 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
         .updateCheck(p.installation_id, p.repo, checkId, {
           status: "completed",
           conclusion,
-          title: conflict ? conflict.title.slice(0, 200) : !judged?.verdict ? `gespann could not test this PR: ${(run.error ?? "no verdict").slice(0, 160)}` : `${outcome}${judged.verdict.summary ? `: ${judged.verdict.summary.slice(0, 200)}` : ""}`,
+          // The same words as the comment's title; a run gespann could not finish says so, never as the PR's failure.
+          title: checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref }),
           summary: body.slice(0, 60_000),
         })
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
@@ -211,7 +212,13 @@ async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: 
     if (checkId)
       await d
         .github()
-        .updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: "skipped", title: "Skipped: other checks failed first", summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. Fix them, then push or start gespann again.` })
+        .updateCheck(p.installation_id, p.repo, checkId, {
+          status: "completed",
+          conclusion: "skipped",
+          // The same title as the comment's (comment.ts headline): one source for both.
+          title: checkTitle({ outcome: "SKIP", judged: null, error: reason, conflict: null, baseRef: run.base_ref }),
+          summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. Fix them, then push or start gespann again.`,
+        })
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     const pull = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
     if (pull && pull.state === "open" && gated(p, pull) && matchesPull(run, pull) && d.db.runsOfPr(p.id, run.pr, 1)[0]?.id === run.id) {
