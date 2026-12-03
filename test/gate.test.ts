@@ -495,9 +495,8 @@ test("a failed gate-off PATCH is retried from the database after restart", async
   await gate.withPrLock(p, gh.current.number, async () => {});
   assert.equal(attempts, 1);
   const restarted = new Db(path);
-  t.after(() => {
-    restarted.sql.close();
-    db.sql.close();
+  t.after(async () => {
+    await Promise.all([restarted.close(), db.close()]);
     rmSync(config.dataDir, { force: true, recursive: true });
   });
   const deps = { db: restarted, github, baseUrl: config.baseUrl };
@@ -526,7 +525,10 @@ for (const late of [false, true]) {
   test(`a gate-off check stays neutral when an in-flight report arrives ${late ? "last" : "first"}`, async (t) => {
     const { db, gh, github, config, path, project } = setup(true);
     const second = new Db(path);
-    t.after(() => { second.sql.close(); db.sql.close(); rmSync(config.dataDir, { recursive: true, force: true }); });
+    t.after(async () => {
+      await Promise.all([second.close(), db.close()]);
+      rmSync(config.dataDir, { recursive: true, force: true });
+    });
     // Separate module instance gives the second server its own process-local PR locks.
     const gate = await import(new URL("../src/server/gate.ts?other-server", import.meta.url).href) as typeof import("../src/server/gate.ts");
     const p = project();

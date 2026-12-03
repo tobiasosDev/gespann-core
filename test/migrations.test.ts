@@ -6,9 +6,13 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { Db } from "../src/server/db.ts";
 
-function oldDatabase(t: TestContext): string {
+function oldDatabase(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "gespann-migration-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const connections: (DatabaseSync | Db)[] = [];
+  t.after(async () => {
+    for (const connection of connections.reverse()) await connection.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
   const path = join(dir, "g.sqlite");
   const old = new DatabaseSync(path);
   // The users and projects tables as they were before the gate setting (#34).
@@ -28,13 +32,13 @@ function oldDatabase(t: TestContext): string {
       values (1, 1, 1, 'o/old', 1, 'main', '2026-11-25');
   `);
   old.close();
-  return path;
+  return { path, connections };
 }
 
 test("a failed gate backfill rolls back the schema upgrade and can be retried", (t) => {
-  const path = oldDatabase(t);
+  const { path, connections } = oldDatabase(t);
   const old = new DatabaseSync(path);
-  t.after(() => old.close());
+  connections.push(old);
   old.exec(`
     create trigger fail_backfill before update on projects
     begin select raise(abort, 'gate backfill interrupted'); end
@@ -44,7 +48,7 @@ test("a failed gate backfill rolls back the schema upgrade and can be retried", 
   old.exec("drop trigger fail_backfill");
 
   const db = new Db(path);
-  t.after(() => db.sql.close());
+  connections.push(db);
   assert.equal(db.project(1)?.gate, 1);
   const id = db.createProject({ owner_id: 1, installation_id: 1, repo: "o/new", repo_id: 2, default_branch: "main" });
   assert.equal(db.project(id)?.gate, 0);
@@ -52,17 +56,17 @@ test("a failed gate backfill rolls back the schema upgrade and can be retried", 
 
 test("upgrading an old file retains the gate with and without the worker's source column", (t) => {
   for (const workerFirst of [false, true]) {
-    const path = oldDatabase(t);
+    const { path, connections } = oldDatabase(t);
     const worker = new DatabaseSync(path);
-    t.after(() => worker.close());
+    connections.push(worker);
     if (workerFirst) worker.exec("alter table projects add column source text");
     const db = new Db(path);
-    t.after(() => db.sql.close());
+    connections.push(db);
     assert.deepEqual({ gate: db.project(1)?.gate, source: db.project(1)?.source }, { gate: 1, source: null });
     assert.equal(worker.prepare("select count(*) as n from pragma_table_info('projects') where name = 'source'").get()?.n, 1);
     db.updateProject(1, { gate: 0 });
     const reopened = new Db(path);
-    t.after(() => reopened.sql.close());
+    connections.push(reopened);
     assert.equal(reopened.project(1)?.gate, 0, "a later upgrade preserves the owner's choice");
   }
 });

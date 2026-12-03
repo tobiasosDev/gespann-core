@@ -94,7 +94,12 @@ function mark(db: Db, run: number) {
 
 type Observation = { event: Event; incomplete: boolean };
 const writers = new WeakMap<Db, BestEffortWriter<Observation>>();
+export function closeTimingWriter(db: Db): Promise<void> | undefined {
+  return writers.get(db)?.close();
+}
+
 function submit(db: Db, event: Event) {
+  if (!db.sql.isOpen) return;
   if (db.path === ":memory:") {
     try {
       applyTiming(db.sql, event);

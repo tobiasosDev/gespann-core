@@ -1,4 +1,4 @@
-import { TIMING_SCHEMA, waitPhase } from "./timings.ts";
+import { closeTimingWriter, TIMING_SCHEMA, waitPhase } from "./timings.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -440,6 +440,12 @@ export class Db {
       this.sql.close();
       throw err;
     }
+  }
+
+  /** Close the main connection and wait for its background timing writer to exit. */
+  async close(): Promise<void> {
+    if (this.sql.isOpen) this.sql.close();
+    await closeTimingWriter(this);
   }
 
   private migrate(): void {

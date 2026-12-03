@@ -23,9 +23,8 @@ test("CI reads on separate database connections share the longest concurrent coo
   const dir = mkdtempSync(join(tmpdir(), "gespann-ci-backoff-"));
   const first = new Db(join(dir, "db.sqlite"));
   const second = new Db(join(dir, "db.sqlite"));
-  t.after(() => {
-    first.sql.close();
-    second.sql.close();
+  t.after(async () => {
+    await Promise.all([first.close(), second.close()]);
     rmSync(dir, { recursive: true, force: true });
   });
   const now = Date.now();

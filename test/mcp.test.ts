@@ -261,9 +261,8 @@ test("MCP OAuth: Claude Code-style discovery, consent, writes and refresh across
   db.updateProject(shop, { active: 0, setup: "ready" });
   const peerDb = new Db(config.dbPath);
   const peer = createApp({ config, db: peerDb, github: () => { throw new Error("no github in this test"); }, githubReady: () => false });
-  t.after(() => {
-    peerDb.sql.close();
-    db.sql.close();
+  t.after(async () => {
+    await Promise.all([peerDb.close(), db.close()]);
     rmSync(config.dataDir, { recursive: true, force: true });
   });
   const base = "http://localhost:3000";

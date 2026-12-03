@@ -229,8 +229,8 @@ test("ci stage: an installation cooldown cannot hold the job past its one-hour f
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
   const s = setup(none);
-  t.after(() => {
-    s.db.sql.close();
+  t.after(async () => {
+    await s.db.close();
     rmSync(s.deps.config.dataDir, { recursive: true, force: true });
   });
   const deadline = now + 60_000;
@@ -605,9 +605,8 @@ test("CI recovery holds a write lock from its claim through creation of the repl
   const fixture = setup({ ...none, failed: ["build"] }, true);
   const other = new Db(fixture.path);
   other.sql.exec("pragma busy_timeout = 0");
-  t.after(() => {
-    other.sql.close();
-    fixture.db.sql.close();
+  t.after(async () => {
+    await Promise.all([other.close(), fixture.db.close()]);
     rmSync(fixture.deps.config.dataDir, { force: true, recursive: true });
   });
   await fixture.ask();

@@ -57,7 +57,7 @@ export async function startDemoServer() {
         await closed;
       }
     } finally {
-      db.sql.close();
+      await db.close();
       rmSync(dataDir, { recursive: true, force: true });
     }
   }

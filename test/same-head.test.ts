@@ -461,8 +461,9 @@ for (const blockedRead of [1, 2]) test(`webhook read ${blockedRead} cannot super
         method: "POST", body: JSON.stringify({ pr: 7 }),
         headers: { Authorization: "Bearer adm", "content-type": "application/json" },
       });
-      parentPort.postMessage({ status: response.status, body: await response.json() });
-      db.sql.close();
+      const body = await response.json();
+      await db.close();
+      parentPort.postMessage({ status: response.status, body });
     })().catch((err) => { throw err; });
   `, { eval: true, workerData: {
     app: new URL("../src/server/app.ts", import.meta.url).href,
@@ -471,7 +472,7 @@ for (const blockedRead of [1, 2]) test(`webhook read ${blockedRead} cannot super
   } });
   t.after(async () => {
     await worker.terminate();
-    db.sql.close();
+    await db.close();
     rmSync(config.dataDir, { force: true, recursive: true });
   });
   const result = await new Promise<{ status: number; body: { runId: number } }>((resolve, reject) => {
@@ -508,11 +509,15 @@ for (const state of ["open", "closed"] as const) {
             await new Promise(r => parentPort.once("message", r));
             return w.old;
           } }) });
-          db.sql.close();
+          await db.close();
         })().catch(e => { throw e; });
       `, { eval: true, workerData: { path, old, current, db: new URL("../src/server/db.ts", import.meta.url).href, pulls: new URL("../src/server/pulls.ts", import.meta.url).href } });
       const ended = new Promise<void>((resolve, reject) => { worker.once("error", reject); worker.once("exit", (code) => code ? reject(Error(String(code))) : resolve()); });
-      t.after(async () => { await worker.terminate(); db.sql.close(); rmSync(config.dataDir, { force: true, recursive: true }); });
+      t.after(async () => {
+        await worker.terminate();
+        await db.close();
+        rmSync(config.dataDir, { force: true, recursive: true });
+      });
       await new Promise((r) => worker.once("message", r));
       let entered!: () => void, release!: () => void;
       const reading = new Promise<void>(r => { entered = r; });
