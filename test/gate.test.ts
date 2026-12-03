@@ -81,12 +81,13 @@ function setup() {
   db.updateProject(id, { setup: "ready", active: 1, recipe: RECIPE, gate: 1 });
   const gh = new FakeGithub();
   const github = () => gh as unknown as Github;
-  const server = createApp({ config, db, github, githubReady: () => true });
+  const tasks: Promise<void>[] = [];
+  const server = createApp({ config, db, github, githubReady: () => true, webhookTask: (task) => { tasks.push(task); } });
   const send = async (event: string, payload: Record<string, unknown>) => {
     const body = JSON.stringify({ repository: { id: 42 }, ...payload });
     const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": event, "x-hub-signature-256": sig } })).status, 202);
-    await new Promise((ok) => setTimeout(ok, 30)); // the handler runs after the 202
+    await Promise.all(tasks.splice(0));
   };
   return { db, gh, github, send, project: () => db.project(id)! };
 }

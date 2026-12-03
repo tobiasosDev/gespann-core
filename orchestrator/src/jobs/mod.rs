@@ -13,6 +13,7 @@ mod setup;
 mod suggest;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 
@@ -98,6 +99,18 @@ enum Flow {
 /// Called for a freshly claimed job and, after a takeover, for a job another orchestrator ran.
 /// Never panics on job errors: they end the job as failed, as in TypeScript.
 pub async fn process(ctx: Arc<Ctx>, job: Job) {
+    let journal = Journal::new(ctx.db.clone(), job.id);
+    process_with_journal(ctx, job, journal).await;
+}
+
+/// Runs the same job loop with shorter process polling in sandbox tests.
+#[doc(hidden)]
+pub async fn process_with_poll(ctx: Arc<Ctx>, job: Job, poll: Duration) {
+    let journal = Journal::new(ctx.db.clone(), job.id).with_poll(poll);
+    process_with_journal(ctx, job, journal).await;
+}
+
+async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
     let ctx = &*ctx;
     let p = match ctx.db.project(job.project_id) {
         Ok(Some(p)) => p,
@@ -127,7 +140,7 @@ pub async fn process(ctx: Arc<Ctx>, job: Job) {
         Some(Ok(None)) => Err(anyhow!("run gone")),
         Some(Err(e)) => Err(anyhow!("could not tell whether the run's pull request comes from a fork: {e:#}")),
     };
-    let cx = Cx { ctx, jr: Journal::new(ctx.db.clone(), job.id).with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb };
+    let cx = Cx { ctx, jr: journal.with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb };
     if let Err(e) = fork {
         return failed(&cx, &p, &format!("{e:#}")).await;
     }

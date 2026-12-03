@@ -78,7 +78,8 @@ function setup(recipe = RECIPE()) {
   db.setRepos(u.id, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: true, default_branch: "main" }]);
   db.createSession("s".repeat(64), u.id);
   const gh = new FakeGithub();
-  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true });
+  const tasks: Promise<void>[] = [];
+  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true, webhookTask: (task) => { tasks.push(task); } });
   const headers = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1", "Content-Type": "application/json" };
   const api = async (path: string, body?: unknown) => {
     const res = await server.request(`/api/projects/${id}${path}`, body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) });
@@ -88,7 +89,7 @@ function setup(recipe = RECIPE()) {
     const body = JSON.stringify({ repository: { id: 42 }, sender: { login: "tobi", type: "User" }, ...payload });
     const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "pull_request", "x-hub-signature-256": sig } })).status, 202);
-    await new Promise((ok) => setTimeout(ok, 30)); // the handler runs after the 202
+    await Promise.all(tasks.splice(0));
   };
   const runs = () => db.runs(id).length;
   return { db, gh, api, send, runs, id };

@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use gespann_orchestrator::config::Config;
-use gespann_orchestrator::db::{now, Db};
+use gespann_orchestrator::db::{now, Db, Job};
 use gespann_orchestrator::sandbox::{CommandResult, CreateOpts, ProcState, ProcessStatus, Sandboxes};
 use gespann_orchestrator::ui::Ui;
 use gespann_orchestrator::{codex, jobs, Ctx, Locks};
@@ -348,12 +348,16 @@ async fn world(kind: &str, refuse: Option<&'static str>) -> World {
     World { ctx, sb, seen, _data: data }
 }
 
+async fn process(ctx: Arc<Ctx>, job: Job) {
+    jobs::process_with_poll(ctx, job, Duration::from_millis(5)).await;
+}
+
 async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !f() {
-        assert!(start.elapsed() < Duration::from_secs(secs), "timed out waiting until {what}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(secs), async {
+        while !f() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("timed out waiting until {what}"));
 }
 
 fn outbox_ended(w: &World) -> usize {
@@ -364,10 +368,9 @@ fn outbox_ended(w: &World) -> usize {
 async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() {
     let w = world("run", None).await;
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    let first = tokio::spawn(jobs::process(w.ctx.clone(), job));
-    until("the tester runs", 60, || w.sb.started("codex exec") == 1).await;
-    // The orchestrator stores the process right after it started; then it dies.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let first = tokio::spawn(process(w.ctx.clone(), job));
+    // The first poll happens after the orchestrator has recorded the process for takeover.
+    until("the tester is recorded and polled", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
     first.abort();
     let _ = first.await;
     assert_eq!(w.sb.state(|s| s.stops), 0, "the sandbox keeps running while its tester works");
@@ -377,7 +380,7 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     let job = w.ctx.db.job(1).unwrap().unwrap();
     assert_eq!(job.status, "running");
     let polls = w.sb.state(|s| s.tester_polls);
-    let second = tokio::spawn(jobs::process(w.ctx.clone(), job));
+    let second = tokio::spawn(process(w.ctx.clone(), job));
     until("the new orchestrator watches the tester", 60, || w.sb.state(|s| s.tester_polls) > polls).await;
     assert_eq!(w.sb.state(|s| s.stops), 0, "the takeover does not stop the sandbox under the tester");
     w.sb.state(|s| s.tester_done = true);
@@ -432,9 +435,8 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
 async fn a_run_superseded_while_no_orchestrator_watched_stops_its_tester_and_copy_on_takeover() {
     let w = world("run", None).await;
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    let first = tokio::spawn(jobs::process(w.ctx.clone(), job));
-    until("the tester runs", 60, || w.sb.started("codex exec") == 1).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let first = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester is recorded and polled", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
     first.abort();
     let _ = first.await;
     // A newer push supersedes the run while the orchestrator is down.
@@ -442,7 +444,7 @@ async fn a_run_superseded_while_no_orchestrator_watched_stops_its_tester_and_cop
     w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
     let tester = w.sb.state(|s| s.starts.iter().find(|(_, c)| c.contains("codex exec")).map(|(p, _)| *p)).unwrap();
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("ends");
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("ends");
     assert_eq!(w.sb.state(|s| s.kills.clone()), vec![tester], "the tester that still ran is stopped");
     assert_eq!(w.sb.started("--wait 0"), 1, "its copy is taken down");
     assert_eq!(w.sb.started("codex exec"), 1, "no second tester");
@@ -457,7 +459,7 @@ async fn a_run_superseded_while_no_orchestrator_watched_stops_its_tester_and_cop
 async fn a_job_the_server_module_refuses_fails_without_a_sandbox() {
     let w = world("setup", Some("the plan allows 2 jobs at once")).await;
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    jobs::process(w.ctx.clone(), job).await;
+    process(w.ctx.clone(), job).await;
     let error: Option<String> = w.ctx.db.with(|c| c.query_row("select error from jobs where id = 1", [], |r| r.get(0))).unwrap();
     assert_eq!(error.as_deref(), Some("not started: the plan allows 2 jobs at once"));
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
@@ -486,7 +488,7 @@ async fn a_fork_run_gets_a_fresh_sandbox_of_its_own_keeps_its_repair_local_and_d
         })
         .unwrap();
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
 
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
@@ -532,7 +534,7 @@ async fn a_cancelled_fork_run_still_deletes_its_sandbox_and_a_left_over_one_is_n
     assert!(w.ctx.db.take_slot(1, 9).unwrap().is_none(), "a fork sandbox is never handed to another job");
     // The run is superseded while it tests: the job ends cancelled.
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    let running = tokio::spawn(jobs::process(w.ctx.clone(), job));
+    let running = tokio::spawn(process(w.ctx.clone(), job));
     until("the tester runs", 60, || w.sb.started("codex exec") == 1).await;
     w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
     tokio::time::timeout(Duration::from_secs(60), running).await.expect("the job ends").unwrap();
@@ -551,7 +553,7 @@ async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_and_is_deleted
     });
     w.ctx.db.with(|c| c.execute("update runs set fork = 1 where id = 1", [])).unwrap();
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert!(log.contains("could not delete sandbox /sb/1 of this fork run yet"), "{log}");
     let fork_slots = || w.ctx.db.with(|c| c.query_row("select count(*) from slots where fork = 1", [], |r| r.get::<_, i64>(0))).unwrap();
@@ -569,7 +571,7 @@ async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_and_is_deleted
         })
         .unwrap();
     let job = w.ctx.db.job(2).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the next job ends");
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the next job ends");
     assert_eq!(w.sb.state(|s| s.removes.first().cloned()), Some(SB.to_string()), "the left-over fork sandbox is deleted");
     assert_eq!(fork_slots(), 0);
 }
@@ -580,7 +582,7 @@ async fn a_run_job_that_cannot_tell_whether_its_pr_comes_from_a_fork_fails_witho
     // The run cannot be read: the job must not run as if it came from a branch.
     w.ctx.db.with(|c| c.execute_batch("alter table runs rename to runs_gone")).unwrap();
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
     let error: Option<String> = w.ctx.db.with(|c| c.query_row("select error from jobs where id = 1", [], |r| r.get(0))).unwrap();
     assert!(error.as_deref().unwrap_or("").contains("could not tell whether the run's pull request comes from a fork"), "{error:?}");
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
@@ -600,7 +602,7 @@ async fn claimed_run(same: bool) -> World {
         s.tester_done = true;
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
     let main = "d".repeat(40);
     assert_eq!(w.sb.executed(&format!("git checkout --quiet --force --detach '{main}' 2>&1 && git clean -fdq")), 1, "the checkout went back to main alone");
     assert_eq!(w.sb.executed("gespann verify prompt base"), 1, "the base tester got its prompt once");
@@ -650,7 +652,7 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
         s.mixed = true;
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
     assert_eq!(w.sb.started("repair-prompt.txt"), 1, "the copy was repaired: {log}");
@@ -698,7 +700,7 @@ async fn a_repository_recipe_is_used_as_the_pr_has_it_and_the_repair_leaves_it_a
         s.repo_recipe = true;
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
     let dir = format!("{SB}/gespann/repo-recipe");
@@ -726,7 +728,7 @@ async fn the_first_tests_videos_are_made_after_all_when_its_result_stands() {
     let w = repaired_world(None).await;
     w.sb.state(|s| s.no_second = true);
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert!(log.contains("the second test produced no verdict; the result of the first test stands"), "{log}");
     assert!(log.contains("the first test's result stands: its videos took"), "{log}");
@@ -771,7 +773,7 @@ async fn a_second_test_that_skips_leaves_the_blocked_check_blocked_never_passed(
         }));
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert!(log.contains("the second test runs the 1 blocked check again; the first test's other 1 stand"), "{log}");
     let (outcome, verdict) = result_of(&w);
@@ -786,7 +788,7 @@ async fn a_repair_marks_its_sandbox_unsaved_first_holds_no_lock_while_testing_an
     let w = repaired_world(None).await;
     w.sb.state(|s| s.hold_second = true);
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    let task = tokio::spawn(jobs::process(w.ctx.clone(), job));
+    let task = tokio::spawn(process(w.ctx.clone(), job));
     let started_second = || w.sb.state(|s| s.starts.iter().any(|(_, c)| is_tester(c) && c.contains("cdef01234567")));
     until("the second tester runs", 30, started_second).await;
     assert_eq!(w.sb.state(|s| s.agent_bundles.clone()), [0], "the sandbox was marked unsaved before the agent changed it");

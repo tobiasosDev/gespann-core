@@ -98,12 +98,13 @@ function setup(providers: OrchestratorProvider[] = [DOCKER]) {
   const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
   db.updateProject(id, { setup: "ready", active: 1, recipe: RECIPE });
   const gh = new FakeGithub();
-  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true });
+  const tasks: Promise<void>[] = [];
+  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true, webhookTask: (task) => { tasks.push(task); } });
   const send = async (event: string, payload: Record<string, unknown>) => {
     const body = JSON.stringify({ repository: { id: 42 }, ...payload });
     const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": event, "x-hub-signature-256": sig } })).status, 202);
-    await new Promise((ok) => setTimeout(ok, 30)); // the handler runs after the 202
+    await Promise.all(tasks.splice(0));
   };
   const pushed = (action = "opened") => send("pull_request", { action, pull_request: gh.current, sender: { login: "someone", type: "User" } });
   const say = (body: string, author_association: string, sender = { login: "maint", type: "User" }) => send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body, author_association }, sender });
