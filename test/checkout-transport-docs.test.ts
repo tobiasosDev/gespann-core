@@ -22,3 +22,10 @@ test("the transport docs say the runner install needs the sandbox's own proxy, C
   assert.match(section, /tobiasosDev\/gespann-core\.git/);
   for (const need of ["HTTPS_PROXY", "system certificate store", "insteadOf", "registry"]) assert.ok(section.includes(need), need);
 });
+
+test("the runner install docs give Node 24 an explicit way to trust a private CA", () => {
+  const section = doc("self-host.md").split("### What these settings do not cover")[1]?.split("\n## ")[0] ?? "";
+  assert.match(section, /NODE_EXTRA_CA_CERTS=\/[^\x60\s]+\.pem/);
+  assert.match(section, /NODE_USE_SYSTEM_CA=1/);
+  assert.doesNotMatch(section, /Git and npm use by default/);
+});
