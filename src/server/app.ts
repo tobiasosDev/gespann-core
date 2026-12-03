@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
 import { extname, join, normalize } from "node:path";
@@ -216,7 +216,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     // Pages that set their own policy (the OAuth consent page) keep it.
     if (!c.res.headers.has("Content-Security-Policy")) c.header("Content-Security-Policy", CSP);
     c.header("X-Content-Type-Options", "nosniff");
-    c.header("Referrer-Policy", "same-origin");
+    if (!c.res.headers.has("Referrer-Policy")) c.header("Referrer-Policy", "same-origin");
   });
 
   // Every API call needs the custom header: a cross-site form cannot set it, so it guards against CSRF.
@@ -1080,8 +1080,73 @@ export function createApp(d: AppDeps): Hono<Env> {
   mountSignIn(app, { config, db, github: d.github, githubReady: d.githubReady, methods, allowed, signedIn });
 
   // GitHub App creation for this instance (manifest flow), guarded by ADMIN_TOKEN.
+  const setupCookie = "gs_setup";
+  const setupSeconds = 600;
+  const setupPath = (c: Context, path = "/setup") => {
+    const params = new URLSearchParams();
+    for (const key of ["org", "name"]) {
+      const value = c.req.query(key);
+      if (value !== undefined) params.set(key, value);
+    }
+    return params.size ? `${path}?${params}` : path;
+  };
+  const sameToken = (given: string, expected: string) => {
+    const a = Buffer.from(given);
+    const b = Buffer.from(expected);
+    return a.length === b.length && timingSafeEqual(a, b);
+  };
+  const setupSignature = (expires: string) => createHmac("sha256", config.sessionSecret)
+    .update(JSON.stringify(["setup", config.adminToken, expires])).digest("base64url");
+  const hasSetupSession = (c: Context) => {
+    const [, expires, signature] = /^(\d+)\.([\w-]{43})$/.exec(getCookie(c, setupCookie) ?? "") ?? [];
+    return !!expires && !!signature && Number(expires) > Date.now() && sameToken(signature, setupSignature(expires));
+  };
+  const beginSetupSession = (c: Context) => {
+    const expires = String(Date.now() + setupSeconds * 1000);
+    setCookie(c, setupCookie, `${expires}.${setupSignature(expires)}`, { httpOnly: true, secure, sameSite: "Lax", path: "/setup", maxAge: setupSeconds });
+    return c.redirect(setupPath(c), 303);
+  };
+  const setupSignIn = (c: Context, status: 200 | 401 = 200) => {
+    // Browsers send Origin: null on form submissions from a no-referrer page.
+    c.header("Referrer-Policy", "same-origin");
+    return c.html(html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann setup</title>
+      <style>
+      :root { color-scheme: light dark; }
+      body { font: 1rem system-ui, sans-serif; max-width: 28rem; margin: 3rem auto; padding: 0 1rem; }
+      input { box-sizing: border-box; width: 100%; margin: .4rem 0 1rem; }
+      input, button { font: inherit; padding: .6rem .75rem; }
+      </style></head><body>
+      <h1>gespann setup</h1>${status === 401 ? html`<p>The administrator token was incorrect. Try again.</p>` : ""}
+      <form method="post" action="${setupPath(c, "/setup/sign-in")}">
+        <label>Administrator token <input type="password" name="token" required></label>
+        <button type="submit">Sign in</button>
+      </form></body></html>`, status);
+  };
+
+  app.use("/setup/*", async (c, next) => {
+    c.header("Cache-Control", "no-store");
+    c.header("Referrer-Policy", "no-referrer");
+    return next();
+  });
+  app.post("/setup/sign-in", async (c, next) => {
+    if (!config.adminToken) return c.text("Not found", 404);
+    const origin = c.req.header("origin");
+    if (origin && origin !== new URL(config.baseUrl).origin) return c.text("Open /setup on this instance to sign in.", 403);
+    return next();
+  }, boundedBody(4 * 1024), async (c) => {
+    const { token } = await c.req.parseBody();
+    return typeof token === "string" && sameToken(token, config.adminToken) ? beginSetupSession(c) : setupSignIn(c, 401);
+  });
   app.get("/setup", (c) => {
-    if (!config.adminToken || c.req.query("token") !== config.adminToken) return c.text("Not found", 404);
+    if (!config.adminToken) return c.text("Not found", 404);
+    const legacy = c.req.query("token");
+    if (legacy !== undefined) {
+      if (!sameToken(legacy, config.adminToken)) return c.redirect(setupPath(c), 303);
+      console.warn("Setup links with ?token= are deprecated and will stop working in the next release. Open /setup and enter the administrator token.");
+      return beginSetupSession(c);
+    }
+    const header = c.req.header("authorization") ?? "";
+    if (!sameToken(header, `Bearer ${config.adminToken}`) && !hasSetupSession(c)) return setupSignIn(c);
     const ready = githubApp(config, db);
     if (ready) return c.html(html`<!doctype html><meta charset="utf-8"><title>gespann setup</title><p>GitHub App <a href="https://github.com/apps/${ready.slug}">${ready.slug}</a> is connected. <a href="/">Open gespann</a></p>`);
     const state = randomBytes(16).toString("hex");

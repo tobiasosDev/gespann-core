@@ -324,7 +324,9 @@ The address comes from the sign-in: GitHub's verified primary address (the app n
 
 ## GitHub App
 
-Open `https://<BASE_URL>/setup?token=<ADMIN_TOKEN>` and click **Create GitHub App**. GitHub creates the app from a manifest (checks write, pull requests write, contents write, commit statuses read, email addresses read, `pull_request` and `issue_comment` events) and sends you back; gespann stores the credentials. Add `&org=<name>` to create it under an organization. Then install the app on the repositories to test.
+Open `/setup` on your instance, enter `ADMIN_TOKEN` in the sign-in form, and click **Create GitHub App**. A setup session lasts 10 minutes. Scripts can send `Authorization: Bearer <ADMIN_TOKEN>` to `GET /setup`. GitHub creates the app from a manifest (checks write, pull requests write, contents write, commit statuses read, email addresses read, `pull_request` and `issue_comment` events) and sends you back; gespann stores the credentials. Use `/setup?org=<name>` to create it under an organization. Then install the app on the repositories to test.
+
+Old setup links using `?token=` redirect to a clean URL and log a deprecation warning for one release. Rotate any administrator token previously used in a URL.
 
 ## How a project works
 
