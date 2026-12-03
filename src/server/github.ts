@@ -22,9 +22,11 @@ export class GithubError extends Error {
   }
 }
 
+class InvalidGithubResponse extends GithubError {}
+
 export function githubUnavailable(err: unknown): boolean {
-  return err instanceof GithubError ? err.status >= 500 || err.status === 429 || err.throttled :
-    err instanceof TypeError || (err instanceof Error && err.name === "TimeoutError");
+  return err instanceof GithubError ? !(err instanceof InvalidGithubResponse) && err.status >= 500 && err.status < 600 :
+    (err instanceof TypeError && (err.message === "fetch failed" || (err.message === "terminated" && !!err.cause))) || (err instanceof Error && err.name === "TimeoutError");
 }
 
 async function request<T>(token: string, method: string, path: string, body?: unknown, fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<T> {
@@ -221,15 +223,15 @@ export class Github {
       signal,
       body: JSON.stringify({ client_id: this.app.clientId, client_secret: this.app.clientSecret, ...grant }),
     });
-    // GitHub answers a refused code or refresh token with 200 and `error`; other statuses are outages.
+    // GitHub can answer a refused code or refresh token with 200 and `error`.
     const body: unknown = await res.json().catch(() => null);
     const r = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
     const text = (v: unknown) => (typeof v === "string" && v ? v : null);
     if (!res.ok) throw new GithubError(res.status, text(r.error_description) ?? "token endpoint failed");
     if (text(r.error)) throw new GithubError(400, text(r.error_description) ?? text(r.error) ?? "");
-    // An unreadable or incomplete answer is an outage too, not a refusal.
+    // A malformed success confirms neither a token refusal nor a service outage.
     const access = text(r.access_token);
-    if (!access || (r.refresh_token !== undefined && !text(r.refresh_token))) throw new GithubError(502, "no usable token in GitHub's answer");
+    if (!access || (r.refresh_token !== undefined && !text(r.refresh_token))) throw new InvalidGithubResponse(502, "no usable token in GitHub's answer");
     return { access, refresh: text(r.refresh_token) };
   }
 

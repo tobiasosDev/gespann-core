@@ -5,7 +5,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { installationEvent } from "../src/server/installations.ts";
 import { Db } from "../src/server/db.ts";
 import type { ServerModule, SignInMethod } from "../src/server/extension.ts";
-import { type Github, Github as GithubImpl, GithubError, type UserToken } from "../src/server/github.ts";
+import { type Github, Github as GithubImpl, GithubError, githubUnavailable, type UserToken } from "../src/server/github.ts";
 
 const config = loadConfig({ DATA_DIR: "/tmp/gespann-test-data", BASE_URL: "http://gespann.test" });
 
@@ -210,10 +210,10 @@ test("GitHub's token endpoint: a refused token is a 400, an outage keeps its sta
   reply = () => new Response(JSON.stringify({ message: "unavailable" }), { status: 503 });
   await assert.rejects(real.refreshUserToken("r"), (e: GithubError) => e.status === 503);
   reply = () => new Response('{"access_tok');
-  await assert.rejects(real.refreshUserToken("r"), (e: GithubError) => e.status === 502, "a cut-off answer is no refusal");
+  await assert.rejects(real.refreshUserToken("r"), (e: GithubError) => e.status === 502 && !githubUnavailable(e), "a cut-off answer is no refusal");
   for (const odd of ["null", '{"access_token":true}', '{"access_token":"a","refresh_token":true}']) {
     reply = () => new Response(odd);
-    await assert.rejects(real.refreshUserToken("r"), (e: GithubError) => e.status === 502, odd);
+    await assert.rejects(real.refreshUserToken("r"), (e: GithubError) => e.status === 502 && !githubUnavailable(e), odd);
   }
 });
 
@@ -293,17 +293,52 @@ test("operator revocation ends browser and agent credentials and prevents OAuth 
   assert.equal(db.githubToken(1), null);
 });
 
-test("a GitHub outage preserves confirmed reads for at most four hours", async () => {
+test("a GitHub outage preserves confirmed reads for at most one hour", async () => {
   const { db, gh, server, viaGithub } = setup();
   const headers = { Cookie: `gs=${cookies(await viaGithub("", false)).gs}` };
   const project = db.createProject({ owner_id: 1, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
   gh.userRepos = async () => { throw new GithubError(503, "unavailable"); };
-  const age = (hours: number) => db.sql.prepare("update users set repos_synced = ?").run(new Date(Date.now() - hours * 3_600_000).toISOString());
-  age(3);
+  const age = (minutes: number) => db.sql.prepare("update users set repos_synced = ?").run(new Date(Date.now() - minutes * 60_000).toISOString());
+  age(50);
   assert.equal((await server.request(`/api/projects/${project}`, { headers })).status, 200);
-  age(4);
+  age(61);
   assert.equal((await server.request(`/api/projects/${project}`, { headers })).status, 503);
   assert.deepEqual(db.projects(1), []);
+});
+
+for (const endpoint of ["user", "userRepos"] as const) {
+  for (const status of [403, 429]) {
+    test(`a rate-limited ${endpoint} (${status}) requires independent repository confirmation`, async () => {
+      const { db, gh, server, viaGithub } = setup();
+      const headers = { Cookie: `gs=${cookies(await viaGithub("", false)).gs}` };
+      const age = () => db.sql.prepare("update users set repos_synced = ?").run(new Date(Date.now() - 600_000).toISOString());
+      const read = () => server.request("/api/repos", { headers });
+      gh[endpoint] = async () => { throw new GithubError(status, "rate limited", status === 403); };
+      age();
+      assert.equal((await read()).status, 503);
+      Object.assign(gh, {
+        asInstallation: async () => ({ id: 1, full_name: "acme/shop", private: true, default_branch: "main" }),
+        collaboratorPermission: async (installation: number, repo: string, login: string) => {
+          assert.deepEqual([installation, repo, login], [9, "acme/shop", "tobi"]);
+          return { permission: "read", user: { id: 7 } };
+        },
+      });
+      assert.equal((await read()).status, 200);
+      assert.deepEqual(db.repos(1).map(r => r.role), ["read"]);
+      age();
+      Object.assign(gh, { collaboratorPermission: async () => ({ permission: "none", user: { id: 7 } }) });
+      assert.equal((await read()).status, 200);
+      assert.deepEqual(db.repos(1), []);
+    });
+  }
+}
+
+test("an invalid repository response cannot start outage grace", async () => {
+  const { db, gh, server, viaGithub } = setup();
+  const headers = { Cookie: `gs=${cookies(await viaGithub("", false)).gs}` };
+  db.sql.prepare("update users set repos_synced = ?").run(new Date(Date.now() - 600_000).toISOString());
+  gh.userRepos = async () => { throw new TypeError("repositories is not iterable"); };
+  assert.equal((await server.request("/api/repos", { headers })).status, 503);
 });
 
 test("a member event preserves other grants and the next request restores confirmed access", async () => {

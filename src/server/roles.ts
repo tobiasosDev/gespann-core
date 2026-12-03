@@ -27,6 +27,18 @@ export class GrantCheckError extends Error {
   }
 }
 
+export function collaboratorRole(permission: string): ProjectRole | null {
+  switch (permission) {
+    case "admin": return "manage";
+    case "maintain":
+    case "write": return "run";
+    case "triage":
+    case "read": return "read";
+    case "none": return null;
+    default: throw new GrantCheckError();
+  }
+}
+
 /** Fill only missing roles. A normal sign-in replaces these grants along with the repository list. */
 export function grantResolver(db: Db, github: () => Github) {
   const pending = new Map<string, Promise<void>>();
@@ -46,15 +58,7 @@ export function grantResolver(db: Db, github: () => Github) {
     } catch (err) {
       throw new GrantCheckError(err);
     }
-    switch (permission) {
-      case "admin": return db.cacheGrant(userId, repo, "manage");
-      case "maintain":
-      case "write": return db.cacheGrant(userId, repo, "run");
-      case "triage":
-      case "read": return db.cacheGrant(userId, repo, "read");
-      case "none": return db.cacheGrant(userId, repo, null);
-      default: throw new GrantCheckError();
-    }
+    db.cacheGrant(userId, repo, collaboratorRole(permission));
   }
   return async (userId: number, repoId: number) => {
     const repo = db.unknownGrant(userId, repoId);

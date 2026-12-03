@@ -64,7 +64,7 @@ export interface AlertStreak {
 }
 
 export const REPO_MAX_AGE = 5 * 60_000;
-export const REPO_READ_GRACE = 4 * 3_600_000;
+export const REPO_READ_GRACE = 60 * 60_000;
 
 // Check expiry inside grant queries as well, including callers outside HTTP middleware.
 function readableGrants(alias: string) {
@@ -825,6 +825,11 @@ export class Db {
 
   repos(userId: number): UserRepo[] {
     return this.all<UserRepo>(`select repo_id, installation_id, account, full_name, private, default_branch, role from user_repos where user_id = ? and exists (select 1 from users u where u.id = user_id and ${readableGrants("u")}) order by account, full_name`, userId, ...readCutoffs());
+  }
+
+  /** Candidates for an independent GitHub check. These may already have expired. */
+  grantCandidates(userId: number) {
+    return this.all<Pick<UserRepo, "repo_id" | "installation_id">>("select repo_id, installation_id from user_repos where user_id = ?", userId);
   }
 
   unknownGrant(userId: number, repoId: number): UserRepo | undefined {

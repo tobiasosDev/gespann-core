@@ -1,10 +1,10 @@
-import { githubRole } from "./roles.ts";
+import { collaboratorRole, githubRole } from "./roles.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { Env } from "./app.ts";
 import type { Config } from "./config.ts";
-import type { Db } from "./db.ts";
+import type { Db, User, UserRepo } from "./db.ts";
 import type { SignInMethod } from "./extension.ts";
 import { type Github, GithubError, githubUnavailable, type UserToken } from "./github.ts";
 import { afterSignIn } from "./oauth.ts";
@@ -66,6 +66,30 @@ export async function syncRepos(db: Db, gh: Github, token: string, userId: numbe
   db.setRepos(userId, repos, { revision, previous: user?.repos_synced, dirty, started });
 }
 
+/** Recheck only previously discovered repositories when GitHub limits the user's token. */
+async function syncWithInstallation(db: Db, gh: Github, user: User, sealed: string, signal: AbortSignal) {
+  const snapshot = { revision: db.setting("access_revision"), previous: user.repos_synced, dirty: user.repos_dirty, started: Date.now() };
+  const repos: UserRepo[] = [];
+  const candidates = db.grantCandidates(user.id);
+  if (!candidates.length) throw new Error("No repository available for an installation check");
+  for (const { repo_id, installation_id } of candidates) {
+    try {
+      const repo = await gh.asInstallation<{ id: number; full_name: string; default_branch: string; private: boolean }>(
+        installation_id, "GET", `/repositories/${repo_id}`, undefined, signal);
+      if (repo.id !== repo_id || typeof repo.private !== "boolean" || !repo.default_branch || !repo.full_name) throw new Error("Incomplete repository details");
+      const grant = await gh.collaboratorPermission(installation_id, repo.full_name, user.login, signal);
+      if (grant.user?.id !== user.github_id) throw new Error("Unconfirmed GitHub account");
+      const role = collaboratorRole(grant.permission);
+      if (role) repos.push({ repo_id, installation_id, full_name: repo.full_name, account: repo.full_name.split("/")[0]!, default_branch: repo.default_branch, private: repo.private, role });
+    } catch (err) {
+      // GitHub cannot find this repository or collaborator for this installation.
+      if (!(err instanceof GithubError && err.status === 404)) throw err;
+    }
+  }
+  if (db.githubToken(user.id) !== sealed) throw new Error("GitHub credential changed");
+  db.setRepos(user.id, repos, snapshot);
+}
+
 const mac = (config: Config, s: string) => createHmac("sha256", config.sessionSecret).update(`signin:${s}`).digest("base64url");
 
 /**
@@ -123,9 +147,9 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
   const refreshOnce = async (userId: number, githubId: number, rotate: boolean): Promise<"ok" | "relink" | "failed" | "unavailable"> => {
     let sealed = db.githubToken(userId);
     if (!sealed) return "relink";
+    const signal = AbortSignal.timeout(5_000);
     try {
       const gh = d.github();
-      const signal = AbortSignal.timeout(5_000);
       let token = JSON.parse(open(config.sessionSecret, sealed)) as UserToken;
       let u;
       if (!rotate) {
@@ -153,6 +177,19 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
       const refused = err instanceof GithubError && (err.status === 400 || err.status === 401);
       console.error(JSON.stringify({ level: "warn", at: "sign-in github token", userId, refused, message: err instanceof Error ? err.message : String(err) }));
       // A refusal of a token a GitHub sign-in has since replaced: the newer one may work, try again.
+      if (err instanceof GithubError && (err.status === 429 || err.throttled)) {
+        const invalidated = db.sql.prepare("update users set repos_synced = null, repos_outage = 0 where id = ? and github_token = ?").run(userId, sealed);
+        const user = db.user(userId);
+        if (!rotate && invalidated.changes && user) {
+          try {
+            await syncWithInstallation(db, d.github(), user, sealed, signal);
+            return "ok";
+          } catch {
+            // A partial installation lookup cannot confirm the cached membership list.
+          }
+        }
+        return "failed";
+      }
       if (githubUnavailable(err) && db.githubToken(userId) === sealed) return "unavailable";
       if (err instanceof GithubError && (err.status === 403 || err.status === 404)) {
         db.sql.prepare("update users set repos_synced = null, repos_outage = 0 where id = ? and github_token = ?").run(userId, sealed);
