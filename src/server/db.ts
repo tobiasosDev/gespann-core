@@ -271,11 +271,6 @@ create table if not exists holds (
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
   test_head text, test_by text, wait_head text, wait_check integer, scan_head text, scan text,
   primary key (project_id, pr));
-create table if not exists pr_state_revisions (
-  project_id integer not null references projects(id) on delete cascade,
-  pr integer not null, revision integer not null,
-  primary key (project_id, pr)
-);
 create table if not exists pulls (
   project_id integer not null references projects(id), pr integer not null,
   closed text not null, merged integer not null default 0,
@@ -1273,36 +1268,19 @@ export class Db {
     return user;
   }
 
-  prStateRevision(projectId: number, pr: number): number {
-    return this.one<{ revision: number }>("select revision from pr_state_revisions where project_id = ? and pr = ?", projectId, pr)?.revision ?? 0;
-  }
-
-  /** Record observations of open PRs too, so deleting the closure still fences older snapshots. */
-  setPrClosed(projectId: number, pr: number, closed: { at: string; merged: boolean; title?: string | null } | null, expectedRevision?: number): "changed" | "unchanged" | "stale" {
-    this.sql.exec("begin immediate");
-    try {
-      if (expectedRevision !== undefined && this.prStateRevision(projectId, pr) !== expectedRevision) {
-        this.sql.exec("commit");
-        return "stale";
-      }
-      const previous = this.prClosure(projectId, pr);
-      this.run("insert into pr_state_revisions (project_id, pr, revision) values (?, ?, 1) on conflict (project_id, pr) do update set revision = revision + 1", projectId, pr);
-      if (!closed) this.run("delete from pulls where project_id = ? and pr = ?", projectId, pr);
-      else
-        this.run(
-          "insert into pulls (project_id, pr, closed, merged, title) values (?, ?, ?, ?, ?) on conflict (project_id, pr) do update set closed = excluded.closed, merged = excluded.merged, title = coalesce(excluded.title, pulls.title)",
-          projectId,
-          pr,
-          closed.at,
-          closed.merged ? 1 : 0,
-          closed.title ?? null,
-        );
-      this.sql.exec("commit");
-      return !!previous !== !!closed || !!previous?.merged !== !!closed?.merged ? "changed" : "unchanged";
-    } catch (err) {
-      this.sql.exec("rollback");
-      throw err;
-    }
+  setPrClosed(projectId: number, pr: number, closed: { at: string; merged: boolean; title?: string | null } | null): boolean {
+    const previous = this.prClosure(projectId, pr);
+    if (!closed) this.run("delete from pulls where project_id = ? and pr = ?", projectId, pr);
+    else
+      this.run(
+        "insert into pulls (project_id, pr, closed, merged, title) values (?, ?, ?, ?, ?) on conflict (project_id, pr) do update set closed = excluded.closed, merged = excluded.merged, title = coalesce(excluded.title, pulls.title)",
+        projectId,
+        pr,
+        closed.at,
+        closed.merged ? 1 : 0,
+        closed.title ?? null,
+      );
+    return !!previous !== !!closed || !!previous?.merged !== !!closed?.merged;
   }
 
   /** The project's PRs that are merged or closed, as far as gespann heard. */

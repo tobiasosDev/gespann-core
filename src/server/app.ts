@@ -19,7 +19,7 @@ import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
-import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, matchesPull, neutralizeObsoleteCheck, offTarget, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
+import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, matchesPull, neutralizeObsoleteCheck, offTarget, refreshComment, releaseAll, withPrLock } from "./gate.ts";
 import { appManifest, convertManifest, Github, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
@@ -31,7 +31,7 @@ import { mountOAuth } from "./oauth.ts";
 import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INFO, KEY_AGENTS } from "./agentkeys.ts";
 import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, open, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
-import { recordPrState } from "./pulls.ts";
+import { readPrState } from "./pulls.ts";
 import { reconcileGateReleases } from "./gate.ts";
 import { validWeek, weekOf, weeklyReport } from "./report.ts";
 import { applyEdit, copyMedia, LIMITS, mediaOf, periodOf, planRelease, releaseDir, releaseMarkdown, releasePage, removeMedia, type ReleaseContent, validDate } from "./releases.ts";
@@ -1242,14 +1242,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     // PR leaves the open sections of the Runs page. Reopened: it comes back.
     const p = d.db.projectByRepoId(repo.id);
     // A late event for a PR reopened since must not cancel its new run: act on the PR as it is now.
-    if (p)
-      await withPrLock(p, event.number, async () => {
-        const revision = d.db.prStateRevision(p.id, event.number);
-        const pr = await d.github().pull(p.installation_id, p.repo, event.number);
-        if (!sameRepository(p, pr)) return;
-        if (recordPrState(d.db, p.id, pr, revision) === "stale") return;
-        if (pr.state !== "open") await skipClosedRuns(d, p, pr);
-      });
+    if (p) await withPrLock(p, event.number, () => retryRunSnapshot(() => readPrState(d, p, event.number)));
     if (action === "closed") return;
   }
   if (!ACTIONS.has(action) || !event || event.state !== "open") return;
@@ -1260,17 +1253,16 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
   const fromRecipe = parseRecipe(p.recipe).trigger;
   // The target branches set on the project page take the place of the recipe's.
   const trigger: Trigger = { ...fromRecipe, branches: targetBranches(p, fromRecipe.branches) };
-  const revision = d.db.prStateRevision(p.id, event.number);
   const label = (payload.label as { name?: string } | undefined)?.name;
   if ((action === "labeled" || action === "unlabeled") && label !== trigger.label && label !== GATE_LABEL) return;
   const deps = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
   await withPrLock(p, event.number, () => retryRunSnapshot(async () => {
     // Events arrive out of order: act on the PR as it is now, not on the event's snapshot.
-    let pr = await readRunSnapshot(d, p, event.number);
+    let { pr } = await readPrState(d, p, event.number);
     // Found by the repository's id, fetched by its stored name: only the same repository counts.
     if (!sameRepository(p, pr)) return logError("webhook", new Error(`${p.repo}#${event.number} is in another repository than the event`));
     if (pr.state !== "open") return;
-    recordPrState(d.db, p.id, pr, revision);
+    checkRunSnapshot(d.db, p.id, pr);
     const hold = d.db.hold(p.id, pr.number);
     // A person clicking "Ready for review" on a PR the gate holds releases that head. A late click
     // for an older head releases nothing: the event's head must still be the PR's head.

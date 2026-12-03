@@ -1,17 +1,24 @@
-import type { Db } from "./db.ts";
+import type { Db, Project, Run } from "./db.ts";
 import { now } from "./db.ts";
-import { sameRepository } from "./fork.ts";
-import { withPrLock } from "./gate.ts";
-import type { Github, PullRequest } from "./github.ts";
+import { readRunSnapshot, retryRunSnapshot } from "./observations.ts";
+import { publishClosedChecks, withPrLock } from "./gate.ts";
+import type { Github } from "./github.ts";
 
 /** Often enough to catch a missed webhook the same day, one GitHub call per PR that can still change state. */
 const EVERY = 6 * 3600_000;
 
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
 
-/** Records whether the PR is merged, closed or open, as GitHub has it now. */
-export function recordPrState(db: Db, projectId: number, pr: Pick<PullRequest, "number" | "state" | "merged" | "closed_at"> & { title?: string }, expectedRevision?: number): ReturnType<Db["setPrClosed"]> {
-  return db.setPrClosed(projectId, pr.number, pr.state === "open" ? null : { at: pr.closed_at ?? now(), merged: !!pr.merged, title: pr.title ?? null }, expectedRevision);
+/** Closure and cancellation are effects of the same versioned PR read. Only HTTP runs after commit. */
+export async function readPrState(d: { db: Db; github: () => Github }, p: Project, number: number, onlyRun?: number) {
+  let changed = false;
+  let skipped: Run[] = [];
+  const pr = await readRunSnapshot(d, p, number, (pull) => {
+    changed = d.db.setPrClosed(p.id, number, pull.state === "open" ? null : { at: pull.closed_at ?? now(), merged: !!pull.merged, title: pull.title });
+    if (pull.state !== "open") skipped = d.db.cancelQueuedRuns(p.id, number, `the PR was ${pull.merged ? "merged" : "closed"} before its test started`, onlyRun);
+  });
+  await publishClosedChecks(d, p, pr, skipped);
+  return { pr, changed, skipped };
 }
 
 /**
@@ -23,13 +30,10 @@ export async function syncClosedPrs(d: { db: Db; github: () => Github }): Promis
   for (const candidate of d.db.prsToSync()) {
     const p = d.db.project(candidate.project_id);
     if (!p) continue;
-    await withPrLock(p, candidate.pr, async () => {
-      const revision = d.db.prStateRevision(p.id, candidate.pr);
+    await withPrLock(p, candidate.pr, () => retryRunSnapshot(async () => {
       if (d.db.prClosure(p.id, candidate.pr)?.merged) return;
-      const pr = await d.github().pull(p.installation_id, p.repo, candidate.pr);
-      if (!sameRepository(p, pr)) return;
-      if (recordPrState(d.db, p.id, pr, revision) === "changed") marked++;
-    }).catch((err: Error) => logError(`pr sync ${p.repo}#${candidate.pr}`, err));
+      if ((await readPrState(d, p, candidate.pr)).changed) marked++;
+    })).catch((err: Error) => logError(`pr sync ${p.repo}#${candidate.pr}`, err));
   }
   return marked;
 }

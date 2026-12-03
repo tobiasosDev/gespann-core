@@ -170,8 +170,9 @@ test("a sync snapshot cannot restore a closure another server already cleared", 
   let release!: () => void;
   const reading = new Promise<void>((resolve) => { entered = resolve; });
   const blocked = new Promise<void>((resolve) => { release = resolve; });
-  const closed = { number: 2, state: "closed", merged: false, closed_at: "2026-11-26T08:00:00Z", base: { repo: { id: 1 } } };
-  const github = { pull: async () => { entered(); await blocked; return closed; } } as unknown as Github;
+  const closed = { head: { sha: "h" }, number: 2, state: "closed", merged: false, closed_at: "2026-11-26T08:00:00Z", base: { repo: { id: 1 } } };
+  let reads = 0;
+  const github = { pull: async () => { if (++reads > 1) return { ...closed, state: "open", closed_at: null }; entered(); await blocked; return closed; } } as unknown as Github;
   const sync = syncClosedPrs({ db, github: () => github });
   await reading;
 
