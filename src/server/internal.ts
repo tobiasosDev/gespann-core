@@ -249,9 +249,9 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     if (!p) return notFound(c, "project");
     if (p.source) return c.json({ error: `project ${p.id} is a local repository: fetch its bundle instead` }, 409);
     try {
-      return c.json({ token: await d.github().installationToken(p.installation_id, true) });
-    } catch (err) {
-      return upstream(c, err);
+      return c.json({ token: await d.github().checkoutToken(p.installation_id, p.repo_id) }, 200, { "Cache-Control": "no-store" });
+    } catch {
+      return c.json({ error: "Could not get a checkout token. Check that the GitHub App can read this repository." }, 502);
     }
   });
 

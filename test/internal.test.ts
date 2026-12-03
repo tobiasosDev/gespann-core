@@ -43,7 +43,7 @@ class FakeGithub {
   issues: LinkedIssue[] | Error = [{ ref: "#2", title: "Checkout", body: "Users pay.", url: "https://github.com/acme/shop/issues/2" }];
   checks: { id: number; status: string; conclusion?: string; title?: string; summary?: string }[] = [];
   comments: string[] = [];
-  tokens: [number, boolean][] = [];
+  tokens: [number, number][] = [];
   other = { pending: [] as string[], failed: [] as string[], passed: ["ci"], statuses: true };
   async otherChecks() {
     return this.other;
@@ -65,8 +65,8 @@ class FakeGithub {
   }
   async updateComment() {}
   async setDraft() {}
-  async installationToken(installationId: number, readOnly = false) {
-    this.tokens.push([installationId, readOnly]);
+  async checkoutToken(installationId: number, repoId: number) {
+    this.tokens.push([installationId, repoId]);
     return "ghs_token";
   }
 }
@@ -117,7 +117,7 @@ test("internal API: pull, skip-closed, check, git-token and context ask GitHub",
   db.setHold(p, 4, { approved_by: null, approved_head: null });
 
   assert.deepEqual((await call("POST", `/internal/projects/${p}/git-token`)).body, { token: "ghs_token" });
-  assert.deepEqual(gh.tokens, [[9, true]], "read-only");
+  assert.deepEqual(gh.tokens, [[9, 1]], "only this project's repository");
 
   const ctx = (await call("GET", `/internal/runs/${run}/context`)).body;
   assert.deepEqual(ctx, { prText: "# Add checkout\n\nFixes #2\n", issues: gh.issues, issuesMd: issuesText(gh.issues as LinkedIssue[]), references: [], unread: null });
