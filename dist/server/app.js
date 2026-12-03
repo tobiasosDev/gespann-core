@@ -1,0 +1,1436 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
+import { Readable } from "node:stream";
+import { extname, join, normalize } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Hono } from "hono";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { html } from "hono/html";
+import { triggered } from "../verify/plan.js";
+import { parseProgress } from "../verify/progress.js";
+import { DEFAULT_CHECKS } from "../verify/prompt.js";
+import { catalog, KITS } from "../verify/kits.js";
+import { ACCESS_NAME_RE, parseRecipe } from "../verify/recipe.js";
+import { viewportsOf, VIEWPORTS } from "../verify/viewports.js";
+import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches } from "./branches.js";
+import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.js";
+import { AGENT_PROVIDERS, SIGN_IN_AGENTS } from "./db.js";
+import { approvedToTest, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, waitingCheck } from "./fork.js";
+import { renderScan, scanDiff } from "./scan.js";
+import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.js";
+import { appManifest, convertManifest, Github, verifySignature } from "./github.js";
+import { capFor } from "./extension.js";
+import { jiraBaseUrl, jiraSite } from "./jira.js";
+import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.js";
+import { linearWorkspace } from "./linear.js";
+import { LiteError, queueLite, rereadTarget } from "./local.js";
+import { mcpRespond } from "./mcp.js";
+import { mountOAuth } from "./oauth.js";
+import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INFO, KEY_AGENTS } from "./agentkeys.js";
+import { checkKey, listModels, OPENROUTER_MODEL_RE, OpenRouterError, open, seal, suggestModels } from "./openrouter.js";
+import { validEmail } from "./mail.js";
+import { recordPrState } from "./pulls.js";
+import { validWeek, weekOf, weeklyReport } from "./report.js";
+import { applyEdit, copyMedia, LIMITS, mediaOf, periodOf, planRelease, releaseDir, releaseMarkdown, releasePage, removeMedia, validDate } from "./releases.js";
+import { afterGithub, landingAfterSignIn, linkTag, mountSignIn, signInMethods, syncRepos } from "./signin.js";
+/**
+ * Codex models offered in Settings; users may also keep Codex's default or enter a custom model slug.
+ * `rates`: OpenAI's Codex credits per 1M tokens (input / cached input / output). `bench`, `recommended`
+ * and `note` come from the tester benchmark in docs/models.md: right verdicts of `of`, and the mean
+ * credits one test PR used.
+ */
+const CODEX_MODELS = [
+    { id: "gpt-6.1-terra", name: "GPT-6.1 Terra", description: "Strong at visual understanding and computer use", rates: { input: 25, cached: 1.25, output: 125 }, bench: { right: 14, of: 14, credits: 1.5 }, recommended: true },
+    { id: "gpt-6.2-sol", name: "GPT-6.2-Sol", description: "Fast, go-to model for coding and everyday work", rates: { input: 50, cached: 2.5, output: 250 }, bench: { right: 14, of: 14, credits: 3.6 } },
+    { id: "gpt-6.1-sol", name: "GPT-6.1-Sol", description: "Previous generation coding model", rates: { input: 50, cached: 2.5, output: 250 }, bench: { right: 14, of: 14, credits: 3.4 } },
+    { id: "gpt-6-luna", name: "GPT-6-Luna", description: "Fast and affordable for easier tasks", rates: { input: 2.5, cached: 0.25, output: 12.5 }, bench: { right: 13, of: 14, credits: 0.25 }, note: "The cheapest, but in our benchmark it passed a PR that broke a total. Not recommended for testing." },
+    { id: "gpt-6.2-astra", name: "GPT-6.2-Astra", description: "Most capable model for complex coding", rates: { input: 200, cached: 10, output: 1000 } },
+    { id: "gpt-6-astra", name: "GPT-6-Astra", description: "Previous generation complex coding model", rates: { input: 250, cached: 25, output: 1250 } },
+];
+/** A model slug: Codex's own (`gpt-6.2-sol`) or OpenRouter's (`anthropic/claude-x`). */
+const MODEL_RE = /^[A-Za-z0-9._:/-]{1,160}$/;
+const MODEL_HINT = "model: letters, digits, . _ : / - only";
+/** The built React app: dist/web, next to dist/server when built, or ../../dist/web from src. */
+const WEB = [new URL("../web/", import.meta.url), new URL("../../dist/web/", import.meta.url)].map((u) => fileURLToPath(u)).find((p) => existsSync(join(p, "index.html")));
+const TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+};
+const CSP = "default-src 'self'; img-src 'self' data: https://avatars.githubusercontent.com; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'self' https://github.com; base-uri 'none'";
+/** The GitHub App's secrets: in the settings table they are sealed with SESSION_SECRET, like every other secret. */
+const APP_SECRETS = ["privateKey", "webhookSecret", "clientSecret"];
+export function saveGithubApp(config, db, app) {
+    const row = { ...app, sealed: true };
+    for (const k of APP_SECRETS)
+        if (app[k])
+            row[k] = seal(config.sessionSecret, app[k]);
+    db.setSetting("github_app", JSON.stringify(row));
+}
+/** Rows from before sealing hold the private key in plain text: seal them once at startup. True when it did. */
+export function sealStoredGithubApp(config, db) {
+    const stored = db.setting("github_app");
+    const row = stored ? JSON.parse(stored) : null;
+    if (!row || row.sealed || !APP_SECRETS.some((k) => row[k]))
+        return false;
+    saveGithubApp(config, db, row);
+    return true;
+}
+export function githubApp(config, db) {
+    const stored = db.setting("github_app");
+    const { sealed, ...row } = stored ? JSON.parse(stored) : {};
+    // A secret the environment sets is never opened, so it still works when SESSION_SECRET changed.
+    if (sealed)
+        for (const k of APP_SECRETS)
+            if (row[k] && !config.github[k])
+                row[k] = open(config.sessionSecret, row[k]);
+    const merged = { ...row, ...config.github };
+    return merged.appId && merged.privateKey && merged.webhookSecret && merged.clientId && merged.clientSecret && merged.slug ? merged : null;
+}
+/**
+ * Serves a file from disk, streamed. Answers byte ranges (206), which Safari on iOS needs before it
+ * plays a video at all.
+ */
+export function sendFile(c, path, cache) {
+    if (!existsSync(path))
+        return c.text("Not found", 404);
+    const size = statSync(path).size;
+    const headers = { "Content-Type": TYPES[extname(path).toLowerCase()] ?? "application/octet-stream", "Cache-Control": cache, "X-Content-Type-Options": "nosniff", "Accept-Ranges": "bytes" };
+    const range = /^bytes=(\d*)-(\d*)$/.exec(c.req.header("range")?.trim() ?? "");
+    if (range && (range[1] || range[2])) {
+        // "bytes=a-b", "bytes=a-" or the last n bytes "bytes=-n".
+        const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+        const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+        if (start >= size || start > end)
+            return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${size}` } });
+        const body = c.req.method === "HEAD" ? null : Readable.toWeb(createReadStream(path, { start, end }));
+        return new Response(body, { status: 206, headers: { ...headers, "Content-Range": `bytes ${start}-${end}/${size}`, "Content-Length": String(end - start + 1) } });
+    }
+    const body = c.req.method === "HEAD" ? null : Readable.toWeb(createReadStream(path));
+    return new Response(body, { headers: { ...headers, "Content-Length": String(size) } });
+}
+/** Host names a lite instance answers to: anything else is a web page that rebound its own name to 127.0.0.1. */
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+/** Web sessions last this long; MCP tokens trust a user's repository list for as long. */
+const SESSION_DAYS = 7;
+/** A 401 that points agents at the OAuth sign-in (MCP authorization, RFC 9728). */
+function mcpDenied(c, baseUrl, message, tokenSent) {
+    c.header("WWW-Authenticate", `Bearer realm="gespann", resource_metadata="${baseUrl}/.well-known/oauth-protected-resource/mcp"${tokenSent ? ', error="invalid_token"' : ""}`);
+    return c.json({ jsonrpc: "2.0", id: null, error: { code: -32001, message } }, 401);
+}
+class HttpError extends Error {
+    status;
+    constructor(status, message) {
+        super(message);
+        this.status = status;
+    }
+}
+export function createApp(d) {
+    const { config, db } = d;
+    const app = new Hono();
+    const secure = config.baseUrl.startsWith("https://");
+    // ALLOWED_USERS closes the instance to everyone else, including users who signed in before.
+    const allowed = (login) => !config.allowedUsers.length || config.allowedUsers.includes(login.toLowerCase());
+    // Read per request: the orchestrator publishes each sandbox provider's size while it runs; a user's
+    // number is the one of the provider that serves them.
+    const hostSize = (login) => hostSizeFor(orchestratorState(db), login);
+    const f = d.fetch ?? fetch;
+    const methods = signInMethods(d.module?.signIn);
+    // OpenRouter's model list changes rarely; asked at most once an hour. Losing it on a restart is harmless.
+    let models = null;
+    const openRouterModels = async () => {
+        if (!models || Date.now() - models.at > 3_600_000)
+            models = { at: Date.now(), list: await listModels(f) };
+        return models.list;
+    };
+    // Lite: one local user, no sign-in. Created here, at start, when missing.
+    const liteUser = config.lite ? db.liteUser() : null;
+    const liteHosts = new Set([...LOCAL_HOSTS, new URL(config.baseUrl).hostname]);
+    // With CODEX_BASE_URL set, Codex runs against that endpoint and needs no ChatGPT sign-in; another
+    // agent chosen in Settings still needs its own key.
+    const agentReady = (userId) => (config.codexEndpoint && (db.agent(userId)?.agent ?? "codex") === "codex") || db.agentReady(userId);
+    // The orchestrator's API comes first: it has its own token and needs no session.
+    mountInternal(app, d);
+    app.use("*", async (c, next) => {
+        // Without sign-in, the Host header is what keeps other web pages out (DNS rebinding).
+        if (liteUser && !liteHosts.has(new URL(c.req.url).hostname))
+            return c.text("gespann lite answers on localhost only", 403);
+        const sid = liteUser ? null : (getCookie(c, "gs") ?? null);
+        const found = sid ? db.sessionUser(sid) : undefined;
+        const user = liteUser ?? (found && allowed(found.login) ? found : null);
+        c.set("user", user);
+        c.set("session", user && !liteUser ? sid : null);
+        await next();
+        // Pages that set their own policy (the OAuth consent page) keep it.
+        if (!c.res.headers.has("Content-Security-Policy"))
+            c.header("Content-Security-Policy", CSP);
+        c.header("X-Content-Type-Options", "nosniff");
+        c.header("Referrer-Policy", "same-origin");
+    });
+    // Every API call needs the custom header: a cross-site form cannot set it, so it guards against CSRF.
+    app.use("/api/*", async (c, next) => {
+        if (c.req.path === "/api/me")
+            return next();
+        if (c.req.method !== "GET" && c.req.header("x-gespann") !== "1")
+            throw new HttpError(403, "missing x-gespann header");
+        if (!c.get("user"))
+            throw new HttpError(401, "sign in first");
+        return next();
+    });
+    const me = (c) => c.get("user");
+    const project = (c, id = c.req.param("id")) => {
+        const p = db.project(Number(id));
+        if (!p || !db.canSee(me(c).id, p))
+            throw new HttpError(404, "project not found");
+        return p;
+    };
+    app.get("/healthz", (c) => c.json({ ok: true }));
+    // MCP endpoint for coding agents (Streamable HTTP, stateless): reads runs, reruns a PR and sets a project up. An agent's OAuth sign-in or
+    // a personal token from Settings sees the projects its user sees; the ADMIN_TOKEN sees every project.
+    app.post("/mcp", async (c) => {
+        const origin = c.req.header("origin");
+        if (origin && origin !== new URL(config.baseUrl).origin)
+            return c.json({ error: "origin not allowed" }, 403);
+        const raw = /^Bearer\s+(\S+)$/i.exec(c.req.header("authorization") ?? "")?.[1] ?? "";
+        let viewer = null;
+        // Lite: every request is the local user; the launcher binds the port to 127.0.0.1.
+        if (liteUser)
+            viewer = { userId: liteUser.id };
+        else if (raw && config.adminToken && raw.length === config.adminToken.length && timingSafeEqual(Buffer.from(raw), Buffer.from(config.adminToken)))
+            viewer = { operator: true };
+        else {
+            const found = raw ? db.tokenUser(raw) : undefined;
+            const user = found && allowed(found.login) ? found : undefined;
+            // Repository access is what GitHub reported at the last sign-in. Like a web session, a token
+            // relies on it for at most 7 days, so someone removed from a repository loses it there too.
+            if (user && Date.parse(user.repos_synced ?? "") > Date.now() - SESSION_DAYS * 86_400_000)
+                viewer = { userId: user.id, setup: user.token_setup === 1 };
+            else if (user)
+                return mcpDenied(c, config.baseUrl, `sign in to gespann again (${config.baseUrl}): repository access is re-checked with GitHub every ${SESSION_DAYS} days`, true);
+        }
+        if (!viewer)
+            return mcpDenied(c, config.baseUrl, "sign in with OAuth (your agent opens the browser) or send a token from Settings → Agent access", !!raw);
+        let body;
+        try {
+            body = await c.req.json();
+        }
+        catch {
+            return c.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }, 400);
+        }
+        const deps = {
+            db,
+            dataDir: config.dataDir,
+            baseUrl: config.baseUrl,
+            orchestratorUp: () => orchestratorPresent(db),
+            ...(d.githubReady() ? { pull: (p, pr) => d.github().pull(p.installation_id, p.repo, pr), queueRun: (p, pr) => queueRun(d, p, pr), installUrl: () => d.github().installUrl() } : {}),
+            ...(liteUser ? { lite: { root: config.liteRoot, ownerId: liteUser.id, codexReady: agentReady } } : {}),
+        };
+        const out = await mcpRespond(body, viewer, deps);
+        return out === null ? c.body(null, 202) : c.json(out);
+    });
+    // No server-to-client stream and no sessions: GET and DELETE are not offered.
+    app.on(["GET", "DELETE"], "/mcp", (c) => {
+        c.header("Allow", "POST");
+        return c.json({ error: "POST JSON-RPC messages to this endpoint" }, 405);
+    });
+    mountOAuth(app, { config, db, sessionDays: SESSION_DAYS });
+    // Other discovery documents: 404, not the web app.
+    app.get("/.well-known/*", (c) => c.json({ error: "not found" }, 404));
+    // Operator API for the instance owner (Bearer ADMIN_TOKEN): start and inspect runs without a browser session.
+    app.use("/ops/*", async (c, next) => {
+        const auth = c.req.header("authorization") ?? "";
+        const want = Buffer.from(`Bearer ${config.adminToken}`);
+        const got = Buffer.from(auth);
+        if (!config.adminToken || want.length !== got.length || !timingSafeEqual(want, got))
+            return c.json({ error: "not found" }, 404);
+        return next();
+    });
+    app.get("/ops/projects", (c) => c.json(db.allProjects().map((p) => ({ id: p.id, repo: p.repo, setup: p.setup, active: p.active, sandboxes: db.slots(p.id).map((s) => ({ id: s.sandbox_id, job: s.job_id })), criteria: p.criteria, runs: db.runs(p.id, 5).map((r) => ({ id: r.id, pr: r.pr, status: r.status, outcome: r.outcome })) }))));
+    app.post("/ops/projects/:id/runs", async (c) => {
+        const p = db.project(Number(c.req.param("id")));
+        if (!p)
+            throw new HttpError(404, "project not found");
+        if (p.source)
+            throw new HttpError(409, "a local repository is tested through the MCP tool verify");
+        const { pr } = await c.req.json();
+        return c.json({ runId: await queueRun(d, p, await d.github().pull(p.installation_id, p.repo, pr)) });
+    });
+    app.post("/ops/projects/:id/suggest", (c) => {
+        const p = db.project(Number(c.req.param("id")));
+        if (!p)
+            throw new HttpError(404, "project not found");
+        db.enqueue(p.id, "suggest");
+        return c.json({ ok: true });
+    });
+    app.get("/ops/runs/:id", (c) => {
+        const run = db.run_(Number(c.req.param("id")));
+        if (!run)
+            throw new HttpError(404, "run not found");
+        const job = db.jobs(run.project_id, 500).find((j) => j.run_id === run.id);
+        return c.json({ ...run, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), job: job ? { status: job.status, error: job.error, log: job.log } : null });
+    });
+    app.get("/ops/projects/:id/jobs", (c) => c.json(db.jobs(Number(c.req.param("id")), 20)));
+    app.get("/api/me", (c) => {
+        const u = c.get("user");
+        let installUrl = null;
+        if (d.githubReady())
+            installUrl = d.github().installUrl();
+        // An instance that sends mail asks a user without an address for one, once, right after sign-in.
+        const askEmail = !!u && !!d.mailer?.sends && !u.email && !u.email_pending;
+        const signIn = d.githubReady() ? methods.map((m) => ({ id: m.id, label: m.label })) : [];
+        return c.json({ user: u ? { login: u.login, avatar: u.avatar } : null, githubReady: d.githubReady(), installUrl, ...(config.lite ? { lite: true } : {}), links: u ? (d.module?.links ?? []) : [], askEmail, signIn });
+    });
+    app.post("/api/logout", (c) => {
+        const sid = c.get("session");
+        if (sid)
+            db.deleteSession(sid);
+        deleteCookie(c, "gs", { path: "/" });
+        return c.json({ ok: true });
+    });
+    app.get("/api/settings", (c) => {
+        const codex = db.codex(me(c).id);
+        const agent = db.agent(me(c).id);
+        const linear = db.linear(me(c).id);
+        const jira = db.jira(me(c).id);
+        return c.json({
+            agent: agent?.agent ?? "codex",
+            openrouter: { connected: !!agent?.openrouter, label: agent?.openrouter_label ?? null, model: agent?.openrouter_model ?? null },
+            keyAgents: KEY_AGENTS.map((a) => ({ ...KEY_AGENT_INFO[a], ...(agent?.[a] ?? { connected: false, label: null, model: null, login: null }) })),
+            linear: { workspace: linear?.linear_key && linear.linear_workspace ? JSON.parse(linear.linear_workspace) : null },
+            jira: { site: jira?.jira_token && jira.jira_site ? JSON.parse(jira.jira_site) : null },
+            codex: {
+                state: config.codexEndpoint ? "connected" : (codex?.codex_state ?? "none"),
+                account: config.codexEndpoint ? "own endpoint" : (codex?.codex_account ?? null),
+                /** Codex runs against CODEX_BASE_URL: nothing to sign in or out of here. */
+                endpoint: config.codexEndpoint,
+                model: codex?.codex_model ?? null,
+                models: CODEX_MODELS,
+                login: codex?.codex_login ? JSON.parse(codex.codex_login) : null,
+            },
+        });
+    });
+    app.get("/api/settings/mail", (c) => {
+        const u = db.user(me(c).id);
+        const rules = alertRules(db, u.id);
+        return c.json({
+            sends: !!d.mailer?.sends,
+            email: u.email ?? null,
+            source: u.email_source ?? null,
+            pending: u.email_pending ?? null,
+            maxAfter: ALERT_MAX_AFTER,
+            kinds: ALERT_KINDS.map((k) => ({ id: k.id, label: k.label, description: k.description, defaultAfter: k.after, streak: k.group !== "report", ...rules.find((r) => r.id === k.id) })),
+        });
+    });
+    // An address the user types counts only once they open the link mailed to it.
+    app.post("/api/settings/email", async (c) => {
+        if (!d.mailer?.sends)
+            throw new HttpError(409, "this instance sends no mail");
+        const { email } = await c.req.json();
+        const address = String(email ?? "").trim();
+        if (!validEmail(address))
+            throw new HttpError(400, "that is not an email address");
+        const u = db.user(me(c).id);
+        if (u.email?.toLowerCase() === address.toLowerCase()) {
+            db.setPendingEmail(u.id, null);
+            return c.json({ ok: true, confirmed: true });
+        }
+        db.setPendingEmail(u.id, address);
+        await d.mailer.send(confirmMail(config.baseUrl, config.sessionSecret, u, address)).catch((err) => {
+            throw new HttpError(409, `the confirmation mail could not be sent: ${err.message.slice(0, 200)}`);
+        });
+        return c.json({ ok: true, confirmed: false });
+    });
+    app.post("/api/settings/email/cancel", (c) => {
+        db.setPendingEmail(me(c).id, null);
+        return c.json({ ok: true });
+    });
+    app.post("/api/settings/alerts", async (c) => {
+        const { id, on, after } = await c.req.json();
+        if (!ALERT_KINDS.some((k) => k.id === id))
+            throw new HttpError(400, "unknown kind of mail");
+        if (typeof on !== "boolean")
+            throw new HttpError(400, "on: true or false");
+        if (typeof after !== "number" || !Number.isInteger(after) || after < 1 || after > ALERT_MAX_AFTER)
+            throw new HttpError(400, `after: a whole number from 1 to ${ALERT_MAX_AFTER}`);
+        db.setAlertRule(me(c).id, { category: String(id), on: on ? 1 : 0, after });
+        return c.json({ ok: true });
+    });
+    // The link in the confirmation mail. It carries its own proof, so it works in another browser too.
+    app.get("/email/confirm", (c) => {
+        const t = readConfirmToken(config.sessionSecret, c.req.query("t") ?? "");
+        if (!t || !db.confirmEmail(t.userId, t.email))
+            return c.redirect("/settings?email=stale#mail");
+        return c.redirect("/settings?email=confirmed#mail");
+    });
+    // The server module's cards. A module that fails costs only its own cards, not the page.
+    app.get("/api/settings/sections", async (c) => {
+        // Per-user plan and usage: never from a cache.
+        c.header("Cache-Control", "no-store");
+        const m = d.module;
+        if (!m?.settings)
+            return c.json({ sections: [] });
+        try {
+            return c.json({ sections: await m.settings({ id: me(c).id, login: me(c).login }) });
+        }
+        catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            console.error(JSON.stringify({ level: "error", at: `${m.name} settings`, message }));
+            return c.json({ sections: [], error: `${m.name} could not load: ${message}` });
+        }
+    });
+    // Linear: a personal API key (read is enough), checked against Linear before it is kept.
+    app.post("/api/settings/linear", async (c) => {
+        const body = await c.req.json();
+        const key = typeof body.key === "string" ? body.key.trim() : "";
+        if (!/^lin_api_[A-Za-z0-9]{20,100}$/.test(key))
+            throw new HttpError(400, "a Linear API key starts with lin_api_ (Linear → Settings → Security & access → Personal API keys)");
+        const workspace = await linearWorkspace(key, d.fetch).catch((err) => {
+            throw new HttpError(400, `Linear did not accept the key: ${err.message}`);
+        });
+        db.setLinear(me(c).id, seal(config.sessionSecret, key), JSON.stringify(workspace));
+        return c.json({ ok: true, workspace });
+    });
+    app.post("/api/settings/linear/disconnect", (c) => {
+        db.setLinear(me(c).id, null, null);
+        return c.json({ ok: true });
+    });
+    // Jira Cloud (email + API token) or a self-hosted Jira Server / Data Center (personal access token,
+    // or username + password), checked against that Jira before it is kept.
+    app.post("/api/settings/jira", async (c) => {
+        const body = await c.req.json();
+        const text = (v) => (typeof v === "string" ? v.trim() : "");
+        const user = text(body.user);
+        if (user.length > 200 || /[\s:]/.test(user))
+            throw new HttpError(400, "the user is the email of the Jira account, or its username");
+        let url;
+        try {
+            url = jiraBaseUrl(text(body.url));
+        }
+        catch (err) {
+            throw new HttpError(400, err.message);
+        }
+        const cloud = new URL(url).hostname.toLowerCase().endsWith(".atlassian.net");
+        if (cloud && !user)
+            throw new HttpError(400, "Jira Cloud needs the email of the account the API token belongs to");
+        // A self-hosted Jira's password (with a username) stays as typed, spaces and all; tokens have none.
+        const token = user && !cloud && typeof body.token === "string" ? body.token : text(body.token);
+        if (!token.trim() || token.length > 2000 || /[\r\n]/.test(token) || ((cloud || !user) && /\s/.test(token))) {
+            throw new HttpError(400, "enter an API token (Jira Cloud) or a personal access token (Jira Server or Data Center)");
+        }
+        const site = await jiraSite({ url, user, token }, jiraNet(d)).catch((err) => {
+            throw new HttpError(400, `Jira did not accept the connection: ${err.message}`);
+        });
+        db.setJira(me(c).id, { url, user, token: seal(config.sessionSecret, token), site: JSON.stringify(site) });
+        return c.json({ ok: true, site });
+    });
+    app.post("/api/settings/jira/disconnect", (c) => {
+        db.setJira(me(c).id, null);
+        return c.json({ ok: true });
+    });
+    app.post("/api/settings/codex/login", (c) => {
+        if (!orchestratorPresent(db))
+            throw new HttpError(409, "the orchestrator is not running, and Codex sign-in needs it; try again in a minute");
+        // The orchestrator runs the sign-in for every pending user; one already waiting keeps its sign-in.
+        if (db.codex(me(c).id)?.codex_state !== "pending")
+            db.setCodex(me(c).id, { codex_state: "pending", codex_login: null });
+        return c.json({ ok: true });
+    });
+    app.post("/api/settings/codex/logout", (c) => {
+        db.setCodex(me(c).id, { codex_state: "none", codex_login: null, codex_auth: null, codex_account: null });
+        return c.json({ ok: true });
+    });
+    app.post("/api/settings/codex/model", async (c) => {
+        const body = await c.req.json();
+        const model = typeof body.model === "string" ? body.model.trim() : "";
+        if (model && !MODEL_RE.test(model))
+            throw new HttpError(400, MODEL_HINT);
+        db.setCodex(me(c).id, { codex_model: model || null });
+        return c.json({ ok: true, model: model || null });
+    });
+    // Which provider runs the agent of the user's projects. Both stay connected; switching back is one click.
+    app.post("/api/settings/agent", async (c) => {
+        const body = await c.req.json();
+        const agent = AGENT_PROVIDERS.find((p) => p === body.agent);
+        if (!agent)
+            throw new HttpError(400, `agent: ${AGENT_PROVIDERS.join(", ")}`);
+        db.setAgent(me(c).id, { agent });
+        db.autoSetup(me(c).id);
+        return c.json({ ok: true });
+    });
+    // The user's own OpenRouter key: checked with OpenRouter once, then kept sealed like a Codex sign-in.
+    app.post("/api/settings/openrouter/key", async (c) => {
+        const body = await c.req.json();
+        const apiKey = typeof body.key === "string" ? body.key.trim() : "";
+        if (!/^sk-or-[A-Za-z0-9_-]{10,200}$/.test(apiKey))
+            throw new HttpError(400, "key: an OpenRouter API key starts with sk-or-");
+        let label;
+        try {
+            ({ label } = await checkKey(apiKey, f));
+        }
+        catch (err) {
+            if (err instanceof OpenRouterError)
+                return c.json({ error: err.message }, err.status);
+            throw err;
+        }
+        db.setAgent(me(c).id, { openrouter_key: seal(config.sessionSecret, apiKey), openrouter_label: label });
+        db.autoSetup(me(c).id);
+        return c.json({ ok: true, label });
+    });
+    app.post("/api/settings/openrouter/logout", (c) => {
+        db.setAgent(me(c).id, { openrouter_key: null, openrouter_label: null });
+        return c.json({ ok: true });
+    });
+    app.get("/api/settings/openrouter/models", async (c) => {
+        try {
+            // A short list to pick from; the field takes any other OpenRouter id.
+            return c.json({ models: suggestModels(await openRouterModels()) });
+        }
+        catch (err) {
+            if (err instanceof OpenRouterError)
+                return c.json({ error: err.message, models: [] }, err.status);
+            throw err;
+        }
+    });
+    app.post("/api/settings/openrouter/model", async (c) => {
+        const body = await c.req.json();
+        const model = typeof body.model === "string" ? body.model.trim() : "";
+        if (model && !OPENROUTER_MODEL_RE.test(model))
+            throw new HttpError(400, "model: an OpenRouter model id like vendor/model");
+        // The context size lets Codex compact before the model's limit; unknown when OpenRouter does not answer.
+        const context = model ? ((await openRouterModels().catch(() => [])).find((m) => m.id === model)?.context ?? null) : null;
+        db.setAgent(me(c).id, { openrouter_model: model || null, openrouter_context: context });
+        db.autoSetup(me(c).id);
+        return c.json({ ok: true, model: model || null });
+    });
+    // Claude Code, Copilot and Grok: the user's own key, checked with its provider once, then kept sealed.
+    app.post("/api/settings/agents/:agent/key", async (c) => {
+        const agent = c.req.param("agent");
+        if (!isKeyAgent(agent))
+            throw new HttpError(404, "no such agent");
+        const body = await c.req.json();
+        let checked;
+        try {
+            checked = await checkAgentKey(agent, typeof body.key === "string" ? body.key : "", f);
+        }
+        catch (err) {
+            if (err instanceof AgentKeyError)
+                return c.json({ error: err.message }, err.status);
+            throw err;
+        }
+        // A pasted key ends a sign-in still waiting for its code, so that sign-in cannot replace it later.
+        const signIn = SIGN_IN_AGENTS.includes(agent) ? { login_state: null, login: null } : {};
+        db.setKeyAgent(me(c).id, agent, { key: seal(config.sessionSecret, checked.key), label: checked.label, ...signIn });
+        db.autoSetup(me(c).id);
+        return c.json({ ok: true, label: checked.label });
+    });
+    app.post("/api/settings/agents/:agent/logout", (c) => {
+        const agent = c.req.param("agent");
+        if (!isKeyAgent(agent))
+            throw new HttpError(404, "no such agent");
+        // Only Copilot and Grok have sign-in columns; Grok's sign-in itself goes too.
+        const signIn = SIGN_IN_AGENTS.includes(agent) ? { login_state: null, login: null } : {};
+        db.setKeyAgent(me(c).id, agent, { key: null, label: null, ...signIn, ...(agent === "grok" ? { auth: null } : {}) });
+        return c.json({ ok: true });
+    });
+    // Copilot and Grok sign in with a device code: the orchestrator runs `copilot login` or `grok login` in a
+    // short-lived sandbox for every pending user and shows the code here, as for Codex.
+    app.post("/api/settings/agents/:agent/login", (c) => {
+        const agent = c.req.param("agent");
+        if (!isKeyAgent(agent) || !KEY_AGENT_INFO[agent].signIn)
+            throw new HttpError(404, "no sign-in for this agent");
+        if (!orchestratorPresent(db))
+            throw new HttpError(409, "the orchestrator is not running, and the sign-in needs it; try again in a minute");
+        if (db.agent(me(c).id)?.[agent].login?.state !== "pending")
+            db.setKeyAgent(me(c).id, agent, { login_state: "pending", login: null });
+        return c.json({ ok: true });
+    });
+    app.post("/api/settings/agents/:agent/model", async (c) => {
+        const agent = c.req.param("agent");
+        if (!isKeyAgent(agent))
+            throw new HttpError(404, "no such agent");
+        const body = await c.req.json();
+        const model = typeof body.model === "string" ? body.model.trim() : "";
+        if (model && !AGENT_MODEL_RE.test(model))
+            throw new HttpError(400, "model: a model id such as claude-sonnet-5-5");
+        db.setKeyAgent(me(c).id, agent, { model: model || null });
+        return c.json({ ok: true, model: model || null });
+    });
+    // Sandboxes: what runs now, how many jobs may run at once, and the sandbox time (the billing basis).
+    // The most a user may choose: the host's number, lowered by the server module's cap (e.g. a plan's).
+    const ceiling = (u) => {
+        const host = hostSize(u.login);
+        const cap = capFor(d.module, { id: u.id, login: u.login });
+        const most = [host, cap?.jobs].filter((n) => typeof n === "number");
+        return { host, cap, most: most.length ? Math.min(...most) : null };
+    };
+    app.get("/api/boxes", (c) => {
+        const u = me(c);
+        const { host, cap, most } = ceiling(u);
+        const own = db.maxJobs(u.id);
+        const limit = own === null ? most : most === null ? own : Math.min(own, most);
+        const waiting = db.queuedJobs(u.id);
+        const noProvider = orchestratorPresent(db) && unservedBy(orchestratorState(db), u.login);
+        return c.json({ host, cap, limit, own, noProvider, running: db.runningBoxes(u.id), queued: waiting.sandbox, waitingForChecks: waiting.checks, time: db.boxTime(u.id) });
+    });
+    app.post("/api/boxes/limit", async (c) => {
+        const { limit } = await c.req.json();
+        const top = ceiling(me(c)).most ?? 999;
+        if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > top)
+            throw new HttpError(400, `limit: a whole number from 1 to ${top}`);
+        db.setMaxJobs(me(c).id, limit);
+        return c.json({ ok: true });
+    });
+    app.get("/api/tokens", (c) => c.json({ tokens: db.tokens(me(c).id), mcpUrl: `${config.baseUrl}/mcp`, ...(config.lite ? { lite: true } : {}) }));
+    app.post("/api/tokens", async (c) => {
+        const { name } = await c.req.json();
+        const label = String(name ?? "").trim().slice(0, 60) || "agent";
+        if (db.personalTokens(me(c).id) >= 20)
+            throw new HttpError(409, "at most 20 tokens; revoke one first");
+        return c.json(db.createToken(me(c).id, label));
+    });
+    app.post("/api/tokens/:tid/revoke", (c) => {
+        db.deleteToken(me(c).id, Number(c.req.param("tid")));
+        return c.json({ ok: true });
+    });
+    app.get("/api/projects", (c) => {
+        const projects = db.projects(me(c).id).map((p) => {
+            const last = db.runs(p.id, 1)[0];
+            return { id: p.id, repo: p.repo, source: p.source, default_branch: p.default_branch, setup: p.setup, active: p.active, ...(last ? { last } : {}) };
+        });
+        return c.json({ projects });
+    });
+    // Repositories come from what GitHub reported for this user at sign-in; installing the app on more
+    // repositories sends the user through sign-in again (the app's setup URL), which refreshes the list.
+    app.get("/api/repos", (c) => {
+        const groups = new Map();
+        for (const r of db.repos(me(c).id)) {
+            const g = groups.get(r.installation_id) ?? { account: r.account, installation: r.installation_id, repos: [] };
+            g.repos.push({ id: r.repo_id, full_name: r.full_name, private: !!r.private, project: db.projectByRepoId(r.repo_id)?.id ?? null });
+            groups.set(r.installation_id, g);
+        }
+        return c.json({ groups: [...groups.values()] });
+    });
+    app.post("/api/projects", async (c) => {
+        const body = await c.req.json();
+        const repo = db.repos(me(c).id).find((r) => r.repo_id === body.repo && r.installation_id === body.installation);
+        if (!repo)
+            throw new HttpError(404, "you have no access to that repository through the app");
+        const existing = db.projectByRepoId(repo.repo_id);
+        const id = existing?.id ?? db.createProject({ owner_id: me(c).id, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
+        if (!existing)
+            db.autoSetup(me(c).id);
+        return c.json({ id });
+    });
+    /**
+     * The project's outside services (docs/access.md): each the recipe fakes, with whether a key is stored,
+     * plus keys stored for a service the recipe no longer lists. Never a key.
+     */
+    const accessOf = (p) => {
+        let listed = [];
+        try {
+            listed = p.recipe ? parseRecipe(p.recipe).access : [];
+        }
+        catch {
+            // an unreadable recipe lists none
+        }
+        const stored = new Map(db.accessKeys(p.id).map((k) => [k.name, k]));
+        const key = (name) => {
+            const k = stored.get(name);
+            return k ? { hint: k.hint, updated: k.updated } : null;
+        };
+        return [
+            ...listed.map((a) => ({ name: a.name, about: a.about, paths: a.paths, listed: true, key: key(a.name), ...(a.proxy ? { proxy: { live: a.proxy.live, budget: a.proxy.budget } } : {}) })),
+            ...[...stored.values()].filter((k) => !listed.some((a) => a.name === k.name)).map((k) => ({ name: k.name, about: "", paths: [], listed: false, key: key(k.name) })),
+        ];
+    };
+    /**
+     * The building block catalog (docs/kits.md), what the team chose for each and what the recipe uses now.
+     * `chosen` leaves out blocks the setup decides on.
+     */
+    const kitsOf = (p) => {
+        let used = [];
+        try {
+            used = p.recipe ? parseRecipe(p.recipe).uses.map((u) => ({ kit: u.kit, options: u.options, provides: u.provides })) : [];
+        }
+        catch {
+            // an unreadable recipe uses none
+        }
+        return { catalog: catalog(), chosen: kitChoices(p.kits), used };
+    };
+    app.get("/api/projects/:id", (c) => {
+        const p = project(c);
+        const { codex_login: _unused, codex: _old, ...rest } = p;
+        const owner = db.codex(p.owner_id);
+        const agent = db.agent(p.owner_id);
+        const ciWait = db.runsWaitingForChecks(p.id);
+        return c.json({
+            ...rest,
+            codex: config.codexEndpoint ? "connected" : (owner?.codex_state ?? "none"),
+            codex_account: config.codexEndpoint ? "own endpoint" : (owner?.codex_account ?? null),
+            codex_model: owner?.codex_model ?? null,
+            agent: agent?.agent ?? "codex",
+            agent_ready: agentReady(p.owner_id),
+            openrouter_model: agent?.openrouter_model ?? null,
+            /** The model of Claude Code, Copilot or Grok when the owner runs one of them; null: the CLI's default. */
+            agent_model: agent && isKeyAgent(agent.agent) ? agent[agent.agent].model : null,
+            own: p.owner_id === me(c).id,
+            default_checks: DEFAULT_CHECKS,
+            viewports: viewportsOf(p.viewports).map((v) => v.id),
+            viewport_presets: VIEWPORTS,
+            platform: p.platform === "macos" ? "macos" : "linux",
+            /** The instance runs macOS sandboxes (the orchestrator says so); without them a macOS project's jobs wait. */
+            macos_available: servesMacos(orchestratorState(db)),
+            branches: projectBranches(p),
+            recipe_branches: recipeTrigger(p.recipe)?.branches ?? [],
+            proof: existsSync(join(config.dataDir, "projects", String(p.id), "setup-proof.png")),
+            access: accessOf(p),
+            kits: kitsOf(p),
+            // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
+            runs: db.runs(p.id).map((r) => ({ ...r, waitingForChecks: ciWait.has(r.id), clip: JSON.parse(r.files).includes("change.mp4") })),
+            closed: db.closedPrs(p.id),
+            jobs: db.jobs(p.id, 30).map((j) => ({ ...j, log: j.kind === "run" ? "" : j.log })),
+        });
+    });
+    // The weekly report (report.ts): `week` is any day of the week, default the current one.
+    app.get("/api/projects/:id/report", (c) => {
+        const p = project(c);
+        const week = c.req.query("week") ?? weekOf(Date.now());
+        if (!validWeek(week))
+            throw new HttpError(400, "week must be a date (YYYY-MM-DD)");
+        return c.json(weeklyReport(db, p, week));
+    });
+    app.get("/api/projects/:id/setup-proof.png", (c) => sendFile(c, join(config.dataDir, "projects", String(project(c).id), "setup-proof.png"), "private, max-age=60"));
+    app.post("/api/projects/:id/suggest", (c) => {
+        const p = project(c);
+        if (!agentReady(p.owner_id))
+            throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
+        if (!db.jobs(p.id).some((j) => j.kind === "suggest" && (j.status === "queued" || j.status === "running")))
+            db.enqueue(p.id, "suggest");
+        return c.json({ ok: true });
+    });
+    app.post("/api/projects/:id/suggestion/dismiss", (c) => {
+        db.updateProject(project(c).id, { suggestion: null });
+        return c.json({ ok: true });
+    });
+    app.post("/api/projects/:id/criteria", async (c) => {
+        const p = project(c);
+        const body = await c.req.json();
+        const model = String(body.model ?? "").trim();
+        if (model && !MODEL_RE.test(model))
+            throw new HttpError(400, MODEL_HINT);
+        db.updateProject(p.id, { criteria: String(body.criteria ?? "").slice(0, 8000), model: model || null, suggestion: null });
+        return c.json({ ok: true });
+    });
+    app.post("/api/projects/:id/viewports", async (c) => {
+        const p = project(c);
+        const body = await c.req.json();
+        if (!Array.isArray(body.viewports))
+            throw new HttpError(400, "viewports: a list of screen sizes");
+        const unknown = body.viewports.filter((id) => !VIEWPORTS.some((v) => v.id === id));
+        if (unknown.length)
+            throw new HttpError(400, `viewports: unknown size ${unknown.map(String).join(", ")}`);
+        db.updateProject(p.id, { viewports: viewportsOf(body.viewports.join(",")).map((v) => v.id).join(",") });
+        return c.json({ ok: true });
+    });
+    app.post("/api/projects/:id/platform", async (c) => {
+        const p = project(c);
+        const body = await c.req.json();
+        const platform = body.platform;
+        if (platform !== "linux" && platform !== "macos")
+            throw new HttpError(400, "platform: linux or macos");
+        if (platform === p.platform)
+            return c.json({ ok: true });
+        // The recipe was written for the other platform: the next setup starts over in a sandbox of the new one.
+        if (!db.switchPlatform(p.id, platform))
+            throw new HttpError(409, "wait until the project's jobs have ended, then switch");
+        rmSync(join(config.dataDir, "projects", String(p.id), "setup-proof.png"), { force: true });
+        return c.json({ ok: true });
+    });
+    // A key for one outside service: kept sealed, shown never again; only the owner, whose runs use it, sets it.
+    app.post("/api/projects/:id/access/:name", async (c) => {
+        const p = project(c);
+        if (p.owner_id !== me(c).id)
+            throw new HttpError(403, "only the project's owner stores keys");
+        const name = c.req.param("name");
+        if (!ACCESS_NAME_RE.test(name) || name.startsWith("GESPANN_"))
+            throw new HttpError(400, "name: an environment variable in upper case (A-Z, 0-9, _)");
+        const body = await c.req.json();
+        const key = typeof body.key === "string" ? body.key.trim() : "";
+        if (!key)
+            throw new HttpError(400, "key: paste the key");
+        // run.ts keeps keys of 8 characters or more out of logs; shorter values are no keys.
+        if (key.length < 8)
+            throw new HttpError(400, "key: at least 8 characters");
+        if (key.length > 16_000)
+            throw new HttpError(400, "key: at most 16000 characters");
+        const hint = key.length >= 16 ? `…${key.slice(-4)}` : "…";
+        db.setAccessKey(p.id, name, seal(config.sessionSecret, key), hint);
+        return c.json({ ok: true, hint });
+    });
+    app.post("/api/projects/:id/access/:name/remove", (c) => {
+        const p = project(c);
+        if (p.owner_id !== me(c).id)
+            throw new HttpError(403, "only the project's owner removes keys");
+        db.deleteAccessKey(p.id, c.req.param("name"));
+        return c.json({ ok: true });
+    });
+    // The repository's branches, offered when the user picks target branches.
+    app.get("/api/projects/:id/repo-branches", async (c) => {
+        const p = project(c);
+        if (p.source)
+            throw new HttpError(409, "a local repository has no pull requests: verify names the base branch");
+        const names = await d.github().branches(p.installation_id, p.repo);
+        // The default branch first, the rest as GitHub lists them (by name).
+        return c.json({ branches: [p.default_branch, ...names.filter((n) => n !== p.default_branch)] });
+    });
+    // Target branches: PRs into these are tested. null hands the choice back to the recipe; [] tests PRs into any branch.
+    app.post("/api/projects/:id/branches", async (c) => {
+        const p = project(c);
+        if (p.source)
+            throw new HttpError(409, "a local repository has no pull requests: verify names the base branch");
+        const body = await c.req.json();
+        const list = body.branches === null ? null : Array.isArray(body.branches) ? body.branches.map((b) => String(b).trim()).filter(Boolean) : undefined;
+        if (list === undefined)
+            throw new HttpError(400, "branches: a list of branch names, or null to follow the recipe");
+        const bad = (list ?? []).filter((b) => !BRANCH_RE.test(b));
+        if (bad.length)
+            throw new HttpError(400, `branches: not a branch name: ${bad.join(", ")}`);
+        if ((list?.length ?? 0) > MAX_BRANCHES)
+            throw new HttpError(400, `branches: at most ${MAX_BRANCHES}`);
+        db.updateProject(p.id, { branches: storeBranches(list) });
+        // PRs the gate holds that now go into a branch outside the list are released.
+        const updated = db.project(p.id);
+        if (updated?.gate)
+            void releaseAll({ db, github: d.github, baseUrl: config.baseUrl }, updated);
+        return c.json({ ok: true });
+    });
+    app.post("/api/projects/:id/setup", (c) => {
+        const p = project(c);
+        if (!agentReady(p.owner_id))
+            throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
+        if (p.setup !== "running" && p.setup !== "queued") {
+            db.updateProject(p.id, { setup: "queued", setup_error: null });
+            db.enqueue(p.id, "setup");
+        }
+        return c.json({ ok: true });
+    });
+    app.post("/api/projects/:id/active", async (c) => {
+        const p = project(c);
+        const { active } = await c.req.json();
+        if (active && p.setup !== "ready")
+            throw new HttpError(409, "prepare the environment first");
+        db.updateProject(p.id, { active: active ? 1 : 0 });
+        return c.json({ ok: true });
+    });
+    // A building block for the next setup: use it, set it up the project's own way, or let the setup decide.
+    app.post("/api/projects/:id/kits", async (c) => {
+        const p = project(c);
+        if (p.owner_id !== me(c).id)
+            throw new HttpError(403, "only the project's owner can choose building blocks");
+        const { kit, choice } = await c.req.json();
+        if (typeof kit !== "string" || !KITS[kit])
+            throw new HttpError(400, `kit: one of ${Object.keys(KITS).join(", ")}`);
+        if (choice !== "use" && choice !== "own" && choice !== "auto")
+            throw new HttpError(400, "choice: use, own or auto");
+        // Read again after the body: a second choice saved meanwhile must not be lost.
+        const chosen = kitChoices(db.project(p.id)?.kits);
+        if (choice === "auto")
+            delete chosen[kit];
+        else
+            chosen[kit] = choice;
+        db.updateProject(p.id, { kits: Object.keys(chosen).length ? JSON.stringify(chosen) : "" });
+        return c.json({ ok: true });
+    });
+    app.post("/api/projects/:id/target-images", async (c) => {
+        const p = project(c);
+        const { on } = await c.req.json();
+        db.updateProject(p.id, { target_images: on ? 1 : 0 });
+        return c.json({ ok: true });
+    });
+    app.post("/api/projects/:id/gate", async (c) => {
+        const p = project(c);
+        if (p.source)
+            throw new HttpError(409, "a local repository has no pull requests to gate");
+        const { gate } = await c.req.json();
+        db.updateProject(p.id, { gate: gate ? 1 : 0 });
+        if (!gate)
+            void releaseAll({ db, github: d.github, baseUrl: config.baseUrl }, { ...p, gate: 0 });
+        return c.json({ ok: true });
+    });
+    app.post("/api/projects/:id/runs", async (c) => {
+        const p = project(c);
+        if (p.source)
+            throw new HttpError(409, "a local repository is tested through the MCP tool verify");
+        if (p.setup !== "ready")
+            throw new HttpError(409, "prepare the environment first");
+        const { pr } = await c.req.json();
+        if (!Number.isInteger(pr) || pr < 1)
+            throw new HttpError(400, "pr must be a pull request number");
+        const runId = await queueRun(d, p, await d.github().pull(p.installation_id, p.repo, pr));
+        return c.json({ runId });
+    });
+    app.get("/api/runs/:id", (c) => {
+        const run = db.run_(Number(c.req.param("id")));
+        if (!run)
+            throw new HttpError(404, "run not found");
+        const p = project(c, String(run.project_id));
+        const job = db.jobs(p.id, 500).find((j) => j.run_id === run.id);
+        return c.json({ ...run, project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), progress: parseProgress(run.progress), log: job?.log ?? "", waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
+    });
+    app.post("/api/runs/:id/rerun", async (c) => {
+        const run = db.run_(Number(c.req.param("id")));
+        if (!run)
+            throw new HttpError(404, "run not found");
+        const p = project(c, String(run.project_id));
+        if (p.source) {
+            // The branch as it is in the repository now; a person may rerun as often as they like.
+            let t;
+            try {
+                t = await rereadTarget(p, run);
+            }
+            catch (err) {
+                if (err instanceof LiteError)
+                    throw new HttpError(409, err.message);
+                throw err;
+            }
+            return c.json({ runId: queueLite(db, p, t, run.summary ?? run.title ?? "").run.id });
+        }
+        const runId = await queueRun(d, p, await d.github().pull(p.installation_id, p.repo, run.pr));
+        return c.json({ runId });
+    });
+    // Release notes: the features merged between two dates, from their tests (releases.ts).
+    const releaseOf = (c) => {
+        const r = db.release(Number(c.req.param("rid")));
+        if (!r)
+            throw new HttpError(404, "release notes not found");
+        return { r, p: project(c, String(r.project_id)) };
+    };
+    const writing = (r) => {
+        const job = r.job_id ? db.job(r.job_id) : undefined;
+        return { writing: job?.status === "queued" || job?.status === "running", error: job?.status === "failed" ? job.error : null };
+    };
+    const startWriting = (p, r) => db.enqueueRelease(p.id, r.id);
+    const noteUrl = (r) => `${config.baseUrl}/notes/${r.token}`;
+    const noteFile = (r) => (file) => `${noteUrl(r)}/${encodeURIComponent(file)}`;
+    app.get("/api/projects/:id/releases", (c) => {
+        const p = project(c);
+        return c.json({
+            agentReady: agentReady(p.owner_id),
+            releases: db.releases(p.id).map((r) => {
+                const content = JSON.parse(r.content);
+                return { id: r.id, start: r.start_day, end: r.end_day, title: content.title, features: content.features.length, published: r.published, created: r.created, ...writing(r) };
+            }),
+        });
+    });
+    app.post("/api/projects/:id/releases", async (c) => {
+        const p = project(c);
+        const body = await c.req.json().catch(() => ({}));
+        if (!validDate(body.start) || !validDate(body.end))
+            throw new HttpError(400, "start and end must be dates (YYYY-MM-DD)");
+        if (body.start > body.end)
+            throw new HttpError(400, "the start date is after the end date");
+        const instructions = typeof body.instructions === "string" ? body.instructions.trim().slice(0, LIMITS.instructions) : "";
+        const plan = planRelease(db, p.id, p.repo, body.start, body.end);
+        if (!plan.content.features.length && !plan.content.others.length)
+            throw new HttpError(409, `no pull request of ${p.repo} was merged between ${body.start} and ${body.end}`);
+        const id = db.createRelease({ project_id: p.id, token: randomBytes(16).toString("hex"), start_day: body.start, end_day: body.end, instructions, content: JSON.stringify(plan.content) });
+        try {
+            db.updateRelease(id, { content: JSON.stringify(copyMedia(config.dataDir, id, plan)) });
+        }
+        catch (err) {
+            // No notes that point at media that were never copied.
+            db.deleteRelease(id);
+            removeMedia(config.dataDir, id);
+            throw err;
+        }
+        if (agentReady(p.owner_id) && plan.content.features.length)
+            startWriting(p, { id });
+        return c.json({ id });
+    });
+    app.get("/api/releases/:rid", (c) => {
+        const { r, p } = releaseOf(c);
+        const { token: _t, content, ...rest } = r;
+        return c.json({ ...rest, ...writing(r), content: JSON.parse(content), project: { id: p.id, repo: p.repo }, agentReady: agentReady(p.owner_id), url: r.published ? noteUrl(r) : null });
+    });
+    app.get("/api/releases/:rid/media/:file{[A-Za-z0-9._-]+}", (c) => {
+        const { r } = releaseOf(c);
+        const file = c.req.param("file");
+        if (!mediaOf(JSON.parse(r.content)).has(file))
+            return c.text("Not found", 404);
+        return sendFile(c, join(releaseDir(config.dataDir, r.id), file), "private, max-age=3600");
+    });
+    // Each handler reads its body before it loads the notes, so it changes the notes it just checked.
+    app.post("/api/releases/:rid", async (c) => {
+        const body = await c.req.json().catch(() => null);
+        const { r } = releaseOf(c);
+        if (writing(r).writing)
+            throw new HttpError(409, "the agent is still writing these notes");
+        let next;
+        try {
+            next = applyEdit(JSON.parse(r.content), body);
+        }
+        catch (err) {
+            throw new HttpError(400, err.message);
+        }
+        db.updateRelease(r.id, { content: JSON.stringify(next) });
+        return c.json({ ok: true });
+    });
+    app.post("/api/releases/:rid/write", async (c) => {
+        const body = await c.req.json().catch(() => ({}));
+        const { r, p } = releaseOf(c);
+        if (!agentReady(p.owner_id))
+            throw new HttpError(409, "connect an agent in Settings first");
+        if (writing(r).writing)
+            return c.json({ ok: true });
+        if (typeof body.instructions === "string")
+            db.updateRelease(r.id, { instructions: body.instructions.trim().slice(0, LIMITS.instructions) });
+        startWriting(p, r);
+        return c.json({ ok: true });
+    });
+    app.post("/api/releases/:rid/publish", async (c) => {
+        const { on } = await c.req.json().catch(() => ({ on: undefined }));
+        const { r } = releaseOf(c);
+        if (typeof on !== "boolean")
+            throw new HttpError(400, "on must be true or false");
+        if (on && writing(r).writing)
+            throw new HttpError(409, "the agent is still writing these notes");
+        db.updateRelease(r.id, { published: on ? (r.published ?? new Date().toISOString()) : null });
+        return c.json({ ok: true, url: on ? noteUrl(r) : null });
+    });
+    app.post("/api/releases/:rid/delete", (c) => {
+        const { r } = releaseOf(c);
+        if (r.job_id && writing(r).writing)
+            db.cancelJob(r.job_id);
+        db.deleteRelease(r.id);
+        removeMedia(config.dataDir, r.id);
+        return c.json({ ok: true });
+    });
+    // Published notes: public to everyone with the link, gone again when unpublished.
+    const published = (c) => {
+        const r = db.releaseByToken(c.req.param("token") ?? "");
+        return r?.published ? r : undefined;
+    };
+    app.get("/notes/:token{[0-9a-f]{32}}", (c) => {
+        const r = published(c);
+        if (!r)
+            return c.text("Not found", 404);
+        return c.html(releasePage(JSON.parse(r.content), periodOf(r.start_day, r.end_day), noteFile(r), `${noteUrl(r)}/notes.md`));
+    });
+    app.get("/notes/:token{[0-9a-f]{32}}/notes.md", (c) => {
+        const r = published(c);
+        if (!r)
+            return c.text("Not found", 404);
+        return c.body(releaseMarkdown(JSON.parse(r.content), noteFile(r)), 200, { "Content-Type": "text/markdown; charset=utf-8" });
+    });
+    app.get("/notes/:token{[0-9a-f]{32}}/:file{[A-Za-z0-9._-]+}", (c) => {
+        const r = published(c);
+        const file = c.req.param("file");
+        if (!r || !mediaOf(JSON.parse(r.content)).has(file))
+            return c.text("Not found", 404);
+        // Asked again each time: an unpublished or deleted page's media stop at once, also in caches.
+        return sendFile(c, join(releaseDir(config.dataDir, r.id), file), "no-cache");
+    });
+    const signedIn = (c, userId) => {
+        const sid = randomBytes(32).toString("hex");
+        db.createSession(sid, userId, SESSION_DAYS);
+        setCookie(c, "gs", sid, { httpOnly: true, secure, sameSite: "Lax", path: "/", maxAge: SESSION_DAYS * 86400 });
+        return c.redirect(landingAfterSignIn(c, db, userId));
+    };
+    // GitHub sign-in.
+    // `?link=1`: the "Connect GitHub" step after another sign-in; only such a sign-in links it, and only
+    // the pending sign-in it started for.
+    app.get("/auth/github", (c) => {
+        const state = randomBytes(16).toString("hex");
+        const tag = c.req.query("link") ? linkTag(c, config) : null;
+        setCookie(c, "gs_oauth", tag ? `${state}.${tag}` : state, { httpOnly: true, secure, sameSite: "Lax", path: "/auth", maxAge: 600 });
+        return c.redirect(d.github().authorizeUrl(`${config.baseUrl}/auth/github/callback`, state));
+    });
+    app.get("/auth/github/callback", async (c) => {
+        const [state, tag] = (getCookie(c, "gs_oauth") ?? "").split(".");
+        if (!state || c.req.query("state") !== state)
+            return c.redirect("/auth/github");
+        deleteCookie(c, "gs_oauth", { path: "/auth" });
+        const gh = d.github();
+        const token = await gh.exchangeCode(c.req.query("code") ?? "", `${config.baseUrl}/auth/github/callback`);
+        const u = await gh.user(token.access);
+        if (!allowed(u.login))
+            return c.redirect("/?closed=1");
+        const user = db.upsertUser({ github_id: u.id, login: u.login, name: u.name, avatar: u.avatar_url });
+        const email = await gh.verifiedEmail(token.access, u.email);
+        if (email)
+            db.offerEmail(user.id, email, "github");
+        await syncRepos(db, gh, token.access, user.id);
+        afterGithub(c, { config, db, methods }, user.id, token, tag);
+        return signedIn(c, user.id);
+    });
+    // Other ways to sign in, from the server module.
+    mountSignIn(app, { config, db, github: d.github, githubReady: d.githubReady, methods, allowed, signedIn });
+    // GitHub App creation for this instance (manifest flow), guarded by ADMIN_TOKEN.
+    app.get("/setup", (c) => {
+        if (!config.adminToken || c.req.query("token") !== config.adminToken)
+            return c.text("Not found", 404);
+        const ready = githubApp(config, db);
+        if (ready)
+            return c.html(html `<!doctype html><meta charset="utf-8"><title>gespann setup</title><p>GitHub App <a href="https://github.com/apps/${ready.slug}">${ready.slug}</a> is connected. <a href="/">Open gespann</a></p>`);
+        const state = randomBytes(16).toString("hex");
+        db.setSetting("setup_state", JSON.stringify({ state, expires: Date.now() + 3600_000 }));
+        const org = c.req.query("org");
+        const action = `https://github.com/${org ? `organizations/${encodeURIComponent(org)}/settings/apps/new` : "settings/apps/new"}?state=${state}`;
+        const manifest = JSON.stringify(appManifest(config.baseUrl, c.req.query("name") ?? "gespann"));
+        return c.html(html `<!doctype html><meta charset="utf-8"><title>gespann setup</title><body style="font:14px system-ui;background:#0a0a0a;color:#ededed;padding:40px"><h1>Create the GitHub App</h1><p>GitHub asks you to confirm, then sends you back here.</p><form method="post" action="${action}"><input type="hidden" name="manifest" value="${manifest}"><button type="submit">Create GitHub App</button></form></body>`);
+    });
+    app.get("/setup/github/created", async (c) => {
+        if (githubApp(config, db))
+            return c.text("This instance already has a GitHub App.", 409);
+        const saved = JSON.parse(db.setting("setup_state") ?? "null");
+        if (!saved || saved.expires < Date.now() || c.req.query("state") !== saved.state)
+            return c.text("This link expired. Start again at /setup.", 400);
+        db.setSetting("setup_state", "null");
+        const r = await convertManifest(c.req.query("code") ?? "", f);
+        saveGithubApp(config, db, { appId: String(r.id), slug: r.slug, privateKey: r.pem, webhookSecret: r.webhook_secret, clientId: r.client_id, clientSecret: r.client_secret });
+        return c.redirect(`https://github.com/apps/${r.slug}/installations/new`);
+    });
+    // Screenshots and recordings: public behind an unguessable token, so PR comments can embed them.
+    app.get("/proof/:token{[0-9a-f]{32}}/:file{[A-Za-z0-9._-]+}", (c) => {
+        const run = db.runByToken(c.req.param("token"));
+        const file = c.req.param("file");
+        if (!run || !JSON.parse(run.files).includes(file))
+            return c.text("Not found", 404);
+        return sendFile(c, join(config.dataDir, "runs", String(run.id), file), "private, max-age=3600");
+    });
+    app.post("/github/webhook", async (c) => {
+        const gapp = githubApp(config, db);
+        if (!gapp)
+            return c.text("not configured", 503);
+        const body = await c.req.text();
+        if (!verifySignature(gapp.webhookSecret, body, c.req.header("x-hub-signature-256")))
+            return c.text("bad signature", 401);
+        const event = c.req.header("x-github-event");
+        const payload = JSON.parse(body);
+        // Every event that names the repository says whether it is private; it can switch either way.
+        const repository = payload.repository;
+        if (typeof repository?.id === "number" && typeof repository.private === "boolean")
+            db.setRepoPrivate(repository.id, repository.private);
+        const handler = event === "pull_request" ? onPullRequest : event === "issue_comment" ? onIssueComment : null;
+        if (handler)
+            void handler(d, payload).catch((err) => console.error(JSON.stringify({ level: "error", at: `webhook ${event}`, message: err.message })));
+        return c.json({ ok: true }, 202);
+    });
+    // The server module's pages come before the React app, so its paths are not client routes.
+    d.module?.routes?.(app, {
+        user: (c) => {
+            const u = c.get("user");
+            return u ? { id: u.id, login: u.login } : null;
+        },
+    });
+    // The React app: static assets, and index.html for every other GET so client routes work on reload.
+    app.get("*", (c) => {
+        if (!WEB)
+            return c.text("The web app is not built. Run npm run build.", 503);
+        const rel = normalize(c.req.path).replace(/^(\.\.[/\\])+/, "");
+        const file = join(WEB, rel);
+        if (rel !== "/" && file.startsWith(WEB) && existsSync(file) && extname(file))
+            return sendFile(c, file, rel.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "public, max-age=300");
+        return sendFile(c, join(WEB, "index.html"), "no-cache");
+    });
+    app.onError((err, c) => {
+        const status = err instanceof HttpError ? err.status : 500;
+        if (status === 500)
+            console.error(JSON.stringify({ level: "error", path: c.req.path, message: err.message }));
+        return c.json({ error: err.message }, status);
+    });
+    return app;
+}
+const logError = (at, err) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
+const cancelChecks = async (d, p, runs) => {
+    for (const old of runs) {
+        if (old.check_run_id)
+            await d.github().updateCheck(p.installation_id, p.repo, old.check_run_id, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." }).catch((err) => logError("cancel-check", err));
+    }
+};
+async function queueRun(d, p, pr) {
+    // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
+    // only one of the project's own repository, by id, is tested.
+    if (!sameRepository(p, pr))
+        throw new HttpError(409, `${p.repo}#${pr.number} is not in the project's repository: it was renamed or replaced since gespann connected it`);
+    // PR code runs in the project's sandbox next to the agent's sign-in: a fork's head only when its author
+    // has access to the repository or a maintainer approved exactly this head (fork.ts).
+    const fork = forkGate(d.db, p, pr);
+    if (fork.refused)
+        throw new HttpError(409, fork.refused);
+    // All database changes happen before the first await, so a newer push cannot interleave.
+    // A start for the head that is already queued or running joins that run: one test per head. A PR
+    // retargeted since keeps its head, but a test against the old branch is replaced.
+    const live = d.db.liveRunForHead(p.id, pr.number, pr.head.sha);
+    if (live && live.base_ref === pr.base.ref)
+        return live.id;
+    const superseded = d.db.supersedeRuns(p.id, pr.number);
+    const token = randomBytes(16).toString("hex");
+    const runId = d.db.createRun({ project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token, fork: fork.fork });
+    // The check that said this head waits for a maintainer becomes the run's check.
+    const hold = d.db.hold(p.id, pr.number);
+    const waiting = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
+    if (waiting)
+        d.db.setHold(p.id, pr.number, { wait_head: null, wait_check: null });
+    await cancelChecks(d, p, superseded);
+    const details = `${d.config.baseUrl}/runs/${runId}`;
+    const check = waiting
+        ? await d
+            .github()
+            .updateCheck(p.installation_id, p.repo, waiting, { status: "queued", detailsUrl: details, title: "Queued", summary: `A maintainer let gespann test this head. Follow it at ${details}.` })
+            .then(() => waiting)
+            .catch((err) => {
+            logError("reuse-check", err);
+            return d.github().createCheck(p.installation_id, p.repo, pr.head.sha, details);
+        })
+            .catch((err) => {
+            logError("create-check", err);
+            return null;
+        })
+        : await d.github().createCheck(p.installation_id, p.repo, pr.head.sha, details).catch((err) => {
+            logError("create-check", err);
+            return null;
+        });
+    if (check)
+        d.db.updateRun(runId, { check_run_id: check });
+    // A head a person already approved keeps a neutral check; the test still runs and may turn it green.
+    const approvedBy = d.db.hold(p.id, pr.number)?.approved_head === pr.head.sha ? d.db.hold(p.id, pr.number)?.approved_by : null;
+    if (check && approvedBy)
+        await d.github().updateCheck(p.installation_id, p.repo, check, approvedCheck(approvedBy)).catch((err) => logError("approved-check", err));
+    if (d.db.run_(runId)?.status === "cancelled") {
+        // A newer push arrived while the check was created.
+        if (check)
+            await d.github().updateCheck(p.installation_id, p.repo, check, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." }).catch((err) => logError("cancel-check", err));
+        return runId;
+    }
+    d.db.enqueue(p.id, "run", runId);
+    return runId;
+}
+const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled", "edited"]);
+async function onPullRequest(d, payload) {
+    const action = String(payload.action);
+    const event = payload.pull_request;
+    const repo = payload.repository;
+    const sender = payload.sender;
+    if ((action === "closed" || action === "reopened") && event) {
+        // Merged or closed: what still waits in the queue for this PR is skipped, not tested, and the
+        // PR leaves the open sections of the Runs page. Reopened: it comes back.
+        const p = d.db.projectByRepoId(repo.id);
+        // A late event for a PR reopened since must not cancel its new run: act on the PR as it is now.
+        if (p)
+            await withPrLock(p, event.number, async () => {
+                const pr = await d.github().pull(p.installation_id, p.repo, event.number);
+                if (!sameRepository(p, pr))
+                    return;
+                recordPrState(d.db, p.id, pr);
+                if (pr.state !== "open")
+                    await skipClosedRuns(d, p, pr);
+            });
+        if (action === "closed")
+            return;
+    }
+    if (!ACTIONS.has(action) || !event || event.state !== "open")
+        return;
+    // Of the edits, only a new target branch matters: the PR may now go into a tested branch, or out of one.
+    if (action === "edited" && !payload.changes?.base)
+        return;
+    const p = d.db.projectByRepoId(repo.id);
+    if (!p || !p.active || p.setup !== "ready" || !p.recipe)
+        return;
+    const fromRecipe = parseRecipe(p.recipe).trigger;
+    // The target branches set on the project page take the place of the recipe's.
+    const trigger = { ...fromRecipe, branches: targetBranches(p, fromRecipe.branches) };
+    const label = payload.label?.name;
+    if ((action === "labeled" || action === "unlabeled") && label !== trigger.label && label !== GATE_LABEL)
+        return;
+    const deps = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
+    await withPrLock(p, event.number, async () => {
+        // Events arrive out of order: act on the PR as it is now, not on the event's snapshot.
+        const pr = await d.github().pull(p.installation_id, p.repo, event.number);
+        // Found by the repository's id, fetched by its stored name: only the same repository counts.
+        if (!sameRepository(p, pr))
+            return logError("webhook", new Error(`${p.repo}#${event.number} is in another repository than the event`));
+        if (pr.state !== "open")
+            return;
+        const hold = d.db.hold(p.id, pr.number);
+        // A person clicking "Ready for review" on a PR the gate holds releases that head. A late click
+        // for an older head releases nothing: the event's head must still be the PR's head.
+        if (action === "ready_for_review" && hold?.held && gated(p, pr) && sender && sender.type !== "Bot" && !pr.draft && event.head.sha === pr.head.sha) {
+            await approve(deps, p, pr, sender.login);
+            return;
+        }
+        // The gate no longer applies (the label came off, or the PR now goes into a branch gespann does
+        // not test): release a held PR and say so, before any trigger logic can fail.
+        if (hold?.held && !gated(p, pr)) {
+            await applyGate(deps, p, pr);
+            await refreshComment(deps, p, pr);
+        }
+        if (action === "unlabeled" && label === GATE_LABEL && !gated(p, pr))
+            return;
+        // Drafts are not tested, except the ones the gate holds: those wait for exactly this test.
+        if (pr.draft && !hold?.held)
+            return;
+        // A hold GitHub refuses (e.g. the app lacks a permission) must not stop the test itself.
+        const holdPr = () => applyGate(deps, p, pr).catch((err) => logError("gate", err));
+        if (gated(p, pr)) {
+            // Held first, before anything else can take time; the label alone starts a run.
+            await holdPr();
+        }
+        else {
+            const changed = await d.github().changedFiles(p.installation_id, p.repo, pr.number);
+            if (!triggered(trigger, { base: pr.base.ref, labels: pr.labels.map((l) => l.name), changed }).run) {
+                return;
+            }
+        }
+        // A fork head gespann may not test on its own: its check says what it waits for. A label never
+        // approves fork code, since it stays on the PR across pushes.
+        const fork = forkGate(d.db, p, pr);
+        if (fork.refused) {
+            await waitForMaintainer(d, p, pr, fork, false);
+            await holdPr();
+            return;
+        }
+        const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
+        // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
+        if (!known || known.status === "failed" || known.base_ref !== pr.base.ref)
+            await queueRun(d, p, pr);
+        await holdPr();
+    });
+}
+/**
+ * A fork head that waits gets a gespann check saying why and what starts it, once per head (or again
+ * when `force`, e.g. after a `/gespann test` the host refuses). A newer push supersedes the older head's
+ * test, as for any PR. Call inside withPrLock.
+ */
+async function waitForMaintainer(d, p, pr, fork, force) {
+    const hold = d.db.hold(p.id, pr.number);
+    if (!force && hold?.wait_head === pr.head.sha && hold.wait_check)
+        return;
+    await cancelChecks(d, p, d.db.supersedeRuns(p.id, pr.number));
+    const again = !!hold?.test_head && hold.test_head !== pr.head.sha;
+    const gh = d.github();
+    const existing = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
+    const check = existing ?? (await gh.createCheck(p.installation_id, p.repo, pr.head.sha, `${d.config.baseUrl}/projects/${p.id}`).catch((err) => (logError("wait-check", err), null)));
+    d.db.setHold(p.id, pr.number, { wait_head: pr.head.sha, wait_check: check });
+    // A head that waits for a maintainer is scanned first, so the maintainer sees what to read closely.
+    const note = fork.waits === "maintainer" ? await scanFork(d, p, pr) : undefined;
+    if (check)
+        await gh.updateCheck(p.installation_id, p.repo, check, waitingCheck(fork, again, note)).catch((err) => logError("wait-check", err));
+    // A finding also reaches the PR's conversation, where a maintainer reads before commenting.
+    if (note?.fresh && note.scan && note.scan.level !== "clean") {
+        const body = `gespann scanned this fork PR before anyone tests it.\n\n${renderScan(note.scan, note.fileUrl, note.command)}`;
+        await gh.comment(p.installation_id, p.repo, pr.number, body).catch((err) => logError("scan-comment", err));
+    }
+}
+/**
+ * The scan of a fork head (scan.ts), once per head: a later call reads the stored one. `fresh` when this
+ * call scanned. A scan GitHub does not answer for is no scan: the maintainer reads without it.
+ * Call inside withPrLock.
+ */
+async function scanFork(d, p, pr) {
+    const repo = pr.head.repo?.full_name;
+    const fileUrl = repo ? (file, line) => `https://github.com/${repo}/blob/${pr.head.sha}/${file.split("/").map((x) => encodeURIComponent(x).replace(/[()]/g, (c) => `%${c.charCodeAt(0).toString(16)}`)).join("/")}${line ? `#L${line}` : ""}` : undefined;
+    const hold = d.db.hold(p.id, pr.number);
+    const command = testCommand(pr);
+    if (hold?.scan_head === pr.head.sha && hold.scan)
+        return { scan: JSON.parse(hold.scan), fileUrl, command, fresh: false };
+    try {
+        const scan = scanDiff(pr.head.sha, await d.github().compareFiles(p.installation_id, p.repo, pr.base.sha, pr.head.sha), pr.changed_files);
+        d.db.setHold(p.id, pr.number, { scan_head: pr.head.sha, scan: JSON.stringify(scan) });
+        return { scan, fileUrl, command, fresh: true };
+    }
+    catch (err) {
+        logError("scan", err);
+        return { scan: null, error: err.message, fileUrl, command, fresh: false };
+    }
+}
+async function onIssueComment(d, payload) {
+    const issue = payload.issue;
+    const comment = payload.comment;
+    const sender = payload.sender;
+    const repo = payload.repository;
+    if (payload.action !== "created" || !issue?.pull_request || !comment || !sender || sender.type === "Bot")
+        return;
+    const body = comment.body ?? "";
+    const command = APPROVE.test(body) ? "approve" : TEST.test(body) ? "test" : null;
+    if (!command || !MAY_APPROVE.has(comment.author_association ?? ""))
+        return;
+    const p = d.db.projectByRepoId(repo.id);
+    if (!p)
+        return;
+    await withPrLock(p, issue.number, async () => {
+        const pr = await d.github().pull(p.installation_id, p.repo, issue.number);
+        // The project is found by the repository's id, the PR by its stored name: both must be the same repository.
+        if (!sameRepository(p, pr))
+            return logError("comment", new Error(`${p.repo}#${issue.number} is in another repository than the comment`));
+        // Any open PR: the approval ends its gespann check, so a required check lets it merge.
+        if (pr.state !== "open")
+            return;
+        if (command === "approve")
+            return approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
+        await testOnRequest(d, p, pr, sender.login, testedSha(body), TEST_ANYWAY.test(body));
+    });
+}
+/**
+ * `/gespann test` by someone with access to the repository: tests the PR's head as it is now, whatever
+ * the recipe's triggers say. On a fork PR that needs approval the comment has to name the head's full
+ * commit SHA; it approves and tests exactly that commit. A bare `/gespann test`, or one naming an older
+ * commit (a late or repeated delivery), approves nothing and gets the command to copy. A commit the scan
+ * calls malicious needs the command with ` anyway` appended. Call inside withPrLock.
+ */
+async function testOnRequest(d, p, pr, login, sha, anyway) {
+    if (p.setup !== "ready" || !p.recipe)
+        return;
+    const reply = (text) => d.github().comment(p.installation_id, p.repo, pr.number, `@${login} ${text}`).catch((err) => logError("test-reply", err));
+    if (isFork(pr)) {
+        const host = hostRefusal(d.db, p);
+        if (host) {
+            await waitForMaintainer(d, p, pr, { fork: true, refused: host, waits: "host" }, true);
+            await reply(`gespann did not start: ${host}.`);
+            return;
+        }
+        // A head already approved by its SHA starts or joins its test like any other PR.
+        if (!trustedAuthor(pr) && !approvedToTest(d.db, p, pr)) {
+            if (sha !== pr.head.sha.toLowerCase()) {
+                await waitForMaintainer(d, p, pr, { fork: true, refused: maintainerNeeded(pr), waits: "maintainer" }, true);
+                const named = sha ? `Your comment names \`${sha.slice(0, 12)}\`, but the PR's head is now \`${pr.head.sha.slice(0, 12)}\`. ` : "";
+                // The current head's scan (just made or read by waitForMaintainer) decides whether the command needs `anyway`.
+                const malicious = (await scanFork(d, p, pr)).scan?.level === "malicious";
+                const command = malicious ? `${testCommand(pr)} anyway` : testCommand(pr);
+                const why = malicious ? "Its scan says it looks malicious (see the check), so read it first; the command needs `anyway`. " : "";
+                await reply(`gespann did not start: a PR from a fork is approved per commit. ${named}${why}To test the current head, comment:\n\n\`\`\`\n${command}\n\`\`\``);
+                return;
+            }
+            // A commit the scan calls malicious needs `anyway`: the maintainer saw the findings.
+            if (!anyway) {
+                const note = await scanFork(d, p, pr);
+                if (note.scan?.level === "malicious") {
+                    await reply(`gespann did not start commit \`${pr.head.sha.slice(0, 12)}\`: its scan says it looks malicious.\n\n${renderScan(note.scan, note.fileUrl, note.command)}`);
+                    return;
+                }
+            }
+            d.db.setHold(p.id, pr.number, { test_head: sha, test_by: login });
+        }
+    }
+    await queueRun(d, p, pr).catch((err) => logError("test", err));
+}
+/** The team's choices of building blocks, from the project's `kits` column; anything unreadable counts as none. */
+export function kitChoices(raw) {
+    try {
+        const o = JSON.parse(raw || "{}");
+        return Object.fromEntries(Object.entries(o).filter(([k, v]) => KITS[k] && (v === "use" || v === "own")));
+    }
+    catch {
+        return {};
+    }
+}

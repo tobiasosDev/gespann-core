@@ -1,0 +1,167 @@
+/**
+ * Building blocks (docs/kits.md): services a copy often needs, kept once in gespann so a recipe names
+ * them in `uses` instead of scripting them again. Each one runs as a Docker container on the sandbox,
+ * starts before `setup`, appends its addresses to $GESPANN_ENV once ready and is removed at the end.
+ */
+/** The tester's sheet in $GESPANN_WORK: each block the copy runs, its addresses filled in. */
+export const KITS_FILE = "kits.md";
+const q = (s) => `'${s.replace(/'/g, "'\\''")}'`;
+/** A value a recipe author wrote, in double quotes so `$GESPANN_PROJECT` still expands. */
+const dq = (s) => `"${s.replace(/(["\\`])/g, "\\$1")}"`;
+export const KITS = {
+    postgres: {
+        name: "postgres",
+        about: "PostgreSQL database",
+        kind: "service",
+        options: {
+            version: { about: "major version of the postgres image", kind: "version", default: "16" },
+            database: { about: "database the app uses", kind: "name", default: "app" },
+            env: { about: "variable that gets the connection URL", kind: "env", default: "DATABASE_URL" },
+            seed: { about: "SQL file loaded once the database is up", kind: "path" },
+        },
+        provides: (o) => [o.env],
+        note: (o) => `PostgreSQL runs at $${o.env} (user postgres, password gespann, database ${o.database}); the app's data is there.`,
+        image: (o) => `postgres:${o.version}-alpine`,
+        ports: [5432],
+        args: (o) => ["-e", "POSTGRES_PASSWORD=gespann", "-e", `POSTGRES_DB=${o.database}`],
+        // Over TCP: the image's first-start server listens on the socket only, so this waits for the real one.
+        check: () => `docker exec "$c" pg_isready -q -h 127.0.0.1 -U postgres`,
+        exports: (o) => [`${o.env}=postgres://postgres:gespann@127.0.0.1:$p5432/${o.database}`],
+        once: (o) => (o.seed ? `docker exec -i "$c" psql -v ON_ERROR_STOP=1 -q -U postgres -d ${q(o.database)} < ${dq(o.seed)}` : undefined),
+    },
+    redis: {
+        name: "redis",
+        about: "Redis cache and queue",
+        kind: "service",
+        options: {
+            version: { about: "major version of the redis image", kind: "version", default: "7" },
+            env: { about: "variable that gets the connection URL", kind: "env", default: "REDIS_URL" },
+        },
+        provides: (o) => [o.env],
+        note: (o) => `Redis runs at $${o.env}.`,
+        image: (o) => `redis:${o.version}-alpine`,
+        ports: [6379],
+        check: () => `docker exec "$c" redis-cli ping | grep -q PONG`,
+        exports: (o) => [`${o.env}=redis://127.0.0.1:$p6379`],
+    },
+    mail: {
+        name: "mail",
+        about: "Mail inbox (Mailpit) instead of a mail provider",
+        kind: "fake",
+        options: {},
+        provides: () => ["SMTP_HOST", "SMTP_PORT", "SMTP_URL", "MAIL_UI"],
+        note: () => "Every mail the app sends over SMTP lands in a test inbox instead of reaching anyone: open $MAIL_UI in the browser to read it and follow its links.",
+        image: () => "axllent/mailpit:v1.27",
+        ports: [1025, 8025],
+        check: () => `curl -fsS "http://127.0.0.1:$p8025/readyz" >/dev/null`,
+        exports: () => ["SMTP_HOST=127.0.0.1", "SMTP_PORT=$p1025", "SMTP_URL=smtp://127.0.0.1:$p1025", "MAIL_UI=http://127.0.0.1:$p8025"],
+    },
+    oauth: {
+        name: "oauth",
+        about: "OAuth / OpenID Connect sign-in provider",
+        kind: "fake",
+        options: {
+            issuer: { about: "issuer id, the last part of the issuer URL", kind: "name", default: "default" },
+        },
+        provides: () => ["OAUTH_ISSUER", "OAUTH_CLIENT_ID", "OAUTH_CLIENT_SECRET"],
+        note: () => "Sign-in through the OAuth provider at $OAUTH_ISSUER is a stand-in: its login page takes any user name and needs no password, so you can sign in as any user.",
+        image: () => "ghcr.io/navikt/mock-oauth2-server:3.0.1",
+        ports: [8080],
+        args: () => ["-e", 'JSON_CONFIG={"interactiveLogin":true}'],
+        check: (o) => `curl -fsS "http://127.0.0.1:$p8080/${o.issuer}/.well-known/openid-configuration" >/dev/null`,
+        exports: (o) => [`OAUTH_ISSUER=http://127.0.0.1:$p8080/${o.issuer}`, "OAUTH_CLIENT_ID=gespann", "OAUTH_CLIENT_SECRET=gespann"],
+    },
+};
+const NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$/;
+const VERSION_RE = /^[0-9][0-9.]{0,15}$/;
+const ENV_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+/** Checks one option value; returns the problem or nothing. */
+function badOption(o, v) {
+    if (o.kind === "version" && !VERSION_RE.test(v))
+        return "a version such as 16";
+    if (o.kind === "name" && !NAME_RE.test(v))
+        return "letters, digits, _ . -";
+    if (o.kind === "env" && (!ENV_RE.test(v) || v.startsWith("GESPANN_")))
+        return "an environment variable in upper case, not starting with GESPANN_";
+    if (o.kind === "path" && (v.startsWith("/") || v.split("/").includes("..") || /["`\\\n]/.test(v)))
+        return "a file relative to the repo, or under $GESPANN_PROJECT";
+    return undefined;
+}
+/**
+ * Turns one `uses` entry into the service it runs. `raw` options as written; returns the problems
+ * instead when the kit or an option is unknown or invalid.
+ */
+export function useKit(name, raw, at) {
+    const kit = KITS[name];
+    if (!kit)
+        return [`${at}: unknown building block "${name}"; known: ${Object.keys(KITS).join(", ")}`];
+    const problems = [];
+    const options = {};
+    for (const [k, v] of Object.entries(raw)) {
+        const o = kit.options[k];
+        if (!o) {
+            problems.push(`${at}.${k}: unknown option of ${name}${Object.keys(kit.options).length ? `; known: ${Object.keys(kit.options).join(", ")}` : ", which takes none"}`);
+            continue;
+        }
+        const s = typeof v === "number" ? String(v) : v;
+        if (typeof s !== "string" || !s.trim()) {
+            problems.push(`${at}.${k}: must be a non-empty string`);
+            continue;
+        }
+        const bad = badOption(o, s);
+        if (bad)
+            problems.push(`${at}.${k}: ${bad}`);
+        else
+            options[k] = s;
+    }
+    if (problems.length)
+        return problems;
+    for (const [k, o] of Object.entries(kit.options))
+        if (options[k] === undefined && o.default !== undefined)
+            options[k] = o.default;
+    const container = `gespann-$GESPANN_RUN-${name}`;
+    const publish = kit.ports.flatMap((p) => ["-p", `127.0.0.1::${p}`]);
+    const run = [
+        `c="${container}"`,
+        // A container a crashed run left behind would hold the name.
+        `docker rm -f -v "$c" >/dev/null 2>&1`,
+        `exec docker run --rm --name "$c" ${[...publish, ...(kit.args?.(options) ?? [])].map(q).join(" ")} ${q(kit.image(options))}`,
+    ].join("\n");
+    const ports = kit.ports.map((p) => `p${p}=$(docker port "$c" ${p}/tcp 2>/dev/null | head -1 | sed 's/.*://') && [ -n "$p${p}" ] || exit 1`);
+    const once = kit.once?.(options);
+    const ready = [
+        `c="${container}"`,
+        ...ports,
+        `${kit.check(options)} || exit 1`,
+        // Once only: the check runs again until it passes, and a later line wins anyway.
+        `cat >> "$GESPANN_ENV" <<EOF\n${kit.exports(options).join("\n")}\nEOF`,
+    ].join("\n");
+    return {
+        kit: name,
+        options,
+        about: kit.about,
+        provides: kit.provides(options),
+        note: kit.note(options),
+        run,
+        ready,
+        // The first run pulls the image.
+        readyTimeout: 180,
+        ...(once ? { once: `c="${container}"\n${once}` } : {}),
+        // `docker rm` fails while `--rm` is already removing the stopped container: wait up to 20 s until Docker
+        // answers that it is gone. A Docker that does not answer never counts as gone.
+        stop: `c="${container}"\ndocker rm -f -v "$c" >/dev/null 2>&1 && exit 0\nfor i in $(seq \${GESPANN_KIT_STOP_WAIT:-20}); do ids=$(docker ps -aq --filter "name=^$c$") && [ -z "$ids" ] && exit 0; sleep 1; done\nexit 1`,
+    };
+}
+/** The catalog as the Setup page and the setup agent see it. */
+export function catalog() {
+    return Object.values(KITS).map((k) => {
+        const defaults = Object.fromEntries(Object.entries(k.options).flatMap(([n, o]) => (o.default !== undefined ? [[n, o.default]] : [])));
+        return {
+            name: k.name,
+            about: k.about,
+            kind: k.kind,
+            provides: k.provides(defaults),
+            options: Object.entries(k.options).map(([n, o]) => ({ name: n, about: o.about, ...(o.default !== undefined ? { default: o.default } : {}) })),
+        };
+    });
+}

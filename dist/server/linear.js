@@ -1,0 +1,102 @@
+/**
+ * Linear issues a PR resolves, read with the project owner's Linear API key (Settings → Linear).
+ * They set the PR's goal like GitHub issues do: the tester gets their title and description.
+ */
+const API = "https://api.linear.app/graphql";
+export const MAX_REFS = 10;
+const MAX_ISSUES = 5;
+export class LinearError extends Error {
+}
+async function gql(key, query, variables, fetchImpl) {
+    const res = await fetchImpl(API, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: key, "User-Agent": "gespann" },
+        body: JSON.stringify({ query, variables }),
+    });
+    const text = await res.text();
+    let json = {};
+    try {
+        json = JSON.parse(text);
+    }
+    catch {
+        throw new LinearError(`Linear ${res.status}: ${text.slice(0, 200)}`);
+    }
+    if (!res.ok || json.errors?.length || !json.data) {
+        throw new LinearError(`Linear ${res.status}: ${(json.errors?.map((e) => e.message).join("; ") || text).slice(0, 300)}`);
+    }
+    return json.data;
+}
+/** Checks a key and names its workspace; throws when Linear refuses it. */
+export async function linearWorkspace(key, fetchImpl = fetch) {
+    const d = await gql(key, "query { viewer { organization { name urlKey } } }", {}, fetchImpl);
+    return { name: d.viewer.organization.name, urlKey: d.viewer.organization.urlKey };
+}
+export const ID = String.raw `([A-Za-z][A-Za-z0-9]{0,9}-\d{1,7})`;
+export const CLOSING = String.raw `(?:close[sd]?|closing|fix(?:e[sd]|ing)?|resolve[sd]?|resolving|complete[sd]?|completing)`;
+/**
+ * Linear issue ids (`ENG-123`) this PR resolves, the way Linear links a PR: an id in the branch name or
+ * the title, and in the description after a closing word (`Fixes ENG-123`, `Closes https://linear.app/acme/issue/ENG-123/…`,
+ * `Fixes [any text](https://linear.app/acme/issue/ENG-123/…)`). A bare mention in the description
+ * (`see ENG-123`) is no goal of this PR. Candidates only: Linear says which exist, so `UTF-8` in a
+ * title costs nothing.
+ */
+export function linearRefs(pull) {
+    const out = [];
+    const add = (id, workspace) => {
+        const up = (id ?? "").toUpperCase();
+        const ws = workspace?.toLowerCase();
+        const known = out.find((r) => r.id === up);
+        // A plain id means the connected workspace's issue; an id named only by URL must be in one of their workspaces.
+        if (known) {
+            if (!ws)
+                delete known.workspaces;
+            else if (known.workspaces && !known.workspaces.includes(ws))
+                known.workspaces.push(ws);
+        }
+        else if (up && out.length < MAX_REFS)
+            out.push({ id: up, ...(ws ? { workspaces: [ws] } : {}) });
+    };
+    // Linear's branch names: `tobias/eng-123-export-as-csv`.
+    for (const m of pull.head.ref.matchAll(new RegExp(String.raw `(?:^|[/_.-])${ID}(?=$|[/_.-])`, "g")))
+        add(m[1]);
+    for (const m of pull.title.matchAll(new RegExp(String.raw `(?<![\w-])${ID}(?![\w-])`, "g")))
+        add(m[1]);
+    const url = String.raw `https://linear\.app/([\w.-]+)/issue/${ID}(?![\w])`;
+    // A Markdown link counts by where it points, whatever its text says.
+    const body = new RegExp(String.raw `\b${CLOSING}\s*:?\s+(?:\[(?:[^[\]\n]|\[[^[\]\n]*\])*\]\(${url}|${url}|${ID}(?![\w]))`, "gi");
+    for (const m of (pull.body ?? "").matchAll(body))
+        add(m[2] ?? m[4] ?? m[5], m[1] ?? m[3]);
+    return out;
+}
+/** `acme` of `https://linear.app/acme/issue/ENG-1/…`. */
+const workspaceOf = (url) => /^https:\/\/linear\.app\/([\w.-]+)\//.exec(url)?.[1]?.toLowerCase();
+const FIELDS = "identifier title description url";
+/**
+ * The Linear issues a PR resolves: the ids in branch, title and closing words, plus issues the PR is
+ * attached to in Linear (its GitHub integration, or a link added by hand). Ids Linear does not know are
+ * left out. Throws when Linear does not answer, so the run can say it judged without them.
+ */
+export async function linearIssues(key, pull, fetchImpl = fetch) {
+    const refs = linearRefs(pull);
+    const filter = refs.map((r) => {
+        const [team, num] = r.id.split("-");
+        return { team: { key: { eqIgnoreCase: team } }, number: { eq: Number(num) } };
+    });
+    const query = `query($url: String!, $filter: IssueFilter!, $byId: Boolean!) {
+    attachmentsForURL(url: $url, first: 10) { nodes { issue { ${FIELDS} } } }
+    issues(filter: $filter, first: ${MAX_REFS}) @include(if: $byId) { nodes { ${FIELDS} } }
+  }`;
+    const d = await gql(key, query, { url: pull.html_url, filter: { or: filter }, byId: filter.length > 0 }, fetchImpl);
+    const found = new Map();
+    const byRef = new Map((d.issues?.nodes ?? []).map((n) => [n.identifier.toUpperCase(), n]));
+    // The order the PR names them in, then what Linear attached.
+    // An id named by the URL of another workspace is not this workspace's issue of the same id.
+    const named = refs.map((r) => byRef.get(r.id)).filter((n, i) => n && (!refs[i]?.workspaces || refs[i].workspaces.includes(workspaceOf(n.url) ?? "")));
+    const nodes = [...named, ...d.attachmentsForURL.nodes.map((a) => a.issue)];
+    for (const n of nodes) {
+        if (!n || found.has(n.identifier))
+            continue;
+        found.set(n.identifier, { ref: n.identifier, title: n.title, body: n.description ?? "", url: n.url });
+    }
+    return [...found.values()].slice(0, MAX_ISSUES);
+}

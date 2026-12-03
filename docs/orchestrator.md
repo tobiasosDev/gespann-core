@@ -1,0 +1,133 @@
+# Orchestrator
+
+gespann runs as two services:
+
+| Service | Language | What it does | Deploys |
+|---|---|---|---|
+| **UI** (`gespann serve`) | TypeScript | Web app, MCP endpoint, GitHub webhook, everything that talks to GitHub (checks, comments, merge gate), the server module (billing, pages) | often |
+| **Orchestrator** (`gespann-orchestrator`) | Rust (`orchestrator/`) | The job queue, sandboxes and their setup (gespann install, screen, recording, Codex sign-in), every job step (setup, suggest, PR run, repair, Codex login), proof collection | rarely |
+
+They share the SQLite database and the files under `DATA_DIR` (one volume, one host). The orchestrator
+reaches the UI over an internal HTTP API for everything that needs GitHub or the server module.
+
+A deploy of the UI does not touch a running test. A deploy or crash of the orchestrator does not end one
+either: every long step runs as a background process on the sandbox host, and the next orchestrator picks
+the job up where it was (see [Picking a job up again](#picking-a-job-up-again)).
+
+The recipe runner inside the sandbox (`gespann verify prepare|finish`, prompts, recipe checks) stays the
+TypeScript CLI that the orchestrator installs into every sandbox at `GESPANN_REF`.
+
+The UI runs no jobs itself: without the orchestrator, jobs stay queued and Settings refuses a Codex sign-in until it runs again.
+
+## Picking a job up again
+
+Each job has a journal (`job_steps`): every step with side effects runs once under a fixed key, and its
+result is stored. Each long command (copy up, tester, verdict, Codex setup and repair) is started under a
+key, and its background process id is stored before the orchestrator waits on it. When an orchestrator
+takes over a running job, it runs the job's code again from the top: finished steps return their stored
+result at once, and the step that was running attaches to the background process that is still running
+(or has finished meanwhile) instead of starting it again.
+
+A job ends in one transaction with an `outbox` entry that tells the UI (`ended`, and `report` for a
+run that failed), so the server module hears of every job and the PR of every failed run, also when the
+UI is down right then or the orchestrator stops in between.
+
+Leases: `jobs.owner` is the orchestrator instance, `jobs.heartbeat` its last beat (every 2 s). A job
+whose owner has not beaten for 60 s is taken over. On SIGTERM the orchestrator stops claiming jobs,
+stops its job tasks (their background processes keep running), clears its leases so the next instance
+takes them over at once, and exits.
+
+## Internal API (UI side)
+
+All under `/internal/`, `Authorization: Bearer <token>` with
+`token = hex(sha256("gespann-internal:" + SESSION_SECRET))`. Any other request gets 401. JSON in and out.
+The orchestrator calls `UI_URL` (default `BASE_URL`) and retries with backoff while the UI is down
+(a deploy), up to 20 minutes per call.
+
+| Call | Body | Answer | Does |
+|---|---|---|---|
+| `POST /internal/jobs/:id/admit` | – | `{ "refused": string \| null, "later"?: true }` | The server module's `admit` (null without one). `later`: the module said wait; the UI already put the job back into the queue (`not_before`, `waiting`), and the orchestrator ends its pass on it without keeping the answer. A module error answers `{ "refused": "<name> could not check this job: <message>" }`. |
+| `POST /internal/jobs/:id/ended` | – | `{}` or 503 | The server module's `jobEnded`, once per job: `jobs.ended_noted` is set after it went through, so a second call does nothing; 503 when it failed (the orchestrator sends it again). |
+| `GET /internal/runs/:id/pull` | – | `{ "pull": { "state": "open"\|"closed", "merged": bool, "head": sha } \| null }` | The run's PR on GitHub; null when GitHub does not answer. |
+| `POST /internal/runs/:id/skip-closed` | – | `{ "skipped": bool }` | Under the PR lock: `skipClosedRuns` for this run when the PR is still merged or closed; `false` when it reopened or GitHub did not answer (the run goes ahead). |
+| `POST /internal/runs/:id/await-checks` | `{ "jobId" }` | `{ "step": "go"\|"later"\|"skipped" }` | The PR's other checks first (`awaitChecks`): `later` put the job back into the queue until `not_before`, `skipped` ended the run as SKIP (the orchestrator then ends the job unstarted). |
+| `POST /internal/runs/:id/check` | `{ "title", "summary" }` | `{}` | Moves the run's GitHub check to in progress with this text (nothing without a check). |
+| `POST /internal/projects/:id/git-token` | – | `{ "token" }` | A short-lived installation token that may read the repo. |
+| `GET /internal/runs/:id/context` | – | `{ "prText", "issues": [{ref,title,url,body}], "issuesMd", "unread": string \| null }` | PR title and body as the tester reads them (`# title\n\nbody\n`), the issues it resolves, `issuesText(issues)`, and the note when GitHub did not list them. |
+| `POST /internal/runs/:id/report` | `{ "jobId", "judged": Judged \| null, "files": string[] }` | `{}` | Gate, check and PR comment for the run as the database has it now (outcome, error, conflict). Lines for the job log go into `jobId`'s log. |
+| `POST /internal/projects/:id/bundle` | – | `{ "file" }` | Lite only: `git -C <source> bundle create <DATA_DIR>/projects/<id>/source.bundle --branches` (written under a temporary name, then renamed), the file's absolute path. 409 for a GitHub project, 502 `{ "error" }` when git fails. |
+
+The orchestrator also writes `settings.orchestrator` = `{"kind","parallel","why","providers","instance","beat"}`
+every 10 s. `kind`, `parallel` and `why` are the default provider's (`SANDBOX_PROVIDER`); `providers` lists
+every provider as `{"spec","platform","kind","parallel","why","logins","default","forks"}`, with the lower-case logins
+`SANDBOX_PROVIDER_BY_USER` gives it; `platform` is `linux`, or `macos` for `SANDBOX_PROVIDER_MACOS`, which
+serves every project whose platform is macOS. `forks` says whether it runs pull requests from forks: true for
+`docker` and `remote`, for `ssh` only with `SSH_ALLOW_FORKS=1`. The UI starts no fork run for an owner whose
+provider says false (or nothing), and the orchestrator fails a fork run (`runs.fork = 1`) on such a provider itself. The UI reads the number of the Linux provider that serves a user for
+Settings → Sandboxes, offers macOS on a project's Setup page while a `macos` provider is listed, and treats the orchestrator as present (Codex sign-in possible) while `beat` is
+younger than 60 s.
+
+The server module's per-owner cap (`jobCap`, e.g. a plan's parallel tests) cannot be asked from the
+orchestrator: the UI writes it to `users.job_cap` every 10 s, and the orchestrator starts no job of an
+owner who already runs that many. Its `priority` goes to `users.job_priority` the same way. The orchestrator
+takes queued jobs by priority (higher first), then the owner with fewer running jobs, then the oldest.
+
+Agent provider: `users.agent` is `codex` (the ChatGPT plan), `openrouter`, `claude`, `copilot` or `grok`. The UI checks an OpenRouter key with
+OpenRouter and stores it sealed in `users.openrouter_key` (same scheme as `codex_auth`), with `openrouter_model` and its
+`openrouter_context`. Each job decides its agent once (journal step `agent`, so a takeover keeps it) and runs every
+Codex step through `with_agent`: the Codex sign-in, or the OpenRouter key in the sandbox for the length of the step
+(see `orchestrator/src/codex.rs`). Claude Code, Copilot and Grok keep their sealed key, its label and an optional
+model in `users.<agent>_key`, `_label` and `_model`; their steps run `gespann agent <agent>` (src/verify/agents.ts) with the
+key in `~/.gespann-agent-key` for the start of the step. Copilot and Grok also sign in with a device code
+(`<agent>_login_state` pending → the orchestrator's `agent_auth::run_agent_login`, progress in `<agent>_login`): Copilot's
+token lands in `copilot_key`, Grok's auth.json sealed in `grok_auth`, which `with_grok_auth` refreshes and writes into the
+sandbox for a step. `AGENT_READY` (in both `db.ts` and `db.rs`) says whether an owner's agent can run;
+setup, suggest and the automatic first setup wait for it.
+
+Codex sign-in: the UI only sets the user's `codex_state` to `pending` (`codex_login` null). The
+orchestrator runs the sign-in for every pending user and writes `codex_login`, then `codex_auth`
+(AES-256-GCM with a key from `SESSION_SECRET`, see `orchestrator/src/codex.rs`) or `failed`. The UI does
+not fail pending sign-ins when it starts.
+
+### Lite projects
+
+A lite project ([lite.md](lite.md)) is a git repository on the host: `projects.source` is its absolute
+path (null for a GitHub repository), `installation_id` and `repo_id` are 0, `repo` is `local/<folder>`.
+Its runs test a branch: `runs.branch` names it, `runs.pr` is a stable number per branch, `runs.summary`
+holds the calling agent's summary (the PR text), `check_run_id` stays null. The orchestrator never asks
+for a git token for them: it asks for the bundle, copies the file into the sandbox and fetches
+`+refs/heads/*:refs/remotes/origin/*` from it. A lite project gets no separate setup job: its first run
+prepares the environment (`auto_setup` skips projects with a `source`). The UI answers the other calls without GitHub:
+
+| Call | Lite answer |
+|---|---|
+| `GET /internal/runs/:id/pull` | `{ "pull": null }` |
+| `POST /internal/runs/:id/skip-closed` | `{ "skipped": false }` |
+| `POST /internal/runs/:id/await-checks` | `{ "step": "go" }` |
+| `POST /internal/runs/:id/check` | `{}`, nothing sent |
+| `GET /internal/runs/:id/context` | `{ "prText": "# <title>\n\n<summary>\n", "issues": [], "issuesMd": "", "references": [], "unread": null }` |
+| `POST /internal/runs/:id/report` | `{}`: no check, no comment, no gate |
+| `POST /internal/projects/:id/git-token` | 409 |
+| `POST /internal/jobs/:id/admit` | as for any job; a server module's `admit` sees the repository as private, without asking GitHub |
+
+## In-sandbox CLI used by the orchestrator
+
+- `gespann verify recipe --recipe <file>` prints one JSON line: `{"ok":true,"timeout":<minutes>,"prompt":<path|null>}` or `{"ok":false,"error":"…"}`. Exit 0 either way.
+- `gespann verify prompt <tester|setup|repair|suggest> --input <file.json>` prints the prompt. The input
+  is the TypeScript function's input (`TesterInput` with `recipeFile` instead of `recipe`, `SetupInput`,
+  `RepairInput`, or `{repo, repoDir, out, current}` for suggest).
+- `gespann verify prepare|finish` as before.
+
+## Running it
+
+```
+cargo build --release --manifest-path orchestrator/Cargo.toml
+DATA_DIR=/data SESSION_SECRET=… BASE_URL=https://gespann.example.com SANDBOX_PROVIDER=ssh SSH_HOST=… \
+  orchestrator/target/release/gespann-orchestrator
+```
+
+It reads `DATA_DIR`, `SESSION_SECRET` and `BASE_URL` like `gespann serve`, the sandbox variables
+(`SANDBOX_PROVIDER` docker, ssh or remote, `SANDBOX_PROVIDER_BY_USER`, `SANDBOX_*`, `SSH_*`,
+`SANDBOX_REMOTE_URL`, `SANDBOX_REMOTE_TOKEN`, `MAX_PARALLEL_JOBS`, `GESPANN_REF`, and for macOS projects
+`SANDBOX_PROVIDER_MACOS` with the same variables prefixed `MACOS_`), plus
+`UI_URL` and `HEALTH_PORT` (default 3001, `GET /healthz`). With Docker: [self-host.md](self-host.md#run).

@@ -1,0 +1,808 @@
+import { spawn, spawnSync } from "node:child_process";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { matchesAny } from "../glob.js";
+import { FLAG_CHANGES } from "./flags.js";
+import { referenceImages } from "./prompt.js";
+import { judge, mergeSettled, SETTLED } from "./verdict.js";
+import { KITS_FILE } from "./kits.js";
+import { PLACEHOLDER, readStats } from "./proxy.js";
+import { cutSizes, MIRROR_LAYOUT } from "./sizes.js";
+const stateFile = (ctx) => join(ctx.work, "state.json");
+const envFile = (ctx) => join(ctx.work, "env");
+const logFile = (ctx) => join(ctx.work, "run.log");
+function log(ctx, line) {
+    appendFileSync(logFile(ctx), `${new Date().toISOString()} ${line}\n`);
+}
+export const ACCESS_FILE = "access.json";
+/** The data states `prepare --data` set up, read from `data.json` next to the script. */
+export const DATA_FILE = "data.json";
+/** The recipe's outside services, for this process. */
+let services = [];
+/** Keys this prepare hands to the recipe's commands, by variable; they never reach a file. */
+let keyEnv = {};
+/** Command output with every key handed out replaced, before it reaches a log the tester or a user reads. */
+function scrub(text) {
+    let out = text;
+    for (const v of Object.values(keyEnv))
+        if (v.length >= 8)
+            out = out.split(v).join("[key]");
+    return out;
+}
+/**
+ * The keys stored for this run. From `--keys`, a JSON object `{NAME: key}` the orchestrator writes just
+ * before: read and deleted at once, so nothing the tester runs later finds it. Without the file (a CI
+ * runner), the process environment holds them.
+ */
+export function takeKeys(file, names, environ = process.env) {
+    const keys = {};
+    if (file === undefined) {
+        for (const n of names)
+            if (environ[n])
+                keys[n] = environ[n];
+        return keys;
+    }
+    let raw = {};
+    try {
+        raw = JSON.parse(readFileSync(file, "utf8"));
+    }
+    catch {
+        // no file: nothing stored
+    }
+    finally {
+        rmSync(file, { force: true });
+    }
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        for (const n of names) {
+            const v = raw[n];
+            if (typeof v === "string" && v)
+                keys[n] = v;
+        }
+    }
+    return keys;
+}
+/** Files the PR changes (`base...head`); null when git cannot tell. */
+export function changedFiles(root, base, head) {
+    // NUL-separated: git would quote unusual names line by line.
+    const r = spawnSync("git", ["-C", root, "diff", "--name-only", "--no-renames", "-z", `${base}...${head}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 60_000 });
+    return r.status === 0 ? r.stdout.split("\0").filter(Boolean) : null;
+}
+/** Why a fork PR runs every service as a fake. */
+export const FORK_WHY = "the PR comes from a fork, which never gets the project's keys";
+/**
+ * Which services run for real: a key is stored and the PR changes a file of that service's code. Never
+ * for a PR from a fork: its code would run next to the key.
+ */
+export function accessUses(access, keys, changed, fork = false) {
+    return access.map((a) => {
+        const use = { name: a.name, about: a.about };
+        if (fork)
+            return { ...use, real: false, why: FORK_WHY };
+        if (!keys[a.name])
+            return { ...use, real: false, why: "no key stored" };
+        if (changed === null)
+            return { ...use, real: false, why: "the PR's changed files could not be read" };
+        const hits = changed.filter((f) => matchesAny(f, a.paths));
+        if (!hits.length)
+            return { ...use, real: false, why: "the PR does not change its code" };
+        const shown = hits.slice(0, 3).join(", ");
+        return { ...use, real: true, why: `the PR changes ${shown}${hits.length > 3 ? ` and ${hits.length - 3} more` : ""}` };
+    });
+}
+/**
+ * Sets what this process's commands see of the outside services: the keys `prepare` decided to hand out
+ * (`real` in access.json) and no variable for the others. A later process (finish, a flag switch) has
+ * no orchestrator file any more; it finds keys only in its own environment, as a CI runner sets them.
+ */
+function useAccess(ctx, r, keys) {
+    services = r.access;
+    const real = new Set(readAccess(ctx.work).filter((a) => a.real).map((a) => a.name));
+    const proxied = new Set(r.access.filter((a) => a.proxy).map((a) => a.name));
+    keyEnv = Object.fromEntries(Object.entries(keys).filter(([n]) => real.has(n) && !proxied.has(n)));
+}
+/** What a service's proxy does in this run: every call real, only calls without a recording, or none. */
+export function proxyMode(a, use, keys, fork) {
+    if (!a.proxy || fork || !keys[a.name])
+        return "none";
+    if (use.real)
+        return "all";
+    return a.proxy.live === "miss" ? "miss" : "none";
+}
+/** Why a proxied service ran as it did, before any call. */
+function proxyWhy(a, use, mode) {
+    const budget = a.proxy?.budget ?? 0;
+    // `recorded` on every proxied service: a run whose calls all replayed stays "recorded", not a fake.
+    if (mode === "all")
+        return { ...use, real: true, recorded: true, why: `${use.why}; every call went to the real service (up to ${budget})` };
+    if (mode === "miss")
+        return { ...use, real: true, recorded: true, why: `recorded answers first; a call without one may go to the real service (up to ${budget})` };
+    return { ...use, real: false, recorded: true, why: `recorded answers only: ${use.why}` };
+}
+const proxyFile = (ctx, a, ext) => join(ctx.work, `proxy-${a.name}.${ext}`);
+/**
+ * Starts gespann's recording proxy for each service that has one (`gespann verify proxy`), hands it
+ * the key over stdin (never an argument, a file or the environment of a recipe command), and adds the
+ * proxy's address to $GESPANN_ENV under the variable the app reads. Returns why one did not start.
+ */
+async function proxiesUp(ctx, r, state, keys, modes) {
+    const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
+    for (const a of r.access) {
+        if (!a.proxy)
+            continue;
+        const mode = modes.get(a.name) ?? "none";
+        const cfg = {
+            name: a.about,
+            upstream: a.proxy.upstream,
+            auth: a.proxy.auth,
+            live: mode,
+            budget: a.proxy.budget,
+            ignore: a.proxy.ignore,
+            read: [...(a.proxy.recordings ? [join(ctx.root, a.proxy.recordings)] : []), join(ctx.out, "recordings", a.name)],
+            write: join(ctx.out, "recordings", a.name),
+            misses: join(ctx.work, "misses", a.name),
+            stats: proxyFile(ctx, a, "stats.json"),
+        };
+        const config = proxyFile(ctx, a, "config.json");
+        const urlFile = proxyFile(ctx, a, "url");
+        writeFileSync(config, `${JSON.stringify(cfg, null, 2)}\n`);
+        rmSync(urlFile, { force: true });
+        const fd = openSync(proxyFile(ctx, a, "log"), "a");
+        // Not even a CI runner's own copy of a key lands in the proxy's environment: it comes over stdin.
+        const quiet = { ...process.env, ...Object.fromEntries(r.access.map((x) => [x.name, undefined])) };
+        const child = spawn(process.execPath, [bin, "verify", "proxy", "--config", config, "--url-file", urlFile], { cwd: ctx.root, env: quiet, detached: true, stdio: ["pipe", fd, fd] });
+        closeSync(fd);
+        child.stdin?.end(mode === "none" ? "" : (keys[a.name] ?? ""));
+        child.unref();
+        state.services.push({ name: `proxy ${a.name}`, pid: child.pid });
+        save(ctx, state);
+        let url = "";
+        for (const until = Date.now() + 15_000; Date.now() < until && !url && alive(child.pid); await sleep(100)) {
+            if (existsSync(urlFile))
+                url = readFileSync(urlFile, "utf8").trim();
+        }
+        if (!url)
+            return `the recording proxy for ${a.about} did not start (log: ${proxyFile(ctx, a, "log")})`;
+        appendFileSync(envFile(ctx), `${a.proxy.url}=${url}\n`);
+        log(ctx, `✓ recording proxy for ${a.about} at ${url} (${mode === "none" ? "recordings only" : mode === "all" ? "every call real" : "real on a miss"})`);
+    }
+    return undefined;
+}
+/** Adds what each proxy did to the run's access.json: answers replayed, real calls, misses. */
+function proxyCounts(ctx, r) {
+    const uses = readAccess(ctx.work);
+    let changed = false;
+    const next = uses.map((u) => {
+        const a = r.access.find((x) => x.name === u.name);
+        if (!a?.proxy || !existsSync(proxyFile(ctx, a, "stats.json")) || / · \d+ replayed/.test(u.why))
+            return u;
+        const s = readStats(proxyFile(ctx, a, "stats.json"));
+        changed = true;
+        const parts = [`${s.replayed} replayed`, `${s.live} real`, `${s.missed} without an answer${s.overBudget ? ` (${s.overBudget} over budget)` : ""}`];
+        return { ...u, real: s.live > 0, why: `${u.why} · ${parts.join(", ")}` };
+    });
+    if (changed)
+        writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(next, null, 2)}\n`);
+}
+/** The services as the run ran them, from $GESPANN_WORK/access.json; empty before prepare or without any. */
+export function readAccess(work) {
+    try {
+        const list = JSON.parse(readFileSync(join(work, ACCESS_FILE), "utf8"));
+        return Array.isArray(list) ? list : [];
+    }
+    catch {
+        return [];
+    }
+}
+/** `KEY=value` lines the steps appended to $GESPANN_ENV; later lines win. */
+export function readEnvFile(file) {
+    const out = {};
+    if (!existsSync(file))
+        return out;
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+        const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line.trim());
+        if (m)
+            out[m[1]] = m[2];
+    }
+    return out;
+}
+export function expand(text, env) {
+    return text.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, a, b) => env[(a ?? b)] ?? "");
+}
+function env(ctx) {
+    // A service without a key handed out sees no variable, whatever the machine's environment holds: it runs the fake.
+    // A service behind gespann's proxy gets a placeholder: its SDK starts, and the proxy holds the key.
+    const unset = Object.fromEntries(services.map((a) => [a.name, a.proxy ? PLACEHOLDER : undefined]));
+    return {
+        ...process.env,
+        GESPANN_PR: ctx.pr,
+        GESPANN_HEAD: ctx.head,
+        GESPANN_BASE: ctx.base,
+        GESPANN_RUN: ctx.run,
+        GESPANN_WORK: ctx.work,
+        GESPANN_OUT: ctx.out,
+        GESPANN_ENV: envFile(ctx),
+        GESPANN_PROJECT: dirname(resolve(ctx.recipeFile)),
+        ...readEnvFile(envFile(ctx)),
+        // Last: a step's $GESPANN_ENV line cannot hand out a key gespann withheld, or replace the stored one.
+        ...unset,
+        ...keyEnv,
+    };
+}
+/** The most of a command's stdout and of its stderr that is kept (its end): a runaway step must not take the memory. */
+export const MAX_OUTPUT = 64 * 1024 * 1024;
+/** The end of a stream, kept as it arrives: at most `max` bytes plus the chunk that came last, never the whole stream. */
+class Tail {
+    chunks = [];
+    size = 0;
+    max;
+    constructor(max) {
+        this.max = max;
+    }
+    push(chunk) {
+        this.chunks.push(chunk);
+        this.size += chunk.length;
+        while (this.chunks.length > 1 && this.size - this.chunks[0].length >= this.max)
+            this.size -= this.chunks.shift().length;
+    }
+    text() {
+        const all = Buffer.concat(this.chunks);
+        return all.subarray(Math.max(0, all.length - this.max)).toString("utf8");
+    }
+}
+/** After the command exits, how long its pipes may stay quiet before what it wrote counts as read, and how long they are read at most. */
+const QUIET_MS = 100;
+const DRAIN_MS = 2000;
+/** After the timeout's SIGTERM, how long a command may take to end before SIGKILL ends it: one that ignores SIGTERM never hangs `prepare`. */
+export const KILL_GRACE_MS = 2000;
+/**
+ * Runs a command with its stdout and stderr read through pipes, keeping the last `max` bytes (`MAX_OUTPUT`) of
+ * each in memory as they arrive: a runaway step neither fills the disk nor the memory. It returns once the
+ * command itself has exited and what it wrote is read, not when every process holding its pipes closed them:
+ * a recipe command that leaves a daemon behind (`server &`, `sleep 20 &`) must not keep `prepare` waiting
+ * until the recipe's timeout. Such a daemon keeps writing into the pipes after that: they go to a detached
+ * `cat` into /dev/null, so it never dies of a closed pipe, and nothing it writes is kept anywhere.
+ */
+export function runCaptured(file, args, opts) {
+    const max = opts.max ?? MAX_OUTPUT;
+    return new Promise((resolveRun) => {
+        const child = spawn(file, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
+        const [out, err] = [new Tail(max), new Tail(max)];
+        child.stdout.on("data", (b) => out.push(b));
+        child.stderr.on("data", (b) => err.push(b));
+        let error;
+        let done = false;
+        let quiet;
+        let drain;
+        let kill;
+        let exited = false;
+        const timer = setTimeout(() => {
+            error = Object.assign(new Error(`${file} ETIMEDOUT`), { code: "ETIMEDOUT" });
+            child.kill("SIGTERM");
+            kill = setTimeout(() => {
+                if (!exited)
+                    child.kill("SIGKILL");
+            }, opts.killGrace ?? KILL_GRACE_MS);
+        }, opts.timeout);
+        const end = (status, signal) => {
+            if (done)
+                return;
+            done = true;
+            clearTimeout(timer);
+            clearTimeout(kill);
+            clearTimeout(quiet);
+            clearTimeout(drain);
+            handOff(child.stdout, child.stderr);
+            resolveRun({ status, signal, error, stdout: out.text(), stderr: err.text() });
+        };
+        child.on("error", (e) => {
+            error = e;
+            if (child.pid === undefined)
+                end(null, null);
+        });
+        child.on("exit", (status, signal) => {
+            exited = true;
+            clearTimeout(kill);
+            // Every process that held the pipes closed them: everything is read.
+            child.on("close", () => end(status, signal));
+            // A daemon holds them: what the command wrote before it exited arrives at once, then the pipes go quiet or only the daemon writes.
+            const wait = () => {
+                clearTimeout(quiet);
+                quiet = setTimeout(() => end(status, signal), QUIET_MS);
+            };
+            child.stdout.on("data", wait);
+            child.stderr.on("data", wait);
+            wait();
+            drain = setTimeout(() => end(status, signal), DRAIN_MS);
+        });
+    });
+}
+/**
+ * Gives each pipe a daemon still holds to its own detached `cat` into /dev/null, which ends when the last writer
+ * closes it. The pipe must be the `cat`'s stdin: Node's pipe is a non-blocking socket, and libuv makes it blocking
+ * in the child only for fds 0-2. Handed over as fd 3, `cat` on Linux reads EAGAIN at once and exits, and the
+ * daemon dies of SIGPIPE on its next write.
+ */
+function handOff(...pipes) {
+    for (const p of pipes) {
+        if (p.readableEnded || p.destroyed)
+            continue;
+        try {
+            spawn("cat", [], { detached: true, stdio: [p, "ignore", "ignore"] }).unref();
+        }
+        catch {
+            // No sink: a daemon that writes again ends on the closed pipe, as it would have before.
+        }
+    }
+    for (const p of pipes)
+        p.destroy();
+}
+async function runStep(ctx, step, timeoutMs) {
+    log(ctx, `▶ ${step.name}`);
+    const r = await runCaptured("bash", ["-c", step.run], { cwd: ctx.root, env: env(ctx), timeout: timeoutMs });
+    if (r.stdout)
+        appendFileSync(logFile(ctx), scrub(r.stdout));
+    if (r.stderr)
+        appendFileSync(logFile(ctx), scrub(r.stderr));
+    const ok = r.status === 0;
+    log(ctx, `${ok ? "✓" : "✗"} ${step.name}${ok ? "" : ` (exit ${r.status ?? r.signal ?? r.error?.message})`}`);
+    // Scrubbed too: `flags.run`'s output becomes the flag sheet the tester reads.
+    return { ok, stdout: scrub(r.stdout ?? "") };
+}
+/** Starts a long-running command in its own process group so teardown can stop all of it. */
+function background(ctx, name, command) {
+    const file = join(ctx.work, `${name.replace(/[^A-Za-z0-9._-]+/g, "-")}.log`);
+    const fd = openSync(file, "a");
+    const child = spawn("bash", ["-c", command], { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
+    closeSync(fd);
+    child.unref();
+    log(ctx, `▶ ${name} in the background (pid ${child.pid}, log ${file})`);
+    return child.pid;
+}
+const alive = (pid) => {
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch {
+        return false;
+    }
+};
+function killGroup(pid) {
+    try {
+        process.kill(-pid, "SIGTERM");
+    }
+    catch {
+        // already gone
+    }
+}
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+function save(ctx, s) {
+    writeFileSync(stateFile(ctx), `${JSON.stringify(s, null, 2)}\n`);
+}
+function load(ctx) {
+    return existsSync(stateFile(ctx)) ? JSON.parse(readFileSync(stateFile(ctx), "utf8")) : { services: [], alongside: [] };
+}
+/**
+ * Starts the mirror (`gespann mirror`) in the background like a service, so teardown stops it, and
+ * waits for its URL. Undefined when it does not start: the tester then goes through the sizes one by one.
+ */
+async function mirrorUp(ctx, state, url, viewports) {
+    const out = join(ctx.work, "mirror.json");
+    const sh = (a) => `'${a.replace(/'/g, "'\\''")}'`;
+    const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
+    const command = [process.execPath, bin, "mirror", "--url", url, "--sizes", viewports.map((v) => v.id).join(","), "--notes", join(ctx.work, "mirror-notes.txt"), "--layout", join(ctx.work, MIRROR_LAYOUT), "--out", out];
+    const pid = background(ctx, "mirror", `exec ${command.map(sh).join(" ")}`);
+    state.services.push({ name: "mirror", pid });
+    save(ctx, state);
+    for (const until = Date.now() + 15_000; Date.now() < until && alive(pid); await sleep(200)) {
+        if (!existsSync(out))
+            continue;
+        try {
+            const m = JSON.parse(readFileSync(out, "utf8"));
+            if (m.url) {
+                log(ctx, `✓ mirror for ${viewports.length} screen sizes at ${m.url}`);
+                return m.url;
+            }
+        }
+        catch {
+            // still being written
+        }
+    }
+    log(ctx, "✗ the mirror did not start; the tester checks the screen sizes one after the other");
+    return undefined;
+}
+const kitService = (kit) => `kit ${kit}`;
+function kitSheet(uses, vars) {
+    return `${uses.map((u) => `- ${u.kit} (${u.about}): ${expand(u.note, vars)}`).join("\n")}\n`;
+}
+/**
+ * Starts one background service and waits for its `ready` check. Returns why it did not come up, or
+ * nothing. A check that never passed leaves its last output in the log.
+ */
+async function startService(ctx, state, s) {
+    const pid = background(ctx, s.name, s.run);
+    state.services.push({ name: s.name, pid });
+    save(ctx, state);
+    if (!s.ready)
+        return undefined;
+    const until = Date.now() + s.readyTimeout * 1000;
+    let last = "";
+    while (Date.now() < until) {
+        // At most 30 s and never past the service's wait; a check that ignores SIGTERM ends by SIGKILL, one that starts something does not hold the loop.
+        const check = await runCaptured("bash", ["-c", s.ready], { cwd: ctx.root, env: env(ctx), timeout: Math.max(100, Math.min(30_000, until - Date.now())), max: 4096 });
+        // A check the timeout ended counts as not ready, even one that traps SIGTERM and exits 0.
+        if (!check.error && check.status === 0) {
+            log(ctx, `✓ ${s.name} ready`);
+            return undefined;
+        }
+        last = `${check.stdout ?? ""}${check.stderr ?? ""}`.trim();
+        if (!alive(pid))
+            break;
+        await sleep(1000);
+    }
+    if (last)
+        appendFileSync(logFile(ctx), `${scrub(last)}\n`);
+    return alive(pid) ? `service "${s.name}" was not ready within ${s.readyTimeout} s` : `service "${s.name}" stopped before it was ready (log ${join(ctx.work, `${s.name.replace(/[^A-Za-z0-9._-]+/g, "-")}.log`)})`;
+}
+/**
+ * Brings the copy up. `fork`: the PR comes from a fork, so no recipe command gets a key, whether from
+ * `keysFile` (still deleted at once) or from the environment.
+ */
+export async function prepare(ctx, r, viewports = [], keysFile, fork = false, data) {
+    mkdirSync(ctx.work, { recursive: true });
+    mkdirSync(ctx.out, { recursive: true });
+    // `gespann verify flag` runs recipe commands for this run later, from the work dir alone.
+    writeFileSync(join(ctx.work, "context.json"), `${JSON.stringify(ctx)}\n`);
+    const names = r.access.map((a) => a.name);
+    const stored = takeKeys(keysFile, names);
+    const keys = fork ? {} : stored;
+    const plain = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
+    const modes = new Map(r.access.map((a, i) => [a.name, proxyMode(a, plain[i], keys, fork)]));
+    const uses = plain.map((u, i) => (r.access[i]?.proxy ? proxyWhy(r.access[i], u, modes.get(u.name) ?? "none") : u));
+    writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(uses, null, 2)}\n`);
+    // A work dir used again: data an earlier prepare set up is not this run's.
+    rmSync(join(ctx.work, DATA_FILE), { force: true });
+    for (const u of uses)
+        log(ctx, `${u.real ? "real" : "fake"} ${u.about} (${u.name}): ${u.why}`);
+    useAccess(ctx, r, keys);
+    const deadline = Date.now() + r.timeout * 60_000;
+    const left = () => Math.max(1000, deadline - Date.now());
+    const state = { services: [], alongside: [] };
+    save(ctx, state);
+    const fail = async (error) => {
+        log(ctx, `✗ ${error}`);
+        await teardown(ctx, r);
+        return { ok: false, error };
+    };
+    const proxyError = await proxiesUp(ctx, r, state, keys, modes);
+    if (proxyError)
+        return fail(proxyError);
+    for (const u of r.uses) {
+        const error = await startService(ctx, state, { name: kitService(u.kit), run: u.run, ready: u.ready, readyTimeout: u.readyTimeout });
+        if (error)
+            return fail(error.replace(/^service/, "building block"));
+        if (u.once && !(await runStep(ctx, { name: `${kitService(u.kit)} seed`, run: u.once }, left())).ok)
+            return fail(`the seed of building block "${u.kit}" failed`);
+    }
+    if (r.uses.length)
+        writeFileSync(join(ctx.work, KITS_FILE), kitSheet(r.uses, env(ctx)));
+    for (const s of r.setup)
+        if (!(await runStep(ctx, s, left())).ok)
+            return fail(`setup step "${s.name}" failed`);
+    for (const s of r.services) {
+        const error = await startService(ctx, state, s);
+        if (error)
+            return fail(error);
+    }
+    if (r.flags) {
+        const f = await runStep(ctx, { name: "feature flags", run: r.flags.run }, left());
+        if (!f.ok)
+            return fail("the feature-flag step failed");
+        writeFileSync(join(ctx.work, "flags.md"), f.stdout);
+    }
+    state.upDone = true;
+    save(ctx, state);
+    if (!(await runStep(ctx, { name: "environment up", run: r.env.up }, left())).ok)
+        return fail("env.up failed");
+    const url = expand(r.env.url, env(ctx));
+    if (!isCopyUrl(url))
+        return fail(`env.url resolved to ${JSON.stringify(url)}, not a URL (http(s)://… or ios-simulator://<bundle id>)`);
+    state.url = url;
+    if (data) {
+        const loaded = await loadData(ctx, r, data, left());
+        if (loaded)
+            return fail(loaded);
+    }
+    for (const a of r.alongside) {
+        const statusFile = join(ctx.work, `${a.name.replace(/[^A-Za-z0-9._-]+/g, "-")}.exit`);
+        const pid = background(ctx, a.name, `(${a.run}); echo $? > ${JSON.stringify(statusFile)}`);
+        state.alongside.push({ name: a.name, pid, statusFile, required: a.required, ...(a.output ? { output: a.output } : {}) });
+    }
+    save(ctx, state);
+    log(ctx, `✓ copy is up at ${url}`);
+    const mirror = viewports.length > 1 ? await mirrorUp(ctx, state, url, viewports) : undefined;
+    const prepared = { ok: true, url, ...(mirror ? { mirror } : {}) };
+    writeFileSync(join(ctx.work, "prepared.json"), `${JSON.stringify(prepared)}\n`);
+    return prepared;
+}
+/**
+ * Runs the data script the repair wrote for this run (`prepare --data`) on the copy that is up, in the
+ * recipe's environment without any service key, and copies the states it lists (`data.json` next to
+ * it) to the work dir. Returns why it failed, or nothing.
+ */
+async function loadData(ctx, r, script, timeoutMs) {
+    const file = resolve(script);
+    if (!existsSync(file))
+        return `the data script ${file} does not exist`;
+    const list = join(dirname(file), DATA_FILE);
+    const states = readDataStates(list);
+    if (!states.length || states.length !== entries(list))
+        return `${list} must list every data state, each with what and source`;
+    const keyless = Object.fromEntries(r.access.map((a) => [a.name, undefined]));
+    log(ctx, `▶ data for this test (${states.length} ${states.length === 1 ? "state" : "states"})`);
+    const res = await runCaptured("bash", [file], { cwd: ctx.root, env: { ...env(ctx), ...keyless }, timeout: timeoutMs });
+    if (res.stdout)
+        appendFileSync(logFile(ctx), scrub(res.stdout));
+    if (res.stderr)
+        appendFileSync(logFile(ctx), scrub(res.stderr));
+    if (res.status !== 0)
+        return `the data for this test did not load (exit ${res.status ?? res.signal ?? res.error?.message})`;
+    writeFileSync(join(ctx.work, DATA_FILE), `${JSON.stringify(states, null, 2)}\n`);
+    for (const d of states)
+        log(ctx, `✓ data: ${d.what} (${d.source})`);
+    return undefined;
+}
+/** How many entries a `data.json` has, valid or not. */
+function entries(file) {
+    try {
+        const list = JSON.parse(readFileSync(file, "utf8"));
+        return Array.isArray(list) ? list.length : 0;
+    }
+    catch {
+        return 0;
+    }
+}
+/** The data states in a `data.json`, each with what and source; empty when it is missing or unreadable. */
+export function readDataStates(file) {
+    try {
+        const list = JSON.parse(readFileSync(file, "utf8"));
+        if (!Array.isArray(list))
+            return [];
+        return list
+            .map((d) => ({ what: typeof d?.what === "string" ? d.what.trim() : "", source: typeof d?.source === "string" ? d.source.trim() : "" }))
+            .filter((d) => d.what && d.source);
+    }
+    catch {
+        return [];
+    }
+}
+async function teardown(ctx, r) {
+    const s = load(ctx);
+    if (s.tornDown)
+        return [];
+    const errors = [];
+    for (const a of s.alongside)
+        if (alive(a.pid))
+            killGroup(a.pid);
+    if (s.upDone && !(await runStep(ctx, { name: "environment down", run: r.env.down }, 10 * 60_000)).ok)
+        errors.push("env.down failed");
+    for (const svc of s.services)
+        killGroup(svc.pid);
+    // `docker rm` whether or not the block came up: a container must never outlive its run.
+    for (const u of r.uses)
+        if ((await runCaptured("bash", ["-c", u.stop], { cwd: ctx.root, env: env(ctx), timeout: 60_000 })).status !== 0)
+            errors.push(`building block "${u.kit}" was not removed`);
+    for (const c of r.cleanup)
+        if (!(await runStep(ctx, c, 10 * 60_000)).ok)
+            errors.push(`cleanup "${c.name}" failed`);
+    if (!errors.length)
+        save(ctx, { ...load(ctx), tornDown: true });
+    return errors;
+}
+export async function finish(ctx, r, waitMs = 10 * 60_000) {
+    useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
+    const s = load(ctx);
+    const until = Date.now() + waitMs;
+    while (s.alongside.some((a) => !existsSync(a.statusFile)) && Date.now() < until)
+        await sleep(2000);
+    const file = join(ctx.out, "verdict.json");
+    let judged;
+    let alongside;
+    let teardownErrors = [];
+    try {
+        alongside = s.alongside.map((a) => {
+            const text = existsSync(a.statusFile) ? readFileSync(a.statusFile, "utf8").trim() : "";
+            return { name: a.name, exit: text === "" ? null : Number(text), required: a.required };
+        });
+        const issues = linkedIssues(ctx);
+        const images = referenceImages(ctx.work);
+        judged = judge(withSettled(ctx.work, existsSync(file) ? readFileSync(file, "utf8") : null), (f) => proofOk(join(ctx.out, f)), issues.map((i) => i.ref), flagKeys(ctx), images.map((i) => i.file), focusChecks(ctx.work));
+        // Each goal links to its issue, on GitHub or in Linear.
+        for (const g of judged.verdict?.goals ?? []) {
+            const url = issues.find((i) => i.ref.trim().toLowerCase() === g.issue.trim().toLowerCase())?.url;
+            if (url)
+                g.url = url;
+        }
+        for (const r of judged.verdict?.references ?? []) {
+            const from = images.find((i) => i.file === r.image)?.from;
+            if (from)
+                r.from = from;
+        }
+    }
+    finally {
+        teardownErrors = await teardown(ctx, r);
+    }
+    const failedRequired = alongside.filter((a) => a.required && a.exit !== 0);
+    let outcome = judged.outcome;
+    if (failedRequired.length) {
+        outcome = "FAIL";
+        judged.problems.push(...failedRequired.map((a) => `alongside check "${a.name}" ${a.exit === null ? "did not finish" : `exited ${a.exit}`}`));
+    }
+    proxyCounts(ctx, r);
+    const access = readAccess(ctx.work);
+    if (access.length)
+        judged.access = access;
+    const data = readDataStates(join(ctx.work, DATA_FILE));
+    if (data.length)
+        judged.data = data;
+    const result = { judged, alongside, outcome, teardownErrors };
+    writeFileSync(join(ctx.work, "result.json"), `${JSON.stringify(result, null, 2)}\n`);
+    return result;
+}
+/**
+ * verdict.json with what the first test settled (`settled.json` in the work dir, written by the
+ * orchestrator when the second test ran only the checks the copy blocked before). A verdict.json that is
+ * missing or no JSON object stays as it is: a second test without a verdict of its own leaves the first's.
+ */
+export function withSettled(work, raw) {
+    const file = join(work, SETTLED);
+    if (raw === null || !existsSync(file))
+        return raw;
+    try {
+        const second = JSON.parse(raw);
+        const settled = JSON.parse(readFileSync(file, "utf8"));
+        const obj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+        if (!obj(second) || !obj(settled))
+            return raw;
+        return JSON.stringify(mergeSettled(settled, second));
+    }
+    catch {
+        return raw;
+    }
+}
+/** The linked issues the tester was given (`issues.json` in the work dir, written by the orchestrator). */
+function linkedIssues(ctx) {
+    const file = join(ctx.work, "issues.json");
+    if (!existsSync(file))
+        return [];
+    try {
+        const list = JSON.parse(readFileSync(file, "utf8"));
+        if (!Array.isArray(list))
+            return [];
+        return list
+            .map((i) => ({ ref: String(i?.ref ?? ""), ...(typeof i?.url === "string" && /^https?:\/\//.test(i.url) ? { url: i.url } : {}) }))
+            .filter((i) => i.ref);
+    }
+    catch {
+        return [];
+    }
+}
+/** The run a work dir belongs to, as `prepare` left it there. */
+export function contextOf(work) {
+    const file = join(work, "context.json");
+    if (!existsSync(file))
+        throw new Error(`${work} is no work dir of a prepared run`);
+    return JSON.parse(readFileSync(file, "utf8"));
+}
+/**
+ * Switches one feature flag on the running copy with the recipe's `flags.switch`, in the recipe's
+ * environment plus GESPANN_FLAG and GESPANN_FLAG_STATE. The tester calls it as `gespann verify flag`.
+ */
+export async function switchFlag(ctx, r, key, state) {
+    if (!r.flags?.switch)
+        return { ok: false, output: "the recipe has no flags.switch" };
+    useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
+    // The orchestrator's keys went with prepare: a switch that restarts the app restarts it on the fake.
+    // The copy came up real; the result says once that what follows a switch may not have been.
+    const NOTE = "; a feature-flag switch ran without the key, so checks after it may have used the fake";
+    // A proxied service keeps its key in the proxy, which a restart of the app does not touch.
+    const lost = (u) => u.real && !keyEnv[u.name] && !u.why.endsWith(NOTE) && !r.access.some((a) => a.name === u.name && a.proxy);
+    const uses = readAccess(ctx.work);
+    if (uses.some(lost)) {
+        const noted = uses.map((u) => (lost(u) ? { ...u, why: `${u.why}${NOTE}` } : u));
+        writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(noted, null, 2)}\n`);
+    }
+    log(ctx, `▶ flag ${key} ${state}`);
+    // A switch that restarts the app leaves it running: no pipes it could hold.
+    const res = await runCaptured("bash", ["-c", r.flags.switch], { cwd: ctx.root, env: { ...env(ctx), GESPANN_FLAG: key, GESPANN_FLAG_STATE: state }, timeout: 10 * 60_000 });
+    const output = scrub(`${res.stdout ?? ""}${res.stderr ?? ""}`);
+    if (output)
+        appendFileSync(logFile(ctx), output);
+    const ok = res.status === 0;
+    log(ctx, `${ok ? "✓" : "✗"} flag ${key} ${state}${ok ? "" : ` (exit ${res.status ?? res.signal ?? res.error?.message})`}`);
+    return { ok, output };
+}
+/** The feature flags found in the PR's diff (`flag-changes.json` in the work dir, written with the tester's prompt). */
+/** The checks the tester marked focus in progress.json: they show what the PR changes. */
+export function focusChecks(work) {
+    try {
+        const p = JSON.parse(readFileSync(join(work, "progress.json"), "utf8"));
+        if (!Array.isArray(p.checks))
+            return [];
+        return p.checks.flatMap((c) => {
+            const e = c;
+            return e && e.focus === true && typeof e.expect === "string" ? [e.expect] : [];
+        });
+    }
+    catch {
+        return [];
+    }
+}
+function flagKeys(ctx) {
+    const file = join(ctx.work, FLAG_CHANGES);
+    if (!existsSync(file))
+        return [];
+    try {
+        const list = JSON.parse(readFileSync(file, "utf8"));
+        return Array.isArray(list) ? list.map((f) => String(f?.key ?? "")).filter(Boolean) : [];
+    }
+    catch {
+        return [];
+    }
+}
+/** A proof file exists; an image must also start like a PNG, JPEG, GIF or WebP. */
+export function proofOk(path) {
+    try {
+        if (!statSync(path).isFile())
+            return false;
+        if (!/\.(png|jpe?g|gif|webp)$/i.test(path))
+            return true;
+        const head = Buffer.alloc(12);
+        const fd = openSync(path, "r");
+        const n = readSync(fd, head, 0, 12, 0);
+        closeSync(fd);
+        const hex = head.subarray(0, n).toString("hex");
+        const text = head.subarray(0, n).toString("latin1");
+        return hex.startsWith("89504e470d0a1a0a") || hex.startsWith("ffd8ff") || text.startsWith("GIF87a") || text.startsWith("GIF89a") || (n === 12 && text.startsWith("RIFF") && text.slice(8, 12) === "WEBP");
+    }
+    catch {
+        return false;
+    }
+}
+/** Where the copy runs: a web address, or an iOS app on the booted simulator (`ios-simulator://<bundle id>`). */
+export function isCopyUrl(url) {
+    return /^https?:\/\/\S+$/.test(url) || /^ios-simulator:\/\/[A-Za-z0-9][A-Za-z0-9.-]*$/.test(url);
+}
+/** How `screenshot` tries to capture the screen, first try first. */
+export function screenshotTries(file, platform = process.platform, display = process.env.DISPLAY || ":0") {
+    const q = JSON.stringify(resolve(file));
+    // A Mac: the booted iOS Simulator's screen (what the tester drives), else the whole desktop.
+    if (platform === "darwin")
+        return [`xcrun simctl io booted screenshot --type=png ${q}`, `screencapture -x -t png ${q}`];
+    return [
+        `import -display ${display} -window root -trim +repage ${q}`,
+        `scrot -o ${q}`,
+        `ffmpeg -loglevel error -y -f x11grab -i ${display} -frames:v 1 ${q}`,
+        `xwd -root -display ${display} | convert xwd:- ${q}`,
+    ];
+}
+/**
+ * Saves a PNG of the sandbox screen. Tries the tools a Linux desktop usually has, or on a Mac the iOS
+ * Simulator. The empty screen around a browser window smaller than the screen (a phone size) is cut off.
+ * With the mirror on screen, every size is also saved on its own (`<file>.size-<id>.png`, sizes.ts).
+ */
+export function screenshot(file) {
+    mkdirSync(dirname(resolve(file)), { recursive: true });
+    const display = process.env.DISPLAY || ":0";
+    for (const t of screenshotTries(file, process.platform, display)) {
+        const r = spawnSync("bash", ["-c", t], { env: { ...process.env, DISPLAY: display }, timeout: 20_000 });
+        if (r.status === 0 && existsSync(resolve(file))) {
+            // With the mirror on screen, each size is cut out too, for the run page and the PR comment.
+            if (process.platform !== "darwin")
+                cutSizes(file, display);
+            return true;
+        }
+    }
+    return false;
+}

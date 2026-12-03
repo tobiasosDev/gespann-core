@@ -1,0 +1,417 @@
+import { lookup as dnsLookup } from "node:dns/promises";
+import { request as httpsRequest } from "node:https";
+import { BlockList, isIP } from "node:net";
+import { Readable } from "node:stream";
+import { CLOSING, ID, MAX_REFS } from "./linear.js";
+/**
+ * Jira issues a PR resolves, read with the project owner's Jira credentials (Settings → Jira).
+ * Works with Jira Cloud (`*.atlassian.net`, email + API token) and self-hosted Jira Server or
+ * Data Center (a personal access token, or a username with password). REST API v2, which both serve.
+ * On Jira Cloud, the Confluence pages an issue links are read too, with the same account.
+ */
+const MAX_ISSUES = 5;
+/** Jira's answers here are a few KB; more is no Jira, and a user-supplied endpoint must not fill the server's memory. */
+const MAX_BYTES = 1 << 20;
+export class JiraError extends Error {
+}
+/** The base URL of a Jira from what someone pastes: an issue link or a page of it works too. */
+export function jiraBaseUrl(raw) {
+    let u;
+    try {
+        u = new URL(raw.trim());
+    }
+    catch {
+        throw new JiraError("enter your Jira's address, e.g. https://acme.atlassian.net or https://jira.acme.com");
+    }
+    if (u.protocol !== "https:" && u.protocol !== "http:")
+        throw new JiraError("a Jira address starts with https://");
+    if (u.username || u.password)
+        throw new JiraError("put the user and the token in their own fields, not into the address");
+    // Jira Cloud has no context path; a self-hosted Jira may (`/jira`), so only the known page paths go.
+    const cut = u.pathname.search(/\/(browse|secure|projects|plugins|issues|rest|jira\/(software|core|servicedesk|your-work|dashboards|for-you))(\/|$)/i);
+    const path = u.hostname.toLowerCase().endsWith(".atlassian.net") ? "" : (cut < 0 ? u.pathname : u.pathname.slice(0, cut)).replace(/\/+$/, "");
+    return `${u.protocol}//${u.host}${path}`;
+}
+/** Addresses the hosted service must not reach on someone's behalf: its own network, the cloud metadata service, loopback. */
+const PRIVATE = new BlockList();
+for (const [net, prefix] of [
+    ["0.0.0.0", 8],
+    ["10.0.0.0", 8],
+    ["100.64.0.0", 10],
+    ["127.0.0.0", 8],
+    ["169.254.0.0", 16],
+    ["172.16.0.0", 12],
+    ["192.0.0.0", 24],
+    ["192.168.0.0", 16],
+    ["198.18.0.0", 15],
+    ["224.0.0.0", 3],
+])
+    PRIVATE.addSubnet(net, prefix, "ipv4");
+for (const [net, prefix] of [
+    ["::", 128],
+    ["::1", 128],
+    ["2002::", 16],
+    ["fc00::", 7],
+    ["fe80::", 10],
+    ["ff00::", 8],
+])
+    PRIVATE.addSubnet(net, prefix, "ipv6");
+// IPv4-mapped addresses (`::ffff:127.0.0.1`) are checked against the IPv4 ranges by BlockList itself.
+const systemLookup = async (host) => (await dnsLookup(host, { all: true })).map((a) => a.address);
+export const isPrivate = (a) => PRIVATE.check(a, isIP(a) === 6 ? "ipv6" : "ipv4");
+/** Resolves for the connection itself and refuses private addresses, so a name cannot resolve to a public address for the check and a private one for the call. */
+const publicOnly = (host, options, done) => {
+    dnsLookup(host, { all: true, family: options.family }).then((addrs) => {
+        const bad = addrs.find((a) => isPrivate(a.address));
+        if (!addrs.length || bad)
+            return done(Object.assign(new Error(`${host} resolves to a private address`), { code: "EPRIVATE" }), "", 4);
+        if (options.all)
+            return done(null, addrs);
+        done(null, addrs[0].address, addrs[0].family);
+    }, (err) => done(err, "", 4));
+};
+/** The hosted service's way to Jira: https whose connections only reach public addresses. */
+export const publicFetch = ((url, init) => new Promise((resolve, reject) => {
+    const headers = Object.fromEntries(new Headers(init.headers).entries());
+    const req = httpsRequest(url, { method: "GET", headers, lookup: publicOnly, signal: init.signal ?? undefined }, (res) => {
+        try {
+            const out = new Headers();
+            for (const [k, v] of Object.entries(res.headers))
+                if (v !== undefined)
+                    out.set(k, Array.isArray(v) ? v.join(", ") : v);
+            const status = res.statusCode ?? 502;
+            // A Response may not carry a body with these statuses.
+            const empty = status === 204 || status === 205 || status === 304;
+            if (empty)
+                res.resume();
+            resolve(new Response(empty ? null : Readable.toWeb(res), { status, headers: out }));
+        }
+        catch (err) {
+            res.destroy();
+            reject(err);
+        }
+    });
+    req.on("error", reject);
+    req.end();
+}));
+/** Refuses a Jira URL the server may not call: on the hosted service only https to public addresses. */
+async function reachable(url, net) {
+    if (net.allowPrivate)
+        return;
+    const u = new URL(url);
+    if (u.protocol !== "https:")
+        throw new JiraError("gespann reaches Jira over https only");
+    const host = u.hostname.replace(/^\[|\]$/g, "");
+    const addrs = isIP(host)
+        ? [host]
+        : await (net.lookup ?? systemLookup)(host).catch(() => {
+            throw new JiraError(`${host} does not resolve`);
+        });
+    if (!addrs.length || addrs.some(isPrivate)) {
+        throw new JiraError(`${host} is in a private network, which gespann cannot reach; a self-hosted gespann inside that network can (JIRA_ALLOW_PRIVATE=1)`);
+    }
+}
+/** The Authorization header for this Jira. */
+export function jiraAuth(a) {
+    return a.user ? `Basic ${Buffer.from(`${a.user}:${a.token}`).toString("base64")}` : `Bearer ${a.token}`;
+}
+/** Whether a URL is on this Jira (its host and context path), so its credentials may go with it. */
+export function onJira(a, url) {
+    const base = new URL(a.url);
+    const path = base.pathname.replace(/\/+$/, "");
+    return url.origin === base.origin && (path === "" || url.pathname === path || url.pathname.startsWith(`${path}/`));
+}
+async function call(a, path, net) {
+    const url = `${a.url}${path}`;
+    await reachable(url, net);
+    const auth = jiraAuth(a);
+    let res;
+    try {
+        // No redirects: each hop would skip the address check.
+        res = await (net.fetchImpl ?? (net.allowPrivate ? fetch : publicFetch))(url, { headers: { Accept: "application/json", Authorization: auth, "User-Agent": "gespann" }, redirect: "manual", signal: AbortSignal.timeout(15_000) });
+    }
+    catch (err) {
+        throw new JiraError(`Jira at ${a.url} did not answer (${err.message})`);
+    }
+    if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel().catch(() => { });
+        throw new JiraError(`Jira ${res.status}: ${a.url} redirects${res.headers.get("location") ? ` to ${res.headers.get("location")}` : ""}; enter the address it redirects to`);
+    }
+    const text = await capped(res, a.url);
+    try {
+        return { status: res.status, json: JSON.parse(text) };
+    }
+    catch {
+        return { status: res.status, json: null };
+    }
+}
+/** The answer's text, at most MAX_BYTES. */
+async function capped(res, site) {
+    const chunks = [];
+    let size = 0;
+    const reader = res.body?.getReader();
+    try {
+        for (;;) {
+            const { done, value } = (await reader?.read()) ?? { done: true, value: undefined };
+            if (done)
+                break;
+            size += value.byteLength;
+            if (size > MAX_BYTES) {
+                await reader?.cancel();
+                throw new JiraError(`Jira at ${site} answered with more than ${MAX_BYTES >> 20} MB, which is no Jira API answer`);
+            }
+            chunks.push(value);
+        }
+    }
+    catch (err) {
+        if (err instanceof JiraError)
+            throw err;
+        throw new JiraError(`Jira at ${site} broke off its answer (${err.message})`);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+}
+/** Jira's own error text, or what a status means for a connection. */
+function failure(r, app = "Jira") {
+    const j = r.json;
+    // Jira says `errorMessages`, Confluence's v2 API `errors: [{ title }]`.
+    const titles = Array.isArray(j?.errors) ? j.errors.map((e) => e?.title).filter((t) => typeof t === "string") : [];
+    const said = Array.isArray(j?.errorMessages) ? j.errorMessages.filter((m) => typeof m === "string").join("; ") : titles.length ? titles.join("; ") : typeof j?.message === "string" ? j.message : "";
+    const meaning = r.status === 401
+        ? "user or token wrong"
+        : r.status === 403
+            ? "access refused (for Jira Cloud: a CAPTCHA after failed sign-ins, or an API token without access)"
+            : r.json === null
+                ? `the answer is not ${app}'s API (a sign-in page or a proxy in front of ${app}?)`
+                : "";
+    return new JiraError(`${app} ${r.status}: ${[said.slice(0, 300), meaning].filter(Boolean).join("; ") || "unexpected answer"}`);
+}
+/** Checks the credentials and names the Jira they open; throws when Jira refuses them. */
+export async function jiraSite(a, net = {}) {
+    const me = await call(a, "/rest/api/2/myself", net);
+    if (me.status !== 200 || !me.json)
+        throw failure(me);
+    const info = await call(a, "/rest/api/2/serverInfo", net);
+    if (info.status !== 200 || !info.json)
+        throw failure(info);
+    return {
+        url: a.url,
+        title: info.json.serverTitle || new URL(a.url).host,
+        deployment: info.json.deploymentType === "Cloud" ? "Cloud" : "Server",
+        user: me.json.displayName || me.json.name || me.json.emailAddress || a.user,
+    };
+}
+/** `jira.acme.com/jira` of `https://jira.acme.com/jira/`, to compare links with the connected Jira. */
+const site = (url) => url.replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
+/**
+ * Jira issue keys (`ENG-123`) this PR resolves: a key in the branch name or the title, and in the
+ * description after a closing word (`Fixes ENG-123`, `Closes https://acme.atlassian.net/browse/ENG-123`,
+ * `Fixes [any text](…/browse/ENG-123)`). A link into another Jira does not count, nor does a bare
+ * mention (`see ENG-123`). Candidates only: Jira says which exist.
+ */
+export function jiraRefs(pull, base) {
+    const out = [];
+    const add = (id) => {
+        const up = (id ?? "").toUpperCase();
+        if (up && !out.includes(up) && out.length < MAX_REFS)
+            out.push(up);
+    };
+    for (const m of pull.head.ref.matchAll(new RegExp(String.raw `(?:^|[/_.-])${ID}(?=$|[/_.-])`, "g")))
+        add(m[1]);
+    for (const m of pull.title.matchAll(new RegExp(String.raw `(?<![\w-])${ID}(?![\w-])`, "g")))
+        add(m[1]);
+    const url = String.raw `(https?://[^\s()<>[\]]+?)/browse/${ID}(?![\w])`;
+    const body = new RegExp(String.raw `\b${CLOSING}\s*:?\s+(?:\[(?:[^[\]\n]|\[[^[\]\n]*\])*\]\(${url}|${url}|${ID}(?![\w]))`, "gi");
+    for (const m of (pull.body ?? "").matchAll(body)) {
+        const linked = m[1] ?? m[3];
+        if (linked && site(linked) !== site(base))
+            continue;
+        add(m[2] ?? m[4] ?? m[5]);
+    }
+    return out;
+}
+/**
+ * Images in a description in Jira's wiki markup: `!screenshot.png!`, `!screenshot.png|width=600,alt="Target"!`,
+ * `!https://…/mock.png!`. A file name is the issue's attachment of that name; only attachments on this Jira count.
+ */
+export function jiraImages(a, description, attachments, from) {
+    const out = [];
+    for (const m of description.matchAll(/!([^!\s|][^!\n|]*?)(?:\|([^!\n]*))?!/g)) {
+        const name = m[1].trim();
+        const alt = /alt="([^"]*)"/.exec(m[2] ?? "")?.[1] ?? name;
+        if (/^https:\/\//i.test(name)) {
+            // Somewhere else: read without the Jira credentials.
+            out.push({ url: name, alt, from, private: true });
+            continue;
+        }
+        const file = attachments.find((x) => x.filename === name && x.content && (!x.mimeType || x.mimeType.startsWith("image/")));
+        if (!file?.content)
+            continue;
+        try {
+            if (onJira(a, new URL(file.content)))
+                out.push({ url: file.content, alt, from, tracker: "jira", private: true });
+        }
+        catch {
+            // No URL: no image.
+        }
+    }
+    return out;
+}
+const MAX_PAGES = 3;
+/** A spec page is a few thousand characters; the tester reads the start of a longer one. */
+const MAX_PAGE_CHARS = 8000;
+/** The Confluence page or blog post a URL on this Atlassian site opens, or null. Confluence Cloud lives under `/wiki` of the Jira site. */
+function pageRef(a, raw) {
+    let u;
+    try {
+        u = new URL(raw);
+    }
+    catch {
+        return null;
+    }
+    if (!onJira(a, u))
+        return null;
+    const path = u.pathname.slice(new URL(a.url).pathname.replace(/\/+$/, "").length);
+    const page = /^\/wiki\/spaces\/[^/]+\/pages\/(?:edit-v2\/)?(\d+)(?:\/|$)/.exec(path);
+    if (page)
+        return { id: page[1], kind: "pages" };
+    const blog = /^\/wiki\/spaces\/[^/]+\/blog\/(?:\d{4}\/\d{2}\/\d{2}\/)?(\d+)(?:\/|$)/.exec(path);
+    if (blog)
+        return { id: blog[1], kind: "blogposts" };
+    // A share link (`/wiki/x/8QkxQQY`): the page id, little-endian, in base64 with `-` and `_` for `/` and `+`, trailing zeros cut.
+    const tiny = /^\/wiki\/x\/([\w-]{1,11})$/.exec(path)?.[1];
+    if (tiny) {
+        const id = Buffer.from(tiny.replace(/-/g, "/").replace(/_/g, "+").padEnd(11, "A"), "base64").readBigUInt64LE();
+        return id > 0n ? { id: String(id), kind: "pages" } : null;
+    }
+    const id = u.searchParams.get("pageId");
+    if (/^\/wiki\/pages\/viewpage\.action$/.test(path) && id && /^\d+$/.test(id))
+        return { id, kind: "pages" };
+    return null;
+}
+/** Confluence pages on this Atlassian site that a Jira description links (`[Spec|https://acme.atlassian.net/wiki/spaces/ENG/pages/123/Spec]`, or bare). */
+export function confluenceRefs(a, text) {
+    const out = [];
+    for (const m of text.matchAll(/https?:\/\/[^\s|[\]<>"'()]+/gi)) {
+        // A link at the end of a sentence: the full stop is no part of it.
+        const ref = pageRef(a, m[0].replace(/[.,;:!?]+$/, ""));
+        if (ref && !out.some((x) => x.id === ref.id))
+            out.push(ref);
+    }
+    return out;
+}
+/** Confluence pages linked to the issue in Jira itself ("Link Confluence page", or an issue created from a page). */
+async function remotePages(a, key, net) {
+    const r = await call(a, `/rest/api/2/issue/${encodeURIComponent(key)}/remotelink`, net).catch(() => null);
+    if (r?.status !== 200 || !Array.isArray(r.json))
+        return [];
+    return r.json.flatMap((l) => (l.application?.type === "com.atlassian.confluence" && l.object?.url ? (pageRef(a, l.object.url) ?? []) : []));
+}
+/** HTML's named characters a Confluence page uses: Latin-1 (`&aacute;`, U+00A0 to U+00FF, in order) and common punctuation. */
+const LATIN1 = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
+const ENTITIES = {
+    ...Object.fromEntries(LATIN1.split(" ").map((n, i) => [n, String.fromCharCode(0xa0 + i)])),
+    nbsp: " ",
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    ndash: "–",
+    mdash: "—",
+    hellip: "…",
+    lsquo: "‘",
+    rsquo: "’",
+    sbquo: "‚",
+    ldquo: "“",
+    rdquo: "”",
+    bdquo: "„",
+    bull: "•",
+    euro: "€",
+    trade: "™",
+    rarr: "→",
+    larr: "←",
+    harr: "↔",
+    check: "✓",
+};
+/** Confluence's storage format (XHTML with `ac:` macros) as plain text: headings, list items, table cells and code survive, markup goes. */
+export function storageText(xml) {
+    const text = xml
+        // Code macros keep their text in CDATA, which may hold `<`.
+        .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_, c) => `\n${c.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}\n`)
+        .replace(/<ri:attachment\b[^>]*\bri:filename="([^"]*)"[^>]*>/gi, "[image: $1]")
+        .replace(/<h([1-6])\b[^>]*>/gi, (_, n) => `\n${"#".repeat(Number(n))} `)
+        .replace(/<li\b[^>]*>/gi, "\n- ")
+        .replace(/<br\b[^>]*>/gi, "\n")
+        .replace(/<\/t[dh]>/gi, " | ")
+        .replace(/<\/(p|h[1-6]|tr|div|table|ul|ol|blockquote|pre)>/gi, "\n")
+        .replace(/<[^>]+>/g, "")
+        .replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+        if (e[0] !== "#")
+            return ENTITIES[e] ?? m;
+        const code = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+        return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+    })
+        .replace(/[ \t\u00a0]+\n/g, "\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+    const cut = "\n\n(cut here: the page goes on)";
+    return text.length > MAX_PAGE_CHARS ? `${text.slice(0, MAX_PAGE_CHARS - cut.length)}${cut}` : text;
+}
+/** One Confluence page, read with the Jira credentials (Atlassian Cloud: one account for both). A page it cannot read says why. */
+async function confluencePage(a, ref, net) {
+    const fallback = `${a.url}/wiki/pages/viewpage.action?pageId=${ref.id}`;
+    try {
+        const get = (kind) => call(a, `/wiki/api/v2/${kind}/${ref.id}?body-format=storage`, net);
+        const first = await get(ref.kind);
+        // A link by page id may be a blog post.
+        const r = first.status === 404 && ref.kind === "pages" ? await get("blogposts") : first;
+        if (r.status !== 200 || !r.json)
+            throw failure(r.status === 404 ? first : r, "Confluence");
+        const webui = r.json._links?.webui;
+        return { title: r.json.title ?? "", url: webui?.startsWith("/") ? `${a.url}/wiki${webui}` : fallback, text: storageText(r.json.body?.storage?.value ?? "") };
+    }
+    catch (err) {
+        return { title: "", url: fallback, text: `(gespann could not read this page: ${err.message.slice(0, 300)})` };
+    }
+}
+/** The Confluence pages an issue links, from its description first, then from Jira's links. */
+async function issuePages(a, key, description, net) {
+    // Confluence Cloud shares the Jira Cloud site and account; a self-hosted Confluence has its own address and credentials.
+    if (!new URL(a.url).hostname.toLowerCase().endsWith(".atlassian.net"))
+        return [];
+    const refs = confluenceRefs(a, description);
+    for (const r of await remotePages(a, key, net))
+        if (!refs.some((x) => x.id === r.id))
+            refs.push(r);
+    return Promise.all(refs.slice(0, MAX_PAGES).map((r) => confluencePage(a, r, net)));
+}
+/**
+ * The Jira issues a PR resolves, in the order it names them. Keys Jira does not know (or does not
+ * show these credentials) are left out. Throws when Jira does not answer or refuses the credentials,
+ * so the run can say it judged without them. A PR that names no key costs no request.
+ */
+export async function jiraIssues(a, pull, net = {}) {
+    const refs = jiraRefs(pull, a.url);
+    const answers = await Promise.all(refs.map((id) => call(a, `/rest/api/2/issue/${encodeURIComponent(id)}?fields=summary,description,attachment`, net)));
+    const found = new Map();
+    for (const r of answers) {
+        // 404: no such issue, or one these credentials may not see; 400: not a valid key in this Jira.
+        if (r.status === 404 || r.status === 400)
+            continue;
+        if (r.status !== 200 || !r.json?.key)
+            throw failure(r);
+        const { key, fields } = r.json;
+        if (found.has(key))
+            continue;
+        const body = typeof fields?.description === "string" ? fields.description : "";
+        const images = jiraImages(a, body, Array.isArray(fields?.attachment) ? fields.attachment : [], key);
+        found.set(key, { ref: key, title: fields?.summary ?? "", body, url: `${a.url}/browse/${key}`, ...(images.length ? { images } : {}) });
+    }
+    const issues = [...found.values()].slice(0, MAX_ISSUES);
+    await Promise.all(issues.map(async (i) => {
+        const pages = await issuePages(a, i.ref, i.body, net);
+        if (pages.length)
+            i.pages = pages;
+    }));
+    return issues;
+}

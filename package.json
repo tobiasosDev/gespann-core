@@ -1,0 +1,30 @@
+{
+  "name": "gespann",
+  "version": "0.3.1",
+  "description": "Acceptance testing for coding agents: an independent agent tests each PR in a production-near environment and reports a verdict back to Claude Code and Codex.",
+  "license": "FSL-1.1-ALv2",
+  "type": "module",
+  "bin": {
+    "gespann": "dist/bin.js"
+  },
+  "files": [
+    "dist",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tobiasosDev/gespann-core.git"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "hono": "^4.13.21",
+    "nodemailer": "^10.6.1",
+    "smol-toml": "^1.9.1",
+    "yaml": "^2.9.1"
+  }
+}

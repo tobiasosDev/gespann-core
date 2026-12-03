@@ -1,0 +1,108 @@
+# Outside services: a fake by default, a key when the PR needs the real one
+
+Some checks need something the copy does not have: a payment provider, a mail service, a third-party account, a Mac with Xcode. gespann handles each such service in one of two ways:
+
+- **Fake (default).** The copy stands in for the service with a local fake that answers the way the real one does. Every PR is tested against it, with no account, no cost and no secret in the sandbox. What gets tested is the app's own code around the service: its pages, its state, its errors.
+- **Key.** The project stores a key for the service. PRs that change the code that talks to the service then run against the real one; every other PR keeps the fake.
+
+## How a fake comes about
+
+When the tester is blocked because the copy lacks an outside service, it says so in the check's `fix`. gespann's repair then builds a fake for it, lists it in the recipe's `access` list and tests the PR again ([recipe.md](recipe.md)). The setup does the same for every provider it fakes from the start. A repair gives up (`cannot:`) only when not even a fake can stand in, such as physical hardware the app reads (a camera, a sensor).
+
+The run page (under *Outside services*), the PR comment and `get_run` over MCP name every service the run faked and every one it reached with the project's key.
+
+## The recipe's `access` list
+
+```yaml
+access:
+  - name: MAC_PROVIDER_TOKEN          # the environment variable that carries the key
+    about: Mac sandbox provider       # how the run page and the Setup page name it
+    paths: ["orchestrator/src/sandbox/**", "src/server/macos.ts"]   # the code that talks to it
+```
+
+The scripts use the real service when `$MAC_PROVIDER_TOKEN` is set and the fake when it is not. gespann sets the variable only when all are true:
+
+1. the project stored a key for it on its Setup page,
+2. the PR changes a file matching `paths` (`git diff --name-only base...head`), and
+3. the PR does not come from a fork.
+
+Otherwise the variable is unset for every recipe command, even when the sandbox's own environment has it, so the fake runs.
+
+## Recorded answers: gespann's proxy for HTTP APIs
+
+A fake is easy for a payment or mail provider: the app needs an answer of the right shape. It is not for an API whose answer the app's behaviour depends on, such as an LLM, OCR or a search API. For those, give the `access` entry a `proxy`. gespann then starts a recording proxy for the service, and the app sends its calls there instead of to the provider:
+
+1. A call with a recorded answer gets that answer. Recordings come from the repo (`recordings`) and from earlier calls in the same run.
+2. A call without one goes to the real provider with the project's key, while the run's `budget` lasts. Its answer is recorded, so the run keeps it (`$GESPANN_OUT/recordings/<name>/`) and a later run can replay it.
+3. Without a key, past the budget, or for a PR from a fork, the call fails with an error of type `gespann_replay_miss` or `gespann_budget` (HTTP 400, so no SDK retries it). Its request is left in `$GESPANN_WORK/misses/<name>/`, and the tester marks a check that depends on it blocked, not failed.
+
+A PR that changes the service's code (`paths`) sends every call to the real provider, as without a proxy.
+
+```yaml
+access:
+  - name: ANTHROPIC_API_KEY            # the key's variable; the app gets a placeholder in it
+    about: Anthropic (AI answers)
+    paths: ["lib/ai/**"]
+    proxy: anthropic                   # a preset: anthropic, openai, openrouter, mistral
+
+  - name: SEARCH_API_KEY
+    about: Search API
+    paths: ["lib/search/**"]
+    proxy:
+      upstream: https://api.search.example/v2   # the provider's base address
+      url: SEARCH_BASE_URL             # the variable the app reads for that address
+      auth: bearer                     # bearer, or the header that carries the key (x-api-key)
+      recordings: .gespann/recordings/search    # answers kept in the repo, replayed first
+      budget: 50                       # real calls per run at most (default 50)
+      live: miss                       # never: recordings only, even with a key
+      ignore: [metadata.request_id]    # JSON body fields that differ between equal calls
+```
+
+The app reads the provider's address from `url` and its key from `name`. gespann sets `url` to the proxy (`http://127.0.0.1:<port>` plus the provider's path) and `name` to a placeholder, for every recipe command. The key goes to the proxy over a pipe and stays in its process: no recipe command, file or log gets it, and the proxy removes it from every recording. Code that runs as the same user could still read the proxy's memory, so the fork rules below stay as they are.
+
+Two calls match when their method, path and body are the same; JSON bodies are compared with their keys sorted and without the `ignore` fields. The n-th identical call in a run gets the n-th recorded answer, or the last one.
+
+### Setting it up (for agents)
+
+1. Find the HTTP APIs the app calls whose answers shape what a user sees. Check that the app reads each one's base address from an environment variable; most SDKs do (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`). If not, make the address configurable, with the provider's address as the default, so production does not change.
+2. Add the `access` entry with a `proxy` as above, and pass `url` and `name` through to the app in `env.up` (for Docker Compose, in the service's `environment`). The proxy listens on 127.0.0.1; a container reaches it with `network_mode: host`.
+3. Record a starting set: run the app locally against `gespann proxy anthropic --recordings .gespann/recordings/anthropic --key-env ANTHROPIC_API_KEY`, click through the main flows, and commit the directory. Check it first: a recording holds the request and the answer, so leave out any call with personal data.
+4. Store a test key with a small budget on the project's Setup page. Without one, the run replays and misses.
+
+The run page, the PR comment and `get_run` show for each proxied service how many calls it replayed, sent to the real provider and could not answer.
+
+## Storing a key
+
+On the project's **Setup** page, **Outside services** lists every service of the recipe. The owner pastes a key with **Store key** (at least 8 characters). gespann keeps it encrypted with `SESSION_SECRET`, the way it keeps agent keys, and never shows it again (only its last four characters, for keys of 16 characters or more). **Remove key** forgets it. The run page's link "Store a key" leads to the service's row.
+
+Use a test account with a small budget. While a run that gets the key starts, the PR's own code runs as the sandbox's user and can read the key, just as it can read the agent's key. That is why a PR from a fork never gets a key (below).
+
+## Pull requests from forks
+
+gespann tests PRs from forks too, under these rules:
+
+- **Author with access.** A fork PR whose author is the repository's owner, a member of its organization or a collaborator (GitHub's `author_association` OWNER, MEMBER or COLLABORATOR) is tested on its own, like a branch of the repository.
+- **Anyone else.** Their PR is not started. Its check `gespann/verify` stays pending, *Waiting for a maintainer: comment /gespann test <commit>*, and names the exact command for the current head, e.g. `/gespann test 3f2a…` with the full 40-character SHA. A person with that access reads that commit and comments the command. gespann approves and tests exactly that commit, and only while it is still the PR's head. A bare `/gespann test`, or one naming another commit (say the fork pushed while you read, or GitHub delivered an old comment again), approves nothing: gespann answers with the command for the current head. The next push from the fork waits again, and the check says the approval held for the earlier commit only. A label never approves fork code: it stays on the PR across pushes. *Rerun* on the run page and the MCP tool `rerun` refuse such a head with the same message.
+- **Scanned before a maintainer reads it.** While an outside contributor's commit waits, gespann reads its diff and looks for code that reaches for sign-ins and keys (`~/.codex/auth.json`, gespann's agent key files, `gh` and cloud credentials, `/proc/*/environ`), pipes a download into a shell, opens a shell for someone outside, or decodes hidden code and runs it. Those make the commit *look malicious*. Reading every environment variable at once, sites often used to collect stolen data, bare IP addresses, long encoded blobs, minified code, install hooks in `package.json`, and changes to the gespann recipe, CI, Dockerfiles or build scripts make it *suspicious*, as do a file GitHub shows no diff for (binary or too large) and a PR with more files than GitHub lists (300). gespann reads the diff of exactly the waiting commit, so a push while it reads cannot swap what it scans. The findings, with links to the lines, go into the waiting check and, when there are any, into a PR comment. A suspicious commit starts with `/gespann test <commit>` as before. One that looks malicious does not: gespann replies with the findings, and a maintainer who read them comments `/gespann test <commit> anyway`. The scan reads text only: nothing of the PR runs and no agent reads it, so the diff cannot talk its way past it. It also cannot see everything, since code can be written so that no rule matches; it tells the maintainer where to look and does not replace reading. If GitHub does not answer, the check says the commit was not scanned.
+- **A fresh sandbox.** Every fork run gets a new sandbox of its own, made with the project's current recipe, never reused and deleted when the run ends (pass, fail, error or cancel). Nothing flows back: when the tester was blocked by the copy and the agent fixes it, that fix holds for this run only and is never kept for the project. Nor is the agent's sign-in: the sandbox's sign-in file is deleted after each step, never read or stored.
+- **No refresh token.** A fork run's sandbox gets an access-only copy of a Codex or Grok sign-in, built from an allowlist. For Codex that is `auth_mode`, the id and access tokens, the account id and `last_refresh`, with `OPENAI_API_KEY` and the refresh token empty. For Grok it is only the selected account's access token and its times. The PR's code can neither keep a lasting credential nor spend the owner's one-time refresh token. The agent runs on the access token and never needs to refresh. Beforehand, where no PR code runs, gespann refreshes a sign-in that would not outlast the step: for Codex, an access token that runs out before the step's own time limit plus 2 hours, or a sign-in older than 7 days (Codex refreshes after 8); it is refreshed in a separate fresh sandbox that is deleted afterwards, and deleted again later if that failed. Grok is refreshed at xAI when it has less than 5 of its 6 hours left, or less than the step plus 2 hours. If the refresh fails, or not even a fresh token outlasts the step, the step does not start and the run says why.
+- **Never a key.** Every fork run uses the fakes for all outside services, whatever keys the project stored and whatever files the PR changes. The run page, the PR comment and `get_run` say the services were faked because the PR comes from a fork.
+- **Only on isolated sandboxes.** A fork run starts only on a sandbox host that keeps projects apart (`docker` or `remote` sandboxes). An `ssh` host does not test fork PRs unless its operator allows it ([self-host.md](self-host.md#pull-requests-from-forks)).
+
+What remains is the risk GitHub Actions has for outside contributors. An approved fork PR's code runs in its sandbox while the agent's credential is there for the tester, and it can read it:
+- **Codex sign-in:** the access token. Whoever copies it can use the owner's ChatGPT plan until it runs out, up to about the token's lifetime, which is days. They cannot renew it: the refresh token never enters the sandbox.
+- **Grok sign-in:** the access token, for at most the few hours it has left.
+- **Agent keys** (OpenRouter, Anthropic, Copilot, xAI API keys): the key itself, which lasts until the owner revokes it. If that matters, use a sign-in instead, or revoke the key after a fork run you are unsure of.
+
+Approve only code you have read.
+
+## What the key reaches
+
+- The orchestrator writes the project's keys into the run's folder in the sandbox (mode 600) just before `gespann verify prepare` and passes the file with `--keys`. `prepare` reads it and deletes it at once. For a PR from a fork the file is empty and `prepare` gets `--fork`, which also ignores keys in its own environment.
+- Only `prepare`'s commands get the key: `setup`, `services`, `flags.run`, `env.up` and `alongside`. The tester's agent, `env.down`, `cleanup` and `flags.switch` do not, so a flag switch that restarts the app restarts it without the key. The result then says that checks after a flag switch may have used the fake.
+- Recipe command output that contains a key is written to the run log as `[key]`. Output of background services goes to their own log files unchanged, so do not print keys there.
+- `$GESPANN_WORK/access.json` records for each service whether this run used the real one and why, never the key. `finish` adds it to the result.
+
+## CI runners
+
+`gespann verify prepare` without `--keys` takes the keys from its own environment, the way a CI runner sets secrets. The `paths` rule still applies: a PR that does not change the service's code runs against the fake.

@@ -1,0 +1,273 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { join } from "node:path";
+import { skipClosedRuns, withPrLock } from "./gate.js";
+import { isWait, priorityFor } from "./extension.js";
+import { awaitChecks, ended, issuesText, pendingCheck, prContext, refusal, report } from "./jobs.js";
+import { jiraAuth, onJira } from "./jira.js";
+import { saveImages } from "./references.js";
+import { open } from "./openrouter.js";
+import { liteContext, writeBundle } from "./local.js";
+/**
+ * The internal API the orchestrator calls (docs/orchestrator.md): everything a job needs that talks
+ * to GitHub or the server module. A lite project (`source` set) has no pull request: its answers
+ * come from the database and the local repository, never from GitHub.
+ */
+/** The orchestrator's bearer token, derived from SESSION_SECRET so both sides know it without another secret. */
+export function internalToken(sessionSecret) {
+    return createHash("sha256").update(`gespann-internal:${sessionSecret}`).digest("hex");
+}
+/** The provider that serves this user's projects on `platform`, as the orchestrator picks it (`Pool::index_for`). */
+export function providerFor(s, login, platform) {
+    if (!s || !Array.isArray(s.providers))
+        return null;
+    const l = login.toLowerCase();
+    const on = s.providers.filter((x) => (x.platform ?? "linux") === platform);
+    return on.find((x) => x.logins?.includes(l)) ?? on.find((x) => x.default) ?? null;
+}
+/** How many jobs at once the Linux sandbox provider of this user runs; null when none serves them or the orchestrator has not said. */
+export function hostSizeFor(s, login) {
+    if (!s)
+        return null;
+    if (!Array.isArray(s.providers))
+        return typeof s.parallel === "number" ? s.parallel : null;
+    const l = login.toLowerCase();
+    const linux = s.providers.filter((x) => x.platform !== "macos");
+    const p = linux.find((x) => x.logins?.includes(l)) ?? linux.find((x) => x.default);
+    return p && typeof p.parallel === "number" ? p.parallel : null;
+}
+/** True when the orchestrator runs macOS sandboxes, so projects may choose macOS. */
+export function servesMacos(s) {
+    return !!s && Array.isArray(s.providers) && s.providers.some((x) => x.platform === "macos");
+}
+/** The orchestrator counts as present while its last beat is younger than this. */
+export const PRESENT_MS = 60_000;
+/** The orchestrator runs and lists its providers, but none serves this user: their jobs wait for an operator, not for an outage. */
+export function unservedBy(s, login) {
+    return !!s && Array.isArray(s.providers) && hostSizeFor(s, login) === null;
+}
+export function orchestratorState(db) {
+    try {
+        const s = JSON.parse(db.setting("orchestrator") ?? "null");
+        return s && typeof s === "object" ? s : null;
+    }
+    catch {
+        return null;
+    }
+}
+export function orchestratorPresent(db, now = Date.now()) {
+    const s = orchestratorState(db);
+    const beat = typeof s?.beat === "number" ? s.beat : Date.parse(String(s?.beat ?? ""));
+    return Number.isFinite(beat) && now - beat < PRESENT_MS;
+}
+/** The project owner's Linear key, null without one, or an Error when the stored key no longer opens. */
+function linearKeyOf(d, p) {
+    const sealed = d.db.linear(p.owner_id)?.linear_key;
+    if (!sealed)
+        return null;
+    try {
+        return open(d.config.sessionSecret, sealed);
+    }
+    catch {
+        return new Error("the Linear key cannot be opened with this SESSION_SECRET; connect Linear again in Settings");
+    }
+}
+/** The project owner's Jira, null without one, or an Error when the stored token no longer opens. */
+function jiraOf(d, p) {
+    const j = d.db.jira(p.owner_id);
+    if (!j?.jira_token || !j.jira_url)
+        return null;
+    try {
+        return { url: j.jira_url, user: j.jira_user ?? "", token: open(d.config.sessionSecret, j.jira_token) };
+    }
+    catch {
+        return new Error("the Jira token cannot be opened with this SESSION_SECRET; connect Jira again in Settings");
+    }
+}
+/** How this instance calls Jira. */
+export function jiraNet(d) {
+    return { fetchImpl: d.fetch, allowPrivate: d.config.jiraAllowPrivate, lookup: d.lookup };
+}
+/** How images of the PR and its issues are read: a tracker's credentials go only to that tracker. */
+function imageNet(d, linear, jira) {
+    const key = typeof linear === "string" ? linear : null;
+    const site = jira && !(jira instanceof Error) ? jira : null;
+    return {
+        fetchImpl: d.fetch,
+        auth: (u, tracker) => (tracker === "linear" ? (key && u.origin === "https://uploads.linear.app" ? { Authorization: key } : undefined) : site && onJira(site, u) ? { Authorization: jiraAuth(site) } : undefined),
+        privateOk: (u, tracker) => tracker === "jira" && !!site && !!d.config.jiraAllowPrivate && onJira(site, u),
+    };
+}
+/** A screenshot of this gespann in an earlier comment or PR text is the tester's own proof, never a reference. */
+function isOwnProof(baseUrl, u) {
+    try {
+        return u.origin === new URL(baseUrl).origin && u.pathname.startsWith("/proof/");
+    }
+    catch {
+        return false;
+    }
+}
+export function mountInternal(app, d) {
+    const { db, config } = d;
+    const want = Buffer.from(`Bearer ${internalToken(config.sessionSecret)}`);
+    app.use("/internal/*", async (c, next) => {
+        const got = Buffer.from(c.req.header("authorization") ?? "");
+        if (!config.sessionSecret || got.length !== want.length || !timingSafeEqual(got, want))
+            return c.json({ error: "unauthorized" }, 401);
+        return next();
+    });
+    const notFound = (c, what) => c.json({ error: `${what} not found` }, 404);
+    const runOf = (c) => {
+        const run = db.run_(Number(c.req.param("id")));
+        const p = run ? db.project(run.project_id) : undefined;
+        return run && p ? { run, p } : null;
+    };
+    const jobOf = (c) => {
+        const job = db.job(Number(c.req.param("id")));
+        const p = job ? db.project(job.project_id) : undefined;
+        return job && p ? { job, p } : null;
+    };
+    /** GitHub did not answer: the orchestrator decides what that means for the job. */
+    const upstream = (c, err) => c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
+    app.post("/internal/jobs/:id/admit", async (c) => {
+        const found = jobOf(c);
+        if (!found)
+            return notFound(c, "job");
+        try {
+            // The owner's priority before the module decides goes with a wait: one set before a rise (a plan bought
+            // meanwhile, also while the module answered) ends at the next publish.
+            const owner = { id: found.p.owner_id, login: db.user(found.p.owner_id)?.login ?? "" };
+            const priority = priorityFor(d.module, owner);
+            const answer = await refusal(d, found.job, found.p);
+            if (!isWait(answer))
+                return c.json({ refused: answer });
+            // The orchestrator puts the job back into the queue itself, with its lease and journal, in one transaction.
+            return c.json({ refused: null, later: { ...answer, priority } });
+        }
+        catch (err) {
+            return c.json({ refused: err.message });
+        }
+    });
+    app.post("/internal/jobs/:id/ended", async (c) => {
+        const found = jobOf(c);
+        if (!found)
+            return notFound(c, "job");
+        try {
+            await ended(d, found.job, found.p);
+        }
+        catch (err) {
+            // Not taken: the orchestrator keeps the end in its outbox and sends it again.
+            return c.json({ error: err instanceof Error ? err.message : String(err) }, 503);
+        }
+        return c.json({});
+    });
+    app.get("/internal/runs/:id/pull", async (c) => {
+        const found = runOf(c);
+        if (!found)
+            return notFound(c, "run");
+        const { p, run } = found;
+        if (p.source)
+            return c.json({ pull: null });
+        const pr = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
+        return c.json({ pull: pr ? { state: pr.state, merged: !!pr.merged, head: pr.head.sha } : null });
+    });
+    app.post("/internal/runs/:id/skip-closed", async (c) => {
+        const found = runOf(c);
+        if (!found)
+            return notFound(c, "run");
+        const { p, run } = found;
+        if (p.source)
+            return c.json({ skipped: false });
+        const pr = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
+        // Only this run: an answer that is already stale must not cancel a run queued after a reopen.
+        if (!pr || pr.state === "open")
+            return c.json({ skipped: false });
+        const skipped = await withPrLock(p, run.pr, () => skipClosedRuns(d, p, pr, run.id));
+        return c.json({ skipped: skipped.some((r) => r.id === run.id) });
+    });
+    // The PR's other checks come first: "later" put the job back into the queue (not_before), "skipped" ended the run as SKIP.
+    app.post("/internal/runs/:id/await-checks", async (c) => {
+        const found = runOf(c);
+        const { jobId } = await c.req.json();
+        const job = db.job(Number(jobId));
+        if (!found || !job)
+            return notFound(c, found ? "job" : "run");
+        // A local branch has no CI that gespann could wait for.
+        if (found.p.source)
+            return c.json({ step: "go" });
+        const log = (s) => db.appendLog(job.id, s);
+        return c.json({ step: await awaitChecks(d, job, found.p, found.run, log) });
+    });
+    app.post("/internal/runs/:id/check", async (c) => {
+        const found = runOf(c);
+        if (!found)
+            return notFound(c, "run");
+        const { p, run } = found;
+        if (p.source)
+            return c.json({});
+        const { title, summary } = await c.req.json();
+        // Progress only: the run goes on when GitHub does not take it. A head a person approved keeps its neutral check.
+        await pendingCheck(d, p, run, { status: "in_progress", title: String(title ?? ""), summary: String(summary ?? "") });
+        return c.json({});
+    });
+    app.post("/internal/projects/:id/git-token", async (c) => {
+        const p = db.project(Number(c.req.param("id")));
+        if (!p)
+            return notFound(c, "project");
+        if (p.source)
+            return c.json({ error: `project ${p.id} is a local repository: fetch its bundle instead` }, 409);
+        try {
+            return c.json({ token: await d.github().installationToken(p.installation_id, true) });
+        }
+        catch (err) {
+            return upstream(c, err);
+        }
+    });
+    app.get("/internal/runs/:id/context", async (c) => {
+        const found = runOf(c);
+        if (!found)
+            return notFound(c, "run");
+        // The calling agent's summary stands in for the PR text; a local branch links no issues.
+        if (found.p.source)
+            return c.json({ prText: liteContext(found.run), issues: [], issuesMd: "", references: [], unread: null });
+        try {
+            const linear = linearKeyOf(d, found.p);
+            const jira = jiraOf(d, found.p);
+            const ctx = await prContext(d.github(), found.p, found.run.pr, { linear, jira }, jiraNet(d));
+            const { prText, issues } = ctx;
+            // Saved next to the run's screenshots; the orchestrator hands them to the tester.
+            const saved = await saveImages(join(config.dataDir, "runs", String(found.run.id)), ctx.images, imageNet(d, linear, jira), (u) => isOwnProof(config.baseUrl, u), !found.p.private);
+            const unread = [ctx.unread, ...saved.failed.map((f) => `could not read ${f}`)].filter(Boolean).join("; ") || null;
+            return c.json({ prText, issues, issuesMd: issuesText(issues), references: saved.images, unread });
+        }
+        catch (err) {
+            return upstream(c, err);
+        }
+    });
+    app.post("/internal/runs/:id/report", async (c) => {
+        const found = runOf(c);
+        if (!found)
+            return notFound(c, "run");
+        // No check, no comment, no gate: the calling agent reads the result over MCP.
+        if (found.p.source)
+            return c.json({});
+        const body = await c.req.json();
+        const jobId = Number(body.jobId);
+        const log = (s) => (Number.isInteger(jobId) && jobId > 0 ? db.appendLog(jobId, s) : undefined);
+        await report(d, found.p, found.run, body.judged ?? null, Array.isArray(body.files) ? body.files : [], log);
+        return c.json({});
+    });
+    // Lite: the repository's local branches as a git bundle the orchestrator fetches into the sandbox.
+    app.post("/internal/projects/:id/bundle", async (c) => {
+        const p = db.project(Number(c.req.param("id")));
+        if (!p)
+            return notFound(c, "project");
+        if (!p.source)
+            return c.json({ error: `project ${p.id} is a GitHub repository: ask for a git token instead` }, 409);
+        try {
+            return c.json({ file: await writeBundle(config.dataDir, config.liteRoot, p) });
+        }
+        catch (err) {
+            return upstream(c, err);
+        }
+    });
+}

@@ -1,0 +1,113 @@
+/**
+ * Tester agents with the user's own key: Claude Code (Anthropic API key or Claude subscription token),
+ * the GitHub Copilot CLI (a GitHub token that may use Copilot) and the Grok CLI (xAI API key). The key is
+ * checked once here, kept sealed like a Codex sign-in, and lies in the sandbox only while a step starts
+ * (`gespann agent`, src/verify/agents.ts).
+ */
+export const KEY_AGENTS = ["claude", "copilot", "grok"];
+export function isKeyAgent(s) {
+    return typeof s === "string" && KEY_AGENTS.includes(s);
+}
+export const KEY_AGENT_INFO = {
+    claude: {
+        id: "claude",
+        name: "Claude Code",
+        keyUrl: "https://console.anthropic.com/settings/keys",
+        models: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
+        steps: [
+            "Claude Pro or Max: install Claude Code on your computer (npm install -g @anthropic-ai/claude-code) and run claude setup-token in a terminal.",
+            "Sign in with your Claude account in the browser it opens, then copy the token it prints (sk-ant-oat…) and paste it here.",
+            "Or paste an Anthropic API key from the Console (sk-ant-api…); Anthropic bills it per token.",
+        ],
+        signIn: null,
+    },
+    copilot: {
+        id: "copilot",
+        name: "GitHub Copilot",
+        keyUrl: "https://github.com/settings/personal-access-tokens/new",
+        models: ["auto", "claude-sonnet-5-5", "gpt-6.1-terra"],
+        steps: [
+            "Easiest: Sign in with GitHub and enter the code it shows on github.com with the account that has Copilot.",
+            "Or create a fine-grained token (Get a key), add the account permission Copilot Requests, and paste it here (github_pat_…). Classic tokens (ghp_) do not work with Copilot.",
+        ],
+        signIn: "Sign in with GitHub",
+    },
+    grok: {
+        id: "grok",
+        name: "Grok",
+        keyUrl: "https://console.x.ai",
+        models: ["grok-4.7", "grok-4.20-0309-reasoning", "grok-4.6"],
+        steps: [
+            "Easiest: Sign in with xAI and confirm the code it shows on accounts.x.ai. The tester then runs on your Grok plan.",
+            "Or create an API key in the xAI Console under API Keys and paste it here (xai-…); xAI bills it per token.",
+        ],
+        signIn: "Sign in with xAI",
+    },
+};
+/** Model ids of the three CLIs: letters, digits, `.`, `-`, `_`, `:` and `/`. */
+export const AGENT_MODEL_RE = /^[A-Za-z0-9._:/-]{1,100}$/;
+export class AgentKeyError extends Error {
+    /** 400: the key is malformed or refused; 502: the provider did not answer. */
+    status;
+    constructor(status, message) {
+        super(message);
+        this.status = status;
+    }
+}
+/** The key's start and end, never the middle: enough to recognise it in Settings. */
+export function shortKey(key) {
+    return key.length > 20 ? `${key.slice(0, 12)}…${key.slice(-4)}` : `${key.slice(0, 6)}…`;
+}
+async function ask(f, who, url, headers) {
+    try {
+        return await f(url, { headers, signal: AbortSignal.timeout(15_000) });
+    }
+    catch (err) {
+        throw new AgentKeyError(502, `${who} did not answer: ${err instanceof Error ? err.message : String(err)}`);
+    }
+}
+/**
+ * Checks the key with its provider and returns the label Settings shows. A Claude subscription token
+ * is checked by its form only: Anthropic's API does not take it outside Claude Code.
+ */
+export async function checkAgentKey(agent, raw, f = fetch) {
+    const key = raw.trim();
+    if (agent === "claude") {
+        if (/^sk-ant-oat[0-9]{2}-[A-Za-z0-9_-]{20,300}$/.test(key))
+            return { key, label: `Claude subscription token ${shortKey(key)}` };
+        if (!/^sk-ant-api[0-9]{2}-[A-Za-z0-9_-]{20,300}$/.test(key))
+            throw new AgentKeyError(400, "key: an Anthropic API key starts with sk-ant-api, the token of claude setup-token with sk-ant-oat");
+        const res = await ask(f, "Anthropic", "https://api.anthropic.com/v1/models?limit=1", { "x-api-key": key, "anthropic-version": "2023-06-01" });
+        if (res.status === 401 || res.status === 403)
+            throw new AgentKeyError(400, "Anthropic does not accept this key");
+        if (!res.ok)
+            throw new AgentKeyError(502, `Anthropic answered ${res.status}`);
+        return { key, label: `Anthropic API key ${shortKey(key)}` };
+    }
+    if (agent === "copilot") {
+        if (/^ghp_/.test(key))
+            throw new AgentKeyError(400, "key: classic tokens (ghp_) do not work with Copilot; create a fine-grained token with the permission Copilot Requests, or sign in with GitHub");
+        if (!/^(gh[ou]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255})$/.test(key))
+            throw new AgentKeyError(400, "key: a fine-grained GitHub token starts with github_pat_");
+        const res = await ask(f, "GitHub", "https://api.github.com/user", { Authorization: `Bearer ${key}`, Accept: "application/vnd.github+json", "User-Agent": "gespann" });
+        if (res.status === 401 || res.status === 403)
+            throw new AgentKeyError(400, "GitHub does not accept this token");
+        if (!res.ok)
+            throw new AgentKeyError(502, `GitHub answered ${res.status}`);
+        const body = (await res.json().catch(() => ({})));
+        const login = typeof body.login === "string" ? body.login : "";
+        return { key, label: login ? `GitHub @${login} · ${shortKey(key)}` : `GitHub token ${shortKey(key)}` };
+    }
+    if (!/^xai-[A-Za-z0-9_-]{20,300}$/.test(key))
+        throw new AgentKeyError(400, "key: an xAI API key starts with xai-");
+    const res = await ask(f, "xAI", "https://api.x.ai/v1/api-key", { Authorization: `Bearer ${key}` });
+    if (res.status === 400 || res.status === 401 || res.status === 403)
+        throw new AgentKeyError(400, "xAI does not accept this key");
+    if (!res.ok)
+        throw new AgentKeyError(502, `xAI answered ${res.status}`);
+    const body = (await res.json().catch(() => ({})));
+    if (body.api_key_blocked === true || body.api_key_disabled === true)
+        throw new AgentKeyError(400, "xAI has blocked or disabled this key");
+    const name = typeof body.name === "string" && body.name ? body.name.slice(0, 60) : "";
+    return { key, label: name ? `xAI key "${name}" · ${shortKey(key)}` : `xAI key ${shortKey(key)}` };
+}
