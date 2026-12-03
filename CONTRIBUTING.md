@@ -10,6 +10,7 @@ You need Node 24 (at least 22.18) and a stable Rust toolchain with clippy.
 npm install
 npm run check                                        # lint, typecheck (server + web), tests
 npm run build                                        # server to dist/, React app to dist/web
+node scripts/check-cli-docs.mjs                     # documented commands and flags appear in the built help
 cargo test --manifest-path orchestrator/Cargo.toml   # the orchestrator (Rust)
 cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets -- -D warnings
 ```

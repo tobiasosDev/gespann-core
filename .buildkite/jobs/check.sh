@@ -20,3 +20,5 @@ echo "+++ build"
 npm run build
 echo "+++ built CLI prints the package version"
 test "$(node dist/bin.js --version)" = "$(node -p "require('./package.json').version")"
+echo "+++ built CLI help matches documented commands"
+node scripts/check-cli-docs.mjs

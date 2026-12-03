@@ -264,7 +264,11 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   lite start [--port 3737] [--root ~] [--source dir|git-url] [--build]
                                          gespann lite on this machine (only Docker needed): UI,
                                          MCP and sandboxes for repositories under --root
-  lite stop | status | logs [--follow]   remove the container (data stays), state, log
+  lite stop                              remove the container (data stays)
+  lite status                            show the container state
+  lite logs [--follow]                   show the container log
+  --help                                 show this help
+  --version                              show the installed version
 
 Agents call: gespann hook <claude|codex> stop`;
 
