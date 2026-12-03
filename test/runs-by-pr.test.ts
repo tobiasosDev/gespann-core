@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { counts, groupByPr, type RunLike, usualSeconds } from "../web/src/runs.ts";
 import { Db } from "../src/server/db.ts";
+import { withPrLock } from "../src/server/gate.ts";
 import type { Github } from "../src/server/github.ts";
 import { syncClosedPrs } from "../src/server/pulls.ts";
 
@@ -98,7 +99,7 @@ test("a run gespann broke off is an error, not the PR's FAIL", () => {
   assert.deepEqual([counts([broken]).error, counts([broken]).fail], [1, 0]);
 });
 
-test("the sync marks PRs merged or closed before gespann stored it, and asks only about the open ones", async () => {
+test("the sync marks PRs merged or closed before gespann stored it, and tracks unmerged closures until they reopen", async () => {
   const db = new Db(":memory:");
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
@@ -109,7 +110,8 @@ test("the sync marks PRs merged or closed before gespann stored it, and asks onl
     3: { state: "open", merged: false, closed_at: null },
   };
   const asked: number[] = [];
-  const github = { pull: async (_i: number, _r: string, pr: number) => (asked.push(pr), { number: pr, ...state[pr] }) } as unknown as Github;
+  let repoId = 1;
+  const github = { pull: async (_i: number, _r: string, pr: number) => (asked.push(pr), { number: pr, base: { repo: { id: repoId } }, ...state[pr] }) } as unknown as Github;
   assert.equal(await syncClosedPrs({ db, github: () => github }), 2);
   assert.deepEqual(asked, [1, 2, 3], "one call per PR, not per run");
   assert.deepEqual(db.closedPrs(p), [
@@ -118,5 +120,25 @@ test("the sync marks PRs merged or closed before gespann stored it, and asks onl
   ]);
   asked.length = 0;
   await syncClosedPrs({ db, github: () => github });
-  assert.deepEqual(asked, [3], "PRs already marked closed are not asked about again");
+  assert.deepEqual(asked, [2, 3], "merged PRs are final; unmerged closures can reopen");
+
+  state[2] = { state: "open", merged: false, closed_at: null };
+  repoId = 9;
+  assert.equal(await syncClosedPrs({ db, github: () => github }), 0, "another repository cannot reopen this PR");
+  assert.deepEqual(db.closedPrs(p), [{ pr: 1, merged: true }, { pr: 2, merged: false }]);
+  repoId = 1;
+  // The GitHub read has to wait for any in-flight webhook work for that PR.
+  let release!: () => void;
+  const busy = new Promise<void>((resolve) => { release = resolve; });
+  const locked = withPrLock(db.project(p)!, 2, () => busy);
+  asked.length = 0;
+  const sync = syncClosedPrs({ db, github: () => github });
+  try {
+    assert.deepEqual(asked, []);
+  } finally {
+    release();
+    await locked;
+  }
+  assert.equal(await sync, 1);
+  assert.deepEqual(db.closedPrs(p), [{ pr: 1, merged: true }]);
 });

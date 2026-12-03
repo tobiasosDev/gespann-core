@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
+import { withPrLock } from "../src/server/gate.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
 
 const RECIPE = `
@@ -72,7 +73,7 @@ function setup() {
     const body = JSON.stringify({ repository: { id: 42 }, action, pull_request: gh.current, sender: { login: "x", type: "User" } });
     const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "pull_request", "x-hub-signature-256": sig } })).status, 202);
-    await new Promise((ok) => setTimeout(ok, 60)); // the handler runs after the 202
+    await withPrLock(db.project(id)!, gh.current.number, async () => {});
   };
   const start = async () => {
     const res = await server.request(`/ops/projects/${id}/runs`, { method: "POST", body: JSON.stringify({ pr: 7 }), headers: { Authorization: "Bearer adm", "content-type": "application/json" } });
@@ -81,6 +82,20 @@ function setup() {
   };
   return { db, gh, webhook, start, runs: () => db.runsOfPr(id, 7, 50) };
 }
+
+
+test("a new push reconciles the open state after a missed reopen webhook", async () => {
+  const { db, gh, webhook, start, runs } = setup();
+  await start();
+  const projectId = runs()[0]!.project_id;
+  gh.current = { ...pr(), state: "closed" };
+  await webhook("closed");
+  assert.deepEqual(db.closedPrs(projectId), [{ pr: 7, merged: false }]);
+  gh.current = pr("c".repeat(40));
+  await webhook("synchronize");
+  assert.equal(runs()[0]?.head, gh.current.head.sha);
+  assert.deepEqual(db.closedPrs(projectId), []);
+});
 
 test("a second start for the PR head that is already being tested joins that run instead of starting another", async () => {
   const { db, gh, webhook, start, runs } = setup();

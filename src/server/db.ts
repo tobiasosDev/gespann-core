@@ -1148,11 +1148,17 @@ export class Db {
     return this.all<{ pr: number; merged: number }>("select pr, merged from pulls where project_id = ?", projectId).map((r) => ({ pr: r.pr, merged: r.merged === 1 }));
   }
 
-  /** PRs with runs that gespann still counts as open, with their project's repo. Lite branches have no PR to ask about. */
-  openPrsWithRuns(): { project_id: number; pr: number; repo: string; installation_id: number }[] {
+  /** PRs with runs that can still change state. Merges are final and Lite branches have no PR. */
+  prsToSync(): { project_id: number; pr: number }[] {
     return this.all(
-      "select distinct r.project_id, r.pr, p.repo, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and not exists (select 1 from pulls u where u.project_id = r.project_id and u.pr = r.pr) order by r.project_id, r.pr",
+      `select distinct r.project_id, r.pr from runs r join projects p on p.id = r.project_id
+       where p.source is null and not exists (select 1 from pulls u where u.project_id = r.project_id and u.pr = r.pr and u.merged = 1)
+       order by r.project_id, r.pr`,
     );
+  }
+
+  prClosure(projectId: number, pr: number): { merged: number } | undefined {
+    return this.one("select merged from pulls where project_id = ? and pr = ?", projectId, pr);
   }
 
   /** The newest runs of one PR, superseded ones included. */

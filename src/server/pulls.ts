@@ -1,8 +1,10 @@
 import type { Db } from "./db.ts";
 import { now } from "./db.ts";
+import { sameRepository } from "./fork.ts";
+import { withPrLock } from "./gate.ts";
 import type { Github, PullRequest } from "./github.ts";
 
-/** Often enough to catch a missed webhook the same day, rare enough to cost one GitHub call per open PR. */
+/** Often enough to catch a missed webhook the same day, one GitHub call per PR that can still change state. */
 const EVERY = 6 * 3600_000;
 
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
@@ -13,20 +15,23 @@ export function recordPrState(db: Db, projectId: number, pr: Pick<PullRequest, "
 }
 
 /**
- * Asks GitHub about every PR with runs that gespann still counts as open, and marks the merged and
- * closed ones. The webhook marks them as they close; this finds the ones closed before gespann
- * stored that, or while the server was down. Returns how many it marked.
+ * Reconciles closes, merges and reopens that the webhook missed. A known merge is final.
+ * Returns the number of PRs whose stored state changed.
  */
 export async function syncClosedPrs(d: { db: Db; github: () => Github }): Promise<number> {
   let marked = 0;
-  for (const p of d.db.openPrsWithRuns()) {
-    const pr = await d
-      .github()
-      .pull(p.installation_id, p.repo, p.pr)
-      .catch((err: Error) => (logError(`pr sync ${p.repo}#${p.pr}`, err), null));
-    if (!pr || pr.state === "open") continue;
-    recordPrState(d.db, p.project_id, pr);
-    marked++;
+  for (const candidate of d.db.prsToSync()) {
+    const p = d.db.project(candidate.project_id);
+    if (!p) continue;
+    await withPrLock(p, candidate.pr, async () => {
+      const closed = d.db.prClosure(p.id, candidate.pr);
+      if (closed?.merged) return;
+      const pr = await d.github().pull(p.installation_id, p.repo, candidate.pr);
+      if (!sameRepository(p, pr)) return;
+      if (pr.state === "open" ? !closed : closed && !pr.merged) return;
+      recordPrState(d.db, p.id, pr);
+      marked++;
+    }).catch((err: Error) => logError(`pr sync ${p.repo}#${candidate.pr}`, err));
   }
   return marked;
 }
