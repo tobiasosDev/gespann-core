@@ -149,3 +149,20 @@ body {
     animation: none;
   }
 }
+
+/* The skip link: off screen until a keyboard user tabs onto it. */
+.skip-link {
+  position: fixed;
+  top: 0.5rem;
+  left: 0.5rem;
+  z-index: 50;
+  transform: translateY(-200%);
+}
+.skip-link:focus {
+  transform: none;
+}
+/* Where focus lands after a move to another page (live.ts focusPage): a start point for the keyboard, not a control. */
+#main:focus,
+#main h1[tabindex="-1"]:focus {
+  outline: none;
+}

@@ -4,6 +4,7 @@ import { api, type Boxes, duration, hours, type RunningBox } from "../api.ts";
 import { useResource, useTick } from "../live.ts";
 import { Link } from "../nav.tsx";
 import { Block, Rows, SettingsPane } from "../components/settings.tsx";
+import { PageState } from "../components/states.tsx";
 import { Badge, Button, cn } from "../components/ui.tsx";
 
 /** Up to this many jobs at once the limit is drawn as one tile per sandbox; above it, only the stepper. */
@@ -118,12 +119,11 @@ function Days({ days }: { days: Boxes["time"]["days"] }) {
 export const boxesLive = () => true;
 
 export function Sandboxes() {
-  const { data, error, at: loadedAt, reload } = useResource<Boxes>("/boxes", boxesLive, 5000);
+  const { data, at: loadedAt, reload } = useResource<Boxes>("/boxes", boxesLive, 5000);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   useTick(!!data?.running.length);
-  if (error) return <p className="text-bad">{error}</p>;
-  if (!data) return <p className="text-muted-foreground">Loading…</p>;
+  if (!data) return <PageState path="/boxes" what="the sandboxes" inline />;
   const setLimit = async (limit: number) => {
     setBusy(true);
     setFailed(null);

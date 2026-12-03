@@ -1,11 +1,12 @@
 import { ExternalLink, Lock } from "lucide-react";
 import { useState } from "react";
 import { api, type RepoGroup } from "../api.ts";
+import { PageState } from "../components/states.tsx";
 import { Button, Card, CardHeader, Empty, Input, LinkButton, Log } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 
 export function NewProject({ installUrl }: { installUrl: string | null }) {
-  const { data, error } = useResource<{ groups: RepoGroup[] }>("/repos");
+  const { data } = useResource<{ groups: RepoGroup[] }>("/repos");
   const [filter, setFilter] = useState("");
   const [busy, setBusy] = useState<number | null>(null);
   const add = async (installation: number, repo: number) => {
@@ -29,8 +30,7 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
           </LinkButton>
         )}
       </div>
-      {error && <p className="mb-3 text-bad">{error}</p>}
-      {!data && !error && <p className="text-muted-foreground">Loading…</p>}
+      {!data && <PageState path="/repos" what="your repositories" inline />}
       {data?.groups.length === 0 && (
         <Card>
           <Empty>The app is not installed on any account you can access.</Empty>

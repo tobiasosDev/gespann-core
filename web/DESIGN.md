@@ -46,8 +46,8 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `Dialog` | A modal question. Render it only while open; `required` stops Escape from closing it. On close, focus goes back to the element that opened it. |
 | `Notice` | One sentence about what happened or what is in the way, inline: replaces `<p className="text-bad">`. |
 | `EmptyState` | Nothing here yet, and the one action that fills it. |
-| `ErrorState` | Loading failed: a plain sentence, Try again, the server's message small. |
-| `Loading` | Placeholder lines, invisible for the first 300 ms. Replaces "Loading…". |
+| `ErrorState` | Loading failed, said by its HTTP `status`: offline and server errors get Try again (amber, never red), a 401 "You are signed out" with Sign in again, a 404 or 403 the way back you pass in `back`. `what` names the thing with its article ("the run", "your settings"); `page` makes it the page's `h1`. |
+| `Loading` | Placeholder lines, invisible for the first 300 ms. Replaces "Loading…". `page` is the shape of a whole page. |
 | `Mono`, `Log` | Something to copy inline; raw output in a scrolling block. |
 
 ## Outcome vocabulary
@@ -75,7 +75,7 @@ Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Cap
 1. Colours, font sizes and radii come from tokens. No hex, `rgb()`, Tailwind palette colours (`bg-red-500`, `text-white`) or `text-sm`/`text-xl`/`text-[…]` outside `index.css`.
 2. Pages build no controls of their own: no raw `<button>`, `<input>`, `<select>`, `<textarea>`, `<dialog>` or `role="tab|radio|switch"`. If a primitive is missing, add it to `components/ui/` with a gallery entry, then use it.
 3. Arbitrary values (`w-[…]`, `pl-[…]`) belong in primitives, not in pages.
-4. Every page and block that loads has all three states: `Loading`, `ErrorState` (with Try again), and an `EmptyState` that says what to do.
+4. Every page and block that loads has all three states: `Loading`, `ErrorState` (with Try again), and an `EmptyState` that says what to do. A page or block that reads one `useResource` path gets the first two from `PageState` (`components/states.tsx`) in one line; `NotFound` is the page for an address that shows nothing.
 5. Every primitive works from 320 px to wide screens, by keyboard, with the visible focus ring (`index.css`), and with reduced motion. On phones everything a thumb taps is at least 44 × 44 px: fields and `md` buttons grow, smaller controls carry the invisible hit area `ui-hit` (`ui.css`).
 6. Form controls work both ways: controlled (`value`/`checked` with `onChange`) and in a plain `<form>` read with `FormData` (`name` and a default). A primitive that takes `className` puts it on the element a caller would size.
 7. Words: name things as users see them, active voice, sentence case. An action keeps its name from button to confirmation.

@@ -238,7 +238,7 @@ export function PrRuns({ projectId, runs: newest, counts: all, closed, header, b
         </Toolbar>
       )}
       {failed ? (
-        <ErrorState className="m-4" title="The runs for this search did not load." detail={page.error} onRetry={() => void page.reload()} />
+        <ErrorState className="m-4" status={page.status} detail={page.error} what="the runs for this search" onRetry={page.reload} />
       ) : runs.length === 0 ? (
         busy ? (
           <Loading lines={4} label="Loading runs" className="p-4" />

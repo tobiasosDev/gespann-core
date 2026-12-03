@@ -5,6 +5,7 @@ import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/
 import { type ProofShot, ProofShots, ProofStrip, sizeCell, thumbOf } from "../components/RunProof.tsx";
 import { navigate, useResource, useTick } from "../live.ts";
 import { cutsOf, sizeOfFile } from "../sizes.ts";
+import { PageState } from "../components/states.tsx";
 import { Badge, Button, Card, CardHeader, Empty, LinkButton, Log, Mono } from "../components/ui.tsx";
 import { cn } from "../cn.ts";
 import { Link, RunStatus } from "../nav.tsx";
@@ -151,7 +152,7 @@ const itemLabel = (it: Item) => `${KIND[it.kind]} ${it.n} of ${it.of}`;
 const runLive = (d: RunDetail) => d.status === "queued" || d.status === "running";
 
 export function Run({ id }: { id: number }) {
-  const { data: r, error } = useResource<RunDetail>(`/runs/${id}`, runLive);
+  const { data: r } = useResource<RunDetail>(`/runs/${id}`, runLive);
   const [busy, setBusy] = useState(false);
   /** Why the server did not start the rerun (e.g. a fork head that waits for `/gespann test`). */
   const [rerunError, setRerunError] = useState<string | null>(null);
@@ -166,8 +167,7 @@ export function Run({ id }: { id: number }) {
   const [tab, setTab] = useState<"shots" | "video" | null>(null);
   const paneRef = useRef<HTMLDivElement>(null);
   useTick(r?.status === "running");
-  if (error) return <p className="text-bad">{error}</p>;
-  if (!r) return <p className="text-muted-foreground">Loading…</p>;
+  if (!r) return <PageState path={`/runs/${id}`} what="the run" />;
   const v = r.verdict?.verdict ?? null;
   const src = (f: string) => `/proof/${r.token}/${encodeURIComponent(f)}`;
   const has = (f: string) => r.files.includes(f);
