@@ -19,6 +19,12 @@ TypeScript CLI that the orchestrator installs into every sandbox at `GESPANN_REF
 
 The UI runs no jobs itself: without the orchestrator, jobs stay queued and Settings refuses a Codex sign-in until it runs again.
 
+## GitHub checkout
+
+The orchestrator resolves [checkout transport settings](self-host.md#github-checkout-transport) from its environment at startup and selects the settings for the job's actual sandbox provider. Only the project's clone and fetch commands receive the allowlisted Git options. The repository keeps the canonical GitHub.com origin. System and global Git config stay disabled, the checkout config is rebuilt before network operations, and the fetch keeps hooks, redirects, and interactive credential prompts disabled.
+
+The UI grants a fresh, repository-scoped read-only token. Git receives it only for direct GitHub HTTPS checkout. A configured mirror serves the same refs from its own base URL without receiving that token. The orchestrator requests revocation after each command, including a failed fetch.
+
 ## Picking a job up again
 
 Each job has a journal (`job_steps`): every step with side effects runs once under a fixed key, and its

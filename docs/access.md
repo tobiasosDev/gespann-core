@@ -118,7 +118,7 @@ Approve only code you have read.
 
 ## GitHub checkout
 
-Each clone or fetch gets a fresh GitHub App token with read access to the single repository the project tests. The sandbox passes it to that Git command in memory, with hooks disabled and a clean Git configuration. Gespann asks GitHub to revoke it as soon as the command ends, before checkout, merge or recipe commands. If revocation fails, the run logs a warning and GitHub expires the token within one hour of issue.
+Each clone or fetch gets a fresh GitHub App token with read access to the single repository the project tests. For direct GitHub checkouts the sandbox passes it to that Git command in memory, with hooks disabled and a clean Git configuration. [Operator-configured mirrors](self-host.md#github-checkout-transport) receive no GitHub token. Gespann asks GitHub to revoke it as soon as the command ends, before checkout, merge or recipe commands. If revocation fails, the run logs a warning and GitHub expires the token within one hour of issue.
 
 A process already running in a reused sandbox shares the sandbox account and may have access to the token during that command. Fork PRs start in a fresh sandbox and their code runs after the fetch.
 

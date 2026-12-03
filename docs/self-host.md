@@ -136,6 +136,24 @@ The orchestrator:
 
 Restarting or redeploying either service never loses a job. Every long step runs as a background process in the sandbox; when the orchestrator stops (a deploy, a crash), the next one picks each job up where it was and attaches to what still runs. While the UI is down, the orchestrator waits for it, up to 20 minutes per call; a longer outage can fail the job. A job taken over more than ten times fails instead of starting again.
 
+## GitHub checkout transport
+
+Set these variables on the **orchestrator** and restart it. They apply to the sandbox's GitHub clone and fetch commands. The UI's GitHub API calls, Lite bundles, and Git commands in recipes have their own environment.
+
+| Variable | Value |
+|---|---|
+| `CHECKOUT_GIT_PROXY` | HTTP(S) proxy URL without embedded credentials, e.g. `http://proxy.example.com:8080`. Uses Git's `http.proxy`. |
+| `CHECKOUT_GIT_CA_BUNDLE` | Absolute path inside the sandbox to a PEM bundle used for TLS verification of the Git server and any HTTPS proxy. |
+| `CHECKOUT_GIT_EXTRA_CA_DIR` | Absolute path inside the sandbox to a directory with extra CA certificates for the Git server. Requires a Git/libcurl TLS backend that supports `http.sslCAPath`. For OpenSSL, index the PEM certificates with `openssl rehash`. |
+| `CHECKOUT_GIT_MIRROR` | HTTPS base URL, e.g. `https://mirror.example.com/github/`. Git fetches `https://github.com/owner/repo.git` from `https://mirror.example.com/github/owner/repo.git`. The mirror must serve the base branches, PR head refs (`refs/pull/*/head`), and commits the run fetches. Protect private mirrors at the network boundary. Checkout does not forward the GitHub App token to the mirror. |
+| `CHECKOUT_GIT_ALLOW_HTTP_LOOPBACK` | `1` permits HTTP mirrors at localhost or a loopback IP for local fixtures. The sandbox connects directly to a loopback mirror, bypassing its proxy. |
+
+Prefix any of these variables with `DOCKER_`, `SSH_`, `REMOTE_`, `MACOS_SSH_`, or `MACOS_REMOTE_` to override it for that provider. Each unset override inherits the instance value. An empty override clears the inherited option. Provision CA files through the sandbox image or operator-managed read-only mounts outside the checkout.
+
+Checkout ignores the sandbox's system and global Git config, including its proxy, CA and `url.*.insteadOf` settings. Provider-supplied curl proxy variables such as `HTTPS_PROXY`, `https_proxy`, `ALL_PROXY` and `NO_PROXY` still apply as libcurl normally handles them. Git-specific variables such as `GIT_SSL_CAINFO` and `GIT_PROXY_SSL_CAINFO` are cleared. If only the sandbox needs a proxy or private CA, configure it here. A DNS, proxy, or certificate failure in the run names the settings to check.
+
+Gespann's GitHub integration currently targets GitHub.com. GitHub Enterprise Server would require configurable UI API (`https://<host>/api/v3`), App setup and OAuth endpoints, and a canonical Git remote and checkout credential scope for that host. Those endpoints are currently fixed. A checkout mirror still uses GitHub.com for the App, PR metadata, and checks.
+
 ## Sandboxes
 
 Every project gets a sandbox that keeps its checkout, its recipe and its built images between jobs. A job writes the owner's Codex sign-in into it, runs Codex and the recipe, and deletes the sign-in again. When PRs come in while the project's sandboxes are busy, the project gets another one, so its PRs are tested side by side ([Parallel jobs](#parallel-jobs)). `SANDBOX_PROVIDER` picks where sandboxes live and which isolation they provide. Some users can have their own provider ([Several providers](#several-providers)).

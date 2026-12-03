@@ -1,6 +1,7 @@
 //! The orchestrator's settings, from the same environment variables as `gespann serve`
 //! (`src/server/config.ts`), plus the health and sandbox settings.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -70,6 +71,54 @@ impl std::fmt::Debug for CodexApi {
     }
 }
 
+/// Transport settings for GitHub clones and fetches, resolved once from the operator's environment.
+#[derive(Debug, Clone, Default)]
+pub struct CheckoutTransport {
+    pub proxy: Option<String>,
+    pub ca_bundle: Option<String>,
+    pub extra_ca_dir: Option<String>,
+    pub mirror: Option<String>,
+}
+
+impl CheckoutTransport {
+    fn from(env: &impl Fn(&str) -> Option<String>, prefix: &str) -> Result<Self> {
+        let setting = |name| format!("{prefix}CHECKOUT_GIT_{name}");
+        let get = |name| env(&setting(name)).or_else(|| env(&format!("CHECKOUT_GIT_{name}")))
+            .filter(|v| !v.is_empty());
+        let path = |name| -> Result<Option<String>> {
+            let value = get(name);
+            if value.as_ref().is_some_and(|p| !Path::new(p).is_absolute() || p.chars().any(char::is_control)) {
+                bail!("{} must be an absolute path inside the sandbox", setting(name));
+            }
+            Ok(value)
+        };
+        let proxy = get("PROXY").map(|raw| {
+            let url = checkout_url(&raw).filter(|u| matches!(u.scheme(), "http" | "https") && u.path() == "/")
+                .with_context(|| format!("{} must be an HTTP(S) proxy URL without credentials", setting("PROXY")))?;
+            Ok::<_, anyhow::Error>(url.origin().ascii_serialization())
+        }).transpose()?;
+        let loopback = get("ALLOW_HTTP_LOOPBACK").as_deref() == Some("1");
+        let mirror = get("MIRROR").map(|raw| {
+            let url = checkout_url(&raw)
+                .filter(|u| u.scheme() == "https" || (loopback && u.scheme() == "http" && loopback_url(u.as_str())))
+                .filter(|u| !u.as_str().contains('='))
+                .with_context(|| format!("{} must be an HTTPS base URL without credentials, query, fragment or '=' (HTTP loopback requires {}=1)", setting("MIRROR"), setting("ALLOW_HTTP_LOOPBACK")))?;
+            Ok::<_, anyhow::Error>(format!("{}/", url.as_str().trim_end_matches('/')))
+        }).transpose()?;
+        Ok(Self { proxy, ca_bundle: path("CA_BUNDLE")?, extra_ca_dir: path("EXTRA_CA_DIR")?, mirror })
+    }
+}
+
+/// Use the parsed, normalized URL in Git, so validation and transport see the same authority.
+fn checkout_url(raw: &str) -> Option<reqwest::Url> {
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return None;
+    }
+    let url = reqwest::Url::parse(raw).ok()?;
+    (url.host_str().is_some() && url.username().is_empty() && url.password().is_none()
+        && url.query().is_none() && url.fragment().is_none()).then_some(url)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub base_url: String,
@@ -86,6 +135,8 @@ pub struct Config {
     pub ssh: SshConfig,
     pub remote: RemoteConfig,
     pub macos: MacosConfig,
+    pub checkout_git: CheckoutTransport,
+    pub checkout_git_by_provider: HashMap<&'static str, CheckoutTransport>,
     pub max_parallel: Option<u32>,
     pub gespann_ref: String,
     /// Lite normally uses the runner baked into its sandbox image.
@@ -217,6 +268,12 @@ impl Config {
             None => 3001,
         };
         let db_path = env("DATABASE_PATH").unwrap_or_else(|| format!("{data_dir}/gespann.sqlite"));
+        let checkout_git = CheckoutTransport::from(&env, "")?;
+        let checkout_git_by_provider = [
+            ("linux:docker", "DOCKER_"), ("linux:ssh", "SSH_"), ("linux:remote", "REMOTE_"),
+            ("macos:ssh", "MACOS_SSH_"), ("macos:remote", "MACOS_REMOTE_"),
+        ].into_iter().map(|(key, prefix)| Ok((key, CheckoutTransport::from(&env, prefix)?)))
+            .collect::<Result<_>>()?;
         let session_secret = if secret.is_empty() { local_session_secret(Path::new(&db_path))? } else { explicit_secret };
         Ok(Config {
             ui_url,
@@ -230,6 +287,8 @@ impl Config {
             ssh,
             remote,
             macos,
+            checkout_git,
+            checkout_git_by_provider,
             max_parallel,
             gespann_ref: nonempty("GESPANN_REF").unwrap_or_else(|| "main".into()),
             lite_bundled_runner: lite && nonempty("GESPANN_REF").is_none(),
@@ -242,6 +301,10 @@ impl Config {
             ssh_allow_forks: matches!(get("SSH_ALLOW_FORKS").trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
             xai_token_url: get("XAI_TOKEN_URL").trim().to_string(),
         })
+    }
+
+    pub(crate) fn checkout_transport(&self, provider_key: &str) -> &CheckoutTransport {
+        self.checkout_git_by_provider.get(provider_key).unwrap_or(&self.checkout_git)
     }
 
     pub fn docker_isolated(&self) -> bool {
@@ -422,6 +485,50 @@ mod tests {
             assert!(cfg(&[endpoint, ("SESSION_SECRET", "short")]).is_err());
             assert!(cfg(&[endpoint, ("SESSION_SECRET", &"x".repeat(40))]).is_ok());
         }
+    }
+
+    #[test]
+    fn checkout_transport_defaults_and_provider_overrides() {
+        let c = cfg(&[
+            ("CHECKOUT_GIT_PROXY", "http://proxy.example.test:8080"),
+            ("CHECKOUT_GIT_CA_BUNDLE", "/etc/certs/company.pem"),
+            ("CHECKOUT_GIT_MIRROR", "https://mirror.example.test/github"),
+            ("SSH_CHECKOUT_GIT_PROXY", ""),
+            ("SSH_CHECKOUT_GIT_EXTRA_CA_DIR", "/etc/certs/extra"),
+            ("MACOS_SSH_CHECKOUT_GIT_PROXY", "https://mac-proxy.example.test"),
+        ]).unwrap();
+        let docker = c.checkout_transport("linux:docker");
+        let ssh = c.checkout_transport("linux:ssh");
+        let mac = c.checkout_transport("macos:ssh");
+        assert_eq!(docker.proxy.as_deref(), Some("http://proxy.example.test:8080"));
+        assert_eq!(ssh.proxy, None);
+        assert_eq!(ssh.mirror.as_deref(), Some("https://mirror.example.test/github/"));
+        assert_eq!(ssh.extra_ca_dir.as_deref(), Some("/etc/certs/extra"));
+        assert_eq!(mac.proxy.as_deref(), Some("https://mac-proxy.example.test"));
+        assert_eq!(mac.ca_bundle, docker.ca_bundle);
+        assert_eq!(mac.extra_ca_dir, None);
+    }
+
+    #[test]
+    fn checkout_mirrors_require_https_or_explicit_loopback_http() {
+        for bad in [
+            "file:///tmp/mirror", "ssh://mirror.example.test/git", "ext::mirror",
+            "http://mirror.example.test/git", "http://127.0.0.1.example.test",
+            "https://user:secret@mirror.example.test", "https://mirror.example.test/?q=1",
+            "https://mirror.example.test/#fragment", "https://mirror.example.test/a=b",
+            "https://",
+        ] {
+            let e = cfg(&[("REMOTE_CHECKOUT_GIT_MIRROR", bad), ("CHECKOUT_GIT_ALLOW_HTTP_LOOPBACK", "1")]).unwrap_err();
+            assert!(e.to_string().contains("REMOTE_CHECKOUT_GIT_MIRROR"));
+            assert!(!e.to_string().contains(bad));
+        }
+        for url in ["http://127.0.0.1:8080/git", "http://localhost/git", "http://[::1]/git"] {
+            assert!(cfg(&[("CHECKOUT_GIT_MIRROR", url)]).is_err());
+            assert!(cfg(&[("CHECKOUT_GIT_MIRROR", url), ("CHECKOUT_GIT_ALLOW_HTTP_LOOPBACK", "1")]).is_ok());
+        }
+        assert!(cfg(&[("CHECKOUT_GIT_PROXY", "https://user:secret@proxy.example.test")]).is_err());
+        assert!(cfg(&[("CHECKOUT_GIT_CA_BUNDLE", "./checkout/certs.pem")]).is_err());
+        assert!(cfg(&[("CHECKOUT_GIT_EXTRA_CA_DIR", "./checkout/certs")]).is_err());
     }
 
     #[test]

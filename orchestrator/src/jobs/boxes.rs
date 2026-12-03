@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::{cut, never, tail, Cx};
 use crate::codex::{Agent, Provider};
-use crate::config::{CodexApi, CODEX_KEY_VAR};
+use crate::config::{CheckoutTransport, CodexApi, CODEX_KEY_VAR};
 use crate::db::{AgentRow, Db, Project, Slot};
 use crate::journal::Long;
 use crate::sandbox::scripts::{install_script, q};
@@ -307,18 +307,42 @@ pub(crate) fn last_json<T: DeserializeOwned>(text: &str) -> Option<T> {
     text.trim().split('\n').rev().filter(|l| l.starts_with('{')).find_map(|l| serde_json::from_str(l).ok())
 }
 
+const GITHUB_ORIGIN: &str = "https://github.com/";
+
 /// Use a clean Git configuration for network operations on a reused checkout. Keep the
 /// filesystem settings detected by clone and the standard origin used by the rest of the job.
-fn github_git_script(b: &Sbx, url: &str, command: &str, token: &str) -> String {
+fn github_git_script(b: &Sbx, url: &str, command: &str, token: &str, transport: &CheckoutTransport) -> String {
     let dot_git = format!("{}/.git", b.repo);
     let legacy_token = format!("{}/.git-token", b.gespann);
+    let mut options = String::new();
+    for (key, value) in [
+        ("http.proxy", transport.proxy.as_deref()),
+        ("http.sslCAInfo", transport.ca_bundle.as_deref()),
+        ("http.proxySSLCAInfo", transport.ca_bundle.as_deref()),
+        ("http.sslCAPath", transport.extra_ca_dir.as_deref()),
+    ] {
+        if let Some(value) = value {
+            options.push_str(&format!(" -c {}", q(&format!("{key}={value}"))));
+        }
+    }
+    let mut protocol_env = "";
+    let token = if let Some(mirror) = &transport.mirror {
+        options.push_str(&format!(" -c {}", q(&format!("url.{mirror}.insteadOf={GITHUB_ORIGIN}"))));
+        if mirror.starts_with("http://") {
+            protocol_env = "GIT_ALLOW_PROTOCOL=https:http NO_PROXY='*' no_proxy='*' ";
+        }
+        // A mirror serves the refs, but never sees an installation token, even on the canonical host.
+        ""
+    } else {
+        token
+    };
     format!(
         r#"set +x
 set -e
 for name in $(env | LC_ALL=C sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do
     unset "$name"
 done
-unset GESPANN_GIT_TOKEN
+unset GESPANN_GIT_TOKEN SSH_ASKPASS
 # Older Git also looks under HOME and XDG_CONFIG_HOME for global configuration.
 export HOME=/dev/null XDG_CONFIG_HOME=/dev/null
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
@@ -327,6 +351,7 @@ repo={repo}
 dot_git={dot_git}
 test ! -L "$repo" && test ! -L "$dot_git" || exit 1
 if [ -d "$dot_git" ]; then
+    test ! -e "$dot_git/commondir" && test ! -L "$dot_git/commondir" || exit 1
     cfg="$dot_git/config"
     test ! -d "$cfg"
     clean=$(mktemp "$dot_git/config.gespann.XXXXXX")
@@ -340,9 +365,9 @@ if [ -d "$dot_git" ]; then
     mv -f -- "$clean" "$cfg"
 fi
 # Pass the password through the environment to a helper scoped to GitHub HTTPS.
-GESPANN_GIT_TOKEN={token} git -c core.hooksPath=/dev/null -c credential.helper= \
-    -c 'credential.https://github.com.helper=!f() {{ if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$GESPANN_GIT_TOKEN"; fi; }}; f' \
-    -c http.followRedirects=false {command} 2>&1"#,
+{protocol_env}LC_ALL=C GESPANN_GIT_TOKEN={token} git -c core.hooksPath=/dev/null -c credential.helper= \
+    -c 'credential.https://github.com.helper=!f() {{ if [ "$1" = get ] && [ -n "$GESPANN_GIT_TOKEN" ]; then printf "username=x-access-token\npassword=%s\n" "$GESPANN_GIT_TOKEN"; fi; }}; f' \
+    -c http.followRedirects=false{options} {command} 2>&1"#,
         legacy_token = q(&legacy_token),
         repo = q(&b.repo),
         dot_git = q(&dot_git),
@@ -354,10 +379,12 @@ GESPANN_GIT_TOKEN={token} git -c core.hooksPath=/dev/null -c credential.helper= 
 /// Use a fresh checkout token for this command, then attempt revocation before returning, even on
 /// a transport error or failed fetch. The credential goes to Git in its environment.
 pub(crate) async fn git(cx: &Cx<'_>, b: &Sbx, p: &Project, command: &str, timeout: u64) -> Result<()> {
+    let provider = cx.ctx.pool.provider_of(cx.sb()).context("sandbox provider is not configured on this orchestrator")?;
+    let transport = cx.ctx.cfg.checkout_transport(&provider.key());
     let token = cx.ctx.ui.git_token(p.id).await?;
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
     let url = github_url(p);
-    let script = github_git_script(b, &url, command, &token);
+    let script = github_git_script(b, &url, command, &token, transport);
     let result = cx.sb().exec(&b.id, &script, timeout).await;
     if !cx.ctx.ui.revoke_git_token(&token).await {
         cx.log("Warning: GitHub checkout token revocation failed. The read-only token expires within one hour.");
@@ -366,13 +393,34 @@ pub(crate) async fn git(cx: &Cx<'_>, b: &Sbx, p: &Project, command: &str, timeou
     let r = result.map_err(|_| anyhow!("The sandbox did not finish the GitHub checkout command. Try the run again."))?;
     if r.exit_code != Some(0) {
         let output = format!("{}{}", r.stdout, r.stderr).replace(&basic, "[redacted]").replace(&token, "[redacted]");
-        bail!("GitHub checkout failed: {}", tail(&output, 1500));
+        bail!("GitHub checkout failed: {}{}", checkout_transport_hint(&output, transport), tail(&output, 1500));
     }
     Ok(())
 }
 
+fn checkout_transport_hint(output: &str, transport: &CheckoutTransport) -> &'static str {
+    let output = output.to_ascii_lowercase();
+    if output.contains("resolve proxy") {
+        "The sandbox could not resolve the proxy. Check CHECKOUT_GIT_PROXY and the sandbox's DNS. "
+    } else if ["ssl certificate", "tls certificate", "certificate verify", "certificate verification",
+        "server certificate", "certificate signer", "error setting certificate",
+        "self-signed certificate", "unable to get local issuer certificate"]
+        .iter().any(|message| output.contains(message)) {
+        "The sandbox could not verify a TLS certificate. Check CHECKOUT_GIT_CA_BUNDLE or CHECKOUT_GIT_EXTRA_CA_DIR. "
+    } else if output.contains("could not resolve host") || output.contains("resolving timed out") {
+        "The sandbox could not resolve the Git host. Check its DNS or set CHECKOUT_GIT_MIRROR or CHECKOUT_GIT_PROXY. "
+    } else if ["connect tunnel", "proxy connect", "proxy authentication", "returned error: 407"]
+        .iter().any(|message| output.contains(message))
+        || (transport.proxy.is_some() && output.contains("failed to connect"))
+    {
+        "The sandbox could not fetch through the proxy. Check CHECKOUT_GIT_PROXY and proxy access from the sandbox. "
+    } else {
+        ""
+    }
+}
+
 fn github_url(p: &Project) -> String {
-    format!("https://github.com/{}.git", p.repo)
+    format!("{GITHUB_ORIGIN}{}.git", p.repo)
 }
 
 pub(crate) async fn ensure_repo(cx: &Cx<'_>, b: &Sbx, p: &Project) -> Result<()> {
@@ -939,7 +987,7 @@ mod tests {
         std::fs::create_dir(&remote).unwrap();
         sh(&remote, "git init --quiet -b main && git commit --quiet --allow-empty -m first");
         let fetch_script = |command: &str| {
-            github_git_script(&b, "https://github.com/example/repository.git", command, "fixture-token")
+            github_git_script(&b, "https://github.com/example/repository.git", command, "fixture-token", &CheckoutTransport::default())
                 .replace("GIT_ALLOW_PROTOCOL=https", "GIT_ALLOW_PROTOCOL=file")
         };
         let remote = q(remote.to_str().unwrap());
@@ -971,10 +1019,121 @@ mod tests {
             "https://github.com/example/repository.git",
             "credential fill",
             "fixture-token",
+            &CheckoutTransport::default(),
         );
         let credential = sh(root, &format!("exec <<'EOF'\nprotocol=https\nhost=github.com\n\nEOF\n{script}"));
         assert!(credential.contains("username=x-access-token"));
         assert!(credential.contains("password=fixture-token"));
+    }
+
+    #[test]
+    fn checkout_fetch_config_is_command_only_and_ignores_sandbox_git_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut b = test_sbx();
+        b.repo = root.join("repo").to_string_lossy().into_owned();
+        b.gespann = root.to_string_lossy().into_owned();
+        let repo = q(&b.repo);
+        let global = q(root.join(".gitconfig").to_str().unwrap());
+        let system = q(root.join("system.gitconfig").to_str().unwrap());
+        let url = "https://github.com/example/repository.git";
+        sh(root, &format!(
+            "git init --quiet {repo} && git config --file {global} url.https://wrong.example.test/github/.insteadOf {url} &&
+             git config --file {global} http.sslVerify false &&
+             git config --file {system} core.askPass /planted/askpass &&
+             git -C {repo} config http.proxy http://planted.example.test &&
+             git -C {repo} config http.sslVerify false"
+        ));
+        let c = crate::config::Config::from(|k| match k {
+            "DATA_DIR" => Some(root.to_string_lossy().into_owned()),
+            "CHECKOUT_GIT_PROXY" => Some("http://proxy.example.test:8080".into()),
+            "CHECKOUT_GIT_CA_BUNDLE" => Some("/etc/company's CA/bundle.pem".into()),
+            "CHECKOUT_GIT_EXTRA_CA_DIR" => Some("/etc/company CA/extra".into()),
+            "CHECKOUT_GIT_MIRROR" => Some("https://mirror.example.test/github".into()),
+            _ => None,
+        }).unwrap();
+        let transport = c.checkout_transport("linux:ssh");
+        let prefix = format!(
+            "export HOME={} XDG_CONFIG_HOME={} GIT_CONFIG_GLOBAL={global} GIT_CONFIG_SYSTEM={system} GIT_SSL_CAINFO=/planted.pem GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.sslVerify GIT_CONFIG_VALUE_0=false",
+            q(root.to_str().unwrap()), q(root.to_str().unwrap())
+        );
+        // Read what Git sees with exactly the options passed to clone and fetch.
+        let config = github_git_script(&b, url, &format!("-C {repo} config --list"), "fixture-token", transport);
+        let output = run_shell("sh", root, &format!("{prefix}\n{config}"));
+        for value in [
+            "http.proxy=http://proxy.example.test:8080",
+            "http.sslcainfo=/etc/company's CA/bundle.pem",
+            "http.proxysslcainfo=/etc/company's CA/bundle.pem",
+            "http.sslcapath=/etc/company CA/extra",
+            "url.https://mirror.example.test/github/.insteadof=https://github.com/",
+        ] {
+            assert!(output.contains(value), "{output}");
+        }
+        assert!(!output.contains("wrong.example.test") && !output.contains("planted") && !output.contains("sslverify"));
+        assert!(!config.contains("fixture-token"));
+
+        let fetch_url = github_git_script(&b, url, &format!("-C {repo} ls-remote --get-url origin"), "fixture-token", transport);
+        assert_eq!(run_shell("sh", root, &format!("{prefix}\n{fetch_url}")), "https://mirror.example.test/github/example/repository.git");
+        let persisted = sh(root, &format!("git -C {repo} config --local --list"));
+        assert!(persisted.contains(&format!("remote.origin.url={url}")));
+        assert!(!persisted.contains("http.") && !persisted.contains("insteadof"));
+    }
+
+    #[tokio::test]
+    async fn checkout_fetch_reaches_the_loopback_mirror_without_credentials() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut b = test_sbx();
+        b.repo = root.join("repo").to_string_lossy().into_owned();
+        b.gespann = root.to_string_lossy().into_owned();
+        let repo = q(&b.repo);
+        sh(root, &format!("git init --quiet {repo}"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = CheckoutTransport {
+            mirror: Some(format!("http://{}/github/", listener.local_addr().unwrap())),
+            ..Default::default()
+        };
+        let script = github_git_script(
+            &b, "https://github.com/example/repository.git",
+            &format!("-C {repo} fetch --quiet -- origin main"), "fixture-token", &transport,
+        );
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", &script])
+            .current_dir(root)
+            .env("http_proxy", "http://127.0.0.1:1")
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            while stream.read_line(&mut request).await.unwrap() > 2 {}
+            assert!(request.starts_with("GET /github/example/repository.git/info/refs?service=git-upload-pack "), "{request}");
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Mirror\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            let result = child.wait_with_output().await.unwrap();
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stdout).contains("terminal prompts disabled"));
+        }).await.expect("the checkout should reach the local mirror");
+    }
+
+    #[test]
+    fn checkout_transport_errors_name_the_setting() {
+        let transport = CheckoutTransport { proxy: Some("http://proxy.example.test".into()), ..Default::default() };
+        for (error, setting) in [
+            ("fatal: Could not resolve host: github.com", "CHECKOUT_GIT_MIRROR"),
+            ("fatal: Could not resolve proxy: proxy.example.test", "CHECKOUT_GIT_PROXY"),
+            ("fatal: CONNECT tunnel failed, response 407", "CHECKOUT_GIT_PROXY"),
+            ("fatal: Failed to connect to proxy.example.test port 8080", "CHECKOUT_GIT_PROXY"),
+            ("fatal: SSL certificate problem: unable to get local issuer certificate", "CHECKOUT_GIT_CA_BUNDLE"),
+        ] {
+            assert!(checkout_transport_hint(error, &transport).contains(setting));
+        }
+        assert!(checkout_transport_hint("fatal: remote ref not found", &transport).is_empty());
     }
 
     /// The lite flow with real git: the UI's `git bundle create --branches` on the host's repository, the
