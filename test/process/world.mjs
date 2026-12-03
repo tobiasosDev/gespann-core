@@ -31,13 +31,15 @@ export function dataDirectory() {
   return { dir, path: join(dir, "gespann.sqlite"), remove: () => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) };
 }
 
-export function startServer(t, dir, { port = 0, githubUrl } = {}) {
-  return start(t, process.execPath, ["--import", fileURLToPath(new URL("test/process/github-fetch.mjs", root)), "src/bin.ts", "serve"], {
+export function startServer(t, dir, { port = 0, githubUrl, preload } = {}) {
+  const imports = ["test/process/github-fetch.mjs", ...(preload ? [preload] : [])];
+  const args = imports.flatMap((file) => ["--import", fileURLToPath(new URL(file, root))]);
+  return start(t, process.execPath, [...args, "src/bin.ts", "serve"], {
     DATA_DIR: dir, BASE_URL: baseUrl, PORT: String(port),
     GITHUB_APP_ID: "1", GITHUB_APP_SLUG: "fixture", GITHUB_APP_PRIVATE_KEY: privateKey,
     GITHUB_WEBHOOK_SECRET: webhookSecret, TEST_GITHUB_URL: githubUrl ?? "",
     GITHUB_CLIENT_ID: "fixture-client", GITHUB_CLIENT_SECRET: "fixture-client-secret",
-  });
+  }, { pause: !!preload });
 }
 
 export function startWorker(t, dir, { origin = "", sandboxUrl = "" } = {}) {
