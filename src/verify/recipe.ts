@@ -17,7 +17,7 @@ import { PRESETS, type ProxySpec } from "./proxy.ts";
 export interface Recipe {
   version: 1;
   trigger: Trigger;
-  /** Minutes for the whole run, setup to verdict. */
+  /** Minutes for setup. The orchestrator also uses it as the base tester budget. */
   timeout: number;
   /** Building blocks from gespann's catalog (src/verify/kits.ts): started first, before `setup`, removed at the end. */
   uses: KitUse[];
@@ -330,6 +330,9 @@ function kitUses(v: unknown, problems: string[]): KitUse[] {
   });
   return out;
 }
+
+/** Basename for the log and exit marker of a named background step. */
+export const stepFileName = (name: string): string => name.replace(/[^A-Za-z0-9._-]+/g, "-");
 
 export function parseRecipe(text: string): Recipe {
   const problems: string[] = [];

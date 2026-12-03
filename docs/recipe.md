@@ -21,7 +21,7 @@ git diff --name-only origin/dev... | gespann recipe trigger --base dev --labels 
 
 ```yaml
 version: 1
-timeout: 25             # minutes, setup to verdict
+timeout: 25             # shared time for prepare commands, in minutes
 
 trigger:
   branches: [main]      # PR base branches; leave out for any
@@ -103,6 +103,12 @@ Then a run executes the recipe in this order. Steps marked *always* run even whe
    Images in the PR text and in those issues' descriptions (PNG, JPEG, GIF or WebP, at most 8 per run, 5 MB each) are saved to `$GESPANN_WORK/references/` and listed in `references.json`. GitHub's come from its rendered text, so uploads to a private repository are readable; a Linear upload in a Linear issue is read with the Linear key and a Jira attachment of a Jira issue with the Jira credentials (never an image from the PR text or after a redirect to another host); any other image only anonymously, over https from a public address. On a public repository, images of Linear and Jira issues reach the tester as temporary inputs. They stay out of the published proof and are deleted when the job ends. The tester decides for each image whether it shows the intended result and judges it in `references` (`target`, `why`, and for a target `result`: met, missed or blocked, with the screenshot it compared in `proof`); a missed target fails the run like a missed goal. *Target images* on the project page (on by default) turns this off: then no image is read and the tester gets none.
 9. *always:* `env.down`, the services stop, the building blocks' containers are removed, `cleanup` in order. Setup saves a generated recipe only after `finish` confirms teardown for that run. If a clean teardown cannot be confirmed, the run skips repair and counts any failed check attributed to the base branch against the PR.
 
+Each foreground prepare command gets the time remaining on the shared `timeout` clock, with a minimum of one second. Service and building-block readiness, recording proxies and mirror startup each have their own limits and can finish after that clock expires. When a command times out, gespann stops its process group. Services that are meant to stay up should run in the foreground under `services`, or be stopped by `env.down` if started separately.
+
+The runner gives `env.down` and each `cleanup` command up to ten minutes each. Each building-block removal gets up to one minute. The next command still runs after a timeout. Process groups get a short, bounded wait to stop. If gespann cannot read the run state, finish still removes building-block containers and runs `cleanup`. It also runs `env.down` if it finds evidence that `env.up` ran. Finish reports cleanup as unknown when it cannot confirm the process groups stopped.
+
+Each alongside check has its own exit status file, even if two names produce the same log filename. Reusing a run directory tears down the previous copy and clears its work and output files before starting the next one.
+
 ## When the copy lacks something
 
 A check the copy cannot show is blocked, with what the copy lacks in its `fix`. gespann's repair then adds it and tests the PR a second time. The retest requires restoring and verifying the same merged commit. If that fails, the first result stands and the run log gives the reason. The second test runs only the checks, issue goals and target images the copy blocked; every check the first test passed or failed stands with its proof (copied as `first-<file>`), so a failure found before the fix is never tested away. A blocked check the second test leaves out stays blocked: a second test that skips never passes it. Checks match by their whole text (a leading screen size included, so a desktop pass never answers a check blocked on the phone), flag and state; a blocked target image takes only a comparison that treats it as a target. `gespann verify finish` adds the first test's settled result (`$GESPANN_WORK/settled.json`) to the second's verdict before it judges it; the orchestrator merges both tests again from the first test's kept result, and that merge is the run's result and its published `verdict.json`. The tester names the kind of gap in `gap`:
@@ -150,7 +156,7 @@ Every command runs with `sh -c` in the repo root. These variables are set:
 | `trigger.ignore` | | changed files matching these never start a run |
 | `trigger.branches` | | PR base branches; empty means any. *Target branches* on the project's setup page takes its place once set. |
 | `trigger.label` | | a PR with this label always runs (still only into `branches`) |
-| `timeout` | | minutes, default 25 |
+| `timeout` | | shared clock in minutes for prepare commands, default 25. Each command gets at least one second. Also the base allowance for the tester. |
 | `uses[]` | | building blocks from gespann's catalog: `postgres`, `redis`, `mail`, `oauth`, each a name or a name with its options (`- postgres: { version: 15 }`). See [kits.md](kits.md). |
 | `setup[]` | | `{name, run}` |
 | `services[]` | | `{name, run, ready?, readyTimeout?}`: background processes for the whole run. `ready` is polled every second until it exits 0 (default 60 s). |
