@@ -263,7 +263,7 @@ export interface AccessEntry {
   listed: boolean;
   key: { hint: string; updated: string } | null;
   /** Behind gespann's recording proxy: recorded answers first; with a key, a call without one may reach the real service. */
-  proxy?: { live: "miss" | "never"; budget: number };
+  proxy?: { live: "miss" | "never"; budget: number; upstream?: string };
 }
 
 /** One building block of gespann's catalog (docs/kits.md). */
@@ -343,6 +343,8 @@ export interface ProjectDetail extends ProjectRow {
   proof: boolean;
   /** Outside services the copy fakes, and the keys stored for them. */
   access: AccessEntry[];
+  /** The saved recipe's access list is not the approved one yet; the owner approves it with this token. */
+  access_pending: { token: string } | null;
   /** Building blocks: the catalog, the team's choices and what the recipe uses. */
   kits: Kits;
   /** The newest 50 runs; older ones come from `/projects/:id/runs` (RunsPage). */

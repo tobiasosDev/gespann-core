@@ -103,6 +103,11 @@ impl std::fmt::Display for MissingTarget {
 
 impl std::error::Error for MissingTarget {}
 
+/// The key file format this worker writes and the server's access policy it needs (`ACCESS_FORMAT` in
+/// src/verify/access.ts). Sent with every call: a newer server stops a run of an older worker before keys.
+pub const ACCESS_FORMAT: &str = "2";
+const ACCESS_FORMAT_HEADER: &str = "x-gespann-access-format";
+
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// One request; the UI answers within this or the attempt counts as a connection error.
@@ -123,7 +128,7 @@ impl Ui {
     async fn attempt(&self, post: bool, path: &str, body: &Value) -> std::result::Result<Value, Failure> {
         let url = format!("{}{path}", self.base);
         let req = if post { self.http.post(&url).json(body) } else { self.http.get(&url) };
-        let res = req.bearer_auth(&self.token).send().await.map_err(|e| Failure::Retry(anyhow!("{} {path}: {e}", if post { "POST" } else { "GET" })))?;
+        let res = req.bearer_auth(&self.token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT).send().await.map_err(|e| Failure::Retry(anyhow!("{} {path}: {e}", if post { "POST" } else { "GET" })))?;
         let status = res.status();
         let text = res.text().await.map_err(|e| Failure::Retry(anyhow!("{path}: reading the answer: {e}")))?;
         if status.is_success() {
@@ -272,8 +277,15 @@ impl Ui {
             _ => bail!("{path} answered no file: {v}"),
         }
     }
+    /// The run's approved key policy. A server from before the policy has no such route: the run stops
+    /// rather than handing out keys the PR's recipe asks for.
     pub async fn access_policy(&self, run_id: i64) -> Result<Value> {
-        self.call(false, &format!("/internal/runs/{run_id}/access-policy"), Value::Null, Some(2)).await
+        match self.call(false, &format!("/internal/runs/{run_id}/access-policy"), Value::Null, Some(2)).await {
+            Err(e) if e.downcast_ref::<MissingTarget>().is_none() && e.to_string().contains("answered 404") => bail!(
+                "gespann versions do not match: the server is older than this worker and serves no approved access policy, so the run stopped before any project key was handed out. Update the server to the worker's release, then rerun."
+            ),
+            r => r,
+        }
     }
 
     pub async fn context(&self, run_id: i64) -> Result<Context> {

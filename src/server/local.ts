@@ -210,23 +210,28 @@ export async function writeBundle(dataDir: string, root: string, p: Project): Pr
   return file;
 }
 
-/** Read committed objects on the trusted host, independently of the sandbox's checkout. */
-export async function localPolicySource(root: string, source: string, ref: string | undefined, baseBranch: string, base: string, head: string) {
+/**
+ * Read committed objects on the trusted host, independently of the sandbox's checkout. `recipe()` reads the
+ * local default branch (the branch `origin/HEAD` names, otherwise `main` or `master`), `recipe(sha)` one commit.
+ */
+export async function localPolicySource(root: string, source: string, base: string, head: string) {
   const dir = realpathSync(source);
   if (!under(realpathSync(root), dir)) throw new LiteError("Repository outside the lite root");
   worktreeMountError(realpathSync(root), dir);
   const remote = await gitOr(dir, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
   const branch = remote?.replace(/^refs\/remotes\/origin\//, "") ?? await defaultBase(dir);
-  const commit = ref ?? await branchSha(dir, branch);
+  const tip = await branchSha(dir, branch);
   return {
-    async recipe() {
+    async recipe(ref?: string) {
+      const commit = ref ?? tip;
       if (!commit) return null;
       const path = ".gespann/verify.yml";
       if (!await git(dir, ["ls-tree", commit, "--", path])) return null;
       return git(dir, ["cat-file", "blob", `${commit}:${path}`]);
     },
+    // `base` is the target branch's commit the worker merged the PR onto, never a value the PR chooses. The
+    // diff of two fixed commits stays the same when the target branch moves on during the run.
     async changed() {
-      if (await branchSha(dir, baseBranch) !== base) throw new LiteError("Target branch changed");
       return (await git(dir, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", `${base}...${head}`, "--"])).split("\0").filter(Boolean);
     },
   };

@@ -185,7 +185,7 @@ create table if not exists projects (
   repo text not null unique, repo_id integer not null, default_branch text not null,
   criteria text not null default '', model text, sandbox_id text,
   codex text not null default 'none', codex_login text,
-  setup text not null default 'none', setup_error text, recipe text, notes text,
+  setup text not null default 'none', setup_error text, recipe text, access_recipe text, notes text,
   active integer not null default 0, created text not null,
   suggestion text, bundle integer not null default 0, viewports text not null default '', gate integer not null default 0,
   platform text not null default 'linux', target_images integer not null default 1,

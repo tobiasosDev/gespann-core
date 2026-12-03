@@ -88,7 +88,10 @@ test("a PR that changes the service's code runs against the real service; the ke
   const c = repo("orchestrator/src/sandbox/macos.rs");
   const r = parseRecipe(recipe(ACCESS));
   const file = keysFile(c);
-  assert.ok((await prepare(c, r, [], file)).ok);
+  const prepared = await prepare(c, r, [], file);
+  assert.ok(prepared.ok);
+  // A plain key map comes from a worker older than the approved policy: the run says so instead of staying silent.
+  assert.match(prepared.accessNotice ?? "", /older than this runner and sent no approved access policy/);
   assert.equal(existsSync(file), false, "prepare deletes the keys at once");
   assert.equal(readFileSync(join(c.work, "seen"), "utf8"), `up saw ${KEY}\n`);
   const access = JSON.parse(readFileSync(join(c.work, "access.json"), "utf8"));
@@ -270,7 +273,7 @@ test("API: the owner stores a key sealed, the project shows only its end, and re
   assert.deepEqual((await detail()).access, []);
   // A service behind the recording proxy: the page says when its key reaches the real service.
   db.updateProject(p, { recipe: recipe(`${ACCESS}    proxy: { preset: anthropic, budget: 7 }\n`) });
-  assert.deepEqual(((await detail()).access[0] as { proxy: unknown }).proxy, { live: "miss", budget: 7 });
+  assert.deepEqual(((await detail()).access[0] as { proxy: unknown }).proxy, { live: "miss", budget: 7, upstream: "https://api.anthropic.com" });
 });
 
 test("a managed run uses the approved service list even when the recipe proposes a new service", async () => {
@@ -292,7 +295,7 @@ test("lite reads the local default branch policy even when the first run targets
   git(c.root, "add", ".gespann");
   git(c.root, "commit", "-qm", "proposed policy");
   const sha = git(c.root, "rev-parse", "HEAD");
-  const source = () => localPolicySource(c.root, c.root, undefined, "release", c.base, sha);
+  const source = () => localPolicySource(c.root, c.root, c.base, sha);
   assert.equal(await (await source()).recipe(), null);
   assert.deepEqual(await (await source()).changed(), [".gespann/verify.yml", "lib/file.ts"]);
   git(c.root, "switch", "-q", "main");

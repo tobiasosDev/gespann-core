@@ -1,4 +1,5 @@
 import { projectAccessPolicy } from "./access-policy.ts";
+import { ACCESS_FORMAT, ACCESS_FORMAT_HEADER } from "../verify/access.ts";
 import { checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { readPrState } from "./pulls.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -346,6 +347,11 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
   app.get("/internal/runs/:id/context", async (c) => {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
+    // A worker from before the approved key policy reads keys itself and lets the PR's recipe decide.
+    // Every run asks for its context first: such a worker stops here, before any key reaches the sandbox.
+    if (!(Number(c.req.header(ACCESS_FORMAT_HEADER)) >= ACCESS_FORMAT) && !found.run.fork && db.accessKeys(found.p.id).length) {
+      return c.json({ error: WORKER_TOO_OLD }, 409);
+    }
     // The calling agent's summary stands in for the PR text; a local branch links no issues.
     if (found.p.source) return c.json({ prText: liteContext(found.run), issues: [], issuesMd: "", references: [], unread: null });
     try {
@@ -390,3 +396,6 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }
   });
 }
+
+/** What a run says when the worker is older than the server and the project has stored keys. */
+export const WORKER_TOO_OLD = "gespann versions do not match: this worker is older than the server and cannot apply the approved access policy, so the run stopped before any project key was handed out. Update the worker (orchestrator) to the server's release, then rerun.";

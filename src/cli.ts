@@ -16,6 +16,7 @@ import { PROMPT_KINDS, type PromptKind, promptFor } from "./verify/prompt.ts";
 import { loadRecipe, RECIPE_PATH, recipeLine } from "./verify/recipe.ts";
 import { startMirror } from "./verify/mirror.ts";
 import { PRESETS, type ProxyConfig, startProxy } from "./verify/proxy.ts";
+import { ACCESS_FORMAT } from "./verify/access.ts";
 import { contextOf, finish, prepare, type RunContext, screenshot, switchFlag } from "./verify/run.ts";
 import { VIEWPORTS, viewportsOf } from "./verify/viewports.ts";
 
@@ -263,6 +264,7 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   verify flag <key> on|off --work dir    switch one feature flag on the running copy (for the tester)
   verify prompt <tester|base|setup|repair|suggest|release> --input f.json
                                          print an agent prompt (used by the orchestrator)
+  verify access-format                   print the key file format this runner reads (for the worker)
   verify proxy --config f --url-file f   one outside service's recording proxy for a run, key on stdin
                                          (started by verify prepare)
   proxy <anthropic|openai|openrouter|mistral> --recordings dir [--key-env NAME] [--budget n] [--port n] [--ignore paths] [--url-file f]
@@ -322,6 +324,8 @@ export async function main(argv: string[]): Promise<void> {
   if (cmd === "proxy") return cmdProxy(args, false);
   if (cmd === "verify" && args._[1] === "proxy") return cmdProxy(args, true);
   if (cmd === "verify" && (args._[1] === "recipe" || args._[1] === "prompt")) return cmdVerifyTool(args);
+  // The worker asks before it writes a key file: an older runner has no such command and the run stops.
+  if (cmd === "verify" && args._[1] === "access-format") return say(String(ACCESS_FORMAT));
   if (cmd === "agent") {
     const agent = need(args._[1], `agent (${TESTER_AGENTS.join(", ")})`);
     if (!isTesterAgent(agent)) throw new Error(`unknown agent "${agent}" (${TESTER_AGENTS.join(", ")})`);

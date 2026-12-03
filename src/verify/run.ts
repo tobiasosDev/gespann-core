@@ -105,9 +105,10 @@ export function takeKeys(file: string | undefined, names: string[], environ: Nod
   return readRunKeys(file, names, environ).keys;
 }
 
-function readRunKeys(file: string | undefined, names: string[], environ = process.env): { keys: Record<string, string>; policy?: AccessPolicy } {
+function readRunKeys(file: string | undefined, names: string[], environ = process.env): { keys: Record<string, string>; policy?: AccessPolicy; legacy?: boolean } {
   let values: Record<string, unknown> = environ;
   let policy: AccessPolicy | undefined;
+  let legacy = false;
   if (file !== undefined) {
     try {
       const raw = JSON.parse(readFileSync(file, "utf8"));
@@ -117,6 +118,8 @@ function readRunKeys(file: string | undefined, names: string[], environ = proces
         values = raw.keys;
       } else {
         values = raw ?? {};
+        // A plain key map comes from a worker older than the approved policy (a fork's `{}` holds nothing).
+        legacy = !!raw && typeof raw === "object" && Object.keys(raw).length > 0;
       }
     } catch {
       values = {};
@@ -129,7 +132,7 @@ function readRunKeys(file: string | undefined, names: string[], environ = proces
     const v = values?.[n];
     if (typeof v === "string" && v) keys[n] = v;
   }
-  return { keys, policy };
+  return { keys, policy, ...(legacy ? { legacy } : {}) };
 }
 
 /** Files the PR changes (`base...head`); null when git cannot tell. */
@@ -742,7 +745,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   mkdirSync(ctx.work, { recursive: true });
   mkdirSync(ctx.out, { recursive: true });
   const names = r.access.map((a) => a.name);
-  const { keys: stored, policy } = readRunKeys(keysFile, names);
+  const { keys: stored, policy, legacy } = readRunKeys(keysFile, names);
   const proposed = r.access;
   if (policy) r = { ...r, access: policy.access };
   const keys = fork ? {} : stored;
@@ -768,7 +771,8 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   // `gespann verify flag` runs recipe commands for this run later, from the work dir alone.
   writeJson(join(ctx.work, "context.json"), ctx);
   const accessNotice = policy?.notice ?? (policy && !isDeepStrictEqual(proposed, policy.access)
-    ? `The recipe's access change is inactive. This run uses the approved policy. ${policy.instruction}` : undefined);
+    ? `The access list in this run's recipe is not the approved one and does not apply. ${policy.instruction}`
+    : legacy ? "The worker that started this run is older than this runner and sent no approved access policy, so this run's own recipe decides which stored keys it uses. Update the worker and the server to the runner's release." : undefined);
   if (policy) writeJson(join(ctx.work, "approved-access.json"), policy.access);
   if (accessNotice) log(ctx, accessNotice);
   const plain = policy && !fork

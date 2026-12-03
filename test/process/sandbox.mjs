@@ -81,6 +81,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         return result();
       }
       if (command.includes("gespann verify recipe")) return result('{"ok":true,"timeout":30,"prompt":null}');
+      if (command.includes("gespann verify access-format")) return result("2\n");
       if (command.includes("curl -s -o /dev/null")) return result("200");
       if (command.includes("git cat-file -e HEAD:.gespann/verify.yml")) return result("", 3);
       if (/^test -[fs] /.test(command)) {

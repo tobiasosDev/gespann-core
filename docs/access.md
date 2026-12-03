@@ -30,15 +30,23 @@ Otherwise the variable is unset for every recipe command, even when the sandbox'
 
 ### Which policy a run uses
 
-For a managed run, gespann takes the `access` list from the repository's **default branch**, even when the PR targets a release branch. It reads the committed recipe and the changed paths outside the sandbox. The approved list controls the service name, path rules and, for a proxy, the address, authentication header, live-call rules and budget. The rest of the recipe still tests the proposed change.
+A managed run takes its `access` list from the first of these that exists. The PR's own recipe never decides:
 
-A missing default-branch recipe or access list grants no keys. This also applies when the first policy arrives in a PR or when only the generated project recipe lists the service. The run log explains when a proposed access change is inactive.
+1. The PR head's committed `.gespann/verify.yml`, when the **project owner** approved that exact head (see below).
+2. `.gespann/verify.yml` on the repository's **default branch**, even when the PR targets a release branch.
+3. The **saved recipe's** list that the project owner approved. Setup writes it when it sets the project up from the default branch, and projects from before this policy keep the list their saved recipe had. A repair that changes the list does not change the approved one: the Setup page (Outside services) shows "not approved yet" and the owner approves the new list there.
 
-To try the new policy before merge, the **project owner** reviews the PR and comments `/gespann test <full 40-character head SHA> with access`. This starts or joins a test. If a run already started with the old policy, rerun it once it finishes. A new head needs fresh approval. Ordinary test approvals and merge-gate overrides keep their existing meaning. Forks always receive zero project keys.
+With none of them, the run gets no keys and says what to commit or approve. gespann reads the committed recipes and the changed paths outside the sandbox. The approved list controls the service name, path rules and, for a proxy, the address, authentication header, live-call rules and budget. The rest of the recipe still tests the proposed change. Whoever can merge to the default branch controls the key policy, so protect that branch.
 
-Lite reads the committed policy from the local default branch (the local branch named by `origin/HEAD`, otherwise `main` or `master`). Merge a reviewed access change there and rerun the feature branch.
+When the run's recipe lists other access than the approved list, the run log says which list applied and the one step that applies the new one.
 
-**Upgrading.** Existing stored keys stay encrypted and require no re-entry. Projects with their access list on the default branch keep their grants. If keys were declared only in a generated recipe, commit the reviewed access list in the default branch’s recipe. Update the server, orchestrator and sandbox runner together after active runs finish.
+To try a committed access change before merge, the project owner reviews the PR and comments `/gespann test <full 40-character head SHA> with access`. This starts or joins a test. If a run already started with the old policy, rerun it once it finishes. A new head needs fresh approval. Ordinary test approvals and merge-gate overrides keep their existing meaning. Forks always receive zero project keys.
+
+Lite reads the committed policy from the local default branch (the local branch named by `origin/HEAD`, otherwise `main` or `master`), then the saved recipe's approved list. Merge a reviewed access change there and rerun the feature branch.
+
+The policy limits which keys a PR can get, not what the PR's code does with them: a direct (non-proxy) key still reaches the PR's code whenever the PR changes a file under that service's `paths`.
+
+**Upgrading.** Existing stored keys stay encrypted and require no re-entry. Projects keep their grants: a committed default-branch list as before, and the saved recipe's list for projects without one. Deploy the server, the worker and the sandbox runner from the same release ([self-host.md](self-host.md#upgrading)); a part that is older than the others makes the run stop with "gespann versions do not match" before any key is handed out.
 
 ## Recorded answers: gespann's proxy for HTTP APIs
 

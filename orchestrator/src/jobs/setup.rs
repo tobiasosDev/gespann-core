@@ -72,7 +72,8 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
         let path = format!("{dir}/verify.yml");
         recipe_check(cx, b, &path).await?;
         let recipe = sb.read_file(&b.id, &path).await?.ok_or_else(|| anyhow!("could not read .gespann/verify.yml"))?;
-        db.update_project(p.id, &[("setup", text("ready")), ("recipe", text(recipe)), ("setup_error", Value::Null)])?;
+        // Setup reads the default branch: its access list is the approved key policy (docs/access.md).
+        db.update_project(p.id, &[("setup", text("ready")), ("recipe", text(recipe.clone())), ("access_recipe", text(recipe)), ("setup_error", Value::Null)])?;
         cx.log(&format!("recipe: .gespann/verify.yml of {}", p.default_branch));
         Ok(Some(dir))
     }).await?;
@@ -123,7 +124,9 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
     cx.jr.step(&k("bundle"), || save_bundle(cx, p, b)).await?;
     // Codex's concrete checks become the project's checks unless the team wrote their own.
     let own = db.project(p.id)?.map(|p| p.criteria.trim().to_string()).unwrap_or_default();
-    let mut fields = vec![("setup", text("ready")), ("recipe", text(recipe)), ("notes", opt_text(notes)), ("setup_error", Value::Null)];
+    // The agent set the copy up from the default branch, not from a PR: its access list is the approved key
+    // policy for a project without a committed recipe (docs/access.md). A repair never writes it.
+    let mut fields = vec![("setup", text("ready")), ("recipe", text(recipe.clone())), ("access_recipe", text(recipe)), ("notes", opt_text(notes)), ("setup_error", Value::Null)];
     if own.is_empty() && !checks.is_empty() {
         fields.push(("criteria", text(cut(&checks, 8000))));
     }

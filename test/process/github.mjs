@@ -46,7 +46,8 @@ export async function github(t, { fork = false, failPublication = false, accessR
       return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [] } } } } });
     }
     if (method === "GET" && path === `/repositories/${repo.id}/contents/.gespann/verify.yml`) {
-      assert.equal(searchParams.has("ref"), false);
+      // The PR head has no committed recipe: the default branch's (no ref) is the policy.
+      if (searchParams.has("ref")) return json({ message: "Not Found" }, 404);
       return accessRecipe ? json({ type: "file", encoding: "base64", content: Buffer.from(accessRecipe).toString("base64") }) : json({ message: "Not Found" }, 404);
     }
     if (method === "GET" && path === `/repositories/${repo.id}/git/ref/heads/main`) return json({ object: { sha: b } });

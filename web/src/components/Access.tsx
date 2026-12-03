@@ -7,13 +7,14 @@ import { Badge, Button, Card, CardHeader, Empty, Input, Mono } from "./ui.tsx";
  * The project's outside services (docs/access.md): each one the copy fakes, and the key that lets PRs
  * changing its code test the real one. `focus` is the service a run page link points at.
  */
-export function AccessCard({ projectId, entries, own, focus, onChange }: { projectId: number; entries: AccessEntry[]; own: boolean; focus: string | null; onChange: () => Promise<void> }) {
+export function AccessCard({ projectId, entries, pending, own, focus, onChange }: { projectId: number; entries: AccessEntry[]; pending: { token: string } | null; own: boolean; focus: string | null; onChange: () => Promise<void> }) {
   return (
     <Card id="access" className="mb-6 scroll-mt-6">
       <CardHeader
         title="Outside services"
         description="The copy fakes every service it cannot reach, so PRs are tested without real accounts. Store a key to test the real service on PRs that change its code; every other PR keeps the fake. A service behind the recording proxy replays recorded answers instead; its row says when its key is used."
       />
+      {pending && <PendingApproval projectId={projectId} token={pending.token} own={own} onChange={onChange} />}
       {entries.length === 0 ? (
         <Empty>None yet. When a test needs an outside service, gespann builds a fake for it and lists it here.</Empty>
       ) : (
@@ -23,8 +24,47 @@ export function AccessCard({ projectId, entries, own, focus, onChange }: { proje
   );
 }
 
+/**
+ * The saved recipe lists other services or rules than the approved list (a repair changed it). Runs keep
+ * the approved list until the owner approves this one (docs/access.md#which-policy-a-run-uses).
+ */
+function PendingApproval({ projectId, token, own, onChange }: { projectId: number; token: string; own: boolean; onChange: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const approve = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api(`/projects/${projectId}/access-approve`, { token });
+      await onChange();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="flex flex-wrap items-start gap-x-3 gap-y-2 border-b border-border bg-warn/5 px-4 py-3">
+      <p className="min-w-60 flex-1 text-body">
+        This list is not approved yet. Runs keep the last approved list until you approve this one, unless <Mono>.gespann/verify.yml</Mono> on the default branch has its own.
+        {!own && " Only the project's owner can approve it."}
+      </p>
+      {own && (
+        <Button size="sm" disabled={busy} onClick={() => void approve()}>
+          Approve list
+        </Button>
+      )}
+      {error && <p className="w-full text-body text-bad">{error}</p>}
+    </div>
+  );
+}
+
 /** What a service behind the recording proxy does on which PR (docs/access.md). */
 function proxyText(entry: AccessEntry): string {
+  return proxyUse(entry) + (entry.proxy?.upstream ? ` Calls with the key go to ${entry.proxy.upstream}.` : "");
+}
+
+function proxyUse(entry: AccessEntry): string {
   const paths = entry.paths.join(", ");
   if (!entry.key) return ` · every PR replays recorded answers; a call without one blocks the check. With a key, PRs that change ${paths} call the real service.`;
   if (entry.proxy?.live === "never") return ` · real for PRs that change ${paths}; all others replay recorded answers only.`;

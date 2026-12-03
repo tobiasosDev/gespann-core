@@ -2,7 +2,7 @@ import { readRunSnapshot, checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot, 
 import { logTimings, publishPhase, recordPush, runSpans } from "./timings.ts";
 import { sizeVideoNotices } from "./size-video-notices.ts";
 import { installationEvent } from "./installations.ts";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
 import { extname, join, normalize } from "node:path";
@@ -16,6 +16,7 @@ import { parseProgress } from "../verify/progress.ts";
 import { DEFAULT_CHECKS } from "../verify/prompt.ts";
 import { catalog, KITS } from "../verify/kits.ts";
 import { ACCESS_NAME_RE, parseRecipe, type Access, type Trigger } from "../verify/recipe.ts";
+import { accessPending } from "./access-policy.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches, targetsBase } from "./branches.ts";
 import type { Config, GithubApp } from "./config.ts";
@@ -697,7 +698,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       return k ? { hint: k.hint, updated: k.updated } : null;
     };
     return [
-      ...listed.map((a) => ({ name: a.name, about: a.about, paths: a.paths, listed: true, key: key(a.name), ...(a.proxy ? { proxy: { live: a.proxy.live, budget: a.proxy.budget } } : {}) })),
+      ...listed.map((a) => ({ name: a.name, about: a.about, paths: a.paths, listed: true, key: key(a.name), ...(a.proxy ? { proxy: { live: a.proxy.live, budget: a.proxy.budget, upstream: a.proxy.upstream } } : {}) })),
       ...[...stored.values()].filter((k) => !listed.some((a) => a.name === k.name)).map((k) => ({ name: k.name, about: "", paths: [] as string[], listed: false, key: key(k.name) })),
     ];
   };
@@ -752,6 +753,8 @@ export function createApp(d: AppDeps): Hono<Env> {
       recipe_branches: recipeTrigger(p.recipe)?.branches ?? [],
       proof: existsSync(join(config.dataDir, "projects", String(p.id), "setup-proof.png")),
       access: accessOf(p),
+      /** The saved recipe's access list differs from the approved one (docs/access.md): the owner approves it with this token. */
+      access_pending: accessPending(p) ? { token: recipeToken(p.recipe) } : null,
       kits: kitsOf(p),
       trackerPolicy: p.owner_id === me(c).id ? trackerPolicy : null,
       trackerNotice: jira && jira.jira_url && jira.jira_token && !trackerPolicy.jiraProjects.length
@@ -847,6 +850,17 @@ export function createApp(d: AppDeps): Hono<Env> {
     const hint = key.length >= 16 ? `…${key.slice(-4)}` : "…";
     db.setAccessKey(p.id, name, seal(config.sessionSecret, key), hint);
     return c.json({ ok: true, hint });
+  });
+
+  // The saved recipe's access list becomes the key policy of runs without a committed recipe on the default
+  // branch (docs/access.md). Only the owner, whose keys it hands out, and only the list the page showed.
+  app.post("/api/projects/:id/access-approve", async (c) => {
+    const p = project(c);
+    if (p.owner_id !== me(c).id) throw new HttpError(403, "only the project's owner approves the access list");
+    const body = await c.req.json<{ token?: unknown }>();
+    if (!p.recipe || body.token !== recipeToken(p.recipe)) throw new HttpError(409, "the saved recipe changed since the page loaded; reload, check the list and approve again");
+    if (!db.approveAccessRecipe(p.id, p.recipe)) throw new HttpError(409, "the saved recipe changed since the page loaded; reload, check the list and approve again");
+    return c.json({ ok: true });
   });
 
   app.post("/api/projects/:id/access/:name/remove", (c) => {
@@ -1769,3 +1783,6 @@ export function kitChoices(raw: string | null | undefined): Record<string, "use"
     return {};
   }
 }
+
+/** Names one saved recipe text, so an approval applies to the list the page showed and no later one. */
+const recipeToken = (recipe: string | null) => createHash("sha256").update(recipe ?? "").digest("hex").slice(0, 32);

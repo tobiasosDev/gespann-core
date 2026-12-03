@@ -136,6 +136,20 @@ The orchestrator:
 
 Restarting or redeploying either service never loses a job. Every long step runs as a background process in the sandbox; when the orchestrator stops (a deploy, a crash), the next one picks each job up where it was and attaches to what still runs. While the UI is down, the orchestrator waits for it, up to 20 minutes per call; a longer outage can fail the job. A job taken over more than ten times fails instead of starting again.
 
+## Upgrading
+
+Run the server, the worker (orchestrator) and the sandbox runner from the same release. Sandboxes install gespann from `GESPANN_REF` (default `main`); pin it to the release tag you deploy, so a merge to `main` does not change the runner under a running deployment. Order: let active runs finish, pin `GESPANN_REF` to the new tag, then update the server and the worker in one deploy.
+
+Runs check the parts against each other before any project key is handed out (the approved key policy, [access.md](access.md#which-policy-a-run-uses)). A mismatch never hands out keys the PR's own recipe asks for and never drops them silently. The run stops with "Could not test: gespann's parts run different versions" and names the part to update:
+
+| Mismatch | What the run says |
+|---|---|
+| Worker older than the server, project has stored keys | update the worker |
+| Server older than the worker | update the server |
+| Sandbox runner older than the worker | update the sandbox runner (`GESPANN_REF` or the sandbox image) |
+
+A sandbox runner newer than an old worker and an old server keeps the old behaviour, and its run log says so.
+
 ## Sandboxes
 
 Every project gets a sandbox that keeps its checkout, its recipe and its built images between jobs. A job writes the owner's Codex sign-in into it, runs Codex and the recipe, and deletes the sign-in again. When PRs come in while the project's sandboxes are busy, the project gets another one, so its PRs are tested side by side ([Parallel jobs](#parallel-jobs)). `SANDBOX_PROVIDER` picks where sandboxes live and which isolation they provide. Some users can have their own provider ([Several providers](#several-providers)).

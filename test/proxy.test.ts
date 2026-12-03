@@ -839,7 +839,7 @@ test("managed runs send each provider its approved key even when the proposed up
   const prepared = await prepare(c, proposed, [], keys);
   try {
     assert.ok(prepared.ok, prepared.error);
-    assert.match(prepared.accessNotice ?? "", /access change is inactive/);
+    assert.match(prepared.accessNotice ?? "", /not the approved one and does not apply/);
     assert.deepEqual(first.calls().map((call) => call.headers["x-api-key"]), [KEY]);
     assert.deepEqual(second.calls().map((call) => call.headers["x-api-key"]), [searchKey]);
     assert.ok(readFileSync(join(c.work, "seen"), "utf8").includes(PLACEHOLDER));

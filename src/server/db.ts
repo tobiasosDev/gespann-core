@@ -89,6 +89,13 @@ export interface Project {
   setup: SetupState;
   setup_error: string | null;
   recipe: string | null;
+  /**
+   * The saved recipe whose `access` list the project owner approved for stored keys: written by setup
+   * (it reads the default branch), carried over from `recipe` on the upgrade that added it, or approved on
+   * the Setup page after a repair changed the list. The key policy when the default branch has no
+   * committed `.gespann/verify.yml` (access-policy.ts); a repair never writes it.
+   */
+  access_recipe: string | null;
   notes: string | null;
   /** Checks Codex proposed on request, until the user takes or dismisses them. */
   suggestion: string | null;
@@ -505,6 +512,12 @@ export class Db {
     // Existing projects start private: stored repository lists may be old. The next job's live check, sign-in or webhook sets the real value.
     if (!pcols.has("private")) this.sql.exec("alter table projects add column private integer not null default 1");
     if (!pcols.has("branches")) this.sql.exec("alter table projects add column branches text");
+    if (!pcols.has("access_recipe")) {
+      // Projects from before the approved key policy keep the access list their saved recipe had: it was
+      // the policy until now, and only setup and repair wrote it.
+      this.sql.exec("alter table projects add column access_recipe text");
+      this.sql.exec("update projects set access_recipe = recipe where recipe is not null");
+    }
     if (!pcols.has("gate")) {
       // New projects start with the gate off; projects from before the setting keep the gate they had.
       this.sql.exec("alter table projects add column gate integer not null default 0");
@@ -1143,10 +1156,15 @@ export class Db {
    * Moves the project to another platform and resets what belonged to the old one (setup, recipe, its
    * sandbox), unless a job of it is queued or running. In one statement, so no job starts in between.
    */
+  /** The owner approves the saved recipe's access list; false when a repair saved another recipe meanwhile. */
+  approveAccessRecipe(projectId: number, recipe: string): boolean {
+    return Number(this.sql.prepare("update projects set access_recipe = recipe where id = ? and recipe = ?").run(projectId, recipe).changes) > 0;
+  }
+
   switchPlatform(projectId: number, platform: Platform): boolean {
     const r = this.sql
       .prepare(
-        `update projects set platform = ?, setup = 'none', setup_error = null, recipe = null, notes = null, bundle = 0, sandbox_id = null
+        `update projects set platform = ?, setup = 'none', setup_error = null, recipe = null, access_recipe = null, notes = null, bundle = 0, sandbox_id = null
          where id = ? and not exists (select 1 from jobs where project_id = ? and status in ('queued', 'running'))`,
       )
       .run(platform, projectId, projectId);

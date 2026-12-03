@@ -185,6 +185,9 @@ impl Sandboxes for FakeSandboxes {
             } else {
                 ok("{\"ok\":true,\"timeout\":30,\"prompt\":null}\n")
             }
+        } else if command.contains("gespann verify access-format") {
+            // The sandbox runner reads the worker's `{ policy, keys }` file.
+            ok("2\n")
         } else if command.contains("curl -s -o /dev/null") {
             ok("200")
         } else if command.contains("git cat-file -e HEAD:.gespann/verify.yml") {

@@ -637,6 +637,14 @@ fn fetch_command(repo: &str, run: &Run, tracking: &str) -> String {
     )
 }
 
+/// What a run says when the sandbox's gespann is older than the worker (docs/self-host.md#upgrading).
+const RUNNER_TOO_OLD: &str = "gespann versions do not match: the sandbox runner is older than this worker and cannot apply the approved access policy, so the run stopped before any project key was handed out. Update the sandbox runner (GESPANN_REF, or the gespann in the sandbox image) to the worker's release, then rerun.";
+
+/// The sandbox runner reads `{ policy, keys }`: `gespann verify access-format` printed this worker's format last.
+fn runner_reads_policy(exit: Option<i32>, stdout: &str) -> bool {
+    exit == Some(0) && stdout.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some(crate::ui::ACCESS_FORMAT)
+}
+
 /// The project's keys for prepare, by variable, and the services whose stored key does not open. None
 /// for a PR from a fork: its code runs as the sandbox's user and could read them (docs/access.md).
 fn run_keys(grant: &[String], stored: Vec<(String, String)>, open: impl Fn(&str) -> Result<String>) -> (serde_json::Map<String, Value>, Vec<String>) {
@@ -1135,6 +1143,12 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 cx.log("the PR comes from a fork: it never gets the project's keys, every outside service runs as a fake");
                 json!({})
             } else {
+                // A runner from before the approved key policy reads the key file differently and would run every
+                // service as a fake without saying why: it has no `verify access-format` and the run stops.
+                let format = sb.exec(&b.id, &with_env(b, "gespann verify access-format 2>/dev/null"), 60).await?;
+                if !runner_reads_policy(format.exit_code, &format.stdout) {
+                    bail!("{RUNNER_TOO_OLD}");
+                }
                 let policies: Value = cx.jr.step("access.policy", || cx.ctx.ui.access_policy(run.id)).await?;
                 let policy = &policies[if claims.is_some() { "base" } else { "pr" }];
                 let grant: Vec<String> = serde_json::from_value(policy["grant"].clone()).context("could not read approved project access; update the server and rerun")?;
@@ -1559,6 +1573,17 @@ mod tests {
         let files: Vec<String> = (1..=7).map(|i| format!("f{i}")).collect();
         assert_eq!(conflict_title("main", &files[..2]), "Not tested: the PR has merge conflicts with main in `f1`, `f2`");
         assert_eq!(conflict_title("main", &files), "Not tested: the PR has merge conflicts with main in `f1`, `f2`, `f3`, `f4`, `f5` and 2 more");
+    }
+
+    #[test]
+    fn an_older_sandbox_runner_stops_the_run_instead_of_dropping_keys() {
+        // A runner from before the policy has no `verify access-format`: it prints its usage and fails.
+        assert!(!runner_reads_policy(Some(1), "usage: gespann verify prepare|finish|flag|recipe|prompt"));
+        assert!(!runner_reads_policy(Some(0), "1\n"));
+        assert!(!runner_reads_policy(None, ""));
+        assert!(runner_reads_policy(Some(0), "2\n"));
+        assert!(runner_reads_policy(Some(0), "env noise\n2\n"));
+        assert!(RUNNER_TOO_OLD.starts_with("gespann versions do not match"));
     }
 
     #[test]
