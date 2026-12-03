@@ -1,0 +1,66 @@
+{
+  "src/components/EmailDialog.tsx": {
+    "control": 1,
+    "colour": 1,
+    "arbitrary": 1
+  },
+  "src/components/Kits.tsx": {
+    "control": 3,
+    "arbitrary": 2
+  },
+  "src/components/Live.tsx": {
+    "arbitrary": 6
+  },
+  "src/components/PrRuns.tsx": {
+    "arbitrary": 4
+  },
+  "src/components/RunProof.tsx": {
+    "arbitrary": 2,
+    "control": 2,
+    "colour": 3
+  },
+  "src/components/ScreenSizes.tsx": {
+    "control": 1,
+    "arbitrary": 3
+  },
+  "src/components/Shots.tsx": {
+    "control": 5,
+    "colour": 26,
+    "arbitrary": 2
+  },
+  "src/components/Sidebar.tsx": {
+    "arbitrary": 6,
+    "control": 7,
+    "colour": 1
+  },
+  "src/components/TargetBranches.tsx": {
+    "control": 2
+  },
+  "src/components/settings.tsx": {
+    "arbitrary": 1
+  },
+  "src/main.tsx": {
+    "arbitrary": 2
+  },
+  "src/pages/Project.tsx": {
+    "arbitrary": 1
+  },
+  "src/pages/Releases.tsx": {
+    "colour": 4,
+    "control": 1
+  },
+  "src/pages/Run.tsx": {
+    "control": 4,
+    "arbitrary": 15,
+    "colour": 3
+  },
+  "src/pages/Sandboxes.tsx": {
+    "arbitrary": 5,
+    "control": 2,
+    "font-size": 1
+  },
+  "src/pages/Settings.tsx": {
+    "arbitrary": 5,
+    "control": 7
+  }
+}
