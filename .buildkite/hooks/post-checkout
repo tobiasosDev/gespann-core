@@ -12,7 +12,10 @@ base_branch="${BUILDKITE_PULL_REQUEST_BASE_BRANCH:?PR build without a base branc
 [[ "${base_branch}" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "unexpected base branch: ${base_branch}" >&2; exit 1; }
 
 fetch_branch() {
-  git fetch --no-tags --quiet origin "+refs/heads/${base_branch}:refs/remotes/origin/${base_branch}"
+  if ! git fetch --no-tags --quiet origin "+refs/heads/${base_branch}:refs/remotes/origin/${base_branch}"; then
+    echo "Could not fetch PR base branch ${base_branch}. See the Git error above." >&2
+    return 1
+  fi
 }
 
 sha="$(buildkite-agent meta-data get gespann:base-sha --default '')"

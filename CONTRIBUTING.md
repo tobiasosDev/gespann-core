@@ -34,6 +34,8 @@ Every PR gets two checks:
 
 On a branch PR, the Buildkite **merge conflict with main: rebase needed** job gets its own status when the head conflicts with the pinned base. Rebase onto the target branch and push the result. A retry still uses the same base. The conflict also fails `ci/core`.
 
+If CI fails during checkout, base preparation or pipeline upload, `ci/core` fails and the **Prepare CI** job links to the error. Maintain the `gespann-core` pipeline by copying [.buildkite/bootstrap.yml](.buildkite/bootstrap.yml) into its Buildkite YAML steps editor. The build-wide notification needs to be in the configured YAML before the bootstrap job starts. Keep GitHub's per-job statuses enabled and leave fork PRs on GitHub Actions. After changing the settings, verify on a disposable branch PR that a failed base fetch leaves `ci/core` failed and links to the bootstrap error.
+
 ## Pull requests from forks
 
 You do not need write access. Fork the repository, push a branch to your fork and open a PR against `main`. Three things happen that do not happen for branches of this repository:
