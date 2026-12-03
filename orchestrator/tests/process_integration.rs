@@ -17,6 +17,11 @@ fn webhook_to_github() {
 }
 
 #[test]
+fn github_burst() {
+    run_node_suite("test/process/burst.mjs");
+}
+
+#[test]
 fn cross_process_migrations() {
     run_node_suite("test/process/migration.mjs");
 }

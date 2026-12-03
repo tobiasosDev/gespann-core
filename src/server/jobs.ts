@@ -448,7 +448,8 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
     log(step.line);
     if (run.check_run_id && !retryAt) await pendingCheck(d, p, run, { status: "queued", title: "Waiting for the other checks", summary: `gespann tests this PR once its other checks pass. ${step.line[0]?.toUpperCase()}${step.line.slice(1)}.` });
   }
-  const jitter = !retryAt && step.ms === CI_POLL_MS ? (job.id * 997) % 2000 : 0;
+  // Keep a short cooldown from aligning the entire queue on the polling floor.
+  const jitter = step.ms === CI_POLL_MS ? (job.id * 997) % 2000 : 0;
   d.db.deferJob(job.id, new Date(Math.min(now + step.ms + jitter, created + CI_MAX_WAIT_MS)).toISOString());
   return "later";
 }

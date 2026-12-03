@@ -30,6 +30,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
   const kills = [];
   const removed = [];
   let nextBox = 0;
+  let peakTesters = 0;
   const url = await listen(t, (method, { pathname: path, searchParams }, body, headers) => {
     assert.equal(headers.authorization, `Bearer ${sandboxToken}`);
     const ok = (body = {}) => ({ body });
@@ -117,6 +118,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         assert.ok(process.outcome, "unexpected extra tester");
         process.released = !hold.includes(testers.length);
         testers.push(process);
+        peakTesters = Math.max(peakTesters, testers.filter(tester => !tester.exited).length);
       }
       if (command.includes("codex exec") && command.includes("/repair-prompt.txt")) repairs.push(process);
       processes.set(process.pid, process);
@@ -134,6 +136,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
       process.polls++;
       if (process.work) {
         if (!process.released && !kills.includes(pid)) return ok({ state: "running" });
+        process.exited = true;
         if (kills.includes(pid) || process.outcome === "crash") return exited("", 1);
         const outcome = process.outcome;
         const result = verdict(outcome);
@@ -154,5 +157,5 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
     }
     assert.fail(`Unexpected sandbox request ${method} ${path}`);
   });
-  return { url, prepares, testers, repairs, kills, removed, boxes };
+  return { url, prepares, testers, repairs, kills, removed, boxes, get peakTesters() { return peakTesters; } };
 }

@@ -73,6 +73,7 @@ export async function listen(t, handle) {
       const content = answer.body;
       res.writeHead(answer.status ?? 200, {
         "content-type": Buffer.isBuffer(content) ? "application/octet-stream" : "application/json",
+        ...answer.headers,
       });
       res.end(Buffer.isBuffer(content) ? content : JSON.stringify(content));
     } catch (error) {
