@@ -118,11 +118,17 @@ impl Pool {
         let mut deadline = FIRST_PROBE_TIMEOUT;
         let mut retry = FIRST_PROBE_RETRY;
         let sb = loop {
-            let result = tokio::time::timeout(deadline, probe(route, cfg, &mut sandbox)).await;
+            let probe = probe(route, cfg, &mut sandbox);
+            let result = if route.spec == "remote" {
+                // The remote handshake has its own startup deadline.
+                probe.await
+            } else {
+                tokio::time::timeout(deadline, probe).await
+                    .unwrap_or_else(|_| Err(anyhow!("connection probe timed out")))
+            };
             let error = match result {
-                Ok(Ok(sb)) => break sb,
-                Ok(Err(error)) => error,
-                Err(_) => anyhow!("connection probe timed out"),
+                Ok(sb) => break sb,
+                Err(error) => error,
             };
             if retry == FIRST_PROBE_RETRY {
                 crate::log("warn", &format!("{} sandboxes ({}): {error:#}; retrying with backoff", route.platform.as_str(), route.spec));
@@ -150,13 +156,12 @@ impl Pool {
             publish(&route.provider, parallel_from_capacity(max, quota, Ok(None)));
             return;
         }
-        // Keep the in-flight size query alive after starting the queue at the old default.
+        // Keep measuring while the queue runs at a limit that fits even a small host.
         let mut capacity = sb.capacity();
         let result = match tokio::time::timeout(CAPACITY_WAIT, &mut capacity).await {
             Ok(result) => result,
             Err(_) => {
-                let pending = anyhow!("still waiting for the sandbox host's size");
-                publish(&route.provisional, parallel_from_capacity(None, None, Err(pending)));
+                publish(&route.provisional, Parallel { jobs: 1, why: "waiting for the sandbox host's size".into() });
                 capacity.await
             }
         };
@@ -223,4 +228,44 @@ async fn probe(route: &Route, cfg: &Config, sandbox: &mut Option<Arc<dyn Sandbox
     let sb = sandbox.as_ref().ok_or_else(|| anyhow!("no sandbox provider {}", route.spec))?;
     sb.check_connection().await?;
     Ok(sb.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn remote_handshake_can_finish_after_a_minute() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = Config::from(|key| {
+            Some(match key {
+                "SANDBOX_PROVIDER" => "remote".into(),
+                "SANDBOX_REMOTE_URL" => format!("http://{}", listener.local_addr().unwrap()),
+                "SANDBOX_REMOTE_TOKEN" => "r".repeat(32),
+                _ => return None,
+            })
+        }).unwrap();
+        let pool = Arc::new(Pool::from_config(&cfg));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let connect = tokio::spawn({
+            let pool = pool.clone();
+            let stop = stop.clone();
+            async move { pool.connect(&cfg, &stop).await }
+        });
+
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+        let mut request = [0; 4096];
+        assert!(socket.read(&mut request).await.unwrap() > 0);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+
+        let body = r#"{"kind":"fixture","home":"/home/fixture","maxJobs":1}"#;
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        socket.write_all(response.as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), connect).await.expect("the original remote handshake completes").unwrap();
+        assert_eq!(pool.get(0).unwrap().parallel.jobs, 1);
+    }
 }
