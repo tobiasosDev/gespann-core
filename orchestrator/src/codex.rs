@@ -534,6 +534,14 @@ async fn refresh_in_own_sandbox(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, fr
     refreshed
 }
 
+/// A shared endpoint key is reserved for runs on branches of the repository.
+pub(crate) fn check_fork_endpoint(ctx: &Ctx, fork: bool) -> Result<()> {
+    if fork && ctx.cfg.codex_api.as_ref().is_some_and(|api| api.key.is_some()) {
+        bail!("not started: this instance uses a shared Codex endpoint key. Ask the operator to use a configuration without a shared key to test pull requests from forks.");
+    }
+    Ok(())
+}
+
 /// `with_codex_for` for a step of the default length.
 pub async fn with_codex<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, f: F) -> Result<T>
 where
@@ -555,6 +563,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
+    check_fork_endpoint(ctx, j.fork)?;
     // A Codex step that finished and gave its sign-in back (a takeover replays it): the sandbox's
     // auth.json may belong to the Codex step running now, so it is not touched.
     let done = format!("{key}.done");
