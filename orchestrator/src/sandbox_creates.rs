@@ -305,13 +305,14 @@ mod tests {
             c.execute_batch("
                 insert into users (id, github_id, login, created) values (1, 1, 'owner', 'now');
                 insert into projects (id, owner_id, installation_id, repo, repo_id, default_branch, created)
-                    values (1, 1, 1, 'owner/repo', 1, 'main', 'now');
+                    values (1, 1, 1, 'owner/repo', 1, 'main', 'now'), (2, 1, 1, 'owner/other', 2, 'main', 'now');
                 insert into jobs (id, project_id, kind, status, created) values
-                    (1, 1, 'run', 'done', 'now'), (2, 1, 'run', 'running', 'now');
+                    (1, 1, 'run', 'done', 'now'), (2, 2, 'run', 'running', 'now');
                 insert into slots (id, project_id, sandbox_id, job_id, fork) values
                     (1, 1, 'gespann-fork-unique', 1, 1), (2, 1, 'gespann-fork-ambiguous', 1, 1),
-                    (3, 1, 'gespann-fork-active', 2, 1);
+                    (3, 2, 'gespann-fork-active', 2, 1);
                 alter table slots drop column provider;
+                drop table sandbox_creates;
             ")?;
             c.execute("vacuum into ?", [path.to_str().unwrap()])?;
             Ok(())
