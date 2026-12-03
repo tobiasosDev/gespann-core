@@ -259,7 +259,7 @@ async fn macos_projects_go_to_the_macos_provider_and_wait_without_one() {
 }
 
 #[tokio::test]
-async fn a_stalled_provider_does_not_hold_the_healthy_queue_and_can_recover() {
+async fn an_offline_provider_does_not_hold_the_healthy_queue_and_can_recover() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -275,7 +275,7 @@ async fn a_stalled_provider_does_not_hold_the_healthy_queue_and_can_recover() {
                         return;
                     }
                     if !ready.load(Ordering::Relaxed) {
-                        let _ = socket.read_to_end(&mut Vec::new()).await;
+                        let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                         return;
                     }
                     let body = r#"{"kind":"fixture","home":"/home/fixture","maxJobs":1}"#;
@@ -381,28 +381,45 @@ async fn wait_for_running(db: &Db, jobs: i64, deadline: Duration) {
 }
 
 #[tokio::test]
-async fn slow_docker_info_starts_two_jobs_then_uses_the_reported_size() {
+async fn slow_small_docker_host_stays_at_one_job() {
+    slow_docker_host("4 8589934592", 1).await;
+}
+
+#[tokio::test]
+async fn slow_large_docker_host_grows_after_the_size_is_known() {
+    slow_docker_host("16 34359738368", 4).await;
+}
+
+async fn slow_docker_host(reported_size: &str, measured_jobs: i64) {
     let dir = tempfile::tempdir().unwrap();
-    let (db, mut child) = start_with_stub(&dir, "docker", r#"
+    let (db, mut child) = start_with_stub(&dir, "docker", &format!(r#"
 case "$1" in
     version) echo 27 ;;
     info)
         while [ ! -f release-info ]; do sleep 0.1; done
-        echo '16 34359738368'
+        echo '{reported_size}'
         ;;
     *) exit 1 ;;
 esac
-"#).await;
+"#)).await;
     let initial = tokio::time::timeout(Duration::from_secs(13), async {
-        while running_of(&db, 1) < 2 {
+        while running_of(&db, 1) == 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         running_of(&db, 1)
     }).await;
+    // Allow another scheduler tick with the capacity query still blocked.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before_release = running_of(&db, 1);
     // Release even on failure so the test stub can finish.
     std::fs::write(dir.path().join("release-info"), "").unwrap();
-    assert_eq!(initial.expect("starts while docker info is still blocked"), 2);
-    wait_for_running(&db, 4, Duration::from_secs(6)).await;
+    initial.expect("starts while docker info is still blocked");
+    assert_eq!(before_release, 1, "only one job can start before the size is known");
+    wait_for_running(&db, measured_jobs, Duration::from_secs(6)).await;
+    if measured_jobs == 1 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(running_of(&db, 1), 1);
+    }
     child.kill().await.unwrap();
 }
 
