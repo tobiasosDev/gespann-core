@@ -521,7 +521,7 @@ async fn check_setup_teardown(missing: bool) {
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("setup ends");
     let p = w.ctx.db.project(1).unwrap().unwrap();
-    assert_eq!(w.sb.executed("curl -s -o /dev/null"), 1, "the copy answered");
+    assert_eq!(w.sb.started("--validate-copy"), 1, "prepare validated the copy");
     if missing {
         assert_eq!(p.setup, "failed");
         assert!(p.setup_error.unwrap_or_default().contains("did not confirm teardown"));

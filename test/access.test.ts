@@ -12,6 +12,9 @@ import { open } from "../src/server/openrouter.ts";
 import { repairPrompt, setupPrompt, testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe, RecipeError } from "../src/verify/recipe.ts";
 import { accessUses, finish, prepare, switchFlag, takeKeys, type RunContext } from "../src/verify/run.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 const KEY = "mac-provider-key-0123456789";
 
@@ -24,7 +27,7 @@ flags: { run: 'echo "flags with $MAC_PROVIDER_TOKEN"', switch: 'echo "switch saw
 env:
   up: 'echo "up saw \${MAC_PROVIDER_TOKEN:-nothing}" > "$GESPANN_WORK/seen"; echo "token is $MAC_PROVIDER_TOKEN"'
   down: 'echo "down saw \${MAC_PROVIDER_TOKEN:-nothing}" >> "$GESPANN_WORK/seen"'
-  url: http://127.0.0.1:4321/
+  url: $TEST_COPY_URL
 ${access}`;
 
 const ACCESS = `access:

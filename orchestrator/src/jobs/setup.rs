@@ -1,5 +1,5 @@
 //! Setup: Codex explores the repo once and writes the recipe and scripts for a fast production-near
-//! copy; and the check, without Codex, that a recipe brings the copy up and down.
+//! copy; and the check, without Codex, that a recipe brings the copy up, passes its declared validation, and goes down.
 
 use std::time::Duration;
 
@@ -140,48 +140,26 @@ struct Prepared {
     error: Option<String>,
 }
 
-/// Independent check that the copy comes up from the recipe without Codex, answers, and goes down
-/// without teardown errors. Runs on whatever the checkout has at HEAD. `pre` keys its steps.
+/// Independent check that the recipe brings the copy up, passes its declared validation, and tears down
+/// without Codex. Runs on whatever the checkout has at HEAD. `pre` keys its steps.
 /// `fork`: the check runs in a fork run's sandbox, so `prepare` gets `--fork` and hands no recipe
 /// command a key, also not one from the sandbox's environment.
 pub(crate) async fn check_copy(cx: &Cx<'_>, b: &Sbx, pre: &str, cancellable: bool, fork: bool) -> Result<()> {
     let k = |s: &str| format!("{pre}.{s}");
-    cx.note(&k("log"), "checking the recipe without Codex: prepare, check that the copy answers, tear down").await;
+    cx.note(&k("log"), "checking the recipe without Codex: prepare, validate the copy, tear down").await;
     let cancelled = || cancellable && cx.stopped();
     let id = check_id(cx.job.id, pre);
     let prep = long_prepare(cx, b, &k("prepare"), &with_env(b, &copy_check_command(b, fork, &id)), &id, &cancelled).await?;
     let line = last_json::<Prepared>(&prep.tail);
-    let up = async {
-        if prep.timed_out {
-            bail!("{}", if cancelled() { "cancelled" } else { "the copy did not come up within twice the recipe's time" });
-        }
-        let url = match &line {
-            Some(Prepared { ok: true, url: Some(url), .. }) => url,
-            _ => bail!("the recipe did not bring the copy up: {}", not_up(line.as_ref(), &prep)),
-        };
-        // Once: after a takeover past the teardown, the copy is down and would answer nothing.
-        let http: String = cx
-            .jr
-            .step(&k("http"), || async move { Ok(cx.sb().exec(&b.id, &probe_command(url), 60).await?.stdout.trim().to_string()) })
-            .await?;
-        Ok((url.clone(), http))
-    }
-    .await;
-    // As `finally` in TypeScript: a failed teardown is the error, else the error from before it.
+    // Always run finish, including after a failed startup or validation command.
     tear_down(cx, b, &k("finish"), Some(&id)).await?;
-    let (url, http) = up?;
-    if let Some(bundle) = url.strip_prefix(SIMULATOR) {
-        if http != "running" {
-            bail!("the app {bundle} was not running in the booted iOS Simulator after prepare");
-        }
-        cx.log(&format!("the app {bundle} came up in the iOS Simulator and went down cleanly"));
-        return Ok(());
+    if prep.timed_out {
+        bail!("{}", if cancelled() { "cancelled" } else { "the copy did not come up within twice the recipe's time" });
     }
-    let answered = http.len() == 3 && matches!(http.as_bytes()[0], b'2' | b'3') && http.bytes().all(|c| c.is_ascii_digit());
-    if !answered {
-        bail!("the copy answered HTTP {} at {url}", if http.is_empty() { "nothing" } else { &http });
-    }
-    cx.log(&format!("the copy came up at {url} (HTTP {http}) and went down cleanly"));
+    let Some(Prepared { ok: true, url: Some(_), .. }) = &line else {
+        bail!("the recipe did not bring the copy up: {}", not_up(line.as_ref(), &prep));
+    };
+    cx.log("the copy passed preparation and went down cleanly");
     Ok(())
 }
 
@@ -203,7 +181,7 @@ fn not_up(line: Option<&Prepared>, prep: &LongResult) -> String {
 
 /// The `prepare` of the recipe check, on the checkout as it is.
 fn copy_check_command(b: &Sbx, fork: bool, run: &str) -> String {
-    format!("cd {} && gespann verify prepare --recipe {} --pr 0 --head HEAD --base HEAD{} --run {run}", b.repo, b.recipe, if fork { " --fork" } else { "" })
+    format!("cd {} && gespann verify prepare --recipe {} --pr 0 --head HEAD --base HEAD --validate-copy{} --run {run}", b.repo, b.recipe, if fork { " --fork" } else { "" })
 }
 
 /// The run id of a recipe check (12 hex characters, as `--run` takes them): the same for the same job and
@@ -214,21 +192,9 @@ fn check_id(job_id: i64, pre: &str) -> String {
     format!("{:012x}", h & 0xffff_ffff_ffff)
 }
 
-/// An iOS app's copy: `env.url` names its bundle id on the booted simulator.
-const SIMULATOR: &str = "ios-simulator://";
-
-/// How the check sees that the copy answers: the URL's HTTP status, or for an iOS app "running" when
-/// the booted simulator runs it.
-fn probe_command(url: &str) -> String {
-    match url.strip_prefix(SIMULATOR) {
-        Some(bundle) => format!("xcrun simctl spawn booted launchctl list 2>/dev/null | grep -qF {} && echo running || echo stopped", q(&format!("UIKitApplication:{bundle}["))),
-        None => format!("curl -s -o /dev/null -w '%{{http_code}}' --max-time 30 {}", q(url)),
-    }
-}
-
 #[cfg(test)]
-mod probe_tests {
-    use super::{not_up, probe_command, Prepared};
+mod tests {
+    use super::{not_up, Prepared};
     use crate::sandbox::LongResult;
 
     fn prep(tail: &str, exit_code: Option<i32>) -> LongResult {
@@ -274,11 +240,6 @@ mod probe_tests {
         }
     }
 
-    #[test]
-    fn an_ios_app_is_checked_in_the_simulator_a_web_copy_over_http() {
-        assert_eq!(probe_command("ios-simulator://com.acme.shop"), "xcrun simctl spawn booted launchctl list 2>/dev/null | grep -qF 'UIKitApplication:com.acme.shop[' && echo running || echo stopped");
-        assert_eq!(probe_command("http://127.0.0.1:3000"), "curl -s -o /dev/null -w '%{http_code}' --max-time 30 'http://127.0.0.1:3000'");
-    }
 }
 
 #[derive(Debug, Deserialize)]

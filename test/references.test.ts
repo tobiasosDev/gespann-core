@@ -12,6 +12,9 @@ import { testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { finish, prepare } from "../src/verify/run.ts";
 import { judge } from "../src/verify/verdict.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 /** A PNG of a screen: the signature and enough bytes to be more than an icon. */
 const PNG = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.alloc(2048, 1)]);
@@ -191,7 +194,7 @@ test("the tester's context: images of GitHub, Linear and Jira issues first, then
   ]);
 });
 
-const recipe = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:1\n');
+const recipe = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: $TEST_COPY_URL\n');
 const check = { expect: "Cart", observed: "ok", result: "pass", proof: ["cart.png"] };
 const verdict = (kind: string, references: object[]) => JSON.stringify({ verdict: kind, summary: "s", checks: [check], references, proof: ["cart.png"] });
 const target = { image: "reference-1.png", target: true, why: "the issue's mockup of the cart", observed: "the button sits right, as in the mockup", result: "met", proof: ["cart.png"] };

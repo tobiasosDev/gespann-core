@@ -13,6 +13,9 @@ import { renderComment } from "../src/server/comment.ts";
 import { open as openKey } from "../src/server/openrouter.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { finish, prepare } from "../src/verify/run.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 const CLOUD: JiraAccess = { url: "https://acme.atlassian.net", user: "tobi@acme.com", token: "ATATT3xFfGF0abc" };
 const DC: JiraAccess = { url: "https://jira.acme.com/jira", user: "", token: "NjQ2Mzk4OTc0NTY3OkPAT" };
@@ -280,7 +283,7 @@ test("a goal from a self-hosted Jira over http keeps its link on the run and in 
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-jira-")));
   writeFileSync(join(dir, "verify.yml"), "");
   const c = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
-  const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:1\n');
+  const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: $TEST_COPY_URL\n');
   assert.ok((await prepare(c, r)).ok);
   mkdirSync(c.out, { recursive: true });
   writeFileSync(join(c.work, "issues.json"), JSON.stringify([{ ref: "FIX-42", url: "http://jira.internal:8080/browse/FIX-42" }, { ref: "X-1", url: "javascript:alert(1)" }]));
