@@ -86,9 +86,13 @@ async fn keep_first(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, ca
 /// Copies another test's proof files from `from` to `to`, renamed with `prefix`, with their cut-outs per
 /// screen size. False when any did not come over.
 async fn copy_proof(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, carried: &[String]) -> bool {
+    missing_copies(cx, b, from, to, prefix, carried).await.is_empty()
+}
+
+async fn missing_copies(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, carried: &[String]) -> Vec<String> {
     let sb = cx.sb();
     let safe = |f: &&String| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-    let mut ok = carried.iter().all(|f| safe(&f));
+    let invalid: Vec<_> = carried.iter().filter(|f| !safe(f)).cloned().collect();
     let copy: Vec<String> = carried
         .iter()
         .filter(safe)
@@ -96,7 +100,7 @@ async fn copy_proof(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, ca
             // With the mirror, its cut-outs per screen size come along (`<stem>.size-<id>.<ext>`).
             let (stem, ext) = f.rsplit_once('.').unwrap_or((f.as_str(), ""));
             format!(
-                "cp -f {} {} 2>&1 || fail=1; for s in {}.size-*.{ext}; do [ -e \"$s\" ] || continue; cp -f \"$s\" {}\"${{s##*/}}\" 2>&1 || fail=1; done",
+                "copied=1; cp -f {} {} 2>&1 || copied=0; for s in {}.size-*.{ext}; do [ -e \"$s\" ] || continue; cp -f \"$s\" {}\"${{s##*/}}\" 2>&1 || copied=0; done; if [ $copied -eq 1 ]; then echo kept:{f}; else fail=1; fi",
                 q(&format!("{from}/{f}")),
                 q(&format!("{to}/{prefix}{f}")),
                 q(&format!("{from}/{stem}")),
@@ -109,15 +113,16 @@ async fn copy_proof(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, ca
             Ok(r) if r.exit_code == Some(0) => {}
             Ok(r) => {
                 cx.log(&format!("✗ some screenshots of another test were not kept: {}", cut(r.stdout.trim(), 400)));
-                ok = false;
+                let kept: std::collections::HashSet<_> = r.stdout.lines().filter_map(|line| line.strip_prefix("kept:")).collect();
+                return carried.iter().filter(|f| !kept.contains(f.as_str())).cloned().collect();
             }
             Err(e) => {
                 cx.log(&format!("✗ some screenshots of another test were not kept: {e:#}"));
-                ok = false;
+                return carried.to_vec();
             }
         }
     }
-    ok
+    invalid
 }
 
 /// Puts what the first test settled next to the second test's work: its proof files in the second's out
@@ -571,16 +576,11 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let (mut compared, carried) = confirm_on_base(judged, base, on, &why);
     let (from, to) = (format!("{bdir}/out"), format!("{dir}/out"));
     let missing = cx.jr.step("base.copy-citations", || async {
-        let mut missing = Vec::new();
-        for file in &carried {
-            if !copy_proof(cx, b, &from, &to, BASE, std::slice::from_ref(file)).await {
-                missing.push(format!("{BASE}{file}"));
-            }
-        }
-        Ok(missing)
+        Ok(missing_copies(cx, b, &from, &to, BASE, &carried).await
+            .into_iter().map(|file| format!("{BASE}{file}")).collect::<Vec<_>>())
     }).await?;
     if !missing.is_empty() {
-        let warning = format!("These base screenshots could not be published: {}. Rerun verification to collect them.", missing.join(", "));
+        let warning = format!("Could not confirm publication of these base screenshots: {}. Rerun verification to collect them.", missing.join(", "));
         compared["verdict"]["summary"] = format!("{} {warning}", compared["verdict"]["summary"].as_str().unwrap_or("")).into();
         compared["proofWarnings"] = json!([warning]);
     }
