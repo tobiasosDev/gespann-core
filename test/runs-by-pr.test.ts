@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { counts, groupByPr, mergeRuns, result, type RunLike, total, usualSeconds } from "../web/src/runs.ts";
+import { counts, groupByPr, keepWithOlder, mergeRuns, result, type RunLike, total, usualSeconds } from "../web/src/runs.ts";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
@@ -189,6 +189,41 @@ test("older pages merge under the newest runs: each run once, the newer copy win
   ]);
 });
 
+test("a run that arrives while older runs are on screen pushes none of them off the list", () => {
+  const db = new Db(":memory:");
+  const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
+  const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
+  const add = (i: number) => {
+    const id = db.createRun({ project_id: p, pr: i, title: `PR ${i}`, head: "h", base: "b", base_ref: "main", token: `t${i}` });
+    db.updateRun(id, { status: "done", outcome: "PASS" });
+  };
+  for (let i = 0; i < 160; i++) add(i);
+  // The page polls the newest 50; "Show older runs" continues below the oldest run on screen.
+  const newest = db.runs(p, 50);
+  const olderPage = db.runsPage(p, { before: newest[newest.length - 1]?.id, limit: 100 }).runs;
+  const kept = keepWithOlder(newest, olderPage);
+  assert.equal(mergeRuns(newest, kept).length, 150);
+  // A new run: the polled newest 50 move up by one, and the run that was 50th is no longer among them.
+  add(160);
+  const polled = db.runs(p, 50);
+  assert.ok(!polled.some((r) => r.id === newest[newest.length - 1]?.id));
+  const shown = mergeRuns(polled, kept);
+  assert.equal(shown.length, 151, "every run shown before is still shown, plus the new one");
+  assert.deepEqual(
+    shown.map((r) => r.id),
+    db.runs(p, 151).map((r) => r.id),
+    "no gap: the list is the newest 151 runs, newest first",
+  );
+});
+
+test("kept runs never include a running or queued copy that could go stale", () => {
+  const run = (id: number, status: RunLike["status"]) => ({ id, status });
+  assert.deepEqual(
+    keepWithOlder([run(9, "running"), run(8, "queued"), run(7, "done")], [run(3, "done")]).map((r) => r.id),
+    [7, 3],
+  );
+});
+
 test("API: the project says how many runs it has, and /runs pages through the rest under the user's filter", async () => {
   const db = new Db(":memory:");
   db.setSetting("github_app", JSON.stringify({ appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" }));
@@ -214,5 +249,14 @@ test("API: the project says how many runs it has, and /runs pages through the re
   assert.deepEqual(failed.json.counts, { pass: 90, fail: 30 }, "counts ignore the result filter, so each choice shows its number");
   assert.equal((await get("/runs?q=%2317")).json.runs.length, 1);
   assert.equal((await get("/runs?result=FAILED")).status, 400);
-  assert.equal((await get("/runs?limit=100000")).json.runs.length, 120, "the limit is capped, not refused");
+  for (let i = 120; i < 260; i++) db.createRun({ project_id: p, pr: i, title: `PR ${i}`, head: "h", base: "b", base_ref: "main", token: `t${i}` });
+  const capped = await get("/runs?limit=100000");
+  assert.deepEqual([capped.json.runs.length, capped.json.more], [200, true], "the limit is capped at 200, not refused");
+
+  // Another user, signed in, sees neither the project nor its runs.
+  const other = db.upsertUser({ github_id: 2, login: "x", name: null, avatar: null });
+  db.createSession("o".repeat(64), other.id);
+  const theirs = await server.request(`/api/projects/${p}/runs`, { headers: { Cookie: `gs=${"o".repeat(64)}`, "x-gespann": "1" } });
+  assert.equal(theirs.status, 404);
+  assert.equal((await server.request(`/api/projects/${p}/runs`, { headers: { "x-gespann": "1" } })).status, 401);
 });
