@@ -331,9 +331,9 @@ export function createApp(d: AppDeps): Hono<Env> {
     const run = db.run_(Number(c.req.param("id")));
     if (!run) throw new HttpError(404, "run not found");
     const job = db.jobs(run.project_id, 500).find((j) => j.run_id === run.id);
-    return c.json({ ...run, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), job: job ? { status: job.status, error: job.error, log: job.log } : null });
+    return c.json(filterEvidence({ ...run, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), job: job ? { status: job.status, error: job.error, log: job.log } : null }, db.evidence(run.id)));
   });
-  app.get("/ops/projects/:id/jobs", (c) => c.json(db.jobs(Number(c.req.param("id")), 20)));
+  app.get("/ops/projects/:id/jobs", (c) => c.json(db.jobs(Number(c.req.param("id")), 20).map((job) => job.run_id ? filterEvidence(job, db.evidence(job.run_id)) : job)));
 
   app.get("/api/me", (c) => {
     const u = c.get("user");
@@ -722,7 +722,14 @@ export function createApp(d: AppDeps): Hono<Env> {
   // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
   const runRows = (projectId: number, runs: Run[]) => {
     const ciWait = db.runsWaitingForChecks(projectId);
-    return runs.map((r) => ({ ...r, title: r.title && db.evidence(r.id)(r.title), error: r.error && db.evidence(r.id)(r.error), waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") }));
+    return runs.map((r) => {
+      const filter = db.evidence(r.id);
+      const safe = filterEvidence(r, filter);
+      for (const key of ["verdict", "progress", "files", "conflict", "tracker_context", "ci_failed"] as const) {
+        if (r[key]) Object.assign(safe, { [key]: JSON.stringify(filterEvidence(JSON.parse(r[key]!), filter)) });
+      }
+      return { ...safe, waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") };
+    });
   };
 
   app.get("/api/projects/:id", (c) => {

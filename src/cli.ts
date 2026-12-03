@@ -1,3 +1,4 @@
+import { outputFilter } from "./verify/output.ts";
 import { writeProgress } from "./verify/timings.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -172,8 +173,13 @@ async function cmdProxy(args: Args, internal: boolean) {
   let cfg: ProxyConfig;
   let secret: string;
   if (internal) {
-    cfg = JSON.parse(readFileSync(need(str(args, "config"), "--config"), "utf8")) as ProxyConfig;
     secret = await readStdin();
+    const redact = outputFilter([secret]);
+    process.setUncaughtExceptionCaptureCallback((err) => {
+      process.stderr.write(redact(err.message) + "\n", () => process.exit(1));
+    });
+    try { cfg = JSON.parse(readFileSync(need(str(args, "config"), "--config"), "utf8")) as ProxyConfig; }
+    catch { throw new Error("Could not read the proxy configuration"); }
   } else {
     const preset = args._[1] ? PRESETS[args._[1]] : undefined;
     if (args._[1] && !preset) throw new Error(`unknown preset ${args._[1]}; known: ${Object.keys(PRESETS).join(", ")}`);
@@ -194,7 +200,7 @@ async function cmdProxy(args: Args, internal: boolean) {
     };
   }
   if (!Number.isInteger(cfg.budget) || cfg.budget < 0) throw new Error("--budget: a whole number of real calls");
-  const p = await startProxy(cfg, secret);
+  const p = await startProxy(cfg, secret).catch((err: Error) => { throw new Error(outputFilter([secret])(err.message)); });
   const urlFile = str(args, "url-file");
   if (urlFile) writeFileSync(urlFile, `${p.url}\n`);
   say(JSON.stringify({ url: p.url, live: cfg.live }));
@@ -273,6 +279,7 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
                                          (used by the orchestrator)
   shot <file.png>                        save a screenshot of the desktop (for the tester)
   progress <work>                        timestamp and save tester progress from JSON on stdin
+  repair-github-secret <field>           replace an overridden GitHub App field on the current key
   rotate-secrets                         migrate stored credentials with the services stopped
   serve                                  run the gespann web service (see docs/self-host.md)
 
@@ -302,6 +309,12 @@ export async function main(argv: string[]): Promise<void> {
   if (cmd === "shot") {
     if (!screenshot(need(args._[1], "file"))) throw new Error("no screenshot tool worked (import, scrot, ffmpeg, xwd)");
     return say(resolve(args._[1] as string));
+  }
+  if (cmd === "repair-github-secret") {
+    const { repairGithubSecret } = await import("./server/rotate-secrets.ts");
+    const { loadConfig } = await import("./server/config.ts");
+    repairGithubSecret(loadConfig(), need(args._[1], "GitHub App field"));
+    return say("Stored GitHub App field replaced.");
   }
   if (cmd === "rotate-secrets") {
     const { migrateSecrets } = await import("./server/rotate-secrets.ts");

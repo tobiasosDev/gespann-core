@@ -504,7 +504,9 @@ Subscribe the GitHub App to the Repository event (Metadata: read). Installation 
    `.session-secret` beside the database. Run `gespann rotate-secrets`.
    A normal restart respects GitHub App environment overrides. If maintenance
    identifies a dormant unreadable field, restore its matching key or replace
-   that stored field from the working GitHub App configuration before retrying.
+   that stored field on the current key using `gespann repair-github-secret privateKey`
+   (also accepts `webhookSecret` and `clientSecret`). Run this with the working
+   override while the existing services are still online, then retry maintenance.
 4. If interrupted, rerun with the same two keys. Keep both with any intermediate
    backup. The command checks every encrypted row with the active key before
    reporting completion. Restart the upgraded server and workers with the new

@@ -1,3 +1,5 @@
+import { outputFilter } from "../verify/output.ts";
+import { seal } from "./openrouter.ts";
 import { openStoredSecret } from "./rotate-secrets.ts";
 import { assignedRoute, workerAssignment } from "./assignment.ts";
 import { checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
@@ -317,12 +319,21 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     if (!p) return notFound(c, "project");
     if (p.source) return c.json({ error: `project ${p.id} is a local repository: fetch its bundle instead` }, 409);
     try {
-      return c.json({ token: await d.github().checkoutToken(p.installation_id, p.repo_id) }, 200, { "Cache-Control": "no-store" });
+      const token = await d.github().checkoutToken(p.installation_id, p.repo_id);
+      // Older workers request a token by project. Protect evidence for concurrent runs on that project.
+      if (db.sql.prepare("select 1 from sqlite_master where name='job_steps' and type='table'").get()) {
+        const forms = [token, Buffer.from(`x-access-token:${token}`).toString("base64")];
+        const key = "output.checkout." + createHash("sha256").update(token).digest("hex");
+        db.sql.prepare("insert or ignore into job_steps(job_id,key,result) select id,?,? from jobs where project_id=? and run_id is not null and status='running'").run(key, seal(config.sessionSecret, JSON.stringify(forms)), p.id);
+      }
+      return c.json({ token }, 200, { "Cache-Control": "no-store" });
     } catch (err) {
       // JSON parser errors can quote the response body, which may contain a credential.
       const message = err instanceof SyntaxError ? "GitHub returned invalid JSON"
         : err instanceof Error ? err.message : String(err);
-      console.error(JSON.stringify({ level: "error", at: "checkout token", project: p.id, message }));
+      const run = db.sql.prepare("select run_id from jobs where project_id=? and status='running' and run_id is not null limit 1").get(p.id);
+      const safe = run ? db.evidence(Number(run.run_id))(message) : outputFilter()(message);
+      console.error(JSON.stringify({ level: "error", at: "checkout token", project: p.id, message: safe }));
       if (err instanceof GithubError) {
         if (err.status >= 500 || [408, 429].includes(err.status) || err.rateLimited) {
           return c.json({ error: "GitHub is temporarily unable to issue a checkout token." }, 502);

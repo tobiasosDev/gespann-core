@@ -1,3 +1,4 @@
+import { runnerProtocol } from "./runner-protocol.mjs";
 import assert from "node:assert/strict";
 import { listen } from "./child.mjs";
 import { b } from "./github.mjs";
@@ -20,7 +21,8 @@ function verdict(outcome) {
 
 // Same script and result protocol as jobs_takeover.rs, over the real remote provider.
 // Commands are matched as data. This fake never runs a shell or launches a model.
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 } = {}) {
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, realRunner = false } = {}) {
+  let cli;
   const processes = new Map();
   const boxes = new Map();
   const latestRun = new Map();
@@ -30,7 +32,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
   const kills = [];
   const removed = [];
   let nextBox = 0;
-  const url = await listen(t, (method, { pathname: path, searchParams }, body, headers) => {
+  const url = await listen(t, async (method, { pathname: path, searchParams }, body, headers) => {
     assert.equal(headers.authorization, `Bearer ${sandboxToken}`);
     const ok = (body = {}) => ({ body });
     const missing = { status: 404, body: {} };
@@ -102,6 +104,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
       if (command.includes("gespann verify prepare")) {
         assert.ok(run, "prepare selects a CLI run ID");
         process.prepare = run;
+        if (realRunner && !cli) cli = await runnerProtocol(t, verdict("PASS"), png, run);
         latestRun.set(id, run);
         prepares.push(process);
       }
@@ -139,7 +142,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         const result = verdict(outcome);
         const out = `${process.work.slice(0, -"/work".length)}/out`;
         files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
-        files.set(`${process.work}/result.json`, Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
+        files.set(`${process.work}/result.json`, cli?.result ?? Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
         if (outcome !== "BLOCKED") files.set(`${out}/cart.png`, png);
         return exited();
       }
@@ -148,8 +151,8 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         files.set("/home/user/gespann/run-data/data.json", Buffer.from('{"states":[]}'));
         return exited();
       }
-      if (process.prepare) return exited(JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare }));
-      if (process.finish) return exited(JSON.stringify({ outcome: "PASS", teardownErrors: [], run: process.finish }));
+      if (process.prepare) return exited(cli?.prepare ?? JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare }));
+      if (process.finish) return exited(cli?.finish ?? JSON.stringify({ outcome: "PASS", teardownErrors: [], run: process.finish }));
       return exited();
     }
     assert.fail(`Unexpected sandbox request ${method} ${path}`);
