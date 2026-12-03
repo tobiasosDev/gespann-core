@@ -91,3 +91,12 @@ test("a base comparison can answer a single flag state", () => {
   assert.deepEqual(judge(raw, () => true, [], [], [], [], { baseComparison: true }).problems, []);
   assert.ok(judge(raw, () => true).problems.length);
 });
+
+test("a text attachment cannot answer whether the failure existed on the base", () => {
+  const raw = JSON.stringify({ verdict:"FAIL", summary:"base", proof:["notes.txt"], checks:[
+    { expect:"cart opens", observed:"error", result:"fail", same:true, proof:["notes.txt"], captured:["notes.txt"] },
+  ] });
+  const result = judge(raw, () => true, [], [], [], [], { baseComparison: true });
+  assert.equal(result.outcome, "BLOCKED");
+  assert.equal(result.verdict?.checks[0]?.same, undefined);
+});

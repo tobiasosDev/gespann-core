@@ -1,3 +1,4 @@
+import { capturedFor, recordCapture } from "./captures.ts";
 import { localSpan, snapshotTimings } from "./timings.ts";
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -280,7 +281,7 @@ function proxyCounts(ctx: RunContext, r: Recipe): void {
     const parts = [`${s.replayed} replayed`, `${s.live} real`, `${s.missed} without an answer${s.overBudget ? ` (${s.overBudget} over budget)` : ""}`];
     // An all-live proxy can replay only a carried answer during a retest.
     const carried = u.proxyMode === "all" && s.replayed > 0;
-    return { ...u, ...(carried ? { proxyMode: "miss" as const } : {}), real: s.live > 0, why: `${u.why} · ${parts.join(", ")}` };
+    return { ...u, byCheck: s.byCheck ?? {}, ...(carried ? { proxyMode: "miss" as const } : {}), real: s.live > 0, why: `${u.why} · ${parts.join(", ")}` };
   });
   if (changed) writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(next, null, 2)}\n`);
 }
@@ -779,6 +780,8 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
       if (file === "env" || file === DATA_FILE || file.endsWith(".exit") || file.endsWith(".exit.tmp")) rmSync(join(ctx.work, file), { force: true });
     }
   }
+  rmSync(join(ctx.work, "captures"), { recursive: true, force: true });
+  rmSync(join(ctx.work, "capture-flags.jsonl"), { force: true });
   const state: State = { services: [], alongside: [] };
   const watched: WatchedService[] = [];
   save(ctx, state);
@@ -996,7 +999,7 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   return errors;
 }
 
-export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, baseComparison = false): Promise<Finished> {
+export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, baseComparison = false, comparisonWorker = true): Promise<Finished> {
   mkdirSync(ctx.work, { recursive: true });
   const timing = snapshotTimings(ctx.work);
   useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
@@ -1033,8 +1036,16 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, b
       flagKeys(ctx),
       images.map((i) => i.file),
       focusChecks(progress),
-      { baseComparison, progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work) },
+      { capture: (check, file) => capturedFor(ctx.work, ctx.out, ctx.run, check, file), baseComparison, progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work) },
     );
+    if (!comparisonWorker && judged.outcome !== "FAIL" && judged.verdict?.checks.some((c) => c.pre_existing)) {
+      for (const check of judged.verdict.checks.filter((c) => c.pre_existing)) {
+        delete check.pre_existing;
+        check.result = "blocked";
+        check.observed += " The worker cannot verify comparison evidence. Update the worker and rerun verification.";
+      }
+      judged.outcome = judged.verdict.verdict = "BLOCKED";
+    }
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {
       const url = issues.find((i) => i.ref.trim().toLowerCase() === g.issue.trim().toLowerCase())?.url;
@@ -1129,6 +1140,7 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   if (output) appendFileSync(logFile(ctx), output);
   const ok = !res.error && res.status === 0;
   log(ctx, `${ok ? "✓" : "✗"} flag ${key} ${state}${ok ? "" : ` (exit ${res.status ?? res.signal ?? res.error?.message})`}`);
+  appendFileSync(join(ctx.work, "capture-flags.jsonl"), JSON.stringify({ key, state: ok ? state : null }) + "\n");
   return { ok, output };
 }
 
@@ -1207,6 +1219,7 @@ export function screenshot(file: string): boolean {
   const work = join(dirname(resolve(file)), "..", "work");
   const end = existsSync(join(work, "context.json")) ? localSpan(work, "Screenshot", basename(file)) : null;
   const ok = capture(file);
+  if (ok && end) recordCapture(work, file);
   end?.(ok);
   return ok;
 }

@@ -3,6 +3,7 @@ export type CheckResult = "pass" | "fail" | "blocked" | "not_applicable";
 export type GoalResult = "met" | "missed" | "blocked";
 
 export interface Check {
+  captured?: string[];
   /** A stable ID from this attempt's progress.json. */
   id?: string;
   expect: string;
@@ -316,7 +317,7 @@ function validateSkip(v: Entry, problems: string[]): void {
  * match fails the PR like a missed goal. Progress checks are reconciled with this attempt's verdict
  * by ID before a repair merges results from the previous attempt.
  */
-export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = [], attempt: { progress?: string; observedProgress?: string; settled?: Entry; baseComparison?: boolean } = {}): Judged {
+export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = [], attempt: { capture?: (check: Entry, file: string) => boolean; progress?: string; observedProgress?: string; settled?: Entry; baseComparison?: boolean } = {}): Judged {
   const focused = new Set(focus.map(sameCheck));
   if (raw === null) return { verdict: null, outcome: "FAIL", problems: ["the tester wrote no verdict.json"] };
   let v: unknown;
@@ -333,6 +334,13 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   if (!KINDS.has(string(v.verdict))) problems.push("verdict must be PASS, FAIL, BLOCKED or SKIP");
   validatePlan(attempt, v, problems, notes);
   // The repair merge can substitute a result from the first test or discard an entry from the second.
+  // Capture evidence comes from the runner, never from fields supplied in verdict.json.
+  for (const check of entriesOf(v, "checks")) {
+    delete check.captured;
+    const files = check.proof ?? (entriesOf(v, "checks").length === 1 ? v.proof : []);
+    const captured = proofFiles(files).filter((file) => attempt.capture?.(check, file));
+    if (captured.length) check.captured = captured;
+  }
   const entries = problems.length || !attempt.settled ? v : mergeSettled(attempt.settled, v);
   const written = string(entries.verdict);
   const checks: Check[] = [];
@@ -352,6 +360,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (!!flag !== (state !== undefined)) problems.push("a flag check needs both flag and state");
     checks.push({
       ...(id ? { id } : {}),
+      ...(Array.isArray(c.captured) ? { captured: proofFiles(c.captured) } : {}),
       expect: string(c.expect),
       observed: string(c.observed),
       result: result as CheckResult,
@@ -444,6 +453,16 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   const all = [...proof, ...checks.flatMap((c) => c.proof ?? []), ...goals.flatMap((g) => g.proof ?? []), ...refs.flatMap((r) => r.proof ?? [])];
   const missing = [...new Set(all.filter((f) => f.includes("/") || f.startsWith(".") || !proofExists(f)))];
   if (missing.length) problems.push(`proof files missing: ${missing.join(", ")}`);
+  if (attempt.baseComparison && !problems.length) {
+    for (const check of checks) {
+      if (check.result !== "blocked" && !check.captured?.length) {
+        delete check.same;
+        check.result = "blocked";
+        check.observed += " No screenshot from this check was verified. Rerun the base comparison.";
+      }
+    }
+    if (checks.some((c) => c.result === "blocked") && !checks.some(failed) && !missed) kind = verdict.verdict = "BLOCKED";
+  }
   return { verdict, outcome: problems.length ? "FAIL" : (kind as VerdictKind), problems, ...(notes.length ? { notes } : {}) };
 }
 

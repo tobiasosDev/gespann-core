@@ -369,7 +369,7 @@ export function basePrompt(t: TesterInput & { claims: Claim[] }): string {
     "",
     "Steps:",
     "1. Run each check the way the PR's tester did: the same steps, the same data, the same screen sizes. Look for the same failure. Do not test anything else.",
-    `2. Save one screenshot per check with \`gespann shot ${t.out}/<short-name>.png\`, at the moment that proves what you saw.`,
+    `2. Use gespann progress ${t.work} to mark exactly one check running before exercising it. Give it a unique id, the exact expectation, flag and state. Use the same id in verdict.json. Save one screenshot per check with \`gespann shot ${t.out}/<short-name>.png\`, at the moment that proves what you saw.`,
     `3. Write ${t.out}/verdict.json, exactly this shape:`,
     `   {"verdict":"FAIL"|"PASS"|"BLOCKED","summary":"one sentence","checks":[{"expect":"the check's text, exactly as given above","observed":"what you saw on the base","result":"fail"|"pass"|"blocked","same":true|false,"proof":["file.png"]}],"proof":["file names in ${t.out}"]}`,
     "   One entry per check above, in the same order, its \"expect\" copied character for character, the screen size in brackets included: gespann matches your answer to the check by that text, and a check without its answer stays blocked. result fail with same true: it fails here the way the PR's tester described (the same symptom at the same place). result fail with same false: it fails here too, but differently. pass: it works on the base. blocked: you could not run it here (the feature does not exist on the base, the copy lacks something); say what in observed.",

@@ -286,7 +286,7 @@ impl Sandboxes for FakeSandboxes {
             let judged = if path.contains("/runs/00000000ba5e/") {
                 let (result, observed) = if same { ("fail", "the total is off by one here too") } else { ("pass", "the total is right") };
                 serde_json::json!({
-                    "verdict": {"verdict": "FAIL", "summary": "on main", "checks": [{"expect": "the total is right", "observed": observed, "result": result, "same": same, "proof": ["total.png"]}], "proof": ["total.png"]},
+                    "verdict": {"verdict": "FAIL", "summary": "on main", "checks": [{"expect": "the total is right", "observed": observed, "result": result, "same": same, "captured":["total.png"], "proof": ["total.png"]}], "proof": ["total.png"]},
                     "outcome": "FAIL", "problems": []
                 })
             } else {

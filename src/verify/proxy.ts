@@ -75,6 +75,7 @@ export interface ProxyConfig {
 }
 
 export interface ProxyStats {
+  byCheck?: Record<string, string[]>;
   replayed: number;
   live: number;
   missed: number;
@@ -588,6 +589,13 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
 
     const startedAt = new Date().toISOString();
     const check = activeCheck(cfg.progress);
+    const used = (mode: string) => {
+      if (!cfg.progress) return;
+      const id = check?.id ?? "*";
+      const uses = stats.byCheck ??= Object.create(null) as Record<string, string[]>;
+      const modes = uses[id] ??= [];
+      if (!modes.includes(mode)) modes.push(mode);
+    };
     const deadline = AbortSignal.timeout(timeoutMs);
     const disconnected = new AbortController();
     res.once("close", () => disconnected.abort());
@@ -634,6 +642,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
       const file = modernFile ?? oldFile;
       const recorded = file && readRecording(file);
       if (recorded && eligible(recorded) && (file === oldFile ? recorded.request.headers === undefined : variantKey(recorded.request) === id)) {
+        used("replay");
         stats.replayed++;
         saveStats();
         // The n-th identical call gets the n-th recorded answer, or the last one (a retry after it).
@@ -649,6 +658,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
       }
 
       const miss = (reason: string, why: string, type = "gespann_replay_miss") => {
+        used("miss");
         stats.missed++;
         if (type === "gespann_budget") stats.overBudget++;
         saveStats();
@@ -661,6 +671,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
       if (stats.live >= cfg.budget) return miss("budget_exhausted", `the run's budget of ${cfg.budget} real calls is spent`, "gespann_budget");
       if (cfg.live === "miss") event("replay_miss", "not_recorded");
 
+      used("live");
       stats.live++;
       saveStats();
       const headers: Record<string, string> = {};
@@ -765,7 +776,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
 export function readStats(file: string): ProxyStats {
   try {
     const s = JSON.parse(readFileSync(file, "utf8")) as Partial<ProxyStats>;
-    return { replayed: s.replayed ?? 0, live: s.live ?? 0, missed: s.missed ?? 0, overBudget: s.overBudget ?? 0 };
+    return { ...(s.byCheck ? { byCheck: s.byCheck } : {}), replayed: s.replayed ?? 0, live: s.live ?? 0, missed: s.missed ?? 0, overBudget: s.overBudget ?? 0 };
   } catch {
     return { replayed: 0, live: 0, missed: 0, overBudget: 0 };
   }

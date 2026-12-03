@@ -570,14 +570,19 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let why = unavailable.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
     let (mut compared, carried) = confirm_on_base(judged, base, on, &why);
     let (from, to) = (format!("{bdir}/out"), format!("{dir}/out"));
-    let copy_error: Option<String> = cx.jr.step("base.evidence", || async {
-        let kept = cx.jr.step("base.keep", || keep_first(cx, b, &from, &to, BASE, &carried, &compared)).await;
-        Ok(kept.err().map(|e| format!("the base evidence could not be saved: {}", cut(&cx.public(&format!("{e:#}")), 300))))
+    let missing = cx.jr.step("base.copy-citations", || async {
+        let mut missing = Vec::new();
+        for file in &carried {
+            if !copy_proof(cx, b, &from, &to, BASE, std::slice::from_ref(file)).await {
+                missing.push(format!("{BASE}{file}"));
+            }
+        }
+        Ok(missing)
     }).await?;
-    if let Some(why) = copy_error {
-        compared = confirm_on_base(judged, None, on, &why).0;
-        cx.jr.step("base.inconclusive", || keep_first(cx, b, &from, &to, BASE, &[], &compared)).await?;
+    if !missing.is_empty() {
+        compared["proofWarnings"] = json!([format!("These base screenshots could not be published: {}. Rerun verification to collect them.", missing.join(", "))]);
     }
+    cx.jr.step("base.publish", || keep_first(cx, b, &from, &to, BASE, &[], &compared)).await?;
     let judged = compared;
     let outcome = judged["outcome"].as_str().unwrap_or("FAIL").to_string();
     let message = if outcome == "BLOCKED" {
@@ -864,7 +869,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let wait = if cx.stopped() { 0 } else { 600 };
     let tested_head = if claims.is_some() { &run.base } else { &run.head };
     let comparison = if claims.is_some() { " --base-comparison" } else { "" };
-    let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}{comparison}", b.repo, b.recipe, run.pr, tested_head, run.base));
+    let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}{comparison} --comparison-worker", b.repo, b.recipe, run.pr, tested_head, run.base));
     let cancelled = || cx.stopped();
     // Always tear down the copy. A takeover must rejudge if it can now deliver the saved plan.
     let finish_key = k(if saved_plan.is_ok() { "finish" } else { "finish.without-plan" });

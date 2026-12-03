@@ -855,19 +855,26 @@ pub fn base_claims(j: Option<&Value>) -> Vec<Value> {
 /// test's proof files to keep, renamed with `BASE`.
 pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str) -> (Value, Vec<String>) {
     let mut judged = judged.clone();
-    let modes = |j: &Value| -> std::collections::BTreeMap<String, String> {
-        j["access"].as_array().into_iter().flatten().filter_map(|a|
-            Some((a["name"].as_str()?.into(), a["proxyMode"].as_str().unwrap_or(
-                if a["recorded"] == true { "recorded" } else if a["real"] == true { "direct" } else { "fake" }
-            ).into()))
-        ).collect()
+    let pr_access = judged["access"].clone();
+    let modes = |access: &Value, check: &Value| -> std::collections::BTreeMap<String, String> {
+        access.as_array().into_iter().flatten().filter_map(|a| {
+            let name = a["name"].as_str()?.to_string();
+            let id = check["id"].as_str();
+            let mode = if let Some(uses) = a["byCheck"].as_object().filter(|_| id.is_some()) {
+                let mut seen: Vec<_> = uses.get(id?).into_iter().chain(uses.get("*")).flat_map(|s| s.as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
+                seen.sort_unstable();
+                seen.dedup();
+                if seen.is_empty() { return None; }
+                seen.join(",")
+            } else if a["why"].as_str().is_some_and(|s| s.contains("may have used the fake")) {
+                "uncertain".into()
+            } else if a["recorded"] == true || a["proxyMode"].is_string() {
+                if a["real"] == true { "legacy live".into() } else { "legacy replay".into() }
+            } else if a["real"] == true { "direct".into() } else { "fake".into() };
+            Some((name, mode))
+        }).collect()
     };
-    let pr_modes = modes(&judged);
-    let mismatch = base.and_then(|b| {
-        let other = modes(b);
-        pr_modes.keys().chain(other.keys()).find(|k| pr_modes.get(*k) != other.get(*k)).cloned()
-    }).map(|service| format!("the two copies used different access modes for {service}"));
-    let base_checks = base.filter(|b| mismatch.is_none() && clean(b) && b["problems"].is_array()).and_then(|b| b["verdict"]["checks"].as_array().cloned()).unwrap_or_default();
+    let base_checks = base.filter(|b| clean(b) && b["problems"].is_array()).and_then(|b| b["verdict"]["checks"].as_array().cloned()).unwrap_or_default();
     let mut carried: Vec<String> = vec![];
     let mut unconfirmed = 0;
     let mut inconclusive = 0;
@@ -877,7 +884,7 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
     // Why a claim without an answer of its own was not confirmed.
     let why = match base {
         Some(b) if !clean(b) || !b["problems"].is_array() => "the verdict on the base was rejected",
-        Some(_) => mismatch.as_deref().unwrap_or("the test there gave no answer for this check"),
+        Some(_) => "the test there gave no answer for this check",
         None => why,
     };
     if let Some(checks) = judged["verdict"]["checks"].as_array_mut() {
@@ -886,8 +893,16 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
                 used[j] = true;
                 &base_checks[j]
             });
+            let mismatch = found.and_then(|answer| {
+                let pr = modes(&pr_access, c);
+                let other = modes(&base?["access"], answer);
+                pr.keys().chain(other.keys()).find(|k| pr.get(*k) != other.get(*k) ||
+                    pr.get(*k).is_some_and(|s| s.starts_with("legacy") || s == "uncertain")).cloned()
+            }).map(|service| format!("the two copies lack matching service use for {service}"));
+            let found = found.filter(|_| mismatch.is_none());
+            let why = mismatch.as_deref().unwrap_or(why);
             let seen = found.and_then(|b| b["observed"].as_str()).unwrap_or("").trim().to_string();
-            let proof: Vec<String> = found.and_then(|b| b["proof"].as_array().filter(|p| !p.is_empty()).or_else(|| base.filter(|_| base_checks.len() == 1)?["verdict"]["proof"].as_array())).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+            let proof: Vec<String> = found.and_then(|b| b["proof"].as_array().filter(|p| !p.is_empty()).or_else(|| base.filter(|_| base_checks.len() == 1)?["verdict"]["proof"].as_array())).into_iter().flatten().filter_map(Value::as_str).filter(|f| found.is_some_and(|b| b["captured"].as_array().is_some_and(|a| a.iter().any(|v| v == f)))).map(String::from).collect();
             for f in &proof {
                 if !carried.contains(f) {
                     carried.push(f.clone());
@@ -1511,7 +1526,7 @@ mod tests {
 
     fn on_base(result: &str, same: bool) -> Value {
         json!({ "outcome": "FAIL", "problems": [], "verdict": { "verdict": "FAIL", "summary": "", "checks": [
-            {"expect": "[Large desktop 1920x1080] the video is  readable", "observed": "black on the right", "result": result, "same": same, "proof": ["video.png"]}
+            {"expect": "[Large desktop 1920x1080] the video is  readable", "observed": "black on the right", "result": result, "same": same, "captured":["video.png"], "proof": ["video.png"]}
         ], "proof": ["video.png"] } })
     }
 
@@ -1552,6 +1567,21 @@ mod tests {
         assert_eq!(judged["outcome"], "BLOCKED");
         assert!(judged["verdict"]["checks"][1]["observed"].as_str().unwrap().contains("mail"));
         assert!(files.is_empty());
+    }
+
+    #[test]
+    fn actual_service_use_is_compared_per_check() {
+        let mut pr = claimed("PASS");
+        let mut base = on_base("fail", true);
+        pr["verdict"]["checks"][1]["id"] = json!("cart");
+        base["verdict"]["checks"][0]["id"] = json!("base-cart");
+        pr["access"] = json!([{"name":"payments","proxyMode":"miss","real":false,"byCheck":{"cart":["replay"]}}]);
+        base["access"] = json!([{"name":"payments","proxyMode":"miss","real":true,"byCheck":{"base-cart":["live"]}}]);
+        assert_eq!(confirm_on_base(&pr, Some(&base), "main", "").0["outcome"], "BLOCKED");
+        base["access"][0]["byCheck"] = json!({"base-cart":["replay"],"other":["live"]});
+        assert_eq!(confirm_on_base(&pr, Some(&base), "main", "").0["outcome"], "PASS");
+        base["verdict"]["checks"][0]["proof"] = json!(["notes.txt"]);
+        assert_eq!(confirm_on_base(&pr, Some(&base), "main", "").0["outcome"], "BLOCKED");
     }
 
     #[test]
