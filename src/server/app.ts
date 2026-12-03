@@ -91,6 +91,8 @@ export interface AppDeps {
   /** Throws when the instance has no GitHub App yet. */
   github: () => Github;
   githubReady: () => boolean;
+  /** Optional observer of accepted background webhook work. */
+  webhookTask?: (task: Promise<void>) => void;
   /** `SERVER_MODULE`: its routes, sidebar links and Settings cards. */
   module?: ServerModule | null;
   /** For calls to OpenRouter (tests pass a fake); default the global fetch. */
@@ -1114,7 +1116,11 @@ export function createApp(d: AppDeps): Hono<Env> {
     const repository = payload.repository as { id?: unknown; private?: unknown } | undefined;
     if (typeof repository?.id === "number" && typeof repository.private === "boolean") db.setRepoPrivate(repository.id, repository.private);
     const handler = event === "pull_request" ? onPullRequest : event === "issue_comment" ? onIssueComment : null;
-    if (handler) void handler(d, payload).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: `webhook ${event}`, message: err.message })));
+    if (handler) {
+      const task = handler(d, payload);
+      d.webhookTask?.(task);
+      void task.catch((err: Error) => console.error(JSON.stringify({ level: "error", at: `webhook ${event}`, message: err.message })));
+    }
     return c.json({ ok: true }, 202);
   });
 

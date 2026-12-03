@@ -36,22 +36,17 @@ function pr(sha = HEAD): PullRequest {
   };
 }
 
-/** GitHub answers after a short delay, like the real one, so callers overlap. */
-class SlowGithub {
+class FakeGithub {
   current = pr();
   checks = 0;
   cancelled: number[] = [];
-  private wait = () => new Promise((ok) => setTimeout(ok, 5));
   async pull() {
-    await this.wait();
     return this.current;
   }
   async changedFiles() {
-    await this.wait();
     return ["src/a.ts"];
   }
   async createCheck() {
-    await this.wait();
     return ++this.checks;
   }
   async updateCheck(_i: number, _r: string, id: number, f: { conclusion?: string }) {
@@ -66,13 +61,14 @@ function setup() {
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
   db.updateProject(id, { setup: "ready", active: 1, recipe: RECIPE });
-  const gh = new SlowGithub();
-  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true });
+  const gh = new FakeGithub();
+  const tasks: Promise<void>[] = [];
+  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true, webhookTask: (task) => { tasks.push(task); } });
   const webhook = async (action: string) => {
     const body = JSON.stringify({ repository: { id: 42 }, action, pull_request: gh.current, sender: { login: "x", type: "User" } });
     const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "pull_request", "x-hub-signature-256": sig } })).status, 202);
-    await new Promise((ok) => setTimeout(ok, 60)); // the handler runs after the 202
+    await Promise.all(tasks.splice(0));
   };
   const start = async () => {
     const res = await server.request(`/ops/projects/${id}/runs`, { method: "POST", body: JSON.stringify({ pr: 7 }), headers: { Authorization: "Bearer adm", "content-type": "application/json" } });
