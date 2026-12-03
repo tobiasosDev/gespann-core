@@ -12,8 +12,8 @@ mod run;
 mod setup;
 mod suggest;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 
@@ -30,6 +30,7 @@ pub(crate) struct Cx<'a> {
     pub job: &'a Job,
     /// The sandbox provider of the project's owner.
     pub sb: Arc<dyn Sandboxes>,
+    interval: Mutex<Option<(i64, Instant)>>,
 }
 
 impl Cx<'_> {
@@ -146,7 +147,7 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
         Some(Ok(None)) => Err(anyhow!("run gone")),
         Some(Err(e)) => Err(anyhow!("could not tell whether the run's pull request comes from a fork: {e:#}")),
     };
-    let cx = Cx { ctx, jr: journal.with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb };
+    let cx = Cx { ctx, jr: journal.with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb, interval: Mutex::default() };
     match fork {
         Err(e) => return failed(&cx, &p, &format!("{e:#}")).await,
         Ok(true) if !ctx.pool.providers()
@@ -205,7 +206,7 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             // A run whose test started goes on to its own stop, which ends what still runs of it.
             let started = ctx.db.step_get(job.id, "started")?.is_some();
             if run.status == "cancelled" && !started {
-                ctx.db.end_job(job.id, "cancelled", None)?;
+                ctx.db.finish_job(job.id, "cancelled", None)?;
                 return Ok(Flow::Ended);
             }
             // A PR merged or closed while its run waited (also before gespann heard of it) is not tested.
@@ -217,7 +218,7 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             if let Some(pr) = pull.filter(|pr| pr.state != "open" && !started) {
                 if ctx.ui.skip_closed(run.id).await? {
                     cx.log(&format!("skipped: the PR was {} before its test started", if pr.merged { "merged" } else { "closed" }));
-                    ctx.db.end_job(job.id, "cancelled", None)?;
+                    ctx.db.finish_job(job.id, "cancelled", None)?;
                     return Ok(Flow::Ended);
                 }
             }
@@ -248,7 +249,7 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             let admitted = admit(cx).await;
             // Closed or superseded while GitHub (or the server module) answered.
             if !started && ctx.db.run(run.id)?.is_some_and(|r| r.status == "cancelled") {
-                ctx.db.end_job(job.id, "cancelled", None)?;
+                ctx.db.finish_job(job.id, "cancelled", None)?;
                 return Ok(Flow::Ended);
             }
             if !admitted? {
@@ -333,7 +334,7 @@ async fn release_slots(cx: &Cx<'_>) {
         if s.provider.is_some() && s.provider != scope {
             continue;
         }
-        let _ = crate::timing::measured(0, "Sandbox stop", cx.sb().stop(&s.sandbox_id)).await;
+        boxes::stop_id(cx, &s.sandbox_id).await;
         if s.fork {
             match cx.sb().remove(&s.sandbox_id).await {
                 Ok(()) => {

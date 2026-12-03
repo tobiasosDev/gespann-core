@@ -315,8 +315,9 @@ test("publishJobCaps writes the module's priority next to its cap; a rise lets m
 
 test("internal API: admit asks the server module; ended tells it once per job", async () => {
   const ends: ModuleJobEnd[] = [];
+  const ready: number[] = [];
   let answer: () => string | null = () => null;
-  const module: ServerModule = { name: "billing", admit: () => answer(), jobEnded: (e) => void ends.push(e) };
+  const module: ServerModule = { name: "billing", admit: () => answer(), sandboxReady: (_, at) => void ready.push(at), jobEnded: (e) => void ends.push(e) };
   const { db, p, call } = setup({ module });
   const job = db.enqueue(p, "suggest");
   assert.deepEqual((await call("POST", `/internal/jobs/${job}/admit`)).body, { refused: null });
@@ -334,10 +335,14 @@ test("internal API: admit asks the server module; ended tells it once per job", 
   assert.deepEqual((await call("POST", `/internal/jobs/${job}/ended`)).body, {});
   assert.equal(ends.length, 0);
   startJob(db, job);
+  db.sql.prepare("insert into sandbox_intervals (job_id, ready_ms, elapsed_ms) values (?, 1000, null), (?, 1500000, 180000)").run(job, job);
+  await call("POST", `/internal/jobs/${job}/sandbox-ready`);
+  assert.deepEqual(ready, [1000]);
   endJob(db, job, "done");
   await call("POST", `/internal/jobs/${job}/ended`);
   await call("POST", `/internal/jobs/${job}/ended`);
   assert.equal(ends.length, 1);
+  assert.deepEqual(ends[0]?.sandboxIntervals.map((i) => ({ ...i })), [{ readyMs: 1000, elapsedMs: null }, { readyMs: 1500000, elapsedMs: 180000 }]);
   assert.deepEqual([ends[0]?.jobId, ends[0]?.status, ends[0]?.owner.login], [job, "done", "tobi"]);
   assert.ok(db.job(job)?.ended_noted);
 
