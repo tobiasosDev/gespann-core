@@ -317,8 +317,11 @@ fn listed(list: &[(&str, &str, &str)]) -> BTreeSet<(String, String)> {
     list.iter().map(|(a, w, _)| (a.to_string(), w.to_string())).collect()
 }
 
+/// `(function, what)`.
+type Pair = (String, String);
+
 /// Sites that differ from the list: (missing, unexpected).
-fn differ(found: BTreeSet<(String, String)>, expected: BTreeSet<(String, String)>) -> (Vec<(String, String)>, Vec<(String, String)>) {
+fn differ(found: BTreeSet<Pair>, expected: BTreeSet<Pair>) -> (Vec<Pair>, Vec<Pair>) {
     (expected.difference(&found).cloned().collect(), found.difference(&expected).cloned().collect())
 }
 
