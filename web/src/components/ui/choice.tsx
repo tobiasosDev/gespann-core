@@ -1,6 +1,8 @@
 import { Check } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useId } from "react";
 import { cn } from "../../cn.ts";
+import { useControllable } from "./state.ts";
+import "./ui.css";
 
 /** Arrow keys, Home and End move between the options of a group, as in a native radio group. */
 export function moveFocus(e: KeyboardEvent<HTMLElement>, selector: string, vertical = false): HTMLElement | null {
@@ -25,12 +27,22 @@ export interface Option<V extends string> {
   disabled?: boolean;
 }
 
+/** What Segmented, Chip and RadioList take to work inside a plain form, besides the controlled `value`/`onChange`. */
+interface FormProps {
+  /** Submitted under this name with the form, like a native input. */
+  name?: string;
+  /** The id of a form the control belongs to when it sits outside it. */
+  form?: string;
+}
+
 /**
  * One of a few short options, side by side: Web app / iOS app, Use / Own / Off. Picking one applies it.
- * For more than four options or options that need a sentence each, use RadioList.
+ * For more than four options or options that need a sentence each, use RadioList. Controlled with
+ * `value` and `onChange`, or in a plain form with `name` and `defaultValue`.
  */
-export function Segmented<V extends string>({ label, options, value, onChange, disabled, size = "md", className }: { label: string; options: Option<V>[]; value: V | null; onChange: (v: V) => void; disabled?: boolean; size?: "sm" | "md"; className?: string }) {
-  const focusable = options.find((o) => o.value === value && !o.disabled)?.value ?? options.find((o) => !o.disabled)?.value;
+export function Segmented<V extends string>({ label, options, value, defaultValue = null, onChange, name, form, disabled, size = "md", className }: { label: string; options: Option<V>[]; value?: V | null; defaultValue?: V | null; onChange?: (v: V) => void; disabled?: boolean; size?: "sm" | "md"; className?: string } & FormProps) {
+  const [current, set] = useControllable<V | null>(value, defaultValue, onChange as ((v: V | null) => void) | undefined);
+  const focusable = options.find((o) => o.value === current && !o.disabled)?.value ?? options.find((o) => !o.disabled)?.value;
   return (
     <div
       role="radiogroup"
@@ -39,11 +51,12 @@ export function Segmented<V extends string>({ label, options, value, onChange, d
       onKeyDown={(e) => {
         const el = moveFocus(e, "[role=radio]");
         const v = el?.dataset.value as V | undefined;
-        if (v && !disabled) onChange(v);
+        if (v && !disabled) set(v);
       }}
     >
+      {name && <input type="hidden" name={name} value={current ?? ""} form={form} />}
       {options.map((o) => {
-        const on = value === o.value;
+        const on = current === o.value;
         return (
           <button
             key={o.value}
@@ -54,9 +67,9 @@ export function Segmented<V extends string>({ label, options, value, onChange, d
             title={o.title}
             tabIndex={o.value === focusable ? 0 : -1}
             disabled={disabled || o.disabled}
-            onClick={() => !on && onChange(o.value)}
+            onClick={() => !on && set(o.value)}
             className={cn(
-              "inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[5px] whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+              "ui-hit relative inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[5px] whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-40",
               size === "sm" ? "h-7 px-2.5 text-small" : "h-8 px-3 text-body",
               on ? "bg-accent font-medium text-foreground shadow-[inset_0_0_0_1px_var(--color-border)]" : "text-muted-foreground hover:text-foreground",
             )}
@@ -69,21 +82,27 @@ export function Segmented<V extends string>({ label, options, value, onChange, d
   );
 }
 
-/** A choice that can be on together with others: a branch, a screen size. Shows a tick when on. */
-export function Chip({ on, onChange, disabled, children, className }: { on: boolean; onChange: (on: boolean) => void; disabled?: boolean; children: ReactNode; className?: string }) {
+/**
+ * A choice that can be on together with others: a branch, a screen size. Shows a tick when on.
+ * Controlled with `on` and `onChange`, or in a plain form with `name`, `value` and `defaultOn`: like
+ * a checkbox, the form gets `name=value` only while it is on.
+ */
+export function Chip({ on, defaultOn = false, onChange, name, form, value = "on", disabled, children, className }: { on?: boolean; defaultOn?: boolean; onChange?: (on: boolean) => void; value?: string; disabled?: boolean; children: ReactNode; className?: string } & FormProps) {
+  const [current, set] = useControllable(on, defaultOn, onChange);
   return (
     <button
       type="button"
-      aria-pressed={on}
+      aria-pressed={current}
       disabled={disabled}
-      onClick={() => onChange(!on)}
+      onClick={() => set(!current)}
       className={cn(
-        "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border px-3 text-body whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-60",
-        on ? "border-foreground/40 bg-accent font-medium text-foreground" : "border-border text-muted-foreground hover:border-muted-foreground/50 hover:text-foreground",
+        "ui-hit relative inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border px-3 text-body whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+        current ? "border-foreground/40 bg-accent font-medium text-foreground" : "border-border text-muted-foreground hover:border-muted-foreground/50 hover:text-foreground",
         className,
       )}
     >
-      {on && <Check className="size-3.5" strokeWidth={3} aria-hidden="true" />}
+      {name && current && <input type="hidden" name={name} value={value} form={form} />}
+      {current && <Check className="size-3.5" strokeWidth={3} aria-hidden="true" />}
       {children}
     </button>
   );
@@ -101,14 +120,16 @@ export interface RadioOption<V extends string> {
 /**
  * One of several options that each need a line of explanation, as rows in a bordered list: the
  * model, the sign-in. Native radios underneath, so arrow keys and screen readers work as usual.
+ * Controlled with `value` and `onChange`, or in a plain form with `name`, `defaultValue` and `required`.
  */
-export function RadioList<V extends string>({ label, options, value, onChange, disabled, className }: { label: string; options: RadioOption<V>[]; value: V | null; onChange: (v: V) => void; disabled?: boolean; className?: string }) {
-  const name = useId();
+export function RadioList<V extends string>({ label, options, value, defaultValue = null, onChange, name, form, required, disabled, className }: { label: string; options: RadioOption<V>[]; value?: V | null; defaultValue?: V | null; onChange?: (v: V) => void; required?: boolean; disabled?: boolean; className?: string } & FormProps) {
+  const autoName = useId();
+  const [current, set] = useControllable<V | null>(value, defaultValue, onChange as ((v: V | null) => void) | undefined);
   return (
     <fieldset className={cn("min-w-0 divide-y divide-border overflow-hidden rounded-lg border border-border bg-card", className)}>
       <legend className="sr-only">{label}</legend>
       {options.map((o) => {
-        const on = value === o.value;
+        const on = current === o.value;
         const off = disabled || o.disabled;
         return (
           <label
@@ -119,7 +140,7 @@ export function RadioList<V extends string>({ label, options, value, onChange, d
               off && "cursor-not-allowed opacity-50",
             )}
           >
-            <input type="radio" className="peer sr-only" name={name} value={o.value} checked={on} disabled={off} onChange={() => onChange(o.value)} />
+            <input type="radio" className="peer sr-only" name={name ?? autoName} form={form} required={required} value={o.value} checked={on} disabled={off} onChange={() => set(o.value)} />
             <span className={cn("mt-1 grid size-4 shrink-0 place-items-center rounded-full border-[1.5px]", on ? "border-foreground" : "border-muted-foreground/60")} aria-hidden="true">
               {on && <span className="size-2 rounded-full bg-foreground" />}
             </span>
