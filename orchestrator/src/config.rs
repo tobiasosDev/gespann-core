@@ -50,6 +50,15 @@ pub struct MacosConfig {
     pub max_parallel: Option<u32>,
 }
 
+/// An address as logs and errors show it: scheme, host and port only. A user name, password, path or query
+/// can hold a secret and never appears.
+pub fn shown_address(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(url) if url.has_host() => format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or_default(), url.port().map(|p| format!(":{p}")).unwrap_or_default()),
+        _ => "(not shown: not a URL with a host)".into(),
+    }
+}
+
 /// The variable Codex reads the endpoint's key from; `with_codex` exports it in the sandbox's env.sh, so
 /// the key itself never appears on a command line (`ps`, the job log, the journal).
 pub const CODEX_KEY_VAR: &str = "GESPANN_CODEX_KEY";
@@ -221,7 +230,7 @@ impl Config {
             None => None,
             // It ends up in a TOML string on Codex's command line; anything but a plain URL is a mistake.
             Some(url) if !(url.starts_with("http://") || url.starts_with("https://")) || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\') => {
-                bail!("CODEX_BASE_URL {url} is not an http(s) URL")
+                bail!("CODEX_BASE_URL {} is not an http(s) URL", shown_address(&url))
             }
             Some(url) => Some(CodexApi { base_url: url.trim_end_matches('/').to_string(), key: nonempty("CODEX_API_KEY"), model: nonempty("CODEX_MODEL") }),
         };
@@ -231,7 +240,7 @@ impl Config {
         };
         let model_relay_url = match nonempty("MODEL_RELAY_URL") {
             Some(raw) => {
-                let url = reqwest::Url::parse(&raw).map_err(|e| anyhow::anyhow!("MODEL_RELAY_URL {raw} is not an address: {e}"))?;
+                let url = reqwest::Url::parse(&raw).map_err(|e| anyhow::anyhow!("MODEL_RELAY_URL {} is not an address: {e}", shown_address(&raw)))?;
                 anyhow::ensure!(
                     url.scheme() == "https" && url.has_host() && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none(),
                     "MODEL_RELAY_URL must be an HTTPS address without credentials, a query or a fragment"
@@ -575,5 +584,15 @@ mod tests {
         for bad in ["llm.local/v1", "http://a\"b", "https://a b"] {
             assert!(cfg(&[("LITE", "1"), ("CODEX_BASE_URL", bad)]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn addresses_show_only_scheme_host_and_port() {
+        assert_eq!(shown_address("http://user:hunter2@llm.example.com:8080/v1/secret-path?key=abc#x"), "http://llm.example.com:8080");
+        assert_eq!(shown_address("https://llm.example.com/v1"), "https://llm.example.com");
+        let bad = cfg(&[("LITE", "1"), ("CODEX_BASE_URL", "https://user:hunter2@llm.example.com/v1?key=a b")]).expect_err("refused");
+        assert!(!format!("{bad:#}").contains("hunter2") && !format!("{bad:#}").contains("key="), "{bad:#}");
+        let bad = cfg(&[("MODEL_RELAY_URL", "not a url hunter2")]).expect_err("refused");
+        assert!(!format!("{bad:#}").contains("hunter2"), "{bad:#}");
     }
 }

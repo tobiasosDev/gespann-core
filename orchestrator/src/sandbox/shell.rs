@@ -170,6 +170,8 @@ pub trait ShellSandboxes: Send + Sync {
             format!(r#"f="$HOME/.gespann-proc/{pid}""#),
             r#"if [ -f "$f.exit" ]; then echo exited; cat "$f.exit""#.to_string(),
             r#"elif [ -s "$f.pid" ] && kill -0 "$(cat "$f.pid")" 2>/dev/null; then echo running; echo"#.to_string(),
+            // It may have ended between the two checks: its exit code is there now.
+            r#"elif [ -f "$f.exit" ]; then echo exited; cat "$f.exit""#.to_string(),
             "else echo lost; echo; fi".to_string(),
             format!(r#"tail -c {t} "$f.out" 2>/dev/null | base64 | tr -d '\n'; echo"#),
             format!(r#"tail -c {t} "$f.err" 2>/dev/null | base64 | tr -d '\n'; echo"#),

@@ -271,27 +271,31 @@ struct AgentFiles<'a> {
 }
 
 /// Runs one agent step (setup, tester, repair, suggestion, release notes) under the journal: `signin` keys
-/// its credential, `launch` its process, `files` are its prompt, last message and log. An API key whose
-/// client takes a base address stays outside the sandbox when the operator configured the model relay for
-/// this sandbox kind: the sandbox gets a token for this step only (model_relay.rs). From then on a relay
-/// failure is a `RelayFault` (could not test), never the agent's result and never the key instead.
+/// its credential, `launch` its process, `files` are its prompt, last message and log. How its credential
+/// reaches the sandbox is `delivery::route`'s decision: an API key whose client takes a base address stays
+/// outside the sandbox when the operator configured the model relay for this sandbox kind, and the sandbox
+/// gets a token for this step only (model_relay.rs). From then on the relay's end of the step is judged
+/// first (`model_relay::judge`): a relay failure is a `RelayFault` (could not test), never the agent's
+/// result and never the key instead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, signin: &str, launch: &str, files: [&str; 3], effort: &str, wait: Long<'_>) -> Result<LongResult> {
     let timeout = wait.timeout;
-    if agent.provider == Provider::Codex {
-        crate::codex::check_fork_endpoint(cx.ctx, cx.jr.fork)?;
-    }
     // A finished step on the relay replays its outcome.
     let outcome_key = format!("{signin}.relay-outcome");
     if let Some(Some(reason)) = cx.jr.stored::<Option<String>>(&outcome_key)? {
         return Err(crate::model_relay::RelayFault(reason).into());
     }
-    let grant = crate::model_relay::grant(cx.ctx, &cx.jr, signin, launch, owner, cx.sb().kind(), agent, timeout).await?;
+    let route = crate::delivery::route(cx.ctx, &cx.jr, signin, launch, owner, cx.sb().kind(), agent, timeout).await?;
+    let grant = match &route {
+        crate::delivery::Route::Relay(g) => Some(g),
+        _ => None,
+    };
     let files = AgentFiles { prompt: files[0], last: files[1], log: files[2] };
-    let command = agent_command(b, files, agent, effort, cx.ctx.cfg.codex_api.as_ref(), grant.as_ref().map(|g| g.url.as_str()));
+    let command = agent_command(b, files, agent, effort, cx.ctx.cfg.codex_api.as_ref(), grant.map(|g| g.url.as_str()));
     let run = || cx.jr.long(cx.sb(), &b.id, launch, &command, wait);
+    let step_ms = timeout.as_millis() as i64;
     let Some(grant) = grant else {
-        return crate::codex::with_agent_for(cx.ctx, &cx.jr, signin, owner, cx.sb(), &b.id, agent, timeout.as_millis() as i64, launch, run).await;
+        return crate::codex::with_route(cx.ctx, &cx.jr, signin, owner, cx.sb(), &b.id, agent, step_ms, launch, &route, run).await;
     };
     // Checked before the token goes in; once, so a takeover attaches to the running step. Unreachable from
     // inside the sandbox is no reason to hand it the key instead: code in it could cause that.
@@ -304,31 +308,23 @@ pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, 
         ))
         .into());
     }
-    let result = match agent.provider.key_file() {
-        Some(file) => crate::codex::with_key(cx.ctx, &cx.jr, signin, owner, cx.sb(), &b.id, agent, file, Some(&grant.token), run).await,
-        None => {
-            let api = CodexApi { base_url: grant.url.clone(), key: Some(grant.token.clone()), model: None };
-            crate::codex::with_api_key(&cx.jr, signin, cx.sb(), &b.id, &api, run).await
-        }
+    let result = crate::codex::with_route(cx.ctx, &cx.jr, signin, owner, cx.sb(), &b.id, agent, step_ms, launch, &route, run).await;
+    // Revoked and judged before the result is used, under the journal so a takeover replays the same outcome.
+    let ended = match &result {
+        Ok(r) if r.timed_out => crate::model_relay::Ended::TimedOut,
+        Ok(r) if r.exit_code == Some(0) => crate::model_relay::Ended::Succeeded,
+        _ => crate::model_relay::Ended::Failed,
     };
-    // Revoked before the result is used. A relay fault outweighs what the agent made of it; so does an agent
-    // that failed while the relay was gone (it stopped under a call, or the sandbox lost it).
     let outcome: Option<String> = cx
         .jr
         .step(&outcome_key, || async {
-            let finished = grant.finish()?;
-            if let Some(fault) = finished.fault {
-                return Ok(Some(fault.0));
-            }
-            if !matches!(&result, Ok(r) if r.exit_code != Some(0) && !r.timed_out) {
-                return Ok(None);
-            }
-            if finished.interrupted {
-                return Ok(Some("the model relay stopped while a model call of the step was under way. Retry the run.".to_owned()));
-            }
-            Ok(relay_probe(cx, b, grant.origin()).await?.map(|why| {
-                format!("the sandbox lost the model relay at {} during the step ({why}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry.", grant.origin())
-            }))
+            Ok(match crate::model_relay::judge(&grant.finish()?, ended) {
+                crate::model_relay::Judged::CouldNotTest(reason) => Some(reason),
+                crate::model_relay::Judged::Own => None,
+                crate::model_relay::Judged::AskSandbox => relay_probe(cx, b, grant.origin()).await?.map(|why| {
+                    format!("the sandbox lost the model relay at {} during the step ({why}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry.", grant.origin())
+                }),
+            })
         })
         .await?;
     if let Some(reason) = outcome {

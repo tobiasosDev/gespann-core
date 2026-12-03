@@ -252,7 +252,7 @@ create table if not exists model_grants (
     job integer not null references jobs(id) on delete cascade, step text not null, launch text not null, provider text not null,
     upstream text not null, credential text not null, token_hash text not null, sealed_token text not null,
     expires integer not null, fault text, reached integer not null default 0,
-    calls integer not null default 0, settled integer not null default 0, primary key (job, step)
+    calls integer not null default 0, settled integer not null default 0, completed integer not null default 0, primary key (job, step)
 );
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
@@ -420,6 +420,8 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     add_columns(&tx, "projects", ["source text"])?;
     // Jobs from before `acked` already confirmed every process they recorded.
     add_columns(&tx, "job_procs", ["acked integer not null default 1"])?;
+    // Model calls whose whole answer reached the client (model_relay.rs), on a table an earlier build made.
+    add_columns(&tx, "model_grants", ["completed integer not null default 0"])?;
     tx.commit()
 }
 

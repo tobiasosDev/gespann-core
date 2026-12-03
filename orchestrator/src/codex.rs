@@ -30,7 +30,8 @@ use sha2::{Digest, Sha256};
 
 use rusqlite::types::Value;
 
-use crate::config::{CodexApi, CODEX_KEY_VAR};
+use crate::config::CODEX_KEY_VAR;
+use crate::delivery::{decide, Decision, Delivery, Route, Secret};
 use crate::db::text;
 use crate::journal::Journal;
 use crate::sandbox::scripts::q;
@@ -163,25 +164,48 @@ where
 /// `with_agent` for a step whose time limit is `step_ms` and whose background process the journal keeps
 /// under `launch`: in a fork run the access-only sign-in has to outlast the step from its (re)start, or
 /// is refreshed first, or the step does not start; a process still running after a takeover keeps its copy.
+/// How the credential goes in is `delivery::route`'s decision; a step the relay carries runs only as an
+/// agent step (`jobs::boxes::agent_step`), which gives its command the relay's address.
 #[allow(clippy::too_many_arguments)]
 pub async fn with_agent_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, step_ms: i64, launch: &str, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    if agent.auth {
-        return crate::agent_auth::with_grok_auth(ctx, j, key, owner_id, sb, sandbox_id, step_ms, launch, f).await;
+    let route = crate::delivery::route(ctx, j, key, launch, owner_id, sb.kind(), agent, Duration::from_millis(step_ms.max(0) as u64)).await?;
+    if let Route::Relay(grant) = &route {
+        grant.finish()?;
+        return Err(crate::model_relay::RelayFault("this step's credential goes through the model relay, and the step was not started on it. Retry the run.".into()).into());
     }
+    with_route(ctx, j, key, owner_id, sb, sandbox_id, agent, step_ms, launch, &route, f).await
+}
+
+/// Runs `f` with the step's credential in the sandbox the way `route` says: a sign-in through its own step,
+/// the credential `route` read or the step's relay token through `delivery::deliver`, nothing more when it
+/// went in before.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn with_route<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, step_ms: i64, launch: &str, route: &Route, f: F) -> Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let put = match route {
+        Route::SignIn if agent.auth => return crate::agent_auth::with_grok_auth(ctx, j, key, owner_id, sb, sandbox_id, step_ms, launch, f).await,
+        Route::SignIn => return with_codex_signin(ctx, j, key, owner_id, sb, sandbox_id, step_ms, launch, f).await,
+        Route::Relay(grant) => Some(Delivery::Token { grant, provider: agent.provider }),
+        Route::Direct(d) => Some(Delivery::Direct(d)),
+        Route::Written | Route::Nothing => None,
+    };
     match agent.provider.key_file() {
-        None => with_codex_for(ctx, j, key, owner_id, sb, sandbox_id, step_ms, launch, f).await,
-        Some(key_file) => with_key(ctx, j, key, owner_id, sb, sandbox_id, agent, key_file, None, f).await,
+        Some(key_file) => with_key(ctx, j, key, sb, sandbox_id, key_file, put, f).await,
+        None => with_api_key(ctx, j, key, sb, sandbox_id, put, f).await,
     }
 }
 
-/// The owner's key (OpenRouter, Anthropic, GitHub or xAI) in the sandbox for the start of the step, or with
-/// `scoped` the step's model relay token in its place (model_relay.rs).
+/// The owner's key (OpenRouter, Anthropic, GitHub or xAI), or the step's model relay token in its place,
+/// in the sandbox for the start of the step: `put`, None when it went in before (a takeover).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn with_key<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, key_file: &str, scoped: Option<&str>, f: F) -> Result<T>
+async fn with_key<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, sb: &dyn Sandboxes, sandbox_id: &str, key_file: &str, put: Option<Delivery<'_>>, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -191,22 +215,13 @@ where
     if j.step_done(&done)? {
         return f().await;
     }
-    if agent.provider == Provider::Openrouter && agent.model.as_deref().unwrap_or("").is_empty() {
-        bail!("Choose an OpenRouter model in Settings first: the agent runs on your OpenRouter key.");
-    }
     let file = format!("{}/{key_file}", sb.home(sandbox_id));
     // Written once per step under the journal: the step's command deletes it when it starts, and a
     // takeover attaches to that command instead of writing the key again.
     let outcome = async {
-        j.step(&format!("{key}.key"), || async {
-            // The key of the provider this job decided on, even when the owner switched since. Read only
-            // here: a takeover attaches to the running step even after the owner removed the key.
-            let api_key = if let Some(token) = scoped { token.to_owned() } else {
-                let sealed = ctx.db.agent_key(owner_id, agent.provider)?.ok_or_else(|| anyhow!("{}", agent.provider.missing_key()))?;
-                open(&ctx.cfg.session_secret, &sealed)?
-            };
-            sb.exec(sandbox_id, &format!("umask 077 && : > {}", q(&file)), 30).await?;
-            sb.write_file(sandbox_id, &file, api_key.as_bytes()).await?;
+        j.step(&format!("{key}.key"), || async move {
+            let put = put.ok_or_else(|| anyhow!("the step's key was not written, and nothing was decided to write"))?;
+            crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, put).await?;
             Ok(true)
         })
         .await?;
@@ -285,7 +300,7 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-const AUTH_FILE: &str = ".codex/auth.json";
+pub(crate) const AUTH_FILE: &str = ".codex/auth.json";
 
 fn auth_file(sb: &dyn Sandboxes, id: &str) -> String {
     format!("{}/{AUTH_FILE}", sb.home(id))
@@ -498,8 +513,11 @@ async fn refresh_in_own_sandbox(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, fr
     let work = async {
         sb.ensure_running(&id).await?;
         let file = auth_file(sb, &id);
-        sb.exec(&id, "mkdir -p ~/.codex && umask 077 && : > ~/.codex/auth.json", 30).await?;
-        sb.write_file(&id, &file, backdated(&before)?.as_bytes()).await?;
+        // A sandbox of its own that never sees PR code; still the one way a credential goes into a sandbox.
+        let Decision::Direct(signin) = decide(&ctx.cfg, sb.kind(), Secret::CodexSignin { auth: backdated(&before)?, access_only: false }) else {
+            bail!("a ChatGPT sign-in cannot go through the model relay");
+        };
+        crate::delivery::deliver(&ctx.cfg, sb, &id, Delivery::Direct(&signin)).await?;
         let r = sb.exec(&id, "codex exec --json --skip-git-repo-check -c model_reasoning_effort=low 'Reply with OK.' < /dev/null > /dev/null 2>&1", 300).await?;
         let after = sb.read_file(&id, &file).await?.unwrap_or_default();
         if refreshed_at(&after) <= before_at {
@@ -552,28 +570,35 @@ where
     with_codex_for(ctx, j, key, owner_id, sb, sandbox_id, DEFAULT_STEP_MS, "", f).await
 }
 
-/// `withCodex`: the owner's sign-in in the sandbox while `f` runs, refreshed copies shared at once.
-/// Under the journal key `key`: on a takeover the sign-in is not written again (Codex may have
-/// refreshed the copy in the sandbox meanwhile), only watched and read back. In a fork run
-/// (`j.fork`) the sandbox gets an access-only copy (`access_only`), refreshed beforehand unless it
-/// outlasts the step's limit `step_ms` (`refresh_before_fork`), and nothing is read back: the file is
-/// deleted, never kept. `launch` is the journal key of the background process `f` starts ("" when none).
+/// `withCodex`: the owner's sign-in in the sandbox while `f` runs, refreshed copies shared at once, or the
+/// instance's own endpoint key (`with_api_key`). `with_agent_for` for Codex.
 #[allow(clippy::too_many_arguments)]
 pub async fn with_codex_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, step_ms: i64, launch: &str, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    check_fork_endpoint(ctx, j.fork)?;
+    let codex = Agent { provider: Provider::Codex, model: None, context: None, auth: false };
+    with_agent_for(ctx, j, key, owner_id, sb, sandbox_id, &codex, step_ms, launch, f).await
+}
+
+/// The owner's ChatGPT sign-in in the sandbox while `f` runs. Under the journal key `key`: on a takeover
+/// the sign-in is not written again (Codex may have refreshed the copy in the sandbox meanwhile), only
+/// watched and read back. In a fork run (`j.fork`) the sandbox gets an access-only copy (`access_only`),
+/// refreshed beforehand unless it outlasts the step's limit `step_ms` (`refresh_before_fork`), and nothing
+/// is read back: the file is deleted, never kept. `launch` is the journal key of the background process `f`
+/// starts ("" when none).
+#[allow(clippy::too_many_arguments)]
+async fn with_codex_signin<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, step_ms: i64, launch: &str, f: F) -> Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
     // A Codex step that finished and gave its sign-in back (a takeover replays it): the sandbox's
     // auth.json may belong to the Codex step running now, so it is not touched.
     let done = format!("{key}.done");
     if j.step_done(&done)? {
         return f().await;
-    }
-    // The instance's own endpoint replaces every ChatGPT sign-in (gespann lite, docs/lite.md).
-    if let Some(api) = &ctx.cfg.codex_api {
-        return with_api_key(j, key, sb, sandbox_id, api, f).await;
     }
     // A fork step's sign-in has to outlast the step from when its process starts. After a takeover the
     // process may still run (confirmed in the journal under `launch`): it keeps the copy it started with.
@@ -614,9 +639,11 @@ where
     let before = before;
     // A fork run's sandbox never sees the refresh token.
     let written = if j.fork { access_only(&before)? } else { before.clone() };
+    let Decision::Direct(direct) = decide(&ctx.cfg, sb.kind(), Secret::CodexSignin { auth: written, access_only: j.fork }) else {
+        bail!("a ChatGPT sign-in cannot go through the model relay");
+    };
     let write = || async {
-        sb.exec(sandbox_id, "mkdir -p ~/.codex && umask 077 && : > ~/.codex/auth.json", 30).await?;
-        sb.write_file(sandbox_id, &file, written.as_bytes()).await?;
+        crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, Delivery::Direct(&direct)).await?;
         Ok(true)
     };
     let outcome = async {
@@ -661,11 +688,6 @@ where
     outcome
 }
 
-/// The sandbox's env.sh, which `with_env` sources before every Codex and recipe command.
-fn env_file(sb: &dyn Sandboxes, id: &str) -> String {
-    format!("{}/gespann/env.sh", sb.home(id))
-}
-
 /// env.sh without the endpoint's key, and with it when `key` is given. Other lines (a provider's job
 /// script) stay.
 pub fn env_with_key(env: &str, key: Option<&str>) -> String {
@@ -677,36 +699,27 @@ pub fn env_with_key(env: &str, key: Option<&str>) -> String {
     lines.iter().map(|l| format!("{l}\n")).collect()
 }
 
-/// Puts the endpoint's key into env.sh (or takes it out again), written through stdin so it never shows
-/// on a command line, in a file only the sandbox user reads.
-async fn set_key(sb: &dyn Sandboxes, id: &str, key: Option<&str>) -> Result<()> {
-    let file = env_file(sb, id);
-    let now = sb.read_file(id, &file).await?.unwrap_or_default();
-    let next = env_with_key(&now, key);
-    if next == now {
-        return Ok(());
-    }
-    let r = sb.exec(id, &format!("mkdir -p \"$(dirname {f})\" && umask 077 && touch {f} && chmod 600 {f}", f = q(&file)), 30).await?;
-    if r.exit_code != Some(0) {
-        bail!("could not prepare {file}: {}", r.stderr.trim());
-    }
-    sb.write_file(id, &file, next.as_bytes()).await
-}
-
-/// `with_codex` against the instance's own endpoint (`CODEX_BASE_URL`): no ChatGPT sign-in, no auth.json;
-/// the endpoint's key is in the sandbox while `f` runs, as a sign-in would be.
-pub(crate) async fn with_api_key<T, F, Fut>(j: &Journal, key: &str, sb: &dyn Sandboxes, sandbox_id: &str, api: &CodexApi, f: F) -> Result<T>
+/// The instance's own endpoint (`CODEX_BASE_URL`): no ChatGPT sign-in, no auth.json; its key, or the step's
+/// relay token in its place (`put`, None when there is none or it went in before), is in env.sh while `f`
+/// runs, as a sign-in would be.
+async fn with_api_key<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, sb: &dyn Sandboxes, sandbox_id: &str, put: Option<Delivery<'_>>, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    j.step(&format!("{key}.auth"), || async {
-        set_key(sb, sandbox_id, api.key.as_deref()).await?;
+    if j.step_done(&format!("{key}.done"))? {
+        return f().await;
+    }
+    j.step(&format!("{key}.auth"), || async move {
+        match put {
+            Some(put) => crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, put).await?,
+            None => crate::delivery::remove_endpoint_key(sb, sandbox_id).await?,
+        }
         Ok(true)
     })
     .await?;
     let outcome = f().await;
-    if let Err(e) = set_key(sb, sandbox_id, None).await {
+    if let Err(e) = crate::delivery::remove_endpoint_key(sb, sandbox_id).await {
         crate::log("warn", &format!("could not remove the Codex endpoint's key from sandbox {sandbox_id}: {e:#}"));
     }
     if outcome.is_ok() {
@@ -722,7 +735,7 @@ where
 /// A fork run keeps nothing: its sign-ins only leave the sandbox.
 pub async fn give_back(ctx: &Ctx, j: &Journal, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str) -> Result<()> {
     if ctx.cfg.codex_api.is_some() {
-        set_key(sb, sandbox_id, None).await?;
+        crate::delivery::remove_endpoint_key(sb, sandbox_id).await?;
     }
     if !j.fork {
         if let Some(now) = sb.read_file(sandbox_id, &auth_file(sb, sandbox_id)).await? {
