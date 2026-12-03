@@ -304,7 +304,7 @@ pub async fn run_agent_login(ctx: &Ctx, user_id: i64, provider: Provider) -> Res
         failed(e, lines)
     });
     if let Some(id) = id {
-        let _ = sb.remove(&id).await;
+        let _ = ctx.remove_login_sandbox(sb, &id).await;
     }
     if result? {
         ctx.db.auto_setup(user_id)?;
@@ -317,7 +317,7 @@ async fn login(ctx: &Ctx, sb: &dyn Sandboxes, request: &DeviceLogin<'_>, provide
         Some(cli) => format!("gespann-login-{cli}-{}", request.user),
         None => format!("gespann-login-{}", request.user),
     };
-    let id = sb.create(CreateOpts { name, purpose: Purpose::Login, labels: vec![("gespann_login".into(), request.user.to_string())], ttl_seconds: Some(1800) }).await?;
+    let id = ctx.create_login_sandbox(sb, CreateOpts { name, purpose: Purpose::Login, labels: vec![("gespann_login".into(), request.user.to_string())], ttl_seconds: Some(1800) }).await?;
     *id_out = Some(id.clone());
     sb.ensure_running(&id).await?;
     let tick = |tail: String| -> BoxFuture<'_, ()> {

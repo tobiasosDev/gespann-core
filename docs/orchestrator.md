@@ -49,6 +49,15 @@ On SIGTERM the orchestrator stops claiming jobs,
 stops its job tasks (their background processes keep running), clears its leases so the next instance
 takes them over at once, and exits.
 
+Project and device sign-in sandbox allocations are reserved before the provider is called. Docker and
+SSH use that reservation as the sandbox name and can recover an allocation after an interrupted write
+or lost response. Remote adapters need [recoverable creates](remote-sandboxes.md#recovering-an-interrupted-allocation)
+to recover the original sandbox. With other remote adapters, an interrupted job resumes with a
+replacement sandbox and the unconfirmed allocation key stays in the orchestrator log for cleanup.
+When the original provider is reachable, the worker uses it to delete abandoned allocations and
+retired slots. If the provider is removed from the configuration, its records remain for cleanup
+once it is reachable again.
+
 ## Internal API (UI side)
 
 All under `/internal/`, `Authorization: Bearer <token>` with

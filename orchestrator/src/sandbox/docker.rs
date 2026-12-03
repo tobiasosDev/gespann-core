@@ -4,8 +4,9 @@
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
+use serde_json::Value;
 
 use super::scripts::{prelude, q};
 use super::shell::{head, sandbox_name, spawn_collect, Ran, ShellSandboxes};
@@ -71,6 +72,14 @@ impl Docker {
     pub(super) fn with_lite_checks(mut self, lite: bool) -> Self {
         self.lite = lite;
         self
+    }
+
+    async fn remove_container(&self, id: &str) -> Result<()> {
+        let r = self.docker(&args(&["rm", "-f", "-v", id]), None, Duration::from_secs(120)).await?;
+        if r.code != Some(0) && !r.err().to_lowercase().contains("no such container") {
+            bail!("docker rm failed: {}", head(&r.err(), 300));
+        }
+        Ok(())
     }
 
     async fn docker(&self, args: &[String], input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
@@ -144,6 +153,111 @@ impl Docker {
         }
     }
 
+    async fn inspect_allocation(&self, kind: &str, name: &str) -> Result<Option<Value>> {
+        let r = self.docker(&args(&["inspect", "--type", kind, "--format", "{{json .}}", name]), None, Duration::from_secs(60)).await?;
+        if r.code == Some(0) {
+            return Ok(Some(serde_json::from_str(&r.out()).context("invalid Docker inspect response")?));
+        }
+        let err = r.err().to_lowercase();
+        if err.contains("no such object") || err.contains("no such container") || err.contains("no such network") || (kind == "network" && err.trim_end().ends_with(&format!("network {} not found", name.to_ascii_lowercase()))) {
+            return Ok(None);
+        }
+        bail!("docker inspect {kind} failed: {}", head(r.err().trim(), 300))
+    }
+
+    /// Either resource may survive an interrupted create. Check both before reuse or removal.
+    async fn allocation(&self, name: &str, key: &str) -> Result<(Option<String>, Option<String>)> {
+        let container = self.inspect_allocation("container", name).await?;
+        let network = if name.starts_with(ISOLATED_PREFIX) {
+            self.inspect_allocation("network", name).await?
+        } else {
+            None
+        };
+        let container_id = if let Some(c) = container.as_ref() {
+            ensure!(c["Name"].as_str().and_then(|n| n.strip_prefix('/')) == Some(name)
+                && c["Config"]["Labels"]["gespann"] == "1"
+                && c["Config"]["Labels"]["gespann_create"] == key, "container {name} does not belong to this sandbox allocation");
+            Some(inspected_id(c)?)
+        } else {
+            None
+        };
+        let network_id = if let Some(n) = network.as_ref() {
+            ensure!(n["Name"] == name && n["Driver"] == "bridge" && n["Scope"] == "local"
+                && n["Labels"]["gespann"] == "1" && n["Labels"]["gespann_create"] == key,
+                "network {name} does not belong to this sandbox allocation");
+            ensure!(n["Containers"].as_object().is_none_or(|members|
+                members.keys().all(|id| Some(id) == container_id.as_ref())),
+                "network {name} has unrelated containers attached");
+            Some(inspected_id(n)?)
+        } else {
+            None
+        };
+        if let Some(c) = container.as_ref().filter(|_| name.starts_with(ISOLATED_PREFIX)) {
+            let mode = c["HostConfig"]["NetworkMode"].as_str();
+            let networks = c["NetworkSettings"]["Networks"].as_object();
+            ensure!(network_id.is_some() && (mode == Some(name) || mode == network_id.as_deref())
+                && networks.is_some_and(|nets| nets.len() == 1 && nets.get(name).is_some_and(|net|
+                    net["NetworkID"].as_str().is_some_and(|id| id.is_empty() || Some(id) == network_id.as_deref())))
+                && c["HostConfig"]["Privileged"] == false,
+                "container {name} does not use its isolated sandbox network");
+        }
+        Ok((container_id, network_id))
+    }
+
+    fn allocation_name(&self, key: &str) -> String {
+        if self.isolated { format!("{ISOLATED_PREFIX}{key}") } else { key.to_owned() }
+    }
+
+    async fn create_container(&self, name: &str, opts: CreateOpts, key: Option<&str>, network_id: Option<String>) -> Result<String> {
+        let mut labels: Vec<(String, String)> = vec![("gespann".into(), "1".into())];
+        for (k, v) in opts.labels {
+            match labels.iter_mut().find(|(lk, _)| *lk == k) {
+                Some(l) => l.1 = v,
+                None => labels.push((k, v)),
+            }
+        }
+        if let Some(key) = key {
+            labels.retain(|(k, _)| k != "gespann" && k != "gespann_create");
+            labels.extend([("gespann".into(), "1".into()), ("gespann_create".into(), key.into())]);
+        }
+        let mut a = args(&["run", "-d", "--init", "--name", name]);
+        for (k, v) in labels {
+            a.push("--label".into());
+            a.push(format!("{k}={v}"));
+        }
+        if self.isolated {
+            let network = match network_id {
+                Some(id) => id,
+                None => {
+                    let mut create = args(&["network", "create", "--driver", "bridge", "--label", "gespann=1"]);
+                    if let Some(key) = key {
+                        create.extend(["--label".into(), format!("gespann_create={key}")]);
+                    }
+                    create.push(name.to_owned());
+                    let id = self.must(&create, "network create", Duration::from_secs(60)).await?;
+                    if key.is_some() { id } else { name.to_owned() }
+                }
+            };
+            a.extend(args(&["--network", &network, "--memory", "8g", "--pids-limit", "1024"]));
+        }
+        a.extend(self.o.args.iter().cloned());
+        a.push(self.o.image.clone());
+        a.extend(self.o.command.iter().cloned());
+        // Images pull on first use, which can take minutes.
+        if let Err(e) = self.must(&a, "run", Duration::from_secs(30 * 60)).await {
+            // A keyed create can be resumed or swept even if Docker ran the command before it timed out.
+            if self.isolated && key.is_none() {
+                let _ = self.remove_network(name).await;
+            }
+            return Err(e);
+        }
+        if let Err(e) = self.setup(name).await {
+            let _ = self.remove(name).await;
+            return Err(e);
+        }
+        Ok(name.to_owned())
+    }
+
     /// Gives the container's user the home directory.
     async fn setup(&self, name: &str) -> Result<()> {
         self.wait_running(name, true).await?;
@@ -158,6 +272,13 @@ impl Docker {
         self.must(&args(&["exec", "-u", "0", name, "sh", "-c", &script]), "exec", Duration::from_secs(120)).await?;
         Ok(())
     }
+}
+
+fn inspected_id(value: &Value) -> Result<String> {
+    value["Id"].as_str()
+        .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .context("invalid Docker resource ID")
 }
 
 fn args(a: &[&str]) -> Vec<String> {
@@ -200,37 +321,29 @@ impl Sandboxes for Docker {
         } else {
             sandbox_name(&opts.name)
         };
-        let mut labels: Vec<(String, String)> = vec![("gespann".into(), "1".into())];
-        for (k, v) in opts.labels {
-            match labels.iter_mut().find(|(lk, _)| *lk == k) {
-                Some(l) => l.1 = v,
-                None => labels.push((k, v)),
-            }
+        self.create_container(&name, opts, None, None).await
+    }
+
+    fn recoverable_creates(&self) -> bool {
+        true
+    }
+
+    async fn create_as(&self, key: &str, opts: CreateOpts) -> Result<String> {
+        super::check_create_key(key)?;
+        let name = self.allocation_name(key);
+        let (container, network) = self.allocation(&name, key).await?;
+        if container.is_some() {
+            self.setup(&name).await?;
+            return Ok(name);
         }
-        let mut a = args(&["run", "-d", "--init", "--name", &name]);
-        for (k, v) in labels {
-            a.push("--label".into());
-            a.push(format!("{k}={v}"));
-        }
-        if self.isolated {
-            self.must(&args(&["network", "create", "--driver", "bridge", "--label", "gespann=1", &name]), "network create", Duration::from_secs(60)).await?;
-            a.extend(args(&["--network", &name, "--memory", "8g", "--pids-limit", "1024"]));
-        }
-        a.extend(self.o.args.iter().cloned());
-        a.push(self.o.image.clone());
-        a.extend(self.o.command.iter().cloned());
-        // Images pull on first use, which can take minutes.
-        if let Err(e) = self.must(&a, "run", Duration::from_secs(30 * 60)).await {
-            if self.isolated {
-                let _ = self.remove_network(&name).await;
-            }
-            return Err(e);
-        }
-        if let Err(e) = self.setup(&name).await {
-            let _ = self.remove(&name).await;
-            return Err(e);
-        }
-        Ok(name)
+        self.create_container(&name, opts, Some(key), network).await
+    }
+
+    async fn find_create(&self, key: &str) -> Result<Option<String>> {
+        super::check_create_key(key)?;
+        let name = self.allocation_name(key);
+        let (container, network) = self.allocation(&name, key).await?;
+        Ok((container.is_some() || network.is_some()).then_some(name))
     }
 
     async fn exists(&self, id: &str) -> Result<bool> {
@@ -263,10 +376,18 @@ impl Sandboxes for Docker {
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
-        let r = self.docker(&args(&["rm", "-f", "-v", id]), None, Duration::from_secs(120)).await?;
-        if r.code != Some(0) && !r.err().to_lowercase().contains("no such container") {
-            bail!("docker rm failed: {}", head(&r.err(), 300));
+        let key = id.strip_prefix(ISOLATED_PREFIX).unwrap_or(id);
+        if super::check_create_key(key).is_ok() {
+            let (container, network) = self.allocation(id, key).await?;
+            if let Some(container) = container {
+                self.remove_container(&container).await?;
+            }
+            if let Some(network) = network {
+                self.remove_network(&network).await?;
+            }
+            return Ok(());
         }
+        self.remove_container(id).await?;
         if id.starts_with(ISOLATED_PREFIX) {
             self.remove_network(id).await?;
         }
