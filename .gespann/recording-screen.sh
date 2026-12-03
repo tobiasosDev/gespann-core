@@ -24,8 +24,15 @@ PermitRootLogin no
 AllowUsers node
 DisableForwarding yes
 CONFIG
+    if [[ "${ACCEPTANCE_REDIS:-0}" == 1 ]]; then
+      install -d /opt/fixture/redis-bin
+      ln -s /acceptance/fixture-redis-docker.mjs /opt/fixture/redis-bin/docker
+    fi
     {
-      printf '%s' 'SetEnv DISPLAY=:99 ACCEPTANCE_CAPTURE_PROFILE=ssh ACCEPTANCE_STATE_DIR=/fixture-state GIT_CONFIG_GLOBAL=/fixture-state/fixture.gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 NPM_CONFIG_CACHE=/opt/fixture/npm-cache NPM_CONFIG_OFFLINE=true PATH=/opt/fixture/bin:/usr/local/bin:/usr/bin:/bin'
+      fixture_path=/opt/fixture/bin:/usr/local/bin:/usr/bin:/bin
+      if [[ "${ACCEPTANCE_REDIS:-0}" == 1 ]]; then fixture_path=/opt/fixture/redis-bin:$fixture_path; fi
+      printf '%s' 'SetEnv DISPLAY=:99 ACCEPTANCE_CAPTURE_PROFILE=ssh ACCEPTANCE_STATE_DIR=/fixture-state GIT_CONFIG_GLOBAL=/fixture-state/fixture.gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 NPM_CONFIG_CACHE=/opt/fixture/npm-cache NPM_CONFIG_OFFLINE=true PATH='
+      printf '%s' "$fixture_path"
       for flag in ACCEPTANCE_DATA_REPAIR ACCEPTANCE_REPAIR_RETEST ACCEPTANCE_DEFERRED_REPAIR ACCEPTANCE_RECORDING ACCEPTANCE_SCREENSHOT_GALLERY ACCEPTANCE_COMMIT_APPROVAL ACCEPTANCE_PRE_EXISTING; do
         if [[ "${!flag:-0}" == 1 ]]; then printf ' %s=1' "$flag"; fi
       done

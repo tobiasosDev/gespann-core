@@ -16,8 +16,9 @@ wait_for_profile() {
 }
 
 start_ssh_host() {
-  local name=$1 state=$2
+  local name=$1 state=$2 redis=$3
   local -a fixture_flags=(
+    --env "ACCEPTANCE_REDIS=$redis"
     --env "ACCEPTANCE_DATA_REPAIR=${ACCEPTANCE_DATA_REPAIR:-0}"
     --env "ACCEPTANCE_REPAIR_RETEST=${ACCEPTANCE_REPAIR_RETEST:-0}"
     --env "ACCEPTANCE_DEFERRED_REPAIR=${ACCEPTANCE_DEFERRED_REPAIR:-0}"
@@ -62,10 +63,12 @@ case "$action" in
       name="gespann-acceptance-$GESPANN_RUN-$profile"
       profile_dir="$transport/$profile"
       profile_cookie=$profile
+      redis=0
       if [[ "$profile" == external && "${ACCEPTANCE_RUST_ONLY:-0}" == 1 ]]; then
         name="gespann-acceptance-$GESPANN_RUN"
         profile_dir="$transport"
         profile_cookie=.
+        redis=${ACCEPTANCE_REDIS:-0}
       fi
       state="$profile_dir/state"
       install -d -m 1777 "$profile_dir" "$state"
@@ -73,7 +76,7 @@ case "$action" in
         provider_args=(--network "$fixture_network")
       elif [[ "$profile" != docker ]]; then
         ssh_host="$name-host"
-        start_ssh_host "$ssh_host" "$state"
+        start_ssh_host "$ssh_host" "$state" "$redis"
         host_key=$(docker exec "$ssh_host" cat /run/fixture-ssh/host.pub)
         provider_args=(--network "container:$ssh_host" --env SSH_PRIVATE_KEY
           --env SSH_HOST=node@127.0.0.1 --env "SSH_KNOWN_HOSTS=127.0.0.1 $host_key"
@@ -133,6 +136,7 @@ case "$action" in
         --mount "type=bind,source=$GESPANN_PROJECT,target=/acceptance,readonly" \
         --mount "type=bind,source=$profile_dir,target=/transport" \
         --mount "type=bind,source=$state,target=/fixture-state" \
+        --env "ACCEPTANCE_REDIS=$redis" \
         --env "ACCEPTANCE_DATA_REPAIR=${ACCEPTANCE_DATA_REPAIR:-0}" \
         --env "ACCEPTANCE_REPAIR_RETEST=${ACCEPTANCE_REPAIR_RETEST:-0}" \
         --env "ACCEPTANCE_DEFERRED_REPAIR=${ACCEPTANCE_DEFERRED_REPAIR:-0}" \

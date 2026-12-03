@@ -92,6 +92,14 @@ setup:
       if [ -f lite/Dockerfile ] && [ -f src/server/local.ts ] && [ -f src/server/mcp.ts ] &&
          [ -f orchestrator/Dockerfile ] && [ -f orchestrator/src/sandbox/docker.rs ]; then lite=1; fi
       printf 'ACCEPTANCE_LITE=%s\n' "$lite" >> "$GESPANN_ENV"
+  - name: Warm the Redis building block image on supported revisions
+    run: |
+      redis=0
+      if [ "$ACCEPTANCE_RUST_ONLY" = 1 ] && [ -f src/verify/kits.ts ]; then
+        docker image inspect redis:7-alpine >/dev/null 2>&1 || docker pull redis:7-alpine || exit 1
+        redis=1
+      fi
+      printf 'ACCEPTANCE_REDIS=%s\n' "$redis" >> "$GESPANN_ENV"
   - name: Build the production image and fixture runtime
     run: '"$GESPANN_PROJECT/copy.sh" build'
   - name: Configure the fixture module on supported revisions
@@ -285,6 +293,9 @@ flags:
       printf '%s\n' 'Use the target branch controls on local PR #42 to send opened and edited webhooks for main and release. See NOTES.md.'
     else
       printf '%s\n' 'Skip the target branch settings checks on this revision.'
+    fi
+    if [ "$ACCEPTANCE_REDIS" = 1 ]; then
+      printf '%s\n' 'Use Default fixture with extra-demo to check Redis Setup choices. Test PR #42 in redis-demo to check the real Redis lifecycle. See NOTES.md.'
     fi
     printf '%s\n' 'Merge gate starts off. Toggle it in the demo project Setup and reload after each change.'
     if [ -n "$SANDBOX_PROVIDER" ]; then

@@ -2,10 +2,12 @@ import { once } from "node:events";
 import { createServer, request } from "node:http";
 import { closeSync, existsSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { startRedisDocker } from "./fixture-redis-docker.mjs";
 
 const transport = resolve(process.env.GESPANN_WORK, "transport");
 // Use relative socket paths so deeply nested sandbox roots fit the Unix socket limit.
 process.chdir(transport);
+if (process.env.ACCEPTANCE_REDIS === "1") await startRedisDocker(process.env.GESPANN_RUN);
 const rustOnly = process.env.ACCEPTANCE_RUST_ONLY === "1";
 const profiles = [{ name: "Default fixture", dir: "." }];
 if (process.env.ACCEPTANCE_CAPTURE_PROFILES === "1") {
