@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { html } from "hono/html";
-import { triggered } from "../verify/plan.ts";
+import { matchesTriggerPath, triggerByMetadata } from "../verify/plan.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { parseProgress } from "../verify/progress.ts";
 import { DEFAULT_CHECKS } from "../verify/prompt.ts";
@@ -1467,13 +1467,17 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     if ((pr.draft && !hold?.held) || offTarget(p, pr)) return;
     // A hold GitHub refuses (e.g. the app lacks a permission) must not stop the test itself.
     const holdPr = () => applyGate(deps, p, pr).catch((err: Error) => logError("gate", err));
+    let incompleteFiles = false;
     if (gated(p, pr)) {
       // Held first, before anything else can take time; the label alone starts a run.
       await holdPr();
     } else {
-      const changed = await d.github().changedFiles(p.installation_id, p.repo, pr.number);
-      if (!triggered(trigger, { base: pr.base.ref, labels: pr.labels.map((l) => l.name), changed }).run) {
-        return;
+      const decision = triggerByMetadata(trigger, { base: pr.base.ref, labels: pr.labels.map((l) => l.name) });
+      if (decision?.run === false) return;
+      if (!decision) {
+        const match = await d.github().matchChangedFiles(p.installation_id, p.repo, pr, (path) => matchesTriggerPath(trigger, path));
+        if (match === "no-match") return;
+        incompleteFiles = match === "incomplete";
       }
     }
     // A fork head gespann may not test on its own: its check says what it waits for. A label never
@@ -1486,7 +1490,13 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     }
     const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
     // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
-    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr, true);
+    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) {
+      const runId = await queueRun(d, p, pr, true);
+      if (incompleteFiles) {
+        const job = d.db.jobOfRun(runId);
+        if (job) d.db.appendLog(job.id, "GitHub did not list all changed files. Testing because an unlisted file may match trigger.paths.");
+      }
+    }
     await holdPr();
   });
 }
