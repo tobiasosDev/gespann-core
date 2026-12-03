@@ -199,6 +199,13 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }
   });
 
+  app.post("/internal/jobs/:id/sandbox-ready", async (c) => {
+    const jobId = Number(c.req.param("id"));
+    const row = db.sql.prepare("select ready_ms from sandbox_intervals where job_id = ? order by id limit 1").get(jobId);
+    if (row) await d.module?.sandboxReady?.(jobId, Number(row.ready_ms));
+    return c.json({});
+  });
+
   app.post("/internal/jobs/:id/ended", async (c) => {
     const found = jobOf(c);
     if (!found) return notFound(c, "job");

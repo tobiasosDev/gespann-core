@@ -218,9 +218,20 @@ create table if not exists run_spans (
   unique(run_id,attempt,source_key));
 create index if not exists spans_run on run_spans(run_id,started);
 
+create table if not exists sandbox_intervals (
+  id integer primary key, job_id integer not null references jobs(id) on delete cascade,
+  ready_ms integer not null, elapsed_ms integer
+);
+create index if not exists sandbox_intervals_job on sandbox_intervals(job_id);
 create table if not exists job_steps (job_id integer not null, key text not null, result text not null, primary key (job_id, key));
 create table if not exists job_procs (job_id integer not null, key text not null, sandbox_id text not null, pid integer not null, started text not null, acked integer not null default 1, primary key (job_id, key));
 create table if not exists outbox (id integer primary key, kind text not null, payload text not null, created text not null, tries integer not null default 0, next_try text, done text);
+create trigger if not exists sandbox_first_ready after insert on sandbox_intervals
+when not exists(select 1 from sandbox_intervals where job_id = new.job_id and id < new.id)
+begin
+  insert into outbox(kind, payload, created, next_try) values
+    ('sandbox_ready', json_object('jobId',new.job_id), strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+end;
 create index if not exists outbox_due on outbox(done, next_try);
 -- doomed_sandboxes had other shapes on unmerged heads of the fork PR: never read, dropped.
 drop table if exists doomed_sandboxes;
@@ -593,6 +604,22 @@ impl Db {
     pub fn append_log(&self, id: i64, line: &str) -> Result<()> {
         self.with(|c| c.execute("update jobs set log = substr(log || ?, -200000) where id = ?", rusqlite::params![log_line(line), id]).map(|_| ()))
     }
+    /// A ready interval belongs to this lease. After takeover an unfinished interval stays unknown.
+    pub fn sandbox_ready(&self, job: &Job, at_ms: i64) -> Result<i64> {
+        self.with(|c| c.query_row(
+            "insert into sandbox_intervals (job_id, ready_ms) select id, ? from jobs
+             where id = ? and restarts = ? and owner is ? and status = 'running'
+             and not exists (select 1 from runs where id = jobs.run_id and status = 'cancelled') returning id",
+            rusqlite::params![at_ms, job.id, job.restarts, job.owner], |r| r.get(0)))
+    }
+
+    pub fn sandbox_stopped(&self, job: &Job, interval: i64, elapsed_ms: i64) -> Result<()> {
+        self.with(|c| c.execute(
+            "update sandbox_intervals set elapsed_ms = ? where id = ? and elapsed_ms is null
+             and job_id in (select id from jobs where id = ? and restarts = ? and owner is ?)",
+            rusqlite::params![elapsed_ms, interval, job.id, job.restarts, job.owner]).map(|_| ()))
+    }
+
     /// `endJob`: status, finished now, error; also clears the lease.
     pub fn end_job(&self, id: i64, status: &str, error: Option<&str>) -> Result<()> {
         self.with(|c| c.execute("update jobs set status = ?, finished = ?, error = ?, owner = null where id = ?", rusqlite::params![status, now(), error, id]).map(|_| ()))
@@ -1132,10 +1159,48 @@ mod tests {
     }
 
     #[test]
+    fn ended_is_due_while_sandbox_ready_is_backed_off() {
+        let db = Db::memory().unwrap();
+        let (_, project, _) = owner(&db, 1, "t");
+        let id = db.enqueue(project, "setup", None).unwrap();
+        assert!(db.claim_job(id, "one").unwrap());
+        let job = db.job(id).unwrap().unwrap();
+        db.sandbox_ready(&job, 1_500_000).unwrap();
+        let ready = db.outbox_due().unwrap().pop().unwrap();
+        assert_eq!(ready.kind, "sandbox_ready");
+        set(&db, "update outbox set next_try = '2999-01-01T00:00:00.000Z' where id = ?", [ready.id]);
+        db.outbox_add("ended", &ready.payload).unwrap();
+        let due = db.outbox_due().unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].kind, "ended");
+    }
+
+    #[test]
     fn now_is_js_iso() {
         let n = now();
         assert_eq!(n.len(), 24);
         assert!(n.ends_with('Z') && &n[10..11] == "T" && &n[19..20] == ".");
+    }
+
+    #[test]
+    fn sandbox_intervals_survive_takeover_without_billing_the_gap() {
+        let db = Db::memory().unwrap();
+        let (_, project, _) = owner(&db, 1, "t");
+        let id = db.enqueue(project, "setup", None).unwrap();
+        db.claim_job(id, "one").unwrap();
+        let job = db.job(id).unwrap().unwrap();
+        let first = db.sandbox_ready(&job, 1_500_000).unwrap();
+        db.sandbox_stopped(&job, first, 180_000).unwrap();
+        db.sandbox_stopped(&job, first, 780_000).unwrap();
+        let interrupted = db.sandbox_ready(&job, 3_000_000).unwrap();
+        set(&db, "update jobs set owner = 'two', restarts = 1 where id = ?", [id]);
+        assert!(db.sandbox_ready(&job, 4_000_000).is_err());
+        db.sandbox_stopped(&job, interrupted, 1_000_000).unwrap();
+        let next = db.job(id).unwrap().unwrap();
+        let last = db.sandbox_ready(&next, 5_000_000).unwrap();
+        db.sandbox_stopped(&next, last, 60_000).unwrap();
+        let result = db.with(|c| c.query_row("select count(*), count(elapsed_ms), sum(elapsed_ms) from sandbox_intervals where job_id = ?", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))).unwrap();
+        assert_eq!(result, (3, 2, 240_000));
     }
 
     #[test]

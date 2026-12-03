@@ -267,6 +267,11 @@ create table if not exists pulls (
   project_id integer not null references projects(id), pr integer not null,
   closed text not null, merged integer not null default 0,
   primary key (project_id, pr));
+create table if not exists sandbox_intervals (
+  id integer primary key, job_id integer not null references jobs(id) on delete cascade,
+  ready_ms integer not null, elapsed_ms integer
+);
+create index if not exists sandbox_intervals_job on sandbox_intervals(job_id);
 create table if not exists slots (
   id integer primary key, project_id integer not null references projects(id), sandbox_id text not null,
   job_id integer, bundle integer not null default 0, fork integer not null default 0);
