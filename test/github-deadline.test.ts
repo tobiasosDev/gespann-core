@@ -1,14 +1,59 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type { GithubApp } from "../src/server/config.ts";
 import type { Project } from "../src/server/db.ts";
 import { withPrLock } from "../src/server/gate.ts";
 import { Github } from "../src/server/github.ts";
 
+function mockDeadlineClock(t: TestContext): void {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException("Request timed out", "TimeoutError")), ms);
+    return controller.signal;
+  });
+}
+
+test("a PR can read GitHub file pages that take 35 seconds in total", async (t) => {
+  mockDeadlineClock(t);
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const page = Number(new URL(String(url)).searchParams.get("page"));
+    t.mock.timers.tick(7_000);
+    init?.signal?.throwIfAborted();
+    return Response.json(Array.from({ length: page < 5 ? 100 : 1 }, (_, i) => ({ filename: `page-${page}/file-${i}` })));
+  };
+  const github = new Github({} as GithubApp, fetchImpl);
+  t.mock.method(github, "installationToken", async () => "test");
+  const files = await withPrLock({ id: 1 } as Project, 5, () => github.changedFiles(1, "example/monorepo", 5));
+  assert.equal(files.length, 401);
+  assert.equal(files.at(-1), "page-5/file-0");
+});
+
+test("a GitHub response can finish streaming after 12 seconds", async (t) => {
+  mockDeadlineClock(t);
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    const encoder = new TextEncoder();
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"number":'));
+      },
+      pull(controller) {
+        t.mock.timers.tick(12_000);
+        init?.signal?.throwIfAborted();
+        controller.enqueue(encoder.encode("5}"));
+        controller.close();
+      },
+    }, { highWaterMark: 0 }));
+  };
+  const github = new Github({} as GithubApp, fetchImpl);
+  t.mock.method(github, "installationToken", async () => "test");
+  assert.equal((await github.pull(1, "example/monorepo", 5)).number, 5);
+});
+
 test("a GitHub response with a stalled body releases the PR lock", { timeout: 1_000 }, async (t) => {
   const timeout = AbortSignal.timeout.bind(AbortSignal);
-  t.mock.method(AbortSignal, "timeout", (ms: number) => timeout(ms === 8_000 ? 150 : ms));
+  t.mock.method(AbortSignal, "timeout", (ms: number) => timeout(ms === 20_000 ? 150 : ms));
   const server = createServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.write('{"number":');

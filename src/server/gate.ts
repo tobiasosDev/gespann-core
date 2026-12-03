@@ -2,7 +2,7 @@ import type { Judged } from "../verify/verdict.ts";
 import { recipeTrigger, targetBranches, targetsBase } from "./branches.ts";
 import { renderComment } from "./comment.ts";
 import type { Db, Project, Run } from "./db.ts";
-import { type Github, GithubError, type PullRequest, withGithubDeadline } from "./github.ts";
+import { type Github, GithubError, type PullRequest } from "./github.ts";
 
 /**
  * The merge gate. A PR with this label cannot be merged until gespann's test of its current head
@@ -61,7 +61,6 @@ export async function skipClosedRuns(d: Pick<GateDeps, "db" | "github">, p: Proj
 
 // eslint-disable-next-line no-restricted-syntax -- lock: serializes webhook handling inside one process; after a restart events re-read the PR
 const locks = new Map<string, Promise<unknown>>();
-const PR_GITHUB_BUDGET_MS = 30_000;
 
 /**
  * Runs gate work for one PR at a time. Webhooks arrive out of order and the worker reports
@@ -69,7 +68,7 @@ const PR_GITHUB_BUDGET_MS = 30_000;
  */
 export function withPrLock<T>(p: Project, pr: number, fn: () => Promise<T>): Promise<T> {
   const key = `${p.id}:${pr}`;
-  const next = (locks.get(key) ?? Promise.resolve()).catch(() => undefined).then(() => withGithubDeadline(PR_GITHUB_BUDGET_MS, fn));
+  const next = (locks.get(key) ?? Promise.resolve()).catch(() => undefined).then(fn);
   locks.set(key, next);
   void next.finally(() => locks.get(key) === next && locks.delete(key)).catch(() => undefined);
   return next;

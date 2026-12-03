@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { createHmac, createSign, timingSafeEqual } from "node:crypto";
 import type { GithubApp } from "./config.ts";
 import type { ImageLink } from "./references.ts";
@@ -7,20 +6,11 @@ import type { DiffFile } from "./scan.ts";
 const API = "https://api.github.com";
 const HEADERS = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "gespann" };
 
-const GITHUB_REQUEST_MS = 8_000;
-const githubDeadline = new AsyncLocalStorage<AbortSignal>();
-
-/** Give a sequence of requests one shared budget, in addition to each request's own deadline. */
-export function withGithubDeadline<T>(ms: number, fn: () => Promise<T>): Promise<T> {
-  return githubDeadline.run(requestSignal(AbortSignal.timeout(ms), githubDeadline.getStore()), fn);
-}
-
-function requestSignal(...signals: (AbortSignal | undefined)[]): AbortSignal {
-  return AbortSignal.any(signals.filter((signal): signal is AbortSignal => signal !== undefined));
-}
+const GITHUB_REQUEST_MS = 20_000;
 
 function githubRequestSignal(signal?: AbortSignal): AbortSignal {
-  return requestSignal(AbortSignal.timeout(GITHUB_REQUEST_MS), githubDeadline.getStore(), signal);
+  const deadline = AbortSignal.timeout(GITHUB_REQUEST_MS);
+  return signal ? AbortSignal.any([deadline, signal]) : deadline;
 }
 
 /** A user's GitHub token. `refresh` is null when the app's user tokens do not expire. */
