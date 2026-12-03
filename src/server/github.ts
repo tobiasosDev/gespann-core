@@ -248,8 +248,8 @@ export class Github {
   }
 
   /** Repositories of one installation that this user can access (user token). */
-  async userRepos(userToken: string, installationId: number): Promise<{ id: number; full_name: string; default_branch: string; private: boolean }[]> {
-    const out: { id: number; full_name: string; default_branch: string; private: boolean }[] = [];
+  async userRepos(userToken: string, installationId: number): Promise<{ id: number; full_name: string; default_branch: string; private: boolean; permissions?: { admin?: boolean; push?: boolean } }[]> {
+    const out: { id: number; full_name: string; default_branch: string; private: boolean; permissions?: { admin?: boolean; push?: boolean } }[] = [];
     for (let page = 1; ; page++) {
       const r = await request<{ repositories: typeof out }>(userToken, "GET", `/user/installations/${installationId}/repositories?per_page=100&page=${page}`, undefined, this.fetchImpl);
       out.push(...r.repositories);

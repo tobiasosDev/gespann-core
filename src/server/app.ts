@@ -1,3 +1,4 @@
+import { permits, roleNeeded, type ProjectRole } from "./roles.ts";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
@@ -220,9 +221,12 @@ export function createApp(d: AppDeps): Hono<Env> {
     return next();
   });
   const me = (c: Context<Env>) => c.get("user") as User;
-  const project = (c: Context<Env>, id = c.req.param("id")): Project => {
+  const project = (c: Context<Env>, required: ProjectRole = "read", id = c.req.param("id")): Project => {
     const p = db.project(Number(id));
-    if (!p || !db.canSee(me(c).id, p)) throw new HttpError(404, "project not found");
+    const role = p && db.projectRole(me(c).id, p);
+    if (!p || !role) throw new HttpError(404, "project not found");
+    if (required === "read" && c.req.method !== "GET" && c.req.method !== "HEAD") throw new HttpError(403, "This project action has no write permission assigned.");
+    if (required !== "read" && !permits(role, required)) throw new HttpError(403, roleNeeded[required]);
     return p;
   };
 
@@ -634,10 +638,10 @@ export function createApp(d: AppDeps): Hono<Env> {
   // Repositories come from what GitHub reported for this user at sign-in; installing the app on more
   // repositories sends the user through sign-in again (the app's setup URL), which refreshes the list.
   app.get("/api/repos", (c) => {
-    const groups = new Map<number, { account: string; installation: number; repos: { id: number; full_name: string; private: boolean; project: number | null }[] }>();
+    const groups = new Map<number, { account: string; installation: number; repos: { id: number; full_name: string; private: boolean; canAdd: boolean; project: number | null }[] }>();
     for (const r of db.repos(me(c).id)) {
       const g = groups.get(r.installation_id) ?? { account: r.account, installation: r.installation_id, repos: [] };
-      g.repos.push({ id: r.repo_id, full_name: r.full_name, private: !!r.private, project: db.projectByRepoId(r.repo_id)?.id ?? null });
+      g.repos.push({ id: r.repo_id, full_name: r.full_name, private: !!r.private, canAdd: r.role === "manage", project: db.projectByRepoId(r.repo_id)?.id ?? null });
       groups.set(r.installation_id, g);
     }
     return c.json({ groups: [...groups.values()] });
@@ -648,6 +652,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const repo = db.repos(me(c).id).find((r) => r.repo_id === body.repo && r.installation_id === body.installation);
     if (!repo) throw new HttpError(404, "you have no access to that repository through the app");
     const existing = db.projectByRepoId(repo.repo_id);
+    if (!existing && repo.role !== "manage") throw new HttpError(403, roleNeeded.add);
     const id = existing?.id ?? db.createProject({ owner_id: me(c).id, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
     if (!existing) db.autoSetup(me(c).id);
     return c.json({ id });
@@ -705,6 +710,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       openrouter_model: agent?.openrouter_model ?? null,
       /** The model of Claude Code, Copilot or Grok when the owner runs one of them; null: the CLI's default. */
       agent_model: agent && isKeyAgent(agent.agent) ? agent[agent.agent].model : null,
+      role: db.projectRole(me(c).id, p),
       own: p.owner_id === me(c).id,
       default_checks: DEFAULT_CHECKS,
       viewports: viewportsOf(p.viewports).map((v) => v.id),
@@ -735,19 +741,19 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.get("/api/projects/:id/setup-proof.png", (c) => sendFile(c, join(config.dataDir, "projects", String(project(c).id), "setup-proof.png"), "private, max-age=60"));
 
   app.post("/api/projects/:id/suggest", (c) => {
-    const p = project(c);
+    const p = project(c, "manage");
     if (!agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
     if (!db.jobs(p.id).some((j) => j.kind === "suggest" && (j.status === "queued" || j.status === "running"))) db.enqueue(p.id, "suggest");
     return c.json({ ok: true });
   });
 
   app.post("/api/projects/:id/suggestion/dismiss", (c) => {
-    db.updateProject(project(c).id, { suggestion: null });
+    db.updateProject(project(c, "manage").id, { suggestion: null });
     return c.json({ ok: true });
   });
 
   app.post("/api/projects/:id/criteria", async (c) => {
-    const p = project(c);
+    const p = project(c, "manage");
     const body = await c.req.json<{ criteria?: string; model?: string }>();
     const model = String(body.model ?? "").trim();
     if (model && !MODEL_RE.test(model)) throw new HttpError(400, MODEL_HINT);
@@ -756,7 +762,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/viewports", async (c) => {
-    const p = project(c);
+    const p = project(c, "manage");
     const body = await c.req.json<{ viewports?: unknown }>();
     if (!Array.isArray(body.viewports)) throw new HttpError(400, "viewports: a list of screen sizes");
     const unknown = body.viewports.filter((id) => !VIEWPORTS.some((v) => v.id === id));
@@ -766,7 +772,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/platform", async (c) => {
-    const p = project(c);
+    const p = project(c, "manage");
     const body = await c.req.json<{ platform?: unknown }>();
     const platform = body.platform;
     if (platform !== "linux" && platform !== "macos") throw new HttpError(400, "platform: linux or macos");
@@ -779,8 +785,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   // A key for one outside service: kept sealed, shown never again; only the owner, whose runs use it, sets it.
   app.post("/api/projects/:id/access/:name", async (c) => {
-    const p = project(c);
-    if (p.owner_id !== me(c).id) throw new HttpError(403, "only the project's owner stores keys");
+    const p = project(c, "manage");
     const name = c.req.param("name");
     if (!ACCESS_NAME_RE.test(name) || name.startsWith("GESPANN_")) throw new HttpError(400, "name: an environment variable in upper case (A-Z, 0-9, _)");
     const body = await c.req.json<{ key?: unknown }>();
@@ -795,8 +800,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/access/:name/remove", (c) => {
-    const p = project(c);
-    if (p.owner_id !== me(c).id) throw new HttpError(403, "only the project's owner removes keys");
+    const p = project(c, "manage");
     db.deleteAccessKey(p.id, c.req.param("name"));
     return c.json({ ok: true });
   });
@@ -812,7 +816,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   // Target branches: PRs into these are tested. null hands the choice back to the recipe; [] tests PRs into any branch.
   app.post("/api/projects/:id/branches", async (c) => {
-    const p = project(c);
+    const p = project(c, "manage");
     if (p.source) throw new HttpError(409, "a local repository has no pull requests: verify names the base branch");
     const body = await c.req.json<{ branches?: unknown }>();
     const list = body.branches === null ? null : Array.isArray(body.branches) ? body.branches.map((b) => String(b).trim()).filter(Boolean) : undefined;
@@ -828,7 +832,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/setup", (c) => {
-    const p = project(c);
+    const p = project(c, "manage");
     if (!agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
     if (p.setup !== "running" && p.setup !== "queued") {
       db.updateProject(p.id, { setup: "queued", setup_error: null });
@@ -838,7 +842,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/active", async (c) => {
-    const p = project(c);
+    const p = project(c, "manage");
     const { active } = await c.req.json<{ active: boolean }>();
     if (active && p.setup !== "ready") throw new HttpError(409, "prepare the environment first");
     db.updateProject(p.id, { active: active ? 1 : 0 });
@@ -847,8 +851,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   // A building block for the next setup: use it, set it up the project's own way, or let the setup decide.
   app.post("/api/projects/:id/kits", async (c) => {
-    const p = project(c);
-    if (p.owner_id !== me(c).id) throw new HttpError(403, "only the project's owner can choose building blocks");
+    const p = project(c, "manage");
     const { kit, choice } = await c.req.json<{ kit: string; choice: string }>();
     if (typeof kit !== "string" || !KITS[kit]) throw new HttpError(400, `kit: one of ${Object.keys(KITS).join(", ")}`);
     if (choice !== "use" && choice !== "own" && choice !== "auto") throw new HttpError(400, "choice: use, own or auto");
@@ -861,14 +864,14 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/target-images", async (c) => {
-    const p = project(c);
+    const p = project(c, "manage");
     const { on } = await c.req.json<{ on: boolean }>();
     db.updateProject(p.id, { target_images: on ? 1 : 0 });
     return c.json({ ok: true });
   });
 
   app.post("/api/projects/:id/gate", async (c) => {
-    const p = project(c);
+    const p = project(c, "manage");
     if (p.source) throw new HttpError(409, "a local repository has no pull requests to gate");
     const { gate } = await c.req.json<{ gate: boolean }>();
     db.updateProject(p.id, { gate: gate ? 1 : 0 });
@@ -877,7 +880,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/runs", async (c) => {
-    const p = project(c);
+    const p = project(c, "run");
     if (p.source) throw new HttpError(409, "a local repository is tested through the MCP tool verify");
     if (p.setup !== "ready") throw new HttpError(409, "prepare the environment first");
     const { pr } = await c.req.json<{ pr: number }>();
@@ -889,15 +892,15 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.get("/api/runs/:id", (c) => {
     const run = db.run_(Number(c.req.param("id")));
     if (!run) throw new HttpError(404, "run not found");
-    const p = project(c, String(run.project_id));
+    const p = project(c, "read", String(run.project_id));
     const job = db.jobs(p.id, 500).find((j) => j.run_id === run.id);
-    return c.json({ ...run, project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), progress: parseProgress(run.progress), log: job?.log ?? "", waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
+    return c.json({ ...run, role: db.projectRole(me(c).id, p), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), progress: parseProgress(run.progress), log: job?.log ?? "", waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {
     const run = db.run_(Number(c.req.param("id")));
     if (!run) throw new HttpError(404, "run not found");
-    const p = project(c, String(run.project_id));
+    const p = project(c, "run", String(run.project_id));
     if (p.source) {
       // The branch as it is in the repository now; a person may rerun as often as they like.
       let t;
@@ -914,10 +917,10 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   // Release notes: the features merged between two dates, from their tests (releases.ts).
-  const releaseOf = (c: Context<Env>): { r: Release; p: Project } => {
+  const releaseOf = (c: Context<Env>, required: ProjectRole = "read"): { r: Release; p: Project } => {
     const r = db.release(Number(c.req.param("rid")));
     if (!r) throw new HttpError(404, "release notes not found");
-    return { r, p: project(c, String(r.project_id)) };
+    return { r, p: project(c, required, String(r.project_id)) };
   };
   const writing = (r: Release) => {
     const job = r.job_id ? db.job(r.job_id) : undefined;
@@ -930,6 +933,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.get("/api/projects/:id/releases", (c) => {
     const p = project(c);
     return c.json({
+      role: db.projectRole(me(c).id, p),
       agentReady: agentReady(p.owner_id),
       releases: db.releases(p.id).map((r) => {
         const content = JSON.parse(r.content) as ReleaseContent;
@@ -939,7 +943,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/releases", async (c) => {
-    const p = project(c);
+    const p = project(c, "run");
     const body = await c.req.json<{ start?: unknown; end?: unknown; instructions?: unknown }>().catch(() => ({}) as Record<string, unknown>);
     if (!validDate(body.start) || !validDate(body.end)) throw new HttpError(400, "start and end must be dates (YYYY-MM-DD)");
     if (body.start > body.end) throw new HttpError(400, "the start date is after the end date");
@@ -962,7 +966,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.get("/api/releases/:rid", (c) => {
     const { r, p } = releaseOf(c);
     const { token: _t, content, ...rest } = r;
-    return c.json({ ...rest, ...writing(r), content: JSON.parse(content) as ReleaseContent, project: { id: p.id, repo: p.repo }, agentReady: agentReady(p.owner_id), url: r.published ? noteUrl(r) : null });
+    return c.json({ ...rest, role: db.projectRole(me(c).id, p), ...writing(r), content: JSON.parse(content) as ReleaseContent, project: { id: p.id, repo: p.repo }, agentReady: agentReady(p.owner_id), url: r.published ? noteUrl(r) : null });
   });
 
   app.get("/api/releases/:rid/media/:file{[A-Za-z0-9._-]+}", (c) => {
@@ -975,7 +979,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   // Each handler reads its body before it loads the notes, so it changes the notes it just checked.
   app.post("/api/releases/:rid", async (c) => {
     const body: unknown = await c.req.json().catch(() => null);
-    const { r } = releaseOf(c);
+    const { r } = releaseOf(c, "run");
     if (writing(r).writing) throw new HttpError(409, "the agent is still writing these notes");
     let next: ReleaseContent;
     try {
@@ -989,7 +993,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.post("/api/releases/:rid/write", async (c) => {
     const body = await c.req.json<{ instructions?: unknown }>().catch(() => ({}) as Record<string, unknown>);
-    const { r, p } = releaseOf(c);
+    const { r, p } = releaseOf(c, "run");
     if (!agentReady(p.owner_id)) throw new HttpError(409, "connect an agent in Settings first");
     if (writing(r).writing) return c.json({ ok: true });
     if (typeof body.instructions === "string") db.updateRelease(r.id, { instructions: body.instructions.trim().slice(0, LIMITS.instructions) });
@@ -999,7 +1003,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.post("/api/releases/:rid/publish", async (c) => {
     const { on } = await c.req.json<{ on?: unknown }>().catch(() => ({ on: undefined }));
-    const { r } = releaseOf(c);
+    const { r } = releaseOf(c, "run");
     if (typeof on !== "boolean") throw new HttpError(400, "on must be true or false");
     if (on && writing(r).writing) throw new HttpError(409, "the agent is still writing these notes");
     db.updateRelease(r.id, { published: on ? (r.published ?? new Date().toISOString()) : null });
@@ -1007,7 +1011,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/releases/:rid/delete", (c) => {
-    const { r } = releaseOf(c);
+    const { r } = releaseOf(c, "manage");
     if (r.job_id && writing(r).writing) db.cancelJob(r.job_id);
     db.deleteRelease(r.id);
     removeMedia(config.dataDir, r.id);

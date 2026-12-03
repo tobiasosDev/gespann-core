@@ -1,3 +1,4 @@
+import type { ProjectRole } from "./roles.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -61,6 +62,7 @@ export interface AlertStreak {
 }
 
 export interface UserRepo {
+  role: ProjectRole;
   repo_id: number;
   installation_id: number;
   account: string;
@@ -365,6 +367,9 @@ export class Db {
     this.sql = new DatabaseSync(path);
     this.sql.exec("pragma journal_mode = wal; pragma foreign_keys = on; pragma busy_timeout = 5000;");
     this.sql.exec(SCHEMA);
+    if (!this.sql.prepare("select 1 from pragma_table_info('user_repos') where name = 'role'").get()) {
+      this.sql.exec("alter table user_repos add column role text not null default 'read'");
+    }
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
@@ -689,12 +694,12 @@ export class Db {
   }
 
   /** The repositories this user can access through the app, as GitHub reported at sign-in. */
-  setRepos(userId: number, list: UserRepo[]): void {
+  setRepos(userId: number, list: (Omit<UserRepo, "role"> & { role?: ProjectRole })[]): void {
     this.run("delete from user_repos where user_id = ?", userId);
     this.run("update users set repos_synced = ? where id = ?", now(), userId);
     for (const r of list) {
       this.run(
-        "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch) values (?, ?, ?, ?, ?, ?, ?)",
+        "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch, role) values (?, ?, ?, ?, ?, ?, ?, ?)",
         userId,
         r.repo_id,
         r.installation_id,
@@ -702,6 +707,7 @@ export class Db {
         r.full_name,
         r.private ? 1 : 0,
         r.default_branch,
+        r.role ?? "read",
       );
       this.run("update projects set private = ? where repo_id = ?", r.private ? 1 : 0, r.repo_id);
     }
@@ -714,7 +720,7 @@ export class Db {
   }
 
   repos(userId: number): UserRepo[] {
-    return this.all<UserRepo>("select repo_id, installation_id, account, full_name, private, default_branch from user_repos where user_id = ? order by account, full_name", userId);
+    return this.all<UserRepo>("select repo_id, installation_id, account, full_name, private, default_branch, role from user_repos where user_id = ? order by account, full_name", userId);
   }
 
   /** The one user of a lite instance (login `local`), created when missing. */
@@ -749,8 +755,14 @@ export class Db {
   }
 
   canSee(userId: number, p: Project): boolean {
-    if (p.source !== null) return p.owner_id === userId;
-    return !!this.one("select 1 from user_repos where user_id = ? and repo_id = ?", userId, p.repo_id);
+    return this.projectRole(userId, p) !== null;
+  }
+
+  projectRole(userId: number, p: Project): ProjectRole | null {
+    if (p.source !== null) return p.owner_id === userId ? "manage" : null;
+    const grant = this.one<{ role: ProjectRole }>("select role from user_repos where user_id = ? and repo_id = ?", userId, p.repo_id);
+    if (!grant) return null;
+    return p.owner_id === userId ? "manage" : grant.role;
   }
 
   /** The lite project of the git repository at this path. */
