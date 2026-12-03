@@ -1,7 +1,7 @@
-import { Check } from "lucide-react";
+import { Check, GitBranch } from "lucide-react";
 import type { Me } from "../api.ts";
-import { Standalone } from "../components/states.tsx";
-import { LinkButton } from "../components/ui.tsx";
+import chariotRace from "../assets/chariot-race.png";
+import { LinkButton, Notice } from "../components/ui.tsx";
 import { Lockup } from "../nav.tsx";
 
 /** What happens after the first sign-in, in the order the user does it. */
@@ -24,7 +24,7 @@ const STEPS = [
 function CheckPreview() {
   return (
     <div className="mt-2.5 flex items-start gap-2.5 rounded-md border border-border bg-background px-3 py-2">
-      <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-ok/15 text-ok">
+      <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-ok-soft text-ok">
         <Check className="size-3.5" aria-hidden="true" />
       </span>
       <span className="min-w-0 font-mono text-small">
@@ -61,58 +61,73 @@ function Steps() {
   );
 }
 
+/**
+ * The art beside the sign-in: the landing page's dithered chariot race (gespann.app), at its own pixel size
+ * and anchored to the bottom right, so its plain blue sky fills any height above it.
+ */
+function Art() {
+  return (
+    <div className="relative order-first h-40 overflow-hidden bg-art sm:h-56 lg:sticky lg:top-0 lg:order-none lg:h-dvh">
+      {/* In the band above the form on phones and tablets the horses show; beside it, the whole picture under its sky. */}
+      <img src={chariotRace} alt="" width={1440} height={880} className="pixel-art absolute -top-96 right-0 max-w-none lg:top-auto lg:bottom-0" />
+      <p className="absolute top-2 right-2 bg-art px-1.5 py-0.5 text-label text-art-ink lg:top-3 lg:right-4">After Jean-Léon Gérôme, The Chariot Race, 1876</p>
+    </div>
+  );
+}
+
 export function SignIn({ me }: { me: Me }) {
   const q = new URLSearchParams(location.search);
   const methods = me.signIn ?? [];
   // Back from another sign-in that is not linked to a GitHub account yet.
   const linking = methods.find((m) => m.id === q.get("link"));
   return (
-    <Standalone>
+    <div className="grid min-h-dvh lg:grid-cols-2">
       <title>{linking ? "Connect GitHub · gespann" : "Sign in · gespann"}</title>
-      <div className="grid w-full max-w-md gap-10 lg:max-w-4xl lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)] lg:items-center lg:gap-16">
-        <div className="rounded-lg border border-border bg-card p-6">
-          <div className="mb-6 flex items-center">
-            <Lockup />
-          </div>
+      <main id="main" className="flex min-w-0 flex-col gap-10 px-4 py-8 outline-none sm:px-10 lg:px-16 lg:py-10">
+        <a href="https://gespann.app" className="flex w-fit items-center" aria-label="gespann.app">
+          <Lockup />
+        </a>
+        <div className="w-full max-w-md lg:my-auto">
           {linking ? (
             <>
-              <h1 className="text-title font-semibold">Connect your GitHub account</h1>
-              <p className="mt-2 text-body text-muted-foreground">You are signed in. gespann reads your repositories through GitHub, so connect your GitHub account once. After that, “{linking.label}” signs you in directly.</p>
+              <h1 className="font-display text-display">Connect GitHub</h1>
+              <p className="mt-4 text-body text-muted-foreground">You are signed in. gespann reads your repositories through GitHub, so connect your GitHub account once. After that, “{linking.label}” signs you in directly.</p>
             </>
           ) : (
             <>
-              <h1 className="text-title font-semibold">Acceptance tests for every pull request</h1>
-              <p className="mt-2 text-body text-muted-foreground">
-                For every pull request, gespann starts a production-near copy of your app and an agent clicks through the change like a tester. The verdict lands on the PR and goes back to the coding agent that wrote it.
+              <h1 className="font-display text-display">Sign in</h1>
+              <p className="mt-4 text-body text-muted-foreground">
+                Acceptance tests for every pull request: gespann starts a production-near copy of your app and an agent clicks through the change like a tester. The verdict lands on the PR and goes back to the coding agent that wrote it.
               </p>
             </>
           )}
           <div className="mt-6">
             {q.has("closed") && (
-              <p role="alert" className="mb-4 rounded-md border border-warn/30 bg-warn/10 px-3 py-2 text-small text-warn">
+              <Notice tone="warn" className="mb-4">
                 This instance only lets invited GitHub accounts in, and yours is not on its list. Ask the person who runs it to add you.
-              </p>
+              </Notice>
             )}
             {linking && q.get("account") && (
-              <p role="alert" className="mb-4 rounded-md border border-warn/30 bg-warn/10 px-3 py-2 text-small text-warn">
+              <Notice tone="warn" className="mb-4">
                 Reconnect as @{q.get("account")}. If you lost access, contact your instance operator for account or billing help.
-              </p>
+              </Notice>
             )}
             {q.has("signin") && (
-              <p role="alert" className="mb-4 rounded-md border border-warn/30 bg-warn/10 px-3 py-2 text-small text-warn">
+              <Notice tone="warn" className="mb-4">
                 {q.get("signin") === "github-unavailable"
                   ? "GitHub access could not be checked. Try again later or contact your instance operator for billing help."
                   : "That sign-in did not work. Please try again."}
-              </p>
+              </Notice>
             )}
             {me.githubReady ? (
-              <div className="flex flex-col gap-2">
-                <LinkButton href={linking ? "/auth/github?link=1" : "/auth/github"} className="w-full">
+              <div className="flex flex-col items-stretch gap-2 sm:items-start">
+                <LinkButton href={linking ? "/auth/github?link=1" : "/auth/github"}>
+                  <GitBranch className="size-4" aria-hidden="true" />
                   {linking ? "Connect GitHub" : "Continue with GitHub"}
                 </LinkButton>
                 {!linking &&
                   methods.map((m) => (
-                    <LinkButton key={m.id} href={`/auth/with/${m.id}`} variant="outline" className="h-auto min-h-11 w-full whitespace-normal py-2 text-center sm:min-h-9">
+                    <LinkButton key={m.id} href={`/auth/with/${m.id}`} variant="outline" className="h-auto min-h-11 whitespace-normal py-2 text-center sm:min-h-9">
                       {m.label}
                     </LinkButton>
                   ))}
@@ -120,23 +135,24 @@ export function SignIn({ me }: { me: Me }) {
             ) : (
               <div className="space-y-3">
                 <p className="text-body text-warn">This instance has no GitHub App yet, so nobody can sign in.</p>
-                <LinkButton href="/setup" variant="outline" className="w-full">
+                <LinkButton href="/setup" variant="outline">
                   Set up this instance
                 </LinkButton>
               </div>
             )}
           </div>
+          <div className="mt-10 border-t border-border pt-8">
+            <Steps />
+          </div>
         </div>
-        <div className="px-1 lg:px-0">
-          <Steps />
-          <p className="mt-8 text-small text-muted-foreground">
-            More about gespann at{" "}
-            <a href="https://gespann.app" className="text-foreground underline underline-offset-4 hover:text-info">
-              gespann.app
-            </a>
-          </p>
-        </div>
-      </div>
-    </Standalone>
+        <p className="text-small text-muted-foreground">
+          More about gespann at{" "}
+          <a href="https://gespann.app" className="text-foreground underline underline-offset-4 hover:text-info">
+            gespann.app
+          </a>
+        </p>
+      </main>
+      <Art />
+    </div>
   );
 }

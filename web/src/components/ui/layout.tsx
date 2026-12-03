@@ -11,7 +11,7 @@ export function PageHeader({ title, meta, actions, back, className }: { title: R
       {back && <div className="text-small text-muted-foreground">{back}</div>}
       <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
         <div className="min-w-0 flex-1 basis-72">
-          <h1 className="text-title font-semibold break-words">{title}</h1>
+          <h1 className="font-display text-display break-words">{title}</h1>
           {meta && <div className="mt-1 text-body text-muted-foreground">{meta}</div>}
         </div>
         {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}

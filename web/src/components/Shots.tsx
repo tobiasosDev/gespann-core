@@ -40,10 +40,10 @@ export function ShotList({ shots, className }: { shots: Shot[]; className?: stri
               type="button"
               onClick={() => setOpen(i)}
               aria-label={`View full screen: ${s.caption}`}
-              className="group relative block w-full cursor-zoom-in overflow-hidden rounded-md border border-border bg-background transition-colors hover:border-info/60"
+              className="group relative block w-full cursor-zoom-in overflow-hidden rounded-md border border-border bg-mat p-1 transition-colors hover:border-info/60"
             >
               <img src={s.src} alt={s.caption} loading="lazy" className="block h-auto w-full" />
-              <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
+              <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-stage-foreground/15 bg-stage/60 text-stage-foreground backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
                 <Maximize2 className="size-4" />
               </span>
             </button>
@@ -98,10 +98,10 @@ export function SizeShots({ rows, className }: { rows: SizeRow[]; className?: st
                     type="button"
                     onClick={() => setOpen((first[ri] ?? 0) + ci)}
                     aria-label={`View full screen: ${c.size.name}, ${r.caption}`}
-                    className="group relative block w-full cursor-zoom-in overflow-hidden rounded-md border border-border bg-background transition-colors hover:border-info/60"
+                    className="group relative block w-full cursor-zoom-in overflow-hidden rounded-md border border-border bg-mat p-1 transition-colors hover:border-info/60"
                   >
                     <img src={c.src} alt={`${c.size.name}: ${r.caption}`} loading="lazy" className="block h-auto w-full" />
-                    <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
+                    <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-stage-foreground/15 bg-stage/60 text-stage-foreground backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
                       <Maximize2 className="size-4" />
                     </span>
                   </button>
@@ -162,10 +162,10 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
         else if (e.key === "ArrowLeft") go(-1);
         else if (e.key === "f" || e.key === "1") setActual((a) => !a);
       }}
-      className="shot-viewer fixed inset-0 m-0 flex h-dvh max-h-none w-screen max-w-none flex-col bg-black p-0 text-white backdrop:bg-transparent"
+      className="shot-viewer fixed inset-0 m-0 flex h-dvh max-h-none w-screen max-w-none flex-col bg-stage p-0 text-stage-foreground backdrop:bg-transparent"
     >
       <div className="flex h-14 shrink-0 items-center gap-1 px-2 sm:px-4">
-        <span className="px-2 font-mono text-small text-white/60 tabular-nums">
+        <span className="px-2 font-mono text-small text-stage-foreground/60 tabular-nums">
           {index + 1} / {shots.length}
         </span>
         <div className="ml-auto flex items-center gap-1">
@@ -178,7 +178,7 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
             rel="noreferrer"
             aria-label="Open the original image in a new tab"
             title="Open original"
-            className="inline-flex size-9 items-center justify-center rounded-md text-white/80 hover:bg-white/10 hover:text-white"
+            className="inline-flex size-9 items-center justify-center rounded-md text-stage-foreground/80 hover:bg-stage-foreground/10 hover:text-stage-foreground"
           >
             <ExternalLink className="size-4" />
           </a>
@@ -216,7 +216,7 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
             alt={shot.caption}
             onClick={() => setActual((a) => !a)}
             className={cn(
-              "shot-viewer-img select-none rounded-sm shadow-[0_0_0_1px_rgba(255,255,255,0.08)]",
+              "shot-viewer-img select-none rounded-sm ring-1 ring-stage-foreground/10",
               actual ? "max-w-none cursor-zoom-out" : "max-h-full max-w-full cursor-zoom-in object-contain",
             )}
             draggable={false}
@@ -224,18 +224,18 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
         </div>
         {many && (
           <>
-            <ViewerButton label="Previous screenshot" onClick={() => go(-1)} className="absolute top-1/2 left-3 hidden -translate-y-1/2 border border-white/10 bg-black/50 sm:inline-flex">
+            <ViewerButton label="Previous screenshot" onClick={() => go(-1)} className="absolute top-1/2 left-3 hidden -translate-y-1/2 border border-stage-foreground/10 bg-stage/50 sm:inline-flex">
               <ChevronLeft className="size-5" />
             </ViewerButton>
-            <ViewerButton label="Next screenshot" onClick={() => go(1)} className="absolute top-1/2 right-3 hidden -translate-y-1/2 border border-white/10 bg-black/50 sm:inline-flex">
+            <ViewerButton label="Next screenshot" onClick={() => go(1)} className="absolute top-1/2 right-3 hidden -translate-y-1/2 border border-stage-foreground/10 bg-stage/50 sm:inline-flex">
               <ChevronRight className="size-5" />
             </ViewerButton>
           </>
         )}
       </div>
 
-      <div className="shrink-0 border-t border-white/10 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-        <p className="mx-auto flex max-w-3xl gap-2 text-body leading-snug text-white/85">
+      <div className="shrink-0 border-t border-stage-foreground/10 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+        <p className="mx-auto flex max-w-3xl gap-2 text-body leading-snug text-stage-foreground/85">
           <ResultIcon result={shot.result} />
           <span className="min-w-0 [overflow-wrap:anywhere]">{shot.caption}</span>
         </p>
@@ -252,7 +252,7 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
                 }}
                 aria-label={`Screenshot ${i + 1}: ${s.caption}`}
                 aria-current={i === index}
-                className={cn("relative h-12 w-20 shrink-0 cursor-pointer overflow-hidden rounded-sm border transition-opacity", i === index ? "border-white opacity-100" : "border-white/10 opacity-50 hover:opacity-90")}
+                className={cn("relative h-12 w-20 shrink-0 cursor-pointer overflow-hidden rounded-sm border transition-opacity", i === index ? "border-stage-foreground opacity-100" : "border-stage-foreground/10 opacity-50 hover:opacity-90")}
               >
                 <img src={s.src} alt="" className="size-full object-cover object-top" />
                 {s.result && <span className={cn("absolute inset-x-0 bottom-0 h-0.5", RESULT[s.result].bar)} />}
@@ -273,7 +273,7 @@ function ViewerButton({ label, onClick, pressed, className, children }: { label:
       aria-pressed={pressed}
       title={label}
       onClick={onClick}
-      className={cn("inline-flex size-9 cursor-pointer items-center justify-center rounded-md text-white/80 hover:bg-white/10 hover:text-white", pressed && "bg-white/15 text-white", className)}
+      className={cn("inline-flex size-9 cursor-pointer items-center justify-center rounded-md text-stage-foreground/80 hover:bg-stage-foreground/10 hover:text-stage-foreground", pressed && "bg-stage-foreground/15 text-stage-foreground", className)}
     >
       {children}
     </button>

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { expect, test as base } from "@playwright/test";
 import axe from "axe-core";
 import { parseAllowlist } from "./allowlist.mjs";
-import { mergedDay, releaseTitle, releaseToken, runTitle, startDemoServer } from "./demo-server.mjs";
+import { blockedTitle, mergedDay, releaseTitle, releaseToken, runTitle, startDemoServer } from "./demo-server.mjs";
 
 const test = base.extend({
   demo: [async ({}, use) => {
@@ -32,7 +32,7 @@ test("repository reader cannot add a project", async ({ page, context }) => {
 const widths = [375, 768, 1280, 1920];
 const themes = ["light", "dark"];
 const screens = [
-  { name: "sign-in", path: () => "/", ready: "Acceptance tests for every pull request", public: true },
+  { name: "sign-in", path: () => "/", ready: "Sign in", public: true },
   { name: "projects", path: () => "/projects", ready: /^acceptance-fixture\/gespann-demo /, role: "link" },
   { name: "new-project", path: () => "/projects/new", ready: "Add", role: "button" },
   { name: "project", path: ({ projectId }) => `/projects/${projectId}/setup`, ready: "acceptance-fixture/gespann-demo" },
@@ -81,13 +81,20 @@ for (const screen of screens) {
         if (!screen.public) await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
         const response = await page.goto(demo.baseURL + screen.path(demo));
         expect(response.ok()).toBe(true);
-        // The React bundle defaults to the dark class. Test its light CSS by removing that class.
-        if (screen.name !== "public-notes") {
-          await page.evaluate((dark) => document.documentElement.classList.toggle("dark", dark), theme === "dark");
-        }
+        // The app follows the system theme (web/public/theme.js); emulateMedia above is the system.
+        if (screen.name !== "public-notes") expect(await page.evaluate(() => document.documentElement.classList.contains("dark"))).toBe(theme === "dark");
         try {
           const ready = page.getByRole(screen.role ?? "heading", { name: screen.ready, exact: true });
           await expect(ready.first()).toBeVisible();
+          if (screen.name === "run") {
+            const timeline = page.locator("summary").filter({ hasText: "Run timeline" });
+            await expect(timeline).toContainText("Longest: Test the change");
+            await timeline.evaluate((summary) => { summary.closest("details").open = true; });
+            await expect(page.getByText("Test the change", { exact: true })).toBeVisible();
+          }
+          if (screen.name === "report") {
+            await expect(page.getByText("Most time spent: Test the change (1m 0s)")).toBeVisible();
+          }
           await page.evaluate(() => document.fonts.ready);
         } finally {
           await page.screenshot({ path: info.outputPath(`${screen.name}-${width}-${theme}.png`), fullPage: true, animations: "disabled" });
@@ -151,6 +158,11 @@ for (const screen of screens) {
             await page.screenshot({ path: info.outputPath(`run-video-${width}-${theme}.png`), fullPage: true, animations: "disabled" });
           });
         }
+        if (screen.name === "project-runs") {
+          // The blocked run's badge: warn text on its soft fill, the pair axe checked above.
+          await expect(page.getByRole("link", { name: new RegExp(blockedTitle) }).first()).toBeVisible();
+          await expect(page.getByText("Blocked", { exact: true }).filter({ visible: true }).first()).toBeVisible();
+        }
         const scope = `${screen.name}\t${width}\t${theme}\t`;
         const unused = new Set(allowlist.filter((entry) => entry.startsWith(scope)));
         const unexpected = failures.filter(({ rule, target, allowlistable }) =>
@@ -213,10 +225,14 @@ async function unreachableByTab(page) {
       element.checkVisibility({ visibilityProperty: true }) &&
       (element.matches("area") || element.getClientRects().length > 0),
     );
-    // Native radio groups use arrow keys within a single stop in the tab order.
-    const groupOf = (element) => element.matches("input[type=radio]") && element.name
-      ? elements.filter((radio) => radio.matches("input[type=radio]") && radio.name === element.name && radio.form === element.form)
-      : [element];
+    // Radio groups, native or ARIA (Segmented), use arrow keys within a single stop in the tab order.
+    const groupOf = (element) => {
+      if (element.matches("input[type=radio]") && element.name) {
+        return elements.filter((radio) => radio.matches("input[type=radio]") && radio.name === element.name && radio.form === element.form);
+      }
+      const group = element.matches("[role=radio]") && element.closest("[role=radiogroup]");
+      return group ? elements.filter((radio) => radio.matches("[role=radio]") && radio.closest("[role=radiogroup]") === group) : [element];
+    };
     return [...new Set(elements.map((element) => groupOf(element).map(window.identifyForLayoutTest).join(" | ")))];
   });
   const remaining = new Set(candidates);

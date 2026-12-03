@@ -1,6 +1,14 @@
 # Web app design system
 
-Read this before you change anything in `web/`. Pages compose the primitives below and add only layout (grid, flex, gap, width). Every primitive is in the gallery: `npm run dev:web`, then open `http://localhost:5173/ui/` (add `?theme=light` for the light tokens). The gallery is dev only and never ships.
+Read this before you change anything in `web/`. Pages compose the primitives below and add only layout (grid, flex, gap, width). Every primitive is in the gallery: `npm run dev:web`, then open `http://localhost:5173/ui/` (its theme switch shows both themes). The gallery is dev only and never ships.
+
+## Look: paper and night
+
+The app wears the look of gespann.app, so the landing page and the product read as one system (cloud `docs/DESIGN.md` describes the landing side). By day cool paper, after dark indigo night; the sidebar is night indigo in both. Indigo is the one accent. Archivo carries the text, Geist Pixel only the page titles gespann names ("Projects", "Settings") and verdict words ("Failed" beside a run's title, the mark in `VerdictMark`), Fragment Mono what users copy. A user's own words (a PR title, a repository name) stay in Archivo.
+
+The theme follows the system. The switch at the foot of the sidebar (a single button in the rail) picks light or dark and is remembered in this browser (`localStorage` key `gespann-theme`, `web/src/theme.ts`). `web/public/theme.js` runs in the `<head>` before the first paint and sets the `dark` class, so a reload never flashes the other theme; it is a file, not inline, because the CSP allows no inline script. Changing the theme has no transition, so it also respects reduced motion.
+
+Customer screenshots and videos never sit straight on the tinted paper or night: they sit on a neutral `mat` (white by day, neutral grey by night) inside a `border-border` frame, and full-screen media play on the dark `stage`.
 
 ## Tokens
 
@@ -9,14 +17,34 @@ All in `web/src/index.css`. Use them by name; never write a colour or a font siz
 | Kind | Tokens |
 |---|---|
 | Surfaces | `background` (page), `card` (raised surface), `muted` (quiet fill), `accent` (hover, selected) |
-| Text | `foreground`, `muted-foreground` (secondary text), `primary` / `primary-foreground` (main button) |
-| Lines | `border`, `input` (field border) |
-| Status | `ok`, `bad`, `warn`, `info`; tints with opacity, e.g. `bg-ok/10`, `border-bad/30` |
-| Type | `text-title` (page and dialog titles), `text-body` (almost everything), `text-small` (secondary text, column headers, code), `text-label` (badges, chart ticks) |
-| Fonts | `font-sans` (Geist), `font-mono` (Geist Mono: only what users copy, such as branches, ids, commands) |
+| Text | `foreground`, `muted-foreground` (secondary text), `primary` / `primary-foreground` (main button, the open page in the sidebar) |
+| Lines | `border`, `input` (field border, 3:1 against `card`) |
+| Status | `ok`, `bad`, `warn`, `info`, each with a `-soft` fill (`bg-bad-soft text-bad`): the status colour reads at 4.5:1 or more on its soft fill, on `background` and on `card`, in both themes. Opacity tints (`border-bad/30`) are for lines only. |
+| Media | `mat` (the frame around a customer screenshot or video), `stage` / `stage-foreground` (the full-screen viewer, controls over media), `scrim` (behind a dialog or the mobile drawer, with opacity: `bg-scrim/50`) |
+| Art | `art`, `art-ink`: the two colours of the dithered sign-in art, the same in both themes |
+| Type | `text-display` (gespann's page titles, with `font-display`), `text-title` (titles of a user's thing, dialog titles, parts of a page), `text-body` (almost everything), `text-small` (secondary text, column headers, code), `text-label` (badges, chart ticks) |
+| Fonts | `font-sans` (Archivo), `font-display` (Geist Pixel: page titles and verdict words only), `font-mono` (Fragment Mono: only what users copy, such as branches, ids, commands) |
 | Breakpoints | Tailwind's `sm` `md` `lg`, plus `sidebar` (90rem) and `panel` (112.5rem) |
 
-Light and dark use the same token names (`:root` and `.dark`), so a component never says which theme it is in.
+Light and dark use the same token names (`:root` and `.dark`), so a component never says which theme it is in. A scope can give its subtree other values under the same names: `.night` (the sidebar and the mobile drawer) does, so the sidebar's rows use `text-foreground`, `bg-accent` and `bg-primary` like any other. This works because the colours are declared `@theme inline`.
+
+Fonts are bundled from npm (`@fontsource-variable/archivo`, `@fontsource-variable/geist-pixel`, `@fontsource/fragment-mono`): no request leaves the instance, and the CSP allows fonts only from `'self'` (Vite never inlines them as `data:` URLs). The Latin files are preloaded from the HTML, and each family falls back to a local font resized to its metrics (`size-adjust`, `ascent-override`, measured in Chromium), so text does not move when the fonts arrive. `test/browser/theme.spec.mjs` checks the layout shift.
+
+### Adding a colour
+
+1. Ask whether an existing token says it. Most "new colours" are a state (`ok`, `bad`, `warn`, `info`) or a surface (`card`, `muted`, `accent`).
+2. If not, add the value to `:root` (light) and `.dark`, and to `.night` if the sidebar can show it; then map it in `@theme inline` as `--color-<name>: var(--<name>)`. Name it by what it is for (`mat`, `scrim`), never by its hue.
+3. Check every text pair it makes in both themes: 4.5:1 for text, 3:1 for lines and icons. The browser suite runs axe on every page at four widths in both themes and fails on a new contrast problem; the accessibility allowlist (`test/browser/allowlist.tsv`) is empty and stays so.
+4. If a server-rendered page needs it (release notes, setup, agent sign-in), add it to `PAGE_TOKENS` in `src/server/page-style.ts`; `test/page-style.test.ts` fails when the two drift.
+
+Pages never set colours: no hex, no `rgb()`, no palette colours (`bg-black`, `text-white`), not even for overlays on media. `ui-lint` (below) fails on them.
+
+### Outside the app
+
+- Server-rendered pages (published release notes, instance setup, the agent sign-in for MCP clients) use `src/server/page-style.ts`: the same tokens, light or dark as the system says, and the app's own font files.
+- The favicon is the black mark on a white tile, the same file as gespann.app, so it reads in light and dark tab strips.
+- The PR comment's buttons (`web/public/badges/`, drawn by `commentBadges()` in `web/src/brand.ts`, rendered with `node scripts/render-brand.ts`) are indigo: filled "View in gespann", outlined video buttons, each with a `-dark` twin for GitHub's dark theme. The status icons keep GitHub's colours, which read on both of GitHub's backgrounds.
+- Mails are plain text.
 
 ## Primitives
 
@@ -26,11 +54,11 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 |---|---|
 | `Button`, `LinkButton` | Actions. `default` for the one main action of a view, `outline` for a second, `ghost` in rows and toolbars, `danger` to delete or stop. `size`: `md`, `sm`, `icon`, `icon-sm` (give icon buttons an `aria-label`). `md` and `icon` are 44 px high on phones. |
 | `Badge` | A short state next to a name ("in the recipe"). Not for run or PR states. |
-| `OutcomeBadge` | How a run, PR or job stands, in the words of `outcome.ts`. |
+| `OutcomeBadge` | How a run, PR or job stands, in the words of `outcome.ts`, with its glyph. `verdict` makes it the large one beside a run's title, the word in Geist Pixel. |
 | `VerdictMark` | The verdict itself, the first thing to read on a run. The only place capitals are used. |
 | `OutcomeIcon` | The outcome's glyph in its tone, e.g. in front of each check. |
 | `Card`, `CardHeader` | A bordered surface for one thing (a setup step, a report). Not for every block. |
-| `PageHeader` | The top of every page: the only `h1`, a line of context, the page's actions (they wrap on phones). |
+| `PageHeader` | The top of every page: the only `h1` (in `font-display`), a line of context, the page's actions (they wrap on phones). |
 | `Section` | A titled part of a page (`level` 2) or of a part (`level` 3), with an optional description and action. |
 | `Toolbar` | The row above a list: filters left, actions right; wraps on phones. |
 | `List`, `ListRow` | A bordered list of rows of different shape. A badge in `end` stays beside the text; set `stack` when `end` holds buttons. |
@@ -72,7 +100,7 @@ Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Cap
 
 ## Rules
 
-1. Colours, font sizes and radii come from tokens. No hex, `rgb()`, Tailwind palette colours (`bg-red-500`, `text-white`) or `text-sm`/`text-xl`/`text-[…]` outside `index.css`.
+1. Colours, font sizes and radii come from tokens. No hex, `rgb()`, Tailwind palette colours (`bg-red-500`, `text-white`, `bg-black/50`) or `text-sm`/`text-xl`/`text-[…]` outside `index.css`. Media overlays use `stage`, `stage-foreground` and `scrim`.
 2. Pages build no controls of their own: no raw `<button>`, `<input>`, `<select>`, `<textarea>`, `<dialog>` or `role="tab|radio|switch"`. If a primitive is missing, add it to `components/ui/` with a gallery entry, then use it.
 3. Arbitrary values and properties (`w-[…]`, `pl-[…]`, `bg-foreground/[0.04]`, `[overflow-wrap:anywhere]`) belong in primitives, not in pages. Grid templates (`grid-cols-[…]`) and container-query breakpoints (`@min-[40rem]:`) are layout and fine in pages.
 4. Every page and block that loads has all three states: `Loading`, `ErrorState` (with Try again), and an `EmptyState` that says what to do. A page or block that reads one `useResource` path gets the first two from `PageState` (`components/states.tsx`) in one line; `NotFound` is the page for an address that shows nothing.

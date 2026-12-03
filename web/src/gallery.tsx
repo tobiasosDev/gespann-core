@@ -1,5 +1,5 @@
 // Dev-only gallery of every primitive in every state: http://localhost:5173/ui/ (npm run dev:web).
-// Add `?theme=light` to see the light tokens. Never built into the app (web/ui/index.html is not a build input).
+// The theme switch in the header shows both themes. Never built into the app (web/ui/index.html is not a build input).
 import { GitPullRequest, Inbox, Plus, RotateCw } from "lucide-react";
 import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -39,9 +39,8 @@ import {
 } from "./components/ui.tsx";
 import { OUTCOMES, type OutcomeKey, VERDICTS } from "./outcome.ts";
 import "./index.css";
+import { ThemeSwitch } from "./components/ThemeSwitch.tsx";
 
-const theme = new URLSearchParams(location.search).get("theme");
-if (theme === "light") document.documentElement.classList.remove("dark");
 
 const ALL = Object.keys(OUTCOMES) as OutcomeKey[];
 
@@ -101,7 +100,6 @@ function Gallery() {
   const [dialog, setDialog] = useState(false);
   const [filter, setFilter] = useState("");
   const [submitted, setSubmitted] = useState("");
-  const light = theme === "light";
   return (
     <div className="min-h-screen px-4 py-8 md:px-8">
       <div className="mx-auto max-w-5xl">
@@ -112,11 +110,7 @@ function Gallery() {
               Every shared control in every state. Pages compose these and add only layout. Rules: <Mono>web/DESIGN.md</Mono>.
             </>
           }
-          actions={
-            <LinkButton variant="outline" size="sm" href={light ? "?" : "?theme=light"}>
-              {light ? "Dark tokens" : "Light tokens"}
-            </LinkButton>
-          }
+          actions={<ThemeSwitch />}
         />
         <nav aria-label="Primitives" className="mb-8 flex flex-wrap gap-x-4 gap-y-1 text-small">
           {SECTIONS.map(([id, label]) => (

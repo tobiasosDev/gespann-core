@@ -942,10 +942,10 @@ export function SettingsPage() {
   const current = known ? hash : "agent";
   return (
     <>
-      <h1 className="mb-4 text-title font-semibold md:hidden">Settings</h1>
+      <h1 className="mb-4 font-display text-display md:hidden">Settings</h1>
       <div className="md:grid md:grid-cols-[13.5rem_minmax(0,1fr)] md:gap-10">
         <aside className="mb-8 md:mb-0">
-          <h1 className="mb-5 hidden px-2.5 text-title font-semibold md:block">Settings</h1>
+          <h1 className="mb-5 hidden px-2.5 font-display text-display md:block">Settings</h1>
           <SectionList groups={groups} current={current} />
         </aside>
         <div className="max-w-[45rem] min-w-0 md:pt-1">

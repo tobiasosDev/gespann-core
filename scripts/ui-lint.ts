@@ -35,7 +35,7 @@ export const RULES: Record<Rule, { patterns: RegExp[]; fix: string }> = {
   },
   "font-size": {
     patterns: [/(?<![\w-])text-(?:xs|sm|base|lg|[2-9]?xl)(?![\w-])/g, /(?<![\w-])text-\[\d[^\]]*\]/g, /\bfontSize\s*:/g],
-    fix: "use the type scale: text-title, text-body, text-small or text-label",
+    fix: "use the type scale: text-display, text-title, text-body, text-small or text-label",
   },
   arbitrary: {
     // Grid templates and container-query breakpoints are layout, which pages own; every other arbitrary value is not.
@@ -56,7 +56,7 @@ export const RULES: Record<Rule, { patterns: RegExp[]; fix: string }> = {
 
 /** Files the rules do not apply to, each with the reason. */
 export const EXEMPT: Record<string, string> = {
-  "src/brand.ts": "draws the PR comment's SVG badges with GitHub's own colours",
+  "src/brand.ts": "draws the favicon and the PR comment's SVG badges, which live outside the app's CSS",
   "src/gallery.tsx": "dev-only gallery of the primitives",
 };
 

@@ -2,10 +2,11 @@ import { GRANT_CHECK_MESSAGE } from "./roles.ts";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { html } from "hono/html";
+import { html, raw } from "hono/html";
 import type { Env } from "./app.ts";
 import type { Config } from "./config.ts";
 import { ACCESS_SECONDS, type Db, type OAuthScope, type User } from "./db.ts";
+import { pageCss, type PageFonts } from "./page-style.ts";
 import { boundedBody } from "./request-body.ts";
 
 /**
@@ -68,7 +69,7 @@ function redirectMatches(registered: string, asked: string): boolean {
 const VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 const CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 
-export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; access: (user: User) => Promise<string> }): void {
+export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; access: (user: User) => Promise<string>; fonts?: PageFonts }): void {
   const { config, db } = d;
   const base = config.baseUrl;
   const resource = `${base}/mcp`;
@@ -180,16 +181,17 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; access: 
       const u = new URL(formTarget);
       target = u.protocol === "http:" || u.protocol === "https:" ? ` ${u.origin}` : ` ${u.protocol}`;
     }
-    c.header("Content-Security-Policy", `default-src 'none'; style-src 'unsafe-inline'; img-src https://avatars.githubusercontent.com; form-action 'self'${target}; frame-ancestors 'none'; base-uri 'none'`);
+    c.header("Content-Security-Policy", `default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; img-src https://avatars.githubusercontent.com; form-action 'self'${target}; frame-ancestors 'none'; base-uri 'none'`);
     c.header("Cache-Control", "no-store");
     return c.html(
       html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann · Agent access</title><style>
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0a;color:#ededed;font:15px/1.5 system-ui,-apple-system,sans-serif;padding:16px;box-sizing:border-box}
-main{width:100%;max-width:420px;border:1px solid #262626;border-radius:12px;background:#111;padding:24px}
-h1{font-size:18px;margin:0 0 12px}p{margin:0 0 12px;color:#a3a3a3}b{color:#ededed;font-weight:600}
-ul{margin:0 0 16px;padding-left:18px;color:#a3a3a3}code{font:13px ui-monospace,monospace;color:#ededed;word-break:break-all}
-.row{display:flex;gap:8px;margin-top:20px}button{flex:1;font:inherit;font-weight:600;border-radius:8px;padding:10px 12px;cursor:pointer;border:1px solid #333;background:transparent;color:#ededed}
-button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:flex;align-items:center;gap:8px;margin-bottom:16px;color:#a3a3a3;font-size:13px}.who img{width:20px;height:20px;border-radius:50%}
+${raw(pageCss(d.fonts))}
+body{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;font-size:15px}
+main{width:100%;max-width:420px;border:1px solid var(--border);border-radius:12px;background:var(--card);padding:24px}
+h1{font-size:18px;line-height:1.35;font-weight:600;margin:0 0 12px}p{margin:0 0 12px;color:var(--muted-foreground)}b{color:var(--foreground);font-weight:600}
+ul{margin:0 0 16px;padding-left:18px;color:var(--muted-foreground)}code{font:13px ui-monospace,monospace;color:var(--foreground);word-break:break-all}
+.row{display:flex;gap:8px;margin-top:20px}button{flex:1;font:inherit;font-weight:600;border-radius:8px;padding:10px 12px;cursor:pointer;border:1px solid var(--input);background:transparent;color:var(--foreground)}
+button.go{background:var(--primary);color:var(--primary-foreground);border-color:var(--primary)}.who{display:flex;align-items:center;gap:8px;margin-bottom:16px;color:var(--muted-foreground);font-size:13px}.who img{width:20px;height:20px;border-radius:50%}
 </style></head><body><main>${body}</main></body></html>`,
       status,
     );

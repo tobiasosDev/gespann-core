@@ -103,10 +103,10 @@ function Zoom({ label, onClick, children }: { label: string; onClick: () => void
       type="button"
       onClick={onClick}
       aria-label={label}
-      className="group relative block w-full cursor-zoom-in overflow-hidden rounded-md border border-border bg-background transition-colors hover:border-info/60"
+      className="group relative block w-full cursor-zoom-in overflow-hidden rounded-md border border-border bg-mat p-1 transition-colors hover:border-info/60"
     >
       {children}
-      <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
+      <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-stage-foreground/15 bg-stage/60 text-stage-foreground backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
         <Maximize2 className="size-4" />
       </span>
     </button>
@@ -130,7 +130,7 @@ export function ProofStrip({ items, selected, onSelect }: { items: { key: string
               src={it.thumb}
               alt=""
               loading="lazy"
-              className={cn("block aspect-video w-full rounded-md border border-border bg-background object-cover object-left-top transition-opacity", on ? "ring-2 ring-info ring-offset-1 ring-offset-card" : "opacity-70 group-hover:opacity-100")}
+              className={cn("block aspect-video w-full rounded-md border border-border bg-mat p-0.5 object-cover object-left-top transition-opacity", on ? "ring-2 ring-info ring-offset-1 ring-offset-card" : "opacity-70 group-hover:opacity-100")}
             />
             <span className={cn("mt-1.5 flex items-center gap-1.5 text-small", on ? "text-foreground" : "text-muted-foreground")}>
               {it.icon}

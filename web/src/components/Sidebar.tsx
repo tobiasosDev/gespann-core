@@ -3,6 +3,7 @@ import { Fragment, useState, type ReactNode } from "react";
 import { api, type Me, type ProjectRow } from "../api.ts";
 import { usePath } from "../live.ts";
 import { landing, Link, Lockup, Logo } from "../nav.tsx";
+import { ThemeCycle, ThemeSwitch } from "./ThemeSwitch.tsx";
 import { cn } from "./ui.tsx";
 
 function logout(): void {
@@ -33,16 +34,15 @@ function rowClass(active?: boolean, indent?: boolean) {
   return cn(
     "relative flex h-9 w-full items-center gap-2.5 rounded-md px-2 text-left text-body transition-colors",
     indent && "ml-3.5 w-[calc(100%-0.875rem)] pl-3",
-    active ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+    active ? "bg-primary font-medium text-primary-foreground" : "text-foreground hover:bg-accent",
   );
 }
 
-/** One row in the sidebar. The active row carries the blue bar from the logo on its left edge. */
+/** One row in the sidebar. The page that is open is filled in indigo. */
 function Item({ to, active, icon, children, trailing, external, server, indent }: { to: string; active?: boolean; icon?: ReactNode; children: ReactNode; trailing?: ReactNode; external?: boolean; server?: boolean; indent?: boolean }) {
   const cls = rowClass(active, indent);
   const inner = (
     <>
-      {active && <span className={cn("absolute top-1.5 bottom-1.5 w-[3px] rounded-full bg-info", indent ? "-left-[1px]" : "-left-2.5")} aria-hidden="true" />}
       {icon && <span className="flex size-4 shrink-0 items-center justify-center">{icon}</span>}
       <span className="min-w-0 flex-1 truncate">{children}</span>
       {trailing}
@@ -170,6 +170,10 @@ export function Sidebar({ me, section, projects }: { me: Me; section: Section; p
         <Item to="https://github.com/tobiasosDev/gespann-core" external icon={<BookOpen className="size-4" />}>
           Docs
         </Item>
+        <div className="flex items-center justify-between gap-2 px-2 pt-2 pb-1">
+          <span className="text-small text-muted-foreground">Theme</span>
+          <ThemeSwitch />
+        </div>
         {me.user && (
           <div className="flex items-center gap-2.5 px-2 pt-2">
             {me.user.avatar ? <img src={me.user.avatar} alt="" className="size-5 rounded-full" /> : <span className="size-5 rounded-full bg-muted" />}
@@ -191,8 +195,8 @@ export function Sidebar({ me, section, projects }: { me: Me; section: Section; p
 
   return (
     <>
-      <aside className="fixed inset-y-0 left-0 z-20 hidden w-72 border-r border-border bg-card sidebar:block">{nav}</aside>
-      <aside className="fixed inset-y-0 left-0 z-20 hidden w-[60px] border-r border-border bg-card md:block sidebar:hidden">
+      <aside className="night fixed inset-y-0 left-0 z-20 hidden w-72 border-r border-border sidebar:block">{nav}</aside>
+      <aside className="night fixed inset-y-0 left-0 z-20 hidden w-[60px] border-r border-border md:block sidebar:hidden">
         <Rail me={me} section={section} projects={projects} />
       </aside>
       <MobileBar section={section}>{nav}</MobileBar>
@@ -209,8 +213,8 @@ function initials(repo: string): string {
 
 function railClass(active?: boolean) {
   return cn(
-    "relative flex size-10 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
-    active && "bg-accent text-foreground",
+    "relative flex size-10 shrink-0 items-center justify-center rounded-md transition-colors",
+    active ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground",
   );
 }
 
@@ -275,6 +279,7 @@ function Rail({ me, section, projects }: { me: Me; section: Section; projects: P
         <a href="https://github.com/tobiasosDev/gespann-core" target="_blank" rel="noreferrer" className={railClass()} title="Docs" aria-label="Docs">
           <BookOpen className="size-4" />
         </a>
+        <ThemeCycle className="size-10 text-muted-foreground hover:text-foreground sm:size-10" />
         {me.user && !me.lite && (
           <button
             className={cn(railClass(), "cursor-pointer")}
@@ -323,10 +328,10 @@ function MobileBar({ section, children }: { section: Section; children: ReactNod
           }}
           className="fixed inset-0 m-0 h-dvh max-h-none w-screen max-w-none bg-transparent p-0 text-foreground backdrop:bg-transparent"
         >
-          <button className="absolute inset-0 cursor-default bg-black/40" aria-label="Close navigation" tabIndex={-1} onClick={() => setOpen(false)} />
+          <button className="absolute inset-0 cursor-default bg-scrim/50" aria-label="Close navigation" tabIndex={-1} onClick={() => setOpen(false)} />
           {/* Every link closes the drawer, also one to the page already open. This runs after the link's own
               handler (bubble, not capture): unmounting first would drop that handler and reload the whole page. */}
-          <div className="absolute inset-y-0 left-0 w-72 max-w-[85vw] border-r border-border bg-card shadow-xl" onClick={(e) => (e.target as HTMLElement).closest("a") && setOpen(false)}>
+          <div className="night absolute inset-y-0 left-0 w-72 max-w-[85vw] border-r border-border shadow-xl" onClick={(e) => (e.target as HTMLElement).closest("a") && setOpen(false)}>
             <button autoFocus className="absolute top-3.5 right-3 cursor-pointer rounded p-1 text-muted-foreground hover:bg-accent" aria-label="Close navigation" onClick={() => setOpen(false)}>
               <X className="size-4" />
             </button>

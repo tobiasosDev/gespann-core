@@ -2,6 +2,7 @@ import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Judged, Verdict } from "../verify/verdict.ts";
 import type { Db, Run } from "./db.ts";
+import { pageCss, type PageFonts, PAGE_TOKENS } from "./page-style.ts";
 
 /**
  * Release notes: the features merged between two dates, with text, screenshots and short videos
@@ -228,32 +229,36 @@ const paras = (s: string) =>
     .map((p) => `<p>${esc(p).replace(/\n/g, "<br>")}</p>`)
     .join("");
 
-/** The public page of published notes: one file, no script, readable on a phone. */
-export function releasePage(c: ReleaseContent, period: string, fileUrl: (file: string) => string, markdownUrl: string): string {
+/**
+ * The public page of published notes: one file, no script, readable on a phone. It wears the app's
+ * look (page-style.ts): paper or night as the reader's system says, the title in Geist Pixel, and each
+ * screenshot and video on a neutral mat so the customer's own colours are not tinted by the page.
+ */
+export function releasePage(c: ReleaseContent, period: string, fileUrl: (file: string) => string, markdownUrl: string, fonts: PageFonts = {}): string {
   const features = c.features
     .map(
-      (f) => `<section><h2>${esc(f.title)}</h2>${paras(f.text)}${f.video ? `<video src="${esc(fileUrl(f.video))}" controls playsinline preload="metadata"></video>` : ""}${
-        f.shots.length ? `<div class="shots">${f.shots.map((s) => `<figure><a href="${esc(fileUrl(s.file))}"><img src="${esc(fileUrl(s.file))}" alt="${esc(s.caption || f.title)}" loading="lazy"></a>${s.caption ? `<figcaption>${esc(s.caption)}</figcaption>` : ""}</figure>`).join("")}</div>` : ""
+      (f) => `<section><h2>${esc(f.title)}</h2>${paras(f.text)}${f.video ? `<div class="mat"><video src="${esc(fileUrl(f.video))}" controls playsinline preload="metadata"></video></div>` : ""}${
+        f.shots.length ? `<div class="shots">${f.shots.map((s) => `<figure><a class="mat" href="${esc(fileUrl(s.file))}"><img src="${esc(fileUrl(s.file))}" alt="${esc(s.caption || f.title)}" loading="lazy"></a>${s.caption ? `<figcaption>${esc(s.caption)}</figcaption>` : ""}</figure>`).join("")}</div>` : ""
       }</section>`,
     )
     .join("");
   const others = c.others.length ? `<section><h2>Also in this release</h2><ul>${c.others.map((o) => `<li>${esc(o.title)}</li>`).join("")}</ul></section>` : "";
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(c.title)}</title><style>
-:root{color-scheme:light dark;--fg:#16181d;--muted:#5d6370;--line:#e3e5ea;--bg:#fff}
-@media (prefers-color-scheme:dark){:root{--fg:#eceef2;--muted:#9aa1ad;--line:#2b2f37;--bg:#111317}}
-body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:760px;margin:0 auto;padding:40px 16px 64px}
-header p{color:var(--muted);margin:4px 0 0}
-h1{font-size:2rem;line-height:1.2;margin:0}
-h2{font-size:1.3rem;margin:0 0 8px}
-section{border-top:1px solid var(--line);padding:28px 0}
-video,img{display:block;width:100%;border:1px solid var(--line);border-radius:8px;background:#000}
-video{margin:16px 0}
-.shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;margin-top:16px}
-figure{margin:0}figcaption{color:var(--muted);font-size:.85rem;margin-top:4px}
-footer{color:var(--muted);font-size:.85rem;border-top:1px solid var(--line);padding-top:16px}
-a{color:inherit}
-</style></head><body><main><header><h1>${esc(c.title)}</h1><p>${esc(period)}</p></header>${c.intro.trim() ? `<div class="intro">${paras(c.intro)}</div>` : ""}${features}${others}<footer>Screenshots and videos come from the acceptance test of each change · <a href="${esc(markdownUrl)}">Markdown</a></footer></main></body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(c.title)}</title><meta name="theme-color" content="${PAGE_TOKENS.light.background}" media="(prefers-color-scheme: light)"><meta name="theme-color" content="${PAGE_TOKENS.dark.background}" media="(prefers-color-scheme: dark)"><style>
+${pageCss(fonts)}
+main{max-width:760px;margin:0 auto;padding:48px 16px 64px}
+header p{color:var(--muted-foreground);margin:8px 0 0}
+h1{font-size:2.25rem;line-height:1.15;margin:0}
+h2{font-size:1.375rem;line-height:1.3;font-weight:600;margin:0 0 8px}
+section{border-top:1px solid var(--border);padding:32px 0}
+.intro{margin-top:16px}
+.mat{display:block;padding:4px;border:1px solid var(--border);border-radius:8px;background:var(--mat)}
+video,img{display:block;width:100%;border-radius:4px}
+video{background:var(--stage)}
+section>.mat{margin:16px 0}
+.shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px;margin-top:16px}
+figure{margin:0}figcaption{color:var(--muted-foreground);font-size:.875rem;margin-top:6px}
+footer{color:var(--muted-foreground);font-size:.875rem;border-top:1px solid var(--border);padding-top:16px}
+</style></head><body><main><header><h1 class="display">${esc(c.title)}</h1><p>${esc(period)}</p></header>${c.intro.trim() ? `<div class="intro">${paras(c.intro)}</div>` : ""}${features}${others}<footer>Screenshots and videos come from the acceptance test of each change · <a href="${esc(markdownUrl)}">Markdown</a></footer></main></body></html>`;
 }
 
 /** `2026-11-01 – 2026-11-28`, or one day. */

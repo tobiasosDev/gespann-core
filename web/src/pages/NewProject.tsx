@@ -26,7 +26,7 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
   };
   return (
     <>
-      <h1 className="mb-1 text-title font-semibold">Add project</h1>
+      <h1 className="mb-1 font-display text-display">Add project</h1>
       <p className="mb-4 text-body text-muted-foreground">Repositories where the gespann GitHub App is installed. Adding one starts its setup.</p>
       {settings && !agentReady(settings) && (
         // Adding works without a tester, but its setup waits for one: say so before the click, not after.
@@ -104,7 +104,7 @@ export function LiteNewProject() {
   const mcp = `${location.origin}/mcp`;
   return (
     <>
-      <h1 className="mb-1 text-title font-semibold">Add project</h1>
+      <h1 className="mb-1 font-display text-display">Add project</h1>
       <p className="mb-4 text-body text-muted-foreground">A repository on this machine becomes a project the first time your coding agent asks gespann to verify one of its branches.</p>
       <Card>
         <CardHeader title="Connect your coding agent" description="Once per agent. Then ask it to commit its change and call the gespann tool verify." />

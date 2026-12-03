@@ -301,7 +301,7 @@ export function Run({ id }: { id: number }) {
                 <span>{stateLabel(st)}</span>
                 {lengths[file] ? <span className="ml-auto font-mono text-small font-normal text-muted-foreground">{minutes(lengths[file])}</span> : null}
               </figcaption>
-              {playVideo(file, "aspect-video max-h-[60vh] w-full rounded-md border border-border bg-black object-contain", still ? src(still) : undefined)}
+              {playVideo(file, "aspect-video max-h-[60vh] w-full rounded-md border border-border bg-stage object-contain", still ? src(still) : undefined)}
             </figure>
           );
         })}
@@ -321,7 +321,7 @@ export function Run({ id }: { id: number }) {
                   {lengths[c.file] ? `, ${minutes(lengths[c.file] ?? 0)}` : ""}
                 </span>
               </figcaption>
-              {playVideo(c.file, "block h-auto max-h-[70vh] w-full rounded-md border border-border bg-black object-contain", still ? src(still.file) : undefined)}
+              {playVideo(c.file, "block h-auto max-h-[70vh] w-full rounded-md border border-border bg-stage object-contain", still ? src(still.file) : undefined)}
             </figure>
           );
         })}
@@ -331,7 +331,7 @@ export function Run({ id }: { id: number }) {
         {/* Asks the browser to buffer the whole recording up front (7 minutes are about 1.5 MB): with only the
             metadata it fetches each spot on a seek. Smooth scrubbing also needs the keyframe every 5 s that
             videos_script (orchestrator/src/sandbox/scripts.rs) gives the recording. */}
-        {playVideo(video, "max-h-[70vh] w-full rounded-md border border-border bg-black object-contain")}
+        {playVideo(video, "max-h-[70vh] w-full rounded-md border border-border bg-stage object-contain")}
       </div>
     ) : null;
 
@@ -397,7 +397,7 @@ export function Run({ id }: { id: number }) {
             </p>
             {has(x.image) ? (
               <a href={src(x.image)} target="_blank" rel="noreferrer">
-                <img src={src(x.image)} alt={`Target: ${x.why}`} className="block max-h-[50vh] max-w-full rounded-md border border-border" />
+                <img src={src(x.image)} alt={`Target: ${x.why}`} className="block max-h-[50vh] max-w-full rounded-md border border-border bg-mat p-1" />
               </a>
             ) : (
               <p className="text-body text-muted-foreground">An image of a private issue, shown only to the tester.</p>
@@ -716,8 +716,8 @@ export function Run({ id }: { id: number }) {
         <h1 className="max-w-[72ch] min-w-0 text-title font-semibold">
           <Mono className="text-title font-normal text-muted-foreground">{changeLabel(r)}</Mono> {r.title}
         </h1>
-        <span className="mt-0.5">
-          <RunStatus run={r} />
+        <span className="-mt-0.5">
+          <RunStatus run={r} verdict />
         </span>
         <div className="ml-auto flex gap-2">
           {!r.project.source && (

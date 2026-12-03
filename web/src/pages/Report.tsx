@@ -50,7 +50,7 @@ export function Report({ id, week }: { id: number; week: string | null }) {
   return (
     <>
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-title font-semibold">Weekly report</h1>
+        <h1 className="font-display text-display">Weekly report</h1>
         <div className="flex items-center gap-1">
           <Link to={link(shift(r.week, -7))} className="rounded-md p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="Week before" title="Week before">
             <ChevronLeft className="size-4" />
@@ -73,7 +73,7 @@ export function Report({ id, week }: { id: number; week: string | null }) {
 
       {r.timing && <Card className="mb-6">
         <CardHeader title="Push to verdict" description={r.timing.samples ? `Median ${spanTime(r.timing.median_ms)} · p90 ${spanTime(r.timing.p90_ms)} · ${r.timing.samples} measured ${r.timing.samples === 1 ? "push" : "pushes"}` : "No measured pushes this week."} />
-        {!!r.timing.slowest.length && <div className="px-4 py-3 text-small">Most time spent: {r.timing.slowest.map(s => `${s.phase} (${spanTime(s.ms)})`).join(" · ")}</div>}
+        {!!r.timing.slowest.length && <div className="px-4 py-3 text-small text-muted-foreground">Most time spent: {r.timing.slowest.map(s => `${s.phase} (${spanTime(s.ms)})`).join(" · ")}</div>}
       </Card>}
       {r.runs === 0 ? (
         <Card>

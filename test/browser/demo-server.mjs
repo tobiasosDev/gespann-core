@@ -43,6 +43,7 @@ async function loadGithubFixture(dataDir) {
 export const releaseToken = "0".repeat(32);
 export const mergedDay = "2026-11-20";
 export const runTitle = "Show a welcome heading";
+export const blockedTitle = "Greet signed-in users by name";
 export const releaseTitle = "What's new in gespann-demo";
 
 export async function startDemoServer({ role = "manage" } = {}) {
@@ -115,7 +116,21 @@ export async function startDemoServer({ role = "manage" } = {}) {
     const { lastInsertRowid: runId } = db.sql.prepare(
       "insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 41, ?, ?, ?, 'main', 'done', 'PASS', ?, ?, ?, ?, ?, ?)",
     ).run(projectId, runTitle, head, base, JSON.stringify(verdict), proofToken, JSON.stringify(["welcome.png", "recording.webm"]), at, at, at);
+    const finished = Date.parse(at);
+    db.sql.prepare("insert into run_spans (run_id, attempt, phase, started, ended, outcome) values (?, 1, 'Test the change', ?, ?, 'ok')")
+      .run(runId, finished - 60_000, finished);
+    db.sql.prepare("insert into run_clocks (run_id, pushed, published) values (?, ?, ?)")
+      .run(runId, finished - 90_000, finished);
     db.setPrClosed(projectId, 41, { at, merged: true, title: runTitle });
+    // A newer, blocked run, so the warn tone (the "Blocked" badge in the lists) is checked for contrast too.
+    const later = `${mergedDay}T13:00:00.000Z`;
+    const blocked = {
+      verdict: { verdict: "BLOCKED", summary: "The copy has no test user, so the tester could not sign in.", checks: [{ expect: "A signed-in user sees the welcome heading.", observed: "No test user exists in the copy.", result: "blocked", proof: [] }], proof: [] },
+      outcome: "BLOCKED", problems: [],
+    };
+    db.sql.prepare(
+      "insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 42, ?, ?, ?, 'main', 'done', 'BLOCKED', ?, ?, '[]', ?, ?, ?)",
+    ).run(projectId, blockedTitle, head, base, JSON.stringify(blocked), randomUUID().replaceAll("-", ""), later, later, later);
     const proofDir = join(dataDir, "runs", String(runId));
     mkdirSync(proofDir, { recursive: true });
     copyFileSync(new URL("reference-target.png", fixtureDir), join(proofDir, "welcome.png"));

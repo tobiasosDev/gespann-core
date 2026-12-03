@@ -12,7 +12,7 @@ import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { html } from "hono/html";
+import { html, raw } from "hono/html";
 import { matchesTriggerPath, triggerByMetadata } from "../verify/plan.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { parseProgress } from "../verify/progress.ts";
@@ -45,6 +45,7 @@ import { type Mailer, validEmail } from "./mail.ts";
 import { readPrState } from "./pulls.ts";
 import { bodyTooLarge, boundedBody, readBoundedBody } from "./request-body.ts";
 import { validWeek, weekOf, weeklyReport } from "./report.ts";
+import { pageCss, pageFonts } from "./page-style.ts";
 import { applyEdit, copyMedia, LIMITS, mediaOf, periodOf, planRelease, releaseDir, releaseMarkdown, releasePage, removeMedia, type ReleaseContent, validDate } from "./releases.ts";
 import { afterGithub, landingAfterSignIn, linkTag, mountSignIn, signInMethods, syncRepos } from "./signin.ts";
 
@@ -77,6 +78,16 @@ const MODEL_HINT = "model: letters, digits, . _ : / - only";
 
 /** The built React app: dist/web, next to dist/server when built, or ../../dist/web from src. */
 const WEB = [new URL("../web/", import.meta.url), new URL("../../dist/web/", import.meta.url)].map((u) => fileURLToPath(u)).find((p) => existsSync(join(p, "index.html")));
+/** The app's fonts for the pages the server renders itself (release notes, setup, agent sign-in). */
+const PAGE_FONTS = pageFonts(WEB);
+/** Instance setup: one narrow column on the app's paper or night. */
+const SETUP_CSS = `${pageCss(PAGE_FONTS)}
+main{max-width:28rem;margin:3rem auto;padding:0 1rem}
+h1{font-size:2rem;line-height:1.15;margin:0 0 1rem}
+p{color:var(--muted-foreground)}
+input{box-sizing:border-box;width:100%;margin:.4rem 0 1rem;border:1px solid var(--input);border-radius:6px;background:var(--card);color:var(--foreground)}
+input,button{font:inherit;padding:.6rem .75rem}
+button{border:0;border-radius:6px;background:var(--primary);color:var(--primary-foreground);font-weight:600;cursor:pointer}`;
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -366,7 +377,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     c.header("Allow", "POST");
     return c.json({ error: "POST JSON-RPC messages to this endpoint" }, 405);
   });
-  mountOAuth(app, { config, db, access: (user) => access(user, false, false) });
+  mountOAuth(app, { config, db, access: (user) => access(user, false, false), fonts: PAGE_FONTS });
   // Other discovery documents: 404, not the web app.
   app.get("/.well-known/*", (c) => c.json({ error: "not found" }, 404));
 
@@ -1240,7 +1251,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.get("/notes/:token{[0-9a-f]{32}}", (c) => {
     const r = published(c);
     if (!r) return c.text("Not found", 404);
-    return c.html(releasePage(JSON.parse(r.content) as ReleaseContent, periodOf(r.start_day, r.end_day), noteFile(r), `${noteUrl(r)}/notes.md`));
+    return c.html(releasePage(JSON.parse(r.content) as ReleaseContent, periodOf(r.start_day, r.end_day), noteFile(r), `${noteUrl(r)}/notes.md`, PAGE_FONTS));
   });
   app.get("/notes/:token{[0-9a-f]{32}}/notes.md", (c) => {
     const r = published(c);
@@ -1321,17 +1332,12 @@ export function createApp(d: AppDeps): Hono<Env> {
     // Browsers send Origin: null on form submissions from a no-referrer page.
     c.header("Referrer-Policy", "same-origin");
     return c.html(html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann setup</title>
-      <style>
-      :root { color-scheme: light dark; }
-      body { font: 1rem system-ui, sans-serif; max-width: 28rem; margin: 3rem auto; padding: 0 1rem; }
-      input { box-sizing: border-box; width: 100%; margin: .4rem 0 1rem; }
-      input, button { font: inherit; padding: .6rem .75rem; }
-      </style></head><body>
-      <h1>gespann setup</h1>${status === 401 ? html`<p>The administrator token was incorrect. Try again.</p>` : ""}
+      <style>${raw(SETUP_CSS)}</style></head><body><main>
+      <h1 class="display">gespann setup</h1>${status === 401 ? html`<p>The administrator token was incorrect. Try again.</p>` : ""}
       <form method="post" action="${setupPath(c, "/setup/sign-in")}">
         <label>Administrator token <input type="password" name="token" required></label>
         <button type="submit">Sign in</button>
-      </form></body></html>`, status);
+      </form></main></body></html>`, status);
   };
 
   app.use("/setup/*", async (c, next) => {
@@ -1359,14 +1365,14 @@ export function createApp(d: AppDeps): Hono<Env> {
     const header = c.req.header("authorization") ?? "";
     if (!sameToken(header, `Bearer ${config.adminToken}`) && !hasSetupSession(c)) return setupSignIn(c);
     const ready = githubApp(config, db);
-    if (ready) return c.html(html`<!doctype html><meta charset="utf-8"><title>gespann setup</title><p>GitHub App <a href="https://github.com/apps/${ready.slug}">${ready.slug}</a> is connected. <a href="/">Open gespann</a></p>`);
+    if (ready) return c.html(html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann setup</title><style>${raw(SETUP_CSS)}</style></head><body><main><h1 class="display">gespann setup</h1><p>GitHub App <a href="https://github.com/apps/${ready.slug}">${ready.slug}</a> is connected.</p><p><a href="/">Open gespann</a></p></main></body></html>`);
     const state = randomBytes(16).toString("hex");
     db.setSetting("setup_state", JSON.stringify({ state, expires: Date.now() + 3600_000 }));
     const org = c.req.query("org");
     const action = `https://github.com/${org ? `organizations/${encodeURIComponent(org)}/settings/apps/new` : "settings/apps/new"}?state=${state}`;
     const manifest = JSON.stringify(appManifest(config.baseUrl, c.req.query("name") ?? "gespann"));
     return c.html(
-      html`<!doctype html><meta charset="utf-8"><title>gespann setup</title><body style="font:14px system-ui;background:#0a0a0a;color:#ededed;padding:40px"><h1>Create the GitHub App</h1><p>GitHub asks you to confirm, then sends you back here.</p><form method="post" action="${action}"><input type="hidden" name="manifest" value="${manifest}"><button type="submit">Create GitHub App</button></form></body>`,
+      html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann setup</title><style>${raw(SETUP_CSS)}</style></head><body><main><h1 class="display">Create the GitHub App</h1><p>GitHub asks you to confirm, then sends you back here.</p><form method="post" action="${action}"><input type="hidden" name="manifest" value="${manifest}"><button type="submit">Create GitHub App</button></form></main></body></html>`,
     );
   });
   app.get("/setup/github/created", async (c) => {
