@@ -22,7 +22,7 @@ const SECRET: &str = "a-session-secret-of-at-least-32-characters";
 
 fn ctx(sb: Arc<Fake>, ui: &str, max_parallel: Option<u32>) -> Arc<Ctx> {
     let cfg = Config { session_secret: SECRET.into(), max_parallel, ..Default::default() };
-    let pool = Pool::single(sb, worker::Parallel { jobs: 0, why: "test".into() });
+    let pool = Pool::single(sb, worker::Parallel { jobs: max_parallel.unwrap_or(0), why: "test".into() });
     Arc::new(Ctx { db: Db::memory().unwrap(), pool, ui: Ui::new(ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() })
 }
 
@@ -117,7 +117,7 @@ async fn the_worker_recovers_its_job_after_finish_rolls_back() {
         }
     }).await;
     stop.cancel();
-    task.await.unwrap();
+    task.await.unwrap().unwrap();
     let recovered = recovered.expect("the same worker should resume its stranded job");
     assert_eq!(recovered.owner, None);
     assert_eq!(recovered.restarts, 2);
@@ -155,13 +155,13 @@ async fn the_loop_signs_in_delivers_the_outbox_and_publishes() {
     assert!(seen.lock().unwrap().iter().any(|l| l.starts_with("POST /internal/jobs/42/ended ")));
     assert!(c.db.outbox_due().unwrap().is_empty());
     let state: serde_json::Value = serde_json::from_str(&c.db.setting("orchestrator").unwrap().unwrap()).unwrap();
-    assert_eq!((state["kind"].as_str(), state["parallel"].as_u64(), state["instance"].as_str()), (Some("fake"), Some(0), Some("me")));
+    assert_eq!((state["kind"].as_str(), state["parallel"].as_u64(), state["instance"].as_str()), (Some("fake"), Some(2), Some("me")));
     // A setup was queued for the project that never had one.
     let setups: i64 = c.db.with(|x| x.query_row("select count(*) from jobs where kind = 'setup' and status = 'queued'", [], |r| r.get(0))).unwrap();
     assert_eq!(setups, 1);
 
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
 }
 
 #[tokio::test]

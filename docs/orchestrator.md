@@ -32,9 +32,16 @@ A job ends in one transaction with an `outbox` entry that tells the UI (`ended`,
 run that failed), so the server module hears of every job and the PR of every failed run, also when the
 UI is down right then or the orchestrator stops in between.
 
+Only one orchestrator schedules jobs for a database at a time. It holds an exclusive OS file lock
+next to the shared database through shutdown, including while paused. During a rolling update the replacement
+waits for the previous process to drain. Stop any older orchestrator that predates the lock before starting
+the first version with the lock. Recovery uses the same per-provider limits as new jobs.
+
 Leases: `jobs.owner` is the orchestrator instance, `jobs.heartbeat` its last beat (every 2 s). A job
-whose owner has not beaten for 60 s is taken over. A running job left without a task after a database
-error is picked up again on a queue pass, with its journal intact. On SIGTERM the orchestrator stops claiming jobs,
+whose owner has not beaten for 60 s is eligible for takeover. Until then, each job awaiting takeover
+reserves one slot on its provider. Other jobs can start in the free slots. A running job left without
+a task after a database error is picked up again on a queue pass, with its journal intact.
+On SIGTERM the orchestrator stops claiming jobs,
 stops its job tasks (their background processes keep running), clears its leases so the next instance
 takes them over at once, and exits.
 

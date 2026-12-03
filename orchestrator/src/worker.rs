@@ -3,9 +3,11 @@
 //! `settings.orchestrator`, and drains on shutdown.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, TryLockError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use tokio::task::{Id, JoinSet};
 
 use crate::sandbox::Sandboxes;
@@ -108,9 +110,40 @@ impl Running {
     }
 }
 
+/// SQLite and both services share one host and one database file. An OS lock lasts until the
+/// scheduler has drained or exited, even when it stops heartbeating while paused.
+async fn lock_queue(path: &std::path::Path, shutdown: &tokio_util::sync::CancellationToken) -> anyhow::Result<Option<File>> {
+    let mut lock_path = path.canonicalize().context("resolve the orchestrator database path")?.into_os_string();
+    lock_path.push(".orchestrator.lock");
+    let file = File::options().read(true).write(true).create(true).truncate(false).open(lock_path).context("open the orchestrator queue lock")?;
+    let mut waiting = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {
+                if !waiting {
+                    crate::log("info", "waiting for the previous orchestrator to release the queue");
+                    waiting = true;
+                }
+            }
+            Err(TryLockError::Error(e)) => return Err(e).context("lock orchestrator queue"),
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return Ok(None),
+            _ = tokio::time::sleep(TICK) => {}
+        }
+    }
+}
+
 /// Runs until `shutdown` is cancelled, then stops claiming, aborts its job tasks (their background
 /// processes keep running), releases its leases and returns.
-pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::CancellationToken) {
+pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::CancellationToken) -> anyhow::Result<()> {
+    let _queue_lock = if let Some(path) = ctx.db.file_path()? {
+        let Some(lock) = lock_queue(&path, &shutdown).await? else { return Ok(()) };
+        Some(lock)
+    } else {
+        None // Isolated in-memory database in tests.
+    };
     let mut running = Running { tasks: JoinSet::new(), jobs: HashMap::new(), provider: HashMap::new() };
     let mut logins: JoinSet<()> = JoinSet::new();
     let mut signing_in: HashMap<Id, i64> = HashMap::new();
@@ -198,11 +231,13 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
     let n = running.jobs.len();
     running.tasks.shutdown().await;
     logins.shutdown().await;
+    outbox.abort();
     let _ = outbox.await;
     match ctx.db.release_leases(&instance) {
         Ok(()) => crate::log("info", &format!("orchestrator {instance} stopped; {n} running jobs released for the next instance")),
         Err(e) => crate::log("error", &format!("could not release the leases of {instance}: {e:#}")),
     }
+    Ok(())
 }
 
 /// One pass: beat, take over stale jobs, claim queued ones.
@@ -223,14 +258,29 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
         projects.insert(project, p);
         Ok(p)
     };
-    for job in ctx.db.adopt_stale(instance, &ago(STALE_SECS))? {
+    let before = ago(STALE_SECS);
+    let mut reserved = HashMap::new();
+    let mut recoverable = Vec::new();
+    // Account for fresh leases before assigning slots to recoveries, regardless of job order.
+    for (job, stale) in ctx.db.running_jobs(instance, &before)? {
         if running.has(job.id) {
             continue;
         }
-        crate::log("info", &format!("job {} was running when its orchestrator stopped; picking it up where it was", job.id));
-        // A job that was running counts on its provider even when that is full now.
-        let p = provider_of(job.project_id)?;
-        running.spawn(ctx, job, p);
+        let provider = provider_of(job.project_id)?;
+        if stale {
+            recoverable.push((job.id, provider));
+        } else if let Some(p) = provider {
+            *reserved.entry(p).or_insert(0) += 1;
+        }
+    }
+    for (id, provider) in recoverable {
+        if provider.is_some_and(|p| running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= ctx.pool.get(p).parallel.jobs) {
+            continue;
+        }
+        if let Some(job) = ctx.db.adopt_job(id, instance, &before)? {
+            crate::log("info", &format!("picking up running job {} where it was", job.id));
+            running.spawn(ctx, job, provider);
+        }
     }
     // One at a time: each start can change which jobs may go next (a setup runs alone, owner limits).
     // Paged, so jobs waiting for a full provider never hide the jobs of another one behind them.
@@ -248,13 +298,10 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
                 }
                 // No provider serves the owner: the job waits. A full provider holds up only its own users.
                 let Some(p) = provider_of(job.project_id)? else { continue };
-                if running.on(p) >= ctx.pool.get(p).parallel.jobs {
+                if running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= ctx.pool.get(p).parallel.jobs {
                     continue;
                 }
-                if !ctx.db.claim_job(job.id, instance)? {
-                    continue;
-                }
-                let job = ctx.db.job(job.id)?.unwrap_or(job);
+                let Some(job) = ctx.db.claim_eligible_job(job.id, instance)? else { continue };
                 running.spawn(ctx, job, Some(p));
                 continue 'claim;
             }
