@@ -8,3 +8,4 @@ Check the closest related flow. Confirm Codex is connected in /settings, or open
 If a feature flag changed, repeat the affected flow with it on and off. For Merge gate on /projects/1/setup, click Turn on, reload to confirm it, then click Turn off and reload again.
 If the CI wait changed, open the local PR #42, click Report pending upstream CI, and test PR #42 again from Runs. Once it shows Waiting for CI, click Mark upstream CI failed on the local PR. Confirm the same run ends SKIP before any sandbox starts and gespann/verify names fixture/ci. Click Reset upstream CI.
 If repository permissions changed, follow the reader, writer and pre-upgrade session checks in NOTES.md, including opening and closing the full-screen setup screenshot.
+For CI recovery, turn failed upstream CI green on the same head and inspect the retained failure. The local PR also lets you rate limit CI reads. The offline probe checks that a wrong head has no green CI.

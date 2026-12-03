@@ -3,6 +3,7 @@ import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "nod
 import { dirname } from "node:path";
 import { checkoutTokens } from "./github-checkout-tokens.mjs";
 import { renderCommentMarkdown } from "/opt/fixture/comment-renderer/comment-markdown.mjs";
+import { createCiFixture } from "./github-ci-history.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo } from "./fixture-setup.mjs";
 import { performancePr } from "./fixture-goal.mjs";
@@ -112,10 +113,9 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   let jiraNamed = saved.jiraNamed === true;
   let cloudNamed = saved.cloudNamed !== false;
   let issueLinked = supportsIssueGoals && saved.issueLinked === true;
-  const upstreamOverrides = new Map(saved.upstreamOverrides ??
-    (saved.upstreamOverride ? [[commits.head, saved.upstreamOverride]] : []));
-  // The smoke run has green CI. Explicit overrides exercise waiting and failure.
-  const upstreamState = (sha) => upstreamOverrides.get(sha) ?? (supportsUpstreamCi || ownerCapScenario ? "success" : null);
+  const ci = createCiFixture(saved.upstreamOverride && !saved.upstreamOverrides
+    ? { ...saved, upstreamOverrides: [[commits.head, saved.upstreamOverride]] }
+    : saved, repositories[0].id);
   const issuePath = `${prefix}/${demoRepo}/issues/17`;
   const issue = {
     number: 17,
@@ -147,6 +147,14 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   const [demoPull, ...otherPulls] = pulls;
   const quotePulls = new Map(quoteScenarios.filter(({ number }) => commits.quoteHeads[number]).map((scenario) => [scenario.number, scenario]));
   const scenarioPulls = new Map([mixedRepairPr, setupRepairPr, performancePr].filter(({ number }) => commits.scenarioHeads[number]).map((scenario) => [scenario.number, scenario]));
+  for (const { id, pr } of pulls) {
+    ci.remember(id, commits.base);
+    ci.remember(id, pr.base.sha);
+    ci.remember(id, pr.head.sha, true);
+  }
+  for (const head of [commits.operatorHead, commits.dataHead, commits.release, ...Object.values(commits.quoteHeads), ...Object.values(commits.scenarioHeads)]) {
+    ci.remember(demoPull.id, head);
+  }
   const callback = `${origin}/auth/github/callback`;
 
   function save() {
@@ -155,7 +163,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       base: pr.base.sha, baseRef: pr.base.ref, draft: pr.draft, labels: pr.labels, fork: pr.head.repo.full_name !== pr.base.repo.full_name, authorAssociation: pr.author_association, checks: [...checks], comments: [...comments],
     });
     const otherRepos = Object.fromEntries(otherPulls.map((pull) => [pull.repo, state(pull)]));
-    writeFileSync(temp, JSON.stringify({ ...state(demoPull), providerChanged, imagesEnabled, issueLinked, linearNamed, jiraNamed, cloudNamed, upstreamOverrides: [...upstreamOverrides], otherRepos, visibility: Object.fromEntries(repositories.map((repo) => [repo.full_name, repo.private])) }));
+    writeFileSync(temp, JSON.stringify({ ...state(demoPull), providerChanged, imagesEnabled, issueLinked, linearNamed, jiraNamed, cloudNamed, ...ci.snapshot(), otherRepos, visibility: Object.fromEntries(repositories.map((repo) => [repo.full_name, repo.private])) }));
     renameSync(temp, stateFile);
   }
 
@@ -286,10 +294,13 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       try { return json({ files: compareDemo(compare[1], compare[2]) }); }
       catch { return json({ message: "Not Found" }, 404); }
     }
-    const statusPath = path.slice(apiRepo.length).match(/^\/commits\/([a-f0-9]{40})\/status$/);
-    if ((pull === demoPull || routing || pull.id === redisDemo.id) && (supportsUpstreamCi || ownerCapScenario) && method === "GET" && statusPath) {
-      const state = upstreamState(statusPath[1]);
-      return json({ state: state ?? "pending", statuses: state ? [{ context: upstreamContext, state }] : [] });
+    const ciPath = path.slice(apiRepo.length).match(/^\/commits\/([^/]+)\/(status|statuses|check-runs)$/);
+    if (method === "GET" && ciPath) {
+      const upstream = (pull === demoPull || routing || pull.id === redisDemo.id) && (supportsUpstreamCi || ownerCapScenario);
+      ci.remember(pull.id, pr.base.sha);
+      const ref = ciPath[1];
+      const head = ref === pr.head.ref ? pr.head.sha : ref === pr.base.ref ? pr.base.sha : ref;
+      return ci.read(url, pull.id, head, ciPath[2], checks, appSlug, upstream);
     }
     if (method === "POST" && path === `${apiRepo}/check-runs`) {
       const id = checks.size + 1;
@@ -514,6 +525,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
           if (form.get("branch-event") === "edited" && previous === next) return new Response("Choose a different target branch for an edited event.", { status: 400 });
           pr.base.ref = next;
           pr.base.sha = next === "main" ? demoMain() : commits.release;
+          ci.remember(pull.id, pr.base.sha);
           delivery = webhook("pull_request", pull, { action: form.get("branch-event"), number: pr.number, pull_request: pr, ...(form.get("branch-event") === "edited" ? { changes: { base: { ref: { from: previous } } } } : {}) });
         } else if (supportsFork && pull === demoPull && ["branch", "trusted", "untrusted"].includes(form.get("fork"))) {
           const mode = form.get("fork");
@@ -524,6 +536,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         } else if (supportsFork && existsSync("/app/dist/server/scan.js") && pull === demoPull && ["clean", "suspicious", "malicious"].includes(form.get("scan"))) {
           const before = pr.head.sha;
           pr.head.sha = pushScanHead(before, form.get("scan"));
+          ci.remember(pull.id, pr.head.sha, true);
           delivery = webhook("pull_request", pull, { action: "synchronize", number: pr.number, before, after: pr.head.sha, pull_request: pr });
         } else if (hasJiraControl && ["name", "unname"].includes(form.get("jira"))) {
           jiraNamed = form.get("jira") === "name";
@@ -536,13 +549,15 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
           save();
         } else if (hasIssueControl && (issueAction === "link" || issueAction === "unlink")) {
           issueLinked = issueAction === "link";
-        } else if (hasUpstreamControl && ["pending", "success", "failure", "reset"].includes(upstreamAction)) {
+        } else if (hasUpstreamControl && ["pending", "success", "failure", "reset", "limit"].includes(upstreamAction)) {
           const head = form.get("head");
           if (head !== pr.head.sha) {
             return html("PR head changed", `<p>The head of PR #42 changed. <a href="${pullPath}">Reload the pull request</a> to update upstream CI for the new head.</p>`, 409);
           }
-          if (upstreamAction === "reset") upstreamOverrides.delete(head);
-          else upstreamOverrides.set(head, upstreamAction);
+          ci.update(pull.id, head, upstreamAction);
+          if (upstreamAction !== "limit") {
+            delivery = webhook("status", pull, { sha: head, state: ci.state(pull.id, head), context: upstreamContext });
+          }
         } else if (hasApprovalControl && form.has("comment")) {
           const body = form.get("comment");
           if (typeof body !== "string" || !body.trim() || body.length > 10_000) {
@@ -579,16 +594,20 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         } else if (hasSizeControl && ["without", "with"].includes(form.get("fixture-flag"))) {
           const before = pr.head.sha;
           pr.head.sha = pushDemoHead(before, false, form.get("fixture-flag"));
+          ci.remember(pull.id, pr.head.sha, true);
           delivery = webhook("pull_request", pull, { action: "synchronize", number: pr.number, before, after: pr.head.sha, pull_request: pr });
         } else if (hasAccessControl && form.get("push") === "provider") {
           const before = pr.head.sha;
           pr.head.sha = pushDemoHead(before, true);
+          ci.remember(pull.id, pr.head.sha, true);
           providerChanged = true;
           delivery = webhook("pull_request", pull, { action: "synchronize", number: pr.number, before, after: pr.head.sha, pull_request: pr });
         } else if (hasApprovalControl && form.get("push") === "head") {
           const before = pr.head.sha;
           pr.head.sha = pushDemoHead(before);
+          ci.remember(pull.id, pr.head.sha, true);
           if (hasBaseControl && pr.base.ref === "main") pr.base.sha = demoMain();
+          ci.remember(pull.id, pr.base.sha);
           delivery = webhook("pull_request", pull, { action: "synchronize", number: pr.number, before, after: pr.head.sha, pull_request: pr });
         } else if (selectedTest) {
           writeFileSync(failingDemoTestFile, selectedTest.mode);
@@ -611,7 +630,8 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         <button name="upstream-ci" value="pending">Report pending upstream CI</button>
         <button name="upstream-ci" value="success">Mark upstream CI successful</button>
         <button name="upstream-ci" value="failure">Mark upstream CI failed</button>
-        ${upstreamOverrides.has(pr.head.sha) ? '<button name="upstream-ci" value="reset">Reset upstream CI</button>' : ""}
+        <button name="upstream-ci" value="limit">Rate limit CI reads for 15 seconds</button>
+        <button name="upstream-ci" value="reset">Reset upstream CI</button>
         </form>` : "";
       const testMode = hasTestControl && readOptional(failingDemoTestFile);
       const testDescription = testModes.find(({ mode }) => mode === testMode)?.description ?? "Default heading check";
@@ -643,7 +663,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         ${supportsFork ? '<label>Comment author <select name="association"><option value="MEMBER">Maintainer</option><option value="CONTRIBUTOR">Untrusted contributor</option></select></label>' : ""}
         <button type="submit">Post comment</button>
         </form>` : "";
-      const upstream = pull === demoPull ? upstreamState(pr.head.sha) : null;
+      const upstream = pull === demoPull && (supportsUpstreamCi || ownerCapScenario) ? ci.state(pull.id, pr.head.sha) : null;
       const upstreamRow = upstream ? `<li><strong>${upstreamContext}</strong> ${upstream}${upstream === "pending" ? "" : " · completed"}</li>` : "";
       const checkRows = [...checks].reverse();
       const renderChecks = (entries) => entries.map(([id, check]) => {
@@ -707,5 +727,5 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     }
   }
 
-  return { browser, github: (settings) => new FixtureGithub(settings, api) };
+  return { api, browser, github: (settings) => new FixtureGithub(settings, api) };
 }

@@ -4,7 +4,7 @@ import { withFixtureKits } from './fixture-setup.mjs';
 import { quoteEntries, quoteProxySupported, quoteRecordingDir, quoteUpstream } from './fixture-quote.mjs';
 
 export function fixtureRecipe(kits = []) {
-  const base = readFileSync('/acceptance/fixture-recipe.yml', 'utf8');
+  const base = readFileSync(new URL('./fixture-recipe.yml', import.meta.url), 'utf8');
   const recipe = withFixtureKits(base, kits);
   let access = '\naccess:\n  - name: DEMO_PROVIDER_KEY\n    about: Demo quote provider\n    paths: ["provider-client.mjs"]\n';
   if (quoteProxySupported) {

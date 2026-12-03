@@ -153,3 +153,9 @@ echo "+++ the acceptance copy can read the image's capabilities"
   grep -Fxq 'SERVER_MODULE=/acceptance/server-module.mjs' "$GESPANN_ENV"
   grep -Fxq 'ACCEPTANCE_ALLOWLIST=1' "$GESPANN_ENV"
 )
+
+echo "+++ the acceptance copy serves paginated CI history and rate limits"
+docker run --rm --network none -e DATA_DIR=/tmp \
+  -v "$PWD/.gespann:/acceptance:ro" \
+  -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
+  "$image" node /acceptance/probe-ci-history.mjs
