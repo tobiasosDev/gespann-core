@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { readOptional } from "./restart-state.mjs";
@@ -36,6 +36,21 @@ export const releaseSummary = "Three changes shipped";
 const setupCommand = 'if [ -f /acceptance/fixture-repair.mjs ]; then node /acceptance/fixture-repair.mjs prepare; fi';
 const pendingFile = (gespann) => join(gespann, "fixture-setup-repair");
 const stateDir = process.env.ACCEPTANCE_STATE_DIR ?? process.env.DATA_DIR;
+export const restoreFailureFile = join(stateDir ?? "/data", "fixture-fail-repair-restore");
+
+export function failRestoreAfterRepair() {
+  if (!existsSync(".git") || !existsSync(restoreFailureFile)) return;
+  const claimed = restoreFailureFile + ".claimed";
+  // Rename on the fixture state mount to claim the switch once.
+  try {
+    renameSync(restoreFailureFile, claimed);
+    writeFileSync(".git/fixture-fail-repair-restore", "1");
+    rmSync(claimed, { force: true });
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+}
+
 const validationPrefix = "fixture-setup-validation-";
 const validationFile = (id) => join(stateDir, validationPrefix + id);
 const validationWait = 5 * 60_000;

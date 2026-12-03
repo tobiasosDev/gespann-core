@@ -17,7 +17,7 @@ import { checkoutExpect, checkoutModes, observeCheckout } from "./fixture-checko
 import { cloudIssue } from "./jira-cloud-fixture.mjs";
 import { requestOpenRouterAction } from "./openrouter-fixture.mjs";
 import { quoteEntries, quoteProxySupported, quoteScenarios } from "./fixture-quote.mjs";
-import { mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repairSetup, setupFix, setupReleasePath, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
+import { failRestoreAfterRepair, mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repairSetup, setupFix, setupReleasePath, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
 
 const captureProfile = process.env.ACCEPTANCE_CAPTURE_PROFILE;
 const secondTrySupported = process.env.ACCEPTANCE_SECOND_TRY === "1";
@@ -347,6 +347,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
 `;
       writeFileSync(join(dir, "data.sh"), script);
       writeFileSync(join(dir, "data.json"), JSON.stringify(mode === "empty" ? [] : [{ what: "Demo 47 published release", source: "release-47.mjs:3" }, { what: "Demo 48 draft release", source: "release-47.mjs:4" }]) + "\n");
+      if (mixedData) failRestoreAfterRepair();
       writeFileSync(last, `Prepared ${mode} run-only data fixture.\n`);
     } else if (setupRepairSupported && prompt.includes(`The copy lacks: ${setupFix}`)) {
       repairSetup(dirname(last));
