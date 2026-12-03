@@ -122,3 +122,18 @@ echo "+++ the Docker image ships the CLI and web build"
 docker build --tag "$image" .
 test "$(docker run --rm "$image" gespann --version)" = "$version"
 docker run --rm "$image" gespann --help
+
+echo "+++ the acceptance copy can read the image's capabilities"
+(
+  export GESPANN_RUN=ci
+  export GESPANN_WORK="$package_test_dir/copy-work"
+  export GESPANN_ENV="$GESPANN_WORK/env"
+  mkdir -p "$GESPANN_WORK"
+  printf '%s\n' "$image" > "$GESPANN_WORK/image"
+  for probe in provider server-module allowlist; do
+    .gespann/copy.sh "$probe"
+  done
+  grep -q '^SANDBOX_PROVIDER=' "$GESPANN_ENV"
+  grep -Fxq 'SERVER_MODULE=/acceptance/server-module.mjs' "$GESPANN_ENV"
+  grep -Fxq 'ACCEPTANCE_ALLOWLIST=1' "$GESPANN_ENV"
+)
