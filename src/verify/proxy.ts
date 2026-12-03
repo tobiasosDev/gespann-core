@@ -102,8 +102,8 @@ interface RecordedRequest {
 interface Recording {
   request: RecordedRequest;
   responses: Recorded[];
-  /** The recorded request headers describe what the proxy forwarded to the provider. */
-  varyChecked?: true;
+  /** Captured with verified request dimensions and without lossy redaction in the match key. */
+  matchingVersion?: 1;
 }
 
 export type ProxyEventType = "replay_miss" | "auth_failure" | "timeout" | "oversize";
@@ -151,11 +151,13 @@ function splitPath(path: string): [string, URLSearchParams] {
 function describeRequest(
   method: string, path: string, body: Buffer, ignore: string[], headers: Record<string, string> | undefined,
   credentialField: (name: string) => boolean, secrets: Set<string>,
-): RecordedRequest {
+): { request: RecordedRequest; redacted: boolean } {
   const [route, query] = splitPath(path);
+  let redacted = false;
   const stripCredentials = (params: URLSearchParams) => {
     for (const [name, value] of [...params]) {
       if (credentialField(name) || /^(?:key|token)$/i.test(name)) {
+        redacted = true;
         secrets.add(value);
         params.delete(name);
       }
@@ -168,31 +170,42 @@ function describeRequest(
   if (headers?.["content-type"]?.split(";")[0]?.trim().toLowerCase() === "application/x-www-form-urlencoded") {
     const form = new URLSearchParams(raw);
     stripCredentials(form);
-    text = form.toString();
+    if (redacted) text = form.toString();
   } else {
     try {
       text = JSON.stringify(canonical(JSON.parse(raw), (name, at, value) => {
-        if (!credentialField(name)) return ignore.includes(at);
-        if (typeof value === "string") secrets.add(value);
-        return true;
+        const ignored = ignore.includes(at);
+        const credential = credentialField(name);
+        if (credential) {
+          if (!ignored) redacted = true;
+          if (typeof value === "string") secrets.add(value);
+        }
+        return ignored || credential;
       }));
     } catch {
       // Opaque requests match on bytes. Only UTF-8 can be shown in the request metadata.
     }
   }
-  const clean = (value: string) => redact(value, secrets);
+  const clean = (value: string, values = secrets) => {
+    const result = redact(value, values);
+    if (result !== value) redacted = true;
+    return result;
+  };
   const cleanedQuery = new URLSearchParams([...query].map(([name, value]) => [clean(name), clean(value)]));
   const escaped = escapedSecrets(secrets);
-  const normalizedPath = redact(route, escaped) + (cleanedQuery.size ? `?${cleanedQuery}` : "");
+  const normalizedPath = clean(route, escaped) + (cleanedQuery.size ? `?${cleanedQuery}` : "");
   const binary = !Buffer.from(raw).equals(body);
-  const cleanBody = binary ? "" : redact(text, escaped);
-  return {
+  const cleanBody = binary ? "" : clean(text, escaped);
+  const safeBytes = binary ? redactBytes(body, escaped) : cleanBody;
+  if (binary && safeBytes !== body) redacted = true;
+  const request = {
     method: method.toUpperCase(),
     path: normalizedPath,
     body: cleanBody,
-    bodyHash: hash(binary ? redactBytes(body, escaped) : cleanBody),
+    bodyHash: hash(safeBytes),
     ...(headers ? { headers: Object.fromEntries(Object.entries(headers).map(([name, value]) => [name, clean(value)])) } : {}),
   };
+  return { request, redacted };
 }
 
 const baseKey = (r: RecordedRequest) => hash(JSON.stringify([r.method, r.path, r.bodyHash ?? hash(r.body)]));
@@ -200,7 +213,18 @@ const variantKey = (r: RecordedRequest) => hash(JSON.stringify([baseKey(r), r.he
 const fileOf = (dir: string, key: string) => join(dir, `${key.slice(0, 32)}.json`);
 
 export function callKey(method: string, path: string, body: Buffer, ignore: string[] = []): string {
-  return baseKey(describeRequest(method, path, body, ignore, undefined, (name) => CREDENTIAL_FIELDS.test(name), new Set()));
+  return baseKey(describeRequest(method, path, body, ignore, undefined, (name) => CREDENTIAL_FIELDS.test(name), new Set()).request);
+}
+
+/** Released proxies named files using the original path and the body before diagnostic redaction. */
+function legacyKey(method: string, path: string, body: Buffer, ignore: string[]): string {
+  let payload: string;
+  try {
+    payload = JSON.stringify(canonical(JSON.parse(body.toString("utf8")), (name, at) => name === "__proto__" || ignore.includes(at)));
+  } catch {
+    payload = hash(body);
+  }
+  return hash(`${method.toUpperCase()} ${path}\n${payload}`);
 }
 
 function readRecording(file: string): Recording | undefined {
@@ -228,15 +252,29 @@ function tracksVary(vary: string | null, tracked: Set<string>): boolean {
   });
 }
 
-function replayable(rec: Recording, tracked: Set<string>, credentialField: (name: string) => boolean): boolean {
+function responseHeader(headers: Record<string, string>, field: string): string {
+  return Object.entries(headers).filter(([name]) => name.toLowerCase() === field).map(([, value]) => value).join(",");
+}
+
+function partialOrConditional(status: number, contentRange: string | null, contentType: string | null): boolean {
+  return status === 206 || status === 304 || status === 412 || status === 416
+    || Boolean(contentRange) || contentType?.split(";")[0]?.trim().toLowerCase() === "multipart/byteranges";
+}
+
+function replayable(rec: Recording, tracked: Set<string>, fixed: Set<string>, credentialField: (name: string) => boolean): boolean {
+  // Before the matching rules were verified, header-aware cassettes could contain answers to
+  // different forwarded requests under one key. The released format had no request headers.
+  const modern = rec.request.headers !== undefined;
+  if (modern !== (rec.matchingVersion === 1)) return false;
+  const known = modern ? tracked : fixed;
   return rec.responses.every((answer) => {
-    if (authStatus(answer.status)) return false;
-    const vary = Object.entries(answer.headers).filter(([name]) => name.toLowerCase() === "vary").map(([, value]) => value).join(",");
-    if (vary && (!rec.varyChecked || !rec.request.headers || !tracksVary(vary, tracked))) return false;
+    const contentType = responseHeader(answer.headers, "content-type");
+    if (authStatus(answer.status) || partialOrConditional(answer.status, responseHeader(answer.headers, "content-range"), contentType)) return false;
+    if (!tracksVary(responseHeader(answer.headers, "vary"), known)) return false;
     // Released cassettes may also contain provider-specific errors with a non-auth HTTP status.
-    if (rec.varyChecked) return true;
+    if (modern) return true;
     const body = recordedBody(answer).toString("utf8");
-    const frames = answer.frames ?? (isSse(answer.headers["content-type"]) ? body.split(/(?:\r?\n){2}/) : undefined);
+    const frames = answer.frames ?? (isSse(contentType) ? body.split(/(?:\r?\n){2}/) : undefined);
     return frames
       ? !frames.some((frame) => inspectAnswer(sseData(frame), credentialField).auth)
       : !inspectAnswer(body, credentialField).auth;
@@ -470,7 +508,10 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
   const credentialHeaders = new Set([...CREDENTIALS, authHeader]);
   const credentialField = (name: string) => credentialHeaders.has(name.toLowerCase()) || CREDENTIAL_FIELDS.test(name);
   const tracked = new Set(VARIANT_HEADERS.filter((name) => !credentialHeaders.has(name)));
-  const eligible = (rec: Recording) => replayable(rec, tracked, credentialField);
+  // Both recording formats send identity regardless of the client's Accept-Encoding.
+  const fixed = new Set(authHeader === "accept-encoding" ? [] : ["accept-encoding"]);
+  const known = new Set([...tracked, ...fixed]);
+  const eligible = (rec: Recording) => replayable(rec, known, fixed, credentialField);
   const stats: ProxyStats = { replayed: 0, live: 0, missed: 0, overBudget: 0 };
   const seen = new Map<string, number>();
   const saveStats = () => {
@@ -482,7 +523,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
   const variants = new Map<string, string>();
   const carried = new Map<string, string>();
   const variantBases = new Set<string>();
-  const legacy = new Map<string, string>();
+  const legacy = new Map<string, { file: string; name: string } | null>();
   const legacyFiles = new Map<string, string>();
   const candidates = new Map<string, RecordedRequest>();
   for (const dir of new Set([...(cfg.carry ? [cfg.carry] : []), ...cfg.read])) {
@@ -493,21 +534,24 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
       const rec = readRecording(file);
       if (!rec || !eligible(rec)) continue;
       const r = rec.request;
-      const request = r.headers === undefined
-        ? describeRequest(r.method, r.path, Buffer.from(r.body), cfg.ignore, undefined, credentialField, new Set([secret]))
-        : r;
-      const base = baseKey(request);
-      if (request.headers === undefined) {
-        if (!legacy.has(base)) legacy.set(base, file);
-        // Old recordings stored request bodies as UTF-8 even when their filename hashed binary bytes.
+      if (r.headers === undefined) {
         if (!legacyFiles.has(entry.name)) legacyFiles.set(entry.name, file);
-      } else {
-        const id = variantKey(request);
-        variantBases.add(base);
-        if (!variants.has(id)) variants.set(id, file);
-        if (dir === cfg.carry && !carried.has(id)) carried.set(id, file);
+        // Redacted or binary metadata is lossy. Only the original filename can match it.
+        if (r.body.includes("[key]") || r.body.includes("\uFFFD")) continue;
+        const { request, redacted } = describeRequest(r.method, r.path, Buffer.from(r.body), cfg.ignore, undefined, credentialField, new Set([secret, PLACEHOLDER]));
+        if (redacted) continue;
+        const base = baseKey(request);
+        const entryAtBase = legacy.get(base);
+        if (entryAtBase === undefined) legacy.set(base, { file, name: entry.name });
+        else if (entryAtBase && entryAtBase.name !== entry.name) legacy.set(base, null);
+        candidates.set(file, { ...request, body: "" });
+        continue;
       }
-      candidates.set(file, { ...request, body: "" });
+      const id = variantKey(r);
+      variantBases.add(baseKey(r));
+      if (!variants.has(id)) variants.set(id, file);
+      if (dir === cfg.carry && !carried.has(id)) carried.set(id, file);
+      candidates.set(file, { ...r, body: "" });
     }
   }
 
@@ -517,8 +561,8 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
     if (!cfg.write) return;
     const file = fileOf(cfg.write, id);
     const previous = readRecording(file);
-    const rec: Recording = previous?.varyChecked && variantKey(previous.request) === id && eligible(previous)
-      ? previous : { request, responses: [], varyChecked: true };
+    const rec: Recording = previous?.matchingVersion === 1 && variantKey(previous.request) === id && eligible(previous)
+      ? previous : { request, responses: [], matchingVersion: 1 };
     const orders = written.get(id) ?? [];
     const later = orders.findIndex((order) => order > nth);
     const at = later < 0 ? orders.length : later;
@@ -559,7 +603,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
       const value = headerValue(req.headers, name);
       if (value !== undefined && !drop.has(name)) dimensions[name] = value;
     }
-    let request = describeRequest(method, path, Buffer.alloc(0), cfg.ignore, dimensions, credentialField, secrets);
+    let { request } = describeRequest(method, path, Buffer.alloc(0), cfg.ignore, dimensions, credentialField, secrets);
     let id = variantKey(request);
     const event = (type: ProxyEventType, reason: string, status?: number) => {
       if (!cfg.events) return;
@@ -570,26 +614,31 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
     };
     try {
       const body = await readBody(req, maxBytes, signal);
-      request = describeRequest(method, path, body, cfg.ignore, dimensions, credentialField, secrets);
-      const matchable = Object.entries(dimensions).every(([name, value]) => !value.includes("[key]") && request.headers?.[name] === value)
-        && ![...tracked].some((name) => drop.has(name));
+      const described = describeRequest(method, path, body, cfg.ignore, dimensions, credentialField, secrets);
+      request = described.request;
+      const conditional = Object.keys(req.headers).some((name) => name === "range" || name.startsWith("if-"));
+      const allowsReplay = !conditional && ![...tracked].some((name) => drop.has(name));
+      const matchable = allowsReplay && !described.redacted;
       const base = baseKey(request);
-      id = variantKey(request);
-      const oldFile = cfg.live !== "all" && !variantBases.has(base)
-        ? legacy.get(base) ?? legacyFiles.get(fileOf("", hash(`${method} ${path}\n${hash(body)}`)))
+      id = matchable ? variantKey(request) : hash(`unmatchable:${variantKey(request)}`);
+      // The released filename still verifies the original request when its descriptive copy was
+      // lossy. A normalized lookup is only safe when redaction leaves the request unchanged.
+      const oldFile = allowsReplay && cfg.live !== "all" && !variantBases.has(base) && legacyFiles.size
+        ? legacyFiles.get(fileOf("", legacyKey(method, path, body, cfg.ignore))) ?? (matchable ? legacy.get(base)?.file : undefined)
         : undefined;
-      const sequence = oldFile ? base : id;
+      const sequence = oldFile ?? id;
       const nth = seen.get(sequence) ?? 0;
       seen.set(sequence, nth + 1);
 
-      const file = matchable ? (cfg.live === "all" ? carried.get(id) : variants.get(id) ?? oldFile) : undefined;
+      const modernFile = matchable ? (cfg.live === "all" ? carried.get(id) : variants.get(id)) : undefined;
+      const file = modernFile ?? oldFile;
       const recorded = file && readRecording(file);
-      if (recorded && eligible(recorded) && (file === oldFile || variantKey(recorded.request) === id)) {
+      if (recorded && eligible(recorded) && (file === oldFile ? recorded.request.headers === undefined : variantKey(recorded.request) === id)) {
         stats.replayed++;
         saveStats();
         // The n-th identical call gets the n-th recorded answer, or the last one (a retry after it).
         const answer = recorded.responses[Math.min(nth, recorded.responses.length - 1)] as Recorded;
-        if (isSse(answer.headers["content-type"])) {
+        if (isSse(responseHeader(answer.headers, "content-type"))) {
           const frames = answer.frames ?? sseFrames([recordedBody(answer)]);
           res.writeHead(answer.status, answer.headers);
           res.flushHeaders();
@@ -639,7 +688,9 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
         if (!responseDrop.has(k) && !credentialField(k)) kept[k] = redact(v, safeSecrets);
       });
       const chunks = responseChunks(r.body, maxBytes);
-      const canRecord = cfg.write !== undefined && r.status < 500 && r.status !== 429 && matchable && tracksVary(r.headers.get("vary"), tracked);
+      const canRecord = cfg.write !== undefined && r.status < 500 && r.status !== 429 && matchable
+        && !partialOrConditional(r.status, r.headers.get("content-range"), r.headers.get("content-type"))
+        && tracksVary(r.headers.get("vary"), known);
       if (isSse(r.headers.get("content-type"))) {
         const frames: string[] = [];
         let save = canRecord;

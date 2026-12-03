@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type RequestListener } from "node:http";
 import { connect, type AddressInfo } from "node:net";
@@ -204,7 +205,145 @@ test("responses with untracked Vary dimensions or Vary: * cannot replay", async 
   }
 });
 
-test("old cassettes with auth failures or unknown Vary dimensions cannot replay", async (t) => {
+test("replay matches the same request variant and keeps unsafe requests live", async (t) => {
+  type RequestPair = {
+    name: string;
+    first: [string, RequestInit?];
+    second: [string, RequestInit?];
+    replayed: number;
+    recorded: number;
+    vary?: string;
+  };
+  const cases: RequestPair[] = [
+    {
+      name: "same query parameters in a different order",
+      first: ["/?z=2&a=1"], second: ["/?a=1&z=2"], replayed: 1, recorded: 1,
+    },
+    {
+      name: "different byte range, range first",
+      first: ["/", { headers: { range: "bytes=0-0" } }], second: ["/"], replayed: 0, recorded: 1,
+    },
+    {
+      name: "different byte range, full first",
+      first: ["/"], second: ["/", { headers: { range: "bytes=0-0" } }], replayed: 0, recorded: 1,
+    },
+    ...["if-range", "if-match", "if-none-match", "if-modified-since", "if-unmodified-since"].map((header): RequestPair => ({
+      name: `different ${header} condition`,
+      first: ["/", { headers: { [header]: "condition" } }], second: ["/"], replayed: 0, recorded: 1,
+    })),
+    {
+      name: "different query lookup",
+      first: ["/?key=lookup-east"], second: ["/?key=lookup-west"], replayed: 0, recorded: 0,
+    },
+    {
+      name: "different form lookup",
+      first: ["/", { method: "POST", body: new URLSearchParams({ token: "lookup-east" }) }],
+      second: ["/", { method: "POST", body: new URLSearchParams({ token: "lookup-west" }) }],
+      replayed: 0, recorded: 0,
+    },
+    {
+      name: "different JSON lookup",
+      first: ["/", { method: "POST", body: '{"api_key":"lookup-east"}' }],
+      second: ["/", { method: "POST", body: '{"api_key":"lookup-west"}' }],
+      replayed: 0, recorded: 0,
+    },
+    {
+      name: "same JSON request with an explicitly ignored credential field",
+      first: ["/", { method: "POST", body: '{"metadata":{"api_key":"lookup-east"}}' }],
+      second: ["/", { method: "POST", body: '{"metadata":{"api_key":"lookup-west"}}' }],
+      replayed: 1, recorded: 1,
+    },
+    {
+      name: "different query values when a known key is redacted",
+      first: [`/?lookup=${KEY}`], second: ["/?lookup=%5Bkey%5D"], replayed: 0, recorded: 1,
+    },
+    {
+      name: "same upstream encoding despite different client headers",
+      first: ["/", { headers: { "accept-encoding": "gzip" } }], second: ["/", { headers: { "accept-encoding": "br" } }],
+      replayed: 1, recorded: 1, vary: "Accept-Encoding",
+    },
+  ];
+  for (const { name, first, second, replayed, recorded, vary = "Accept" } of cases) {
+    await t.test(name, async (t) => {
+      let calls = 0;
+      const upstream = await serve(t, (req, res) => {
+        req.resume();
+        res.setHeader("Vary", vary);
+        res.setHeader("x-upstream-encoding", String(req.headers["accept-encoding"]));
+        if (req.headers.range) res.writeHead(206, { "content-range": "bytes 0-0/3" });
+        else if (Object.keys(req.headers).some((name) => name.startsWith("if-"))) res.statusCode = 304;
+        res.end(String(++calls));
+      });
+      const d = dir();
+      const cfg = config(upstream, d, { ignore: ["metadata.api_key"] });
+      const proxy = await startProxy(cfg, KEY);
+      const actual: [number, string][] = [];
+      try {
+        for (const [path, init] of [first, second]) {
+          const r = await fetch(proxy.url + path, init);
+          if (vary === "Accept-Encoding") assert.equal(r.headers.get("x-upstream-encoding"), "identity");
+          actual.push([r.status, await r.text()]);
+        }
+        const expected = [first, second].map(([, init], i) => {
+          const headers = new Headers(init?.headers);
+          if (headers.has("range")) return [206, String(i + 1)];
+          if ([...headers.keys()].some((name) => name.startsWith("if-"))) return [304, ""];
+          return [200, String(replayed ? 1 : i + 1)];
+        });
+        assert.deepEqual(actual, expected);
+        assert.equal(proxy.stats.replayed, replayed);
+        const files = readdirSync(join(d, "rec"));
+        assert.equal(files.length, recorded);
+        for (const file of files) assert.doesNotMatch(readFileSync(join(d, "rec", file), "utf8"), /lookup-east|lookup-west|sk-test-proxy-key/);
+        assert.doesNotMatch(readFileSync(join(d, "events.jsonl"), "utf8"), /lookup-east|lookup-west|sk-test-proxy-key/);
+      } finally {
+        await proxy.close();
+        rmSync(d, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("the released corpus replays, including responses that vary on the fixed upstream encoding", async (t) => {
+  const d = dir();
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  const corpus = new URL("../.gespann/quote-recordings/", import.meta.url);
+  const copy = join(d, "identity");
+  mkdirSync(copy);
+  const fixtures = readdirSync(corpus).filter((file) => file.endsWith(".json"));
+  assert.ok(fixtures.length);
+  for (const file of fixtures) {
+    const recording = JSON.parse(readFileSync(new URL(file, corpus), "utf8"));
+    for (const answer of recording.responses) answer.headers.Vary = "aCcEpT-EnCoDiNg";
+    writeFileSync(join(copy, file), JSON.stringify(recording));
+  }
+  for (const source of [realpathSync(corpus), copy]) {
+    const proxy = await startProxy(config("http://127.0.0.1:1", d, { live: "none", read: [source] }), "");
+    try {
+      for (const file of fixtures) {
+        const { request, responses } = JSON.parse(readFileSync(new URL(file, corpus), "utf8"));
+        for (const answer of responses) {
+          const r = await fetch(proxy.url + request.path, {
+            method: request.method,
+            headers: { "accept-encoding": "gzip" },
+            ...(request.body ? { body: request.body } : {}),
+          });
+          assert.equal(r.status, answer.status);
+          assert.equal(await r.text(), answer.text);
+        }
+        if (request.method === "GET") {
+          const partial = await fetch(proxy.url + request.path, { headers: { range: "bytes=0-0" } });
+          assert.equal(partial.status, 400);
+          assert.match(await partial.text(), /gespann_replay_miss/);
+        }
+      }
+    } finally {
+      await proxy.close();
+    }
+  }
+});
+
+test("old cassettes with auth failures, partial answers or unknown Vary dimensions cannot replay", async (t) => {
   const d = dir();
   t.after(() => rmSync(d, { recursive: true, force: true }));
   const corpus = join(d, "rec");
@@ -216,6 +355,13 @@ test("old cassettes with auth failures or unknown Vary dimensions cannot replay"
     { status: 200, headers: { Vary: "X-Region" } },
     { status: 200, headers: { Vary: "Accept" } },
     { status: 200, headers: { vary: "*" } },
+    { status: 200, headers: { vary: "Accept-Encoding, X-Region" } },
+    { status: 206, headers: {} },
+    { status: 304, headers: {} },
+    { status: 412, headers: {} },
+    { status: 416, headers: {} },
+    { status: 200, headers: { "Content-Range": "bytes 0-0/3" } },
+    { status: 200, headers: { "Content-Type": "multipart/byteranges; boundary=example" } },
   ];
   for (const [i, answer] of entries.entries()) {
     writeFileSync(join(corpus, `${i}.json`), JSON.stringify({
@@ -234,6 +380,57 @@ test("old cassettes with auth failures or unknown Vary dimensions cannot replay"
   } finally {
     await proxy.close();
   }
+});
+
+test("released filenames retain exact replay when request metadata cannot distinguish the variant", async (t) => {
+  const d = dir();
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  const corpus = join(d, "rec");
+  mkdirSync(corpus);
+  const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+  const raw = Buffer.from([0x80]);
+  const entries = [
+    { method: "POST", path: "/binary", body: raw, payload: digest(raw), answer: "binary" },
+    { method: "POST", path: "/lookup", body: '{"api_key":"lookup-east"}', payload: '{"api_key":"lookup-east"}', answer: "east" },
+    { method: "GET", path: "/search?b=2&a=1", body: "", payload: digest(""), answer: "first" },
+    { method: "GET", path: "/search?a=1&b=2", body: "", payload: digest(""), answer: "second" },
+  ];
+  for (const { method, path, body, payload, answer } of entries) {
+    const filename = digest(`${method} ${path}\n${payload}`).slice(0, 32) + ".json";
+    writeFileSync(join(corpus, filename), JSON.stringify({
+      request: { method, path, body: body.toString().replace("lookup-east", "[key]") },
+      responses: [{ status: 200, headers: {}, text: answer }],
+    }));
+  }
+  const proxy = await startProxy(config("http://127.0.0.1:1", d, { live: "none" }), "");
+  t.after(proxy.close);
+  for (const { method, path, body, answer } of entries) {
+    const r = await fetch(proxy.url + path, { method, ...(body ? { body: typeof body === "string" ? body : new Uint8Array(body) } : {}) });
+    assert.equal(r.status, 200);
+    assert.equal(await r.text(), answer);
+  }
+  for (const [path, body] of [["/binary", raw.toString()], ["/lookup", '{"api_key":"lookup-west"}'], ["/lookup", "{}"]]) {
+    const r = await fetch(proxy.url + path, { method: "POST", body });
+    assert.equal(r.status, 400);
+    assert.match(await r.text(), /gespann_replay_miss/);
+  }
+});
+
+test("header-aware cassettes captured before safe matching cannot replay", async (t) => {
+  const d = dir();
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  const corpus = join(d, "rec");
+  mkdirSync(corpus);
+  writeFileSync(join(corpus, "old-preview.json"), JSON.stringify({
+    request: { method: "GET", path: "/", body: "", headers: { accept: "*/*", "accept-language": "*" } },
+    responses: [{ status: 200, headers: {}, text: "ambiguous variant" }],
+    varyChecked: true,
+  }));
+  const proxy = await startProxy(config("http://127.0.0.1:1", d, { live: "none" }), "");
+  t.after(proxy.close);
+  const r = await fetch(proxy.url, { headers: { accept: "*/*", "accept-language": "*" } });
+  assert.equal(r.status, 400);
+  assert.match(await r.text(), /gespann_replay_miss/);
 });
 
 test("a declared Vary header that is tracked replays only for its recorded value", async (t) => {
