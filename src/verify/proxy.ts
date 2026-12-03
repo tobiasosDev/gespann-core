@@ -187,8 +187,9 @@ function describeRequest(
       // Opaque requests match on bytes. Only UTF-8 can be shown in the request metadata.
     }
   }
+  const filter = outputFilter(secrets);
   const clean = (value: string, values = secrets) => {
-    const result = filterCredentialFormats(redact(value, values));
+    const result = filter(redact(value, values));
     if (result !== value) redacted = true;
     return result;
   };
@@ -342,8 +343,6 @@ function escapedSecrets(secrets: Set<string>): Set<string> {
   }
   return escaped;
 }
-
-const filterCredentialFormats = outputFilter();
 
 function redact(text: string, secrets: Set<string>): string {
   for (const key of secrets) if (key) text = text.split(key).join("[key]");
@@ -560,12 +559,12 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
 
   // Order newly captured answers by request arrival, even when the provider finishes them out of order.
   const written = new Map<string, number[]>();
-  function record(id: string, nth: number, request: RecordedRequest, answer: Recorded) {
+  function record(id: string, nth: number, request: RecordedRequest, answer: Recorded, filter: (text: string) => string) {
     if (!cfg.write) return;
     // A credential returned in a response must not be kept as a replay input.
     const body = answer.base64 === undefined ? "" : Buffer.from(answer.base64, "base64").toString("latin1");
-    const text = JSON.stringify(answer);
-    if (filterCredentialFormats(text) !== text || filterCredentialFormats(body) !== body) return;
+    const parts = [...Object.keys(answer.headers), ...Object.values(answer.headers), answer.text ?? "", body, ...(answer.frames ?? [])];
+    if (parts.some((part) => filter(part) !== part)) return;
     const file = fileOf(cfg.write, id);
     const previous = readRecording(file);
     const rec: Recording = previous?.matchingVersion === 1 && variantKey(previous.request) === id && eligible(previous)
@@ -614,10 +613,12 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
     let id = variantKey(request);
     const event = (type: ProxyEventType, reason: string, status?: number) => {
       if (!cfg.events) return;
-      appendFileSync(cfg.events, `${filterCredentialFormats(JSON.stringify({
+      const filter = outputFilter(secrets);
+      const line = JSON.stringify({
         timestamp: new Date().toISOString(), startedAt, service: cfg.name, type, reason, status, check,
         call: id.slice(0, 16), request: eventRequest(request), nearest: nearest(request, candidates.values()),
-      }))}\n`, { mode: 0o600 });
+      }, (key, value: unknown) => typeof value === "string" && !["timestamp", "startedAt", "type", "reason", "method", "call", "id"].includes(key) ? filter(value) : value);
+      appendFileSync(cfg.events, `${line}\n`, { mode: 0o600 });
     };
     try {
       const body = await readBody(req, maxBytes, signal);
@@ -715,7 +716,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
             else frames.length = 0;
             yield clean;
           }
-          if (save) record(id, nth, request, { status: r.status, headers: kept, frames });
+          if (save) record(id, nth, request, { status: r.status, headers: kept, frames }, outputFilter(secrets));
         }
         res.writeHead(r.status, kept);
         res.flushHeaders();
@@ -728,7 +729,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
       const info = inspectAnswer(raw.toString("utf8"), credentialField);
       if (info.auth) return authFailure();
       const answer = { status: r.status, headers: kept, ...bodyOf(redactBytes(raw, safeSecrets)) };
-      if (canRecord && !info.credentials) record(id, nth, request, answer);
+      if (canRecord && !info.credentials) record(id, nth, request, answer, outputFilter(secrets));
       send(res, answer);
     } catch (err) {
       if (err instanceof Oversize) {
