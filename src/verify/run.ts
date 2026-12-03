@@ -238,7 +238,7 @@ async function proxiesUp(ctx: RunContext, r: Recipe, state: State, watched: Watc
     const urlFile = proxyFile(ctx, a, "url");
     writeFileSync(config, `${JSON.stringify(cfg, null, 2)}\n`);
     rmSync(urlFile, { force: true });
-    const fd = openSync(proxyFile(ctx, a, "log"), "a");
+    const fd = openSync(proxyFile(ctx, a, "log"), "a", 0o600);
     // Not even a CI runner's own copy of a key lands in the proxy's environment: it comes over stdin.
     const quiet = { ...process.env, ...Object.fromEntries(r.access.map((x) => [x.name, undefined])) };
     const child = spawn(process.execPath, [bin, "verify", "proxy", "--config", config, "--url-file", urlFile], { cwd: ctx.root, env: quiet, detached: true, stdio: ["pipe", fd, fd] });

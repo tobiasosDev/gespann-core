@@ -1,3 +1,4 @@
+import { seal } from "../src/server/openrouter.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
@@ -585,4 +586,23 @@ test("an internal run request cannot use another run's job ID", async () => {
     assert.equal(response.status, 404);
   }
   t.db.sql.close();
+});
+
+test("an old worker's stored evidence uses the owning project's current secret at publication", async () => {
+  const { db, p, run, config, gh, call, server } = setup();
+  const value = "synthetic opaque project credential";
+  db.setAccessKey(p, "TEST_SERVICE", seal(config.sessionSecret, value), "test");
+  db.updateRun(run, { check_run_id: 8, status: "running", error: value });
+  await call("POST", `/internal/runs/${run}/check`, { title: value, summary: value });
+  assert.ok(gh.checks.length);
+  assert.doesNotMatch(JSON.stringify(gh.checks), /synthetic opaque/);
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "verdict.json"), JSON.stringify({ summary: value, verdict: "PASS" }));
+  db.updateRun(run, { files: JSON.stringify(["verdict.json", "private.png"]) });
+  const proof = `/proof/${"0".repeat(32)}`;
+  const text = await (await server.request(`${proof}/verdict.json`)).json();
+  assert.equal(text.verdict, "PASS");
+  assert.match(text.summary, /redacted run credential/);
+  assert.equal((await server.request(`${proof}/private.png`)).status, 404);
 });

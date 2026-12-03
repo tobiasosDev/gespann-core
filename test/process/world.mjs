@@ -36,7 +36,7 @@ const roles = { GESPANN_CONTROL_TOKEN: "fixture-control-".repeat(3), GESPANN_CHE
 export function startServer(t, dir, { port = 0, githubUrl, preload, scoped } = {}) {
   const imports = ["test/process/github-fetch.mjs", ...(preload ? [preload] : [])];
   const args = imports.flatMap((file) => ["--import", fileURLToPath(new URL(file, root))]);
-  return start(t, process.execPath, [...args, "src/bin.ts", "serve"], {
+  return start(t, process.execPath, [...args, process.env.TEST_GESPANN_SERVER_BIN || "src/bin.ts", "serve"], {
     ...(scoped && { ...roles, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: scoped === "transition" ? "1" : "0" }),
     DATA_DIR: dir, BASE_URL: baseUrl, PORT: String(port),
     GITHUB_APP_ID: "1", GITHUB_APP_SLUG: "fixture", GITHUB_APP_PRIVATE_KEY: privateKey,
@@ -114,5 +114,5 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  return { gh, sb, run, job, sql, server, worker, expirePublication, get origin() { return origin; } };
+  return { gh, sb, run, job, sql, server, worker, expirePublication, realRunner: scenario.realRunner, get origin() { return origin; } };
 }

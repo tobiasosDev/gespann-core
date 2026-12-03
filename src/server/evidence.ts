@@ -23,7 +23,7 @@ export function evidenceFilter(db: Db, run: number, open?: (sealed: string) => s
     values.push(open(String(row.sealed)));
   }
   if (db.sql.prepare("select 1 from sqlite_master where type='table' and name='job_steps'").get()) {
-    for (const row of db.sql.prepare("select s.result from job_steps s join jobs j on j.id=s.job_id where j.run_id=? and s.key='output.credentials'").all(run)) {
+    for (const row of db.sql.prepare("select s.result from job_steps s join jobs j on j.id=s.job_id where j.run_id=? and (s.key='output.credentials' or s.key glob 'output.checkout.*')").all(run)) {
       values.push(...JSON.parse(open(String(row.result))) as string[]);
     }
   }
