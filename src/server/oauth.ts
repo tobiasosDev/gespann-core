@@ -5,6 +5,7 @@ import { html } from "hono/html";
 import type { Env } from "./app.ts";
 import type { Config } from "./config.ts";
 import { ACCESS_SECONDS, type Db, type User } from "./db.ts";
+import { boundedBody } from "./request-body.ts";
 
 /**
  * OAuth 2.1 sign-in for the MCP endpoint, as the MCP authorization spec describes it: Claude Code and
@@ -16,6 +17,7 @@ import { ACCESS_SECONDS, type Db, type User } from "./db.ts";
 
 export const SCOPE = "read";
 const CODE_SECONDS = 300;
+const OAUTH_BODY_BYTES = 16 * 1024;
 const NEXT_COOKIE = "gs_next";
 
 interface Client {
@@ -85,11 +87,13 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionD
     c.header("Access-Control-Allow-Headers", "Content-Type, Authorization, MCP-Protocol-Version");
     c.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   };
-  const oauthError = (c: Context, status: 400 | 401, error: string, description: string) => {
+  const oauthError = (c: Context, status: 400 | 401 | 413, error: string, description: string) => {
     cors(c);
     c.header("Cache-Control", "no-store");
     return c.json({ error, error_description: description }, status);
   };
+
+  const oauthBody = boundedBody(OAUTH_BODY_BYTES, (c) => oauthError(c, 413, "invalid_request", "request body too large"));
 
   const protectedResource = (c: Context) => {
     cors(c);
@@ -118,14 +122,14 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionD
   });
 
   // RFC 7591 dynamic client registration. Public clients only.
-  app.post("/oauth/register", async (c) => {
+  app.post("/oauth/register", oauthBody, async (c) => {
     let body: { redirect_uris?: unknown; client_name?: unknown };
     try {
       body = await c.req.json();
     } catch {
       return oauthError(c, 400, "invalid_client_metadata", "send the client metadata as JSON");
     }
-    const redirects = body.redirect_uris;
+    const redirects = body?.redirect_uris;
     if (!Array.isArray(redirects) || !redirects.length || redirects.length > 5 || !redirects.every((r) => typeof r === "string" && r.length <= 500 && redirectAllowed(r)))
       return oauthError(c, 400, "invalid_redirect_uri", "redirect_uris: 1 to 5 https, loopback http or app-scheme URIs without a fragment");
     const name = (typeof body.client_name === "string" ? body.client_name.trim() : "").slice(0, 60) || "MCP client";
@@ -202,13 +206,17 @@ button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:fle
     );
   });
 
-  app.post("/oauth/authorize", async (c) => {
+  const retryConsent = (c: Context) => page(c, 400, html`<h1>Please try again</h1><p>Your gespann sign-in changed. Start the connection from your agent again.</p>`);
+  app.post("/oauth/authorize", async (c, next) => {
+    if (!fresh(c.get("user")) || !c.get("session")) return retryConsent(c);
+    return next();
+  }, oauthBody, async (c) => {
     const form = Object.fromEntries(Object.entries(await c.req.parseBody()).map(([k, v]) => [k, typeof v === "string" ? v : undefined]));
     const ask = parseAsk(form);
     if ("page" in ask) return page(c, 400, html`<h1>Sign-in link not valid</h1><p>${ask.page}</p>`);
     const user = c.get("user");
     const sid = c.get("session");
-    if (!fresh(user) || !sid || form.csrf !== sign(`csrf:${sid}`)) return page(c, 400, html`<h1>Please try again</h1><p>Your gespann sign-in changed. Start the connection from your agent again.</p>`);
+    if (!fresh(user) || !sid || form.csrf !== sign(`csrf:${sid}`)) return retryConsent(c);
     const u = new URL(ask.redirect);
     if (ask.state) u.searchParams.set("state", ask.state);
     u.searchParams.set("iss", base);
@@ -223,10 +231,10 @@ button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:fle
     return c.redirect(u.toString());
   });
 
-  app.post("/oauth/token", async (c) => {
+  app.post("/oauth/token", oauthBody, async (c) => {
     const type = c.req.header("content-type") ?? "";
     const raw = type.includes("application/json") ? ((await c.req.json().catch(() => ({}))) as Record<string, unknown>) : await c.req.parseBody();
-    const f = (k: string) => (typeof raw[k] === "string" ? (raw[k] as string) : "");
+    const f = (k: string) => (typeof raw?.[k] === "string" ? (raw[k] as string) : "");
     const client = clientOf(f("client_id"));
     if (!client) return oauthError(c, 401, "invalid_client", "unknown client_id; register again");
     if (!resourceOk(f("resource") || undefined)) return oauthError(c, 400, "invalid_target", `the resource has to be ${resource}`);
