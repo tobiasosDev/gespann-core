@@ -67,19 +67,22 @@ export function linkTag(c: Context, config: Config): string | null {
  * After the GitHub sign-in: keeps the GitHub token if the instance has methods, and, when the user
  * came from "Connect GitHub" for the pending sign-in (`tag`), links that sign-in to this user.
  */
-export function afterGithub(c: Context<Env>, d: Pick<SignInDeps, "config" | "db" | "methods">, userId: number, token: UserToken, tag: string | undefined): void {
+export function afterGithub(c: Context<Env>, d: Pick<SignInDeps, "config" | "db" | "methods">, userId: number, token: UserToken, tag: string | undefined): Response | void {
   if (!d.methods.length) return;
   d.db.setGithubToken(userId, seal(d.config.sessionSecret, JSON.stringify(token)));
   if (!tag || linkTag(c, d.config) !== tag) return;
   const raw = getCookie(c, LINK_COOKIE);
   if (!raw) return;
-  deleteCookie(c, LINK_COOKIE, { path: "/auth" });
   const [payload = "", sig = ""] = raw.split(".");
   const want = Buffer.from(mac(d.config, payload));
   if (want.length !== Buffer.from(sig).length || !timingSafeEqual(want, Buffer.from(sig))) return;
   const p = JSON.parse(Buffer.from(payload, "base64url").toString()) as { m: string; s: string; e: string | null; t: number };
   if (p.t < Date.now() || !d.methods.some((m) => m.id === p.m)) return;
-  d.db.linkIdentity(p.m, p.s, userId, p.e);
+  if (!d.db.linkIdentity(p.m, p.s, userId, p.e)) {
+    const expected = d.db.identityUser(p.m, p.s)!;
+    return c.redirect(`/?link=${p.m}&account=${encodeURIComponent(expected.login)}`);
+  }
+  deleteCookie(c, LINK_COOKIE, { path: "/auth" });
   // A verified address from the sign-in fills an empty one for mail; GitHub's or a confirmed one stays.
   if (p.e) d.db.offerEmail(userId, p.e, p.m);
 }
@@ -163,7 +166,7 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps): void {
     }
     const user = db.identityUser(m.id, who.subject);
     const refreshed = user ? await refresh(user.id, user.github_id) : "relink";
-    if (refreshed === "failed") return c.redirect("/?signin=failed");
+    if (refreshed === "failed") return c.redirect("/?signin=github-unavailable");
     if (user && refreshed === "ok") {
       const fresh = db.user(user.id);
       if (!fresh || !d.allowed(fresh.login)) return c.redirect("/?closed=1");
@@ -173,7 +176,7 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps): void {
     // Not linked yet, or gespann can no longer read the repositories: link GitHub (again).
     const payload = Buffer.from(JSON.stringify({ m: m.id, s: who.subject, e: who.email ?? null, t: Date.now() + 600_000 })).toString("base64url");
     setCookie(c, LINK_COOKIE, `${payload}.${mac(config, payload)}`, cookie);
-    return c.redirect(`/?link=${m.id}`);
+    return c.redirect(`/?link=${m.id}${user ? `&account=${encodeURIComponent(user.login)}` : ""}`);
   });
 }
 
