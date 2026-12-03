@@ -249,6 +249,8 @@ create table if not exists jobs (
   status text not null, run_id integer references runs(id),
   created text not null, started text, finished text, error text, log text not null default '');
 create index if not exists jobs_status on jobs(status, id);
+create table if not exists ci_check_changes (
+  repo_id integer not null, head text not null, revision integer not null, primary key (repo_id, head));
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
@@ -1006,6 +1008,34 @@ export class Db {
   /** Puts a running job that has not touched a sandbox back into the queue until `until`; the wait is no sandbox time. */
   deferJob(id: number, until: string): void {
     this.run("update jobs set status = 'queued', started = null, heartbeat = null, not_before = ?, waiting = null where id = ? and status = 'running'", until, id);
+  }
+
+  ciRevision(repoId: number, head: string): number {
+    return this.one<{ revision: number }>("select revision from ci_check_changes where repo_id = ? and head = ?", repoId, head)?.revision ?? 0;
+  }
+
+  /** Invalidate readiness and in-flight CI reads, and wake waits when a check settles. */
+  changedChecks(repoId: number, head: string, settled: boolean): void {
+    const at = now();
+    const headRuns = "select r.id from runs r join projects p on p.id = r.project_id where p.repo_id = ? and r.head = ? and r.status = 'queued'";
+    this.sql.exec("begin immediate");
+    try {
+      this.run(
+        `insert into ci_check_changes (repo_id, head, revision)
+         select ?, ?, 1 where exists (select 1 from jobs where kind = 'run' and status in ('queued', 'running') and run_id in (${headRuns}))
+         on conflict (repo_id, head) do update set revision = revision + 1`,
+        repoId, head, repoId, head,
+      );
+      if (settled) this.run(
+        `update jobs set not_before = ? where kind = 'run' and status = 'queued' and waiting is null and not_before > ?
+           and run_id in (${headRuns})`,
+        at, at, repoId, head,
+      );
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
   }
 
   /** Marks the job's end as told to the server module; false when it already was. */

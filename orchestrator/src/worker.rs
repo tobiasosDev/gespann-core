@@ -11,7 +11,7 @@ use anyhow::Context as _;
 use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::task::{Id, JoinSet};
 
-use crate::sandbox::Sandboxes;
+use crate::sandbox::{Platform, Sandboxes};
 use crate::Ctx;
 
 /// A running job whose orchestrator has not beaten for this long is taken over.
@@ -98,17 +98,15 @@ impl Running {
         self.provider.insert(id, provider);
     }
     /// Forgets finished tasks. The next queue pass reconciles their durable state.
-    fn reap(&mut self) {
-        while let Some(done) = self.tasks.try_join_next_with_id() {
-            let (task, panic) = match done {
-                Ok((task, ())) => (task, None),
-                Err(e) => (e.id(), Some(e.to_string())),
-            };
-            let Some(job) = self.jobs.remove(&task) else { continue };
-            self.provider.remove(&job);
-            if let Some(p) = panic {
-                crate::log("error", &format!("job {job} crashed the orchestrator's task: {p}"));
-            }
+    fn finished(&mut self, done: Result<(Id, ()), tokio::task::JoinError>) {
+        let (task, panic) = match done {
+            Ok((task, ())) => (task, None),
+            Err(e) => (e.id(), Some(e.to_string())),
+        };
+        let Some(job) = self.jobs.remove(&task) else { return };
+        self.provider.remove(&job);
+        if let Some(p) = panic {
+            crate::log("error", &format!("job {job} crashed the orchestrator's task: {p}"));
         }
     }
 }
@@ -177,11 +175,18 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
     let mut timer = tokio::time::interval(TICK);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
+        let done = tokio::select! {
             _ = shutdown.cancelled() => break,
-            _ = timer.tick() => {}
+            _ = timer.tick() => None,
+            done = running.tasks.join_next_with_id(), if !running.tasks.is_empty() => done,
+        };
+        let periodic = done.is_none();
+        if let Some(done) = done {
+            running.finished(done);
         }
-        running.reap();
+        while let Some(done) = running.tasks.try_join_next_with_id() {
+            running.finished(done);
+        }
         while let Some(done) = logins.try_join_next_with_id() {
             let task = match done {
                 Ok((task, ())) => task,
@@ -190,7 +195,7 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
             signing_in.remove(&task);
             agent_signing_in.remove(&task);
         }
-        if let Err(e) = tick(&ctx, &instance, &mut running) {
+        if let Err(e) = tick(&ctx, &instance, &mut running, periodic) {
             crate::log("error", &format!("queue: {e:#}"));
         }
         // Codex sign-ins the UI started: one per user at a time.
@@ -249,10 +254,14 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
 }
 
 /// One pass: beat, take over stale jobs, claim queued ones.
-fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result<()> {
+fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running, periodic: bool) -> anyhow::Result<()> {
     let live = running.ids();
     ctx.db.beat(instance, &live)?;
-    ctx.db.release_untracked(instance, &live)?;
+    // Completed preflights can free a slot immediately. A failed terminal write still
+    // waits for the next scheduled recovery, so it cannot exhaust takeovers in a loop.
+    if periodic {
+        ctx.db.release_untracked(instance, &live)?;
+    }
     // By project: its owner and its platform pick the provider.
     let mut projects: HashMap<i64, Option<usize>> = HashMap::new();
     let mut provider_of = |project: i64| -> anyhow::Result<Option<usize>> {
@@ -266,6 +275,8 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
         projects.insert(project, p);
         Ok(p)
     };
+    let preflight_count = |running: &Running| running.provider.values().filter(|p| p.is_none()).count();
+    let mut reserved_preflight = 0;
     let before = ago(STALE_SECS);
     let mut reserved = HashMap::new();
     let mut recoverable = Vec::new();
@@ -274,14 +285,20 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
         if running.has(job.id) {
             continue;
         }
-        let provider = provider_of(job.project_id)?;
+        let preflight = job.is_preflight();
+        let provider = if preflight { None } else { provider_of(job.project_id)? };
         if stale {
-            recoverable.push((job.id, provider));
+            recoverable.push((job.id, provider, preflight));
+        } else if preflight {
+            reserved_preflight += 1;
         } else if let Some(p) = provider {
             *reserved.entry(p).or_insert(0) += 1;
         }
     }
-    for (id, provider) in recoverable {
+    for (id, provider, preflight) in recoverable {
+        if preflight && preflight_count(running) + reserved_preflight >= PREFLIGHT_LIMIT {
+            continue;
+        }
         if provider.is_some_and(|p| running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= ctx.pool.get(p).parallel.jobs) {
             continue;
         }
@@ -293,30 +310,46 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
     // One at a time: each start can change which jobs may go next (a setup runs alone, owner limits).
     // Paged, so jobs waiting for a full provider never hide the jobs of another one behind them.
     'claim: loop {
+        let preflight_room = preflight_count(running) + reserved_preflight < PREFLIGHT_LIMIT;
+        let room = |i| running.on(i) + reserved.get(&i).copied().unwrap_or(0) < ctx.pool.get(i).parallel.jobs;
+        let sandbox_room = ctx.pool.providers().iter().enumerate().any(|(i, _)| room(i));
+        if !preflight_room && !sandbox_room {
+            break;
+        }
+        let default = |platform| ctx.pool.index_for(None, platform).map(room);
+        let named: HashMap<&str, bool> = ctx.pool.providers().iter().filter(|p| p.platform == Platform::Linux)
+            .flat_map(|p| &p.logins)
+            .filter_map(|login| ctx.pool.index_for(Some(login), Platform::Linux).map(|i| (login.as_str(), room(i))))
+            .collect();
+        // NULL is an unconfigured route. A full provider can run preflight but not take sandbox work.
+        let routes = serde_json::json!({ "linux": default(Platform::Linux), "macos": default(Platform::Macos), "named": named }).to_string();
         let mut skip = 0;
         loop {
-            let page = ctx.db.next_jobs(skip, CANDIDATES)?;
+            let page = ctx.db.queue_candidates(skip, CANDIDATES, preflight_room, sandbox_room, Some(&routes))?;
             if page.is_empty() {
                 break 'claim;
             }
             skip += CANDIDATES;
-            for (job, _owner) in page {
+            for (job, _owner, preflight) in page {
                 if running.has(job.id) {
                     continue;
                 }
                 // No provider serves the owner: the job waits. A full provider holds up only its own users.
                 let Some(p) = provider_of(job.project_id)? else { continue };
-                if running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= ctx.pool.get(p).parallel.jobs {
+                if !preflight && running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= ctx.pool.get(p).parallel.jobs {
                     continue;
                 }
-                let Some(job) = ctx.db.claim_eligible_job(job.id, instance)? else { continue };
-                running.spawn(ctx, job, Some(p));
+                let Some(job) = ctx.db.claim_eligible_job(job.id, instance, preflight)? else { continue };
+                running.spawn(ctx, job, (!preflight).then_some(p));
                 continue 'claim;
             }
         }
     }
     Ok(())
 }
+
+/// PR and CI reads can run alongside sandbox work, with their own bounded capacity.
+const PREFLIGHT_LIMIT: usize = 8;
 
 /// Queued jobs looked at per pass for one whose provider has room.
 const CANDIDATES: u32 = 500;
@@ -407,6 +440,50 @@ async fn deliver_one(db: &crate::db::Db, ui: &crate::ui::Ui, item: crate::db::Ou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_ci_leaves_the_only_sandbox_lane_for_ready_work() {
+        for (pending, stale) in [(1, false), (10, false), (100, false), (10, true)] {
+            let db = crate::db::Db::memory().unwrap();
+            let project = db.with(|c| {
+                c.execute("insert into users (github_id, login, created, max_jobs) values (1, 'tester', 'today', 1)", [])?;
+                c.execute("insert into projects (owner_id, installation_id, repo, repo_id, default_branch, created) values (1, 9, 'tester/app', 10, 'main', 'today')", [])?;
+                Ok(c.last_insert_rowid())
+            }).unwrap();
+            for _ in 0..pending {
+                let id = db.enqueue(project, "run", None).unwrap();
+                if stale {
+                    assert!(db.claim_eligible_job(id, "old", true).unwrap().is_some());
+                }
+            }
+            if stale {
+                db.release_leases("old").unwrap();
+            }
+            db.with(|c| c.execute(
+                "insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) values (1, ?, 7, 'head', 'base', 'main', 'queued', 'token', 'today')",
+                [project],
+            )).unwrap();
+            let ready = db.enqueue(project, "run", Some(1)).unwrap();
+            let claim = db.claim_eligible_job(ready, "reader", true).unwrap().unwrap();
+            db.preflight_ready(&claim, "head", 0, chrono::Utc::now(), None).unwrap();
+            let ctx = Arc::new(Ctx {
+                db,
+                pool: crate::sandbox::pool::Pool::single(
+                    Arc::new(crate::sandbox::docker::Docker::new(Default::default())),
+                    Parallel { jobs: 1, why: "fixture".into() },
+                ),
+                ui: crate::ui::Ui::new("http://127.0.0.1:9", "fixture"),
+                cfg: Default::default(),
+                locks: Default::default(),
+                refresh_backoff: Default::default(),
+            });
+            let mut running = Running { tasks: JoinSet::new(), jobs: HashMap::new(), provider: HashMap::new() };
+            tick(&ctx, "fixture", &mut running, true).unwrap();
+            assert!(running.has(ready), "{pending} pending checks held the sandbox lane");
+            assert_eq!(running.on(0), 1);
+            assert!(running.jobs.len() <= 9, "preflight is bounded");
+        }
+    }
 
     #[test]
     fn jobs_for_host_size() {
