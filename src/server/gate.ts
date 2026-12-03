@@ -210,15 +210,29 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest): 
 
 /**
  * Releases every held PR the gate no longer applies to: all of them when the gate is switched off,
- * the ones into other branches when the target branches change.
+ * the ones into other branches when the target branches change. With the gate off, also unblock
+ * completed tests on open PRs whose check could fail while the gate was on.
  */
 export async function releaseAll(d: GateDeps, p: Project): Promise<void> {
-  for (const n of d.db.heldPrs(p.id)) {
+  const pulls = new Set(d.db.heldPrs(p.id));
+  if (!p.gate) for (const n of d.db.failedCheckPrs(p.id)) pulls.add(n);
+  for (const n of pulls) {
     await withPrLock(p, n, async () => {
-      const pr = await d.github().pull(p.installation_id, p.repo, n);
-      if (gated(p, pr)) return;
-      await applyGate(d, p, pr);
-      await refreshComment(d, p, pr);
+      const gh = d.github();
+      const pr = await gh.pull(p.installation_id, p.repo, n);
+      const project = d.db.project(p.id);
+      if (!project || pr.base.repo.id !== project.repo_id || pr.state !== "open" || gated(project, pr)) return;
+      if (!project.gate && !approvedHead(d.db, project, n, pr.head.sha)) {
+        const run = d.db.runWithCheckForHead(p.id, n, pr.head.sha);
+        if (run?.check_run_id && run.status === "done" && run.outcome === "FAIL" && run.verdict && !run.conflict) {
+          // Leave the check's output and the stored verdict intact.
+          await gh.updateCheck(project.installation_id, project.repo, run.check_run_id, { status: "completed", conclusion: "neutral" })
+            .catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "release-check", pr: n, message: err.message })));
+        }
+      }
+      if (!d.db.hold(p.id, n)?.held) return;
+      await applyGate(d, project, pr);
+      await refreshComment(d, project, pr);
     }).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "release", pr: n, message: err.message })));
   }
 }

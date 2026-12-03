@@ -1016,6 +1016,22 @@ export class Db {
     return this.one<Run>("select * from runs where project_id = ? and pr = ? and comment_id = ? order by id desc limit 1", projectId, pr, commentId);
   }
 
+  /** PRs with a check that could have failed while the gate was on. Merged PRs need no update. */
+  failedCheckPrs(projectId: number): number[] {
+    return this.all<{ pr: number }>(
+      `select distinct r.pr from runs r where r.project_id = ? and r.status = 'done' and r.outcome = 'FAIL'
+       and r.verdict is not null and r.conflict is null and r.check_run_id is not null
+       and not exists (select 1 from pulls c where c.project_id = r.project_id and c.pr = r.pr and c.merged = 1)
+       order by r.pr`,
+      projectId,
+    ).map((r) => r.pr);
+  }
+
+  /** The newest published check for this PR's current head. */
+  runWithCheckForHead(projectId: number, pr: number, head: string): Run | undefined {
+    return this.one<Run>("select * from runs where project_id = ? and pr = ? and head = ? and check_run_id is not null order by id desc limit 1", projectId, pr, head);
+  }
+
   /** PRs gespann holds as drafts right now. */
   heldPrs(projectId: number): number[] {
     return this.all<{ pr: number }>("select pr from holds where project_id = ? and held = 1", projectId).map((h) => h.pr);

@@ -4,6 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { judge } from "../src/verify/verdict.ts";
 import { Hono } from "hono";
 import { createApp, sendFile } from "../src/server/app.ts";
 import { renderComment } from "../src/server/comment.ts";
@@ -11,8 +12,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { applyGate, gateLine } from "../src/server/gate.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
-import { judge } from "../src/verify/verdict.ts";
-import { checkConclusion } from "../src/server/jobs.ts";
+import { checkConclusion, report } from "../src/server/jobs.ts";
 
 const RECIPE = `
 version: 1
@@ -79,6 +79,9 @@ function setup() {
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
   db.updateProject(id, { setup: "ready", active: 1, recipe: RECIPE, gate: 1 });
+  db.setRepos(u.id, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: true, default_branch: "main" }]);
+  const session = "s".repeat(64);
+  db.createSession(session, u.id);
   const gh = new FakeGithub();
   const github = () => gh as unknown as Github;
   const server = createApp({ config, db, github, githubReady: () => true });
@@ -88,7 +91,12 @@ function setup() {
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": event, "x-hub-signature-256": sig } })).status, 202);
     await new Promise((ok) => setTimeout(ok, 30)); // the handler runs after the 202
   };
-  return { db, gh, github, send, project: () => db.project(id)! };
+  const switchOff = () => server.request(`/api/projects/${id}/gate`, {
+    method: "POST",
+    headers: { Cookie: `gs=${session}`, "x-gespann": "1", "Content-Type": "application/json" },
+    body: JSON.stringify({ gate: false }),
+  });
+  return { db, gh, github, send, config, switchOff, project: () => db.project(id)! };
 }
 
 const person = { login: "tobi", type: "User" };
@@ -374,4 +382,23 @@ test("merge gate: only the project's gate lets a FAIL fail the check, whatever t
   assert.equal(checkConclusion({ ...fail, gate: true, approved: true }), "neutral", "a person released this head");
   assert.equal(checkConclusion({ ...fail, gate: true, tested: false }), "neutral", "gespann could not test");
   assert.equal(checkConclusion({ outcome: "PASS", tested: true, gate: false, approved: false }), "success");
+});
+
+test("switching the merge gate off turns a finished FAIL check neutral, including PRs without a hold", async () => {
+  const { db, gh, github, config, switchOff, project } = setup();
+  const { withPrLock } = await import("../src/server/gate.ts");
+  const p = project();
+  const pr = gh.current;
+  const id = db.createRun({ project_id: p.id, pr: pr.number, title: "t", head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token: "0".repeat(32) });
+  const judged = judge(JSON.stringify({ verdict: "FAIL", summary: "The total is wrong.", checks: [{ expect: "Total is 10", observed: "Total is 9", result: "fail", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
+  db.updateRun(id, { status: "done", outcome: "FAIL", verdict: JSON.stringify(judged), check_run_id: 12 });
+  await report({ db, github, config }, p, db.run_(id)!, judged, ["a.png"], () => {});
+  assert.equal(gh.checks.at(-1)?.conclusion, "failure");
+  assert.equal(db.hold(p.id, pr.number)?.held, 0);
+
+  assert.equal((await switchOff()).status, 200);
+  await withPrLock(p, pr.number, async () => {});
+  assert.deepEqual(gh.checks.at(-1), { id: 12, conclusion: "neutral", title: undefined });
+  assert.equal(db.run_(id)?.outcome, "FAIL");
+  assert.equal(db.run_(id)?.verdict, JSON.stringify(judged));
 });
