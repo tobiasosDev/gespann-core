@@ -1,0 +1,153 @@
+import assert from "node:assert/strict";
+import { listen } from "./child.mjs";
+import { b } from "./github.mjs";
+
+export const sandboxToken = "local-test-sandbox-token-not-a-credential";
+export const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaHD4DwADBAHAqetaQwAAAABJRU5ErkJggg==", "base64");
+export const expect = "The cart shows its total";
+export const summaries = { PASS: "The total is visible", FAIL: "The total is missing", BLOCKED: "The copy has no cart data" };
+
+function verdict(outcome) {
+  const observed = summaries[outcome];
+  const blocked = outcome === "BLOCKED";
+  const proof = blocked ? [] : ["cart.png"];
+  const check = {
+    expect, observed, result: outcome.toLowerCase(), proof,
+    ...(blocked && { fix: "Seed the cart in this run", gap: "data" }),
+  };
+  return { verdict: outcome, summary: observed, checks: [check], proof };
+}
+
+// Same script and result protocol as jobs_takeover.rs, over the real remote provider.
+// Commands are matched as data. This fake never runs a shell or launches a model.
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 } = {}) {
+  const processes = new Map();
+  const boxes = new Map();
+  const latestRun = new Map();
+  const prepares = [];
+  const testers = [];
+  const repairs = [];
+  const kills = [];
+  const removed = [];
+  let nextBox = 0;
+  const url = await listen(t, (method, { pathname: path, searchParams }, body, headers) => {
+    assert.equal(headers.authorization, `Bearer ${sandboxToken}`);
+    const ok = (body = {}) => ({ body });
+    const missing = { status: 404, body: {} };
+    const exited = (stdout = "", exitCode = 0) => ok({ state: "exited", exitCode, stdout });
+    if (method === "GET" && path === "/info") return ok({ kind: "fixture", home: "/home/user", maxJobs, pollSeconds: 0 });
+    if (method === "POST" && path === "/sandboxes") {
+      const id = `box-${++nextBox}`;
+      boxes.set(id, new Map([["/home/user/gespann/project/verify.yml", Buffer.from("version: 1")]]));
+      return ok({ id });
+    }
+    const match = path.match(/^\/sandboxes\/(box-\d+)(?:\/(.*))?$/);
+    assert.ok(match, `Unknown sandbox request ${method} ${path}`);
+    const [, id, route] = match;
+    const files = boxes.get(id);
+    if (!files) return missing;
+    if (method === "GET" && !route) return ok({ state: "running" });
+    if (method === "DELETE" && !route) {
+      removed.push(id);
+      boxes.delete(id);
+      latestRun.delete(id);
+      return ok();
+    }
+    if (method === "POST" && ["running", "stop", "keep-alive", "recording"].includes(route)) return ok();
+    if (method === "DELETE" && route === "recording") return ok();
+    if (method === "PUT" && route === "file") {
+      files.set(body.path, Buffer.from(body.base64, "base64"));
+      return ok();
+    }
+    if (method === "GET" && route === "file") {
+      const value = files.get(searchParams.get("path"));
+      return value ? ok({ content: value.toString() }) : missing;
+    }
+    if (method === "GET" && route === "download") {
+      const value = files.get(searchParams.get("path"));
+      return value ? ok(value) : missing;
+    }
+    if (method === "POST" && route === "exec") {
+      const command = body.command;
+      const result = (stdout = "", exitCode = 0) => ok({ stdout, exitCode, timedOut: false });
+      if (command.includes("tar -czf /home/user/gespann/project.tgz")) {
+        files.set("/home/user/gespann/project.tgz", Buffer.from("fixture recipe archive"));
+        return result();
+      }
+      if (command.includes("gespann verify prompt")) {
+        const input = command.match(/([\w./-]+)\.input\.json/)?.[1];
+        assert.ok(input && files.has(`${input}.input.json`), "prompt input was uploaded");
+        files.set(`${input}.txt`, Buffer.from("fixture prompt"));
+        return result();
+      }
+      if (command.includes("gespann verify recipe")) return result('{"ok":true,"timeout":30,"prompt":null}');
+      if (command.includes("curl -s -o /dev/null")) return result("200");
+      if (command.includes("git cat-file -e HEAD:.gespann/verify.yml")) return result("", 3);
+      if (/^test -[fs] /.test(command)) {
+        const exists = [...command.matchAll(/test -[fs] ([^ &'"]+)/g)].every(([, file]) => files.has(file));
+        return result("", exists ? 0 : 1);
+      }
+      if (command.includes("rev-parse")) return result(b + "\n");
+      if (command.includes("diff -rq")) return result();
+      if (command.includes("2>/dev/null && {") && command.includes("wc -c")) {
+        const dir = command.match(/^cd '?([^' ]+)/)?.[1];
+        return result([...files].filter(([name]) => name.startsWith(`${dir}/`)).map(([name, data]) => `${data.length} ${name.split("/").at(-1)}`).join("\n"));
+      }
+      return result();
+    }
+    if (method === "POST" && route === "processes") {
+      const command = body.command;
+      const process = { command, id, pid: processes.size + 1, polled: false, released: true };
+      const run = command.match(/ --run '?([0-9a-f]{12})'?(?= |$)/)?.[1];
+      if (command.includes("gespann verify prepare")) {
+        assert.ok(run, "prepare selects a CLI run ID");
+        process.prepare = run;
+        latestRun.set(id, run);
+        prepares.push(process);
+      }
+      if (command.includes("gespann verify finish")) {
+        process.finish = run ?? latestRun.get(id);
+        assert.ok(process.finish, "finish selects a CLI run ID");
+      }
+      if (command.includes("codex exec") && command.includes("/work/prompt.txt")) {
+        const work = command.match(/([\w./-]+)\/prompt\.txt/)?.[1];
+        assert.ok(work && files.has(`${work}/prompt.txt`), "tester received a prompt");
+        process.work = work;
+        process.outcome = outcomes[testers.length];
+        assert.ok(process.outcome, "unexpected extra tester");
+        process.released = !hold.includes(testers.length);
+        testers.push(process);
+      }
+      if (command.includes("codex exec") && command.includes("/repair-prompt.txt")) repairs.push(process);
+      processes.set(process.pid, process);
+      return ok({ pid: process.pid });
+    }
+    if (route?.startsWith("processes/")) {
+      const pid = Number(route.split("/")[1]);
+      const process = processes.get(pid);
+      assert.equal(process?.id, id);
+      if (method === "DELETE") {
+        kills.push(pid);
+        return ok();
+      }
+      assert.equal(method, "GET");
+      process.polled = true;
+      if (process.work) {
+        if (!process.released && !kills.includes(pid)) return ok({ state: "running" });
+        if (kills.includes(pid) || process.outcome === "crash") return exited("", 1);
+        const outcome = process.outcome;
+        const result = verdict(outcome);
+        const out = `${process.work.slice(0, -"/work".length)}/out`;
+        files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
+        files.set(`${process.work}/result.json`, Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
+        if (outcome !== "BLOCKED") files.set(`${out}/cart.png`, png);
+        return exited();
+      }
+      if (process.prepare) return exited(JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare }));
+      if (process.finish) return exited(JSON.stringify({ outcome: "PASS", teardownErrors: [], run: process.finish }));
+      return exited();
+    }
+    assert.fail(`Unexpected sandbox request ${method} ${path}`);
+  });
+  return { url, prepares, testers, repairs, kills, removed, boxes };
+}
