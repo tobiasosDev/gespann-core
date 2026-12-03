@@ -192,8 +192,8 @@ export function ciStep(c: OtherChecks, ageMs: number): CiStep {
 }
 
 /** A run whose PR failed its other checks ends as SKIP, without a sandbox; a held PR stays held for a person. */
-async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: string, log: (s: string) => void): Promise<void> {
-  d.db.updateRun(run.id, { status: "done", outcome: "SKIP", error: reason, finished: new Date().toISOString() });
+async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: string, failed: string[], log: (s: string) => void): Promise<void> {
+  d.db.updateRun(run.id, { status: "done", outcome: "SKIP", error: reason, ci_failed: JSON.stringify(failed), finished: new Date().toISOString() });
   log(`skipped: ${reason}`);
   const gate = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
   await withPrLock(started, run.pr, async () => {
@@ -202,7 +202,7 @@ async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: 
     if (checkId)
       await d
         .github()
-        .updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: "skipped", title: "Skipped: other checks failed first", summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. Fix them, then push or start gespann again.` })
+        .updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: "skipped", title: "Skipped: other checks failed first", summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. gespann retries automatically when those checks pass on this pull request.` })
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     const pull = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
     if (pull && pull.state === "open" && gated(p, pull) && pull.head.sha === run.head) {
@@ -253,7 +253,7 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
     return "go";
   }
   if (step.kind === "skip") {
-    await skipForChecks(d, p, run, step.reason, log);
+    await skipForChecks(d, p, run, step.reason, checks?.failed ?? [], log);
     return "skipped";
   }
   const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1) ?? "";

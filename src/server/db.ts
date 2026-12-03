@@ -161,6 +161,8 @@ export interface Run {
   base_ref: string;
   status: "queued" | "running" | "done" | "failed" | "cancelled";
   outcome: "PASS" | "FAIL" | "BLOCKED" | "SKIP" | null;
+  /** JSON check names when CI failed before a test could start. */
+  ci_failed: string | null;
   /** JSON: the judged verdict (verdict, problems). */
   verdict: string | null;
   check_run_id: number | null;
@@ -433,6 +435,7 @@ export class Db {
     }
     this.sql.exec("create unique index if not exists api_tokens_refresh on api_tokens(refresh_hash)");
     const rcols = new Set((this.sql.prepare("pragma table_info(runs)").all() as { name: string }[]).map((c) => c.name));
+    if (!rcols.has("ci_failed")) this.sql.exec("alter table runs add column ci_failed text");
     if (!rcols.has("progress")) this.sql.exec("alter table runs add column progress text");
     if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
     if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
@@ -981,6 +984,21 @@ export class Db {
     const running = this.all<Run>("select * from runs where project_id = ? and pr = ? and status = 'running'", projectId, pr);
     for (const r of running) this.run("update runs set status = 'cancelled', finished = ?, error = ? where id = ?", now(), reason, r.id);
     return [...this.cancelQueuedRuns(projectId, pr, reason), ...running];
+  }
+
+  /** Only the latest run of a PR can restart on CI recovery. Older CI skips used a fixed error message. */
+  ciRecoveryCandidates(after: number, limit: number): Run[] {
+    return this.all<Run>(
+      `select r.* from runs r join projects p on p.id = r.project_id
+       where r.id > ? and r.status = 'done' and r.outcome = 'SKIP'
+       and (r.ci_failed is not null or (r.verdict is null and r.error glob 'the PR''s other checks failed first (*); gespann tests once they pass'))
+       and p.source is null and p.active = 1 and p.setup = 'ready' and p.recipe is not null
+       and not exists (select 1 from pulls c where c.project_id = r.project_id and c.pr = r.pr)
+       and not exists (select 1 from runs n where n.project_id = r.project_id and n.pr = r.pr and n.id > r.id)
+       order by r.id limit ?`,
+      after,
+      limit,
+    );
   }
 
   run_(id: number): Run | undefined {

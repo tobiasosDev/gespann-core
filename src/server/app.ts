@@ -18,7 +18,7 @@ import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
-import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
+import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, offTarget, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
 import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
@@ -1201,6 +1201,50 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number
   }
   d.db.enqueue(p.id, "run", runId);
   return runId;
+}
+
+const CI_RECOVERY_BATCH = 10;
+const CI_RECOVERY_INTERVAL_MS = 60_000;
+
+/** Revisit a bounded batch per tick. The cursor wraps so persistent red CI cannot starve newer skips. */
+export async function recoverCiSkippedRuns(d: AppDeps, after: number): Promise<number> {
+  const candidates = d.db.ciRecoveryCandidates(after, CI_RECOVERY_BATCH);
+  for (const run of candidates) {
+    const p = d.db.project(run.project_id);
+    if (!p) continue;
+    await withPrLock(p, run.pr, async () => {
+      const checks = await d.github().otherChecks(p.installation_id, p.repo, run.head);
+      if (checks.pending.length || checks.failed.length || !checks.passed.length) return;
+      const failed: string[] = run.ci_failed ? JSON.parse(run.ci_failed) : [];
+      if (!failed.every((name) => checks.passed.includes(name))) return;
+      const pr = await d.github().pull(p.installation_id, p.repo, run.pr);
+      if (!sameRepository(p, pr)) return;
+      if (pr.state !== "open") {
+        recordPrState(d.db, p.id, pr);
+        return;
+      }
+      const project = d.db.project(p.id);
+      if (!project?.active || project.setup !== "ready" || !project.recipe || offTarget(project, pr)) return;
+      if (pr.head.sha !== run.head || pr.base.ref !== run.base_ref || (pr.draft && !d.db.hold(p.id, pr.number)?.held)) return;
+      if (d.db.runsOfPr(p.id, run.pr, 1)[0]?.id !== run.id || forkGate(d.db, project, pr).refused) return;
+      await queueRun(d, project, pr);
+    }).catch((err: Error) => logError("CI recovery", err));
+  }
+  return candidates.length === CI_RECOVERY_BATCH ? candidates.at(-1)!.id : 0;
+}
+
+export function startCiRecovery(d: AppDeps): void {
+  let after = 0;
+  const tick = async () => {
+    try {
+      if (d.githubReady()) after = await recoverCiSkippedRuns(d, after);
+    } catch (err) {
+      logError("CI recovery", err as Error);
+    } finally {
+      setTimeout(() => void tick(), CI_RECOVERY_INTERVAL_MS).unref();
+    }
+  };
+  setTimeout(() => void tick(), CI_RECOVERY_INTERVAL_MS).unref();
 }
 
 const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled", "edited"]);
