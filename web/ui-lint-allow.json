@@ -22,7 +22,6 @@
   "src/components/PrRuns.tsx": [
     ["arbitrary","rounded-[3px]","<Link key={r.id} to={`/runs/${r.id}`} className={cn(\"size-3 shrink-0 rounded-[3px] hover:opacity-70\", SQUARE[res])} title={`${WORD[res]}, ${r.head.slice(0, 7)}, ${ago(r.started ?? r.created)}`} aria-label={`Run ${r.id}: ${WORD[res]}`}>"],
     ["arbitrary","align-[-2px]","<Clapperboard className=\"inline size-3.5 align-[-2px]\" />"],
-    ["arbitrary","[overflow-wrap:anywhere]","<span className={cn(\"block leading-snug [overflow-wrap:anywhere]\", done && \"text-muted-foreground\")}>{title}</span>"],
     ["arbitrary","rounded-[2px]","<span key={r.id} className={cn(\"size-2 rounded-[2px]\", DOT[result(r)])} />"],
     ["arbitrary","w-[380px]","<aside className=\"hidden w-[380px] shrink-0 flex-col gap-5 panel:flex\">"]
   ],

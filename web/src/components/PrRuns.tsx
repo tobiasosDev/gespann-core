@@ -301,7 +301,7 @@ export function PrRuns({ projectId, runs: newest, counts: all, closed, header, b
                 : `${more ? `Showing the newest ${n(runs.length)} of ${n(Math.max(matching, runs.length))} ${what}` : `All ${n(runs.length)} ${what}`}${search ? ` matching “${search}”` : ""}, in ${n(groups.length)} ${branches ? (groups.length === 1 ? "branch" : "branches") : groups.length === 1 ? "pull request" : "pull requests"}.`}
             </p>
             {more && !busy && (
-              <Button variant="outline" className="w-full text-foreground sm:w-auto" disabled={loading} onClick={loadOlder}>
+              <Button variant="outline" className="w-full text-foreground sm:w-auto" disabled={loading} onClick={() => void loadOlder()}>
                 {loading ? "Loading…" : "Show older runs"}
               </Button>
             )}
@@ -310,7 +310,7 @@ export function PrRuns({ projectId, runs: newest, counts: all, closed, header, b
                 tone="bad"
                 className="basis-full"
                 action={
-                  <Button variant="outline" size="sm" disabled={loading} onClick={loadOlder}>
+                  <Button variant="outline" size="sm" disabled={loading} onClick={() => void loadOlder()}>
                     Try again
                   </Button>
                 }
