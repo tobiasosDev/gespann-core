@@ -14,9 +14,11 @@ export interface UserToken {
 
 export class GithubError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly rateLimited: boolean;
+  constructor(status: number, message: string, rateLimited = false) {
     super(`GitHub ${status}: ${message}`);
     this.status = status;
+    this.rateLimited = rateLimited;
   }
 }
 
@@ -28,7 +30,11 @@ async function request<T>(token: string, method: string, path: string, body?: un
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const text = await res.text();
-  if (!res.ok) throw new GithubError(res.status, `${method} ${path}: ${text.slice(0, 300)}`);
+  if (!res.ok) {
+    const rateLimited = res.status === 403 && (res.headers.get("x-ratelimit-remaining") === "0"
+      || res.headers.has("retry-after") || /secondary rate limit/i.test(text));
+    throw new GithubError(res.status, `${method} ${path}: ${text.slice(0, 300)}`, rateLimited);
+  }
   return (text ? JSON.parse(text) : {}) as T;
 }
 

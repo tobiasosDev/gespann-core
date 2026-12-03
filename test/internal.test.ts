@@ -9,7 +9,7 @@ import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { ModuleJobEnd, ServerModule } from "../src/server/extension.ts";
-import type { Github, LinkedIssue, PullRequest } from "../src/server/github.ts";
+import { GithubError, type Github, type LinkedIssue, type PullRequest } from "../src/server/github.ts";
 import { hostSizeFor, internalToken, type OrchestratorState, unservedBy } from "../src/server/internal.ts";
 import { endJob, startJob } from "./jobs.ts";
 import { issuesText } from "../src/server/jobs.ts";
@@ -108,6 +108,30 @@ test("internal API hands the checkout credential back to GitHub for revocation",
   });
   assert.equal(response.status, 204);
   assert.deepEqual(gh.revoked, ["fixture-checkout-token"]);
+});
+
+test("checkout token failures log the cause and retry only transient failures", async (t) => {
+  const { gh, p, call } = setup();
+  const log = t.mock.method(console, "error", () => {});
+  const cases = [
+    ...[401, 403, 404, 422].map(status => [new GithubError(status, "fixture GitHub refusal"), 409] as const),
+    [new GithubError(403, "fixture rate limit", true), 502],
+    [new GithubError(429, "fixture rate limit"), 502],
+    [new DOMException("fixture timed out", "TimeoutError"), 502],
+    [new GithubError(503, "fixture GitHub outage"), 502],
+    [new TypeError("fixture network failure"), 502],
+    [new Error("GitHub did not confirm repository-scoped read access"), 409],
+  ] as const;
+  for (const [error, expected] of cases) {
+    gh.checkoutToken = async () => { throw error; };
+    const { status, body } = await call("POST", `/internal/projects/${p}/git-token`);
+    assert.equal(status, expected, error.message);
+    assert.ok(String(log.mock.calls.at(-1)?.arguments[0]).includes(error.message));
+    assert.doesNotMatch(String(body.error), /fixture/);
+    if (error instanceof GithubError && expected === 409) {
+      assert.match(String(body.error), new RegExp(`GitHub ${error.status}`));
+    }
+  }
 });
 
 test("internal API: pull, skip-closed, check, git-token and context ask GitHub", async () => {

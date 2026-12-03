@@ -5,6 +5,7 @@ import type { Judged } from "../verify/verdict.ts";
 import type { AppDeps, Env } from "./app.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { skipClosedRuns, withPrLock } from "./gate.ts";
+import { GithubError } from "./github.ts";
 import { isWait, priorityFor } from "./extension.ts";
 import { awaitChecks, ended, issuesText, pendingCheck, prContext, refusal, report } from "./jobs.ts";
 import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
@@ -250,8 +251,25 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     if (p.source) return c.json({ error: `project ${p.id} is a local repository: fetch its bundle instead` }, 409);
     try {
       return c.json({ token: await d.github().checkoutToken(p.installation_id, p.repo_id) }, 200, { "Cache-Control": "no-store" });
-    } catch {
-      return c.json({ error: "Could not get a checkout token. Check that the GitHub App can read this repository." }, 502);
+    } catch (err) {
+      // JSON parser errors can quote the response body, which may contain a credential.
+      const message = err instanceof SyntaxError ? "GitHub returned invalid JSON"
+        : err instanceof Error ? err.message : String(err);
+      console.error(JSON.stringify({ level: "error", at: "checkout token", project: p.id, message }));
+      if (err instanceof GithubError) {
+        if (err.status >= 500 || [408, 429].includes(err.status) || err.rateLimited) {
+          return c.json({ error: "GitHub is temporarily unable to issue a checkout token." }, 502);
+        }
+        const action = err.status === 401
+          ? "Ask an administrator to check the GitHub App ID, private key and server clock."
+          : "Check that the GitHub App is installed for this repository and has Contents read access.";
+        return c.json({ error: `GitHub ${err.status} refused the checkout token. ${action}` }, 409);
+      }
+      if (err instanceof TypeError || err instanceof SyntaxError
+        || (err instanceof DOMException && ["AbortError", "TimeoutError"].includes(err.name))) {
+        return c.json({ error: "GitHub is temporarily unable to issue a checkout token." }, 502);
+      }
+      return c.json({ error: "Could not get a repository-scoped checkout token. Ask an administrator to check the GitHub App configuration and server logs." }, 409);
     }
   });
 
