@@ -4,7 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createApp } from "../src/server/app.ts";
+import { createApp, drainWebhooks } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
@@ -74,12 +74,20 @@ function setup() {
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "pull_request", "x-hub-signature-256": sig } })).status, 202);
     await new Promise((ok) => setTimeout(ok, 60)); // the handler runs after the 202
   };
+  const command = (delivery: string) => {
+    const body = JSON.stringify({
+      repository: { id: 42 }, action: "created", issue: { number: 7, pull_request: {} },
+      comment: { body: "/gespann test", author_association: "MEMBER" }, sender: { login: "x", type: "User" },
+    });
+    const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
+    return server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "issue_comment", "x-github-delivery": delivery, "x-hub-signature-256": sig } });
+  };
   const start = async () => {
     const res = await server.request(`/ops/projects/${id}/runs`, { method: "POST", body: JSON.stringify({ pr: 7 }), headers: { Authorization: "Bearer adm", "content-type": "application/json" } });
     assert.equal(res.status, 200);
     return ((await res.json()) as { runId: number }).runId;
   };
-  return { config, db, gh, webhook, start, id, runs: () => db.runsOfPr(id, 7, 50) };
+  return { config, db, gh, webhook, start, command, id, runs: () => db.runsOfPr(id, 7, 50) };
 }
 
 test("a second start for the PR head that is already being tested joins that run instead of starting another", async () => {
@@ -171,4 +179,33 @@ test("a failed enqueue leaves the previous run live", async () => {
   await assert.rejects(start());
   assert.deepEqual(runs().map((r) => [r.id, r.status]), [[previous, "queued"]]);
   assert.deepEqual(db.jobs(id).map((j) => [j.run_id, j.status]), [[previous, "queued"]]);
+});
+
+test("redelivering a test command after its run finishes leaves just the original run", async () => {
+  const { db, command, runs } = setup();
+  assert.equal((await command("first-command")).status, 202);
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.equal(runs().length, 1);
+  db.updateRun(runs()[0]!.id, { status: "done" });
+  assert.equal((await command("first-command")).status, 202);
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.equal(runs().length, 1);
+  assert.equal((await command("new-command")).status, 202);
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.equal(runs().length, 2);
+});
+
+test("an acknowledged delivery survives a failed PR lookup and a server restart", async () => {
+  const { config, db, command, gh, id } = setup();
+  const pull = gh.pull.bind(gh);
+  gh.pull = async () => { throw new Error("GitHub 502"); };
+  assert.equal((await command("retry-command")).status, 202);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(db.jobs(id).length, 0);
+  db.sql.exec("update webhook_deliveries set due = '' where id = 'retry-command'");
+  gh.pull = pull;
+  const restarted = new Db(config.dbPath);
+  await drainWebhooks({ config, db: restarted, github: () => gh as unknown as Github, githubReady: () => true });
+  assert.equal(restarted.jobs(id).length, 1);
+  assert.equal(restarted.dueWebhooks().length, 0);
 });

@@ -1115,7 +1115,11 @@ export function createApp(d: AppDeps): Hono<Env> {
     const repository = payload.repository as { id?: unknown; private?: unknown } | undefined;
     if (typeof repository?.id === "number" && typeof repository.private === "boolean") db.setRepoPrivate(repository.id, repository.private);
     const handler = event === "pull_request" ? onPullRequest : event === "issue_comment" ? onIssueComment : null;
-    if (handler) void handler(d, payload).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: `webhook ${event}`, message: err.message })));
+    if (handler && event) {
+      const id = c.req.header("x-github-delivery") ?? randomBytes(16).toString("hex");
+      db.storeWebhook(id, event, body);
+      void processWebhook(d, id).catch((err: Error) => logError("webhook delivery", err));
+    }
     return c.json({ ok: true }, 202);
   });
 
@@ -1146,13 +1150,34 @@ export function createApp(d: AppDeps): Hono<Env> {
 
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
 
+async function processWebhook(d: AppDeps, id: string): Promise<void> {
+  const delivery = d.db.takeWebhook(id);
+  if (!delivery) return;
+  try {
+    // A test command may already have queued its run when the server stopped.
+    if (!delivery.run_id) {
+      const payload = JSON.parse(delivery.body) as Record<string, unknown>;
+      if (delivery.event === "pull_request") await onPullRequest(d, payload, id);
+      if (delivery.event === "issue_comment") await onIssueComment(d, payload, id);
+    }
+    d.db.finishWebhook(id, delivery.tries);
+  } catch (err) {
+    d.db.retryWebhook(id, delivery.tries, (err as Error).message);
+    logError(`webhook ${delivery.event}`, err as Error);
+  }
+}
+
+export async function drainWebhooks(d: AppDeps): Promise<void> {
+  await Promise.all(d.db.dueWebhooks().map((id) => processWebhook(d, id)));
+}
+
 const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
   for (const old of runs) {
     if (old.check_run_id) await d.github().updateCheck(p.installation_id, p.repo, old.check_run_id, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." }).catch((err: Error) => logError("cancel-check", err));
   }
 };
 
-async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number> {
+async function queueRun(d: AppDeps, p: Project, pr: PullRequest, delivery?: string): Promise<number> {
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
   if (!sameRepository(p, pr)) throw new HttpError(409, `${p.repo}#${pr.number} is not in the project's repository: it was renamed or replaced since gespann connected it`);
@@ -1163,7 +1188,7 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number
   const { run, joined, superseded } = d.db.queueRun({
     project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha,
     base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork,
-  });
+  }, delivery);
   if (!joined) {
     await cancelChecks(d, p, superseded);
     await publishRun(d, run.id);
@@ -1179,7 +1204,7 @@ interface Sender {
   type: string;
 }
 
-async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Promise<void> {
+async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, delivery: string): Promise<void> {
   const action = String(payload.action);
   const event = payload.pull_request as PullRequest;
   const repo = payload.repository as { id: number };
@@ -1252,7 +1277,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     }
     const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
     // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
-    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr);
+    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr, delivery);
     await holdPr();
   });
 }
@@ -1302,7 +1327,7 @@ async function scanFork(d: AppDeps, p: Project, pr: PullRequest): Promise<ScanNo
   }
 }
 
-async function onIssueComment(d: AppDeps, payload: Record<string, unknown>): Promise<void> {
+async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, delivery: string): Promise<void> {
   const issue = payload.issue as { number: number; pull_request?: unknown } | undefined;
   const comment = payload.comment as { body?: string; author_association?: string } | undefined;
   const sender = payload.sender as Sender | undefined;
@@ -1320,7 +1345,7 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>): Pro
     // Any open PR: the approval ends its gespann check, so a required check lets it merge.
     if (pr.state !== "open") return;
     if (command === "approve") return approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
-    await testOnRequest(d, p, pr, sender.login, testedSha(body), TEST_ANYWAY.test(body));
+    await testOnRequest(d, p, pr, sender.login, testedSha(body), TEST_ANYWAY.test(body), delivery);
   });
 }
 
@@ -1331,7 +1356,7 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>): Pro
  * commit (a late or repeated delivery), approves nothing and gets the command to copy. A commit the scan
  * calls malicious needs the command with ` anyway` appended. Call inside withPrLock.
  */
-async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: string, sha: string | null, anyway: boolean): Promise<void> {
+async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: string, sha: string | null, anyway: boolean, delivery: string): Promise<void> {
   if (p.setup !== "ready" || !p.recipe) return;
   const reply = (text: string) => d.github().comment(p.installation_id, p.repo, pr.number, `@${login} ${text}`).catch((err: Error) => logError("test-reply", err));
   if (isFork(pr)) {
@@ -1364,7 +1389,7 @@ async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: str
       d.db.setHold(p.id, pr.number, { test_head: sha, test_by: login });
     }
   }
-  await queueRun(d, p, pr).catch((err: Error) => logError("test", err));
+  await queueRun(d, p, pr, delivery);
 }
 
 /** The team's choices of building blocks, from the project's `kits` column; anything unreadable counts as none. */

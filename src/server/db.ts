@@ -247,6 +247,10 @@ create index if not exists jobs_run on jobs(run_id);
 create table if not exists run_publications (
   run_id integer primary key references runs(id) on delete cascade,
   tries integer not null default 0, due text not null default '', error text);
+create table if not exists webhook_deliveries (
+  id text primary key, event text not null, body text, run_id integer references runs(id),
+  tries integer not null default 0, due text default '', error text);
+create index if not exists webhook_due on webhook_deliveries(due) where due is not null;
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
@@ -961,14 +965,41 @@ export class Db {
     }
   }
 
+  storeWebhook(id: string, event: string, body: string): void {
+    this.run("insert into webhook_deliveries (id, event, body) values (?, ?, ?) on conflict do nothing", id, event, body);
+  }
+
+  dueWebhooks(): string[] {
+    return this.all<{ id: string }>("select id from webhook_deliveries where due <= ? order by due limit 20", now()).map((row) => row.id);
+  }
+
+  takeWebhook(id: string): { event: string; body: string; tries: number; run_id: number | null } | undefined {
+    return this.one("update webhook_deliveries set tries = tries + 1, due = ? where id = ? and due <= ? returning event, body, tries, run_id", new Date(Date.now() + 120_000).toISOString(), id, now());
+  }
+
+  finishWebhook(id: string, tries: number): void {
+    this.run("update webhook_deliveries set body = null, due = null, error = null where id = ? and tries = ?", id, tries);
+  }
+
+  retryWebhook(id: string, tries: number, error: string): void {
+    const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
+    this.run("update webhook_deliveries set due = ?, error = ? where id = ? and tries = ?", tries >= 12 ? null : new Date(Date.now() + delay).toISOString(), error.slice(0, 400), id, tries);
+  }
+
   /** The run, worker job, supersession and check intent commit together. */
-  queueRun(r: Parameters<Db["createRun"]>[0]): { run: Run; joined: boolean; superseded: Run[] } {
+  queueRun(r: Parameters<Db["createRun"]>[0], delivery?: string): { run: Run; joined: boolean; superseded: Run[] } {
     return this.write(() => {
+      const delivered = delivery ? this.one<Run>("select r.* from webhook_deliveries w join runs r on r.id = w.run_id where w.id = ?", delivery) : undefined;
+      if (delivered) return { run: delivered, joined: true, superseded: [] };
       const live = this.liveRunForHead(r.project_id, r.pr, r.head);
-      if (live?.base_ref === r.base_ref) return { run: live, joined: true, superseded: [] };
+      if (live?.base_ref === r.base_ref) {
+        if (delivery) this.run("update webhook_deliveries set run_id = ? where id = ?", live.id, delivery);
+        return { run: live, joined: true, superseded: [] };
+      }
       const superseded = this.cancelRuns(r.project_id, r.pr, "superseded by a newer push", true);
       const id = this.createRun(r);
       this.enqueue(r.project_id, "run", id);
+      if (delivery) this.run("update webhook_deliveries set run_id = ? where id = ?", id, delivery);
       if (!r.branch) {
         const hold = this.hold(r.project_id, r.pr);
         if (hold?.wait_head === r.head && hold.wait_check) {
