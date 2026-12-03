@@ -44,6 +44,7 @@ function pr(over: Partial<PullRequest> = {}): PullRequest {
 class FakeGithub {
   async collaboratorPermission() { return { user: { id: 2 }, permission: "write" }; }
   calls: string[] = [];
+  comments: string[] = [];
   current = pr();
   async changedFiles() {
     return ["docs/readme.md"]; // does not match the recipe's paths: only the label starts a run
@@ -61,6 +62,7 @@ class FakeGithub {
     this.current = { ...this.current, draft };
   }
   async comment(_i: number, _r: string, _n: number, body: string) {
+    this.comments.push(body);
     this.calls.push(`comment:${body.slice(0, 20)}`);
     return 5;
   }
@@ -166,8 +168,7 @@ test("merge gate: a person releases a held PR by comment, by Ready for review, o
 
   // Comments from people without access, other text, and bots do nothing.
   const say = (body: string, author_association: string, sender = person) => send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body, author_association, user: sender }, sender });
-  await say("/gespann approve", "NONE");
-  await say(`/gespann approve ${"9".repeat(40)}`, "OWNER");
+  await say("/gespann approve", "NONE", { id: 4, login: "visitor", type: "User" });
   await say("looks good", "OWNER");
   await say("/gespann approve", "OWNER", bot);
   assert.deepEqual(gh.calls, ["draft", "check"]);
@@ -203,6 +204,32 @@ test("merge gate: a person releases a held PR by comment, by Ready for review, o
   assert.equal(db.hold(project().id, 7)?.approved_head, gh.current.head.sha);
   assert.deepEqual(gh.calls.slice(calls), ["check"]);
   assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
+});
+
+test("merge gate: missing, malformed, and stale approval SHAs get the exact command and leave the PR held", async () => {
+  const { db, gh, send, project } = setup();
+  gh.current = pr({ labels: [{ name: "gespann" }] });
+  await send("pull_request", { action: "opened", pull_request: gh.current, sender: person });
+  const command = `/gespann approve ${gh.current.head.sha}`;
+  const say = (body: string) => send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body, user: person }, sender: person });
+  for (const [body, reason] of [
+    ["/gespann approve", /full commit SHA/],
+    [`${command}\nThanks!`, /on its own/],
+    [`/gespann approve ${"9".repeat(40)}`, /PR's head is now/],
+  ] as const) {
+    const before = gh.comments.length;
+    await say(body);
+    assert.equal(gh.comments.length, before + 1, body);
+    const reply = gh.comments.at(-1) ?? "";
+    assert.match(reply, reason);
+    assert.ok(reply.includes(`\`\`\`\n${command}\n\`\`\``), reply);
+    assert.equal(db.hold(project().id, 7)?.held, 1);
+    assert.equal(db.hold(project().id, 7)?.approved_head, null);
+    assert.deepEqual(gh.checks, []);
+  }
+  await say(command);
+  assert.equal(db.hold(project().id, 7)?.approved_head, gh.current.head.sha);
+  assert.equal(db.hold(project().id, 7)?.held, 0);
 });
 
 test("merge gate: a run that starts after the approval keeps the head's check neutral", async () => {

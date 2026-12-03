@@ -221,6 +221,21 @@ test("a /gespann test that names no commit, or an older one (a late or repeated 
   // A SHA that is too short is no SHA.
   await say(`/gespann test ${NEWER.slice(0, 12)}`, "MEMBER");
   assert.deepEqual(runs(), []);
+  assert.match(gh.comments.at(-1) ?? "", /full commit SHA/);
+});
+
+test("a test command with trailing text gets the exact command; only the corrected comment starts a run", async () => {
+  const { gh, pushed, say, runs, hold } = setup();
+  await pushed();
+  const command = `/gespann test ${HEAD}`;
+  await say(`${command}\nThanks!`, "MEMBER");
+  assert.deepEqual(runs(), []);
+  assert.equal(hold()?.test_head ?? null, null);
+  const reply = gh.comments.at(-1) ?? "";
+  assert.match(reply, /on its own/);
+  assert.ok(reply.includes(`\`\`\`\n${command}\n\`\`\``), reply);
+  await say(command, "MEMBER");
+  assert.deepEqual(runs().map((r) => r.head), [HEAD]);
 });
 
 test("a comment or event whose PR, fetched by the stored name, is in another repository starts and approves nothing", async () => {
@@ -276,6 +291,15 @@ test("/gespann test on a branch of the repository starts or joins a run of its c
     runs().map((r) => [r.head, r.status, r.fork]),
     [[HEAD, "queued", 0]],
   );
+});
+
+test("a stale test SHA on a branch of the repository gets the exact command without starting a run", async () => {
+  const { gh, say, runs } = setup();
+  gh.current = forkPr("NONE", NEWER, { head: { sha: NEWER, ref: "f", repo: { full_name: "o/r" } } });
+  await say(`/gespann test ${HEAD}`, "COLLABORATOR");
+  assert.deepEqual(runs(), []);
+  assert.match(gh.comments.at(-1) ?? "", /PR's head is now/);
+  assert.ok(gh.comments.at(-1)?.includes(`/gespann test ${NEWER}`));
 });
 
 test("MCP rerun refuses an unapproved fork head and says a maintainer must comment /gespann test", async () => {

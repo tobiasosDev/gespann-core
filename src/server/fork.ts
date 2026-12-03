@@ -15,19 +15,13 @@ import { renderScan, type Scan } from "./scan.ts";
  * name the commit, `/gespann test <full SHA>`, and approves only that commit while it is the PR's head:
  * a comment GitHub delivers late or again never approves a newer push.
  */
-export const TEST = /^\s*\/gespann\s+test(?:[ \t]+([0-9a-f]{40}))?(?:[ \t]+anyway)?\s*$/i;
-
-/** The commit a `/gespann test` comment names, lower-case; null without one. */
-export const testedSha = (body: string): string | null => TEST.exec(body)?.[1]?.toLowerCase() ?? null;
+export const TEST = /^\s*\/gespann\s+test(?:[ \t]+([0-9a-f]{40}))?(?:[ \t]+(anyway))?\s*$/i;
 
 /** The exact comment that approves this head. */
 export const testCommand = (pr: Pick<PullRequest, "head">) => `/gespann test ${pr.head.sha}`;
 
 /** The fetched PR belongs to the project's repository (by id: a repository renamed or replaced under the stored name is not it). */
 export const sameRepository = (p: Pick<Project, "repo_id">, pr: Pick<PullRequest, "base">) => pr.base.repo.id === p.repo_id;
-
-/** `/gespann test <full SHA> anyway`: also approves a fork commit the scan called malicious (scan.ts), after a maintainer read it. */
-export const TEST_ANYWAY = /^\s*\/gespann\s+test\s+[0-9a-f]{40}\s+anyway\s*$/i;
 
 /** The PR's branch lives in another repository (or one deleted since). */
 export const isFork = (pr: Pick<PullRequest, "head" | "base">) => pr.head.repo?.full_name !== pr.base.repo.full_name;

@@ -37,7 +37,7 @@ Every PR gets two checks:
 You do not need write access. Fork the repository, push a branch to your fork and open a PR against `main`. Fork pull requests have these additional checks:
 
 1. **CI waits for a maintainer.** `ci/core` runs on GitHub Actions for fork PRs. GitHub holds the workflow run until a maintainer starts it.
-2. **The acceptance test waits for a maintainer.** `gespann/verify` stays pending with "Waiting for a maintainer: comment /gespann test <commit>". A maintainer reads your change and comments `/gespann test <full commit SHA>`. gespann tests exactly that commit. After a new push it waits again. Fork runs never get the project's keys for outside services, so they test against fakes on [eligible sandbox providers](docs/self-host.md#pull-requests-from-forks).
+2. **The acceptance test waits for a maintainer.** A maintainer reviews the head and copies the exact `/gespann test <full commit SHA>` command shown on `gespann/verify`. Each new push needs approval. Fork runs use fakes for outside services. See [fork approval and provider rules](docs/self-host.md#pull-requests-from-forks).
 3. **You sign the CLA once.** A bot asks you to read the [Contributor License Agreement](CLA.md). To sign it, post exactly this sentence as a comment of its own on the PR, with nothing else in the comment:
 
    ```text
@@ -45,6 +45,8 @@ You do not need write access. Fork the repository, push a branch to your fork an
    ```
 
    The CLA lets TecMinds GmbH distribute your contribution under the project's licenses and in the hosted service at gespann.app. You keep the copyright to your work.
+
+On a branch in the same repository, a maintainer can use `/gespann test` without a SHA to test the current head. A merge override always needs `/gespann approve <full commit SHA>`. Post the command as its own comment. If an authorized command is malformed or stale, gespann replies with the command for the current head.
 
 When the checks are green, a maintainer reads the change and merges it or asks for changes.
 
