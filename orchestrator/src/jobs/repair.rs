@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -12,6 +12,7 @@ use super::setup::{check_copy, tear_down};
 use super::{cut, tail, Cx};
 use crate::codex::with_agent_for;
 use crate::db::{opt_text, text, Project, Run};
+use crate::sandbox::scripts::q;
 use crate::sandbox::CommandResult;
 
 async fn checkout(cx: &Cx<'_>, b: &Sbx, sha: &str) -> Result<CommandResult> {
@@ -52,11 +53,23 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
     let backup = format!("{}/project.before-repair", b.gespann);
     let backup = &backup;
     // Kept: after a takeover HEAD may be the base branch the fixed recipe was checked on.
-    let merged: String = cx.jr.step("repair.merged", || async move { Ok(sb.exec(&b.id, &format!("cd {} && git rev-parse HEAD", b.repo), 30).await?.stdout.trim().to_string()) }).await?;
-    if merged.len() != 40 || !merged.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
-        cx.log("✗ could not read the merged checkout; the result of the first test stands");
-        return Ok(None);
-    }
+    let merged: String = match cx
+        .jr
+        .step("repair.merged", || async move {
+            let r = sb.exec(&b.id, &format!("cd {} && git rev-parse HEAD", q(&b.repo)), 30).await?;
+            if r.timed_out || r.exit_code != Some(0) {
+                bail!("git could not read HEAD");
+            }
+            Ok(r.stdout.trim().to_string())
+        })
+        .await
+    {
+        Ok(sha) if sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) => sha,
+        _ => {
+            cx.log("✗ could not read the merged checkout. The result of the first test stands.");
+            return Ok(None);
+        }
+    };
     let mut saved = false;
     let fixed = fix(cx, p, run, b, gaps, backup, &mut saved).await;
     let ok = match fixed {
@@ -76,15 +89,38 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
             None
         }
     };
-    // The tester runs on the PR exactly as merged.
-    let merged = &merged;
-    let _ = cx
+    if ok.is_none() {
+        return Ok(None);
+    }
+    // Takeovers replay the recorded decision without altering a running retest's checkout.
+    let restored: std::result::Result<(), String> = cx
         .jr
-        .step("repair.checkout", || async move {
-            let _ = checkout(cx, b, merged).await;
-            Ok(())
+        .step("repair.checkout.verified", || async {
+            let result = async {
+                if cx.jr.step_done("a2.reset")? {
+                    bail!("the retest already started without a verified checkout");
+                }
+                let cmd = format!("cd {} && git checkout --quiet --force --detach {merged} && git clean -fdq && git rev-parse HEAD", q(&b.repo));
+                let r = sb.exec(&b.id, &cmd, 120).await.context("could not run git in the sandbox")?;
+                if r.timed_out {
+                    bail!("git timed out");
+                }
+                if r.exit_code != Some(0) {
+                    bail!("git failed (exit {}): {}", js_code(r.exit_code), tail(&format!("{} {}", r.stdout, r.stderr), 300));
+                }
+                if r.stdout.trim() != merged {
+                    bail!("HEAD did not match the tested merge");
+                }
+                Ok(())
+            }
+            .await;
+            Ok(result.map_err(|e: anyhow::Error| format!("{e:#}")))
         })
-        .await;
+        .await?;
+    if let Err(reason) = restored {
+        cx.log(&format!("✗ could not restore the merged checkout for the retest: {reason}. The result of the first test stands."));
+        return Ok(None);
+    }
     Ok(ok)
 }
 
