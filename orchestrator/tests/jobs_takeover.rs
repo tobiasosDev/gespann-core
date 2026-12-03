@@ -60,6 +60,7 @@ struct State {
     fail_stop: bool,
     /// The test puts a failed check down to the base branch; on the base it fails the same way (true) or passes (false).
     claim: Option<bool>,
+    lose_base_citation: bool,
     /// The second test's tester runs until this is unset.
     hold_second: bool,
     broken_second_json: bool,
@@ -164,6 +165,9 @@ impl Sandboxes for FakeSandboxes {
             s.execs.push(command.into());
             s.exec_ids.push(id.into());
         });
+        if command.contains("base-total.png") && self.state(|s| s.lose_base_citation) {
+            return Ok(CommandResult { exit_code: Some(1), ..ok("copy failed") });
+        }
         if command.contains("timings.jsonl") && self.state(|s| s.stall_timing) { std::future::pending::<()>().await; }
         if command.contains("2>&1 && git clean -fdq 2>&1") && self.state(|s| s.fail_base_checkout) {
             if let Some(db) = self.state(|s| if s.cancel_base { s.db.clone() } else { None }) {
@@ -1295,4 +1299,14 @@ async fn a_failed_base_checkout_and_a_superseded_comparison_have_distinct_outcom
             until(phase,2,|| w.ctx.db.with(|c| c.query_row("select count(*) from run_spans where phase=? and outcome=? and ended is not null", [phase,outcome], |r| r.get::<_,i64>(0))).unwrap()==1).await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_publication_failure_preserves_the_completed_base_comparison() {
+    let w = world("run", None).await;
+    w.sb.state(|s| { s.tester_done = true; s.claim = Some(false); s.lose_base_citation = true; });
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("FAIL"));
+    assert!(judged["proofWarnings"][0].as_str().unwrap().contains("base-total.png"));
 }

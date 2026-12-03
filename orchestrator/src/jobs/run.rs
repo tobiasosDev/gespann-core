@@ -580,7 +580,9 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
         Ok(missing)
     }).await?;
     if !missing.is_empty() {
-        compared["proofWarnings"] = json!([format!("These base screenshots could not be published: {}. Rerun verification to collect them.", missing.join(", "))]);
+        let warning = format!("These base screenshots could not be published: {}. Rerun verification to collect them.", missing.join(", "));
+        compared["verdict"]["summary"] = format!("{} {warning}", compared["verdict"]["summary"].as_str().unwrap_or("")).into();
+        compared["proofWarnings"] = json!([warning]);
     }
     cx.jr.step("base.publish", || keep_first(cx, b, &from, &to, BASE, &[], &compared)).await?;
     let judged = compared;
