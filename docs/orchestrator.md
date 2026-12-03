@@ -134,4 +134,4 @@ It reads `DATA_DIR`, `SESSION_SECRET` and `BASE_URL` like `gespann serve`, the s
 
 The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions. For fresh legacy runs, GitHub check recovery gives the previous server two minutes to finish its request. Recovery finds checks by the run URL, then publishes any verdict or cancellation already saved.
 
-GitHub webhook deliveries are stored before acknowledgement. The web service retries failed deliveries after a restart and a redelivered test command keeps its original run.
+Webhook deliveries for connected projects are stored before acknowledgement. Ordinary PR comments are ignored. Failed deliveries are retried after a restart. The server discards payloads when a delivery succeeds or runs out of retries, and keeps IDs for up to seven days to recognize redeliveries.

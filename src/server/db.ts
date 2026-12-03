@@ -254,7 +254,7 @@ create table if not exists run_publications (
   tries integer not null default 0, due text not null default '', error text);
 create table if not exists webhook_deliveries (
   id text primary key, event text not null, body text, run_id integer references runs(id),
-  tries integer not null default 0, due text default '', error text);
+  tries integer not null default 0, due text default '', error text, created text not null default '');
 create index if not exists webhook_due on webhook_deliveries(due) where due is not null;
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
@@ -378,6 +378,20 @@ export class Db {
     this.sql = new DatabaseSync(path);
     this.sql.exec("pragma journal_mode = wal; pragma foreign_keys = on; pragma busy_timeout = 5000;");
     this.sql.exec(SCHEMA);
+    this.write(() => {
+      const columns = this.all<{ name: string }>("pragma table_info(webhook_deliveries)");
+      if (!columns.some((column) => column.name === "created")) {
+        this.sql.exec("alter table webhook_deliveries add column created text not null default ''");
+        // Give existing delivery IDs a full dedupe window after upgrading.
+        this.run("update webhook_deliveries set created = ?, body = case when due is null then null else body end", now());
+      }
+      this.sql.exec(`create trigger if not exists stamp_webhook_created after insert on webhook_deliveries
+        when new.created = ''
+        begin
+          update webhook_deliveries set created = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') where id = new.id;
+        end;
+        create index if not exists webhook_retention on webhook_deliveries(created) where due is null`);
+    });
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
@@ -988,9 +1002,18 @@ export class Db {
     this.run("update webhook_deliveries set body = null, due = null, error = null where id = ? and tries = ?", id, tries);
   }
 
-  retryWebhook(id: string, tries: number, error: string): void {
+  retryWebhook(id: string, tries: number, error: string): boolean {
     const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
-    this.run("update webhook_deliveries set due = ?, error = ? where id = ? and tries = ?", tries >= 12 ? null : new Date(Date.now() + delay).toISOString(), error.slice(0, 400), id, tries);
+    const retry = tries < 12;
+    const row = this.one(`update webhook_deliveries set due = ?, error = ?, body = case when ? then body else null end
+      where id = ? and tries = ? and due is not null returning id`,
+    retry ? new Date(Date.now() + delay).toISOString() : null, error.slice(0, 400), Number(retry), id, tries);
+    return !retry && !!row;
+  }
+
+  pruneWebhooks(): void {
+    const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString();
+    this.run("delete from webhook_deliveries where due is null and created < ?", cutoff);
   }
 
   /** The run, worker job, supersession and check intent commit together. */

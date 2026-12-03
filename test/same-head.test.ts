@@ -82,10 +82,10 @@ function setup() {
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "pull_request", "x-hub-signature-256": sig } })).status, 202);
     await new Promise((ok) => setTimeout(ok, 60)); // the handler runs after the 202
   };
-  const command = (delivery: string) => {
+  const command = (delivery: string, commentBody = "/gespann test") => {
     const body = JSON.stringify({
       repository: { id: 42 }, action: "created", issue: { number: 7, pull_request: {} },
-      comment: { body: "/gespann test", author_association: "MEMBER" }, sender: { login: "x", type: "User" },
+      comment: { body: commentBody, author_association: "MEMBER" }, sender: { login: "x", type: "User" },
     });
     const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
     return server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "issue_comment", "x-github-delivery": delivery, "x-hub-signature-256": sig } });
@@ -267,4 +267,46 @@ test("a superseded run retains a cancellation intent and cannot create an obsole
   db.queueRun({ ...input, base_ref: "release" });
   await publishRun(deps, obsolete.id);
   assert.equal(gh.checks, 1);
+});
+
+test("a signed PR comment without a command is acknowledged without retaining a delivery", async () => {
+  const { db, command } = setup();
+  assert.equal((await command("ordinary-comment", "Thanks for the review")).status, 202);
+  assert.equal(db.sql.prepare("select id from webhook_deliveries where id = 'ordinary-comment'").get(), undefined);
+});
+
+test("replay discards old terminal deliveries, keeps recent dedupe IDs and drops exhausted payloads", async () => {
+  const { config, db, gh } = setup();
+  for (const id of ["old-finished", "old-dead", "old-pending", "recent-finished", "exhausted"]) {
+    db.storeWebhook(id, "pull_request", "{}");
+  }
+  db.finishWebhook("old-finished", 0);
+  db.finishWebhook("recent-finished", 0);
+  db.retryWebhook("old-dead", 0, "legacy error");
+  db.sql.exec("update webhook_deliveries set due = null where id = 'old-dead'");
+  assert.ok(db.sql.prepare("select created from webhook_deliveries where id = 'exhausted'").get()?.created);
+  db.sql.exec(`update webhook_deliveries set created = '2026-01-01T00:00:00.000Z' where id like 'old-%';
+    update webhook_deliveries set due = '9999' where id = 'old-pending';
+    update webhook_deliveries set tries = 12, due = '9999' where id = 'exhausted'`);
+  assert.equal(db.retryWebhook("exhausted", 12, "retry limit"), true);
+  assert.equal(db.retryWebhook("exhausted", 12, "late duplicate failure"), false);
+  const row = db.sql.prepare("select body, due from webhook_deliveries where id = 'exhausted'").get();
+  assert.equal(row?.body, null);
+  assert.equal(row?.due, null);
+  await drainWebhooks({ config, db, github: () => gh as unknown as Github, githubReady: () => true });
+  assert.deepEqual(db.sql.prepare("select id from webhook_deliveries order by id").all().map((r) => r.id), ["exhausted", "old-pending", "recent-finished"]);
+});
+
+test("upgrading retains legacy delivery IDs and stamps subsequent legacy inserts", () => {
+  const { config, db } = setup();
+  db.sql.exec(`drop table webhook_deliveries;
+    create table webhook_deliveries (
+      id text primary key, event text not null, body text, run_id integer references runs(id),
+      tries integer not null default 0, due text default '', error text);
+    insert into webhook_deliveries (id, event, body, due) values ('dead', 'issue_comment', '{}', null)`);
+  const upgraded = new Db(config.dbPath);
+  db.sql.exec("insert into webhook_deliveries (id, event, body) values ('old-writer', 'pull_request', '{}')");
+  const rows = upgraded.sql.prepare("select id, body, created from webhook_deliveries order by id").all();
+  assert.deepEqual(rows.map((row) => [row.id, row.body]), [["dead", null], ["old-writer", "{}"]]);
+  assert.ok(rows.every((row) => Date.parse(String(row.created)) > Date.now() - 60_000));
 });
