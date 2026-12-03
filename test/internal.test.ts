@@ -9,7 +9,7 @@ import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { ModuleJobEnd, ServerModule } from "../src/server/extension.ts";
-import type { Github, LinkedIssue, PullRequest } from "../src/server/github.ts";
+import { GithubError, type Github, type LinkedIssue, type PullRequest } from "../src/server/github.ts";
 import { hostSizeFor, internalToken, type OrchestratorState, unservedBy } from "../src/server/internal.ts";
 import { endJob, startJob } from "./jobs.ts";
 import { issuesText } from "../src/server/jobs.ts";
@@ -43,7 +43,8 @@ class FakeGithub {
   issues: LinkedIssue[] | Error = [{ ref: "#2", title: "Checkout", body: "Users pay.", url: "https://github.com/acme/shop/issues/2" }];
   checks: { id: number; status: string; conclusion?: string; title?: string; summary?: string }[] = [];
   comments: string[] = [];
-  tokens: [number, boolean][] = [];
+  tokens: [number, number][] = [];
+  revoked: string[] = [];
   other = { pending: [] as string[], failed: [] as string[], passed: ["ci"], statuses: true };
   async otherChecks() {
     return this.other;
@@ -65,9 +66,12 @@ class FakeGithub {
   }
   async updateComment() {}
   async setDraft() {}
-  async installationToken(installationId: number, readOnly = false) {
-    this.tokens.push([installationId, readOnly]);
+  async checkoutToken(installationId: number, repoId: number) {
+    this.tokens.push([installationId, repoId]);
     return "ghs_token";
+  }
+  async revokeCheckoutToken(token: string) {
+    this.revoked.push(token);
   }
 }
 
@@ -92,7 +96,42 @@ test("internal API: 401 without the token or with a wrong one", async () => {
   assert.equal((await server.request(`/internal/runs/${run}/pull`, { headers: { Authorization: `Bearer ${internalToken("other")}` } })).status, 401);
   assert.equal((await server.request(`/internal/jobs/1/admit`, { method: "POST", headers: { Authorization: internalToken(SECRET) } })).status, 401, "the Bearer prefix is part of it");
   assert.equal((await server.request(`/internal/runs/${run}/pull`, { headers: AUTH })).status, 200);
+  assert.equal((await server.request("/internal/git-token/revoke", { method: "POST" })).status, 401);
   assert.equal(internalToken("s"), createHash("sha256").update("gespann-internal:s").digest("hex"));
+});
+
+test("internal API hands the checkout credential back to GitHub for revocation", async () => {
+  const { gh, server } = setup();
+  const response = await server.request("/internal/git-token/revoke", {
+    method: "POST", headers: { ...AUTH, "Content-Type": "application/json" },
+    body: JSON.stringify({ token: "fixture-checkout-token" }),
+  });
+  assert.equal(response.status, 204);
+  assert.deepEqual(gh.revoked, ["fixture-checkout-token"]);
+});
+
+test("checkout token failures log the cause and retry only transient failures", async (t) => {
+  const { gh, p, call } = setup();
+  const log = t.mock.method(console, "error", () => {});
+  const cases = [
+    ...[401, 403, 404, 422].map(status => [new GithubError(status, "fixture GitHub refusal"), 409] as const),
+    [new GithubError(403, "fixture rate limit", undefined, true), 502],
+    [new GithubError(429, "fixture rate limit"), 502],
+    [new DOMException("fixture timed out", "TimeoutError"), 502],
+    [new GithubError(503, "fixture GitHub outage"), 502],
+    [new TypeError("fixture network failure"), 502],
+    [new Error("GitHub did not confirm repository-scoped read access"), 409],
+  ] as const;
+  for (const [error, expected] of cases) {
+    gh.checkoutToken = async () => { throw error; };
+    const { status, body } = await call("POST", `/internal/projects/${p}/git-token`);
+    assert.equal(status, expected, error.message);
+    assert.ok(String(log.mock.calls.at(-1)?.arguments[0]).includes(error.message));
+    assert.doesNotMatch(String(body.error), /fixture/);
+    if (error instanceof GithubError && expected === 409) {
+      assert.match(String(body.error), new RegExp(`GitHub ${error.status}`));
+    }
+  }
 });
 
 test("internal API: pull, skip-closed, check, git-token and context ask GitHub", async () => {
@@ -117,7 +156,7 @@ test("internal API: pull, skip-closed, check, git-token and context ask GitHub",
   db.setHold(p, 4, { approved_by: null, approved_head: null });
 
   assert.deepEqual((await call("POST", `/internal/projects/${p}/git-token`)).body, { token: "ghs_token" });
-  assert.deepEqual(gh.tokens, [[9, true]], "read-only");
+  assert.deepEqual(gh.tokens, [[9, 1]], "only this project's repository");
 
   const ctx = (await call("GET", `/internal/runs/${run}/context`)).body;
   assert.deepEqual(ctx, { prText: "# Add checkout\n\nFixes #2\n", issues: gh.issues, issuesMd: issuesText(gh.issues as LinkedIssue[]), references: [], unread: null });

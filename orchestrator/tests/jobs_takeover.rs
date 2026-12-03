@@ -76,6 +76,7 @@ struct State {
 #[derive(Default)]
 struct FakeSandboxes {
     s: Mutex<State>,
+    seen: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeSandboxes {
@@ -131,6 +132,11 @@ impl Sandboxes for FakeSandboxes {
         Ok(())
     }
     async fn exec(&self, id: &str, command: &str, _timeout: u64) -> Result<CommandResult> {
+        if command.contains("fetch --quiet origin") {
+            self.seen.lock().unwrap().push("fetch".into());
+        } else if command.contains("merge --quiet") {
+            self.seen.lock().unwrap().push("merge".into());
+        }
         self.state(|s| {
             s.execs.push(command.into());
             s.exec_ids.push(id.into());
@@ -186,6 +192,9 @@ impl Sandboxes for FakeSandboxes {
         })
     }
     async fn start(&self, _id: &str, command: &str) -> Result<u64> {
+        if command.contains("verify prepare") {
+            self.seen.lock().unwrap().push("prepare".into());
+        }
         Ok(self.state(|s| {
             if command.contains("repair-prompt.txt") {
                 if let Some(db) = &s.db {
@@ -354,6 +363,14 @@ async fn ui_stub(refuse: Option<&'static str>, bundle: String) -> (String, Arc<M
                 }
                 let path = head.split(' ').nth(1).unwrap_or("").to_string();
                 log.lock().unwrap().push(path.clone());
+                if path == "/internal/git-token/revoke" {
+                    let request: serde_json::Value = serde_json::from_slice(&buf[head_end..head_end + length]).unwrap();
+                    assert_eq!(request["token"], "ghs_test");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    log.lock().unwrap().push("revoked".into());
+                    let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
                 let body = if path.ends_with("/admit") {
                     serde_json::json!({ "refused": refuse }).to_string()
                 } else if path.ends_with("/pull") {
@@ -411,7 +428,7 @@ async fn world(kind: &str, refuse: Option<&'static str>) -> World {
         Ok(())
     })
     .unwrap();
-    let sb = Arc::new(FakeSandboxes::default());
+    let sb = Arc::new(FakeSandboxes { seen: seen.clone(), ..Default::default() });
     let cfg = Config { base_url: "https://gespann.test".into(), ui_url: url.clone(), data_dir: data.path().to_string_lossy().into(), session_secret: SECRET.into(), gespann_ref: "main".into(), ..Default::default() };
     let pool = gespann_orchestrator::sandbox::pool::Pool::single(sb.clone(), gespann_orchestrator::worker::Parallel { jobs: 1, why: "test".into() });
     let ctx = Arc::new(Ctx { db, pool, ui: Ui::new(&url, SECRET).with_patience(Duration::from_secs(5)), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
@@ -503,6 +520,11 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     assert_eq!(w.sb.started("npm prefix -g"), 1, "gespann was installed once");
     assert_eq!(w.sb.executed(&format!("rm -rf {dir} && mkdir")), 1, "the attempt's dir was made once");
     assert_eq!(w.sb.executed("merge --quiet"), 1, "the PR was merged into the checkout once");
+    let events = w.seen.lock().unwrap();
+    let checkout: Vec<_> = events.iter().map(String::as_str)
+        .filter(|event| matches!(*event, "fetch" | "revoked" | "merge" | "prepare")).collect();
+    assert_eq!(checkout, ["fetch", "revoked", "merge", "prepare"]);
+    drop(events);
     // No screen sizes: a size an earlier run left in the reused sandbox goes, so its screen is its own again.
     assert_eq!(w.sb.executed(&format!("rm -f '{SB}/.gespann-screen'")), 1, "the screen size was reset once");
     assert_eq!(w.sb.executed("gespann verify prompt tester"), 1, "the prompt was written once");

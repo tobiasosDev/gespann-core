@@ -645,7 +645,8 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
 /// head of a PR from a fork as well as of a branch of the repository; the merge then takes the run's exact commit.
 fn fetch_command(repo: &str, run: &Run, tracking: &str) -> String {
     format!(
-        "-C {repo} fetch --quiet origin {} {}",
+        "-C {} fetch --quiet origin {} {}",
+        q(repo),
         q(&format!("+refs/heads/{}:{tracking}", run.base_ref)),
         q(&format!("+refs/pull/{}/head:refs/remotes/origin/pr/{}", run.pr, run.pr))
     )
@@ -756,7 +757,7 @@ async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<
             // The PR ref moved on since the run was queued (a newer push supersedes this run anyway): the run's own commit by its id.
             let has_head = sb.exec(&b.id, &format!("cd {} && git cat-file -e {}", b.repo, q(&format!("{}^{{commit}}", run.head))), 30).await?;
             if has_head.exit_code != Some(0) {
-                git(cx, b, p, &format!("-C {} fetch --quiet origin {}", b.repo, q(&run.head)), 600).await?;
+                git(cx, b, p, &format!("-C {} fetch --quiet origin {}", q(&b.repo), q(&run.head)), 600).await?;
             }
         }
         let read = sb.exec(&b.id, &format!("cd {} && git rev-parse --verify --quiet {}", b.repo, q(&format!("{tracking}^{{commit}}"))), 30).await?;
@@ -1794,7 +1795,7 @@ mod tests {
     #[test]
     fn the_head_is_fetched_from_the_pr_ref_so_fork_commits_arrive_too() {
         let run = Run { pr: 12, base_ref: "main".into(), head: "a".repeat(40), ..Default::default() };
-        assert_eq!(fetch_command("/r", &run, "refs/remotes/origin/main"), "-C /r fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main' '+refs/pull/12/head:refs/remotes/origin/pr/12'");
+        assert_eq!(fetch_command("/r", &run, "refs/remotes/origin/main"), "-C '/r' fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main' '+refs/pull/12/head:refs/remotes/origin/pr/12'");
     }
 
     #[test]

@@ -23,10 +23,12 @@ export interface UserToken {
 export class GithubError extends Error {
   readonly status: number;
   readonly headers?: Headers;
-  constructor(status: number, message: string, headers?: Headers) {
+  readonly rateLimited: boolean;
+  constructor(status: number, message: string, headers?: Headers, rateLimited = false) {
     super(`GitHub ${status}: ${message}`);
     this.status = status;
     this.headers = headers;
+    this.rateLimited = rateLimited;
   }
 }
 
@@ -38,7 +40,11 @@ async function request<T>(token: string, method: string, path: string, body?: un
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const text = await res.text();
-  if (!res.ok) throw new GithubError(res.status, `${method} ${path}: ${text.slice(0, 300)}`, res.headers);
+  if (!res.ok) {
+    const rateLimited = res.status === 403 && (res.headers.get("x-ratelimit-remaining") === "0"
+      || res.headers.has("retry-after") || /secondary rate limit/i.test(text));
+    throw new GithubError(res.status, `${method} ${path}: ${text.slice(0, 300)}`, res.headers, rateLimited);
+  }
   onResponse?.(res.headers);
   return (text ? JSON.parse(text) : {}) as T;
 }
@@ -197,7 +203,7 @@ export function closingRefs(text: string, repo: string): { repo: string; number:
 export class Github {
   private readonly app: GithubApp;
   private readonly fetchImpl: typeof fetch;
-  private readonly tokens = new Map<string, { token: string; expires: number }>();
+  private readonly tokens = new Map<number, { token: string; expires: number }>();
 
   private readonly ciReads = new Map<string, Promise<OtherChecks>>();
   private readonly ciCache = new Map<string, { checks: OtherChecks; expires: number }>();
@@ -215,18 +221,32 @@ export class Github {
     return `https://github.com/apps/${this.app.slug}/installations/new`;
   }
 
-  /**
-   * An installation token, cached until shortly before it expires. `readOnly` narrows it to reading
-   * code: that is the one handed into sandboxes, where pull request code runs.
-   */
-  async installationToken(installationId: number, readOnly = false, signal?: AbortSignal): Promise<string> {
-    const key = `${installationId}:${readOnly ? "read" : "full"}`;
-    const cached = this.tokens.get(key);
+  /** A server-side installation token, cached until shortly before it expires. */
+  async installationToken(installationId: number, signal?: AbortSignal): Promise<string> {
+    const cached = this.tokens.get(installationId);
     if (cached && cached.expires > Date.now() + 5 * 60_000) return cached.token;
-    const body = readOnly ? { permissions: { contents: "read", metadata: "read" } } : {};
-    const r = await request<{ token: string; expires_at: string }>(appJwt(this.app.appId, this.app.privateKey), "POST", `/app/installations/${installationId}/access_tokens`, body, this.fetchImpl, signal);
-    this.tokens.set(key, { token: r.token, expires: Date.parse(r.expires_at) });
+    const r = await request<{ token: string; expires_at: string }>(appJwt(this.app.appId, this.app.privateKey), "POST", `/app/installations/${installationId}/access_tokens`, {}, this.fetchImpl, signal);
+    this.tokens.set(installationId, { token: r.token, expires: Date.parse(r.expires_at) });
     return r.token;
+  }
+
+  /** Fresh Contents-read credential for just the repository being checked out. */
+  async checkoutToken(installationId: number, repoId: number): Promise<string> {
+    if (!Number.isSafeInteger(repoId) || repoId <= 0) throw new Error("Git checkout requires a GitHub repository ID");
+    const r = await request<{ token?: string; repositories?: { id: number }[]; permissions?: Record<string, string> }>(
+      appJwt(this.app.appId, this.app.privateKey), "POST", `/app/installations/${installationId}/access_tokens`,
+      { repository_ids: [repoId], permissions: { contents: "read" } }, this.fetchImpl, AbortSignal.timeout(15_000),
+    );
+    if (!r.token || r.repositories?.length !== 1 || r.repositories[0]?.id !== repoId || r.permissions?.contents !== "read"
+      || Object.entries(r.permissions).some(([name, level]) => !["contents", "metadata"].includes(name) || level !== "read")) {
+      throw new Error("GitHub did not confirm repository-scoped read access");
+    }
+    return r.token;
+  }
+
+  /** GitHub revokes the installation token used to authenticate this request. */
+  async revokeCheckoutToken(token: string): Promise<void> {
+    await request(token, "DELETE", "/installation/token", undefined, this.fetchImpl, AbortSignal.timeout(5_000));
   }
 
   async asInstallation<T>(installationId: number, method: string, path: string, body?: unknown): Promise<T> {
@@ -320,7 +340,7 @@ export class Github {
 
   /** Whether the repository is private right now, read by its id (stays right across renames). `signal` ends the token and the lookup together. */
   async repoPrivate(installationId: number, repoId: number, signal?: AbortSignal): Promise<boolean> {
-    const r = await request<{ private?: unknown }>(await this.installationToken(installationId, false, signal), "GET", `/repositories/${repoId}`, undefined, this.fetchImpl, signal);
+    const r = await request<{ private?: unknown }>(await this.installationToken(installationId, signal), "GET", `/repositories/${repoId}`, undefined, this.fetchImpl, signal);
     if (typeof r.private !== "boolean") throw new Error(`GET /repositories/${repoId} answered no visibility`);
     return r.private;
   }

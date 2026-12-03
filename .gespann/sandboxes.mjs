@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { prelude, ShellSandboxes, spawnCollect } from "/app/dist/server/sandbox.js";
-import { coreUrl, demoUrl, gitEnv } from "./fixture-git.mjs";
+import { coreUrl, demoUrl, fixtureCheckoutCommand, gitEnv } from "./fixture-git.mjs";
 import { clearRetry } from "./fixture-retry.mjs";
 import { failBaseReadFile, readOptional } from "./restart-state.mjs";
 
@@ -47,7 +47,7 @@ export class FixtureSandboxes extends ShellSandboxes {
     const result = await super.exec(id, command, timeoutSeconds);
     if (process.env.ACCEPTANCE_BASE_TIP !== "1" || result.exitCode !== 0 || !readOptional(failBaseReadFile)) return result;
     // This fetch shape belongs to PR runs. The origin check excludes extra-demo, which shares the bare remote.
-    const fetch = command.match(/ -C (\/[\w./-]+) fetch --quiet origin '[a-f0-9]{40}' '\+refs\/heads\/main:refs\/remotes\/origin\/main' 2>&1$/);
+    const fetch = command.match(/ -C '(\/[\w./-]+)' fetch --quiet origin '\+refs\/heads\/main:refs\/remotes\/origin\/main' '\+refs\/pull\/42\/head:refs\/remotes\/origin\/pr\/42' 2>&1$/);
     if (!fetch) return result;
     const [, repo] = fetch;
     const origin = await super.exec(id, `git -C ${repo} config --get remote.origin.url`, 30);
@@ -61,10 +61,11 @@ export class FixtureSandboxes extends ShellSandboxes {
   }
 
   async shell(id, script, options) {
-    return spawnCollect("bash", ["-c", `${prelude(this.home(id))}\n${script}`], {
+    return spawnCollect("bash", ["-c", `${prelude(this.home(id))}\n${fixtureCheckoutCommand(script)}`], {
       ...options,
       env: {
         ...gitEnv,
+        GESPANN_FIXTURE_GIT_CONFIG: gitEnv.GIT_CONFIG_GLOBAL,
         ACCEPTANCE_SANDBOX_KIND: this.kind,
         NPM_CONFIG_CACHE: "/opt/fixture/npm-cache",
         NPM_CONFIG_OFFLINE: "true",
