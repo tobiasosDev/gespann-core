@@ -848,3 +848,16 @@ test("a proven repair can clear a failure caused by the same gap", () => {
   assert.equal(mergeSettled(settled, { ...second, checks: checks.slice(1) }).verdict, "FAIL");
   assert.equal(mergeSettled(settled, { ...second, checks: [checks[0], { ...checks[1], proof: ["first-empty.png"] }] }).verdict, "FAIL");
 });
+
+test("a runner holds persistent setup repairs when a legacy worker would save them without proof", async () => {
+  const c = ctx();
+  const r = parseRecipe(RECIPE);
+  assert.ok((await prepare(c, r)).ok);
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict:"BLOCKED", summary:"no mail", proof:[], checks:[
+    { expect:"mail", observed:"offline", result:"blocked", fix:"start mail", gap:"setup" },
+  ] }));
+  const f = await finish(c, r, 10000, false);
+  assert.equal(f.outcome, "BLOCKED");
+  assert.equal(f.judged.verdict?.checks[0]?.fix, undefined);
+  assert.match(f.judged.verdict?.checks[0]?.observed ?? "", /start mail/);
+});
