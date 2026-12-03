@@ -215,6 +215,7 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             // The UI starts no fork run on a host that does not keep projects apart; this holds when the
             // operator changed the host or SSH_ALLOW_FORKS since.
             if run.fork {
+                crate::codex::check_fork_endpoint(ctx, true)?;
                 let spec = ctx.provider_for(p.owner_id, crate::sandbox::Platform::parse(&p.platform))?.map(|x| x.spec.clone()).unwrap_or_default();
                 if !ctx.cfg.forks_on(&spec) {
                     return Err(anyhow!("not started: this instance does not test pull requests from forks on its {spec} sandbox host, which does not keep projects apart (SSH_ALLOW_FORKS)"));

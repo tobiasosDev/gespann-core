@@ -335,6 +335,8 @@ A fork run never gets the project's keys for outside services: the orchestrator 
 
 Fork runs start only on sandbox providers that keep projects apart: `docker` and `remote`. An `ssh` provider keeps every project in a folder of one shared user, so code from a fork could read other projects' sandboxes, sign-ins and keys. There a fork PR is not started: its check ends neutral with *this instance does not test pull requests from forks*, and `/gespann test` answers with the same reason. `SSH_ALLOW_FORKS=1` on the orchestrator allows it anyway; set it only when that host runs a single project's sandboxes, or projects whose owners may read each other's keys. The orchestrator tells the UI per provider whether it takes fork PRs (`forks` in `settings.orchestrator`), resolved for each project's owner as `SANDBOX_PROVIDER_BY_USER` assigns it, and refuses a fork run itself if the provider changed since.
 
+An instance with a shared Codex endpoint key (`CODEX_API_KEY` with `CODEX_BASE_URL` in Lite) refuses fork runs before starting a sandbox.
+
 The remaining risk is the one GitHub Actions has for outside contributors: an approved fork head runs in the project's sandbox while the agent's sign-in is there, so approve only code you have read.
 
 ## Agent access (MCP)

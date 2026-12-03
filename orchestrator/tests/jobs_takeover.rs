@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use gespann_orchestrator::config::Config;
+use gespann_orchestrator::config::{CodexApi, Config};
 use gespann_orchestrator::db::{now, Db};
 use gespann_orchestrator::sandbox::{CommandResult, CreateOpts, ProcState, ProcessStatus, Sandboxes};
 use gespann_orchestrator::ui::Ui;
@@ -463,6 +463,19 @@ async fn a_job_the_server_module_refuses_fails_without_a_sandbox() {
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
     assert!(w.sb.state(|s| s.starts.is_empty() && s.execs.is_empty()), "no sandbox work");
     assert_eq!(outbox_ended(&w), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_run_with_a_keyed_codex_endpoint_is_refused_before_admission() {
+    let mut w = world("run", Some("unexpected admission")).await;
+    Arc::get_mut(&mut w.ctx).unwrap().cfg.codex_api = Some(CodexApi { base_url: "https://llm.example.com/v1".into(), key: Some("test-key".into()), model: None });
+    w.ctx.db.with(|c| c.execute("update runs set fork = 1 where id = 1", [])).unwrap();
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    jobs::process(w.ctx.clone(), job).await;
+    let error: String = w.ctx.db.with(|c| c.query_row("select error from jobs where id = 1", [], |r| r.get(0))).unwrap();
+    assert!(error.contains("Codex endpoint key"), "{error}");
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
+    assert!(w.sb.state(|s| s.starts.is_empty() && s.execs.is_empty() && s.creates == 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
