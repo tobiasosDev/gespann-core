@@ -131,7 +131,7 @@ test("the PR comment shows each issue goal in the open", () => {
   const judged = judge(v("FAIL", [{ issue: "#12", goal: "Export all orders as CSV", observed: "Only the first page", result: "missed", proof: ["b.png"] }]), () => true, ["#12"]);
   const body = renderComment({ outcome: judged.outcome, judged, files: ["a.png", "b.png"], fileUrl: (f) => `https://x/${f}`, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" });
   const open = body.slice(0, body.indexOf("<details>"));
-  assert.match(open, /\| <img [^|]*alt="Missed"> \| #12 \| Export all orders as CSV \| Only the first page \|/);
+  assert.match(open, /\| <img [^|]*alt="Missed"> #12: Export all orders as CSV \| Only the first page \|/);
   assert.match(body, /<summary>2 screenshots<\/summary>/);
   assert.match(body, /alt="Export all orders as CSV"/);
 });

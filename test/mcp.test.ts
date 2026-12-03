@@ -170,7 +170,8 @@ test("MCP: an agent reads the newest run of its PR: status, issues, review, scre
   assert.match((await call(token, "get_review", { run_id: run })).content[0].text, /^Not posted on the pull request/, "no comment id: an ungated SKIP or a failed post");
   db.updateRun(run, { comment_id: 99 });
   const review = (await call(token, "get_review", { run_id: run })).content[0].text as string;
-  assert.match(review, /^<h2>.*alt="Failed"> Failed · 1\/4 checks passed · 1 already on <code>main<\/code><\/h2>/);
+  assert.match(review, /^<h2>.*alt="Failed"> Failed: 1 of 4 checks<\/h2>/);
+  assert.match(review, /Not applicable/);
   assert.match(review, /Pay opens the payment page/);
 
   const shot = await call(token, "get_run_file", { run_id: run, file: "pay.png" });
@@ -210,12 +211,12 @@ test("MCP: a run with merge conflicts tells the agent to update the branch; it i
   assert.deepEqual(r.issues, [
     {
       kind: "merge_conflict",
-      text: "Not tested: the PR has merge conflicts with main in `web/src/pages/Project.tsx`",
+      text: "Merge conflict with main in `web/src/pages/Project.tsx`",
       fix: "Merge main into the PR branch (or rebase onto it), resolve the conflicts in `web/src/pages/Project.tsx` and push. gespann tests the new head when the push starts a run; if none starts (a draft, or a PR outside the recipe's triggers), use Rerun on the run page.",
     },
   ]);
   const review = (await call(token, "get_review", { run_id: run })).content[0].text as string;
-  assert.match(review, /alt="Blocked"> Not tested: merge conflict<\/h2>/);
+  assert.match(review, /alt="Merge conflict"> Merge conflict with main<\/h2>/);
   assert.match(review, /`9999999` does not merge onto `main`/);
 });
 

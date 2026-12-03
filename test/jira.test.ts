@@ -295,5 +295,5 @@ test("a goal from a self-hosted Jira over http keeps its link on the run and in 
   const f = await finish(c, r, 1000);
   assert.deepEqual(f.judged.verdict?.goals?.map((g) => g.url), ["http://jira.internal:8080/browse/FIX-42", undefined], "http and https links only");
   const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["a.png"], fileUrl: (x) => `https://x/${x}`, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" });
-  assert.match(body, /\| \[FIX-42\]\(http:\/\/jira\.internal:8080\/browse\/FIX-42\) \| it works/);
+  assert.match(body, /> \[FIX-42\]\(http:\/\/jira\.internal:8080\/browse\/FIX-42\): it works \|/);
 });
