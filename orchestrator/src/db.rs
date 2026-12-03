@@ -834,8 +834,9 @@ impl Db {
         self.with(|c| c.execute("update slots set provider = ? where id = ? and provider is null", rusqlite::params![provider, slot]).map(|_| ()))
     }
 
+    /// Releases the job's claim on an allocation while retaining the key for cleanup.
     pub(crate) fn retire_create(&self, key: &str) -> Result<()> {
-        self.with(|c| c.execute("update sandbox_creates set retired = 1 where key = ?", [key]).map(|_| ()))
+        self.with(|c| c.execute("update sandbox_creates set retired = 1, job_id = null where key = ?", [key]).map(|_| ()))
     }
 
     pub(crate) fn retire_abandoned_logins(&self) -> Result<()> {

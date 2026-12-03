@@ -45,9 +45,10 @@ key so the key remains recoverable if the allocation happens before the response
 allocation, or 503 while the provider's outcome is unknown. The lookup must never allocate. This
 lets the orchestrator remove an abandoned allocation or resume an active job after a lost create reply.
 
-For adapters without this capability, requests carry a `gespann_create` label. A job with an
-unconfirmed allocation records the key and avoids issuing a second create for that job on that
-provider. Operators can use the label to locate and clean up any allocation on such an adapter.
+For adapters without this capability, requests carry a `gespann_create` label. If a job resumes
+after an unconfirmed allocation, the orchestrator logs the old key and creates a replacement
+with a fresh key. Operators can use the logged key to locate and clean up the original allocation.
+The orchestrator expires unconfirmed records after an hour.
 
 ## What the sandbox needs
 
