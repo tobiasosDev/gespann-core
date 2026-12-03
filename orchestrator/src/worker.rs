@@ -290,18 +290,32 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
         Ok(p)
     };
     let before = ago(STALE_SECS);
-    let mut reserved = HashSet::new();
+    let mut reserved = HashMap::new();
+    let mut recoverable = Vec::new();
+    // Account for fresh leases before assigning slots to recoveries, regardless of job order.
     for (job, stale) in ctx.db.running_jobs(instance, &before)? {
         if running.has(job.id) {
             continue;
         }
         let provider = provider_of(job.project_id)?;
-        if !stale || provider.is_some_and(|p| ctx.pool.get(p).is_none_or(|provider| running.on(p) >= provider.parallel.jobs)) {
-            // Its sandbox may still be busy, so do not use that capacity for fresh work.
-            reserved.extend(provider);
-            continue;
+        if stale {
+            recoverable.push((job.id, provider));
+        } else if let Some(p) = provider {
+            *reserved.entry(p).or_insert(0) += 1;
         }
-        if let Some(job) = ctx.db.adopt_job(job.id, instance, &before)? {
+    }
+    for (id, provider) in recoverable {
+        if let Some(p) = provider {
+            let Some(connected) = ctx.pool.get(p) else {
+                // The provider could connect before we check for new jobs on this pass.
+                *reserved.entry(p).or_insert(0) += 1;
+                continue;
+            };
+            if running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= connected.parallel.jobs {
+                continue;
+            }
+        }
+        if let Some(job) = ctx.db.adopt_job(id, instance, &before)? {
             crate::log("info", &format!("picking up running job {} where it was", job.id));
             running.spawn(ctx, job, provider);
         }
@@ -323,7 +337,7 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
                 // No provider serves the owner: the job waits. A full provider holds up only its own users.
                 let Some(p) = provider_of(job.project_id)? else { continue };
                 let Some(provider) = ctx.pool.get(p) else { continue };
-                if reserved.contains(&p) || running.on(p) >= provider.parallel.jobs {
+                if running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= provider.parallel.jobs {
                     continue;
                 }
                 let Some(job) = ctx.db.claim_eligible_job(job.id, instance)? else { continue };
