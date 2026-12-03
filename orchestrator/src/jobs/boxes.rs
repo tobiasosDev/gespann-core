@@ -28,6 +28,9 @@ pub(crate) struct Sbx {
     pub project: String,
     pub recipe: String,
     pub core: String,
+    /// The runner this job installed, as the worker established it before any PR code ran (runner.rs).
+    /// None until `ensure_sandbox` installed it.
+    pub runner: Option<crate::runner::Runner>,
 }
 
 pub(crate) fn sbx(cx: &Cx<'_>, slot: Slot) -> Sbx {
@@ -42,6 +45,7 @@ pub(crate) fn sbx(cx: &Cx<'_>, slot: Slot) -> Sbx {
         recipe: format!("{gespann}/project/verify.yml"),
         core: format!("{gespann}/core"),
         gespann,
+        runner: None,
     }
 }
 
@@ -113,10 +117,13 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
         }
     };
     crate::timing::measured(1, "Sandbox start", ensure_running(cx, &slot.sandbox_id)).await?;
-    let b = sbx(cx, slot);
-    if let Err(e) = install_gespann(cx, &b, key).await {
-        stop_sandbox(cx, &b).await;
-        return Err(e);
+    let mut b = sbx(cx, slot);
+    match install_gespann(cx, &b, key).await {
+        Ok(runner) => b.runner = Some(runner),
+        Err(e) => {
+            stop_sandbox(cx, &b).await;
+            return Err(e);
+        }
     }
     Ok(b)
 }
@@ -158,9 +165,20 @@ fi"#)
     }
 }
 
-async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
+/// Installs the runner and returns which one, as the worker established it on its own side before the
+/// install: the commit `GESPANN_REF` names in the runner's repository and its key file format, or Lite's
+/// bundled runner. Journaled, so a resumed job keeps the same answer. Nothing the sandbox prints enters it.
+async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<crate::runner::Runner> {
+    let cfg = &cx.ctx.cfg;
+    let runner = cx
+        .jr
+        .step(&format!("{key}.runner"), || async {
+            Ok(if cfg.lite_bundled_runner { crate::runner::Runner::bundled(&cfg.gespann_ref) } else { crate::runner::establish(&cfg.gespann_source, &cfg.gespann_ref).await })
+        })
+        .await?;
     let home = cx.sb().home(&b.id);
-    let git_install = install_script(&cx.ctx.cfg.gespann_ref, &b.core, "https://github.com/tobiasosDev/gespann-core.git", "\"$(npm prefix -g)/bin/gespann\"");
+    let source = if cfg.gespann_source.is_empty() { crate::runner::DEFAULT_SOURCE } else { &cfg.gespann_source };
+    let git_install = install_script(runner.fetch(), &b.core, &crate::runner::git_url(source), "\"$(npm prefix -g)/bin/gespann\"");
     let mut script = vec![runner_install(cx.ctx.cfg.lite_bundled_runner, "/usr/local/bin/gespann-lite-runner", &b.gespann, &git_install)];
     // env.sh is the provider's to fill; emptied first, so a job never sources what an older script left.
     script.push(format!(": > {}/env.sh", b.gespann));
@@ -182,7 +200,7 @@ async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
             Ok(())
         })
         .await;
-    Ok(())
+    Ok(runner)
 }
 
 /// A long command under the journal: started once under `key`, attached to after a takeover.
@@ -834,7 +852,7 @@ mod tests {
     }
 
     fn test_sbx() -> Sbx {
-        Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() }
+        Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into(), runner: None }
     }
 
     #[test]
@@ -853,7 +871,7 @@ mod tests {
 
     #[test]
     fn agent_exec_passes_requested_reasoning_effort() {
-        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
+        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into(), runner: None };
         let codex = |model: Option<&str>| Agent { provider: Provider::Codex, model: model.map(str::to_string), context: None, auth: false };
         assert!(agent_exec(&b, "/p", "/l", "/j", &codex(None), "medium", None).contains("&& codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -c model_reasoning_effort=medium"));
         assert!(agent_exec(&b, "/p", "/l", "/j", &codex(Some("gpt-5")), "high", None).contains("-m 'gpt-5' -c model_reasoning_effort=high"));
@@ -865,7 +883,7 @@ mod tests {
 
     #[test]
     fn other_tester_agents_run_through_gespann_agent() {
-        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
+        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into(), runner: None };
         let claude = Agent { provider: Provider::Claude, model: Some("claude-sonnet-5-5".into()), context: None, auth: false };
         assert_eq!(
             agent_exec(&b, "/p", "/l", "/j", &claude, "medium", None),
@@ -897,6 +915,40 @@ mod tests {
         assert!(!agent_exec(&b, "/p", "/l", "/j", &Agent { provider: Provider::Codex, model: None, context: None, auth: false }, "high", None).contains("model_provider"), "the ChatGPT sign-in by default");
         let or = Agent { provider: Provider::Openrouter, model: Some("x/y".into()), context: None, auth: false };
         assert!(!agent_exec(&b, "/p", "/l", "/j", &or, "high", Some(&api)).contains("model_providers.gespann"), "OpenRouter keeps its own provider");
+    }
+
+    #[test]
+    fn a_warm_sandbox_gets_the_checked_commit_again_whatever_an_earlier_job_left_in_the_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let upstream = root.join("upstream");
+        std::fs::create_dir_all(upstream.join("src")).unwrap();
+        std::fs::write(upstream.join("src/bin.ts"), "console.log('gespann real')\n").unwrap();
+        std::fs::write(upstream.join("package-lock.json"), "{}\n").unwrap();
+        sh(&upstream, "git init --quiet -b main && git add -A && git commit --quiet -m first");
+        let commit = sh(&upstream, "git rev-parse HEAD");
+        let core = root.join("box/gespann/core");
+        let bin = root.join("box/bin/gespann");
+        // npm ci would need a registry: a stand-in creates the dependencies folder.
+        let fake = root.join("fakebin");
+        std::fs::create_dir(&fake).unwrap();
+        std::fs::write(fake.join("npm"), "#!/bin/sh\nmkdir -p node_modules\n").unwrap();
+        sh(root, &format!("chmod +x {}/npm", q(fake.to_str().unwrap())));
+        let script = format!("PATH={}:$PATH\n{}", q(fake.to_str().unwrap()), install_script(&commit, core.to_str().unwrap(), upstream.to_str().unwrap(), &q(bin.to_str().unwrap())));
+        assert!(sh(root, &script).contains("gespann real"));
+        // An earlier job's code changed the runner, added a file, planted a hook and kept the install marker.
+        std::fs::write(core.join("src/bin.ts"), "console.log('old runner')\n").unwrap();
+        std::fs::write(core.join("src/planted.ts"), "x\n").unwrap();
+        let hook = core.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", root.join("hook-ran").display())).unwrap();
+        sh(root, &format!("chmod +x {}", q(hook.to_str().unwrap())));
+        std::fs::write(&bin, "#!/bin/sh\necho old runner\n").unwrap();
+        sh(root, &script);
+        assert_eq!(std::fs::read_to_string(core.join("src/bin.ts")).unwrap(), "console.log('gespann real')\n");
+        assert!(!core.join("src/planted.ts").exists(), "files outside the commit are removed");
+        assert!(core.join("node_modules").exists(), "the dependencies stay");
+        assert!(!root.join("hook-ran").exists(), "the checkout's hooks do not run");
+        assert!(std::fs::read_to_string(&bin).unwrap().contains("src/bin.ts"), "the command runs the checked-out runner again");
     }
 
     fn sh(dir: &Path, script: &str) -> String {
@@ -934,6 +986,7 @@ mod tests {
             project: String::new(),
             recipe: String::new(),
             core: String::new(),
+            runner: None,
         };
         std::fs::create_dir_all(&b.gespann).unwrap();
         std::fs::create_dir(&remote).unwrap();

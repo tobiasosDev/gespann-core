@@ -126,7 +126,8 @@ The orchestrator:
 | `SANDBOX_PROVIDER` | `docker`, `ssh` or `remote` ([Sandboxes](#sandboxes)). Without a provider, jobs stay queued |
 | `SANDBOX_PROVIDER_BY_USER` | other providers for some users, e.g. `alice=ssh` ([Several providers](#several-providers)) |
 | `SANDBOX_PROVIDER_MACOS` | `ssh` or `remote`: sandboxes for projects that run on macOS: iOS apps ([macOS](#macos)). Without it, their jobs stay queued |
-| `GESPANN_REF` | git ref of gespann-core that sandboxes install (default `main`) |
+| `GESPANN_REF` | git ref of gespann-core that sandboxes install (default `main`). The worker resolves it to a commit itself, installs exactly that commit, and reads from it whether the runner applies the approved key policy |
+| `GESPANN_SOURCE_URL` | the gespann-core repository sandboxes install from (default GitHub). For test copies |
 | `MAX_PARALLEL_JOBS` | how many jobs each sandbox provider runs at once ([Parallel jobs](#parallel-jobs)); default: computed from its host, or what a sandbox service allows |
 | `UI_URL` | where the orchestrator reaches the UI (default `BASE_URL`) |
 | `HEALTH_PORT` | port of its `GET /healthz` (default 3001, loopback in development) |
@@ -140,15 +141,15 @@ Restarting or redeploying either service never loses a job. Every long step runs
 
 Sandboxes install gespann from `GESPANN_REF` (default `main`). Pin it to the release tag you deploy, so a merge to `main` does not change the runner under a running deployment.
 
-The server, the worker (orchestrator) and the sandbox runner can run different releases, in any order and for as long as an upgrade or a rollback takes. No combination stops a run. The approved key policy ([access.md](access.md#which-policy-a-run-uses)) is in force only when all three have it; otherwise every part falls back to what the other side understands, and the run says which:
+The server, the worker (orchestrator) and the sandbox runner can run different releases, in any order and for as long as an upgrade or a rollback takes. No combination stops a run. The approved key policy ([access.md](access.md#which-policy-a-run-uses)) is in force only when all three have it; otherwise every part falls back to what the other side understands, and the run says which. What decides is never the sandbox: the worker knows its own release, the server announces its own in the run context, and the worker knows the runner from the commit it installs. Before the install, the worker resolves `GESPANN_REF` to a commit in the runner's repository and reads that commit's key format there; the sandbox then fetches exactly that commit and checks it out again over anything an earlier job changed. If the worker cannot reach the repository, it treats the runner as current: a runner older than it then gets no key, so nothing is handed out that the approved list does not allow.
 
 | Server | Worker | Runner | Runs |
 |---|---|---|---|
 | old | old | old | Keys as before: the PR's own recipe decides. |
-| old | old | new | As before. With keys, the run log says the policy is not in force. |
+| old | old | new | As before. The run log says the policy is not in force. |
 | old | new | old or new | As before. The worker logs that the server is older. |
 | new | old | old or new | As before. The run page, the run log and the Setup page say "Key rules from the pull request still apply until the worker is upgraded"; the server log warns at start-up and once a day while such a worker asks for runs. |
-| new | new | old | As before. The worker logs that the sandbox runner is older. |
+| new | new | old | As before, because `GESPANN_REF` pins a runner older than the worker. The worker logs which ref and commit. |
 | new | new | new | The approved policy is in force. The run log names the list that applied. |
 
 Projects without stored keys run the same in every row. Recommended order: update the server, then the worker, then let sandboxes pick up the new runner.

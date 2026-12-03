@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 pub mod jobs;
 pub mod journal;
+pub mod runner;
 pub mod sandbox;
 mod sandbox_creates;
 mod timing;

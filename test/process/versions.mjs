@@ -3,6 +3,9 @@
 // TEST_OLD_ORCHESTRATOR, its worker binary; scripts/version-matrix.sh builds both from origin/main).
 // Every combination, with and without stored keys: no run stops, the old runner never gets a key file it
 // cannot read, the approved list applies only when all three are new, and the run says which rules applied.
+// What decides is the server's announcement and the runner the worker installs (GESPANN_REF, read from the
+// runner's source by the worker: source.mjs), never an answer of the sandbox; the last tests make the sandbox
+// lie and check that nothing changes.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -58,7 +61,9 @@ test("mixed versions never stop a run; only server, worker and runner all new en
       const enforced = row.server === "new" && row.worker === "new" && row.runner === "new";
       const w = await world(t, {
         outcomes: ["PASS"], accessRecipe: approved, keyless: !row.keys,
-        serverRoot: roots[row.server], runnerRoot: roots[row.runner], ...(row.worker === "old" && { workerBinary: OLD_WORKER }),
+        // The installation's runner: GESPANN_REF names this checkout ("main") or the previous release's.
+        runnerRefs: { main: NEW, "old-release": OLD }, runnerRef: row.runner === "old" ? "old-release" : "main",
+        serverRoot: roots[row.server], ...(row.worker === "old" && { workerBinary: OLD_WORKER }),
       });
       await w.server();
       await w.gh.send(w.origin);
@@ -89,14 +94,19 @@ test("mixed versions never stop a run; only server, worker and runner all new en
         assert.doesNotMatch(said, /Key policy in force/, "never claims a protection that is not in force");
       }
       if (row.worker === "new" && !enforced) {
-        const why = row.server === "old" ? "the gespann server is older than this worker" : "the gespann runner in the sandbox is older than this worker";
+        const why = row.server === "old"
+          ? "the gespann server is older than this worker"
+          : `the runner this worker installs (GESPANN_REF old-release (commit ${w.source.commits["old-release"].slice(0, 12)})) is older than the worker`;
         assert.ok(job.log.includes(`key rules from the pull request still apply in this run: ${why}`), job.log);
       }
+      // The worker never asks the sandbox which runner it has.
+      assert.ok(!w.sb.execs.some((c) => /access-format|gespann --version/.test(c)), "no version question to the sandbox");
       if (row.server === "new" && row.worker === "old") {
         assert.equal(w.run().access_mode, "legacy-worker");
         assert.match(job.log, /Key rules from the pull request still apply until the worker is upgraded/);
       }
-      if (row.runner === "new" && !enforced && row.keys) assert.match(app.prepared.accessNotice ?? "", /approved key policy is not in force/);
+      // Also without stored keys: a new runner says it when an older part handed keys out the old way.
+      if (row.runner === "new" && !enforced) assert.match(app.prepared.accessNotice ?? "", /approved key policy is not in force/);
     })));
 });
 
@@ -117,4 +127,46 @@ test("a setup by the real worker only proposes: the approved list stays until a 
   assert.notEqual(p.recipe, approved, "the setup saved its own recipe: a proposal");
   assert.equal(p.access_recipe, approved, "the approved list stays the manager's");
   assert.equal(p.access_origin, "manager");
+});
+
+test("a sandbox that claims an old runner in every way it can gets the approved policy all the same", { timeout: 150_000 }, async (t) => {
+  // Code of an earlier pull request, running as the sandbox user, answers the install, every version question
+  // and prepare's result as an old runner would. The worker decides from GESPANN_REF and the runner's source.
+  const w = await world(t, { outcomes: ["PASS"], accessRecipe: approved, hostile: true });
+  await w.server();
+  await w.gh.send(w.origin);
+  await until(() => w.job(), "webhook to enqueue the job");
+  await w.worker();
+  const job = await until(() => {
+    const j = w.job();
+    return j?.finished && j;
+  }, "the run to finish", 120_000);
+  assert.equal(job.status, "done", job.log);
+  const file = w.sb.prepares[0]?.access;
+  assert.ok(file?.policy, `the approved policy, not a plain key map: ${JSON.stringify(file)}`);
+  assert.deepEqual(file.keys, { SHOP_KEY: "GESPANN_FIXTURE_SHOP" }, "only the granted key enters the sandbox");
+  assert.deepEqual(file.policy.grant, ["SHOP_KEY"]);
+  assert.doesNotMatch(job.log, /key rules from the pull request still apply in this run/);
+  assert.ok(w.source.reads.includes("src/verify/access.ts"), "the worker read the installed runner's format from its source");
+  // The install fetched exactly the commit the worker checked.
+  const install = [...w.sb.processes.values()].find((p) => p.command.includes(".gespann-installed"));
+  assert.ok(install?.command.includes(w.source.commits.main), install?.command);
+  assert.ok(!w.sb.execs.some((c) => /access-format|gespann --version/.test(c)), "no version question to the sandbox");
+});
+
+test("a runner the worker cannot establish gets the approved policy, which hands out less, never more", { timeout: 150_000 }, async (t) => {
+  const w = await world(t, { outcomes: ["PASS"], accessRecipe: approved, hostile: true, runnerRef: "not-a-branch" });
+  await w.server();
+  await w.gh.send(w.origin);
+  await until(() => w.job(), "webhook to enqueue the job");
+  await w.worker();
+  const job = await until(() => {
+    const j = w.job();
+    return j?.finished && j;
+  }, "the run to finish", 120_000);
+  assert.equal(job.status, "done", job.log);
+  const file = w.sb.prepares[0]?.access;
+  assert.ok(file?.policy, JSON.stringify(file));
+  assert.deepEqual(file.keys, { SHOP_KEY: "GESPANN_FIXTURE_SHOP" });
+  assert.match(job.log, /could not establish which runner GESPANN_REF not-a-branch installs .*: this run gets the approved key policy/);
 });

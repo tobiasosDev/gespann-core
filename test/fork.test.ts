@@ -570,7 +570,8 @@ function mainDatabase(build: (db: Db, owner: number) => void): string {
   const old = new Db(file);
   build(old, old.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null }).id);
   const sql = (old as unknown as { sql: DatabaseSync }).sql;
-  for (const [table, column] of [["projects", "access_recipe"], ["projects", "access_origin"], ["projects", "access_by"], ["projects", "access_at"], ["projects", "access_setup_job"], ["holds", "access_owner"], ["runs", "access_mode"]] as const) {
+  sql.exec("drop trigger if exists access_setup_snapshot");
+  for (const [table, column] of [["projects", "access_request"], ["projects", "access_setup_recipe"], ["projects", "access_recipe"], ["projects", "access_origin"], ["projects", "access_by"], ["projects", "access_at"], ["projects", "access_setup_job"], ["holds", "access_owner"], ["runs", "access_mode"]] as const) {
     if (sql.prepare(`select 1 from pragma_table_info('${table}') where name = ?`).get(column)) sql.exec(`alter table ${table} drop column ${column}`);
   }
   sql.close();
@@ -660,6 +661,7 @@ test("only a manager changes the approved list: a manager's first setup approves
   await browser(() => api(`/projects/${projectId}/setup`, {}));
   const finishSetup = (recipe: string) => {
     const job = db.jobs(projectId).find((j) => j.kind === "setup" && j.status !== "done")!;
+    db.sql.prepare("update jobs set status = 'running', started = ? where id = ?").run(new Date().toISOString(), job.id);
     db.updateProject(projectId, { setup: "ready", recipe });
     db.sql.prepare("update jobs set status = 'done', started = ?, finished = ? where id = ?").run(new Date().toISOString(), new Date().toISOString(), job.id);
   };
@@ -694,6 +696,79 @@ test("only a manager changes the approved list: a manager's first setup approves
   db.sql.exec("update jobs set status = 'done' where status in ('queued', 'running')");
   await browser(() => api(`/projects/${projectId}/platform`, { platform: "macos" }));
   assert.deepEqual((await policy(run.id)).grant, ["OLD_KEY", "NEW_KEY"]);
+});
+
+test("a first setup approves only the recipe that setup itself saved, not what a later setup or a repair wrote before the approval settled", async () => {
+  const { gh, db, say, runs, policy, browser, projectId } = setup();
+  gh.current.head.repo = { full_name: "o/r" };
+  gh.defaultRecipe = null;
+  gh.headRecipe = null;
+  for (const name of ["OLD_KEY", "MEMBER_KEY", "REPAIR_KEY"]) db.setAccessKey(projectId, name, "sealed", "hint");
+  db.updateProject(projectId, { setup: "none", recipe: null });
+  db.setCodex(1, { codex_state: "connected" });
+  const member = db.upsertUser({ github_id: 5, login: "member", name: null, avatar: null });
+  db.setRepos(member.id, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }]);
+  db.createSession("m".repeat(64), member.id);
+  const stamp = () => new Date().toISOString();
+  // A worker runs one setup of a project at a time and writes the recipe with setup = ready before the job ends.
+  const runSetup = (recipe: string) => {
+    const job = db.jobs(projectId).find((j) => j.kind === "setup" && j.status === "queued")!;
+    db.sql.prepare("update jobs set status = 'running', started = ? where id = ?").run(stamp(), job.id);
+    db.updateProject(projectId, { setup: "ready", recipe });
+    db.sql.prepare("update jobs set status = 'done', finished = ? where id = ?").run(stamp(), job.id);
+  };
+  // The manager's first setup ends; nothing has read the policy yet, so the approval has not settled.
+  await browser(() => api(`/projects/${projectId}/setup`, {}));
+  runSetup(withAccess("OLD_KEY"));
+  // Before it settles, a member's setup saves another recipe, then a repair on a run rewrites it again.
+  db.updateProject(projectId, { setup: "failed" });
+  await browser(() => api(`/projects/${projectId}/setup`, {}), "m".repeat(64));
+  runSetup(withAccess("OLD_KEY", "MEMBER_KEY"));
+  const repair = db.enqueue(projectId, "run");
+  db.sql.prepare("update jobs set status = 'running', started = ? where id = ?").run(stamp(), repair);
+  db.updateProject(projectId, { recipe: withAccess("OLD_KEY", "REPAIR_KEY") });
+  await say("/gespann test", "MEMBER");
+  const approved = await policy(runs()[0]!.id);
+  assert.deepEqual(approved.grant, ["OLD_KEY"], "only the list the manager's own setup saved is approved");
+  assert.match(approved.source ?? "", /first setup, approved by @owner, who started it/);
+  assert.match(approved.instruction, /saved recipe proposes another list/);
+});
+
+test("a first setup counts as approved only when a manager asked for it: adding the project survives a restart, a background setup only proposes", async () => {
+  const { gh, db, say, runs, policy, browser, projectId } = setup();
+  gh.current.head.repo = { full_name: "o/r" };
+  gh.defaultRecipe = null;
+  gh.headRecipe = null;
+  db.setAccessKey(projectId, "OLD_KEY", "sealed", "hint");
+  const stamp = () => new Date().toISOString();
+  const runSetup = (id: number, recipe: string) => {
+    const job = db.jobs(id).find((j) => j.kind === "setup" && j.status === "queued")!;
+    db.sql.prepare("update jobs set status = 'running', started = ? where id = ?").run(stamp(), job.id);
+    db.updateProject(id, { setup: "ready", recipe });
+    db.sql.prepare("update jobs set status = 'done', finished = ? where id = ?").run(stamp(), job.id);
+  };
+  // A setup nobody asked for (no recorded request), e.g. started by the server for a project it found unset.
+  db.updateProject(projectId, { setup: "none", recipe: null });
+  db.setCodex(1, { codex_state: "connected" });
+  db.autoSetup(1);
+  runSetup(projectId, withAccess("OLD_KEY"));
+  await say("/gespann test", "MEMBER");
+  const background = await policy(runs()[0]!.id);
+  assert.deepEqual(background.grant, [], "a background setup proposes; a manager approves it on the Setup page");
+  assert.match(background.instruction, /project manager approves it on the Setup page/);
+
+  // The owner adds another project before any agent is ready; the server restarts; the setup runs then.
+  db.setCodex(1, { codex_state: "none" });
+  db.setRepos(1, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }, { repo_id: 43, installation_id: 9, account: "o", full_name: "o/s", private: false, default_branch: "main" }]);
+  const { id: added } = await browser(() => api<{ id: number }>("/projects", { installation: 9, repo: 43 }));
+  assert.equal(db.jobs(added).length, 0, "no agent yet: the setup waits");
+  assert.equal(db.project(added)!.access_request, "manager");
+  db.setCodex(1, { codex_state: "connected" });
+  db.autoSetup(1); // what start-up does for every owner with a ready agent
+  runSetup(added, withAccess("OLD_KEY"));
+  db.settleFirstSetup(added);
+  const p = db.project(added)!;
+  assert.deepEqual([p.access_origin, p.access_by, p.access_request], ["first-setup", 1, null]);
 });
 
 test("a run keeps its keys when the target branch moves on after the merge", async () => {

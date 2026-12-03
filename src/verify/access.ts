@@ -5,10 +5,11 @@ import type { ProxyConfig } from "./proxy.ts";
 
 /**
  * The key protocol: the server serves the approved access policy and announces this number in a run's
- * context, the worker sends it as a header and writes `{ policy, keys }` for `prepare --keys`, and the
- * sandbox runner prints it (`gespann verify access-format`). Only when all three speak it is the approved
- * policy in force; with an older part the run hands keys out as before and says so, and never stops
- * (docs/self-host.md#upgrading).
+ * context, the worker sends it as a header and writes `{ policy, keys }` for `prepare --keys`. The worker
+ * reads this constant from the source of the runner it installs (orchestrator/src/runner.rs): a runner
+ * without this file is older than the policy. The worker decides from that and the server's answer, never
+ * from the sandbox; with an older part the run hands keys out as before and says so, and never stops
+ * (docs/self-host.md#upgrading). Keep the line below as it is: the worker parses it.
  */
 export const ACCESS_FORMAT = 2;
 /** The header that carries ACCESS_FORMAT from the worker to the server. */

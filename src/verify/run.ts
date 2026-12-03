@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
+import { matchesAny } from "../glob.ts";
 import { accessUses, proxyMode, type AccessPolicy } from "./access.ts";
 export { accessUses, proxyMode, FORK_WHY } from "./access.ts";
 import { DIFF_LINES, FLAG_CHANGES } from "./flags.ts";
@@ -105,10 +106,16 @@ export function takeKeys(file: string | undefined, names: string[], environ: Nod
   return readRunKeys(file, names, environ).keys;
 }
 
-function readRunKeys(file: string | undefined, names: string[], environ = process.env): { keys: Record<string, string>; policy?: AccessPolicy; legacy?: boolean } {
+/**
+ * The key file the worker wrote: `{ policy, keys }` under the approved key policy; `{ withheld, stored }` when
+ * the server announced the policy but did not answer it, so the worker sent no key; a plain map `{NAME: key}`
+ * from a worker older than the policy (`legacy`; even an empty one, since only the caller knows a fork's).
+ */
+function readRunKeys(file: string | undefined, names: string[], environ = process.env): { keys: Record<string, string>; policy?: AccessPolicy; legacy?: boolean; withheld?: { reason: string; stored: string[] } } {
   let values: Record<string, unknown> = environ;
   let policy: AccessPolicy | undefined;
   let legacy = false;
+  let withheld: { reason: string; stored: string[] } | undefined;
   if (file !== undefined) {
     try {
       const raw = JSON.parse(readFileSync(file, "utf8"));
@@ -116,10 +123,12 @@ function readRunKeys(file: string | undefined, names: string[], environ = proces
         policy = raw.policy as AccessPolicy;
         names = policy.grant;
         values = raw.keys;
+      } else if (raw && typeof raw === "object" && typeof raw.withheld === "string") {
+        withheld = { reason: raw.withheld, stored: Array.isArray(raw.stored) ? raw.stored.filter((n: unknown): n is string => typeof n === "string") : [] };
+        values = {};
       } else {
         values = raw ?? {};
-        // A plain key map comes from a worker older than the approved policy (a fork's `{}` holds nothing).
-        legacy = !!raw && typeof raw === "object" && Object.keys(raw).length > 0;
+        legacy = !!raw && typeof raw === "object" && !Array.isArray(raw);
       }
     } catch {
       values = {};
@@ -132,7 +141,7 @@ function readRunKeys(file: string | undefined, names: string[], environ = proces
     const v = values?.[n];
     if (typeof v === "string" && v) keys[n] = v;
   }
-  return { keys, policy, ...(legacy ? { legacy } : {}) };
+  return { keys, policy, ...(legacy ? { legacy } : {}), ...(withheld ? { withheld } : {}) };
 }
 
 /** Files the PR changes (`base...head`); null when git cannot tell. */
@@ -140,6 +149,26 @@ export function changedFiles(root: string, base: string, head: string): string[]
   // NUL-separated: git would quote unusual names line by line.
   const r = spawnSync("git", ["-C", root, "diff", "--name-only", "--no-renames", "-z", `${base}...${head}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 60_000 });
   return r.status === 0 ? r.stdout.split("\0").filter(Boolean) : null;
+}
+
+/** Why a withheld service ran as a fake, and what to do. */
+export const WITHHELD_WHY = "its stored key was withheld because gespann's server did not answer the approved key policy; rerun when it answers";
+
+/**
+ * The server announced the approved key policy but did not answer it, so this run got no key. A service
+ * with a stored key whose code the PR changes would have been a candidate to run for real: it is marked
+ * `withheld`, and a PASS cannot stand on its fake (`finish`). The others run the fake as in any run, and a
+ * proxied one replays its recordings: a call it has none for is a miss that blocks its check.
+ */
+export function withheldUses(access: Access[], withheld: { stored: string[] }, changed: string[] | null): AccessUse[] {
+  return access.map((a) => {
+    const use = { name: a.name, about: a.about, real: false };
+    if (!withheld.stored.includes(a.name)) return { ...use, why: "no key stored" };
+    if (changed !== null && !changed.some((f) => matchesAny(f, a.paths))) return { ...use, why: "the PR does not change its code" };
+    // Behind the recording proxy a call without a recording is a miss, which blocks the check that needed it.
+    if (a.proxy) return { ...use, why: WITHHELD_WHY };
+    return { ...use, withheld: true, why: WITHHELD_WHY };
+  });
 }
 
 /**
@@ -745,7 +774,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   mkdirSync(ctx.work, { recursive: true });
   mkdirSync(ctx.out, { recursive: true });
   const names = r.access.map((a) => a.name);
-  const { keys: stored, policy, legacy } = readRunKeys(keysFile, names);
+  const { keys: stored, policy, legacy, withheld } = readRunKeys(keysFile, names);
   const proposed = r.access;
   if (policy) r = { ...r, access: policy.access };
   const keys = fork ? {} : stored;
@@ -775,13 +804,16 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   const accessNotice = [
     policy && !fork ? `Key policy in force: ${policy.source ?? "the approved access list"}.` : undefined,
     policy?.notice ?? (policy && !isDeepStrictEqual(proposed, policy.access) ? `The access list in this run's recipe is not the approved one and does not apply. ${policy.instruction}` : undefined),
-    legacy ? "The approved key policy is not in force for this run: an older part of gespann sent the keys without it, so this run's own recipe decides which stored keys it uses and where they go. Upgrade every part of gespann to the same release (docs/self-host.md#upgrading)." : undefined,
+    legacy && !fork ? "The approved key policy is not in force for this run: an older part of gespann handed the keys out without it, so this run's own recipe decides which stored keys it uses and where they go. Upgrade every part of gespann to the same release (docs/self-host.md#upgrading)." : undefined,
+    withheld && !fork ? `No project key in this run: ${withheld.reason}. A check that needs a real outside service is blocked; rerun when the server answers.` : undefined,
   ].filter(Boolean).join(" ") || undefined;
   if (policy) writeJson(join(ctx.work, "approved-access.json"), policy.access);
   if (accessNotice) log(ctx, accessNotice);
   const plain = policy && !fork
     ? policy.uses.map((u) => u.real && !keys[u.name] ? { ...u, real: false, why: "no key available" } : u)
-    : accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
+    : withheld && !fork
+      ? withheldUses(r.access, withheld, r.access.some((a) => withheld.stored.includes(a.name)) ? changedFiles(ctx.root, ctx.base, ctx.head) : [])
+      : accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
   const modes = new Map(r.access.map((a, i) => [a.name, proxyMode(a, plain[i] as AccessUse, keys, fork)]));
   const uses = plain.map((u, i) => (r.access[i]?.proxy ? proxyWhy(r.access[i] as Access, u, modes.get(u.name) ?? "none", !!ctx.previousAttempt) : u));
   writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(uses, null, 2)}\n`);
@@ -1069,6 +1101,12 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   proxyCounts(ctx, r);
   const access = readAccess(ctx.work);
   if (access.length) judged.access = access;
+  // A service this PR changes ran on its fake only because its key was withheld: a PASS cannot stand on that.
+  const withheldNow = access.filter((u) => u.withheld);
+  if (outcome === "PASS" && withheldNow.length) {
+    outcome = "BLOCKED";
+    judged.problems.push(...withheldNow.map((u) => `${u.about} (${u.name}) ran as a fake: ${WITHHELD_WHY}`));
+  }
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
   const result: Finished = { judged, alongside, outcome, teardownErrors };

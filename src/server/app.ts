@@ -678,7 +678,11 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!repo) throw new HttpError(404, "you have no access to that repository through the app");
     const existing = db.projectByRepoId(repo.repo_id);
     const id = existing?.id ?? db.createProject({ owner_id: me(c).id, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
-    if (!existing) db.autoSetup(me(c).id);
+    if (!existing) {
+      // Adding the project asks for its first setup: its list counts as this manager's approval (docs/access.md).
+      db.requestFirstSetup(id, me(c).id);
+      db.autoSetup(me(c).id);
+    }
     return c.json({ id });
   });
 

@@ -159,6 +159,8 @@ export interface AccessUse {
   real: boolean;
   /** Not real and not a fake: answers recorded from the real service, replayed by gespann's recording proxy. */
   recorded?: boolean;
+  /** The PR changes its code and a key is stored, but the key was withheld: gespann's server did not answer the approved key policy. */
+  withheld?: boolean;
   /** Why, in a few words: the files the PR changes, or why the fake ran. */
   why: string;
 }

@@ -103,6 +103,14 @@ export interface Project {
   access_at: string | null;
   /** The setup job whose result becomes the approved list when it ends (`settleFirstSetup`). */
   access_setup_job: number | null;
+  /**
+   * Why the project's first setup will count as approved, until a list is: "manager" when a manager's explicit
+   * action asked for it (adding the project, the Setup page, `setup_project`; `access_by` is that manager),
+   * "carried" when the upgrade carried a pending first setup over. Null: setups only propose.
+   */
+  access_request: "manager" | "carried" | null;
+  /** The recipe `access_setup_job` itself saved, written as it saved it (trigger `access_setup_snapshot`). */
+  access_setup_recipe: string | null;
   notes: string | null;
   /** Checks Codex proposed on request, until the user takes or dismisses them. */
   suggestion: string | null;
@@ -535,8 +543,19 @@ export class Db {
       this.sql.exec("alter table projects add column access_by integer");
       this.sql.exec("alter table projects add column access_at text");
       this.sql.exec("alter table projects add column access_setup_job integer");
+      this.sql.exec("alter table projects add column access_request text");
+      this.sql.exec("alter table projects add column access_setup_recipe text");
       this.carryAccessOver();
     }
+    if (!pcols.has("access_request") && pcols.has("access_recipe")) this.sql.exec("alter table projects add column access_request text");
+    if (!pcols.has("access_setup_recipe") && pcols.has("access_recipe")) this.sql.exec("alter table projects add column access_setup_recipe text");
+    // The first setup's own result, bound to that job when it saves it: the worker (of any version) marks its
+    // setup done by writing the recipe together with setup = 'ready', and only one setup of a project runs at a
+    // time. A recipe written later (another setup, a repair) never replaces it.
+    this.sql.exec(`create trigger if not exists access_setup_snapshot after update of recipe on projects
+      when new.setup = 'ready' and old.setup is not 'ready' and new.recipe is not null and new.access_setup_job is not null and new.access_recipe is null and new.access_origin is null
+        and exists (select 1 from jobs j where j.id = new.access_setup_job and j.kind = 'setup' and j.status = 'running')
+      begin update projects set access_setup_recipe = new.recipe where id = new.id; end`);
     if (!pcols.has("gate")) {
       // New projects start with the gate off; projects from before the setting keep the gate they had.
       this.sql.exec("alter table projects add column gate integer not null default 0");
@@ -1085,8 +1104,10 @@ export class Db {
     // Lite projects prepare their environment in their first run (no separate setup job).
     for (const p of this.all<Project>("select * from projects where owner_id = ? and setup = 'none' and source is null", ownerId)) {
       this.updateProject(p.id, { setup: "queued", setup_error: null });
-      // The owner (a manager) gets the setup without a click: its list counts as theirs (markFirstSetup).
-      this.markFirstSetup(p.id, this.enqueue(p.id, "setup"), ownerId);
+      const job = this.enqueue(p.id, "setup");
+      // Only a first setup someone asked for counts as approved: the recorded request of a manager (adding the
+      // project) or one the upgrade carried over. Any other setup started in the background only proposes.
+      if (p.access_request !== null && p.access_recipe === null && p.access_origin === null) this.run("update projects set access_setup_job = ?, access_setup_recipe = null where id = ?", job, p.id);
     }
   }
 
@@ -1191,24 +1212,34 @@ export class Db {
   }
 
   /**
-   * A manager starts the project's first setup through gespann: its result counts as their approval of the
-   * access list (`settleFirstSetup`). Nothing once a list was ever approved: a later setup only proposes.
+   * A manager's explicit action asks for the project's first setup: adding the project, which sets it up once
+   * an agent is ready, possibly after a restart. Recorded on the project, so the setup that follows counts as
+   * that manager's approval whenever it starts (`autoSetup`). Nothing once a list was ever approved.
    */
-  markFirstSetup(projectId: number, jobId: number, userId: number): void {
-    this.run("update projects set access_setup_job = ?, access_by = ? where id = ? and access_origin is null and access_recipe is null", jobId, userId, projectId);
+  requestFirstSetup(projectId: number, userId: number): void {
+    this.run("update projects set access_request = 'manager', access_by = ? where id = ? and access_origin is null and access_recipe is null", userId, projectId);
   }
 
   /**
-   * The first setup's list becomes the approved one once that setup job is done, as long as no run (which
-   * may repair the recipe) finished after it. Lite: the only user started the project's first run, which
-   * prepared it. Idempotent; true when it approved a list now.
+   * A manager starts the project's first setup through gespann (the Setup page, `setup_project`): the recipe
+   * this job saves counts as their approval of the access list (`settleFirstSetup`). Nothing once a list was
+   * ever approved: a later setup only proposes.
+   */
+  markFirstSetup(projectId: number, jobId: number, userId: number): void {
+    this.run("update projects set access_setup_job = ?, access_setup_recipe = null, access_request = 'manager', access_by = ? where id = ? and access_origin is null and access_recipe is null", jobId, userId, projectId);
+  }
+
+  /**
+   * The first setup's own recipe (`access_setup_recipe`, saved by that job) becomes the approved list once the
+   * job is done, whatever wrote the project's recipe since: another setup or a repair only proposes. Lite: the
+   * only user's first saved recipe counts as approved by them. Idempotent; true when it approved a list now.
    */
   settleFirstSetup(projectId: number): boolean {
     const settled = this.sql.prepare(
-      `update projects set access_recipe = recipe, access_origin = case when access_by is null then 'carried-setup' else 'first-setup' end, access_at = ?, access_setup_job = null
-       where id = ? and access_recipe is null and access_origin is null and recipe is not null and access_setup_job is not null
-         and exists (select 1 from jobs j where j.id = projects.access_setup_job and j.kind = 'setup' and j.status = 'done' and j.finished is not null
-           and not exists (select 1 from jobs r where r.project_id = projects.id and r.kind = 'run' and r.finished is not null and r.finished > j.finished))`,
+      `update projects set access_recipe = access_setup_recipe, access_origin = case when access_request = 'manager' then 'first-setup' else 'carried-setup' end,
+         access_by = case when access_request = 'manager' then access_by else null end, access_at = ?, access_setup_job = null, access_setup_recipe = null, access_request = null
+       where id = ? and access_recipe is null and access_origin is null and access_setup_recipe is not null and access_request is not null
+         and exists (select 1 from jobs j where j.id = projects.access_setup_job and j.kind = 'setup' and j.status = 'done' and j.finished is not null)`,
     ).run(now(), projectId);
     if (Number(settled.changes) > 0) return true;
     const lite = this.sql.prepare(
@@ -1227,8 +1258,10 @@ export class Db {
     const projects = this.all<{ id: number; recipe: string | null }>("select id, recipe from projects");
     for (const p of projects) {
       if (p.recipe === null) {
+        // The first setup was asked for before the upgrade, which recorded no one: its result is carried over
+        // like any saved list, not reviewed. One still queued or running when the server restarts is that setup.
         const pending = this.one<{ id: number }>("select id from jobs where project_id = ? and kind = 'setup' and status in ('queued', 'running') order by id desc limit 1", p.id);
-        if (pending) this.run("update projects set access_setup_job = ? where id = ?", pending.id, p.id);
+        this.run("update projects set access_request = 'carried', access_setup_job = ? where id = ?", pending?.id ?? null, p.id);
         continue;
       }
       const last = this.one<{ kind: string; log: string }>(

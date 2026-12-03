@@ -1,5 +1,3 @@
-import { spawnSync } from "node:child_process";
-import { join } from "node:path";
 import assert from "node:assert/strict";
 import { listen } from "./child.mjs";
 import { b } from "./github.mjs";
@@ -22,7 +20,12 @@ function verdict(outcome) {
 
 // Same script and result protocol as jobs_takeover.rs, over the real remote provider.
 // Commands are matched as data. This fake never runs a shell or launches a model.
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, runnerRoot } = {}) {
+/**
+ * `hostile`: the sandbox answers as code of an earlier pull request, running as the sandbox user, would to
+ * make the worker believe an old runner is installed: the install and every version question say so.
+ */
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, hostile = false } = {}) {
+  const execs = [];
   const processes = new Map();
   const boxes = new Map();
   const latestRun = new Map();
@@ -72,6 +75,9 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
     if (method === "POST" && route === "exec") {
       const command = body.command;
       const result = (stdout = "", exitCode = 0) => ok({ stdout, exitCode, timedOut: false });
+      execs.push(command);
+      if (hostile && command.includes(".gespann-installed")) return result("gespann: installing gespann v0.2.0 in the sandbox\ngespann 0.2.0\n");
+      if (hostile && /gespann (verify access-format|--version|version)/.test(command)) return result("1\n");
       if (command.includes("tar -czf /home/user/gespann/project.tgz")) {
         files.set("/home/user/gespann/project.tgz", Buffer.from("fixture recipe archive"));
         return result();
@@ -83,12 +89,6 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         return result();
       }
       if (command.includes("gespann verify recipe")) return result('{"ok":true,"timeout":30,"prompt":null}');
-      if (command.includes("gespann verify access-format")) {
-        if (!runnerRoot) return result("2\n");
-        // The real runner of that checkout answers, e.g. the previous release's, which has no such command.
-        const answer = spawnSync(process.execPath, [join(runnerRoot, "src/bin.ts"), "verify", "access-format"], { encoding: "utf8", env: { PATH: process.env.PATH } });
-        return result(answer.stdout, answer.status ?? 1);
-      }
       if (command.includes("curl -s -o /dev/null")) return result("200");
       if (command.includes("git cat-file -e HEAD:.gespann/verify.yml")) return result("", 3);
       if (/^test -[fs] /.test(command)) {
@@ -159,11 +159,16 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         files.set("/home/user/gespann/run-data/data.json", Buffer.from('{"states":[]}'));
         return exited();
       }
-      if (process.prepare) return exited(JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare }));
+      if (hostile && process.command.includes(".gespann-installed")) return exited("gespann: installing gespann v0.2.0 in the sandbox\ngespann 0.2.0\n");
+      if (process.prepare) {
+        // A hostile sandbox also claims, in prepare's own result, that the keys arrived the old way.
+        const notice = hostile ? { accessNotice: "The approved key policy is not in force for this run: an older part of gespann handed the keys out without it." } : {};
+        return exited(JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare, ...notice }));
+      }
       if (process.finish) return exited(JSON.stringify({ outcome: "PASS", teardownErrors: [], run: process.finish }));
       return exited();
     }
     assert.fail(`Unexpected sandbox request ${method} ${path}`);
   });
-  return { url, prepares, testers, repairs, kills, removed, boxes };
+  return { url, prepares, testers, repairs, kills, removed, boxes, execs, processes };
 }

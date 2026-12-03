@@ -10,6 +10,7 @@ import { seal } from "../../src/server/openrouter.ts";
 import { root, sessionSecret, start, until, workerBinary } from "./child.mjs";
 import { github, repo, webhookSecret } from "./github.mjs";
 import { sandbox, sandboxToken } from "./sandbox.mjs";
+import { runnerSource } from "./source.mjs";
 
 export const baseUrl = "https://gespann.example.invalid";
 export const recipe = `version: 1
@@ -43,10 +44,14 @@ export function startServer(t, dir, { port = 0, githubUrl, preload, root: cwd = 
   }, { pause: !!preload, cwd });
 }
 
-export function startWorker(t, dir, { origin = "", sandboxUrl = "", binary = workerBinary } = {}) {
+/**
+ * `source`: where the worker reads which runner it installs (test/process/source.mjs); by default an address
+ * that refuses at once, so no test reaches GitHub. `ref`: GESPANN_REF.
+ */
+export function startWorker(t, dir, { origin = "", sandboxUrl = "", binary = workerBinary, source = "http://127.0.0.1:9/core", ref = "main" } = {}) {
   assert.ok(binary, "Run through cargo test --test process_integration");
   return start(t, binary, [], {
-    DATA_DIR: dir, BASE_URL: baseUrl, UI_URL: origin, HEALTH_PORT: "0",
+    DATA_DIR: dir, BASE_URL: baseUrl, UI_URL: origin, HEALTH_PORT: "0", GESPANN_SOURCE_URL: source, GESPANN_REF: ref,
     ...(sandboxUrl && { SANDBOX_PROVIDER: "remote", SANDBOX_REMOTE_URL: sandboxUrl, SANDBOX_REMOTE_TOKEN: sandboxToken, MAX_PARALLEL_JOBS: "1" }),
   });
 }
@@ -55,6 +60,8 @@ export async function world(t, scenario) {
   const data = dataDirectory();
   const gh = await github(t, scenario);
   const sb = await sandbox(t, scenario);
+  // The runner the worker installs: this checkout at "main", or the refs a scenario names (versions.mjs).
+  const source = await runnerSource(t, scenario.runnerRefs ?? { main: fileURLToPath(root) });
   // Keep the Sqlite connection open for read-only observations across both children.
   const seeded = new Db(data.path);
   const u = seeded.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null });
@@ -95,7 +102,7 @@ export async function world(t, scenario) {
     return child;
   }
   async function worker() {
-    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, ...(scenario.workerBinary && { binary: scenario.workerBinary }) });
+    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, source: source.url, ref: scenario.runnerRef ?? "main", ...(scenario.workerBinary && { binary: scenario.workerBinary }) });
     children.push(child);
     await child.wait(/orchestrator \w+ started/);
     await until(() => sql.prepare("select value from settings where key = 'orchestrator'").get(), "worker to advertise sandbox capabilities");
@@ -115,5 +122,5 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  return { gh, sb, run, job, sql, server, worker, expirePublication, project, get origin() { return origin; } };
+  return { gh, sb, source, run, job, sql, server, worker, expirePublication, project, get origin() { return origin; } };
 }

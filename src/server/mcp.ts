@@ -585,7 +585,11 @@ const TOOLS: Tool[] = [
       if (!repo) throw new ToolError(`the gespann GitHub App cannot reach ${JSON.stringify(String(a.repo ?? ""))} for you. ${installOf(d) ? `Install it on the repository: ${installOf(d)}. ` : ""}${REPOS_NOTE}`);
       const existing = d.db.projectByRepoId(repo.repo_id);
       const id = existing?.id ?? d.db.createProject({ owner_id: user, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch });
-      if (!existing) d.db.autoSetup(user);
+      if (!existing) {
+        // Adding the project asks for its first setup: its list counts as this manager's approval (docs/access.md).
+        d.db.requestFirstSetup(id, user);
+        d.db.autoSetup(user);
+      }
       const p = d.db.project(id) as Project;
       return json({ added: !existing, project_id: p.id, repo: p.repo, setup: p.setup, url: projectUrl(d, p), next: nextFor(d, user, p) });
     },

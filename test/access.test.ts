@@ -91,7 +91,7 @@ test("a PR that changes the service's code runs against the real service; the ke
   const prepared = await prepare(c, r, [], file);
   assert.ok(prepared.ok);
   // A plain key map comes from a worker older than the approved policy: the run says so instead of staying silent.
-  assert.match(prepared.accessNotice ?? "", /approved key policy is not in force for this run: an older part of gespann sent the keys without it/);
+  assert.match(prepared.accessNotice ?? "", /approved key policy is not in force for this run: an older part of gespann handed the keys out without it/);
   assert.equal(existsSync(file), false, "prepare deletes the keys at once");
   assert.equal(readFileSync(join(c.work, "seen"), "utf8"), `up saw ${KEY}\n`);
   const access = JSON.parse(readFileSync(join(c.work, "access.json"), "utf8"));
@@ -301,4 +301,54 @@ test("lite reads the local default branch policy even when the first run targets
   git(c.root, "switch", "-q", "main");
   git(c.root, "merge", "--ff-only", "feature");
   assert.deepEqual(parseRecipe((await (await source()).recipe())!).access, parseRecipe(recipe(ACCESS)).access);
+});
+
+test("a keyless run from an older worker says the approved policy is not in force; a fork's empty file says nothing", async () => {
+  for (const fork of [false, true]) {
+    const c = repo("orchestrator/src/sandbox/macos.rs");
+    const file = join(c.root, "keys.json");
+    writeFileSync(file, "{}");
+    const prepared = await prepare(c, parseRecipe(recipe(ACCESS)), [], file, fork);
+    assert.ok(prepared.ok);
+    if (fork) assert.doesNotMatch(prepared.accessNotice ?? "", /not in force/);
+    else assert.match(prepared.accessNotice ?? "", /approved key policy is not in force for this run/);
+  }
+});
+
+test("when the server did not answer the policy, a service the PR changes is withheld and a PASS on its fake becomes BLOCKED", async () => {
+  const PNG = Buffer.from("89504e470d0a1a0a0000000d", "hex");
+  const passed = (c: RunContext) => {
+    writeFileSync(join(c.out, "a.png"), PNG);
+    writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "Works.", checks: [{ expect: "Mac starts", observed: "started", result: "pass", proof: ["a.png"] }], proof: ["a.png"] }));
+  };
+  const withheld = (c: RunContext) => {
+    const file = join(c.root, "keys.json");
+    writeFileSync(file, JSON.stringify({ withheld: "gespann's server did not answer the approved key policy (timeout)", stored: ["MAC_PROVIDER_TOKEN"] }));
+    return file;
+  };
+  const r = parseRecipe(recipe(ACCESS));
+  // The PR changes the service's code: the key it would have been a candidate for was withheld.
+  const changed = repo("orchestrator/src/sandbox/macos.rs");
+  const prepared = await prepare(changed, r, [], withheld(changed));
+  assert.ok(prepared.ok);
+  assert.match(prepared.accessNotice ?? "", /No project key in this run: gespann's server did not answer the approved key policy \(timeout\)\. A check that needs a real outside service is blocked; rerun when the server answers\./);
+  assert.equal(readFileSync(join(changed.work, "seen"), "utf8"), "up saw nothing\n");
+  const [use] = JSON.parse(readFileSync(join(changed.work, "access.json"), "utf8"));
+  assert.deepEqual([use.real, use.withheld], [false, true]);
+  passed(changed);
+  const blocked = await finish(changed, r, 1000);
+  assert.equal(blocked.outcome, "BLOCKED", "a fake answer alone cannot establish PASS for a service whose key was withheld");
+  assert.match(blocked.judged.problems.join(), /Mac sandbox provider \(MAC_PROVIDER_TOKEN\) ran as a fake: .*rerun when it answers/);
+  // An independent failure stays a failure.
+  const failing = repo("orchestrator/src/sandbox/macos.rs");
+  assert.ok((await prepare(failing, r, [], withheld(failing))).ok);
+  writeFileSync(join(failing.out, "a.png"), PNG);
+  writeFileSync(join(failing.out, "verdict.json"), JSON.stringify({ verdict: "FAIL", summary: "Broken.", checks: [{ expect: "Mac starts", observed: "crashed", result: "fail", proof: ["a.png"] }], proof: ["a.png"] }));
+  assert.equal((await finish(failing, r, 1000)).outcome, "FAIL");
+  // A PR that does not touch the service runs its fake as any run does, and its PASS stands.
+  const other = repo("web/src/pages/Run.tsx");
+  assert.ok((await prepare(other, r, [], withheld(other))).ok);
+  assert.equal(JSON.parse(readFileSync(join(other.work, "access.json"), "utf8"))[0].withheld, undefined);
+  passed(other);
+  assert.equal((await finish(other, r, 1000)).outcome, "PASS");
 });
