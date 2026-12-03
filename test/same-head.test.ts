@@ -73,7 +73,7 @@ function setup() {
     const body = JSON.stringify({ repository: { id: 42 }, action, pull_request: gh.current, sender: { login: "x", type: "User" } });
     const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "pull_request", "x-hub-signature-256": sig } })).status, 202);
-    await withPrLock(db.project(id)!, gh.current.number, async () => {});
+    await withPrLock(db.project(id)!, 7, async () => undefined); // wait for the acknowledged delivery
   };
   const start = async () => {
     const res = await server.request(`/ops/projects/${id}/runs`, { method: "POST", body: JSON.stringify({ pr: 7 }), headers: { Authorization: "Bearer adm", "content-type": "application/json" } });

@@ -10,8 +10,8 @@ const EVERY = 6 * 3600_000;
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
 
 /** Records whether the PR is merged, closed or open, as GitHub has it now. */
-export function recordPrState(db: Db, projectId: number, pr: Pick<PullRequest, "number" | "state" | "merged" | "closed_at"> & { title?: string }): void {
-  db.setPrClosed(projectId, pr.number, pr.state === "open" ? null : { at: pr.closed_at ?? now(), merged: !!pr.merged, title: pr.title ?? null });
+export function recordPrState(db: Db, projectId: number, pr: Pick<PullRequest, "number" | "state" | "merged" | "closed_at"> & { title?: string }, expectedRevision?: number): ReturnType<Db["setPrClosed"]> {
+  return db.setPrClosed(projectId, pr.number, pr.state === "open" ? null : { at: pr.closed_at ?? now(), merged: !!pr.merged, title: pr.title ?? null }, expectedRevision);
 }
 
 /**
@@ -24,13 +24,11 @@ export async function syncClosedPrs(d: { db: Db; github: () => Github }): Promis
     const p = d.db.project(candidate.project_id);
     if (!p) continue;
     await withPrLock(p, candidate.pr, async () => {
-      const closed = d.db.prClosure(p.id, candidate.pr);
-      if (closed?.merged) return;
+      const revision = d.db.prStateRevision(p.id, candidate.pr);
+      if (d.db.prClosure(p.id, candidate.pr)?.merged) return;
       const pr = await d.github().pull(p.installation_id, p.repo, candidate.pr);
       if (!sameRepository(p, pr)) return;
-      if (pr.state === "open" ? !closed : closed && !pr.merged) return;
-      recordPrState(d.db, p.id, pr);
-      marked++;
+      if (recordPrState(d.db, p.id, pr, revision) === "changed") marked++;
     }).catch((err: Error) => logError(`pr sync ${p.repo}#${candidate.pr}`, err));
   }
   return marked;

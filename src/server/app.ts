@@ -1223,9 +1223,10 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     // A late event for a PR reopened since must not cancel its new run: act on the PR as it is now.
     if (p)
       await withPrLock(p, event.number, async () => {
+        const revision = d.db.prStateRevision(p.id, event.number);
         const pr = await d.github().pull(p.installation_id, p.repo, event.number);
         if (!sameRepository(p, pr)) return;
-        recordPrState(d.db, p.id, pr);
+        if (recordPrState(d.db, p.id, pr, revision) === "stale") return;
         if (pr.state !== "open") await skipClosedRuns(d, p, pr);
       });
     if (action === "closed") return;
@@ -1238,6 +1239,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
   const fromRecipe = parseRecipe(p.recipe).trigger;
   // The target branches set on the project page take the place of the recipe's.
   const trigger: Trigger = { ...fromRecipe, branches: targetBranches(p, fromRecipe.branches) };
+  const revision = d.db.prStateRevision(p.id, event.number);
   const label = (payload.label as { name?: string } | undefined)?.name;
   if ((action === "labeled" || action === "unlabeled") && label !== trigger.label && label !== GATE_LABEL) return;
   const deps = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
@@ -1246,8 +1248,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     const pr = await d.github().pull(p.installation_id, p.repo, event.number);
     // Found by the repository's id, fetched by its stored name: only the same repository counts.
     if (!sameRepository(p, pr)) return logError("webhook", new Error(`${p.repo}#${event.number} is in another repository than the event`));
-    recordPrState(d.db, p.id, pr);
-    if (pr.state !== "open") return;
+    if (pr.state !== "open" || recordPrState(d.db, p.id, pr, revision) === "stale") return;
     const hold = d.db.hold(p.id, pr.number);
     // A person clicking "Ready for review" on a PR the gate holds releases that head. A late click
     // for an older head releases nothing: the event's head must still be the PR's head.
