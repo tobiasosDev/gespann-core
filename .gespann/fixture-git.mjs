@@ -165,7 +165,7 @@ function seedScenarioPulls(base, dataHead) {
   if (setupRepairSupported) scenarios.push({
     ...setupRepairPr, files: { [setupReleaseFile]: JSON.stringify({ summary: releaseSummary }, null, 2) + "\n" },
   });
-  if (process.env.ACCEPTANCE_PR_GOAL === "1") scenarios.push(performancePr);
+  scenarios.push(performancePr);
   const root = git([...args, "ls-tree", base]);
   return Object.fromEntries(scenarios.map(({ number, title, files }) => {
     const ref = `refs/pull/${number}/head`;

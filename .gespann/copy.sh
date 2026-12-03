@@ -121,7 +121,6 @@ case "${1:?expected stage-core, build, provider, server-module, allowlist, up or
       --env "GITHUB_COMPARE_TOKEN=${GITHUB_COMPARE_TOKEN:-}" \
       --env "ACCEPTANCE_ISSUE_GOALS=${ACCEPTANCE_ISSUE_GOALS:-0}" \
       --env "ACCEPTANCE_UPSTREAM_CI=${ACCEPTANCE_UPSTREAM_CI:-0}" \
-      --env "ACCEPTANCE_PR_GOAL=${ACCEPTANCE_PR_GOAL:-0}" \
       --env "ACCEPTANCE_CI_SCOPE=${ACCEPTANCE_CI_SCOPE:-0}" \
       --env "ACCEPTANCE_COMMIT_APPROVAL=${ACCEPTANCE_COMMIT_APPROVAL:-0}" \
       --env "ACCEPTANCE_PRE_EXISTING=${ACCEPTANCE_PRE_EXISTING:-0}" \
