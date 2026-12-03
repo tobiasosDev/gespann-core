@@ -28,7 +28,7 @@ gespann lite logs --follow   # the container's log
 gespann lite stop            # removes the container; data and sandboxes stay
 ```
 
-Your data (database, recipes, results) lives in the Docker volume `gespann-lite-data`. A new `start` keeps the volume. To free the port and database for the replacement, it stops the previous container and restores it if the new one fails to start. A new job using a rebuilt sandbox image recreates its old sandbox, so its cached Docker images and builds are rebuilt as needed.
+Your data (database, recipes, results) lives in the Docker volume `gespann-lite-data`. A new `start` keeps the volume. To free the port and database for the replacement, it stops the previous container and restores it if the new one fails to start. If a start is interrupted, run `gespann lite start` again. It restores any interrupted replacement before starting, or finishes cleanup if the replacement was already ready. `gespann lite stop` also removes containers from an interrupted replacement. Start and stop use loopback UDP port 3737 to prevent overlapping changes. A new job using a rebuilt sandbox image recreates its old sandbox, so its cached Docker images and builds are rebuilt as needed.
 
 ## Connect your coding agent
 
@@ -67,7 +67,7 @@ Codex runs the tester. Two ways:
 
 For a service running on your machine, use `host.docker.internal` in the sandbox recipe or model URL. With Docker Desktop or OrbStack, this can reach host loopback services. On Linux Docker Engine, it resolves to the Docker host gateway. Bind the service to a host address reachable from Docker (a loopback-only listener is unreachable). For commands running in containers launched by the sandbox’s own Docker, pass the outer sandbox’s host address or hostname mapping to those containers as well.
 
-Set `GESPANN_REF` when starting Lite to run a different version of the runner. With that override, jobs fetch the ref from GitHub and may install npm dependencies.
+Set `GESPANN_REF` when starting Lite to run a different version of the runner. Jobs fetch the requested ref from GitHub and may install npm dependencies. Older or custom sandbox images without the bundled runner use the same Git install path, with `main` as the default ref.
 
 ## What lite does not have
 

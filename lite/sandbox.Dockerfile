@@ -11,7 +11,7 @@ WORKDIR /app
 COPY package.json package-lock.json tsconfig.json tsconfig.build.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY src ./src
-RUN npm run prepare && npm prune --omit=dev
+RUN npm run build:runner && npm prune --omit=dev
 
 FROM ${LITE_RUNNER_IMAGE} AS bundled
 

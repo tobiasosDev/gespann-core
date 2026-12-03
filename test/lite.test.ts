@@ -343,7 +343,7 @@ test("launcher: build both images and replace the old container only after readi
       builds++;
       build = args[2]!.split("=")[1]!;
     }
-    if (args[0] === "container") return { status: 0, stdout: "old true" };
+    if (args[0] === "container") return { status: 0, stdout: `old ${CONTAINER} running` };
     if (args[0] === "create") return { status: 0, stdout: "next" };
     if (args[0] === "inspect") return { status: 0, stdout: ++probes === 1 ? "running starting" : "running healthy" };
     return { status: 0, stdout: "" };
@@ -366,14 +366,50 @@ test("launcher: build both images and replace the old container only after readi
   assert.match(out.at(-1)!, /claude mcp add/);
 });
 
+test("launcher: start and stop cannot mutate a live replacement", async () => {
+  const fake: Docker = (args) => ({
+    status: 0,
+    stdout: args[0] === "image" ? `build sha256:${args.at(-1)}`
+      : args[0] === "create" ? "next"
+      : args[0] === "inspect" ? "running healthy" : "",
+  });
+  let enter!: () => void;
+  let finish!: (ready: boolean) => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const ready = new Promise<boolean>((resolve) => { finish = resolve; });
+  const flags = { source: liteSource(), root: "/Users/me" };
+  const say = () => undefined;
+  const start = liteCommand("start", flags, say, fake, () => {
+    enter();
+    return ready;
+  });
+  await entered;
+  try {
+    const unexpected: Docker = () => assert.fail("a second launcher must not reach Docker");
+    await assert.rejects(async () => liteCommand("start", flags, say, unexpected), /another Lite command/);
+    await assert.rejects(async () => liteCommand("stop", {}, say, unexpected), /another Lite command/);
+  } finally {
+    finish(true);
+    await start;
+  }
+  await liteCommand("stop", {}, say, fake);
+});
+
 test("launcher: prints Docker's start error or service logs and restores the old container", async () => {
   for (const error of ["address already in use", "orchestrator: database failed"]) {
     const calls: string[][] = [];
+    let created = false;
     const fake: Docker = (args) => {
       calls.push(args);
       if (args[0] === "image") return { status: 0, stdout: `build sha256:${args.at(-1) === IMAGE ? IMAGE : SANDBOX_IMAGE}` };
-      if (args[0] === "container") return { status: 0, stdout: "old true" };
-      if (args[0] === "create") return { status: 0, stdout: "next" };
+      if (args[0] === "container") return {
+        status: 0,
+        stdout: created ? `old ${CONTAINER} exited\nnext ${CONTAINER}-next exited old:true` : `old ${CONTAINER} running`,
+      };
+      if (args[0] === "create") {
+        created = true;
+        return { status: 0, stdout: "next" };
+      }
       if (args[0] === "start" && args[1] === "next" && error.startsWith("address")) return { status: 1, stdout: "", stderr: error };
       if (args[0] === "inspect") return { status: 0, stdout: "exited" };
       if (args[0] === "logs") return { status: 0, stdout: "", stderr: error };
@@ -381,20 +417,100 @@ test("launcher: prints Docker's start error or service logs and restores the old
     };
     const out: string[] = [];
     await assert.rejects(async () => liteCommand("start", { source: liteSource(), root: "/Users/me" }, (s) => out.push(s), fake), new RegExp(error));
-    assert.deepEqual(calls.slice(-2), [["rm", "-f", "next"], ["start", "old"]]);
+    assert.deepEqual(calls.slice(-2), [["start", "old"], ["rm", "next"]]);
     assert.ok(!out.some((s) => s.includes("lite runs")));
   }
 });
 
+const oldId = "a".repeat(64);
+const pendingId = "b".repeat(64);
+const backup = `${CONTAINER}-previous-${oldId.slice(0, 12)}`;
+const candidateName = `${CONTAINER}-next`;
+
+for (const { phase, current, pending, previous, restore, legacy } of [
+  { phase: "candidate created", current: "running", pending: "created" },
+  { phase: "old stopped", current: "exited", pending: "created", restore: true },
+  { phase: "candidate started", current: "exited", pending: "running", restore: true },
+  { phase: "restart policy enabled", current: "exited", pending: "restarting", restore: true },
+  { phase: "old renamed", pending: "running", previous: true, restore: true },
+  { phase: "old launcher renamed the previous container", pending: "running", previous: true, restore: true, legacy: true },
+  { phase: "rollback stopped the candidate", pending: "exited", previous: true, restore: true },
+  { phase: "rollback renamed the old container back", current: "exited", pending: "exited", restore: true },
+  { phase: "rollback restarted the old container", current: "running", pending: "exited" },
+  { phase: "candidate promoted", current: "running", previous: true },
+  { phase: "cold start interrupted", pending: "running" },
+  { phase: "previously stopped", current: "exited", pending: "running" },
+]) {
+  test(`launcher: recovers after ${phase}`, async () => {
+    const calls: string[][] = [];
+    const old = new Map<string, { id: string; state: string; previous?: string }>();
+    if (current) old.set(CONTAINER, { id: previous ? pendingId : oldId, state: current });
+    if (previous) old.set(backup, { id: oldId, state: "exited" });
+    if (pending) old.set(candidateName, {
+      id: pendingId,
+      state: pending,
+      previous: legacy ? undefined : phase === "cold start interrupted" ? "none" : `${oldId}:${phase !== "previously stopped"}`,
+    });
+
+    const fake: Docker = (args) => {
+      calls.push(args);
+      const [verb, id, target] = args;
+      const container = [...old].find(([, c]) => c.id === (verb === "rm" ? args.at(-1) : id));
+      if (verb === "container" && id === "ls") return {
+        status: 0,
+        stdout: [...old].map(([name, c]) => `${c.id} ${name} ${c.state} ${c.previous ?? ""}`).join("\n"),
+      };
+      if (verb === "image") return { status: 0, stdout: `build sha256:${args.at(-1)}` };
+      if (verb === "create") {
+        assert.ok(!old.has(candidateName), "the abandoned candidate was removed before creating another");
+        old.set(candidateName, { id: "fresh", state: "created" });
+        return { status: 0, stdout: "fresh" };
+      }
+      if (verb === "inspect") return { status: 0, stdout: "running healthy" };
+      if (container) {
+        const [name, c] = container;
+        if (verb === "stop") c.state = "exited";
+        if (verb === "start") {
+          assert.ok([...old.values()].every((other) => other === c || !["running", "restarting"].includes(other.state)));
+          c.state = "running";
+        }
+        if (verb === "rename") {
+          assert.ok(!old.has(target!));
+          old.delete(name);
+          old.set(target!, c);
+        }
+        if (verb === "rm") old.delete(name);
+      }
+      return { status: 0, stdout: "" };
+    };
+
+    await liteCommand("start", { source: liteSource(), root: "/Users/me" }, () => undefined, fake, async () => true);
+    const recovery = calls.slice(0, calls.findIndex(([verb]) => verb === "create"));
+    assert.equal(recovery.some(([verb, id]) => verb === "start" && id === oldId), !!restore);
+    if (previous && !pending) assert.ok(recovery.some(([verb, id]) => verb === "rm" && id === oldId));
+    assert.deepEqual([...old].map(([name, c]) => [name, c.id, c.state]), [[CONTAINER, "fresh", "running"]]);
+  });
+}
+
 test("launcher: source validation and stop keeps the data", async () => {
   let have = false;
-  const fake: Docker = ([verb]) => ({ status: verb === "container" && !have ? 1 : 0, stdout: "" });
+  const calls: string[][] = [];
+  const fake: Docker = (args) => {
+    calls.push(args);
+    return {
+      status: 0,
+      stdout: args[0] === "container" && have ? `${pendingId} ${candidateName} running\n${oldId} ${backup} exited` : "",
+    };
+  };
   const out: string[] = [];
   await assert.rejects(async () => liteCommand("start", { source: join(liteSource(), "nope"), root: "/Users/me" }, () => undefined, fake), /no lite\/Dockerfile/);
-  liteCommand("stop", {}, (s) => out.push(s), fake);
+  await liteCommand("stop", {}, (s) => out.push(s), fake);
   assert.match(out.at(-1)!, new RegExp(`${CONTAINER} is not running`));
   have = true;
-  liteCommand("stop", {}, (s) => out.push(s), fake);
+  liteCommand("status", {}, (s) => out.push(s), fake);
+  assert.match(out.at(-1)!, /unfinished start; run gespann lite start to recover/);
+  await liteCommand("stop", {}, (s) => out.push(s), fake);
+  assert.deepEqual(calls.slice(-2), [["rm", "-f", pendingId], ["rm", "-f", oldId]]);
   assert.match(out.at(-1)!, /volume gespann-lite-data\) and the sandboxes stay/);
   assert.throws(() => liteCommand("restart", {}, () => undefined, fake), /usage: gespann lite/);
 });

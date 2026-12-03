@@ -1,5 +1,6 @@
 import { spawnSync, type SpawnSyncOptions } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { createSocket } from "node:dgram";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -18,6 +19,9 @@ export const SANDBOX_IMAGE = "gespann-lite-sandbox";
 export const VOLUME = "gespann-lite-data";
 export const DEFAULT_SOURCE = "https://github.com/tobiasosDev/gespann-core.git#main";
 export const DEFAULT_PORT = 3737;
+const NEXT = `${CONTAINER}-next`;
+const PREVIOUS_LABEL = "org.gespann.lite.previous";
+const previousName = (id: string) => `${CONTAINER}-previous-${id.slice(0, 12)}`;
 /** Passed through only when the caller has them set: Codex against an own Responses API endpoint. */
 export const PASS_THROUGH = ["CODEX_BASE_URL", "CODEX_API_KEY", "CODEX_MODEL", "GESPANN_REF"] as const;
 
@@ -64,7 +68,7 @@ export function createArgs(o: Pick<LiteOptions, "port" | "root">, sandboxImage: 
   return [
     "create",
     "--name",
-    `${CONTAINER}-next`,
+    NEXT,
     "-p",
     `127.0.0.1:${o.port}:3000`,
     "-v",
@@ -153,9 +157,81 @@ async function waitReady(id: string, port: number, startId: string, run: Docker,
   throw new Error(`gespann lite did not become ready (${status}). The UI and orchestrator must both start.${detail ? `\n${detail}` : ""}`);
 }
 
+// Lite uses the local Docker engine. A loopback UDP bind serializes its launchers across users
+// and working directories, and the OS releases it on exit, including SIGKILL or a reboot.
+async function withLock<T>(action: () => Promise<T> | T): Promise<T> {
+  const socket = createSocket("udp4");
+  try {
+    await new Promise<void>((ready, reject) => {
+      socket.once("error", reject);
+      socket.bind(DEFAULT_PORT, "127.0.0.1", ready);
+    });
+    return await action();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EADDRINUSE") {
+      throw new Error("another Lite command is running or UDP port 3737 is in use; free the port or wait, then try again");
+    }
+    throw e;
+  } finally {
+    await new Promise<void>((closed) => socket.close(closed));
+  }
+}
+
+interface LiteContainer {
+  id: string;
+  name: string;
+  state: string;
+  previous?: string;
+}
+
+function containers(run: Docker): LiteContainer[] {
+  const rows = must(run([
+    "container", "ls", "--all", "--no-trunc",
+    "--filter", `name=^/${CONTAINER}(-next|-previous-[a-f0-9]{12})?$`,
+    "--format", `{{.ID}} {{.Names}} {{.State}} {{.Label "${PREVIOUS_LABEL}"}}`,
+  ], quiet), "listing Lite containers");
+  if (!rows) return [];
+  return rows.split("\n").map((row) => {
+    const [id, name, state, previous] = row.trim().split(" ");
+    return { id: id!, name: name!, state: state!, previous };
+  }).filter(({ id, name }) => name === CONTAINER || name === NEXT || name === previousName(id));
+}
+
+function active(c: LiteContainer): boolean {
+  return ["running", "restarting", "paused"].includes(c.state);
+}
+
+function reconcile(run: Docker): LiteContainer | undefined {
+  const all = containers(run);
+  const current = all.find(({ name }) => name === CONTAINER);
+  const next = all.find(({ name }) => name === NEXT);
+  const backups = all.filter(({ name }) => name !== CONTAINER && name !== NEXT);
+  if (current && !next) {
+    // Promotion is the commit point. Previous containers left after it are only cleanup.
+    for (const { id } of backups) must(run(["rm", id], quiet), "removing the previous Lite container");
+    return current;
+  }
+  // Older launchers left the same names without the label. Restore the old instance if it exists.
+  const [previousId, wasRunning] = next?.previous?.split(":") ?? [];
+  const old = previousId ? all.find(({ id }) => id === previousId) : (current ?? backups[0]);
+  if (next) must(run(["stop", next.id], quiet), "stopping the interrupted Lite replacement");
+  if (old) {
+    if (old.name !== CONTAINER) must(run(["rename", old.id, CONTAINER], quiet), "restoring the previous Lite container name");
+    if (wasRunning !== "false" && (next || backups.length > 0) && !active(old)) {
+      must(run(["start", old.id], quiet), "restarting the previous Lite container");
+      old.state = "running";
+    }
+  }
+  // Keep the label available until restoration is complete, so recovery itself can be interrupted.
+  if (next) must(run(["rm", next.id], quiet), "removing the interrupted Lite replacement");
+  return old;
+}
+
 async function start(o: LiteOptions, say: (s: string) => void, run: Docker, probe: Probe): Promise<void> {
   must(run(["version", "--format", "{{.Server.Version}}"], quiet), "docker version: is Docker running?");
   if (!isGitUrl(o.source) && !existsSync(join(o.source, "lite", "Dockerfile"))) throw new Error(`--source ${o.source} has no lite/Dockerfile: give a gespann-core checkout or a git URL`);
+
+  const old = reconcile(run);
 
   // Older images don't have the paired runner or the new readiness checks.
   const format = '{{index .Config.Labels "org.gespann.lite.build"}} {{.Id}}';
@@ -181,45 +257,37 @@ async function start(o: LiteOptions, say: (s: string) => void, run: Docker, prob
 
   // The port and SQLite volume cannot be shared while both instances run. Keep the old
   // container intact until the candidate is ready, so failure can restart the old one.
-  const old = run(["container", "inspect", "--format", "{{.Id}} {{.State.Running}}", CONTAINER], quiet).stdout.trim();
-  const [oldId, wasRunning] = old.split(" ");
   const startId = randomUUID();
-  const next = must(run(createArgs(o, sandbox, ui, startId), quiet), `creating ${CONTAINER}`);
+  const create = createArgs(o, sandbox, ui, startId);
+  create.splice(1, 0, "--label", `${PREVIOUS_LABEL}=${old ? `${old.id}:${active(old)}` : "none"}`);
   const abort = new AbortController();
   const cancel = () => abort.abort();
-  process.once("SIGINT", cancel);
-  process.once("SIGTERM", cancel);
-  let stoppedOld = false;
-  let renamedOld = false;
+  process.on("SIGINT", cancel);
+  process.on("SIGTERM", cancel);
   try {
-    if (oldId && wasRunning === "true") {
+    const next = must(run(create, quiet), `creating ${CONTAINER}`);
+    if (old && active(old)) {
       say(`replacing the running ${CONTAINER} container`);
-      must(run(["stop", oldId], quiet), `stopping the existing ${CONTAINER}`);
-      stoppedOld = true;
+      must(run(["stop", old.id], quiet), `stopping the existing ${CONTAINER}`);
     }
     must(run(["start", next], quiet), `starting ${CONTAINER}`);
     await waitReady(next, o.port, startId, run, probe, abort.signal);
     abort.signal.throwIfAborted();
     must(run(["update", "--restart=unless-stopped", next], quiet), `setting ${CONTAINER}'s restart policy`);
-    if (oldId) {
-      must(run(["rename", oldId, `${CONTAINER}-previous-${oldId.slice(0, 12)}`], quiet), `renaming the existing ${CONTAINER}`);
-      renamedOld = true;
-    }
+    if (old) must(run(["rename", old.id, previousName(old.id)], quiet), `renaming the existing ${CONTAINER}`);
     must(run(["rename", next, CONTAINER], quiet), `naming the new ${CONTAINER}`);
   } catch (e) {
-    const rollback = [
-      run(["rm", "-f", next], quiet),
-      ...(oldId && renamedOld ? [run(["rename", oldId, CONTAINER], quiet)] : []),
-      ...(oldId && stoppedOld ? [run(["start", oldId], quiet)] : []),
-    ];
-    const failed = rollback.filter((r) => r.status !== 0);
-    if (failed.length) throw new Error(`${String(e)}\nCould not restore the previous start: ${failed.map((r) => r.stderr?.trim() || `docker exit ${r.status}`).join("; ")}`);
+    try {
+      reconcile(run);
+    } catch (recoveryError) {
+      throw new Error(`${String(e)}\nCould not recover the previous start: ${String(recoveryError)}. Retry with gespann lite start.`);
+    }
     throw e;
   } finally {
     process.off("SIGINT", cancel);
     process.off("SIGTERM", cancel);
   }
-  if (oldId) must(run(["rm", oldId], quiet), "removing the previous container");
+  if (old) must(run(["rm", old.id], quiet), "removing the previous container");
   say(startedText(o.port, o.root));
 }
 
@@ -227,17 +295,24 @@ async function start(o: LiteOptions, say: (s: string) => void, run: Docker, prob
 export function liteCommand(sub: string | undefined, flags: Record<string, string | boolean>, say: (s: string) => void, run: Docker = docker, probe: Probe = probePort): Promise<void> | void {
   switch (sub) {
     case "start":
-      return start(liteOptions(flags), say, run, probe);
-    case "stop": {
-      if (run(["container", "inspect", CONTAINER], quiet).status !== 0) return say(`${CONTAINER} is not running`);
-      must(run(["rm", "-f", CONTAINER], quiet), `docker rm ${CONTAINER}`);
-      return say(`stopped ${CONTAINER}; its data (volume ${VOLUME}) and the sandboxes stay`);
-    }
+      return withLock(() => start(liteOptions(flags), say, run, probe));
+    case "stop":
+      return withLock(() => {
+        const all = containers(run);
+        if (!all.length) return say(`${CONTAINER} is not running`);
+        for (const { id } of all) must(run(["rm", "-f", id], quiet), `stopping ${CONTAINER}`);
+        say(`stopped ${CONTAINER}; its data (volume ${VOLUME}) and the sandboxes stay`);
+      });
     case "status": {
-      const r = run(["container", "inspect", "--format", "{{.State.Status}} since {{.State.StartedAt}}", CONTAINER], quiet);
-      if (r.status !== 0) return say(`${CONTAINER} is not running; start it with gespann lite start`);
-      const ports = run(["port", CONTAINER, "3000/tcp"], quiet).stdout.trim();
-      return say(`${CONTAINER}: ${r.stdout.trim()}${ports ? `, on ${ports.split("\n")[0]}` : ""}`);
+      const all = containers(run);
+      const current = all.find(({ name }) => name === CONTAINER);
+      if (all.some(({ name }) => name === NEXT) || (!current && all.length)) {
+        return say(`${CONTAINER}: unfinished start; run gespann lite start to recover or gespann lite stop to remove it`);
+      }
+      if (!current) return say(`${CONTAINER} is not running; start it with gespann lite start`);
+      const state = must(run(["container", "inspect", "--format", "{{.State.Status}} since {{.State.StartedAt}}", current.id], quiet), "checking Lite status");
+      const ports = run(["port", current.id, "3000/tcp"], quiet).stdout.trim();
+      return say(`${CONTAINER}: ${state}${ports ? `, on ${ports.split("\n")[0]}` : ""}`);
     }
     case "logs": {
       const tail = typeof flags.tail === "string" && /^\d+$/.test(flags.tail) ? flags.tail : "200";
