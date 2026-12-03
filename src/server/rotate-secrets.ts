@@ -131,3 +131,21 @@ export function migrateSecrets(config: Config): number {
     db.sql.close();
   }
 }
+
+/** Repair an overridden field online using the key the running replicas already share. */
+export function repairGithubSecret(config: Config, field: string): void {
+  const name = APP_SECRETS.find((key) => key === field);
+  if (!name || !config.github[name]) throw new Error("Select an overridden GitHub App field: privateKey, webhookSecret or clientSecret.");
+  const db = new Db(config.dbPath);
+  try {
+    db.sql.exec("begin immediate");
+    validateStoredSecrets(config, db);
+    const row = JSON.parse(db.setting("github_app") ?? "null");
+    if (!row?.sealed) throw new Error("No encrypted GitHub App configuration is stored.");
+    row[name] = seal(config.sessionSecret, config.github[name]!);
+    db.setSetting("github_app", JSON.stringify(row));
+    db.sql.exec("commit");
+  } finally {
+    db.sql.close();
+  }
+}
