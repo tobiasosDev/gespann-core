@@ -227,7 +227,7 @@ impl Sandboxes for Ssh {
     }
 
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
-        let r = self.raw("nproc; awk '/^MemTotal:/ { print $2 }' /proc/meminfo", None, Duration::from_secs(60)).await?;
+        let r = self.raw("case $(uname -s) in Darwin) sysctl -n hw.ncpu; echo $(( $(sysctl -n hw.memsize) / 1024 ));; Linux) getconf _NPROCESSORS_ONLN; awk '/^MemTotal:/ { print $2 }' /proc/meminfo;; esac", None, Duration::from_secs(60)).await?;
         if r.code != Some(0) {
             bail!("ssh {}: {}", self.o.host, head(r.err().trim(), 200));
         }

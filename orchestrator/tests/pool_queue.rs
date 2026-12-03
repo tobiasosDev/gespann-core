@@ -248,35 +248,69 @@ async fn macos_projects_go_to_the_macos_provider_and_wait_without_one() {
 }
 
 #[tokio::test]
-async fn an_unreachable_mac_service_leaves_the_linux_provider_running() {
-    // A service that answers /info with 404, as an app without the macOS service does.
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/hosted/macos-sandboxes", l.local_addr().unwrap());
-    tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        while let Ok((mut s, _)) = l.accept().await {
-            let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf).await;
-            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\nconnection: close\r\n\r\nnot found").await;
-        }
-    });
+async fn a_stalled_provider_does_not_hold_the_healthy_queue_and_can_recover() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn remote(ready: Arc<AtomicBool>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let ready = ready.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0; 4096];
+                    if socket.read(&mut buf).await.is_err() {
+                        return;
+                    }
+                    if !ready.load(Ordering::Relaxed) {
+                        let _ = socket.read_to_end(&mut Vec::new()).await;
+                        return;
+                    }
+                    let body = r#"{"kind":"fixture","home":"/home/fixture","maxJobs":1}"#;
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        url
+    }
+
+    let mac_ready = Arc::new(AtomicBool::new(false));
+    let mac = remote(mac_ready.clone()).await;
+    let linux = remote(Arc::new(AtomicBool::new(true))).await;
     let dir = tempfile::tempdir().unwrap();
-    let token = "m".repeat(32);
-    let cfg = Config::from(|k| {
-        let v = match k {
-            "SANDBOX_PROVIDER" => "ssh".to_string(),
-            "SSH_HOST" => "ci@linux".to_string(),
-            "SANDBOX_PROVIDER_MACOS" => "remote".to_string(),
-            "MACOS_SANDBOX_REMOTE_URL" => url.clone(),
-            "MACOS_SANDBOX_REMOTE_TOKEN" => token.clone(),
-            "MAX_PARALLEL_JOBS" => "2".to_string(),
-            "DATA_DIR" => dir.path().to_string_lossy().into_owned(),
+    let cfg = Config::from(|key| {
+        Some(match key {
+            "SANDBOX_PROVIDER" | "SANDBOX_PROVIDER_MACOS" => "remote".into(),
+            "SANDBOX_REMOTE_URL" => linux.clone(),
+            "MACOS_SANDBOX_REMOTE_URL" => mac.clone(),
+            "SANDBOX_REMOTE_TOKEN" | "MACOS_SANDBOX_REMOTE_TOKEN" => "m".repeat(32),
+            "DATA_DIR" => dir.path().display().to_string(),
             _ => return None,
-        };
-        Some(v)
-    })
-    .unwrap();
-    let pool = tokio::time::timeout(Duration::from_secs(20), Pool::from_config(&cfg)).await.expect("no long wait").expect("the Linux provider still starts");
-    assert!(pool.serves(Platform::Linux));
-    assert!(!pool.serves(Platform::Macos));
+        })
+    }).unwrap();
+
+    let pool = Pool::from_config(&cfg);
+    let db = Db::memory().unwrap();
+    user_with_setups(&db, 1, "owner", 2);
+    db.with(|c| c.execute("update projects set platform = 'macos' where id = 2", [])).unwrap();
+    let ui = silent_ui().await;
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::run(ctx, "me".into(), stop.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while running_on(&db, "linux") == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("Linux starts before the Mac provider answers");
+    assert_eq!(running_on(&db, "macos"), 0);
+    mac_ready.store(true, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while running_on(&db, "macos") == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("macOS starts after reconnecting, without a restart");
+    stop.cancel();
+    task.await.unwrap().unwrap();
 }
