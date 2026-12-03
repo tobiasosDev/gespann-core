@@ -17,6 +17,8 @@ if [[ -n "${A11Y_PR_BASE_SHA:-}${A11Y_PR_HEAD_SHA:-}" ]]; then
   echo "+++ accessibility exemptions"
   node scripts/check-a11y-allowlist.mjs "${A11Y_PR_BASE_SHA:-}" "${A11Y_PR_HEAD_SHA:-}"
 fi
+echo "+++ scan new commits for secrets"
+.buildkite/jobs/scan-secrets.sh
 echo "--- npm ci"
 npm ci --no-audit --no-fund
 echo "+++ audit (runtime dependencies)"
