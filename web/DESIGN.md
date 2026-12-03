@@ -4,7 +4,7 @@ Read this before you change anything in `web/`. Pages compose the primitives bel
 
 ## Look: paper and night
 
-The app wears the look of gespann.app, so the landing page and the product read as one system (cloud `docs/DESIGN.md` describes the landing side). By day cool paper, after dark indigo night; the sidebar is night indigo in both. Indigo is the one accent. Archivo carries the text, Geist Pixel only the page titles gespann names ("Projects", "Settings") and verdict words ("Failed" beside a run's title, the mark in `VerdictMark`), Fragment Mono what users copy. A user's own words (a PR title, a repository name) stay in Archivo.
+The app wears the look of gespann.app, so the landing page and the product read as one system (cloud `docs/DESIGN.md` describes the landing side). By day cool paper, after dark indigo night; the sidebar is night indigo in both. Indigo is the one accent. Archivo carries the text, Geist Pixel only the page titles gespann names ("Projects", "Settings") and verdict words ("Failed" in a run's verdict band, the mark in `VerdictMark`), Fragment Mono what users copy. A user's own words (a PR title, a repository name) stay in Archivo.
 
 The theme follows the system. The switch at the foot of the sidebar (also in the phone's drawer) picks light or dark and is remembered in this browser (`localStorage` key `gespann-theme`, `web/src/theme.ts`). `web/public/theme.js` runs in the `<head>` before the first paint and sets the `dark` class, so a reload never flashes the other theme; it is a file, not inline, because the CSP allows no inline script. Changing the theme has no transition, so it also respects reduced motion.
 
@@ -82,7 +82,9 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `Button`, `LinkButton` | Actions. `default` for the one main action of a view, `outline` for a second, `ghost` in rows and toolbars, `danger` to delete or stop. `size`: `md`, `sm`, `icon`, `icon-sm` (give icon buttons an `aria-label`). `md` and `icon` are 44 px high on phones; `touch` and `icon-touch` up to 1023 px, for the top bar and the drawer. `size={null}` sets no height, for a button whose content sets it (two lines). |
 | `Badge` | A short state next to a name ("in the recipe"). Not for run or PR states. |
 | `OutcomeBadge` | How a run, PR or job stands, in the words of `outcome.ts`, with its glyph. `verdict` makes it the large one beside a run's title, the word in Geist Pixel. |
-| `VerdictMark` | The verdict itself, the first thing to read on a run. The only place capitals are used. |
+| `VerdictBand` | The top of a run page: the verdict word (the page's h1), whose problem it is, the counts, the reason, notes and the one primary action. See "The run page" below. |
+| `Fold` | A part that starts closed and says what it holds ("27 passed checks"). Opens for printing; `open` and `onOpenChange` let a link open it. |
+| `VerdictMark` | A verdict in a small space (lists, the gallery). The only place capitals are used. |
 | `OutcomeIcon` | The outcome's glyph in its tone, e.g. in front of each check. |
 | `Card`, `CardHeader` | A bordered surface for one thing (a setup step, a report). Not for every block. |
 | `PageHeader` | The top of every page: the only `h1` (in `font-display`), a line of context, the page's actions (they wrap on phones). |
@@ -130,6 +132,16 @@ One source: `web/src/outcome.ts` (`OUTCOMES`, `outcomeOf(run)`, `countText`). It
 | `cancelled` | Cancelled | | muted | Someone stopped this run before it finished. |
 
 Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Capitals appear only as the mark inside `VerdictMark`. A gespann error is never red: red means the PR is broken. It shows the hollow dashed grey ring (`CircleDashed`, the comment's `untested` icon), never the Skipped icon, which is a verdict.
+
+## The run page
+
+People land on a run from the PR's check, mostly because something failed. The page answers in this order: did my PR break something, what exactly, where is the proof, what do I do next. `web/src/run-state.ts` (no React, tested in `test/run-state.test.ts`) decides what the band says for each state; `pages/Run.tsx` lays it out.
+
+- The band's form says whose problem it is, so it reads without colour too: `verdict` is solid (the tester judged the PR: Passed, Failed, Skipped), `copy` has a hatched leading edge (Blocked: the test copy lacked something), `untested` is a dashed outline on grey (nothing was judged: Could not test, Merge conflict, Superseded, Cancelled, and Waiting for checks after the PR's other checks failed), `live` is quiet (Running, Queued, Waiting for checks). The line under the word always says whose problem it is in words.
+- One filled button: the next step for that state. Everything else is outlined.
+- Below the title come only what failed, what was blocked and what is already broken on the base branch, each as a card with its screenshot on the mat. Passed checks fold away with their count; with nothing to look at they open by themselves. Six or more to look at get a short index of links first.
+- Every check, goal, target, flag and loose screenshot has its own address (`#check-5`); a link opens the fold it sits in, scrolls to it and moves focus there. The link button on each card copies it.
+- A screenshot the verdict cites but the server does not have shows a dashed frame that says so; the finding stands.
 
 ## Rules
 

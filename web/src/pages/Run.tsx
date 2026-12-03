@@ -1,16 +1,16 @@
-import { Timeline } from "../components/Timeline.tsx";
-import { canRun } from "../api.ts";
-import { ChevronLeft, ChevronRight, CircleDot, Database, ExternalLink, Flag, Image, ListChecks, Play, Plug, RotateCw, SquareTerminal } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
+import { Check as CheckIcon, Database, ExternalLink, Link2, Plug, RotateCw } from "lucide-react";
+import { type MouseEvent, type ReactNode, useState } from "react";
 import { ago, api, attempt, changeLabel, duration, type Check, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
 import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/Live.tsx";
-import { type ProofShot, ProofShots, ProofStrip, sizeCell, thumbOf } from "../components/RunProof.tsx";
-import { navigate, useResource, useTick } from "../live.ts";
-import { cutsOf, sizeOfFile } from "../sizes.ts";
+import { MissingProof, type ProofShot, ProofPreview, ProofShots, sizeCell } from "../components/RunProof.tsx";
+import { Timeline } from "../components/Timeline.tsx";
 import { PageState } from "../components/states.tsx";
-import { Badge, Button, Card, CardHeader, Empty, LinkButton, Log, MediaImage, MediaVideo, Mono, VideoLength } from "../components/ui.tsx";
+import { Button, Card, CardHeader, Empty, Fold, LinkButton, Log, Mono, Notice, Section, VerdictBand } from "../components/ui.tsx";
 import { cn } from "../cn.ts";
-import { Link, RunStatus } from "../nav.tsx";
+import { navigate, setHash, useHash, useResource, useTick } from "../live.ts";
+import { Link } from "../nav.tsx";
+import { type Action, bandOf, ERROR_STEPS } from "../run-state.ts";
+import { cutsOf, sizeOfFile } from "../sizes.ts";
 
 // The part of the recording that shows the change, and that part per state of the PR's feature flags (orchestrator/src/jobs/run.rs).
 const CLIP = "change.mp4";
@@ -33,7 +33,6 @@ const minutes = (s: number) => {
   return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
 };
 const GOAL_RESULT = { met: "pass", missed: "fail", blocked: "blocked" } as const;
-const GOAL = { met: RESULT_ICON.pass, missed: RESULT_ICON.fail, blocked: RESULT_ICON.blocked };
 
 /**
  * The goal's issue page. Runs from before goals carried it: `#12` is an issue of the run's repository,
@@ -49,6 +48,23 @@ function issueUrl(repo: string, g: Goal): string | null {
 const tracker = (url: string | null) =>
   url?.startsWith("https://linear.app/") ? "Linear" : url?.startsWith("https://github.com/") ? "GitHub" : url && /\/browse\/[A-Za-z][A-Za-z0-9]*-\d+$/.test(url) ? "Jira" : null;
 
+function IssueLink({ repo, goal }: { repo: string; goal: Goal }) {
+  const url = issueUrl(repo, goal);
+  const where = tracker(url);
+  return (
+    <span className="inline-flex min-w-0 items-center gap-2">
+      {url ? (
+        <a href={url} target="_blank" rel="noreferrer" className="truncate font-mono text-small underline-offset-2 hover:text-foreground hover:underline">
+          {goal.issue}
+        </a>
+      ) : (
+        <span className="truncate font-mono text-small">{goal.issue}</span>
+      )}
+      {where && <span className="shrink-0 text-small">{where}</span>}
+    </span>
+  );
+}
+
 /** "2 passed, 1 failed, 1 is running" for the tester's plan while it works. */
 function liveSummary(p: Progress): string {
   const n = (r: string) => p.checks.filter((c) => c.result === r).length;
@@ -60,96 +76,53 @@ function liveSummary(p: Progress): string {
   return `The tester planned ${p.checks.length} checks after reading the change. ${parts.join(", ")}.`;
 }
 
-/** The worst result of a list: a failure the PR caused, then a blocked one, else passed. */
-function worst(results: (Check["result"] | undefined)[]): Check["result"] {
-  return results.includes("fail") ? "fail" : results.includes("blocked") ? "blocked" : "pass";
-}
-const TONE = { pass: "text-ok", fail: "text-bad", blocked: "text-warn", not_applicable: "text-muted-foreground" } as const;
+/** Where an item of the report goes, in the order a person reads them. */
+type Group = "fail" | "blocked" | "base" | "pass" | "na";
+const RANK: Record<Group, number> = { fail: 0, blocked: 1, base: 2, pass: 3, na: 4 };
 
-/** A failed check that fails the same way on the base branch. */
-function OnBase({ base, note, className }: { base: string; note: string; className?: string }) {
-  return (
-    <div className={cn("mt-1.5 text-small font-normal text-muted-foreground", className)}>
-      <Badge tone="warn">already on {base}</Badge> <span>{note}</span>
-    </div>
-  );
-}
-
-function IssueLink({ repo, goal }: { repo: string; goal: Goal }) {
-  const url = issueUrl(repo, goal);
-  const where = tracker(url);
-  return (
-    <span className="inline-flex min-w-0 items-center gap-2">
-      {url ? (
-        <a href={url} target="_blank" rel="noreferrer" className="truncate font-mono text-small text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
-          {goal.issue}
-        </a>
-      ) : (
-        <span className="truncate font-mono text-small text-muted-foreground">{goal.issue}</span>
-      )}
-      {where && <span className="shrink-0 text-small text-muted-foreground/70">{where}</span>}
-    </span>
-  );
+/** One thing the tester judged, with its own address on the page (`#check-5`). */
+interface Item {
+  /** The element id and the link's fragment. */
+  key: string;
+  kind: "target" | "goal" | "check";
+  /** "Check 5 of 30". */
+  label: string;
+  group: Group;
+  result: Check["result"];
+  title: string;
+  observed?: string;
+  check?: Check;
+  goal?: Goal;
+  ref?: Reference;
+  /** The files the tester cited as proof. */
+  proof: string[];
 }
 
-/** One block of the report: a title with its count on the right, and its rows. */
-function Section({ icon, title, count, tone, children }: { icon: ReactNode; title: string; count?: ReactNode; tone?: string; children?: ReactNode }) {
-  return (
-    <section className="border-t border-border py-3">
-      <h2 className="flex items-center gap-2.5 py-1">
-        <span className="text-muted-foreground" aria-hidden>
-          {icon}
-        </span>
-        <span className="text-body font-semibold">{title}</span>
-        {count !== undefined && <span className={cn("ml-auto text-small", tone ?? "text-muted-foreground")}>{count}</span>}
-      </h2>
-      {children && <div className="mt-1">{children}</div>}
-    </section>
-  );
+/**
+ * The ref of the one thing a link points to (`#check-5`): it opens the fold around or inside it and brings it
+ * into view, on load and on every new link. A ref, so it runs once per element the link lands on.
+ */
+function bringIntoView(el: HTMLElement | null) {
+  if (!el) return;
+  const fold = el.closest("details") ?? el.querySelector<HTMLDetailsElement>(":scope > details");
+  if (fold && !fold.open) fold.open = true;
+  const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  requestAnimationFrame(() => {
+    el.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
+    // Focus lands on it for keyboard and screen-reader users, without leaving a tab stop behind.
+    el.setAttribute("tabindex", "-1");
+    el.addEventListener("blur", () => el.removeAttribute("tabindex"), { once: true });
+    el.focus({ preventScroll: true });
+  });
 }
+const aim = (hash: string, key: string) => (hash === key ? bringIntoView : undefined);
 
-/** A row of the report that shows its proof on the right when selected. */
-function Row({ selected, onSelect, icon, children }: { selected: boolean; onSelect: () => void; icon: ReactNode; children: ReactNode }) {
-  return (
-    <button
-      type="button"
-      onClick={onSelect}
-      aria-pressed={selected}
-      className={cn(
-        "-mx-3 grid w-[calc(100%+1.5rem)] cursor-pointer grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 rounded-md px-3 py-2 text-left text-body transition-colors hover:bg-accent",
-        selected && "bg-accent ring-1 ring-border ring-inset",
-      )}
-    >
-      <span className="flex h-6 items-center">{icon}</span>
-      <span className="min-w-0">{children}</span>
-    </button>
-  );
+/** Drops the fragment without a jump, e.g. when the fold a link opened is closed again. */
+function clearHash() {
+  const old = location.href;
+  history.replaceState(null, "", location.pathname + location.search);
+  window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: old, newURL: location.href }));
 }
-
-function Tab({ on, onClick, children }: { on: boolean; onClick: () => void; children: ReactNode }) {
-  return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={on}
-      onClick={onClick}
-      className={cn("inline-flex h-8 cursor-pointer items-center gap-2 rounded-md px-3 text-body whitespace-nowrap", on ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground")}
-    >
-      {children}
-    </button>
-  );
-}
-
-/** What the report can select: each one shows its proof in the pane. */
-type Item =
-  | { key: string; kind: "target"; n: number; of: number; ref: Reference }
-  | { key: string; kind: "goal"; n: number; of: number; goal: Goal }
-  | { key: string; kind: "check"; n: number; of: number; check: Check }
-  | { key: string; kind: "flag"; n: number; of: number; flag: string }
-  | { key: string; kind: "shot"; n: number; of: number; file: string };
-
-const KIND = { target: "Target image", goal: "Issue goal", check: "Check", flag: "Feature flag", shot: "Screenshot" } as const;
-const itemLabel = (it: Item) => `${KIND[it.kind]} ${it.n} of ${it.of}`;
 
 const runLive = (d: RunDetail) => d.status === "queued" || d.status === "running" || d.timingPending;
 
@@ -164,12 +137,15 @@ export function Run({ id }: { id: number }) {
   const [together, setTogether] = useState(false);
   // The length of each video on screen, read from the file once it loads.
   const [lengths, setLengths] = useState<Record<string, number>>({});
-  /** The row of the report whose proof the pane shows; null: the first that needs a look. */
-  const [picked, setPicked] = useState<string | null>(null);
-  const [tab, setTab] = useState<"shots" | "video" | null>(null);
-  const paneRef = useRef<HTMLDivElement>(null);
+  /** The passed checks' fold; null until someone opens or closes it, or a link points into it. */
+  const [passOpen, setPassOpen] = useState<boolean | null>(null);
+  /** The item whose link was just copied, for the button's confirmation. */
+  const [copied, setCopied] = useState<string | null>(null);
+  const hash = useHash();
   useTick(r?.status === "running");
+
   if (!r) return <PageState path={`/runs/${id}`} what="the run" />;
+  const band = bandOf(r);
   const v = r.verdict?.verdict ?? null;
   const src = (f: string) => `/proof/${r.token}/${encodeURIComponent(f)}`;
   const has = (f: string) => r.files.includes(f);
@@ -178,7 +154,8 @@ export function Run({ id }: { id: number }) {
   const references = v?.references ?? [];
   const targets = references.filter((x) => x.target);
   // change.gif is the PR comment's sped-up GIF of the video, no screenshot.
-  const images = r.files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f) && f !== "change.gif" && !sizeOfFile(f) && !/^(private-)?reference-\d+\./.test(f));
+  const isImageName = (f: string) => /\.(png|jpe?g|gif|webp)$/i.test(f);
+  const images = r.files.filter((f) => isImageName(f) && f !== "change.gif" && !sizeOfFile(f) && !/^(private-)?reference-\d+\./.test(f));
   const isImage = (f: string) => images.includes(f);
   const videos = r.files.filter((f) => /\.(mp4|webm)$/i.test(f) && !sizeOfFile(f));
   // change.mp4 is the part of the recording that shows what the PR changes (orchestrator/src/jobs/run.rs).
@@ -214,77 +191,222 @@ export function Run({ id }: { id: number }) {
   // Screenshots no check, goal or target names still show, each on its own.
   const named = new Set([...checks.flatMap((c) => c.proof ?? []), ...goals.flatMap((g) => g.proof ?? []), ...targets.flatMap((x) => x.proof ?? [])]);
   const loose = images.filter((f) => !named.has(f));
+  const fromLabel = (x: Reference) => (!x.from || x.from === "PR" ? "the PR text" : x.from);
 
   const items: Item[] = [
-    ...targets.map((ref, i) => ({ key: `target-${i}`, kind: "target" as const, n: i + 1, of: targets.length, ref })),
-    ...goals.map((goal, i) => ({ key: `goal-${i}`, kind: "goal" as const, n: i + 1, of: goals.length, goal })),
-    ...checks.map((check, i) => ({ key: `check-${i}`, kind: "check" as const, n: i + 1, of: checks.length, check })),
-    ...flagShots.map((f, i) => ({ key: `flag-${i}`, kind: "flag" as const, n: i + 1, of: flagShots.length, flag: f.flag })),
-    ...loose.map((file, i) => ({ key: `shot-${i}`, kind: "shot" as const, n: i + 1, of: loose.length, file })),
+    ...targets.map((ref, i): Item => {
+      const result = GOAL_RESULT[ref.result ?? "blocked"];
+      return { key: `target-${i + 1}`, kind: "target", label: targets.length > 1 ? `Target image ${i + 1} of ${targets.length}` : "Target image", group: result, result, title: `Looks like the image in ${fromLabel(ref)}`, observed: ref.observed, ref, proof: ref.proof ?? [] };
+    }),
+    ...goals.map((goal, i): Item => {
+      const result = GOAL_RESULT[goal.result];
+      return { key: `goal-${i + 1}`, kind: "goal", label: goals.length > 1 ? `Issue goal ${i + 1} of ${goals.length}` : "Issue goal", group: result, result, title: goal.goal, observed: goal.observed, goal, proof: goal.proof ?? [] };
+    }),
+    ...checks.map((check, i): Item => {
+      const group: Group = check.result === "fail" ? (check.pre_existing ? "base" : "fail") : check.result === "blocked" ? "blocked" : check.result === "pass" ? "pass" : "na";
+      return { key: `check-${i + 1}`, kind: "check", label: `Check ${i + 1} of ${checks.length}`, group, result: check.result, title: check.expect, observed: check.observed, check, proof: check.proof ?? [] };
+    }),
   ];
-  /** The screenshots that prove an item, with what each one shows. */
-  const proofOf = (it: Item): ProofShot[] => {
-    const shot = (file: string, caption: string, result?: Check["result"]): ProofShot => ({ file, caption, ...(result ? { result } : {}) });
-    if (it.kind === "check") return (it.check.proof ?? []).filter(isImage).map((f) => shot(f, it.check.expect, it.check.result));
-    if (it.kind === "goal") return (it.goal.proof ?? []).filter(isImage).map((f) => shot(f, it.goal.goal, GOAL_RESULT[it.goal.result]));
-    if (it.kind === "target") return (it.ref.proof ?? []).filter(isImage).map((f) => shot(f, "The copy", it.ref.result ? GOAL_RESULT[it.ref.result] : undefined));
-    if (it.kind === "shot") return [shot(it.file, it.file)];
-    return [];
-  };
-  const thumbFile = (it: Item): string | null => {
-    if (it.kind === "target" && has(it.ref.image)) return it.ref.image;
-    if (it.kind === "flag") return flagShots.find((f) => f.flag === it.flag)?.states.flatMap((s) => s.files)[0] ?? null;
-    const first = proofOf(it)[0];
-    return first ? thumbOf(r.files, first.file) : null;
-  };
-  const resultOf = (it: Item): Check["result"] | undefined =>
-    it.kind === "check"
-      ? it.check.result
-      : it.kind === "goal"
-        ? GOAL_RESULT[it.goal.result]
-        : it.kind === "target"
-          ? GOAL_RESULT[it.ref.result ?? "blocked"]
-          : it.kind === "flag"
-            ? worst(flagShots.find((f) => f.flag === it.flag)?.states.map((s) => s.result) ?? [])
-            : undefined;
-  const strip = items.flatMap((it) => {
-    const t = thumbFile(it);
-    const result = resultOf(it);
-    return t ? [{ key: it.key, label: it.of > 1 ? `${KIND[it.kind]} ${it.n}` : KIND[it.kind], thumb: src(t), icon: result ? RESULT_ICON[result] : undefined }] : [];
-  });
-  // Without a choice, the pane opens on what needs a look: a failure the PR caused, then a blocked row, else the target.
-  const firstLook =
-    items.find((it) => resultOf(it) === "fail" && !(it.kind === "check" && it.check.pre_existing)) ??
-    items.find((it) => resultOf(it) === "blocked") ??
-    items.find((it) => it.kind === "target") ??
-    items.find((it) => thumbFile(it)) ??
-    items[0];
-  const sel = items.find((it) => it.key === picked) ?? firstLook;
-  const select = (key: string) => {
-    setPicked(key);
-    setTab("shots");
-  };
-  const at = sel ? items.indexOf(sel) : -1;
-  const pane = tab ?? (strip.length || !hasVideo ? "shots" : "video");
+  // Stable within a group: the tester's order, targets and goals before checks.
+  const ordered = [...items].sort((a, b) => RANK[a.group] - RANK[b.group]);
+  const of = (g: Group) => ordered.filter((it) => it.group === g);
+  const failed = of("fail");
+  const blocked = of("blocked");
+  const onBase = of("base");
+  const look = [...failed, ...blocked, ...onBase];
+  const passed = [...of("pass"), ...of("na")];
+  // A long list keeps each card short: a smaller screenshot beside it, the full size one click away.
+  const many = look.length >= 6;
+  // With nothing to look at, the passes are the report: they open by themselves. A link to one opens them too.
+  const linkedPass = passed.some((it) => it.key === hash);
+  const passShown = linkedPass || (passOpen ?? look.length === 0);
 
-  const playVideo = (file: string, className: string, poster = images[0] ? src(images[0]) : undefined) => (
-    <MediaVideo
-      key={file}
-      onLoadedMetadata={(e) => {
-        const d = e.currentTarget.duration;
-        if (Number.isFinite(d)) setLengths((l) => ({ ...l, [file]: d }));
+  /** The screenshots that prove an item, with what each one shows. */
+  const shotsOf = (it: Item): ProofShot[] => it.proof.filter(isImage).map((f) => ({ file: f, caption: it.title, result: it.result }));
+  const lost = (it: Item) => it.proof.filter((f) => isImageName(f) && !has(f));
+  const missingText = (it: Item) =>
+    r.media_cleared
+      ? `The screenshots were deleted ${ago(r.media_cleared)}, after the pull request closed. The result stands.`
+      : lost(it).length
+        ? `The screenshot ${lost(it)[0]} could not be shown. The tester's finding stands without it.`
+        : "The tester saved no screenshot for this one.";
+
+  const startRerun = () => {
+    setBusy(true);
+    setRerunError(null);
+    void attempt(api<{ runId: number }>(`/runs/${r.id}/rerun`, {}))
+      .then((n) => {
+        setBusy(false);
+        if (n.error !== undefined) setRerunError(n.error);
+        else navigate(`/runs/${n.value.runId}`);
+      })
+      .catch(reportError);
+  };
+  const internal = (to: string) => ({
+    href: to,
+    onClick: (e: MouseEvent) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+      e.preventDefault();
+      navigate(to);
+    },
+  });
+  const control = (a: Action, primary: boolean) => {
+    const variant = primary ? "default" : "outline";
+    if (a.kind === "pr")
+      return (
+        <LinkButton key="pr" href={`https://github.com/${r.project.repo}/pull/${r.pr}`} target="_blank" rel="noreferrer" variant={variant}>
+          {a.label} <ExternalLink className="size-4" aria-hidden />
+        </LinkButton>
+      );
+    if (a.kind === "setup")
+      return (
+        <LinkButton key="setup" variant={variant} {...internal(`/projects/${r.project.id}/setup${a.access ? `?access=${encodeURIComponent(a.access)}` : ""}`)}>
+          {a.label}
+        </LinkButton>
+      );
+    if (a.kind === "run")
+      return (
+        <LinkButton key="run" variant={variant} {...internal(`/runs/${a.id}`)}>
+          {a.label}
+        </LinkButton>
+      );
+    return (
+      <Button key="rerun" variant={variant} disabled={busy} onClick={startRerun}>
+        <RotateCw className="size-4" aria-hidden /> {busy ? "Starting…" : a.label}
+      </Button>
+    );
+  };
+  const actions = [...(band.primary ? [control(band.primary, true)] : []), ...band.secondary.map((a) => control(a, false))];
+
+  const copyLink = (it: { key: string; label: string }) => (
+    <Button
+      variant="ghost"
+      size="icon-sm"
+      className="shrink-0 print:hidden"
+      aria-label={copied === it.key ? `Link to ${it.label} copied` : `Copy link to ${it.label}`}
+      title="Copy a link to this one"
+      onClick={() => {
+        const url = `${location.origin}${location.pathname}#${it.key}`;
+        setHash(it.key);
+        void navigator.clipboard?.writeText(url).then(
+          () => setCopied(it.key),
+          () => setCopied(null),
+        );
       }}
-      controls
-      playsInline
-      preload="auto"
-      src={src(file)}
-      poster={poster}
-      className={className}
-    />
+    >
+      {copied === it.key ? <CheckIcon className="size-4 text-ok" aria-hidden /> : <Link2 className="size-4" aria-hidden />}
+    </Button>
   );
-  // The tab says how long the video is before it opens: the browser reads just the length of the file meanwhile.
-  const lengthFile = video ?? (pair ? FLAG_CLIP.on : null);
-  const videoLength = lengthFile ? (lengths[lengthFile] ?? lengths[videoCuts.at(-1)?.file ?? ""]) : undefined;
+
+  /** What the item is, under its title: what the tester saw and why it counts the way it does. */
+  const details = (it: Item) => (
+    <>
+      {it.goal && (
+        <p className="text-small text-muted-foreground">
+          <IssueLink repo={r.project.repo} goal={it.goal} />
+        </p>
+      )}
+      {it.observed && <p className="mt-1 text-body break-words text-muted-foreground">{it.observed}</p>}
+      {it.check?.fix && it.group === "blocked" && (
+        <p className="mt-2 text-body break-words">
+          <span className="font-semibold">The copy lacked:</span> {it.check.fix}
+        </p>
+      )}
+      {it.check?.pre_existing && (
+        <p className="mt-2 text-body break-words">
+          <span className="font-semibold">Same on {r.base_ref}:</span> {it.check.pre_existing}
+        </p>
+      )}
+      {it.ref && (
+        <p className="mt-2 text-body break-words">
+          <span className="font-semibold">Target:</span> {it.ref.why}
+        </p>
+      )}
+    </>
+  );
+
+  /** The proof beside an item: its screenshot on the mat, or a frame that says why there is none. */
+  const proofOf = (it: Item, compact = false) => {
+    const shots = shotsOf(it);
+    const target = it.ref && has(it.ref.image) ? it.ref.image : null;
+    const all: ProofShot[] = [...(target && it.ref ? [{ file: target, caption: `Target: ${it.ref.why}` }] : []), ...shots];
+    if (!compact && it.ref) {
+      return (
+        <div className="grid grid-cols-2 gap-3">
+          <div className="min-w-0">
+            <p className="mb-1.5 text-small font-medium">Target</p>
+            {target ? <ProofPreview shots={all} files={r.files} src={src} /> : <MissingProof>An image of a private issue, shown only to the tester.</MissingProof>}
+          </div>
+          <div className="min-w-0">
+            <p className="mb-1.5 text-small font-medium">The copy</p>
+            {shots.length ? <ProofPreview shots={shots} files={r.files} src={src} /> : <MissingProof>{missingText(it)}</MissingProof>}
+          </div>
+        </div>
+      );
+    }
+    if (!all.length) return <MissingProof compact={compact}>{missingText(it)}</MissingProof>;
+    return (
+      <>
+        <ProofPreview shots={all} files={r.files} src={src} compact={compact} />
+        {!compact && lost(it).length > 0 && !r.media_cleared && (
+          <p className="mt-1.5 text-small text-muted-foreground">{lost(it).length === 1 ? "1 screenshot" : `${lost(it).length} screenshots`} could not be shown.</p>
+        )}
+      </>
+    );
+  };
+
+  /** A check that needs a look: what it expected and saw on the left, its proof on the right. */
+  const card = (it: Item) => (
+    <article
+      key={it.key}
+      id={it.key}
+      ref={aim(hash, it.key)}
+      aria-labelledby={`${it.key}-title`}
+      className={cn("scroll-mt-4 rounded-lg border border-border bg-card focus:outline-none", hash === it.key && "ring-2 ring-info")}
+    >
+      <div className={cn("grid gap-4 p-4 sm:p-5", many ? "lg:grid-cols-[minmax(0,1fr)_16rem]" : "lg:grid-cols-[minmax(0,1fr)_minmax(15rem,24rem)]")}>
+        <div className="min-w-0">
+          <div className="grid grid-cols-[1rem_minmax(0,1fr)_auto] items-start gap-x-2.5">
+            <span className="flex h-6 items-center">{RESULT_ICON[it.result]}</span>
+            <div className="min-w-0">
+              <p className="text-small text-muted-foreground">{it.label}</p>
+              <h3 id={`${it.key}-title`} className="text-body font-semibold break-words">
+                {it.title}
+              </h3>
+            </div>
+            {copyLink(it)}
+          </div>
+          <div className="mt-1 pl-6.5">{details(it)}</div>
+        </div>
+        <div className="min-w-0">{proofOf(it)}</div>
+      </div>
+    </article>
+  );
+
+  const group = (title: string, list: Item[], description?: string) =>
+    list.length > 0 && (
+      <Section title={`${title} (${list.length})`} description={description}>
+        <div className="flex flex-col gap-3">{list.map(card)}</div>
+      </Section>
+    );
+
+  function playVideo(file: string, className: string, poster = images[0] ? src(images[0]) : undefined) {
+    return (
+      <video
+        key={file}
+        onLoadedMetadata={(e) => {
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d)) setLengths((l) => ({ ...l, [file]: d }));
+        }}
+        controls
+        playsInline
+        preload="auto"
+        src={src(file)}
+        poster={poster}
+        className={className}
+      />
+    );
+  }
 
   const recording =
     pair && !video ? (
@@ -301,7 +423,7 @@ export function Run({ id }: { id: number }) {
                 <span>{stateLabel(st)}</span>
                 {lengths[file] ? <span className="ml-auto font-mono text-small font-normal text-muted-foreground">{minutes(lengths[file])}</span> : null}
               </figcaption>
-              {playVideo(file, "aspect-video max-h-[60vh] w-full object-contain", still ? src(still) : undefined)}
+              {playVideo(file, "aspect-video max-h-[60vh] w-full rounded-md border border-border bg-stage object-contain", still ? src(still) : undefined)}
             </figure>
           );
         })}
@@ -321,7 +443,7 @@ export function Run({ id }: { id: number }) {
                   {lengths[c.file] ? `, ${minutes(lengths[c.file] ?? 0)}` : ""}
                 </span>
               </figcaption>
-              {playVideo(c.file, "h-auto max-h-[70vh] w-full object-contain", still ? src(still.file) : undefined)}
+              {playVideo(c.file, "block h-auto max-h-[70vh] w-full rounded-md border border-border bg-stage object-contain", still ? src(still.file) : undefined)}
             </figure>
           );
         })}
@@ -331,502 +453,452 @@ export function Run({ id }: { id: number }) {
         {/* Asks the browser to buffer the whole recording up front (7 minutes are about 1.5 MB): with only the
             metadata it fetches each spot on a seek. Smooth scrubbing also needs the keyframe every 5 s that
             videos_script (orchestrator/src/sandbox/scripts.rs) gives the recording. */}
-        {playVideo(video, "max-h-[70vh] w-full object-contain")}
+        {playVideo(video, "max-h-[70vh] w-full rounded-md border border-border bg-stage object-contain")}
       </div>
     ) : null;
+  const videoLength = video ? (lengths[video] ?? lengths[videoCuts.at(-1)?.file ?? ""]) : pair ? lengths[FLAG_CLIP.on] : undefined;
 
-  const missing = r.media_cleared ? `The screenshots were deleted ${ago(r.media_cleared)}, after the pull request closed.` : "No screenshot for this one.";
-  /** What the tester did and saw for the selected row, then its screenshots. */
-  const focus = (it: Item) => {
-    const result = resultOf(it);
-    const shots = proofOf(it);
-    const head = (title: ReactNode, body?: ReactNode) => (
-      <div className="grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5">
-        <span className="flex h-6 items-center">{result ? RESULT_ICON[result] : <Image className="size-4 text-muted-foreground" aria-hidden />}</span>
-        <div className="min-w-0">
-          <h3 className="text-body font-semibold">{title}</h3>
-          {body}
-        </div>
-      </div>
-    );
-    if (it.kind === "flag") {
-      const f = flagShots.find((x) => x.flag === it.flag);
-      return (
-        <>
-          {head(
-            <>
-              Feature flag <Mono>{it.flag}</Mono> off and on
-            </>,
-            <p className="mt-1 text-body text-muted-foreground">The same app with the flag off, where nothing of this pull request may show, and on.</p>,
-          )}
-          {/* Off above on, each at the full width of the pane, so every screen size stays large enough to compare. */}
-          <div className="mt-4 flex flex-col gap-6">
-            {f?.states.map((st) => (
-              <section key={st.state} className="min-w-0" aria-label={stateLabel(st.state)}>
-                <h4 className="mb-2 flex items-center gap-2 text-body font-medium">
-                  {st.result && <span className="flex h-6 items-center">{RESULT_ICON[st.result]}</span>}
-                  <span className="min-w-0">{stateLabel(st.state)}</span>
-                </h4>
-                {st.files.length ? (
-                  <ProofShots
-                    shots={st.files.map((x) => {
-                      const c = checks.find((k) => k.proof?.includes(x) && k.flag === it.flag && k.state === st.state);
-                      return { file: x, caption: c?.expect ?? x, ...(c ? { result: c.result } : {}) };
-                    })}
-                    files={r.files}
-                    src={src}
-                    label={(s) => <p className="mb-1.5 text-small text-muted-foreground">{s.caption}</p>}
-                  />
-                ) : (
-                  <p className="text-body text-muted-foreground">No screenshot in this state.</p>
-                )}
-              </section>
+  const recordingSection = hasVideo && (
+    <Section
+      title="Recording"
+      description={short && !wholeTest ? `The part of the test that shows the change${videoLength ? `, ${minutes(videoLength)}` : ""}.` : `The whole test${videoLength ? `, ${minutes(videoLength)}` : ""}.`}
+      action={
+        (videoCuts.length > 1 || (short && whole)) && (
+          <div className="flex flex-wrap gap-2 print:hidden">
+            {videoCuts.length > 1 && (
+              <Button size="sm" variant="outline" onClick={() => setTogether(!together)}>
+                {together ? "Each size on its own" : "All sizes together"}
+              </Button>
+            )}
+            {short && whole && (
+              <Button size="sm" variant="outline" onClick={() => setWholeTest(!wholeTest)}>
+                {wholeTest ? "Only the change" : "Whole test"}
+              </Button>
+            )}
+          </div>
+        )
+      }
+    >
+      <Card className="min-w-0">
+        {!!r.sizeVideoNotices?.length && (
+          <ul aria-label="Screen-size videos" className="space-y-1 border-b border-border px-4 py-2 text-small text-muted-foreground">
+            {r.sizeVideoNotices.map((notice) => (
+              <li key={notice}>{notice}</li>
             ))}
-          </div>
-        </>
-      );
-    }
-    if (it.kind === "target") {
-      const x = it.ref;
-      return (
-        <>
-          {head(`From ${!x.from || x.from === "PR" ? "the PR text" : x.from}`, x.observed && <p className="mt-1 max-w-[80ch] text-body text-muted-foreground">{x.observed}</p>)}
-          <div className="mt-4">
-            <p className="mb-1.5 text-small text-muted-foreground">
-              <span className="font-medium text-foreground">Target</span> {x.why}
-            </p>
-            {has(x.image) ? (
-              <a href={src(x.image)} target="_blank" rel="noreferrer" className="block w-fit max-w-full">
-                <MediaImage src={src(x.image)} alt={`Target: ${x.why}`} className="max-h-[50vh] max-w-full" />
-              </a>
-            ) : (
-              <p className="text-body text-muted-foreground">An image of a private issue, shown only to the tester.</p>
-            )}
-          </div>
-          <div className="mt-5">
-            {shots.length ? (
-              <ProofShots shots={shots} files={r.files} src={src} label={() => <p className="mb-1.5 text-small font-medium">The copy</p>} />
-            ) : (
-              <p className="text-body text-muted-foreground">{missing}</p>
-            )}
-          </div>
-        </>
-      );
-    }
-    const title = it.kind === "check" ? it.check.expect : it.kind === "goal" ? it.goal.goal : it.file;
-    const body =
-      it.kind === "check" ? (
-        <>
-          <p className="mt-1 max-w-[80ch] text-body text-muted-foreground">{it.check.observed}</p>
-          {it.check.pre_existing && <OnBase base={r.base_ref} note={it.check.pre_existing} />}
-        </>
-      ) : it.kind === "goal" ? (
-        <>
-          <div className="mt-0.5">
-            <IssueLink repo={r.project.repo} goal={it.goal} />
-          </div>
-          {it.goal.observed && <p className="mt-1 max-w-[80ch] text-body text-muted-foreground">{it.goal.observed}</p>}
-        </>
-      ) : undefined;
-    return (
-      <>
-        {head(title, body)}
-        <div className="mt-4">{shots.length ? <ProofShots shots={shots} files={r.files} src={src} /> : <p className="text-body text-muted-foreground">{missing}</p>}</div>
-      </>
-    );
-  };
+          </ul>
+        )}
+        {recording}
+      </Card>
+    </Section>
+  );
+
+  const passedTitle = (() => {
+    const p = passed.filter((it) => it.group === "pass");
+    const na = passed.length - p.length;
+    const nChecks = p.filter((it) => it.kind === "check").length;
+    const nOther = p.length - nChecks;
+    return [nChecks && `${nChecks} passed ${nChecks === 1 ? "check" : "checks"}`, nOther && `${nOther} met ${nOther === 1 ? "goal or target" : "goals and targets"}`, na && `${na} did not apply`].filter(Boolean).join(", ");
+  })();
+
+  const passedFold = passed.length > 0 && (
+    <Fold
+      id="passed"
+      title={passedTitle}
+      meta={passShown ? undefined : "Show"}
+      open={passShown}
+      onOpenChange={(next) => {
+        setPassOpen(next);
+        if (!next && linkedPass) clearHash();
+      }}
+    >
+      <ul className="divide-y divide-border">
+        {passed.map((it) => (
+          <li
+            key={it.key}
+            id={it.key}
+            ref={aim(hash, it.key)}
+                  className={cn("grid scroll-mt-4 grid-cols-[1rem_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 px-4 py-3 focus:outline-none sm:grid-cols-[1rem_minmax(0,1fr)_8rem_auto]", hash === it.key && "bg-accent")}
+          >
+            <span className="flex h-6 items-center">{RESULT_ICON[it.result]}</span>
+            <div className="min-w-0">
+              <p className="text-small text-muted-foreground">{it.label}</p>
+              <p className="text-body break-words">{it.title}</p>
+              {it.goal && (
+                <p className="text-small text-muted-foreground">
+                  <IssueLink repo={r.project.repo} goal={it.goal} />
+                </p>
+              )}
+              {it.result !== "pass" && it.observed && <p className="mt-0.5 text-small break-words text-muted-foreground">{it.observed}</p>}
+            </div>
+            <div className="col-start-2 row-start-2 w-32 sm:col-start-3 sm:row-start-1 sm:w-auto">{proofOf(it, true)}</div>
+            <div className="col-start-3 row-start-1 sm:col-start-4">{copyLink(it)}</div>
+          </li>
+        ))}
+      </ul>
+    </Fold>
+  );
+
+  /** With many to look at, a short index first: each one a link to its card. */
+  const index = many && (
+    <nav aria-label="What needs a look" className="rounded-lg border border-border bg-card px-4 py-3 print:hidden">
+      <p className="mb-2 text-small text-muted-foreground">{look.length} need a look. Jump to one:</p>
+      <ol className="grid gap-x-6 gap-y-1 md:grid-cols-2">
+        {look.map((it) => (
+          <li key={it.key} className="min-w-0">
+            <a href={`#${it.key}`} className="grid min-h-8 grid-cols-[1rem_minmax(0,1fr)] items-start gap-x-2 rounded-md py-1 text-body underline-offset-2 hover:underline">
+              <span className="flex h-6 items-center">{RESULT_ICON[it.result]}</span>
+              <span className="line-clamp-2 break-words">{it.title}</span>
+            </a>
+          </li>
+        ))}
+      </ol>
+    </nav>
+  );
 
   const fakes = r.verdict?.access?.filter((a) => !a.real && !a.recorded) ?? [];
   const replays = r.verdict?.access?.filter((a) => !a.real && a.recorded) ?? [];
   const reals = r.verdict?.access?.filter((a) => a.real) ?? [];
-  const failed = checks.filter((c) => c.result === "fail" && !c.pre_existing).length;
-  const onBase = checks.filter((c) => c.result === "fail" && c.pre_existing).length;
-  const blocked = checks.filter((c) => c.result === "blocked").length;
-  const passed = checks.filter((c) => c.result === "pass").length;
-  const checkCount = [`${passed} of ${checks.length} passed`, failed && `${failed} failed`, blocked && `${blocked} blocked`, onBase && `${onBase} already on ${r.base_ref}`].filter(Boolean).join(", ");
-  // Below the two columns the pane sits under the report: a tap on a row scrolls to its proof.
-  const rowOf = (it: Item) => ({
-    selected: sel?.key === it.key,
-    onSelect: () => {
-      select(it.key);
-      if (!matchMedia("(min-width: 80rem)").matches) {
-        const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
-        requestAnimationFrame(() => paneRef.current?.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" }));
-      }
-    },
-  });
-  const fromLabel = (x: Reference) => (!x.from || x.from === "PR" ? "the PR text" : x.from);
+  const access = r.verdict?.access ?? [];
+  const data = r.verdict?.data ?? [];
+  const otherImages = references.filter((x) => !x.target);
 
-  const report = (
-    <div className="min-w-0">
-      {v?.summary && <p className="mb-4 text-body">{v.summary}</p>}
-
-      {references.length > 0 && (
-        <Section
-          icon={<Image className="size-4" />}
-          title={targets.length === 1 ? "Target image" : "Target images"}
-          count={targets.length ? `${targets.filter((x) => x.result === "met").length} of ${targets.length} matched` : "none is a target"}
-          tone={targets.length ? TONE[worst(targets.map((x) => GOAL_RESULT[x.result ?? "blocked"]))] : undefined}
-        >
-          {items.map((it) =>
-            it.kind === "target" ? (
-              <Row key={it.key} icon={GOAL[it.ref.result ?? "blocked"]} {...rowOf(it)}>
-                From {fromLabel(it.ref)}
-                {it.ref.result !== "met" && it.ref.observed && <span className="mt-0.5 block text-small text-muted-foreground">{it.ref.observed}</span>}
-              </Row>
-            ) : null,
-          )}
-          {references
-            .filter((x) => !x.target)
-            .map((x) => (
-              <p key={x.image} className="py-1.5 pl-[1.625rem] text-small text-muted-foreground">
-                {has(x.image) ? (
-                  <a href={src(x.image)} target="_blank" rel="noreferrer" className="underline-offset-2 hover:text-foreground hover:underline">
-                    Image from {fromLabel(x)}
-                  </a>
-                ) : (
-                  <>Image from {fromLabel(x)}</>
-                )}
-                , no target: {x.why}
+  const copySetup = (access.length > 0 || data.length > 0) && (
+    <Section title="How the copy was set up" description="What stood in for outside services, and data gespann wrote so the tester could reach the change.">
+      <Card className="divide-y divide-border">
+        {access.length > 0 && (
+          <div className="grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 px-4 py-3">
+            <Plug className="mt-1 size-4 text-muted-foreground" aria-hidden />
+            <div className="min-w-0 space-y-1 text-body">
+              <p className="font-medium">Outside services: {fakes.length ? `${fakes.length} of ${access.length} faked` : replays.length ? "none faked" : "all real"}</p>
+              {fakes.length > 0 && (
+                <p className="text-muted-foreground">
+                  Faked: {fakes.map((a) => a.about).join(", ")}.{" "}
+                  {r.fork ? (
+                    <>The PR comes from a fork, and gespann never hands the project's keys to code from a fork.</>
+                  ) : (
+                    <>
+                      <Link to={`/projects/${r.project.id}/setup?access=${fakes[0]?.name ?? ""}`} className="text-info underline-offset-2 hover:underline">
+                        Store a key
+                      </Link>{" "}
+                      to test the real one.
+                    </>
+                  )}
+                </p>
+              )}
+              {replays.map((a) => (
+                <p key={a.name} className="text-muted-foreground">
+                  <span className="text-foreground">Recorded answers of {a.about}</span>, replayed by gespann's recording proxy: {a.why}.
+                </p>
+              ))}
+              {reals.map((a) => (
+                <p key={a.name} className="text-muted-foreground">
+                  <span className="text-foreground">Real {a.about}</span> with the project's key: {a.why}.
+                </p>
+              ))}
+            </div>
+          </div>
+        )}
+        {data.length > 0 && (
+          <div className="grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 px-4 py-3">
+            <Database className="mt-1 size-4 text-muted-foreground" aria-hidden />
+            <div className="min-w-0 space-y-1 text-body">
+              <p className="font-medium">Data set up for this test: {data.length}</p>
+              <p className="text-muted-foreground">
+                gespann wrote {data.length === 1 ? "this record" : "these records"} straight into the copy, because no user can create {data.length === 1 ? "it" : "them"} there during a test. Checks on{" "}
+                {data.length === 1 ? "it" : "them"} show how the app treats such data, not how it comes about.
               </p>
+              {data.map((d) => (
+                <p key={`${d.what}|${d.source}`} className="text-muted-foreground">
+                  <span className="text-foreground">{d.what}</span> <Mono>{d.source}</Mono>
+                </p>
+              ))}
+            </div>
+          </div>
+        )}
+      </Card>
+    </Section>
+  );
+
+  const flagsSection = flagShots.length > 0 && (
+    <Section title={flagShots.length === 1 ? "Feature flag" : "Feature flags"} description="The same app with the flag off, where nothing of this pull request may show, and on.">
+      <div className="flex flex-col gap-3">
+        {flagShots.map((f, i) => {
+          const worst = f.states.some((s) => s.result === "fail") ? "fail" : f.states.some((s) => s.result === "blocked") ? "blocked" : "pass";
+          return (
+            <div key={f.flag} id={`flag-${i + 1}`} ref={aim(hash, `flag-${i + 1}`)} className="scroll-mt-4 focus:outline-none">
+            <Fold
+              defaultOpen={worst !== "pass" || hash === `flag-${i + 1}`}
+              title={
+                <span className="inline-flex items-center gap-2">
+                  {RESULT_ICON[worst]} <Mono>{f.flag}</Mono> off and on
+                </span>
+              }
+            >
+              <div className="flex flex-col gap-6 p-4">
+                {f.states.map((st) => (
+                  <section key={st.state} className="min-w-0" aria-label={stateLabel(st.state)}>
+                    <h3 className="mb-2 flex items-center gap-2 text-body font-medium">
+                      {st.result && <span className="flex h-6 items-center">{RESULT_ICON[st.result]}</span>}
+                      <span className="min-w-0">{stateLabel(st.state)}</span>
+                    </h3>
+                    {st.files.length ? (
+                      <ProofShots
+                        shots={st.files.map((x) => {
+                          const c = checks.find((k) => k.proof?.includes(x) && k.flag === f.flag && k.state === st.state);
+                          return { file: x, caption: c?.expect ?? x, ...(c ? { result: c.result } : {}) };
+                        })}
+                        files={r.files}
+                        src={src}
+                        label={(s) => <p className="mb-1.5 text-small text-muted-foreground">{s.caption}</p>}
+                      />
+                    ) : (
+                      <p className="text-body text-muted-foreground">No screenshot in this state.</p>
+                    )}
+                  </section>
+                ))}
+              </div>
+            </Fold>
+            </div>
+          );
+        })}
+      </div>
+    </Section>
+  );
+
+  const othersFold = (loose.length > 0 || otherImages.length > 0) && (
+    <Fold title="Other screenshots" meta={loose.length + otherImages.length} defaultOpen={/^shot-\d+$/.test(hash)}>
+      <div className="flex flex-col gap-5 p-4">
+        {otherImages.map((x) => (
+          <p key={x.image} className="text-small text-muted-foreground">
+            {has(x.image) ? (
+              <a href={src(x.image)} target="_blank" rel="noreferrer" className="underline-offset-2 hover:text-foreground hover:underline">
+                Image from {fromLabel(x)}
+              </a>
+            ) : (
+              <>Image from {fromLabel(x)}</>
+            )}
+            , no target: {x.why}
+          </p>
+        ))}
+        {loose.map((file, i) => (
+          <div key={file} id={`shot-${i + 1}`} ref={aim(hash, `shot-${i + 1}`)} className="scroll-mt-4 focus:outline-none">
+            <p className="mb-1.5 font-mono text-small break-all text-muted-foreground">{file}</p>
+            <ProofShots shots={[{ file, caption: file }]} files={r.files} src={src} />
+          </div>
+        ))}
+      </div>
+    </Fold>
+  );
+
+  const logFold = (
+    <Fold title="Log" meta={`${logLines.length} lines`} defaultOpen={!v && r.status === "failed"}>
+      <div className="p-3">{r.log ? <Log text={r.log} /> : <span className="text-body text-muted-foreground">No log yet.</span>}</div>
+    </Fold>
+  );
+
+  const problems = r.verdict?.problems ?? [];
+  const warnings = r.verdict?.proofWarnings ?? [];
+
+  /** The parts below the title, by state: what was judged, or why nothing was. */
+  let body: ReactNode;
+  if (live) {
+    // While the run runs, its plan fills in live; the log says the rest.
+    body = (
+      <>
+        <StageStrip progress={r.status === "running" ? r.progress : null} queued={r.status === "queued"} checks={r.waitingForChecks} />
+        <Card className="mb-6">
+          <CardHeader title="Checks" description={livePlan ? liveSummary(livePlan) : undefined} />
+          {livePlan ? <LiveChecks progress={livePlan} /> : <Empty>{waitingText(r.status === "running" ? r.progress : null, r.status === "queued", r.waitingForChecks)}</Empty>}
+        </Card>
+        <Card>
+          <CardHeader title="Log" />
+          {!fullLog && logLines.length > 1 ? (
+            <div className="flex flex-wrap items-center gap-4 p-4">
+              <span className="min-w-0 flex-1 truncate font-mono text-small text-muted-foreground">{logLines.at(-1)}</span>
+              <Button size="sm" variant="outline" onClick={() => setFullLog(true)}>
+                Show all {logLines.length} lines
+              </Button>
+            </div>
+          ) : (
+            <div className="p-4">{r.log ? <Log text={r.log} /> : <span className="text-body text-muted-foreground">No log yet.</span>}</div>
+          )}
+        </Card>
+      </>
+    );
+  } else if (conflict) {
+    body = (
+      <div className="flex flex-col gap-6">
+        <Section
+          title="Files in conflict"
+          description="Resolving them is up to the PR's author or coding agent; gespann says so on the pull request and over MCP. Once the branch is updated and pushed, gespann tests the new head. If no run starts (a draft, or a PR outside the recipe's triggers), use Rerun."
+        >
+          <Card className="px-4 py-3">
+            <ul className="space-y-1">
+              {conflict.map((f) => (
+                <li key={f}>
+                  <Mono className="break-all">{f}</Mono>
+                </li>
+              ))}
+            </ul>
+          </Card>
+        </Section>
+        {logFold}
+      </div>
+    );
+  } else if (band.key === "error" && !v) {
+    body = (
+      <div className="flex flex-col gap-6">
+        <Section title="Where it stopped">
+          <StageStrip progress={r.progress} queued={false} stopped={r.finished} />
+        </Section>
+        <Section title="What to do">
+          <ol className="list-decimal space-y-1 pl-5 text-body">
+            {ERROR_STEPS[band.errorKind ?? "other"].map((s) => (
+              <li key={s}>{s}</li>
             ))}
+          </ol>
         </Section>
-      )}
+        {r.error && (
+          <Section title="What gespann saw">
+            <Log text={r.error} />
+          </Section>
+        )}
+        {logFold}
+      </div>
+    );
+  } else if (!v && !r.files.length) {
+    // Cancelled, superseded or skipped before a verdict: nothing was judged, the log says the rest.
+    body = <div className="flex flex-col gap-6">{logFold}</div>;
+  } else {
+    body = (
+      <div className="flex flex-col gap-8">
+        {index}
+        {group("What failed", failed, band.key === "rejected" ? undefined : "Each one with what the tester expected, what it saw, and its screenshot.")}
+        {group(
+          "Blocked",
+          blocked,
+          r.fork ? "The test copy lacked something these needed. A PR from a fork never gets the project's keys." : "The test copy lacked something these needed. Add it in Setup and rerun; it is no fault of the PR.",
+        )}
+        {group(`Already broken on ${r.base_ref}`, onBase, `These fail on ${r.base_ref} too, without this PR, so they do not count against it.`)}
+        {look.length === 0 && !passed.length && !hasVideo && !flagShots.length && !loose.length && (
+          <Empty>{r.media_cleared ? `The recording and screenshots were deleted ${ago(r.media_cleared)}, after the pull request closed.` : "The tester reported no checks. The log says why."}</Empty>
+        )}
+        {look.length === 0 && recordingSection}
+        {passedFold}
+        {look.length > 0 && recordingSection}
+        {flagsSection}
+        {othersFold}
+        {copySetup}
+        {logFold}
+      </div>
+    );
+  }
 
-      <Section
-        icon={<CircleDot className="size-4" />}
-        title="Issue goals"
-        count={goals.length ? `${goals.filter((g) => g.result === "met").length} of ${goals.length} met` : "no linked issue"}
-        tone={goals.length ? TONE[worst(goals.map((g) => GOAL_RESULT[g.result]))] : undefined}
-      >
-        {goals.length > 0 &&
-          items.map((it) =>
-            it.kind === "goal" ? (
-              <Row key={it.key} icon={GOAL[it.goal.result]} {...rowOf(it)}>
-                <span className="block font-mono text-small text-muted-foreground">{it.goal.issue}</span>
-                {it.goal.goal}
-              </Row>
-            ) : null,
-          )}
-      </Section>
+  // The report reads top to bottom, so it stops widening at 80rem: on a wide screen lines and screenshots stay in reach.
+  return (
+    <div className="max-w-7xl">
+      <nav aria-label="Breadcrumb" className="mb-3 text-small text-muted-foreground print:hidden">
+        <Link to={`/projects/${r.project.id}/runs`} className="hover:text-foreground">
+          {r.project.repo}
+        </Link>
+        <span aria-hidden> / </span>
+        <Link to={`/projects/${r.project.id}/runs`} className="hover:text-foreground">
+          Runs
+        </Link>
+        <span aria-hidden> / </span>
+        <span aria-current="page">Run {r.id}</span>
+      </nav>
 
-      <Section
-        icon={<ListChecks className="size-4" />}
-        title="Checks"
-        count={checks.length ? checkCount : "none"}
-        tone={checks.length ? TONE[worst(checks.map((c) => (c.pre_existing ? "pass" : c.result)))] : undefined}
-      >
-        {checks.length > 0 &&
-          items.map((it) =>
-            it.kind === "check" ? (
-              <Row key={it.key} icon={RESULT_ICON[it.check.result]} {...rowOf(it)}>
-                {it.check.expect}
-                {/* What went wrong stays visible; for a pass the expectation says enough. */}
-                {it.check.result !== "pass" && <span className="mt-0.5 block text-small text-muted-foreground">{it.check.observed}</span>}
-                {it.check.pre_existing && <OnBase base={r.base_ref} note={it.check.pre_existing} />}
-              </Row>
-            ) : null,
-          )}
-      </Section>
-
-      {flagShots.length > 0 && (
-        <Section icon={<Flag className="size-4" />} title={flagShots.length === 1 ? "Feature flag" : "Feature flags"} count={`${flagShots.length} tested off and on`}>
-          {items.map((it) => {
-            if (it.kind !== "flag") return null;
-            const result = resultOf(it);
-            return (
-              <Row key={it.key} icon={result ? RESULT_ICON[result] : null} {...rowOf(it)}>
-                <Mono>{it.flag}</Mono> off and on
-              </Row>
-            );
-          })}
-        </Section>
-      )}
-
-      {/* Flags never switched on, without a valid exception: they keep the run from passing (untestedFlags in src/verify/verdict.ts). */}
-      {v?.untestedFlags?.length ? (
-        <Section icon={<Flag className="size-4" />} title={v.untestedFlags.length === 1 ? "Feature flag never switched on" : "Feature flags never switched on"} count="blocks the result">
-          {v.untestedFlags.map((flag) => (
-            <p key={flag} className="pb-1 pl-6.5 text-small">
-              <Mono>{flag}</Mono>: {v.flags?.find((f) => f.flag === flag)?.why ?? "not tested"}.{" "}
-              <span className="text-muted-foreground">Missing in the test copy: add a flags.switch command to the recipe that switches {flag} on the copy.</span>
-            </p>
-          ))}
-        </Section>
-      ) : null}
-
-      {r.verdict?.flagNotes?.length ? (
-        <Section icon={<Flag className="size-4" />} title={r.verdict.flagNotes.length === 1 ? "Note on feature flags" : "Notes on feature flags"} count="does not change the result">
-          {r.verdict.flagNotes.map((n) => (
-            <p key={n} className="pb-1 pl-6.5 text-small text-muted-foreground">
-              {n}
-            </p>
-          ))}
-        </Section>
-      ) : null}
-
-      {loose.length > 0 && (
-        <Section icon={<Image className="size-4" />} title="Other screenshots" count={loose.length}>
-          {items.map((it) =>
-            it.kind === "shot" ? (
-              <Row key={it.key} icon={<Image className="size-4 text-muted-foreground" aria-hidden />} {...rowOf(it)}>
-                <span className="font-mono text-small">{it.file}</span>
-              </Row>
-            ) : null,
-          )}
-        </Section>
-      )}
-
-      {r.verdict?.access?.length ? (
-        <Section icon={<Plug className="size-4" />} title="Outside services" count={fakes.length ? `${fakes.length} of ${r.verdict.access.length} faked` : replays.length ? "none faked" : "all real"} tone={fakes.length ? "text-warn" : "text-ok"}>
-          {fakes.length > 0 && (
-            <p className="pb-1 pl-[1.625rem] text-small text-muted-foreground">
-              {fakes.map((a) => a.about).join(", ")}.{" "}
-              {r.fork ? (
-                <>The PR comes from a fork, and gespann never hands the project's keys to code from a fork.</>
-              ) : r.role !== "manage" ? "Ask a project manager to store a key." : (
+      <VerdictBand
+        outcome={band.outcome}
+        form={band.form}
+        word={band.word}
+        kicker={band.kicker}
+        counts={band.counts}
+        reason={band.reason}
+        notes={
+          band.notes.length > 0 &&
+          band.notes.map((n) => (
+            <p key={n.text} className="break-words">
+              {n.text}
+              {n.code && (
                 <>
-                  <Link to={`/projects/${r.project.id}/setup?access=${fakes[0]?.name ?? ""}`} className="text-info hover:underline">
-                    Store a key
-                  </Link>{" "}
-                  to test the real one.
+                  {" "}
+                  <Mono className="break-all">{n.code}</Mono>
+                </>
+              )}
+              {n.run && !(band.primary?.kind === "run" && band.primary.id === n.run) && (
+                <>
+                  {" "}
+                  <Link to={`/runs/${n.run}`} className="font-medium underline underline-offset-2">
+                    Open run {n.run}
+                  </Link>
                 </>
               )}
             </p>
-          )}
-          {replays.map((a) => (
-            <p key={a.name} className="pb-1 pl-[1.625rem] text-small text-muted-foreground">
-              <span className="text-foreground">Recorded answers of {a.about}</span>, replayed by gespann's recording proxy: {a.why}.
-            </p>
-          ))}
-          {reals.map((a) => (
-            <p key={a.name} className="pb-1 pl-[1.625rem] text-small text-muted-foreground">
-              <span className="text-foreground">Real {a.about}</span> with the project's key: {a.why}.
-            </p>
-          ))}
-        </Section>
-      ) : null}
-
-      {r.verdict?.data?.length ? (
-        <Section icon={<Database className="size-4" />} title="Data set up for this test" count={r.verdict.data.length} tone="text-warn">
-          <p className="pb-1 pl-[1.625rem] text-small text-muted-foreground">
-            gespann wrote {r.verdict.data.length === 1 ? "this record" : "these records"} straight into the copy, because no user can create {r.verdict.data.length === 1 ? "it" : "them"} there during a test. Checks on {r.verdict.data.length === 1 ? "it" : "them"} show how the app treats such data, not how it comes about.
-          </p>
-          {r.verdict.data.map((d) => (
-            <p key={`${d.what}|${d.source}`} className="pb-1 pl-[1.625rem] text-small text-muted-foreground">
-              <span className="text-foreground">{d.what}</span> <span className="font-mono">{d.source}</span>
-            </p>
-          ))}
-        </Section>
-      ) : null}
-
-      {/* The log is for digging; a run without a verdict opens it, since it says why. */}
-      <details className="group border-t border-border" open={!v}>
-        <summary className="flex cursor-pointer list-none items-center gap-2.5 py-3 text-body text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
-          <SquareTerminal className="size-4" aria-hidden />
-          <span>Log</span>
-          <span className="font-mono text-small">{logLines.length} lines</span>
-          <ChevronRight className="ml-auto size-4 transition-transform group-open:rotate-90" aria-hidden />
-        </summary>
-        <div className="pb-2">{r.log ? <Log text={r.log} /> : <span className="text-body text-muted-foreground">No log yet.</span>}</div>
-      </details>
-    </div>
-  );
-
-  const proofPane = (
-    <Card ref={paneRef} className="min-w-0 scroll-mt-4 xl:sticky xl:top-6">
-      <p className="px-3 pt-3 text-small text-muted-foreground">Screenshots and recordings can show credentials visible on the test screen.</p>
-      <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2.5">
-        <div role="tablist" aria-label="Proof" className="flex gap-1">
-          <Tab on={pane === "shots"} onClick={() => setTab("shots")}>
-            <Image className="size-4" aria-hidden /> Screenshots <span className="font-mono text-small text-muted-foreground">{strip.length}</span>
-          </Tab>
-          {hasVideo && (
-            <Tab on={pane === "video"} onClick={() => setTab("video")}>
-              {lengthFile && !lengths[lengthFile] && pane !== "video" && (
-                <VideoLength src={src(lengthFile)} onLength={(d) => setLengths((l) => ({ ...l, [lengthFile]: d }))} />
-              )}
-              <Play className="size-4" aria-hidden /> Recording
-              {videoLength ? <span className="font-mono text-small text-muted-foreground">{minutes(videoLength)}</span> : null}
-            </Tab>
-          )}
-        </div>
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          {pane === "shots" && sel && items.length > 1 ? (
-            <>
-              <span className="text-small whitespace-nowrap text-muted-foreground">{itemLabel(sel)}</span>
-              <Button size="sm" variant="outline" aria-label="Previous" className="w-8 px-0" onClick={() => select(items[(at - 1 + items.length) % items.length]?.key ?? sel.key)}>
-                <ChevronLeft className="size-4" />
-              </Button>
-              <Button size="sm" variant="outline" aria-label="Next" className="w-8 px-0" onClick={() => select(items[(at + 1) % items.length]?.key ?? sel.key)}>
-                <ChevronRight className="size-4" />
-              </Button>
-            </>
-          ) : pane === "video" ? (
-            <>
-              {videoCuts.length > 1 && (
-                <Button size="sm" variant="outline" onClick={() => setTogether(!together)}>
-                  {together ? "Each size on its own" : "All sizes together"}
-                </Button>
-              )}
-              {short && whole && (
-                <Button size="sm" variant="outline" onClick={() => setWholeTest(!wholeTest)}>
-                  {wholeTest ? "Only the change" : "Whole test"}
-                </Button>
-              )}
-            </>
-          ) : null}
-        </div>
-      </div>
-      {!!r.sizeVideoNotices?.length && (
-        <ul aria-label="Screen-size videos" className="space-y-1 border-b border-border px-4 py-2 text-small text-muted-foreground">
-          {r.sizeVideoNotices.map((notice) => <li key={notice}>{notice}</li>)}
-        </ul>
-      )}
-      {pane === "video" ? (
-        recording
-      ) : sel ? (
-        <>
-          <div className="p-4 sm:p-5">{focus(sel)}</div>
-          {strip.length > 1 && <ProofStrip items={strip} selected={sel.key} onSelect={select} />}
-        </>
-      ) : (
-        <Empty>{r.media_cleared ? `The recording and screenshots were deleted ${ago(r.media_cleared)}, after the pull request closed.` : "This run has no screenshots. The log says why."}</Empty>
-      )}
-    </Card>
-  );
-
-  return (
-    <>
-      <div className="text-small text-muted-foreground">
-        <Link to={`/projects/${r.project.id}/runs`} className="hover:text-foreground">
-          {r.project.repo}
-        </Link>{" "}
-        / runs / {r.id}
-      </div>
-      <div className="mt-1 flex flex-wrap items-start gap-x-4 gap-y-3">
-        <h1 className="max-w-[72ch] min-w-0 text-title font-semibold">
-          <Mono className="text-title font-normal text-muted-foreground">{changeLabel(r)}</Mono> {r.title}
-        </h1>
-        <span className="-mt-0.5">
-          <RunStatus run={r} verdict />
-        </span>
-        <div className="ml-auto flex gap-2">
-          {!r.project.source && (
-            <LinkButton href={`https://github.com/${r.project.repo}/pull/${r.pr}`} target="_blank" rel="noreferrer" variant="outline" size="sm">
-              Pull request <ExternalLink className="size-3.5" />
-            </LinkButton>
-          )}
-          {!live && !canRun(r.role) && <span className="text-small text-muted-foreground">GitHub write access is required to rerun.</span>}
-          {!live && canRun(r.role) && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => {
-                setBusy(true);
-                setRerunError(null);
-                void attempt(api<{ runId: number }>(`/runs/${r.id}/rerun`, {})).then((n) => {
-                  setBusy(false);
-                  if (n.error !== undefined) setRerunError(n.error);
-                  else navigate(`/runs/${n.value.runId}`);
-                }).catch(reportError);
-              }}
-            >
-              <RotateCw className="size-3.5" /> Rerun
-            </Button>
-          )}
-        </div>
-      </div>
-      <dl className="mt-2 mb-6 flex flex-wrap gap-x-6 gap-y-1 text-small text-muted-foreground">
-        {[
-          ["Head", r.head.slice(0, 12)],
-          ["Base", `${r.base_ref} @ ${r.base.slice(0, 7)}`],
-          [live ? "Running for" : "Took", duration(r.started, r.finished)],
-          ["Started", ago(r.started ?? r.created)],
-        ].map(([k, val]) => (
-          <div key={k} className="flex gap-1.5 whitespace-nowrap">
-            <dt>{k}</dt>
-            <dd className="font-mono text-foreground">{val}</dd>
-          </div>
-        ))}
-      </dl>
+          ))
+        }
+        actions={actions.length > 0 && actions}
+      />
       {rerunError && (
-        <p role="alert" className="mb-4 text-body text-bad">
+        <Notice tone="warn" className="mt-3">
           {rerunError}
-        </p>
+        </Notice>
       )}
+
+      <div className="mt-6 mb-6">
+        <h2 className="text-title font-semibold break-words">
+          <Mono className="text-title font-normal text-muted-foreground">{changeLabel(r)}</Mono> {r.title}
+        </h2>
+        <dl className="mt-2 flex flex-wrap gap-x-6 gap-y-1 text-small text-muted-foreground">
+          {[
+            ["Head", r.head.slice(0, 12)],
+            ["Base", `${r.base_ref} @ ${r.base.slice(0, 7)}`],
+            [live ? "Running for" : "Took", duration(r.started, r.finished)],
+            ["Started", ago(r.started ?? r.created)],
+          ].map(([k, val]) => (
+            <div key={k} className="flex gap-1.5 whitespace-nowrap">
+              <dt>{k}</dt>
+              <dd className="font-mono text-foreground">{val}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
 
       <Timeline spans={r.spans ?? []} />
-      {live && <StageStrip progress={r.status === "running" ? r.progress : null} queued={r.status === "queued"} checks={r.waitingForChecks} />}
-
-      {conflict && (
-        <Card className="mb-4 max-w-3xl px-4 py-3 text-body">
-          <p className="font-medium">Not tested: this PR has merge conflicts with {r.base_ref}.</p>
-          <p className="mt-1 text-muted-foreground">
-            Conflicts in{" "}
-            {conflict.map((f, i) => (
-              <span key={f}>
-                {i > 0 && ", "}
-                <Mono>{f}</Mono>
-              </span>
-            ))}
-            . Resolving them is up to the PR's author or coding agent; gespann says so on the pull request and over MCP. Once the branch is updated and pushed, gespann tests the new head; if no run starts (a draft, or a PR outside the recipe's triggers), use Rerun.
-          </p>
-        </Card>
-      )}
       {r.tracker_notice && (
-        <Card className="mb-4 px-4 py-3 text-body">{r.tracker_notice}</Card>
+        <Notice tone="info" className="mb-4">
+          {r.tracker_notice}
+        </Notice>
       )}
-      {r.access_mode === "legacy-worker" && (
-        <Card className="mb-4 border-warn/40 px-4 py-3 text-body">
-          Key rules from the pull request applied to this run: the worker that ran it is older than the server, so the pull request's own recipe decided which stored keys it used and where they went. This stays so until the worker is upgraded.
-        </Card>
-      )}
-      {r.error && <Log text={r.error} className="mb-4 border-bad/40 text-bad" />}
-      {r.publicationError && <Log text={r.publicationError} className="mb-4 border-bad/40 text-bad" />}
-      {r.verdict?.problems.length ? (
-        <Card className="mb-4 border-bad/40">
-          <CardHeader title="Verdict rejected" description="The tester's verdict broke the rules, so the run counts as FAIL." />
-          <ul className="list-disc px-8 py-3 text-body text-bad">
-            {r.verdict.problems.map((p) => (
-              <li key={p}>{p}</li>
+      {problems.length > 0 && (
+        <Card className="mb-6">
+          <CardHeader
+            title={r.outcome === "BLOCKED" ? "Proof incomplete" : "Why this run counts as failed"}
+            description={r.outcome === "BLOCKED" ? undefined : "The tester's report broke these rules. gespann does not trust a report like this, even when its checks passed."}
+          />
+          <ul className="list-disc space-y-1 py-3 pr-4 pl-9 text-body">
+            {problems.map((p) => (
+              <li key={p} className="break-words">
+                {p}
+              </li>
             ))}
           </ul>
         </Card>
-      ) : null}
-
-      {live || conflict || (!v && !r.files.length) ? (
-        // While the run runs, its plan fills in live; a run with merge conflicts, or one that broke off before a verdict,
-        // tested nothing. None of them has proof to show, so the log says the rest.
-        <>
-          {live && (
-            <Card className="mb-6">
-              <CardHeader title="Checks" description={livePlan ? liveSummary(livePlan) : undefined} />
-              {livePlan ? <LiveChecks progress={livePlan} /> : <Empty>{waitingText(r.status === "running" ? r.progress : null, r.status === "queued", r.waitingForChecks)}</Empty>}
-            </Card>
-          )}
-          <Card>
-            <CardHeader title="Log" />
-            {live && !fullLog && logLines.length > 1 ? (
-              <div className="flex items-center gap-4 p-4">
-                <span className="min-w-0 flex-1 truncate font-mono text-small text-muted-foreground">{logLines.at(-1)}</span>
-                <Button size="sm" variant="outline" onClick={() => setFullLog(true)}>
-                  Show all {logLines.length} lines
-                </Button>
-              </div>
-            ) : (
-              <div className="p-4">{r.log ? <Log text={r.log} /> : <span className="text-body text-muted-foreground">No log yet.</span>}</div>
-            )}
-          </Card>
-        </>
-      ) : (
-        // The report on the left answers what was tested and how it went; the pane on the right shows the proof of one row.
-        <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-[minmax(24rem,34rem)_minmax(0,1fr)]">
-          {report}
-          {proofPane}
-        </div>
       )}
-    </>
+      {warnings.length > 0 && (
+        <Card className="mb-6">
+          <CardHeader title="Could not show all proof" />
+          <ul className="list-disc space-y-1 py-3 pr-4 pl-9 text-body text-muted-foreground">
+            {warnings.map((w) => (
+              <li key={w} className="break-words">
+                {w}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+      {body}
+    </div>
   );
 }

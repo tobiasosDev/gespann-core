@@ -49,8 +49,9 @@ export const releaseTitle = "What's new in gespann-demo";
 /**
  * `role`: the demo user's access to the repository. `extraProjects`: that many more repositories and projects for the same user (`acme/service-01` …, every
  * third one under `labs`), each with one run; every fourth failed. For the sidebar's switcher.
+ * `seed` adds rows for one spec: it gets the database and the demo project, and what it returns comes back as `seeded`.
  */
-export async function startDemoServer({ role = "manage", extraProjects = 0 } = {}) {
+export async function startDemoServer({ role = "manage", extraProjects = 0, seed } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), "gespann-browser-"));
   const server = createServer();
   const config = loadConfig({ DATA_DIR: dataDir });
@@ -159,13 +160,14 @@ export async function startDemoServer({ role = "manage", extraProjects = 0 } = {
     });
     db.sql.prepare("update releases set created = ? where id = ?").run(at, releaseId);
     db.updateRelease(releaseId, { content: JSON.stringify(copyMedia(dataDir, releaseId, plan)), published: at });
+    const seeded = seed ? await seed({ db, projectId, dataDir, fixtureDir, proofDir: (id) => join(dataDir, "runs", String(id)) }) : undefined;
     const app = createApp({
       config, db, github: () => github, githubReady: () => true,
       mailer: { sends: true, send: async () => { throw new Error("Mail is unavailable in the browser fixture"); } },
       fetch: async () => { throw new Error("External requests are unavailable in the browser fixture"); },
     });
     server.on("request", getRequestListener(app.fetch));
-    return { baseURL, session, projectId, runId, releaseId, close };
+    return { baseURL, session, projectId, runId, releaseId, seeded, close };
   } catch (error) {
     await close();
     throw error;

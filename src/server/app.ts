@@ -1122,7 +1122,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const files = JSON.parse(run.files) as string[];
     const log = job?.log ?? "";
     const notices = (run.status === "done" || run.status === "failed") && !run.media_cleared ? sizeVideoNotices(log, files) : [];
-    return c.json(filterEvidence({ ...run, role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting }, db.evidence(run.id)));
+    return c.json(filterEvidence({ ...run, role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), history: runHistory(db, p, run), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting }, db.evidence(run.id)));
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {
@@ -2003,3 +2003,17 @@ const hostOf = (url: string) => {
 
 /** Names one saved recipe text, so an approval applies to the list the page showed and no later one. */
 const recipeToken = (recipe: string | null) => createHash("sha256").update(recipe ?? "").digest("hex").slice(0, 32);
+
+/**
+ * The PR's other runs, as far as its run page needs them: the newest run when it is newer than this one (a
+ * superseded run links to it), the runs of the same head (a later pass marks a failure as a likely false
+ * alarm), and a fork's newest head that waits for a maintainer's `/gespann test`.
+ */
+export function runHistory(db: Db, p: Project, run: Run) {
+  const brief = (r: Run) => ({ id: r.id, head: r.head, status: r.status, outcome: r.outcome, conflict: !!r.conflict });
+  const others = db.runsOfPr(run.project_id, run.pr, 50).filter((r) => r.id !== run.id && (r.branch ?? null) === (run.branch ?? null));
+  const newest = others[0] && others[0].id > run.id ? brief(others[0]) : null;
+  const hold = p.source ? undefined : db.hold(p.id, run.pr);
+  const waits = hold?.wait_head && hold.wait_head !== hold.test_head && hold.wait_head !== run.head && !others.some((r) => r.head === hold.wait_head) ? hold.wait_head : null;
+  return { newest, sameHead: others.filter((r) => r.head === run.head).map(brief), awaitingApproval: waits };
+}

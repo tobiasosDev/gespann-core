@@ -176,11 +176,9 @@ for (const screen of screens) {
 
         for (const target of await unreachableByTab(page)) record("keyboard-unreachable", target);
         if (screen.name === "run") {
-          await test.step("Open the recording and load a frame", async () => {
-            const tab = page.getByRole("tab", { name: /^Recording\b/ });
-            await expect(tab).toBeVisible();
-            await tab.click();
-            await expect(tab).toHaveAttribute("aria-selected", "true");
+          await test.step("Load a frame of the recording", async () => {
+            // A run with nothing to look at shows its recording right under the title.
+            await expect(page.getByRole("heading", { level: 2, name: "Recording" })).toBeVisible();
             const player = page.locator("video[controls]");
             await expect(player).toBeVisible();
             await expect.poll(() => player.evaluate((video) => ({

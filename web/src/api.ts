@@ -445,6 +445,8 @@ export interface Check {
   proof?: string[];
   /** A failed check that fails the same way on the base branch: how the tester confirmed it. */
   pre_existing?: string;
+  /** For a blocked check: what the copy of the app lacked. */
+  fix?: string;
   /** A check of a feature flag the PR touches: its key, and the state the copy ran it in. */
   flag?: string;
   state?: "off" | "on";
@@ -498,7 +500,31 @@ export interface RunSpan {
   id:number; attempt:number; phase:string; detail:string | null; started:number | null; ended:number | null;
   elapsed_ms:number | null; outcome:string | null; cache:string | null;
 }
+/** Another run of the same PR, for the notes on the run page. */
+export interface RunBrief {
+  id: number;
+  head: string;
+  status: RunRow["status"];
+  outcome: Outcome | null;
+  conflict: boolean;
+}
+
+/** The PR's other runs, as far as the run page needs them (newer servers; absent before). */
+export interface RunHistory {
+  /** The PR's newest run when it is newer than this one. */
+  newest: RunBrief | null;
+  /** The PR's other runs of the same head commit, newest first. */
+  sameHead: RunBrief[];
+  /** A fork's newest head that waits for a maintainer's `/gespann test`. */
+  awaitingApproval: string | null;
+}
+
 export interface RunDetail extends RunRow {
+  history?: RunHistory;
+  /** JSON list of the PR's other checks that failed before gespann could start. */
+  ci_failed?: string | null;
+  /** 1 when the PR changed its target branch after this run: the result no longer counts. */
+  obsolete?: number;
   sizeVideoNotices?: string[];
   tracker_notice: string | null;
   spans: RunSpan[];
@@ -508,7 +534,7 @@ export interface RunDetail extends RunRow {
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string; source?: string | null };
-  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null; problems: string[]; access?: AccessUse[]; data?: DataState[]; flagNotes?: string[] } | null;
+  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null; problems: string[]; proofWarnings?: string[]; access?: AccessUse[]; data?: DataState[]; flagNotes?: string[] } | null;
   files: string[];
   token: string;
   progress: Progress | null;

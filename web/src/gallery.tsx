@@ -15,6 +15,7 @@ import {
   Drawer,
   EmptyState,
   ErrorState,
+  Fold,
   Field,
   Input,
   LinkButton,
@@ -39,6 +40,7 @@ import {
   Tabs,
   Textarea,
   Toolbar,
+  VerdictBand,
   VerdictMark,
 } from "./components/ui.tsx";
 import { OUTCOMES, type OutcomeKey, VERDICTS } from "./outcome.ts";
@@ -80,6 +82,7 @@ function Spec({ id, name, use, children }: { id: string; name: string; use: stri
 }
 
 const SECTIONS = [
+  ["band", "Verdict band"],
   ["outcomes", "Outcomes"],
   ["buttons", "Button"],
   ["badges", "Badge"],
@@ -133,6 +136,19 @@ function Gallery() {
             </a>
           ))}
         </nav>
+
+        <Spec id="band" name="VerdictBand, Fold" use="The top of a run: the verdict word, whose problem it is, the counts, the reason and one primary action. The form says whose problem it is without colour: solid for a verdict on the PR, a hatched edge when the test copy lacked something, a dashed outline when nothing was judged.">
+          <div className="flex flex-col gap-4">
+            <VerdictBand level={2} outcome="fail" form="verdict" word="Failed" kicker="Your PR broke something the tester checked." counts="27 of 30 checks passed, 2 failed, 1 blocked." reason="The coupon is applied twice when the user presses Enter quickly." actions={<><Button>Open pull request</Button><Button variant="outline"><RotateCw className="size-4" /> Rerun</Button></>} />
+            <VerdictBand level={2} outcome="blocked" form="copy" word="Blocked" kicker="Not a verdict on your code: the test copy of the app lacked something the tester needed." counts="1 of 2 checks passed, 1 blocked." actions={<Button>Fix the test copy</Button>} />
+            <VerdictBand level={2} outcome="error" form="untested" word="Could not test" kicker="gespann could not test this PR. This is not a verdict on the PR." reason="The copy of your app did not start." actions={<Button>Rerun</Button>} />
+            <VerdictBand level={2} outcome="pass" form="verdict" word="Passed" kicker="Everything the tester checked in this change worked." counts="2 of 2 checks passed." />
+            <VerdictBand level={2} outcome="running" form="live" word="Running" kicker="The tester is working through the change now." counts="2 of 4 checks done." />
+            <Fold title="27 passed checks" meta="Show">
+              <p className="px-4 py-3 text-body">Each passed check with its screenshot.</p>
+            </Fold>
+          </div>
+        </Spec>
 
         <Spec id="outcomes" name="VerdictMark, OutcomeBadge, OutcomeIcon" use="How a run, PR or check stands. Words, tones and icons come from outcome.ts only.">
           <div className="grid gap-3 sm:grid-cols-2">

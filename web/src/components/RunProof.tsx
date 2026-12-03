@@ -1,4 +1,4 @@
-import { ExternalLink, Maximize2 } from "lucide-react";
+import { ExternalLink, ImageOff, Maximize2 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useState } from "react";
 import { aspect, cutsOf, type Size } from "../sizes.ts";
 import { type Shot, type ShotResult, ShotViewer } from "./Shots.tsx";
@@ -138,6 +138,52 @@ export function ProofStrip({ items, selected, onSelect }: { items: { key: string
           </button>
         );
       })}
+    </div>
+  );
+}
+
+/** Every image of a list of screenshots for the full-screen viewer: each size of a mirror shot, largest first. */
+function viewerShots(shots: ProofShot[], files: string[], src: (f: string) => string): Shot[] {
+  return shots.flatMap((s) => {
+    const cuts = cutsOf(files, s.file);
+    return cuts.length > 1
+      ? [...cuts].reverse().map((c) => ({ src: src(c.file), caption: `${c.size.name} ${c.size.width}x${c.size.height}: ${s.caption}`, ...(s.result ? { result: s.result } : {}) }))
+      : [{ src: src(s.file), caption: s.caption, ...(s.result ? { result: s.result } : {}) }];
+  });
+}
+
+/**
+ * The proof of one check as a single picture on the neutral mat: the first screenshot at its largest size.
+ * It opens the full-screen viewer with every screenshot and size of the check. `compact` is the small
+ * thumbnail of a folded row.
+ */
+export function ProofPreview({ shots, files, src, compact, className }: { shots: ProofShot[]; files: string[]; src: (f: string) => string; compact?: boolean; className?: string }) {
+  const [open, setOpen] = useState<number | null>(null);
+  const first = shots[0];
+  if (!first) return null;
+  const flat = viewerShots(shots, files, src);
+  const more = flat.length - 1;
+  return (
+    <figure className={cn("min-w-0", className)}>
+      <Zoom label={`View full screen: ${first.caption}`} onClick={() => setOpen(0)}>
+        <img src={src(thumbOf(files, first.file))} alt={first.caption} loading="lazy" className={cn("block w-full object-cover object-left-top", compact ? "aspect-4/3" : "h-auto max-h-80")} />
+      </Zoom>
+      {!compact && more > 0 && <figcaption className="mt-1.5 text-small text-muted-foreground">{more === 1 ? "1 more image" : `${more} more images`} in full screen</figcaption>}
+      {open !== null && <ShotViewer shots={flat} index={open} onIndex={setOpen} onClose={() => setOpen(null)} />}
+    </figure>
+  );
+}
+
+/**
+ * Where a screenshot should be but is not: the verdict stands without it. Says why, in the same frame
+ * as a screenshot, so a missing one never looks like a layout gap.
+ */
+export function MissingProof({ children, compact, className }: { children: ReactNode; compact?: boolean; className?: string }) {
+  return (
+    <div className={cn("flex flex-col items-center justify-center gap-2 rounded-md border border-dashed border-input bg-mat text-center text-small text-muted-foreground", compact ? "aspect-4/3 p-2" : "min-h-40 p-5", className)}>
+      <ImageOff className="size-5 shrink-0" aria-hidden="true" />
+      {!compact && <p className="max-w-xs">{children}</p>}
+      {compact && <span className="sr-only">{children}</span>}
     </div>
   );
 }
