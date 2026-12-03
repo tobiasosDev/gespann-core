@@ -31,10 +31,13 @@ export function dataDirectory() {
   return { dir, path: join(dir, "gespann.sqlite"), remove: () => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) };
 }
 
-export function startServer(t, dir, { port = 0, githubUrl, preload } = {}) {
+const roles = { GESPANN_CONTROL_TOKEN: "fixture-control-".repeat(3), GESPANN_CHECKOUT_TOKEN: "fixture-checkout-".repeat(3) };
+
+export function startServer(t, dir, { port = 0, githubUrl, preload, scoped } = {}) {
   const imports = ["test/process/github-fetch.mjs", ...(preload ? [preload] : [])];
   const args = imports.flatMap((file) => ["--import", fileURLToPath(new URL(file, root))]);
   return start(t, process.execPath, [...args, "src/bin.ts", "serve"], {
+    ...(scoped && { ...roles, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: scoped === "transition" ? "1" : "0" }),
     DATA_DIR: dir, BASE_URL: baseUrl, PORT: String(port),
     GITHUB_APP_ID: "1", GITHUB_APP_SLUG: "fixture", GITHUB_APP_PRIVATE_KEY: privateKey,
     GITHUB_WEBHOOK_SECRET: webhookSecret, TEST_GITHUB_URL: githubUrl ?? "",
@@ -42,9 +45,10 @@ export function startServer(t, dir, { port = 0, githubUrl, preload } = {}) {
   }, { pause: !!preload });
 }
 
-export function startWorker(t, dir, { origin = "", sandboxUrl = "" } = {}) {
+export function startWorker(t, dir, { origin = "", sandboxUrl = "", scoped } = {}) {
   assert.ok(workerBinary, "Run through cargo test --test process_integration");
   return start(t, workerBinary, [], {
+    ...(scoped === "only" && roles),
     DATA_DIR: dir, BASE_URL: baseUrl, UI_URL: origin, HEALTH_PORT: "0",
     ...(sandboxUrl && { SANDBOX_PROVIDER: "remote", SANDBOX_REMOTE_URL: sandboxUrl, SANDBOX_REMOTE_TOKEN: sandboxToken, MAX_PARALLEL_JOBS: "1" }),
   });
@@ -82,7 +86,7 @@ export async function world(t, scenario) {
   let port = 0;
   let origin;
   async function server() {
-    const child = startServer(t, data.dir, { port, githubUrl: gh.url });
+    const child = startServer(t, data.dir, { port, githubUrl: gh.url, scoped: scenario.scoped });
     children.push(child);
     const [, bound] = await child.wait(/gespann listening on (\d+)/);
     port = Number(bound);
@@ -90,7 +94,7 @@ export async function world(t, scenario) {
     return child;
   }
   async function worker() {
-    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url });
+    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, scoped: scenario.scoped });
     children.push(child);
     await child.wait(/orchestrator \w+ started/);
     await until(() => sql.prepare("select value from settings where key = 'orchestrator'").get(), "worker to advertise sandbox capabilities");

@@ -7,6 +7,8 @@ import { png } from "./sandbox.mjs";
 import { world } from "./world.mjs";
 
 const cases = [
+  { name: "legacy worker during the explicit transition", scoped: "transition", outcomes: ["PASS"], conclusion: "success" },
+  { name: "scoped worker through publication", scoped: "only", outcomes: ["PASS"], conclusion: "success" },
   {
     name: "BLOCKED, then one data repair and a passing retest",
     outcomes: ["BLOCKED", "PASS"], conclusion: "success",
