@@ -8,6 +8,46 @@ import { world } from "./world.mjs";
 
 const cases = [
   {
+    name: "BLOCKED, then one data repair and a passing retest",
+    outcomes: ["BLOCKED", "PASS"], conclusion: "success",
+    checkHistory: [
+      { head: a, status: "queued" },
+      { head: a, status: "in_progress" }, // first test
+      { head: a, status: "in_progress" }, // repair
+      { head: a, status: "in_progress" }, // retest
+      { head: a, status: "completed", conclusion: "success" },
+    ],
+    assertSteps(w) {
+      assert.equal(w.sb.repairs.length, 1);
+      assert.match(w.job().log, /verdict: BLOCKED/);
+      assert.equal(w.sb.prepares.length, 2);
+      assert.match(w.sb.prepares[1].command, /--data .*run-data\/data\.sh/);
+    },
+  },
+  {
+    name: "worker restarts while the tester is running",
+    outcomes: ["PASS"], hold: [0], conclusion: "success",
+    async midRun(w, { worker }) {
+      assert.deepEqual(await worker.stop("SIGTERM"), [0, null]);
+      const tester = w.sb.testers[0];
+      const polls = tester.polls;
+      await w.worker();
+      await until(() => tester.polls > polls, "replacement worker to poll the same tester");
+      tester.released = true;
+    },
+  },
+  {
+    name: "server restarts while the tester is running",
+    outcomes: ["PASS"], hold: [0], conclusion: "success",
+    async midRun(w, { server }) {
+      const origin = w.origin;
+      await server.stop();
+      await w.server();
+      assert.equal(w.origin, origin);
+      w.sb.testers[0].released = true;
+    },
+  },
+  {
     name: "PASS", outcomes: ["PASS"], conclusion: "success",
     assertPublished(w) {
       const log = w.job().log;
@@ -40,6 +80,47 @@ const cases = [
   {
     name: "a transient GitHub error during terminal check publication",
     outcomes: ["PASS"], conclusion: "success", failPublication: true,
+  },
+  {
+    name: "untrusted fork head waits for maintainer approval",
+    fork: true, outcomes: [],
+    async webhook(w) {
+      await w.worker();
+      await w.gh.send(w.origin);
+      const check = await until(() => w.gh.checks.get(1)?.output && w.gh.checks.get(1), "maintainer approval check");
+      assert.equal(check.output.title, "Waiting for a maintainer: comment /gespann test <commit>");
+      assert.ok(check.output.summary.includes(`/gespann test ${a}`));
+      assert.deepEqual(w.gh.history, [{ head: a, status: "queued" }, { head: a, status: "queued" }]);
+      assert.equal(w.run(), undefined);
+      assert.equal(w.job(), undefined);
+      assert.equal(w.sb.testers.length, 0);
+      assert.deepEqual(w.gh.comments, []);
+    },
+  },
+  {
+    name: "server restarts at the first GitHub write for a queued run",
+    outcomes: ["PASS"], conclusion: "success", blockCheckCreation: true,
+    async webhook(w, { t, server, blocked }) {
+      await w.gh.send(w.origin);
+      await until(() => blocked.entered, "GitHub check creation to pause");
+      assert.equal(w.run()?.status, "queued");
+      assert.equal(w.gh.checks.size, 0);
+      await server.stop();
+      blocked.release();
+      await w.server();
+      await w.worker();
+
+      // On the original schema, restart leaves the run queued with no worker job.
+      const queuesRuns = w.sql.prepare("select 1 from sqlite_schema where type = 'table' and name = 'run_publications'").get();
+      if (!queuesRuns && !w.job()) {
+        await t.test("restart preserves the queued job", { todo: "CS-1 / OR-1: the run is stranded without a job" }, () => {
+          assert.ok(w.job(), "the saved run has a worker job after restart");
+        });
+        return;
+      }
+      await assertReport(w, "PASS", "success");
+      assert.equal(w.sb.testers.length, 1);
+    },
   },
 ];
 
@@ -128,32 +209,46 @@ async function assertRetry(t, w) {
 
 test("signed GitHub webhook through the real server and worker", { concurrency: true }, async (t) => {
   await Promise.all(cases.map((scenario) => t.test(scenario.name, { timeout: 120_000 }, async (t) => {
+    const gate = Promise.withResolvers();
+    const blocked = { entered: false, release: gate.resolve };
+    t.after(blocked.release);
     const w = await world(t, {
       ...scenario,
+      ...(scenario.blockCheckCreation && {
+        beforeCreate() {
+          blocked.entered = true;
+          return gate.promise;
+        },
+      }),
       beforeRetry() {
         const pending = publication(w);
         assert.equal(pending?.tries, 2);
         assert.match(pending?.error ?? "", /GitHub 503/);
       },
     });
-    await w.server();
+    const server = await w.server();
+    if (scenario.webhook) {
+      await scenario.webhook(w, { t, server, blocked });
+      return;
+    }
     await w.gh.send(w.origin);
     const queued = await until(() => w.job(), "webhook to enqueue the job");
     assert.equal(w.run()?.status, "queued");
     assert.equal(queued.status, "queued");
     assert.equal(queued.kind, "run");
     assert.equal(queued.run_id, w.run().id);
-    await w.worker();
+    const worker = await w.worker();
     if (scenario.midRun) {
-      await until(() => w.sb.testers[0]?.polled, "the worker to poll the held tester");
+      await until(() => w.sb.testers[0]?.polls, "the worker to poll the held tester");
       assert.deepEqual(w.gh.history, history(a, "success").slice(0, 2));
       assert.equal(w.job().status, "running");
       assert.deepEqual(w.gh.comments, []);
-      await scenario.midRun(w);
+      await scenario.midRun(w, { server, worker });
     }
     if (scenario.failPublication) await assertRetry(t, w);
-    else await assertReport(w, scenario.outcomes.at(-1), scenario.conclusion);
-    assert.equal(w.gh.checks.size, scenario.outcomes.length);
+    else await assertReport(w, scenario.outcomes.at(-1), scenario.conclusion, scenario.checkHistory);
+    assert.equal(w.gh.checks.size, w.gh.pr.head.sha === a ? 1 : 2);
+    scenario.assertSteps?.(w);
     scenario.assertPublished?.(w);
     assert.equal(w.sb.testers.length, scenario.outcomes.length);
   })));

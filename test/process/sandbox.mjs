@@ -97,7 +97,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
     }
     if (method === "POST" && route === "processes") {
       const command = body.command;
-      const process = { command, id, pid: processes.size + 1, polled: false, released: true };
+      const process = { command, id, pid: processes.size + 1, polls: 0, released: true };
       const run = command.match(/ --run '?([0-9a-f]{12})'?(?= |$)/)?.[1];
       if (command.includes("gespann verify prepare")) {
         assert.ok(run, "prepare selects a CLI run ID");
@@ -131,7 +131,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         return ok();
       }
       assert.equal(method, "GET");
-      process.polled = true;
+      process.polls++;
       if (process.work) {
         if (!process.released && !kills.includes(pid)) return ok({ state: "running" });
         if (kills.includes(pid) || process.outcome === "crash") return exited("", 1);
@@ -141,6 +141,11 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
         files.set(`${process.work}/result.json`, Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
         if (outcome !== "BLOCKED") files.set(`${out}/cart.png`, png);
+        return exited();
+      }
+      if (repairs.includes(process)) {
+        files.set("/home/user/gespann/run-data/data.sh", Buffer.from("echo seeded"));
+        files.set("/home/user/gespann/run-data/data.json", Buffer.from('{"states":[]}'));
         return exited();
       }
       if (process.prepare) return exited(JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare }));
