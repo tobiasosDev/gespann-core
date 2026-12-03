@@ -398,7 +398,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                 }
                 crate::timing::boundary(2, "Retest", None);
                 let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str()))).await;
-                crate::timing::boundary(2, "Retest", Some(second.as_ref().map_or("error", |a| a.outcome.as_str())));
+                crate::timing::boundary(2, "Retest", Some(second.as_ref().ok().filter(|a| a.error.is_none()).map_or("error", |a| a.outcome.as_str())));
                 let second = second?;
                 if has_verdict(second.judged.as_ref()) {
                     match (settled.as_ref().filter(|_| second.retest), second.judged.as_ref()) {
@@ -466,7 +466,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     let out = format!("{dir}/out");
     let dedupe = sizes < 2 && !tests_a_flag(a.judged.as_ref());
     let first_out = format!("{first_dir}/out");
-    let col: Collected = cx.jr.step("collect", || collect(cx, b, run, &out, &first_out, dedupe)).await?;
+    let col: Collected = cx.jr.step("collect", || collect(cx, b, run, &out, &first_out, dedupe, a.error.is_none())).await?;
     if cancelled() {
         return stop(cx, b, run).await;
     }
@@ -838,11 +838,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         cx.log(&format!("✗ {e:#}"));
         let e = cut(&cx.public(&format!("{e:#}")), 4000);
         // The test on the base branch only says why it could not confirm a mark; the run's error stays the PR's.
-        if claims.is_some() {
-            error = Some(e);
-        } else if !cx.stopped() {
-            cx.ctx.db.update_run(run.id, &[("error", text(e))])?;
-        }
+        error = Some(e);
     }
 
     if claims.is_none() {
@@ -894,23 +890,38 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     if cx.stopped() {
         return Ok(Attempt::failed(clean));
     }
-    if let Err(e) = saved_plan {
-        cx.log(&format!("✗ could not preserve the tester's plan for verdict validation: {e:#}"));
-        let error = "Could not preserve the tester's plan for verdict validation.";
-        if claims.is_none() {
-            cx.ctx.db.update_run(run.id, &[("error", text(error))])?;
-        }
-        return Ok(Attempt { error: Some(error.into()), ..Attempt::failed(clean) });
+    let parsed = result.as_deref().and_then(|r| serde_json::from_str::<Value>(r).ok());
+    if saved_plan.is_err() {
+        error = Some("Could not preserve the tester's plan for verdict validation. Rerun verification.".into());
     }
-    let parsed: Option<Result<Value>> = result.map(|r| Ok(serde_json::from_str(&r)?));
-    let timing = parsed.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r.get("timing"));
+    if error.is_none() && !parsed.as_ref().is_some_and(|r| {
+        matches!(r["outcome"].as_str(), Some("PASS" | "FAIL" | "SKIP" | "BLOCKED"))
+            && (has_verdict(r.get("judged")) || r["outcome"] == "BLOCKED")
+    }) {
+        let reason = if fin.timed_out {
+            "Verification timed out while finishing"
+        } else { parsed.as_ref().and_then(|r| r["judged"]["problems"][0].as_str())
+            .unwrap_or("Verification finished without a usable result") };
+        error = Some(format!("{}. Check the run log and rerun verification.", cut(&cx.public(reason), 400)));
+    }
+    let timing = parsed.as_ref().and_then(|r| r.get("timing"));
     if let Some(raw) = timing.and_then(|t| t["events"].as_str()) {
         crate::timing::sandbox_events(raw, n);
     }
     if !timing.is_some_and(|t| t["complete"] == true) {
         crate::timing::incomplete();
     }
-    let judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
+    let judged = parsed.as_ref().map(|r| r["judged"].clone()).filter(|j| !j.is_null());
+    let judged = if let Some(reason) = error.as_ref() {
+        if claims.is_none() {
+            cx.ctx.db.update_run(run.id, &[("error", text(reason.clone()))])?;
+        }
+        let plans = cx.ctx.db.step_get(cx.jr.job_id, &k("tester.plans"))?
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok()).unwrap_or_default();
+        Some(json!({"outcome":"BLOCKED", "verdict":null, "problems":[reason], "complete":false,
+            "partialChecks": plans.last().and_then(|p| p["checks"].as_array()).into_iter().flatten()
+                .filter(|c| matches!(c["result"].as_str(), Some("pass" | "fail" | "blocked" | "not_applicable"))).collect::<Vec<_>>() }))
+    } else { judged };
     crate::timing::verdict_checks(n, judged.as_ref());
     let mut videos = None;
     // A job taken over from an orchestrator that still made them alongside finish: made already.
@@ -928,12 +939,9 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
             cx.log(&format!("verdict judged and copy down after {verdict_secs} s; the videos took {} s after it", t.elapsed().as_secs()));
         }
     }
-    let Some(r) = parsed else {
-        cx.log(&format!("finish did not report: {}", tail(&fin.tail, 400)));
-        return Ok(Attempt { error, ..Attempt::failed(clean) });
-    };
-    let r = r?;
-    let outcome = r["outcome"].as_str().unwrap_or("FAIL").to_string();
+    let outcome = if error.is_some() { "BLOCKED" } else {
+        parsed.as_ref().and_then(|r| r["outcome"].as_str()).unwrap_or("BLOCKED")
+    }.to_string();
     cx.note(&k("log.verdict"), &format!("verdict: {outcome}")).await;
     Ok(Attempt { judged, outcome, clean, error, retest, videos })
 }
@@ -1296,10 +1304,25 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             .await?;
     }
     let tester = tester?;
+    if !cx.stopped() {
+        if tester.timed_out {
+            bail!("The tester ran out of time ({} min). Review its progress and rerun verification.", js_num(minutes));
+        }
+        if tester.exit_code != Some(0) {
+            // Provider logs can include prompts and credentials. Only publish a recognized cause.
+            let path = q(&format!("{dir}/work/codex.jsonl"));
+            let log = sb.exec(&b.id, &format!("test -f {path} && test ! -L {path} && tail -c 4096 {path}"), 5).await.ok();
+            let detail = format!("{} {}", tester.tail, log.map(|r| r.stdout).unwrap_or_default()).to_lowercase();
+            let action = if ["usage limit", "rate limit", "quota", "rate_limit", "usage_limit"].iter().any(|s| detail.contains(s)) {
+                "The provider reported a usage limit. Check the plan or wait for the limit to reset, then rerun verification."
+            } else if ["unauthorized", "authentication", "invalid_api_key", "token_expired"].iter().any(|s| detail.contains(s)) {
+                "Check the tester's provider sign-in and rerun verification."
+            } else { "Check the tester's provider settings and rerun verification." };
+            bail!("The tester stopped (exit {}). {action}", js_code(tester.exit_code));
+        }
+    }
     cx.note(&k("log.done"), &if cx.stopped() {
         "the tester was stopped".to_string()
-    } else if tester.timed_out {
-        format!("the tester ran out of time ({} min)", js_num(minutes))
     } else {
         format!("the tester finished (exit {})", js_code(tester.exit_code))
     })
@@ -1362,7 +1385,7 @@ struct Collected {
 
 /// Copies the run's proof to the server. Screenshots of the same screen are copied once; `alias`
 /// maps each skipped one to the screenshot that was kept.
-async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, dedupe: bool) -> Result<Collected> {
+async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, dedupe: bool, complete_attempt: bool) -> Result<Collected> {
     const PROXY_EVENTS: &str = "proxy-events.jsonl";
     const FIRST_PROXY_EVENTS: &str = "first-proxy-events.jsonl";
     let sb = cx.sb();
@@ -1375,7 +1398,7 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     }
     let valid = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     // A tester's file must not replace an image of the PR or its issues on the server.
-    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json" || f == PROXY_EVENTS)).collect();
+    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || (complete_attempt && f == "verdict.json") || f == PROXY_EVENTS)).collect();
     // The GIF of the tester's path is no screenshot: it never stands in for one.
     let images: Vec<String> = all.iter().filter(|f| is_image(f) && *f != GIF).cloned().collect();
     let thumbs = if dedupe && !images.is_empty() { sb.exec(&b.id, &format!("cd {} && {{ {}; }}", q(out), thumb_command(&images)), 120).await.ok() } else { None };

@@ -34,6 +34,7 @@ struct State {
     tester_done: bool,
     /// Status polls of the tester's process.
     tester_polls: usize,
+    tester_exit: Option<i32>,
     /// Sandboxes made, and removed.
     creates: usize,
     removes: Vec<String>,
@@ -228,7 +229,7 @@ impl Sandboxes for FakeSandboxes {
             Ok(if is_tester(&command) {
                 s.tester_polls += 1;
                 if s.tester_done && !(s.hold_second && command.contains("cdef01234567")) {
-                    exited("")
+                    ProcessStatus { exit_code: Some(s.tester_exit.unwrap_or(0)), ..exited("provider: usage limit reached (private detail)") }
                 } else {
                     ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
                 }
@@ -1295,4 +1296,17 @@ async fn a_failed_base_checkout_and_a_superseded_comparison_have_distinct_outcom
             until(phase,2,|| w.ctx.db.with(|c| c.query_row("select count(*) from run_spans where phase=? and outcome=? and ended is not null", [phase,outcome], |r| r.get::<_,i64>(0))).unwrap()==1).await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_crashed_tester_cannot_leave_a_passing_verdict() {
+    let w = world("run", None).await;
+    w.sb.state(|s| { s.tester_done = true; s.tester_exit = Some(17); });
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("BLOCKED"));
+    assert!(judged["verdict"].is_null());
+    let reason = judged["problems"][0].as_str().unwrap();
+    assert!(reason.contains("17") && reason.contains("usage limit") && !reason.contains("private detail"));
+    assert_eq!(judged["complete"], false);
 }

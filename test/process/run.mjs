@@ -162,9 +162,12 @@ async function assertReport(w, outcome, conclusion, expectedHistory = history(w.
   assert.equal(check.head_sha, run.head);
   assert.deepEqual(checkHistory(w, run.head), expectedHistory);
   if (outcome === "crash") {
-    assert.equal(run.verdict, null);
-    assert.deepEqual(w.gh.comments, []);
-    assert.equal(check.output.title, "Could not test: gespann stopped before a verdict");
+    const partial = JSON.parse(run.verdict);
+    assert.equal(partial.verdict, null);
+    assert.equal(partial.complete, false);
+    assert.equal(run.outcome, "BLOCKED");
+    assert.match(run.error, /tester stopped \(exit 1\)/);
+    assert.equal(check.output.title, "Could not test: the tester stopped");
     return;
   }
   assert.equal(check.output.title, outcome === "PASS" ? "Passed: 1 check" : "Failed: 1 of 1 check");

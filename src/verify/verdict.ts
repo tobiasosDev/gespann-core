@@ -134,6 +134,8 @@ export interface Judged {
   /** What the run counts: the written verdict, or FAIL when the file is missing or rejected. */
   outcome: VerdictKind;
   problems: string[];
+  complete?: false;
+  partialChecks?: Pick<Check, "id" | "expect" | "result" | "flag" | "state">[];
   /** Progress diagnostics that do not change the outcome. */
   notes?: string[];
   /** The recipe's outside services as this run used them; absent when the recipe lists none. */

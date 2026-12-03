@@ -54,3 +54,5 @@ New sandbox installs of Claude Code, GitHub Copilot CLI and Grok CLI use the ver
 The `browser` MCP server is required when enabled. For a browser server with a different name, set `required = true` on its entry in Codex's `config.toml`. If a required server recovers during startup, the run can continue. When an optional MCP server fails to start, the tester logs a warning and keeps its result. If Grok's JSON output exceeds 16 MiB, the runner reports the limit and asks you to retry with a shorter tester step.
 
 When you paste a Copilot token, Settings reads the account's Copilot model catalog to check whether it has an available chat model. This makes no inference request. Anthropic's subscription usage endpoint needs the `user:profile` scope, which `claude setup-token` does not grant. Settings recognizes the token format and Claude Code checks the token and plan when a run starts. An Anthropic API key is checked with the Models API.
+
+If the tester stops early, the run reports its exit code or time limit and keeps observed progress as partial evidence. For a provider usage limit, wait for the limit to reset or check the connected plan, then rerun verification.
