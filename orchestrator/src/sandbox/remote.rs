@@ -11,6 +11,7 @@ use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::scripts::q;
 use super::{CommandResult, CreateOpts, ProcState, ProcessStatus, Purpose, Sandboxes};
 
 /// What `GET /info` answers once at startup.
@@ -279,6 +280,11 @@ impl Sandboxes for Remote {
 
     async fn stop_recording(&self, id: &str) -> Result<()> {
         self.call_opt(Method::DELETE, &format!("{}/recording", Self::sandbox(id)), None).await.map(|_| ())
+    }
+
+    async fn mark_recording_time(&self, id: &str, path: &str) {
+        // This is best-effort and uses the mirror's clock inside the sandbox.
+        let _ = self.exec(id, &format!("date +%s.%N > {}", q(path)), 10).await;
     }
 
     fn job_script(&self, _home: &str) -> Option<String> {

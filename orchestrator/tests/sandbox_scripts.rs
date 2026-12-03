@@ -137,9 +137,21 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     let encodes = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -show_entries format_tags=comment -of csv=p=0 {}", q(f))).stdout).trim().to_string();
     let change = Cut { name: "change.mp4".into(), start: 20.0, length: 12.5 };
     let flags = [Cut { name: "change-flag-on.mp4".into(), start: 40.0, length: 5.0 }, Cut { name: "change-flag-off.mp4".into(), start: 70.0, length: 5.0 }];
-    let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, x: 10, y: 20 }];
+    let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, id: "phone".into() }];
+    std::fs::write(work.join("recording.before"), "1800000000").unwrap();
+    std::fs::write(work.join("recording.after"), "1800000060").unwrap();
     let script = videos_script(&o, &w, &intro, &outro, Some(&change), &flags, &sizes, true);
+    // Stand in for the layout planner so this test exercises the worker's real FFmpeg invocation
+    // and cards. The Linux viewport test exercises the planner with a recorded browser resize.
+    let script = format!(r#"gespann() {{
+  [ "$1" = mirror-video-tracks ] && [ "$5" = 20 ] && [ "$6" = 12.5 ] || return 1
+  [ "${{10}}" = --recording-duration ] && [ "${{11}}" = 60.000000 ] || return 1
+  echo "used the recording's video stream duration"
+  printf '%s\n' '[phone-in]fps=5,split=2[a][b];[a]trim=end_frame=30,crop=120:200:10:20,setpts=PTS-STARTPTS[a0];[b]trim=start_frame=30,crop=160:240:128:10,scale=120:200,setsar=1,setpts=PTS-STARTPTS[b0];[a0][b0]concat=n=2:v=1:a=0,setpts=N/(5*TB)[phone-out]' > "$4-phone.filter"
+}}
+{script}"#);
     let said = String::from_utf8_lossy(&sh(&script).stdout).to_string();
+    assert!(said.contains("used the recording's video stream duration"), "{said}");
     for f in ["recording.mp4", "change.mp4", "change-flag-on.mp4", "change.size-phone.mp4"] {
         assert!(said.contains(&format!("branded {f}\n")), "{f}: {said}");
         assert_eq!(encodes(&format!("{o}/{f}")), "gespann-replay", "{f}: branded in its one encode");
@@ -149,6 +161,7 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     assert!((secs(&rec) - 56.4).abs() < 0.5, "the black start is trimmed: {}", secs(&rec));
     assert!((secs(&format!("{o}/change.mp4")) - 16.9).abs() < 0.5, "12.5 s from 0:20: {}", secs(&format!("{o}/change.mp4")));
     assert!(probe(&format!("{o}/change.size-phone.mp4")).starts_with("120,200 "), "{}", probe(&format!("{o}/change.size-phone.mp4")));
+    assert!((secs(&format!("{o}/change.size-phone.mp4")) - 16.9).abs() < 0.5, "both tracked segments and the cards are present");
     assert!(probe(&rec).starts_with("640,360 "));
     assert!(!blue_at(&rec, 3.0), "the test itself, not a black screen, follows the intro");
     assert!(!std::path::Path::new(&format!("{o}/change-flag-off.mp4")).exists(), "a window past the end gives no video");
@@ -176,8 +189,9 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     record();
     let cut_card = format!("{}/cut.png", dir.display());
     std::fs::write(&cut_card, &std::fs::read(&intro).unwrap()[..100]).unwrap();
-    let said = String::from_utf8_lossy(&sh(&videos_script(&o, &w, &cut_card, &outro, None, &[], &sizes, true)).stdout).to_string();
-    assert!(said.starts_with(&format!("not branded: ffmpeg cannot read {cut_card}\ngif recording.mp4 3.25 720 ")), "{said}");
+    let script = videos_script(&o, &w, &cut_card, &outro, None, &[], &sizes, true);
+    let said = String::from_utf8_lossy(&sh(&format!("gespann() {{ return 1; }}\n{script}")).stdout).to_string();
+    assert!(said.starts_with(&format!("not branded: ffmpeg cannot read {cut_card}\nsize video recording.size-phone.mp4 overview\ngif recording.mp4 3.25 720 ")), "{said}");
     assert_eq!(names(&o), ["change.gif", "recording.mp4", "recording.size-phone.mp4"]);
     assert!((secs(&rec) - 52.0).abs() < 0.5, "trimmed, no cards: {}", secs(&rec));
     assert!(probe(&format!("{o}/recording.size-phone.mp4")).starts_with("120,200 52"));
@@ -216,9 +230,11 @@ fn videos_keep_ten_frames_a_second_and_clips_alone_skip_the_rest() {
     // Frames of the recording's part of a video: without the cards (1.6 s + 2.8 s at 25 frames) when branded.
     let frames = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 {}", q(f))).stdout).trim().parse::<u32>().unwrap_or(0);
     let change = Cut { name: "change.mp4".into(), start: 2.0, length: 10.0 };
-    let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, x: 10, y: 20 }];
+    let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, id: "phone".into() }];
     fresh();
-    let said = String::from_utf8_lossy(&sh(&videos_script(&o, &w, &intro, &outro, Some(&change), &[], &sizes, true)).stdout).to_string();
+    let script = videos_script(&o, &w, &intro, &outro, Some(&change), &[], &sizes, true);
+    let no_layout = |script: &str| sh(&format!("gespann() {{ return 1; }}\n{script}"));
+    let said = String::from_utf8_lossy(&no_layout(&script).stdout).to_string();
     for f in ["change.mp4", "change.size-phone.mp4", "recording.mp4"] {
         assert!(said.contains(&format!("branded {f}\n")), "{f}: {said}");
     }
@@ -228,16 +244,21 @@ fn videos_keep_ten_frames_a_second_and_clips_alone_skip_the_rest() {
         let n = frames(&format!("{o}/{f}")) - cards;
         assert!(n.abs_diff(secs * MAX_FPS) <= 2, "{f}: {n} frames of the recording for {secs} s");
     }
-    // Clips alone: no GIF, no whole recording, done once.
-    fresh();
+    // Both sandbox shells must keep the requested size and branding when the planner is absent.
     let script = videos_script(&o, &w, &intro, &outro, Some(&change), &[], &sizes, false);
-    let said = String::from_utf8_lossy(&sh(&script).stdout).to_string();
-    assert_eq!(said, "branded change.mp4\nbranded change.size-phone.mp4\n");
-    let mut names: Vec<String> = std::fs::read_dir(&o).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    names.sort();
-    assert_eq!(names, ["change.mp4", "change.size-phone.mp4"]);
-    assert!(!std::path::Path::new(&format!("{w}/recording.raw.mp4")).exists(), "nothing else is cut from the recording: it does not stay in work");
-    assert!(sh(&script).stdout.is_empty(), "made once");
+    for shell in ["bash", "dash"] {
+        fresh();
+        let run = || std::process::Command::new(shell).args(["-c", &format!("gespann() {{ return 1; }}\n{script}")]).output().unwrap();
+        let said = String::from_utf8_lossy(&run().stdout).to_string();
+        assert_eq!(said, "branded change.mp4\nbranded change.size-phone.mp4\nsize video change.size-phone.mp4 overview\n", "{shell}");
+        let size = sh(&format!("ffprobe -v error -show_entries stream=width,height -of csv=p=0 {o}/change.size-phone.mp4"));
+        assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), "120,200", "{shell}");
+        let mut names: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["change.mp4", "change.size-phone.mp4"]);
+        assert!(!std::path::Path::new(&format!("{w}/recording.raw.mp4")).exists(), "nothing else is cut from the recording: it does not stay in work");
+        assert!(run().stdout.is_empty(), "made once");
+    }
 
     // A file that cannot be moved into place: the one decode does not count, each is made on its own.
     fresh();
