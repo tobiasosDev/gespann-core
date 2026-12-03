@@ -1,0 +1,127 @@
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getRequestListener } from "@hono/node-server";
+import { createApp } from "../../dist/server/app.js";
+import { loadConfig } from "../../dist/server/config.js";
+import { Db } from "../../dist/server/db.js";
+import { copyMedia, planRelease } from "../../dist/server/releases.js";
+
+// The acceptance fixture normally imports these from its container's mount paths.
+const fixtureDir = new URL("../../.gespann/", import.meta.url);
+const mounts = new Map([
+  ["/app/dist/", new URL("../../dist/", import.meta.url)],
+  ["/opt/fixture/", fixtureDir],
+]);
+async function loadGithubFixture(dataDir) {
+  const previous = process.env.ACCEPTANCE_STATE_DIR;
+  process.env.ACCEPTANCE_STATE_DIR = dataDir;
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL?.startsWith(fixtureDir.href)) {
+        for (const [mount, local] of mounts) {
+          if (specifier.startsWith(mount)) return nextResolve(new URL(specifier.slice(mount.length), local).href, context);
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  try {
+    return await import("../../.gespann/github-fixture.mjs");
+  } finally {
+    hook.deregister();
+    if (previous === undefined) delete process.env.ACCEPTANCE_STATE_DIR;
+    else process.env.ACCEPTANCE_STATE_DIR = previous;
+  }
+}
+
+export const releaseToken = "0".repeat(32);
+export const mergedDay = "2026-11-20";
+export const runTitle = "Show a welcome heading";
+export const releaseTitle = "What's new in gespann-demo";
+
+export async function startDemoServer() {
+  const dataDir = mkdtempSync(join(tmpdir(), "gespann-browser-"));
+  const server = createServer();
+  const config = loadConfig({ DATA_DIR: dataDir });
+  const db = new Db(config.dbPath);
+  async function close() {
+    try {
+      if (server.listening) {
+        const closed = once(server, "close");
+        server.close();
+        await closed;
+      }
+    } finally {
+      db.sql.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  }
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const baseURL = config.baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const base = "a".repeat(40);
+    const head = "b".repeat(40);
+    // The render suite only reads the demo. There are no worker jobs or Git operations.
+    const { createGithubFixture, githubAppSettings, repoAccess, user } = await loadGithubFixture(dataDir);
+    const fixture = createGithubFixture(baseURL, { base, head, quoteHeads: {}, scenarioHeads: {} }, join(dataDir, "github.json"), {});
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+    const github = fixture.github({ ...githubAppSettings, privateKey });
+    const owner = db.upsertUser({ github_id: user.id, login: user.login, name: user.name, avatar: user.avatar_url });
+    db.setRepos(owner.id, repoAccess);
+    db.setCodex(owner.id, { codex_state: "connected", codex_account: "Local Codex fixture" });
+    db.setPendingEmail(owner.id, "acceptance-tester@example.test");
+    db.confirmEmail(owner.id, "acceptance-tester@example.test");
+    const session = randomUUID();
+    db.createSession(session, owner.id);
+
+    const [repo] = repoAccess;
+    // The GitHub fake detects branch support under /app in the acceptance container.
+    github.branches = async () => [repo.default_branch, "release"];
+    const projectId = db.createProject({
+      owner_id: owner.id, installation_id: repo.installation_id, repo: repo.full_name,
+      repo_id: repo.repo_id, default_branch: repo.default_branch,
+    });
+    db.updateProject(projectId, {
+      active: 1, gate: 0, setup: "ready",
+      recipe: readFileSync(new URL("fixture-recipe.yml", fixtureDir), "utf8"),
+      criteria: "Open the demo page and check its welcome heading.",
+      notes: "This is the seeded demo project. Its recipe starts the local HTML page.",
+    });
+    const at = `${mergedDay}T12:00:00.000Z`;
+    const summary = "The demo page now shows a clear welcome heading.";
+    const verdict = {
+      verdict: { verdict: "PASS", summary, checks: [{ expect: "The demo page shows its welcome heading.", observed: summary, result: "pass", proof: ["welcome.png"] }], proof: ["welcome.png"] },
+      outcome: "PASS", problems: [],
+    };
+    const { lastInsertRowid: runId } = db.sql.prepare(
+      "insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 41, ?, ?, ?, 'main', 'done', 'PASS', ?, ?, ?, ?, ?, ?)",
+    ).run(projectId, runTitle, head, base, JSON.stringify(verdict), randomUUID(), JSON.stringify(["welcome.png"]), at, at, at);
+    db.setPrClosed(projectId, 41, { at, merged: true, title: runTitle });
+    const proofDir = join(dataDir, "runs", String(runId));
+    mkdirSync(proofDir, { recursive: true });
+    copyFileSync(new URL("reference-target.png", fixtureDir), join(proofDir, "welcome.png"));
+    const plan = planRelease(db, projectId, repo.full_name, mergedDay, mergedDay);
+    const releaseId = db.createRelease({
+      project_id: projectId, token: releaseToken, start_day: mergedDay, end_day: mergedDay,
+      instructions: "", content: JSON.stringify(plan.content),
+    });
+    db.sql.prepare("update releases set created = ? where id = ?").run(at, releaseId);
+    db.updateRelease(releaseId, { content: JSON.stringify(copyMedia(dataDir, releaseId, plan)), published: at });
+    const app = createApp({
+      config, db, github: () => github, githubReady: () => true,
+      mailer: { sends: true, send: async () => { throw new Error("Mail is unavailable in the browser fixture"); } },
+      fetch: async () => { throw new Error("External requests are unavailable in the browser fixture"); },
+    });
+    server.on("request", getRequestListener(app.fetch));
+    return { baseURL, session, projectId, runId, releaseId, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}

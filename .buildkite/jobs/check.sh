@@ -20,3 +20,7 @@ echo "+++ build"
 npm run build
 echo "+++ built CLI prints the package version"
 test "$(node dist/bin.js --version)" = "$(node -p "require('./package.json').version")"
+echo "+++ browser layout, keyboard and accessibility"
+npm ci --prefix .gespann/comment-renderer --no-audit --no-fund
+PLAYWRIGHT_SKIP_BROWSER_GC=1 npx --no-install playwright install --only-shell chromium
+npm run test:browser

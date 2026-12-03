@@ -14,7 +14,34 @@ cargo test --manifest-path orchestrator/Cargo.toml   # the orchestrator (Rust)
 cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets -- -D warnings
 ```
 
-CI runs exactly these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/check.sh) and [.buildkite/jobs/orchestrator.sh](.buildkite/jobs/orchestrator.sh), plus `npm audit` for runtime dependencies. Run them before you push. [README.md](README.md#develop) shows how to start the UI and the orchestrator locally.
+Buildkite runs these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/check.sh) and [.buildkite/jobs/orchestrator.sh](.buildkite/jobs/orchestrator.sh), plus `npm audit` for runtime dependencies. Run them before you push. [README.md](README.md#develop) shows how to start the UI and the orchestrator locally.
+
+## Browser checks
+
+Run the headless Chromium suite after building the app:
+
+```bash
+npm ci --prefix .gespann/comment-renderer
+PLAYWRIGHT_SKIP_BROWSER_GC=1 npx playwright install --only-shell chromium
+npm run build
+npm run test:browser
+```
+
+Linux hosts also need Chromium's shared libraries. Install them once with
+`npx playwright install-deps chromium`. To run one screen and size, use
+`npm run test:browser -- --grep "run 375 dark"`.
+
+The suite serves the built app on an ephemeral loopback port with the local
+GitHub fixture, seeded demo data and a disposable SQLite database. It checks
+rendering, horizontal overflow, Tab reachability and serious or critical axe
+violations at 375, 768, 1280 and 1920 px in both themes. Each screenshot goes
+to `test-results/browser/` and Buildkite uploads the PNGs as build artifacts.
+The suite has a 110-second time limit.
+
+[The allowlist](test/browser/allowlist.json) records existing main failures by
+page, width, theme, rule and target. Remove entries as the UI is fixed. Keep
+entries specific to the affected DOM elements, so a second element failing
+the same rule still fails CI.
 
 ## Commits and pull requests
 
