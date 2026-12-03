@@ -11,15 +11,20 @@ COPY orchestrator/src ./src
 COPY orchestrator/assets ./assets
 # COPY keeps the files' old times; touch them so cargo rebuilds the crate itself.
 RUN touch src/main.rs src/lib.rs && cargo build --release --locked
+COPY orchestrator/collect-licenses.sh ./
+RUN sh collect-licenses.sh /licenses
 
 FROM debian:bookworm-slim
 # Clients for the docker and ssh sandbox providers (SANDBOX_PROVIDER).
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssh-client && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:28-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY licenses/docker-cli/ /usr/local/share/doc/docker-cli/
 # uid and gid 1000 like the UI image's node user: both write the same /data volume.
 RUN groupadd --gid 1000 gespann && useradd --uid 1000 --gid 1000 --create-home gespann \
   && mkdir -p /data && chown gespann:gespann /data
 COPY --from=build /src/orchestrator/target/release/gespann-orchestrator /usr/local/bin/gespann-orchestrator
+COPY LICENSE /usr/local/share/doc/gespann-orchestrator/LICENSE
+COPY --from=build /licenses /usr/local/share/doc/gespann-orchestrator/third-party
 ENV DATA_DIR=/data NODE_ENV=production HEALTH_PORT=3001
 USER gespann
 VOLUME /data

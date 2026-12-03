@@ -7,6 +7,7 @@ COPY package.json package-lock.json tsconfig.json tsconfig.build.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY src ./src
 COPY web ./web
+COPY LICENSE ./
 RUN npm run build && npm prune --omit=dev
 
 FROM rust:1-slim-bookworm AS orchestrator
@@ -21,6 +22,8 @@ COPY orchestrator/src ./src
 COPY orchestrator/assets ./assets
 # COPY keeps the files' old times; touch them so cargo rebuilds the crate itself.
 RUN touch src/main.rs src/lib.rs && cargo build --release --locked
+COPY orchestrator/collect-licenses.sh ./
+RUN sh collect-licenses.sh /licenses
 
 FROM node:24-slim
 # git bundles the host's repositories (mounted read-only, owned by another uid: safe.directory); the
@@ -28,12 +31,14 @@ FROM node:24-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/* \
   && git config --system safe.directory '*'
 COPY --from=docker:28-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY licenses/docker-cli/ /usr/local/share/doc/docker-cli/
 WORKDIR /app
 COPY --from=ui /app/node_modules ./node_modules
 COPY --from=ui /app/dist ./dist
-COPY package.json ./
+COPY package.json LICENSE ./
 COPY docs ./docs
 COPY --from=orchestrator /src/orchestrator/target/release/gespann-orchestrator /usr/local/bin/gespann-orchestrator
+COPY --from=orchestrator /licenses /usr/local/share/doc/gespann-orchestrator/third-party
 COPY lite/start.sh /usr/local/bin/gespann-lite-start
 # No NODE_ENV=production: that demands an https BASE_URL, and lite answers on http://localhost only.
 # Root, because the host's docker socket belongs to root (or a group whose id differs per machine).

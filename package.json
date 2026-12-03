@@ -1,7 +1,7 @@
 {
   "name": "gespann",
   "version": "0.3.1",
-  "description": "Acceptance testing for coding agents: an independent agent tests each PR in a production-near environment and reports a verdict back to Claude Code and Codex.",
+  "description": "Acceptance testing for coding agents: an independent agent tests eligible PRs in a production-near environment and reports a verdict back to Claude Code and Codex.",
   "license": "FSL-1.1-ALv2",
   "type": "module",
   "bin": {
