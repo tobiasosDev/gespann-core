@@ -1410,6 +1410,7 @@ const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review"
 
 
 interface Sender {
+  id?: number;
   login: string;
   type: string;
 }
@@ -1608,6 +1609,17 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, deli
     // Any open PR: the approval ends its gespann check, so a required check lets it merge.
     if (pr.state !== "open") return;
     if (command === "approve") return approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
+    const access = /^\s*\/gespann\s+test\s+([0-9a-f]{40})\s+with access\s*$/i.exec(body);
+    if (access && !isFork(pr)) {
+      if (!sender.id || d.db.user(p.owner_id)?.github_id !== sender.id || access[1]?.toLowerCase() !== pr.head.sha) {
+        await d.github().comment(p.installation_id, p.repo, pr.number, "Access approval requires the project owner and the current full commit SHA.");
+        return;
+      }
+      d.db.writeRunChange(() => {
+        checkRunSnapshot(d.db, p.id, pr);
+        d.db.setHold(p.id, pr.number, { test_head: pr.head.sha, test_by: sender.login, access_owner: p.owner_id });
+      });
+    }
     await testOnRequest(d, p, pr, sender.login, testedSha(body), TEST_ANYWAY.test(body), delivery);
   }));
 }

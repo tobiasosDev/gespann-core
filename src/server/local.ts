@@ -209,3 +209,25 @@ export async function writeBundle(dataDir: string, root: string, p: Project): Pr
   }
   return file;
 }
+
+/** Read committed objects on the trusted host, independently of the sandbox's checkout. */
+export async function localPolicySource(root: string, source: string, ref: string | undefined, baseBranch: string, base: string, head: string) {
+  const dir = realpathSync(source);
+  if (!under(realpathSync(root), dir)) throw new LiteError("Repository outside the lite root");
+  worktreeMountError(realpathSync(root), dir);
+  const remote = await gitOr(dir, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
+  const branch = remote?.replace(/^refs\/remotes\/origin\//, "") ?? await defaultBase(dir);
+  const commit = ref ?? await branchSha(dir, branch);
+  return {
+    async recipe() {
+      if (!commit) return null;
+      const path = ".gespann/verify.yml";
+      if (!await git(dir, ["ls-tree", commit, "--", path])) return null;
+      return git(dir, ["cat-file", "blob", `${commit}:${path}`]);
+    },
+    async changed() {
+      if (await branchSha(dir, baseBranch) !== base) throw new LiteError("Target branch changed");
+      return (await git(dir, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", `${base}...${head}`, "--"])).split("\0").filter(Boolean);
+    },
+  };
+}

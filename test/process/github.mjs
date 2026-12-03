@@ -9,7 +9,7 @@ export const webhookSecret = "local-test-webhook-secret";
 export const repo = { full_name: "example/shop", id: 42, private: false };
 const prefix = `/repos/${repo.full_name}`;
 
-export async function github(t, { fork = false, failPublication = false, beforeCreate, beforeRetry } = {}) {
+export async function github(t, { fork = false, failPublication = false, accessRecipe, beforeCreate, beforeRetry } = {}) {
   const checks = new Map();
   const history = [];
   const comments = [];
@@ -45,6 +45,12 @@ export async function github(t, { fork = false, failPublication = false, beforeC
     if (method === "POST" && path === "/graphql" && body.query.includes("closingIssuesReferences")) {
       return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [] } } } } });
     }
+    if (method === "GET" && path === `/repositories/${repo.id}/contents/.gespann/verify.yml`) {
+      assert.equal(searchParams.has("ref"), false);
+      return accessRecipe ? json({ type: "file", encoding: "base64", content: Buffer.from(accessRecipe).toString("base64") }) : json({ message: "Not Found" }, 404);
+    }
+    if (method === "GET" && path === `/repositories/${repo.id}/git/ref/heads/main`) return json({ object: { sha: b } });
+    if (method === "GET" && path === `/repositories/${repo.id}/compare/${b}...${a}`) return json({ files: [{ filename: "cart.html" }] });
     if (method === "GET" && path === `/repositories/${repo.id}`) return json(repo);
     if (method === "GET" && path.endsWith("/status")) return json({ statuses: [{ context: "fixture/ci", state: "success" }] });
     if (method === "GET" && path.endsWith("/statuses")) return json([{ context: "fixture/ci", state: "success" }]);

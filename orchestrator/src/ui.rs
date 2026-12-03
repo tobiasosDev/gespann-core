@@ -272,6 +272,10 @@ impl Ui {
             _ => bail!("{path} answered no file: {v}"),
         }
     }
+    pub async fn access_policy(&self, run_id: i64) -> Result<Value> {
+        self.call(false, &format!("/internal/runs/{run_id}/access-policy"), Value::Null, Some(2)).await
+    }
+
     pub async fn context(&self, run_id: i64) -> Result<Context> {
         let v = self.get(&format!("/internal/runs/{run_id}/context")).await?;
         Ok(serde_json::from_value(v)?)

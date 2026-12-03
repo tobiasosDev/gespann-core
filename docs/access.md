@@ -28,6 +28,18 @@ The scripts use the real service when `$MAC_PROVIDER_TOKEN` is set and the fake 
 
 Otherwise the variable is unset for every recipe command, even when the sandbox's own environment has it, so the fake runs.
 
+### Which policy a run uses
+
+For a managed run, gespann takes the `access` list from the repository's **default branch**, even when the PR targets a release branch. It reads the committed recipe and the changed paths outside the sandbox. The approved list controls the service name, path rules and, for a proxy, the address, authentication header, live-call rules and budget. The rest of the recipe still tests the proposed change.
+
+A missing default-branch recipe or access list grants no keys. This also applies when the first policy arrives in a PR or when only the generated project recipe lists the service. The run log explains when a proposed access change is inactive.
+
+To try the new policy before merge, the **project owner** reviews the PR and comments `/gespann test <full 40-character head SHA> with access`. This starts or joins a test. If a run already started with the old policy, rerun it once it finishes. A new head needs fresh approval. Ordinary test approvals and merge-gate overrides keep their existing meaning. Forks always receive zero project keys.
+
+Lite reads the committed policy from the local default branch (the local branch named by `origin/HEAD`, otherwise `main` or `master`). Merge a reviewed access change there and rerun the feature branch.
+
+**Upgrading.** Existing stored keys stay encrypted and require no re-entry. Projects with their access list on the default branch keep their grants. If keys were declared only in a generated recipe, commit the reviewed access list in the default branch’s recipe. Update the server, orchestrator and sandbox runner together after active runs finish.
+
 ## Recorded answers: gespann's proxy for HTTP APIs
 
 A fake is easy for a payment or mail provider: the app needs an answer of the right shape. It is not for an API whose answer the app's behaviour depends on, such as an LLM, OCR or a search API. For those, give the `access` entry a `proxy`. gespann then starts a recording proxy for the service, and the app sends its calls there instead of to the provider:
@@ -58,7 +70,7 @@ access:
       ignore: [metadata.request_id]    # JSON body fields that differ between equal calls
 ```
 
-The app reads the provider's address from `url` and its key from `name`. gespann sets `url` to the proxy (`http://127.0.0.1:<port>` plus the provider's path) and `name` to a placeholder, for every recipe command. The key goes to the proxy over a pipe and stays in its process: no recipe command, file or log gets it, and the proxy removes it from every recording. Code that runs as the same user could still read the proxy's memory, so the fork rules below stay as they are.
+The app reads the provider's address from `url` and its key from `name`. gespann sets `url` to the proxy (`http://127.0.0.1:<port>` plus the provider's path) and `name` to a placeholder, for every recipe command. After consuming the worker’s temporary key file, `prepare` passes each proxy its approved upstream configuration and key together over a pipe. The app receives a placeholder, and the proxy removes the key from recordings. Protecting credentials from other processes sharing the sandbox account requires OS-level isolation.
 
 Two calls match by method, path, query, body and selected headers. Query parameter names can arrive in any order. Repeated values for the same name keep their order. JSON bodies are compared with sorted keys and without the `ignore` fields. The n-th identical call in a run gets the n-th recorded answer, or the last one once the sequence is exhausted. Older recordings without header metadata still replay for requests that have no header-aware recording for that method, path, query and body.
 
@@ -111,7 +123,7 @@ Approve only code you have read.
 
 ## What the key reaches
 
-- The orchestrator writes the project's keys into the run's folder in the sandbox (mode 600) just before `gespann verify prepare` and passes the file with `--keys`. `prepare` reads it and deletes it at once. For a PR from a fork the file is empty and `prepare` gets `--fork`, which also ignores keys in its own environment.
+- The orchestrator opens only the keys authorized for this attempt and writes them with the approved access policy into the run's folder in the sandbox (mode 600) just before `gespann verify prepare` and passes the file with `--keys`. `prepare` reads it and deletes it at once. For a PR from a fork the file is empty and `prepare` gets `--fork`, which also ignores keys in its own environment.
 - Only `prepare`'s commands get the key: `setup`, `services`, `flags.run`, `env.up` and `alongside`. The tester's agent, `env.down`, `cleanup` and `flags.switch` do not, so a flag switch that restarts the app restarts it without the key. The result then says that checks after a flag switch may have used the fake.
 - Recipe command output that contains a key is written to the run log as `[key]`. Output of background services goes to their own log files unchanged, so do not print keys there.
 - `$GESPANN_WORK/access.json` records for each service whether this run used the real one and why, never the key. `finish` adds it to the result.

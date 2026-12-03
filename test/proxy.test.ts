@@ -817,3 +817,34 @@ test("setup and repair learn to put an HTTP API behind the proxy", () => {
   assert.match(text, /give the entry a `proxy`/);
   assert.match(text, /presets: anthropic, openai, openrouter, mistral/);
 });
+
+test("managed runs send each provider its approved key even when the proposed upstream differs", async (t) => {
+  const first = await providerProcess();
+  const second = await providerProcess();
+  t.after(first.close);
+  t.after(second.close);
+  const c = repo("lib/ai/client.ts");
+  const proposed = parseRecipe(recipe(second.url));
+  const other = { ...parseRecipe(recipe(first.url)).access[0]!, name: "SEARCH_KEY" };
+  other.proxy = { ...other.proxy!, url: "SEARCH_URL" };
+  proposed.access.push(other);
+  proposed.env.up += '\ncurl -s "$SEARCH_URL/search" > "$GESPANN_WORK/search"';
+  const approved = structuredClone(proposed.access);
+  approved[0]!.proxy!.upstream = first.url;
+  approved[1]!.proxy!.upstream = second.url;
+  const keys = join(c.root, "keys.json");
+  const uses = approved.map(({ name, about }) => ({ name, about, real: true, why: "the PR changes lib/ai/client.ts" }));
+  const searchKey = "GESPANN_FIXTURE_SEARCH";
+  writeFileSync(keys, JSON.stringify({ policy: { access: approved, uses, grant: ["AI_KEY", "SEARCH_KEY"], instruction: "Review the access change." }, keys: { AI_KEY: KEY, SEARCH_KEY: searchKey } }));
+  const prepared = await prepare(c, proposed, [], keys);
+  try {
+    assert.ok(prepared.ok, prepared.error);
+    assert.match(prepared.accessNotice ?? "", /access change is inactive/);
+    assert.deepEqual(first.calls().map((call) => call.headers["x-api-key"]), [KEY]);
+    assert.deepEqual(second.calls().map((call) => call.headers["x-api-key"]), [searchKey]);
+    assert.ok(readFileSync(join(c.work, "seen"), "utf8").includes(PLACEHOLDER));
+  } finally {
+    writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "done", checks: [], proof: [] }));
+    await finish(c, proposed, 1000);
+  }
+});

@@ -385,6 +385,9 @@ async fn ui_stub(refuse: Option<&'static str>, bundle: String, slow_ci: bool) ->
                     r#"{"token":"ghs_test"}"#.to_string()
                 } else if path.ends_with("/bundle") {
                     serde_json::json!({ "file": bundle }).to_string()
+                } else if path.contains("/access-policy") {
+                    let policy = serde_json::json!({"access": [], "grant": [], "uses": [], "instruction": "review access"});
+                    serde_json::json!({"pr": policy, "base": policy}).to_string()
                 } else if path.ends_with("/context") {
                     r##"{"prText":"# Title\n\nBody\n","issues":[],"issuesMd":"","unread":null}"##.to_string()
                 } else {

@@ -272,3 +272,30 @@ test("API: the owner stores a key sealed, the project shows only its end, and re
   db.updateProject(p, { recipe: recipe(`${ACCESS}    proxy: { preset: anthropic, budget: 7 }\n`) });
   assert.deepEqual(((await detail()).access[0] as { proxy: unknown }).proxy, { live: "miss", budget: 7 });
 });
+
+test("a managed run uses the approved service list even when the recipe proposes a new service", async () => {
+  const c = repo("orchestrator/src/sandbox/macos.rs");
+  const file = join(c.root, "project-keys.json");
+  writeFileSync(file, JSON.stringify({ policy: { access: [], uses: [], grant: [], instruction: "Review the policy on the default branch." }, keys: {} }));
+  assert.ok((await prepare(c, parseRecipe(recipe(ACCESS)), [], file)).ok);
+  assert.deepEqual(JSON.parse(readFileSync(join(c.work, "access.json"), "utf8")), []);
+  assert.equal(readFileSync(join(c.work, "seen"), "utf8"), "up saw nothing\n");
+});
+
+test("lite reads the local default branch policy even when the first run targets another branch", async () => {
+  const c = repo("lib/file.ts");
+  const { localPolicySource } = await import("../src/server/local.ts");
+  git(c.root, "branch", "release", c.base);
+  git(c.root, "switch", "-qc", "feature");
+  mkdirSync(join(c.root, ".gespann"));
+  writeFileSync(join(c.root, ".gespann", "verify.yml"), recipe(ACCESS));
+  git(c.root, "add", ".gespann");
+  git(c.root, "commit", "-qm", "proposed policy");
+  const sha = git(c.root, "rev-parse", "HEAD");
+  const source = () => localPolicySource(c.root, c.root, undefined, "release", c.base, sha);
+  assert.equal(await (await source()).recipe(), null);
+  assert.deepEqual(await (await source()).changed(), [".gespann/verify.yml", "lib/file.ts"]);
+  git(c.root, "switch", "-q", "main");
+  git(c.root, "merge", "--ff-only", "feature");
+  assert.deepEqual(parseRecipe((await (await source()).recipe())!).access, parseRecipe(recipe(ACCESS)).access);
+});

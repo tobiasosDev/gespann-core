@@ -3,8 +3,10 @@ import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
+import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
-import { matchesAny } from "../glob.ts";
+import { accessUses, proxyMode, type AccessPolicy } from "./access.ts";
+export { accessUses, proxyMode, FORK_WHY } from "./access.ts";
 import { DIFF_LINES, FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
 import { judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
@@ -58,6 +60,7 @@ export interface Prepared {
   mirror?: string;
   error?: string;
   prepareFailure?: PrepareFailure;
+  accessNotice?: string;
 }
 
 export interface Finished {
@@ -83,7 +86,7 @@ export const ACCESS_FILE = "access.json";
 export const DATA_FILE = "data.json";
 
 /** The recipe's outside services, for this process. */
-let services: Access[] = [];
+let serviceVariables: Record<string, string | undefined> = {};
 /** Keys this prepare hands to the recipe's commands, by variable; they never reach a file. */
 let keyEnv: Record<string, string> = {};
 
@@ -95,31 +98,38 @@ function scrub(text: string): string {
 }
 
 /**
- * The keys stored for this run. From `--keys`, a JSON object `{NAME: key}` the orchestrator writes just
- * before: read and deleted at once, so nothing the tester runs later finds it. Without the file (a CI
- * runner), the process environment holds them.
+ * Read and consume the managed grant or a standalone CI key map. Without a file, CI supplies
+ * the named keys in the environment.
  */
 export function takeKeys(file: string | undefined, names: string[], environ: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const keys: Record<string, string> = {};
-  if (file === undefined) {
-    for (const n of names) if (environ[n]) keys[n] = environ[n] as string;
-    return keys;
-  }
-  let raw: unknown = {};
-  try {
-    raw = JSON.parse(readFileSync(file, "utf8"));
-  } catch {
-    // no file: nothing stored
-  } finally {
-    rmSync(file, { force: true });
-  }
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    for (const n of names) {
-      const v = (raw as Record<string, unknown>)[n];
-      if (typeof v === "string" && v) keys[n] = v;
+  return readRunKeys(file, names, environ).keys;
+}
+
+function readRunKeys(file: string | undefined, names: string[], environ = process.env): { keys: Record<string, string>; policy?: AccessPolicy } {
+  let values: Record<string, unknown> = environ;
+  let policy: AccessPolicy | undefined;
+  if (file !== undefined) {
+    try {
+      const raw = JSON.parse(readFileSync(file, "utf8"));
+      if (raw?.policy) {
+        policy = raw.policy as AccessPolicy;
+        names = policy.grant;
+        values = raw.keys;
+      } else {
+        values = raw ?? {};
+      }
+    } catch {
+      values = {};
+    } finally {
+      rmSync(file, { force: true });
     }
   }
-  return keys;
+  const keys: Record<string, string> = {};
+  for (const n of names) {
+    const v = values?.[n];
+    if (typeof v === "string" && v) keys[n] = v;
+  }
+  return { keys, policy };
 }
 
 /** Files the PR changes (`base...head`); null when git cannot tell. */
@@ -129,43 +139,19 @@ export function changedFiles(root: string, base: string, head: string): string[]
   return r.status === 0 ? r.stdout.split("\0").filter(Boolean) : null;
 }
 
-/** Why a fork PR runs every service as a fake. */
-export const FORK_WHY = "the PR comes from a fork, which never gets the project's keys";
-
-/**
- * Which services run for real: a key is stored and the PR changes a file of that service's code. Never
- * for a PR from a fork: its code would run next to the key.
- */
-export function accessUses(access: Access[], keys: Record<string, string>, changed: string[] | null, fork = false): AccessUse[] {
-  return access.map((a) => {
-    const use = { name: a.name, about: a.about };
-    if (fork) return { ...use, real: false, why: FORK_WHY };
-    if (!keys[a.name]) return { ...use, real: false, why: "no key stored" };
-    if (changed === null) return { ...use, real: false, why: "the PR's changed files could not be read" };
-    const hits = changed.filter((f) => matchesAny(f, a.paths));
-    if (!hits.length) return { ...use, real: false, why: "the PR does not change its code" };
-    const shown = hits.slice(0, 3).join(", ");
-    return { ...use, real: true, why: `the PR changes ${shown}${hits.length > 3 ? ` and ${hits.length - 3} more` : ""}` };
-  });
-}
-
 /**
  * Sets what this process's commands see of the outside services: the keys `prepare` decided to hand out
  * (`real` in access.json) and no variable for the others. A later process (finish, a flag switch) has
  * no orchestrator file any more; it finds keys only in its own environment, as a CI runner sets them.
  */
-function useAccess(ctx: RunContext, r: Recipe, keys: Record<string, string>): void {
-  services = r.access;
+function useAccess(ctx: RunContext, r: Recipe, keys: Record<string, string>, proposed: Access[] = []): void {
+  serviceVariables = Object.fromEntries([
+    ...proposed.filter((a) => !r.access.some((entry) => entry.proxy?.url === a.name)).map((a) => [a.name, undefined]),
+    ...r.access.map((a) => [a.name, a.proxy ? PLACEHOLDER : undefined]),
+  ]);
   const real = new Set(readAccess(ctx.work).filter((a) => a.real).map((a) => a.name));
   const proxied = new Set(r.access.filter((a) => a.proxy).map((a) => a.name));
   keyEnv = Object.fromEntries(Object.entries(keys).filter(([n]) => real.has(n) && !proxied.has(n)));
-}
-
-/** What a service's proxy does in this run: every call real, only calls without a recording, or none. */
-export function proxyMode(a: Access, use: AccessUse, keys: Record<string, string>, fork: boolean): ProxyConfig["live"] {
-  if (!a.proxy || fork || !keys[a.name]) return "none";
-  if (use.real) return "all";
-  return a.proxy.live === "miss" ? "miss" : "none";
 }
 
 /** Why a proxied service ran as it did, before any call. */
@@ -237,11 +223,11 @@ async function proxiesUp(ctx: RunContext, r: Recipe, state: State, watched: Watc
     const fd = openSync(proxyFile(ctx, a, "log"), "a");
     // Not even a CI runner's own copy of a key lands in the proxy's environment: it comes over stdin.
     const quiet = { ...process.env, ...Object.fromEntries(r.access.map((x) => [x.name, undefined])) };
-    const child = spawn(process.execPath, [bin, "verify", "proxy", "--config", config, "--url-file", urlFile], { cwd: ctx.root, env: quiet, detached: true, stdio: ["pipe", fd, fd] });
+    const child = spawn(process.execPath, [bin, "verify", "proxy", "--config", "-", "--url-file", urlFile], { cwd: ctx.root, env: quiet, detached: true, stdio: ["pipe", fd, fd] });
     closeSync(fd);
     child.on("error", (error) => log(ctx, `✗ proxy ${a.name}: ${error.message}`));
     child.stdin?.on("error", () => { /* a proxy that exits early never publishes its URL */ });
-    child.stdin?.end(mode === "none" ? "" : (keys[a.name] ?? ""));
+    child.stdin?.end(JSON.stringify({ cfg, secret: mode === "none" ? "" : (keys[a.name] ?? "") }));
     child.unref();
     if (!child.pid) {
       ready(false);
@@ -309,7 +295,6 @@ export function expand(text: string, env: Record<string, string | undefined>): s
 function env(ctx: RunContext): NodeJS.ProcessEnv {
   // A service without a key handed out sees no variable, whatever the machine's environment holds: it runs the fake.
   // A service behind gespann's proxy gets a placeholder: its SDK starts, and the proxy holds the key.
-  const unset = Object.fromEntries(services.map((a) => [a.name, a.proxy ? PLACEHOLDER : undefined]));
   return {
     ...process.env,
     GESPANN_PR: ctx.pr,
@@ -322,7 +307,7 @@ function env(ctx: RunContext): NodeJS.ProcessEnv {
     GESPANN_PROJECT: dirname(resolve(ctx.recipeFile)),
     ...readEnvFile(envFile(ctx)),
     // Last: a step's $GESPANN_ENV line cannot hand out a key gespann withheld, or replace the stored one.
-    ...unset,
+    ...serviceVariables,
     ...keyEnv,
   };
 }
@@ -757,11 +742,13 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   mkdirSync(ctx.work, { recursive: true });
   mkdirSync(ctx.out, { recursive: true });
   const names = r.access.map((a) => a.name);
-  const stored = takeKeys(keysFile, names);
+  const { keys: stored, policy } = readRunKeys(keysFile, names);
+  const proposed = r.access;
+  if (policy) r = { ...r, access: policy.access };
   const keys = fork ? {} : stored;
   for (const file of [preparedFile(ctx), join(ctx.work, "result.json"), join(ctx.out, "verdict.json")]) rmSync(file, { force: true });
   if (existsSync(stateFile(ctx))) {
-    useAccess(ctx, r, {});
+    useAccess(ctx, r, {}, proposed);
     const errors = await teardown(ctx, r);
     if (errors.length) return { ok: false, error: `could not reuse the run directory: ${errors.join("; ")}. Use a fresh run directory after checking the previous copy.` };
     // Only a reused directory is emptied. The orchestrator stages inputs and carried proof before
@@ -780,12 +767,18 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   save(ctx, state);
   // `gespann verify flag` runs recipe commands for this run later, from the work dir alone.
   writeJson(join(ctx.work, "context.json"), ctx);
-  const plain = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
+  const accessNotice = policy?.notice ?? (policy && !isDeepStrictEqual(proposed, policy.access)
+    ? `The recipe's access change is inactive. This run uses the approved policy. ${policy.instruction}` : undefined);
+  if (policy) writeJson(join(ctx.work, "approved-access.json"), policy.access);
+  if (accessNotice) log(ctx, accessNotice);
+  const plain = policy && !fork
+    ? policy.uses.map((u) => u.real && !keys[u.name] ? { ...u, real: false, why: "no key available" } : u)
+    : accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
   const modes = new Map(r.access.map((a, i) => [a.name, proxyMode(a, plain[i] as AccessUse, keys, fork)]));
   const uses = plain.map((u, i) => (r.access[i]?.proxy ? proxyWhy(r.access[i] as Access, u, modes.get(u.name) ?? "none", !!ctx.previousAttempt) : u));
   writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(uses, null, 2)}\n`);
   for (const u of uses) log(ctx, `${u.real ? "real" : "fake"} ${u.about} (${u.name}): ${u.why}`);
-  useAccess(ctx, r, keys);
+  useAccess(ctx, r, keys, proposed);
   const deadline = performance.now() + r.timeout * 60_000;
   // Each foreground command gets the remaining time or one second, whichever is greater.
   // Readiness has its own limits. The recipe's finite list of stages bounds the total wait.
@@ -798,7 +791,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     log(ctx, `✗ ${error}`);
     const errors = await teardown(ctx, r);
     for (const note of errors) log(ctx, `✗ ${note}`);
-    const prepared: Prepared = { ok: false, error, ...(prepareFailure ? { prepareFailure } : {}) };
+    const prepared: Prepared = { ok: false, error, ...(accessNotice ? { accessNotice } : {}), ...(prepareFailure ? { prepareFailure } : {}) };
     writeJson(preparedFile(ctx), prepared);
     return prepared;
   };
@@ -892,7 +885,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     if (child.exitCode === 0) log(ctx, `✓ ${name} exited successfully`);
   }
   log(ctx, `✓ copy is up at ${url}`);
-  const prepared: Prepared = { ok: true, url, ...(mirror ? { mirror } : {}) };
+  const prepared: Prepared = { ok: true, url, ...(accessNotice ? { accessNotice } : {}), ...(mirror ? { mirror } : {}) };
   writeJson(preparedFile(ctx), prepared);
   return prepared;
 }
@@ -992,10 +985,22 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   return errors;
 }
 
+function resumeAccess(ctx: RunContext, r: Recipe): Recipe {
+  const file = join(ctx.work, "approved-access.json");
+  if (existsSync(file)) {
+    const proposed = r.access;
+    r = { ...r, access: JSON.parse(readFileSync(file, "utf8")) as Access[] };
+    useAccess(ctx, r, {}, proposed);
+  } else {
+    useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
+  }
+  return r;
+}
+
 export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): Promise<Finished> {
   mkdirSync(ctx.work, { recursive: true });
   const timing = snapshotTimings(ctx.work);
-  useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
+  r = resumeAccess(ctx, r);
   const state = load(ctx);
   if (state?.prepareFailure) {
     const prepareFailure = state.prepareFailure;
@@ -1110,8 +1115,8 @@ export function contextOf(work: string): RunContext {
  * environment plus GESPANN_FLAG and GESPANN_FLAG_STATE. The tester calls it as `gespann verify flag`.
  */
 export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state: "on" | "off"): Promise<{ ok: boolean; output: string }> {
+  r = resumeAccess(ctx, r);
   if (!r.flags?.switch) return { ok: false, output: "the recipe has no flags.switch" };
-  useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
   // The orchestrator's keys went with prepare: a switch that restarts the app restarts it on the fake.
   // The copy came up real; the result says once that what follows a switch may not have been.
   const NOTE = "; a feature-flag switch ran without the key, so checks after it may have used the fake";

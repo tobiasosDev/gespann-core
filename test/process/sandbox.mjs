@@ -102,6 +102,8 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
       if (command.includes("gespann verify prepare")) {
         assert.ok(run, "prepare selects a CLI run ID");
         process.prepare = run;
+        const keyFile = command.match(/ --keys '([^']+)'/)[1];
+        process.access = JSON.parse(files.get(keyFile));
         latestRun.set(id, run);
         prepares.push(process);
       }

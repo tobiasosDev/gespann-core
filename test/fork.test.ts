@@ -8,8 +8,8 @@ import { createApp } from "../src/server/app.ts";
 import { accessLines, renderComment } from "../src/server/comment.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import type { Github, PullRequest } from "../src/server/github.ts";
-import type { OrchestratorProvider } from "../src/server/internal.ts";
+import { GithubError, type Github, type PullRequest } from "../src/server/github.ts";
+import { internalToken, type OrchestratorProvider } from "../src/server/internal.ts";
 import { api, attempt } from "../web/src/api.ts";
 
 const RECIPE = `
@@ -64,6 +64,26 @@ class FakeGithub {
     this.compared.push(`${base}...${head}`);
     return this.files;
   }
+  defaultRecipe: string | null = RECIPE;
+  headRecipe = RECIPE;
+  trees = new Map<string, { path: string; type: string; sha: string; mode: string }[]>();
+  async asInstallation(_i: number, method: string, path: string) {
+    assert.equal(method, "GET");
+    if (path.startsWith("/repositories/42/contents/.gespann/verify.yml")) {
+      const recipe = path.endsWith(`?ref=${this.current.head.sha}`) ? this.headRecipe : this.defaultRecipe;
+      if (recipe === null) throw new GithubError(404, "no file");
+      return { type: "file", encoding: "base64", content: Buffer.from(recipe).toString("base64") };
+    }
+    if (path === `/repositories/42/git/ref/heads/${this.current.base.ref}`) return { object: { sha: this.current.base.sha } };
+    if (path.includes("/git/commits/")) return { tree: { sha: path.split("/").at(-1) } };
+    if (path.includes("/git/trees/")) {
+      const tree = this.trees.get(path.split("/").at(-1)!);
+      assert.ok(tree);
+      return { tree, truncated: false };
+    }
+    assert.equal(path, `/repositories/42/compare/${this.current.base.sha}...${this.current.head.sha}?per_page=1`);
+    return { files: this.files, merge_base_commit: { sha: this.current.base.sha } };
+  }
   async pull() {
     return this.current;
   }
@@ -107,7 +127,7 @@ function setup(providers: OrchestratorProvider[] = [DOCKER]) {
     await Promise.all(tasks.splice(0));
   };
   const pushed = (action = "opened") => send("pull_request", { action, pull_request: gh.current, sender: { login: "someone", type: "User" } });
-  const say = (body: string, author_association: string, sender = { login: "maint", type: "User" }) => send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body, author_association }, sender });
+  const say = (body: string, author_association: string, sender: { login: string; type: string; id?: number } = { login: "maint", type: "User" }) => send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body, author_association }, sender });
   const start = () => server.request(`/ops/projects/${id}/runs`, { method: "POST", body: JSON.stringify({ pr: 7 }), headers: { Authorization: "Bearer adm", "content-type": "application/json" } });
   let n = 0;
   const mcp = async (name: string, args: Record<string, unknown>) => {
@@ -124,7 +144,12 @@ function setup(providers: OrchestratorProvider[] = [DOCKER]) {
       globalThis.fetch = real;
     });
   };
-  return { db, gh, pushed, say, start, mcp, browser, projectId: id, runs: () => db.runsOfPr(id, 7, 50), hold: () => db.hold(id, 7) };
+  const policy = async (runId: number, attempt: "pr" | "base" = "pr") => {
+    const res = await server.request(`/internal/runs/${runId}/access-policy`, { headers: { host: "localhost", authorization: `Bearer ${internalToken(config.sessionSecret)}` } });
+    assert.equal(res.status, 200);
+    return (await res.json() as Record<"pr" | "base", { grant: string[]; notice?: string }>)[attempt];
+  };
+  return { db, gh, pushed, say, start, mcp, browser, policy, projectId: id, runs: () => db.runsOfPr(id, 7, 50), hold: () => db.hold(id, 7) };
 }
 
 test("a fork PR by someone with access to the repository is tested on its own, like a branch", async () => {
@@ -463,3 +488,67 @@ for (const changed of ["pushed", "retargeted"] as const) {
     }
   });
 }
+
+test("access on a non-default target stays on the default policy until the owner approves this test head", async () => {
+  const { gh, db, say, runs, policy, projectId } = setup();
+  gh.current = forkPr("MEMBER", HEAD, {
+    head: { sha: HEAD, ref: "topic", repo: { full_name: "o/r" } },
+    base: { sha: "b".repeat(40), ref: "release", repo: { full_name: "o/r", id: 42 } },
+  });
+  const access = (name: string) => `${RECIPE}\naccess: [{ name: ${name}, about: service, paths: ["src/**"] }]\n`;
+  gh.defaultRecipe = null;
+  gh.headRecipe = access("NEW_KEY");
+  for (const name of ["OLD_KEY", "NEW_KEY"]) db.setAccessKey(projectId, name, "sealed", "hint");
+  await say("/gespann test", "MEMBER");
+  const first = runs()[0]!;
+  const grants = async () => (await policy(first.id)).grant;
+  assert.deepEqual(await grants(), [], "a first policy needs approval too");
+  gh.defaultRecipe = access("OLD_KEY");
+  assert.deepEqual(await grants(), ["OLD_KEY"]);
+  const owner = { id: 1, login: "owner", type: "User" };
+  await say(`/gespann test ${HEAD} with access`, "COLLABORATOR", { ...owner, id: 2 });
+  await say(`/gespann test ${NEWER} with access`, "OWNER", owner);
+  db.setHold(projectId, 7, { approved_head: HEAD, approved_by: owner.login });
+  assert.deepEqual(await grants(), ["OLD_KEY"], "gate release and stale or unauthorized comments do not approve access");
+  db.updateRun(first.id, { status: "done" });
+  await say(`/gespann test ${HEAD} with access`, "OWNER", owner);
+  const rerun = runs()[0]!;
+  assert.notEqual(rerun.id, first.id);
+  assert.deepEqual((await policy(rerun.id)).grant, ["NEW_KEY"]);
+  gh.current.head.sha = NEWER;
+  await say("/gespann test", "MEMBER");
+  assert.deepEqual((await policy(runs()[0]!.id)).grant, ["OLD_KEY"]);
+  db.updateRun(rerun.id, { fork: 1 });
+  assert.deepEqual((await policy(rerun.id)).grant, []);
+});
+
+test("managed access preserves path matches and proxy replay rules and withholds keys on unreadable input", async () => {
+  const { gh, db, runs, policy, say, projectId } = setup();
+  gh.current.head.repo = { full_name: "o/r" };
+  gh.defaultRecipe = RECIPE + `
+access:
+  - { name: RAW_KEY, about: Raw service, paths: ["src/**"] }
+  - { name: OTHER_KEY, about: Other service, paths: ["other/**"] }
+  - { name: ON_MISS, about: AI, paths: ["ai/**"], proxy: openai }
+  - { name: ON_CHANGE, about: Search, paths: ["search/**"], proxy: { preset: mistral, live: never } }
+`;
+  for (const name of ["RAW_KEY", "OTHER_KEY", "ON_MISS", "ON_CHANGE"]) db.setAccessKey(projectId, name, "sealed", "hint");
+  await say("/gespann test", "MEMBER");
+  const run = runs()[0]!;
+  assert.deepEqual((await policy(run.id)).grant, ["RAW_KEY", "ON_MISS"]);
+  assert.deepEqual((await policy(run.id, "base")).grant, ["ON_MISS"]);
+  gh.files[0]!.filename = "search/api.ts";
+  assert.deepEqual((await policy(run.id)).grant, ["ON_MISS", "ON_CHANGE"]);
+  gh.files = Array.from({ length: 300 }, (_, i) => ({ filename: `docs/${i}`, status: "modified" }));
+  const folder = (path: string, sha: string) => ({ path, sha, mode: "040000", type: "tree" });
+  gh.trees.set(gh.current.base.sha, [folder("src", "old"), folder("vendor", "same")]);
+  gh.trees.set(HEAD, [folder("search", "new"), folder("vendor", "same")]);
+  const entry = { path: "client.ts", sha: "blob", mode: "100644", type: "blob" };
+  gh.trees.set("old", [entry]);
+  gh.trees.set("new", [entry]);
+  assert.deepEqual((await policy(run.id)).grant, ["RAW_KEY", "ON_MISS", "ON_CHANGE"], "large diffs include removed and added paths");
+  gh.defaultRecipe = "unreadable recipe";
+  const unreadable = await policy(run.id);
+  assert.deepEqual(unreadable.grant, []);
+  assert.match(unreadable.notice ?? "", /no project keys/);
+});

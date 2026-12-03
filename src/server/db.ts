@@ -295,7 +295,7 @@ end;
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
-  test_head text, test_by text, wait_head text, wait_check integer, scan_head text, scan text,
+  test_head text, test_by text, access_owner integer, wait_head text, wait_check integer, scan_head text, scan text,
   primary key (project_id, pr));
 create table if not exists pulls (
   project_id integer not null references projects(id), pr integer not null,
@@ -387,6 +387,8 @@ export interface Hold {
   /** A fork PR's head a maintainer let gespann test with `/gespann test`, and who; a new push needs a new one. */
   test_head: string | null;
   test_by: string | null;
+  /** Project owner who explicitly authorized this test head’s access policy. */
+  access_owner: number | null;
   /** The head whose gespann check says it waits for a maintainer (or why forks are not tested), and that check. */
   wait_head: string | null;
   wait_check: number | null;
@@ -397,7 +399,7 @@ export interface Hold {
   target_branch: string | null;
 }
 
-type HoldFields = "held" | "approved_by" | "approved_head" | "comment_id" | "test_head" | "test_by" | "wait_head" | "wait_check" | "scan_head" | "scan";
+type HoldFields = "held" | "approved_by" | "approved_head" | "comment_id" | "test_head" | "test_by" | "access_owner" | "wait_head" | "wait_check" | "scan_head" | "scan";
 
 export const now = () => new Date().toISOString();
 
@@ -550,6 +552,7 @@ export class Db {
     for (const [name, def] of [
       ["test_head", "text"],
       ["test_by", "text"],
+      ["access_owner", "integer"],
       ["wait_head", "text"],
       ["wait_check", "integer"],
       ["scan_head", "text"],
@@ -1487,10 +1490,10 @@ export class Db {
   }
 
   setHold(projectId: number, pr: number, fields: Partial<Pick<Hold, HoldFields>>): void {
-    const h = this.hold(projectId, pr) ?? { held: 0, approved_by: null, approved_head: null, comment_id: null, test_head: null, test_by: null, wait_head: null, wait_check: null, scan_head: null, scan: null };
-    const next = { ...h, ...fields };
+    const h = this.hold(projectId, pr) ?? { held: 0, approved_by: null, approved_head: null, comment_id: null, test_head: null, test_by: null, access_owner: null, wait_head: null, wait_check: null, scan_head: null, scan: null };
+    const next = { ...h, ...(fields.test_head !== undefined ? { access_owner: null } : {}), ...fields };
     this.run(
-      "insert into holds (project_id, pr, held, approved_by, approved_head, comment_id, test_head, test_by, wait_head, wait_check, scan_head, scan, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (project_id, pr) do update set held = excluded.held, approved_by = excluded.approved_by, approved_head = excluded.approved_head, comment_id = excluded.comment_id, test_head = excluded.test_head, test_by = excluded.test_by, wait_head = excluded.wait_head, wait_check = excluded.wait_check, scan_head = excluded.scan_head, scan = excluded.scan, updated = excluded.updated",
+      "insert into holds (project_id, pr, held, approved_by, approved_head, comment_id, test_head, test_by, access_owner, wait_head, wait_check, scan_head, scan, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (project_id, pr) do update set held = excluded.held, approved_by = excluded.approved_by, approved_head = excluded.approved_head, comment_id = excluded.comment_id, test_head = excluded.test_head, test_by = excluded.test_by, access_owner = excluded.access_owner, wait_head = excluded.wait_head, wait_check = excluded.wait_check, scan_head = excluded.scan_head, scan = excluded.scan, updated = excluded.updated",
       projectId,
       pr,
       next.held,
@@ -1499,6 +1502,7 @@ export class Db {
       next.comment_id,
       next.test_head,
       next.test_by,
+      next.access_owner,
       next.wait_head,
       next.wait_check,
       next.scan_head,

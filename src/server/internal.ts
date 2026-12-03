@@ -1,3 +1,4 @@
+import { projectAccessPolicy } from "./access-policy.ts";
 import { checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { readPrState } from "./pulls.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -331,6 +332,15 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     } catch {
       return c.json({ error: "GitHub did not revoke the checkout token" }, 502);
     }
+  });
+
+  app.get("/internal/runs/:id/access-policy", async (c) => {
+    const found = runOf(c);
+    if (!found) return notFound(c, "run");
+    const { p, run } = found;
+    const hold = db.hold(p.id, run.pr);
+    const approved = !p.source && !run.fork && hold?.test_head === run.head && hold.access_owner === p.owner_id;
+    return c.json(await projectAccessPolicy(p, run, db.accessKeys(p.id).map((k) => k.name), approved, d.github, config.liteRoot));
   });
 
   app.get("/internal/runs/:id/context", async (c) => {

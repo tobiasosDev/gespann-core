@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { until, waitMs } from "./child.mjs";
 import { a, c } from "./github.mjs";
 import { png } from "./sandbox.mjs";
-import { world } from "./world.mjs";
+import { recipe, world } from "./world.mjs";
 
 const cases = [
   {
@@ -48,12 +48,17 @@ const cases = [
     },
   },
   {
-    name: "PASS", outcomes: ["PASS"], conclusion: "success",
+    name: "PASS with approved project access on the remote sandbox provider", outcomes: ["PASS"], conclusion: "success",
+    accessRecipe: recipe + 'access: [{ name: SHOP_KEY, about: Shop, paths: ["cart.html"], proxy: openai }]',
+
     assertPublished(w) {
       const log = w.job().log;
       assert.doesNotMatch(log, /finish did not confirm teardown|the copy did not go down cleanly/);
       assert.match(log, /verdict judged and copy down/);
       assert.match(w.sb.prepares[0]?.command ?? "", /--recipe \/home\/user\/gespann\/project\/verify\.yml\b/);
+      const grant = w.sb.prepares[0].access;
+      assert.deepEqual(grant.keys, { SHOP_KEY: "GESPANN_FIXTURE_SHOP" });
+      assert.equal(grant.policy.access[0].proxy.upstream, "https://api.openai.com/v1");
       assert.doesNotMatch(log, /recipe: \.gespann\/verify\.yml of this PR/);
     },
   },

@@ -172,8 +172,12 @@ async function cmdProxy(args: Args, internal: boolean) {
   let cfg: ProxyConfig;
   let secret: string;
   if (internal) {
-    cfg = JSON.parse(readFileSync(need(str(args, "config"), "--config"), "utf8")) as ProxyConfig;
-    secret = await readStdin();
+    if (str(args, "config") === "-") {
+      ({ cfg, secret } = JSON.parse(await readStdin()) as { cfg: ProxyConfig; secret: string });
+    } else {
+      cfg = JSON.parse(readFileSync(need(str(args, "config"), "--config"), "utf8")) as ProxyConfig;
+      secret = await readStdin();
+    }
   } else {
     const preset = args._[1] ? PRESETS[args._[1]] : undefined;
     if (args._[1] && !preset) throw new Error(`unknown preset ${args._[1]}; known: ${Object.keys(PRESETS).join(", ")}`);

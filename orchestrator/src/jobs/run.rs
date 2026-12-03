@@ -639,12 +639,12 @@ fn fetch_command(repo: &str, run: &Run, tracking: &str) -> String {
 
 /// The project's keys for prepare, by variable, and the services whose stored key does not open. None
 /// for a PR from a fork: its code runs as the sandbox's user and could read them (docs/access.md).
-fn run_keys(fork: bool, stored: Vec<(String, String)>, open: impl Fn(&str) -> Result<String>) -> (serde_json::Map<String, Value>, Vec<String>) {
+fn run_keys(grant: &[String], stored: Vec<(String, String)>, open: impl Fn(&str) -> Result<String>) -> (serde_json::Map<String, Value>, Vec<String>) {
     let (mut keys, mut unopened) = (serde_json::Map::new(), vec![]);
-    if fork {
-        return (keys, unopened);
-    }
     for (name, sealed) in stored {
+        if !grant.contains(&name) {
+            continue;
+        }
         match open(&sealed) {
             Ok(key) => {
                 keys.insert(name, Value::String(key));
@@ -785,6 +785,8 @@ async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<
 #[derive(Debug, Deserialize)]
 struct Prepared {
     ok: bool,
+    #[serde(rename = "accessNotice")]
+    access_notice: Option<String>,
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
@@ -1129,16 +1131,26 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     // A PR from a fork gets `{}` and `--fork`: every outside service runs as a fake.
     cx.jr
         .step(&k("keys"), || async move {
-            let stored = if run.fork { vec![] } else { db.access_keys(p.id)? };
-            let (keys, unopened) = run_keys(run.fork, stored, |sealed| crate::codex::open(&cx.ctx.cfg.session_secret, sealed));
-            if run.fork {
+            let payload = if run.fork {
                 cx.log("the PR comes from a fork: it never gets the project's keys, every outside service runs as a fake");
+                json!({})
+            } else {
+                let policies: Value = cx.jr.step("access.policy", || cx.ctx.ui.access_policy(run.id)).await?;
+                let policy = &policies[if claims.is_some() { "base" } else { "pr" }];
+                let grant: Vec<String> = serde_json::from_value(policy["grant"].clone()).context("could not read approved project access; update the server and rerun")?;
+                let stored = if grant.is_empty() { vec![] } else { db.access_keys(p.id)? };
+                let (keys, unopened) = run_keys(&grant, stored, |sealed| crate::codex::open(&cx.ctx.cfg.session_secret, sealed));
+                for name in unopened {
+                    cx.log(&format!("✗ the key for {name} cannot be opened; that service runs as a fake. Store it again on the Setup page."));
+                }
+                json!({ "policy": policy, "keys": keys })
+            };
+            let path = q(keys_file);
+            let created = sb.exec(&b.id, &format!("rm -f {path} && (umask 077 && set -C && : > {path})"), 30).await?;
+            if created.exit_code != Some(0) {
+                bail!("could not create the private project access file; check sandbox storage and rerun");
             }
-            for name in unopened {
-                cx.log(&format!("✗ the key for {name} cannot be opened; that service runs as a fake. Store it again on the Setup page."));
-            }
-            sb.exec(&b.id, &format!("umask 077 && : > {}", q(keys_file)), 30).await?;
-            sb.write_file(&b.id, keys_file, Value::Object(keys).to_string().as_bytes()).await?;
+            sb.write_file(&b.id, keys_file, payload.to_string().as_bytes()).await?;
             Ok(())
         })
         .await?;
@@ -1155,6 +1167,9 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
     let prep = prep?;
     let prepared = last_json::<Prepared>(&prep.tail);
+    if let Some(notice) = prepared.as_ref().and_then(|p| p.access_notice.as_ref()) {
+        cx.log(notice);
+    }
     let (url, mirror) = match &prepared {
         Some(Prepared { ok: true, url: Some(url), mirror, .. }) => (url.clone(), mirror.clone()),
         _ => bail!("the copy did not come up: {}", prepared.and_then(|l| l.error).unwrap_or_else(|| tail(&prep.tail, 800))),
@@ -1547,13 +1562,13 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_run_gets_no_keys() {
+    fn only_granted_keys_are_opened() {
         let stored = || vec![("MAC_PROVIDER_TOKEN".to_string(), "sealed-mac".to_string()), ("BROKEN".to_string(), "bad".to_string())];
         let open = |s: &str| if s == "bad" { bail!("does not open") } else { Ok(format!("key-of-{s}")) };
-        let (keys, unopened) = run_keys(false, stored(), open);
+        let (keys, unopened) = run_keys(&["MAC_PROVIDER_TOKEN".into(), "BROKEN".into()], stored(), open);
         assert_eq!(Value::Object(keys), json!({ "MAC_PROVIDER_TOKEN": "key-of-sealed-mac" }));
         assert_eq!(unopened, ["BROKEN"]);
-        let (keys, unopened) = run_keys(true, stored(), |_| panic!("a fork run opens no key"));
+        let (keys, unopened) = run_keys(&[], stored(), |_| panic!("an empty grant opens no key"));
         assert!(keys.is_empty() && unopened.is_empty());
     }
 
