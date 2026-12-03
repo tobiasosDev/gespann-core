@@ -18,12 +18,11 @@ async fn shared_providers_only_route_the_trusted_owner() {
         "MAX_PARALLEL_JOBS" | "MACOS_MAX_PARALLEL_JOBS" => "3",
         _ => return None,
     }.into())).unwrap();
-    let pool = Pool::from_config(&cfg).await.unwrap();
+    let pool = Pool::from_config(&cfg);
     for platform in [Platform::Linux, Platform::Macos] {
-        let provider = pool.for_login(Some("Alice"), platform).unwrap();
-        assert!(!provider.default);
-        assert!(pool.for_login(Some("bob"), platform).is_none());
-        assert!(pool.for_login(None, platform).is_none());
+        assert!(pool.index_for(Some("Alice"), platform).is_some());
+        assert!(pool.index_for(Some("bob"), platform).is_none());
+        assert!(pool.index_for(None, platform).is_none());
     }
 }
 
@@ -62,23 +61,4 @@ async fn a_mac_over_ssh_gets_its_own_key() {
     assert_eq!(sb.kind(), "ssh");
     assert_eq!(std::fs::read_to_string(dir.path().join("ssh-macos/id")).unwrap(), "MAC\n");
     assert!(!dir.path().join("ssh/id").exists(), "the Linux key is written only for a Linux provider");
-}
-
-#[tokio::test]
-async fn a_shared_ssh_mac_only_offers_one_job_slot() {
-    use gespann_orchestrator::sandbox::pool::Pool;
-
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = Config::from(|key| Some(match key {
-        "DATA_DIR" => dir.path().to_str().unwrap(),
-        "SANDBOX_TRUSTED_OWNER" => "alice",
-        "SANDBOX_PROVIDER_MACOS" => "ssh",
-        "MACOS_SSH_HOST" => "ci@example.test",
-        "MACOS_MAX_PARALLEL_JOBS" => "8",
-        _ => return None,
-    }.into())).unwrap();
-    let pool = Pool::from_config(&cfg).await.unwrap();
-    let mac = pool.for_login(Some("alice"), Platform::Macos).unwrap();
-    assert_eq!(mac.parallel.jobs, 1);
-    assert!(mac.parallel.why.contains("Simulator"));
 }

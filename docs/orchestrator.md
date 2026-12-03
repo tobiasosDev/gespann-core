@@ -74,10 +74,12 @@ request with a ten-second deadline. The durable outbox row schedules later attem
 
 The orchestrator also writes `settings.orchestrator` = `{"kind","parallel","why","providers","instance","beat"}`
 every 10 s. `kind`, `parallel` and `why` are the default provider's (`SANDBOX_PROVIDER`); `providers` lists
-every provider as `{"spec","platform","kind","parallel","why","logins","default","forks"}`, with the lower-case eligible logins from
+every provider as `{"spec","platform","kind","parallel","why","logins","default","forks","available"}`, with the lower-case eligible logins from
 `SANDBOX_PROVIDER_BY_USER` and the single-owner restriction on shared providers. `platform` is `linux`, or
 `macos` for `SANDBOX_PROVIDER_MACOS`. `forks` follows the [sandbox isolation policy](self-host.md#pull-requests-from-forks). The UI starts no fork run for an owner whose
-provider says false (or nothing), and the orchestrator fails a fork run (`runs.fork = 1`) on such a provider itself. The UI reads the number of the Linux provider that serves a user for
+provider says false (or nothing), and the orchestrator fails a fork run (`runs.fork = 1`) on such a provider itself. Providers start independently and repeat failed startup probes. An unavailable provider publishes
+`available: false` and zero capacity. Its own jobs and sign-ins stay queued, and other providers can start work.
+The UI reads the number of the Linux provider that serves a user for
 Settings → Sandboxes, offers macOS on a project's Setup page while a `macos` provider is listed, and treats the orchestrator as present (Codex sign-in possible) while `beat` is
 younger than 60 s.
 
@@ -144,4 +146,6 @@ It reads `DATA_DIR`, `SESSION_SECRET` and `BASE_URL` like `gespann serve`, the s
 (`SANDBOX_PROVIDER` docker, ssh or remote, `SANDBOX_PROVIDER_BY_USER`, `SANDBOX_*`, `SSH_*`,
 `SANDBOX_REMOTE_URL`, `SANDBOX_REMOTE_TOKEN`, `MAX_PARALLEL_JOBS`, `GESPANN_REF`, and for macOS projects
 `SANDBOX_PROVIDER_MACOS` with the same variables prefixed `MACOS_`), plus
-`UI_URL` and `HEALTH_PORT` (default 3001, `GET /healthz`). With Docker: [self-host.md](self-host.md#run).
+`UI_URL` and `HEALTH_PORT` (default 3001). `GET /healthz` reports process liveness. `GET /readyz` returns
+200 when the queue has a working database, holds the scheduler lock and has at least one connected provider.
+It returns 503 while the queue is waiting or draining. With Docker: [self-host.md](self-host.md#run).
