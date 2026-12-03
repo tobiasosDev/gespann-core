@@ -22,6 +22,8 @@ type Node = { identifier: string; title: string; description: string | null; url
 async function gql<T>(key: string, query: string, variables: Record<string, unknown>, fetchImpl: typeof fetch): Promise<T> {
   const res = await fetchImpl(API, {
     method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
     headers: { "Content-Type": "application/json", Authorization: key, "User-Agent": "gespann" },
     body: JSON.stringify({ query, variables }),
   });
@@ -92,28 +94,35 @@ const FIELDS = "identifier title description url";
  * attached to in Linear (its GitHub integration, or a link added by hand). Ids Linear does not know are
  * left out. Throws when Linear does not answer, so the run can say it judged without them.
  */
-export async function linearIssues(key: string, pull: Pick<PullRequest, "title" | "body" | "head" | "html_url">, fetchImpl: typeof fetch = fetch): Promise<LinkedIssue[]> {
+export async function linearIssues(
+  key: string, pull: Pick<PullRequest, "title" | "body" | "head" | "html_url">, fetchImpl: typeof fetch = fetch,
+  scope: { teams?: string[]; repoUrl?: string; unread?: string[] } = {},
+): Promise<LinkedIssue[]> {
   const refs = linearRefs(pull);
-  const filter = refs.map((r) => {
+  const allowed = refs.filter((r) => scope.teams?.includes(r.id.split("-")[0]!));
+  const filter = allowed.map((r) => {
     const [team, num] = r.id.split("-");
     return { team: { key: { eqIgnoreCase: team } }, number: { eq: Number(num) } };
   });
-  const query = `query($url: String!, $filter: IssueFilter!, $byId: Boolean!) {
+  const query = `query($url: String!, $repoUrl: String!, $filter: IssueFilter!, $byId: Boolean!, $byRepo: Boolean!) {
     attachmentsForURL(url: $url, first: 10) { nodes { issue { ${FIELDS} } } }
+    repo: attachmentsForURL(url: $repoUrl, first: 10) @include(if: $byRepo) { nodes { issue { ${FIELDS} } } }
     issues(filter: $filter, first: ${MAX_REFS}) @include(if: $byId) { nodes { ${FIELDS} } }
   }`;
-  const d = await gql<{ attachmentsForURL: { nodes: { issue: Node | null }[] }; issues?: { nodes: Node[] } }>(
+  const d = await gql<{ attachmentsForURL: { nodes: { issue: Node | null }[] }; repo?: { nodes: { issue: Node | null }[] }; issues?: { nodes: Node[] } }>(
     key,
     query,
-    { url: pull.html_url, filter: { or: filter }, byId: filter.length > 0 },
+    { url: pull.html_url, repoUrl: scope.repoUrl ?? pull.html_url, filter: { or: filter }, byId: filter.length > 0, byRepo: !!scope.repoUrl && refs.length > 0 },
     fetchImpl,
   );
   const found = new Map<string, LinkedIssue>();
-  const byRef = new Map((d.issues?.nodes ?? []).map((n) => [n.identifier.toUpperCase(), n]));
-  // The order the PR names them in, then what Linear attached.
-  // An id named by the URL of another workspace is not this workspace's issue of the same id.
-  const named = refs.map((r) => byRef.get(r.id)).filter((n, i) => n && (!refs[i]?.workspaces || refs[i].workspaces.includes(workspaceOf(n.url) ?? "")));
+  const eligible = [...(d.issues?.nodes ?? []), ...(d.repo?.nodes ?? []).map((a) => a.issue)];
+  // A repository attachment authorizes a named reference but is not a goal on its own.
+  const named = refs.map((r) => eligible.find((n) => n?.identifier.toUpperCase() === r.id
+    && (!r.workspaces || r.workspaces.includes(workspaceOf(n.url) ?? ""))));
   const nodes = [...named, ...d.attachmentsForURL.nodes.map((a) => a.issue)];
+  const skipped = refs.filter((r) => !nodes.some((n) => n?.identifier.toUpperCase() === r.id));
+  if (skipped.length) scope.unread?.push(`Linear issue goals not read: ${skipped.map((r) => r.id).join(", ")}. Link the issue to this PR or repository in Linear, or allow its team in project Setup.`);
   for (const n of nodes) {
     if (!n || found.has(n.identifier)) continue;
     found.set(n.identifier, { ref: n.identifier, title: n.title, body: n.description ?? "", url: n.url });
