@@ -47,6 +47,7 @@ export async function github(t, { fork = false, failPublication = false, beforeC
     }
     if (method === "GET" && path === `/repositories/${repo.id}`) return json(repo);
     if (method === "GET" && path.endsWith("/status")) return json({ statuses: [{ context: "fixture/ci", state: "success" }] });
+    if (method === "GET" && path.endsWith("/statuses")) return json([{ context: "fixture/ci", state: "success" }]);
     if (method === "GET" && path.endsWith("/check-runs")) return json({ check_runs: [] });
     if (method === "POST" && path === `${prefix}/check-runs`) {
       if (beforeCreate) await beforeCreate();

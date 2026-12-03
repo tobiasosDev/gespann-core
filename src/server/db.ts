@@ -1169,6 +1169,11 @@ export class Db {
     return this.one<Run>("select * from runs where project_id = ? and pr = ? and head = ? and status != 'cancelled' and obsolete = 0 order by id desc limit 1", projectId, pr, head);
   }
 
+  /** Completed attempts of this head against this target branch, oldest first. */
+  completedAttempts(run: Pick<Run, "project_id" | "pr" | "head" | "base_ref" | "id">): Pick<Run, "id" | "outcome" | "error">[] {
+    return this.all("select id, outcome, error from runs where project_id = ? and pr = ? and head = ? and base_ref = ? and id < ? and outcome is not null and status in ('done', 'failed') order by id", run.project_id, run.pr, run.head, run.base_ref, run.id);
+  }
+
   /** The queued or running run of this PR head, if one is. */
   liveRunForHead(projectId: number, pr: number, head: string): Run | undefined {
     return this.one<Run>("select * from runs where project_id = ? and pr = ? and head = ? and status in ('queued', 'running') order by id desc limit 1", projectId, pr, head);

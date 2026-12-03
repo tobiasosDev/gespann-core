@@ -105,10 +105,10 @@ test("CI waits for Retry-After and resumes on expiry", async (t) => {
 });
 
 test("CI reports incomplete pagination instead of admitting a partial result", async (t) => {
-  const { gh, paths, db } = fakeGithub(t, () => Response.json({
-    check_runs: Array.from({ length: 100 }, (_, n) => ({ name: `job ${n}`, status: "completed", conclusion: "success" })),
+  const { gh, paths, db } = fakeGithub(t, (url) => Response.json({
+    check_runs: Array.from({ length: url.searchParams.get("page") === "1" ? 100 : 0 }, (_, n) => ({ name: `job ${n}`, status: "completed", conclusion: "success" })),
     total_count: 1_001,
   }));
-  await assert.rejects(gh.otherChecks(9, "example/repo", "abc", db), /did not list all CI results.*read 1000 of 1001/);
-  assert.equal(paths.length, 10);
+  await assert.rejects(gh.otherChecks(9, "example/repo", "abc", db), /did not list all CI results.*read 100 of 1001/);
+  assert.equal(paths.length, 2);
 });
