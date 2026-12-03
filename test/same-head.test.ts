@@ -130,3 +130,27 @@ test("a finished head can be tested again, and a newer head still replaces the r
     ],
   );
 });
+
+for (const change of ["push", "retarget"] as const) {
+  test(`a webhook cannot queue an obsolete snapshot after a ${change} during its changed-files read`, async () => {
+    const { gh, webhook, start, runs } = setup();
+    let entered!: () => void;
+    let release!: (files: string[]) => void;
+    const readingFiles = new Promise<void>((resolve) => { entered = resolve; });
+    const files = new Promise<string[]>((resolve) => { release = resolve; });
+    gh.changedFiles = () => {
+      entered();
+      return files;
+    };
+    const delivery = webhook("opened");
+    await readingFiles;
+
+    gh.current = change === "push" ? pr("c".repeat(40)) : { ...pr(), base: { ...pr().base, ref: "develop" } };
+    const manual = start();
+    release(["src/a.ts"]);
+    const [id] = await Promise.all([manual, delivery]);
+    assert.deepEqual(runs().map((run) => [run.id, run.head, run.base_ref, run.status]), [[id, gh.current.head.sha, gh.current.base.ref, "queued"]]);
+    assert.equal(gh.checks, 1);
+    assert.deepEqual(gh.cancelled, []);
+  });
+}

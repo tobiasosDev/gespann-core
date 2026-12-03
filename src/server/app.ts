@@ -289,7 +289,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!p) throw new HttpError(404, "project not found");
     if (p.source) throw new HttpError(409, "a local repository is tested through the MCP tool verify");
     const { pr } = await c.req.json<{ pr: number }>();
-    return c.json({ runId: await queueRun(d, p, await d.github().pull(p.installation_id, p.repo, pr)) });
+    return c.json({ runId: await queueCurrentRun(d, p, pr) });
   });
   app.post("/ops/projects/:id/suggest", (c) => {
     const p = db.project(Number(c.req.param("id")));
@@ -882,7 +882,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (p.setup !== "ready") throw new HttpError(409, "prepare the environment first");
     const { pr } = await c.req.json<{ pr: number }>();
     if (!Number.isInteger(pr) || pr < 1) throw new HttpError(400, "pr must be a pull request number");
-    const runId = await queueRun(d, p, await d.github().pull(p.installation_id, p.repo, pr));
+    const runId = await queueCurrentRun(d, p, pr);
     return c.json({ runId });
   });
 
@@ -909,7 +909,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       }
       return c.json({ runId: queueLite(db, p, t, run.summary ?? run.title ?? "").run.id });
     }
-    const runId = await queueRun(d, p, await d.github().pull(p.installation_id, p.repo, run.pr));
+    const runId = await queueCurrentRun(d, p, run.pr);
     return c.json({ runId });
   });
 
@@ -1151,6 +1151,16 @@ const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
   }
 };
 
+async function queueCurrentRun(d: AppDeps, p: Project, number: number): Promise<number> {
+  return withPrLock(p, number, async () => {
+    const project = d.db.project(p.id) ?? p;
+    const pr = await d.github().pull(project.installation_id, project.repo, number);
+    if (pr.state !== "open") throw new HttpError(409, `${project.repo}#${number} is ${pr.state}; gespann tests open pull requests only`);
+    return queueRun(d, project, pr);
+  });
+}
+
+/** Call inside withPrLock with the current GitHub snapshot. */
 async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number> {
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
@@ -1274,17 +1284,23 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
         return;
       }
     }
+    // Changed files or the draft mutation can take time. Never supersede a run using the snapshot
+    // from before those calls. A new push, retarget, or eligibility change has its own delivery.
+    const current = await d.github().pull(p.installation_id, p.repo, pr.number);
+    const usesLabel = (pull: PullRequest, name: string | undefined) => pull.labels.some((label) => label.name === name);
+    if (!sameRepository(p, current) || current.state !== "open" || current.head.sha !== pr.head.sha || current.base.ref !== pr.base.ref || current.draft !== pr.draft
+      || usesLabel(current, trigger.label) !== usesLabel(pr, trigger.label) || usesLabel(current, GATE_LABEL) !== usesLabel(pr, GATE_LABEL)) return;
     // A fork head gespann may not test on its own: its check says what it waits for. A label never
     // approves fork code, since it stays on the PR across pushes.
-    const fork = forkGate(d.db, p, pr);
+    const fork = forkGate(d.db, p, current);
     if (fork.refused) {
-      await waitForMaintainer(d, p, pr, fork, false);
+      await waitForMaintainer(d, p, current, fork, false);
       await holdPr();
       return;
     }
     const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
     // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
-    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr);
+    if (!known || known.status === "failed" || known.base_ref !== current.base.ref) await queueRun(d, p, current);
     await holdPr();
   });
 }
