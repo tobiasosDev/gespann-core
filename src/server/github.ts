@@ -20,7 +20,7 @@ export class GithubError extends Error {
   }
 }
 
-async function request<T>(token: string, method: string, path: string, body?: unknown, fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<T> {
+async function request<T>(token: string, method: string, path: string, body?: unknown, fetchImpl: typeof fetch = fetch, signal?: AbortSignal, responseHeaders?: (headers: Headers) => void): Promise<T> {
   const res = await fetchImpl(path.startsWith("http") ? path : `${API}${path}`, {
     method,
     ...(signal ? { signal } : {}),
@@ -29,6 +29,7 @@ async function request<T>(token: string, method: string, path: string, body?: un
   });
   const text = await res.text();
   if (!res.ok) throw new GithubError(res.status, `${method} ${path}: ${text.slice(0, 300)}`);
+  responseHeaders?.(res.headers);
   return (text ? JSON.parse(text) : {}) as T;
 }
 
@@ -183,8 +184,8 @@ export class Github {
     return r.token;
   }
 
-  async asInstallation<T>(installationId: number, method: string, path: string, body?: unknown, signal = AbortSignal.timeout(20_000)): Promise<T> {
-    return request<T>(await this.installationToken(installationId, false, signal), method, path, body, this.fetchImpl, signal);
+  async asInstallation<T>(installationId: number, method: string, path: string, body?: unknown, signal = AbortSignal.timeout(20_000), responseHeaders?: (headers: Headers) => void): Promise<T> {
+    return request<T>(await this.installationToken(installationId, false, signal), method, path, body, this.fetchImpl, signal, responseHeaders);
   }
 
   authorizeUrl(redirectUri: string, state: string): string {
@@ -418,13 +419,21 @@ export class Github {
 
   async comment(installationId: number, repo: string, pr: number, body: string, recover = false): Promise<number> {
     if (recover) {
-      // Recover a comment whose POST succeeded before its ID reached SQLite.
-      for (let page = 1; page <= 5; page++) {
-        type Comment = { id: number; body: string; user: { login: string } | null };
-        const comments = await this.asInstallation<Comment[]>(installationId, "GET", `/repos/${repo}/issues/${pr}/comments?sort=created&direction=desc&per_page=100&page=${page}`);
-        const found = comments.find((c) => c.user?.login === `${this.app.slug}[bot]` && c.body === body);
+      // GitHub lists issue comments oldest first. Read the latest pages first.
+      type Comment = { id: number; body: string; user: { login: string } | null };
+      const signal = AbortSignal.timeout(20_000);
+      const pagePath = (page: number) => `/repos/${repo}/issues/${pr}/comments?per_page=100&page=${page}`;
+      const find = (comments: Comment[]) => comments.findLast((c) => c.user?.login === `${this.app.slug}[bot]` && c.body === body);
+      let last = 1;
+      const first = await this.asInstallation<Comment[]>(installationId, "GET", pagePath(1), undefined, signal, (headers) => {
+        const link = headers.get("link")?.match(/<([^>]+)>;\s*rel="last"/)?.[1];
+        const page = link ? Number(new URL(link).searchParams.get("page")) : 1;
+        if (Number.isSafeInteger(page) && page > 1) last = page;
+      });
+      for (let page = last; page > Math.max(0, last - 5); page--) {
+        const comments = page === 1 ? first : await this.asInstallation<Comment[]>(installationId, "GET", pagePath(page), undefined, signal);
+        const found = find(comments);
         if (found) return found.id;
-        if (comments.length < 100) break;
       }
     }
     return (await this.asInstallation<{ id: number }>(installationId, "POST", `/repos/${repo}/issues/${pr}/comments`, { body })).id;

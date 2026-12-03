@@ -213,6 +213,8 @@ export interface Release {
 /** The lite user's `github_id`: GitHub numbers its users from 1, so it never meets a real account. */
 export const LITE_GITHUB_ID = 0;
 
+export const MAX_PUBLICATION_ATTEMPTS = 12;
+
 const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
 create table if not exists users (
@@ -1075,16 +1077,19 @@ export class Db {
   }
 
   takeRunPublication(id: number): { tries: number; revision: number } | undefined {
-    return this.one("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? returning tries, revision", new Date(Date.now() + 120_000).toISOString(), id, now());
+    const at = now();
+    this.run("update run_publications set due = '9999', error = ? where run_id = ? and tries >= ? and due <= ?",
+      `GitHub publication stopped after ${MAX_PUBLICATION_ATTEMPTS} attempts. Rerun the test to try again.`, id, MAX_PUBLICATION_ATTEMPTS, at);
+    return this.one("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? returning tries, revision", new Date(Date.now() + 120_000).toISOString(), id, at);
   }
 
   ownsRunPublication(id: number, tries: number): boolean {
-    return !!this.one("select 1 from run_publications where run_id = ? and tries = ? and due > ?", id, tries, now());
+    return !!this.one("select 1 from run_publications where run_id = ? and tries = ? and due != '9999' and due > ?", id, tries, now());
   }
 
   setPublicationCheck(id: number, tries: number, previous: number | null, checkId: number | null): void {
     this.run(`update runs set check_run_id = ? where id = ? and check_run_id is ?
-      and exists (select 1 from run_publications where run_id = ? and tries = ? and due > ?)`,
+      and exists (select 1 from run_publications where run_id = ? and tries = ? and due != '9999' and due > ?)`,
     checkId, id, previous, id, tries, now());
   }
 
@@ -1096,15 +1101,15 @@ export class Db {
 
   finishRunPublication(id: number, attempt: { tries: number; revision: number }): void {
     this.write(() => {
-      this.run("delete from run_publications where run_id = ? and tries = ? and revision = ?", id, attempt.tries, attempt.revision);
+      this.run("delete from run_publications where run_id = ? and tries = ? and revision = ? and due != '9999' and due > ?", id, attempt.tries, attempt.revision, now());
       // A terminal transition happened while this attempt was publishing a queued check.
-      this.run("update run_publications set due = '' where run_id = ? and tries = ? and revision != ?", id, attempt.tries, attempt.revision);
+      this.run("update run_publications set due = '' where run_id = ? and tries = ? and revision != ? and due != '9999' and due > ?", id, attempt.tries, attempt.revision, now());
     });
   }
 
   retryRunPublication(id: number, tries: number, error: string, blocked: boolean): void {
     const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
-    this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ?", blocked ? "9999" : new Date(Date.now() + delay).toISOString(), error, id, tries);
+    this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ? and due != '9999' and due > ?", blocked ? "9999" : new Date(Date.now() + delay).toISOString(), error, id, tries, now());
   }
 
   publicationError(id: number): string | null {
