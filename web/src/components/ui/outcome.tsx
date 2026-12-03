@@ -30,10 +30,10 @@ export function OutcomeIcon({ outcome, className }: { outcome: OutcomeKey; class
 }
 
 /** How a run, PR or check stands, as a small pill: its word from outcome.ts and its tone. */
-export function OutcomeBadge({ outcome, children }: { outcome: OutcomeKey; children?: ReactNode }) {
+export function OutcomeBadge({ outcome, children, className }: { outcome: OutcomeKey; children?: ReactNode; className?: string }) {
   const o = OUTCOMES[outcome];
   return (
-    <Badge tone={o.tone} dot={outcome === "running"}>
+    <Badge tone={o.tone} dot={outcome === "running"} className={className}>
       <span title={o.means}>{children ?? o.word}</span>
     </Badge>
   );
