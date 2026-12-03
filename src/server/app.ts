@@ -28,7 +28,7 @@ import { LiteError, queueLite, rereadTarget } from "./local.ts";
 import { mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
 import { mountOAuth } from "./oauth.ts";
 import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INFO, KEY_AGENTS } from "./agentkeys.ts";
-import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, seal, suggestModels } from "./openrouter.ts";
+import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, open, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
 import { recordPrState } from "./pulls.ts";
 import { validWeek, weekOf, weeklyReport } from "./report.ts";
@@ -101,9 +101,31 @@ export interface AppDeps {
   mailer?: Mailer | null;
 }
 
+/** The GitHub App's secrets: in the settings table they are sealed with SESSION_SECRET, like every other secret. */
+const APP_SECRETS = ["privateKey", "webhookSecret", "clientSecret"] as const;
+type StoredApp = Partial<GithubApp> & { sealed?: boolean };
+
+export function saveGithubApp(config: Config, db: Db, app: Partial<GithubApp>): void {
+  const row: StoredApp = { ...app, sealed: true };
+  for (const k of APP_SECRETS) if (app[k]) row[k] = seal(config.sessionSecret, app[k]);
+  db.setSetting("github_app", JSON.stringify(row));
+}
+
+/** Rows from before sealing hold the private key in plain text: seal them once at startup. True when it did. */
+export function sealStoredGithubApp(config: Config, db: Db): boolean {
+  const stored = db.setting("github_app");
+  const row = stored ? (JSON.parse(stored) as StoredApp) : null;
+  if (!row || row.sealed || !APP_SECRETS.some((k) => row[k])) return false;
+  saveGithubApp(config, db, row);
+  return true;
+}
+
 export function githubApp(config: Config, db: Db): GithubApp | null {
   const stored = db.setting("github_app");
-  const merged = { ...(stored ? (JSON.parse(stored) as Partial<GithubApp>) : {}), ...config.github };
+  const { sealed, ...row } = stored ? (JSON.parse(stored) as StoredApp) : {};
+  // A secret the environment sets is never opened, so it still works when SESSION_SECRET changed.
+  if (sealed) for (const k of APP_SECRETS) if (row[k] && !config.github[k]) row[k] = open(config.sessionSecret, row[k]);
+  const merged = { ...row, ...config.github };
   return merged.appId && merged.privateKey && merged.webhookSecret && merged.clientId && merged.clientSecret && merged.slug ? (merged as GithubApp) : null;
 }
 
@@ -1069,7 +1091,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!saved || saved.expires < Date.now() || c.req.query("state") !== saved.state) return c.text("This link expired. Start again at /setup.", 400);
     db.setSetting("setup_state", "null");
     const r = await convertManifest(c.req.query("code") ?? "");
-    db.setSetting("github_app", JSON.stringify({ appId: String(r.id), slug: r.slug, privateKey: r.pem, webhookSecret: r.webhook_secret, clientId: r.client_id, clientSecret: r.client_secret }));
+    saveGithubApp(config, db, { appId: String(r.id), slug: r.slug, privateKey: r.pem, webhookSecret: r.webhook_secret, clientId: r.client_id, clientSecret: r.client_secret });
     return c.redirect(`https://github.com/apps/${r.slug}/installations/new`);
   });
 
