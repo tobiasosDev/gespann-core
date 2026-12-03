@@ -5,6 +5,12 @@ import { usePath } from "../live.ts";
 import { landing, Link, Lockup, Logo } from "../nav.tsx";
 import { cn } from "./ui.tsx";
 
+function logout(): void {
+  void api("/logout", {}).then(() => {
+    location.href = "/";
+  }).catch(reportError);
+}
+
 type Dot = "ok" | "info" | "bad" | "warn" | "muted";
 
 function projectDot(p: Pick<ProjectRow, "active" | "setup">): Dot {
@@ -173,10 +179,7 @@ export function Sidebar({ me, section, projects }: { me: Me; section: Section; p
               className="cursor-pointer rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
               title="Sign out"
               aria-label="Sign out"
-              onClick={async () => {
-                await api("/logout", {});
-                location.href = "/";
-              }}
+              onClick={logout}
             >
               <LogOut className="size-3.5" />
             </button>}
@@ -277,10 +280,7 @@ function Rail({ me, section, projects }: { me: Me; section: Section; projects: P
             className={cn(railClass(), "cursor-pointer")}
             title={`Sign out ${me.user.login}`}
             aria-label={`Sign out ${me.user.login}`}
-            onClick={async () => {
-              await api("/logout", {});
-              location.href = "/";
-            }}
+            onClick={logout}
           >
             <LogOut className="size-4" />
           </button>

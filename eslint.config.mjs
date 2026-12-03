@@ -1,3 +1,4 @@
+import tsEslint from "@typescript-eslint/eslint-plugin";
 import tsParser from "@typescript-eslint/parser";
 
 const EFFECTS = ["useEffect", "useLayoutEffect", "useInsertionEffect"];
@@ -29,6 +30,24 @@ export default [
     files: ["**/*.{ts,tsx,mjs}"],
     languageOptions: { parser: tsParser, parserOptions: { ecmaFeatures: { jsx: true } } },
     linterOptions: { reportUnusedDisableDirectives: "error" },
+  },
+  {
+    files: ["src/**/*.ts", "test/**/*.ts", "web/**/*.{ts,tsx}"],
+    languageOptions: { parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname } },
+    plugins: { "@typescript-eslint": tsEslint },
+    rules: {
+      "@typescript-eslint/no-floating-promises": "error",
+      "@typescript-eslint/no-misused-promises": "error",
+    },
+  },
+  {
+    files: ["test/**/*.ts"],
+    rules: {
+      // The Node test runner tracks the promises returned by registered tests.
+      "@typescript-eslint/no-floating-promises": ["error", {
+        allowForKnownSafeCalls: [{ from: "package", name: "test", package: "node:test" }],
+      }],
+    },
   },
   {
     files: ["web/**/*.{ts,tsx}"],
