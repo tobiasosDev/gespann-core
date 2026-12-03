@@ -138,15 +138,20 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     let change = Cut { name: "change.mp4".into(), start: 20.0, length: 12.5 };
     let flags = [Cut { name: "change-flag-on.mp4".into(), start: 40.0, length: 5.0 }, Cut { name: "change-flag-off.mp4".into(), start: 70.0, length: 5.0 }];
     let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, id: "phone".into() }];
+    std::fs::write(work.join("recording.before"), "1800000000").unwrap();
+    std::fs::write(work.join("recording.after"), "1800000060").unwrap();
     let script = videos_script(&o, &w, &intro, &outro, Some(&change), &flags, &sizes, true);
     // Stand in for the layout planner so this test exercises the worker's real FFmpeg invocation
     // and cards. The Linux viewport test exercises the planner with a recorded browser resize.
     let script = format!(r#"gespann() {{
   [ "$1" = mirror-video-tracks ] && [ "$5" = 20 ] && [ "$6" = 12.5 ] || return 1
+  [ "${{10}}" = --recording-duration ] && [ "${{11}}" = 60.000000 ] || return 1
+  echo "used the recording's video stream duration"
   printf '%s\n' '[phone-in]fps=5,split=2[a][b];[a]trim=end_frame=30,crop=120:200:10:20,setpts=PTS-STARTPTS[a0];[b]trim=start_frame=30,crop=160:240:128:10,scale=120:200,setsar=1,setpts=PTS-STARTPTS[b0];[a0][b0]concat=n=2:v=1:a=0,setpts=N/(5*TB)[phone-out]' > "$4-phone.filter"
 }}
 {script}"#);
     let said = String::from_utf8_lossy(&sh(&script).stdout).to_string();
+    assert!(said.contains("used the recording's video stream duration"), "{said}");
     for f in ["recording.mp4", "change.mp4", "change-flag-on.mp4", "change.size-phone.mp4"] {
         assert!(said.contains(&format!("branded {f}\n")), "{f}: {said}");
         assert_eq!(encodes(&format!("{o}/{f}")), "gespann-replay", "{f}: branded in its one encode");
@@ -239,16 +244,21 @@ fn videos_keep_ten_frames_a_second_and_clips_alone_skip_the_rest() {
         let n = frames(&format!("{o}/{f}")) - cards;
         assert!(n.abs_diff(secs * MAX_FPS) <= 2, "{f}: {n} frames of the recording for {secs} s");
     }
-    // Clips alone: no GIF, no whole recording, done once.
-    fresh();
+    // Both sandbox shells must keep the requested size and branding when the planner is absent.
     let script = videos_script(&o, &w, &intro, &outro, Some(&change), &[], &sizes, false);
-    let said = String::from_utf8_lossy(&no_layout(&script).stdout).to_string();
-    assert_eq!(said, "branded change.mp4\nbranded change.size-phone.mp4\nsize video change.size-phone.mp4 overview\n");
-    let mut names: Vec<String> = std::fs::read_dir(&o).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    names.sort();
-    assert_eq!(names, ["change.mp4", "change.size-phone.mp4"]);
-    assert!(!std::path::Path::new(&format!("{w}/recording.raw.mp4")).exists(), "nothing else is cut from the recording: it does not stay in work");
-    assert!(sh(&script).stdout.is_empty(), "made once");
+    for shell in ["bash", "dash"] {
+        fresh();
+        let run = || std::process::Command::new(shell).args(["-c", &format!("gespann() {{ return 1; }}\n{script}")]).output().unwrap();
+        let said = String::from_utf8_lossy(&run().stdout).to_string();
+        assert_eq!(said, "branded change.mp4\nbranded change.size-phone.mp4\nsize video change.size-phone.mp4 overview\n", "{shell}");
+        let size = sh(&format!("ffprobe -v error -show_entries stream=width,height -of csv=p=0 {o}/change.size-phone.mp4"));
+        assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), "120,200", "{shell}");
+        let mut names: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["change.mp4", "change.size-phone.mp4"]);
+        assert!(!std::path::Path::new(&format!("{w}/recording.raw.mp4")).exists(), "nothing else is cut from the recording: it does not stay in work");
+        assert!(run().stdout.is_empty(), "made once");
+    }
 
     // A file that cannot be moved into place: the one decode does not count, each is made on its own.
     fresh();

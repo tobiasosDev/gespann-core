@@ -289,7 +289,7 @@ export async function main(argv: string[]): Promise<void> {
       if (!id || !viewportsOf(id).some((v) => v.id === id) || !w || !h || !/^\d{2,4}$/.test(w) || !/^\d{2,4}$/.test(h)) throw new Error("Invalid mirror recording size");
       return { id, w: Number(w), h: Number(h) };
     });
-    return (await import("./verify/mirror-video.ts")).trackMirrorVideo(timeline, clock, prefix, Number(from), Number(length), Number(width), Number(height), tiles);
+    return (await import("./verify/mirror-video.ts")).trackMirrorVideo(timeline, clock, prefix, Number(from), Number(length), Number(width), Number(height), tiles, Number(args.flags["recording-duration"]));
   }
   if (cmd === "proxy") return cmdProxy(args, false);
   if (cmd === "verify" && args._[1] === "proxy") return cmdProxy(args, true);

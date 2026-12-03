@@ -162,3 +162,24 @@ async fn a_busy_or_deploying_service_is_waited_for() {
     seen.lock().unwrap().gateway = 1;
     assert!(r.exists("sbx-1").await.unwrap(), "a read tries again after a 502");
 }
+
+#[tokio::test]
+async fn the_legacy_recorder_can_be_bracketed_with_the_sandbox_clock() {
+    let (base, seen) = service(0).await;
+    let remote = Remote::connect(&base, TOKEN).await.unwrap();
+    let id = "sbx-1";
+    remote.mark_recording_time(id, "/home/user/work/recording.before").await;
+    remote.start_recording(id, "/home/user/out/recording.mp4").await.unwrap();
+    remote.stop_recording(id).await.unwrap();
+    remote.mark_recording_time(id, "/home/user/work/recording.after").await;
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.lines, ["GET /info", "POST /sandboxes/sbx-1/exec", "POST /sandboxes/sbx-1/recording",
+        "DELETE /sandboxes/sbx-1/recording", "POST /sandboxes/sbx-1/exec"]);
+    for (request, file) in [(1, "recording.before"), (4, "recording.after")] {
+        assert_eq!(seen.bodies[request], json!({
+            "command": format!("date +%s.%N > '/home/user/work/{file}'"),
+            "timeoutSeconds": 10,
+        }));
+    }
+}

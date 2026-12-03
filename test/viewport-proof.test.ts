@@ -9,6 +9,8 @@ import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { MIRROR_TIMELINE, mirrorCanvas, startMirror } from "../src/verify/mirror.ts";
+import { trackMirrorVideo } from "../src/verify/mirror-video.ts";
+
 import { MIRROR_CROPS, MIRROR_LAYOUT, sizeFile, type Crops } from "../src/verify/sizes.ts";
 import { viewportsOf } from "../src/verify/viewports.ts";
 
@@ -150,4 +152,60 @@ test("viewport proofs keep all four frames on a 2169×2160 Xvfb display", { time
       }
     });
   }
+});
+
+test("recordings without a frame clock keep distinct panes across a layout move", (t) => {
+  if (spawnSync("ffmpeg", ["-version"]).status !== 0) {
+    if (process.env.GESPANN_REQUIRE_VIEWPORT_PROOF === "1") assert.fail("ffmpeg is required");
+    return t.skip("requires ffmpeg");
+  }
+  const work = mkdtempSync(join(tmpdir(), "gespann-hosted-video-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const epoch = 1_800_000_000;
+  const timeline = join(work, MIRROR_TIMELINE);
+  const event = (t: number, x: number) => JSON.stringify({
+    at: epoch * 1000 + t * 1000,
+    display: { screen: { w: 320, h: 240 }, frames: [{ id: "phone-s", x, y: 0, w: 80, h: 120 }] },
+  });
+  writeFileSync(timeline, [event(0, 0), event(1, 160)].join("\n"));
+  writeFileSync(join(work, "recording.before"), String(epoch - 0.15));
+  writeFileSync(join(work, "recording.after"), String(epoch + 2.15));
+  const prefix = join(work, "tracks");
+  const raw = join(work, "recording.mp4");
+  const run = (args: string[]) => execFileSync("ffmpeg", ["-nostdin", "-v", "error", ...args], { timeout: 10_000 });
+  run(["-f", "lavfi", "-i",
+    "color=black:s=320x240:r=30:d=2,drawbox=x=0:y=0:w=80:h=120:color=red:t=fill:enable='lt(t,1)',drawbox=x=160:y=0:w=80:h=120:color=lime:t=fill:enable='gte(t,1)'",
+    "-c:v", "libx264", "-threads", "2", raw]);
+  trackMirrorVideo(timeline, raw + ".start", prefix, 0, 2, 320, 240, [{ id: "phone-s", w: 80, h: 120 }], 2);
+  const graph = readFileSync(prefix + "-phone-s.filter", "utf8");
+  const pixels = run(["-i", raw, "-filter_complex", `[0:v]null[phone-s-in];${graph};[phone-s-out]format=rgb24,crop=1:1:40:8[pixel]`,
+    "-map", "[pixel]", "-fps_mode", "vfr", "-f", "rawvideo", "-"]);
+  assert.ok(pixels[6]! > 220, `the first stable crop fills the output with the left pane: ${[...pixels]} ${graph}`);
+  assert.deepEqual([...pixels.subarray(30, 33)], [0, 0, 0], "the overview is letterboxed across the uncertain transition");
+  assert.ok(pixels.at(-2)! > 220, "the crop moves to the green pane");
+  assert.equal(readFileSync(prefix + "-phone-s.overview", "utf8"), "");
+});
+
+test("the planner preserves a brief change at the original 10 fps cap", (t) => {
+  if (spawnSync("ffmpeg", ["-version"]).status !== 0) {
+    if (process.env.GESPANN_REQUIRE_VIEWPORT_PROOF === "1") assert.fail("ffmpeg is required");
+    return t.skip("requires ffmpeg");
+  }
+  const work = mkdtempSync(join(tmpdir(), "gespann-video-flash-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const clock = join(work, "recording.mp4.start");
+  const timeline = join(work, MIRROR_TIMELINE);
+  const prefix = join(work, "tracks");
+  writeFileSync(clock, "1800000000");
+  writeFileSync(timeline, JSON.stringify({
+    at: 1800000000000,
+    display: { screen: { w: 320, h: 240 }, frames: [{ id: "phone-s", x: 0, y: 0, w: 80, h: 120 }] },
+  }));
+  trackMirrorVideo(timeline, clock, prefix, 0, 0.4, 320, 240, [{ id: "phone-s", w: 80, h: 120 }]);
+  const graph = readFileSync(prefix + "-phone-s.filter", "utf8");
+  const pixels = execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+    "color=black:s=320x240:r=30:d=0.4,drawbox=c=white:t=fill:enable='between(t,0.095,0.18)'",
+    "-filter_complex", `[0:v]null[phone-s-in];${graph};[phone-s-out]format=rgb24,crop=1:1:40:60[pixel]`,
+    "-map", "[pixel]", "-fps_mode", "vfr", "-f", "rawvideo", "-"], { timeout: 10_000 });
+  assert.deepEqual([...pixels.filter((_, i) => i % 3 === 0)].map((red) => red > 220), [false, true, false, false]);
 });

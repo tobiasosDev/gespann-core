@@ -1093,6 +1093,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         .await?;
     let rec = format!("{dir}/out/recording.mp4");
     let rec = &rec;
+    let multi_size = viewports.len() > 1;
     // Every run should come with a video of the tester's screen; when there is none, the log says why.
     // Started once: a second recording would end the first.
     let recording: bool = cx
@@ -1101,6 +1102,9 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             // The base test proves with screenshots; its video would only take the place of the PR's.
             if claims.is_some() {
                 return Ok(false);
+            }
+            if viewports.len() > 1 {
+                sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.before")).await;
             }
             let at = now();
             match sb.start_recording(&b.id, rec).await {
@@ -1142,6 +1146,8 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             .step(&k("record.stop"), || async move {
                 if let Err(e) = sb.stop_recording(&b.id).await {
                     cx.log(&format!("could not stop the recording: {e:#}"));
+                } else if multi_size {
+                    sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.after")).await;
                 }
                 Ok(())
             })

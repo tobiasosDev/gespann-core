@@ -155,12 +155,12 @@ pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Op
         // Read once first: ffmpeg loops a card that does not decode for ever.
         format!(r#"brand=0; if test -s {i} && test -s {o}; then brand=1; for c in {i} {o}; do ffmpeg -nostdin -v error -i "$c" -f null - >/dev/null 2>&1 || {{ echo "not branded: ffmpeg cannot read $c"; brand=0; break; }}; done; fi"#),
         r#"within() { [ -n "$d" ] && awk -v s="$1" -v d="$d" 'BEGIN { exit !(s < d) }'; }"#.to_string(),
-        // enc <file> <from> <seconds or -> <w> <h> <@viewport, ~ for overview, or -> <crf>: one encode of part of the
+        // enc <file> <from> <seconds or -> <w> <h> <@viewport, overview, or -> <crf>: one encode of part of the
         // recording, with the cards when they work. `.part`, not `.mp4`: a half file is never collected.
         r#"enc() {"#.to_string(),
-        r#"  f="$1"; ss="$2"; len=; [ "$3" = - ] || len="-t $3"; w="$4"; h="$5"; crf="$7""#.to_string(),
+        r#"  f="$1"; ss="$2"; len=; [ "$3" = - ] || len="-t $3"; w="$4"; h="$5"; crf="$7"; pre="#.to_string(),
         r#"  rm -f "$f" "$f.part""#.to_string(),
-        format!(r#"  case "$6" in -) pre="[0:v]{CAP},";; @*) id="${{6#@}}"; pre="$(cat "$tracks-$id.filter" 2>/dev/null)" && [ -n "$pre" ] || return 1; pre="[0:v]null[$id-in];$pre;[$id-out]";; ~) pre="[0:v]{CAP},scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,";; esac"#),
+        format!(r#"  case "$6" in -) pre="[0:v]{CAP},";; @*) id="${{6#@}}"; pre="$(cat "$tracks-$id.filter" 2>/dev/null)" && [ -n "$pre" ] || return 1; pre="[0:v]null[$id-in];$pre;[$id-out]";; overview) pre="[0:v]{CAP},scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,";; *) return 1;; esac"#),
         r#"  if [ "$brand" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then"#.to_string(),
         r#"    iw=$((w * 6 / 10)); ih=$((h * 3 / 10)); ow=$((w * 9 / 10)); oh=$((h * 6 / 10))"#.to_string(),
         // Variable frame rate: the recording has its own frames a second (at most `MAX_FPS` kept), the cards
@@ -188,14 +188,18 @@ pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Op
     let tracked: Vec<_> = sizes.iter().map(|z| q(&format!("{}:{}:{}", z.id, z.w, z.h))).collect();
     if !tracked.is_empty() {
         lines.push(format!("tracks={}", q(&format!("{work}/mirror-video"))));
-        lines.push(format!(r#"track() {{
+        lines.push(format!(r#"duration=
+if [ ! -s recording.mp4.start ] && [ -s {before} ] && [ -s {after} ]; then
+  duration="$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of csv=p=0 "$raw" 2>/dev/null)" || duration=
+fi
+track() {{
   rm -f "$tracks"-*.filter "$tracks"-*.overview
   seconds="$(awk -v d="$d" -v s="$1" -v len="$2" 'BEGIN {{ remaining=d-s; print (len == "-" || remaining < len) ? remaining : len }}')"
-  gespann mirror-video-tracks {} recording.mp4.start "$tracks" "$1" "$seconds" "$W" "$H" {} || rm -f "$tracks"-*.filter "$tracks"-*.overview
-}}"#, q(&format!("{work}/mirror-timeline.jsonl")), tracked.join(" ")));
+  gespann mirror-video-tracks {} recording.mp4.start "$tracks" "$1" "$seconds" "$W" "$H" {} --recording-duration "${{duration:-0}}" || rm -f "$tracks"-*.filter "$tracks"-*.overview
+}}"#, q(&format!("{work}/mirror-timeline.jsonl")), tracked.join(" "), before = q(&format!("{work}/recording.before")), after = q(&format!("{work}/recording.after"))));
         lines.push(r#"size_video() {
   if [ -s "$tracks-${6#@}.filter" ] && enc "$@" 24; then return 0; fi
-  if enc "$1" "$2" "$3" "$4" "$5" '~' 24; then
+  if enc "$1" "$2" "$3" "$4" "$5" overview 24; then
     : > "$tracks-${6#@}.overview"
   fi
 }"#.to_string());
