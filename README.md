@@ -82,6 +82,8 @@ Try the [static-site recipe](docs/examples/static-site.md) with Lite or a GitHub
 
 Up to `v0.2.0` gespann was a rule loop (observe sessions, propose and approve versioned rules, measure them in a trial). That code is archived at the tag [`v0.2.0`](https://github.com/tobiasosDev/gespann-core/tree/v0.2.0). `gespann init` removes the hooks it installed.
 
+Codex and Grok steps use an access-only copy of a connected login. The orchestrator handles renewal before a step starts. See [tester credentials](docs/access.md).
+
 ## Develop
 
 ```bash

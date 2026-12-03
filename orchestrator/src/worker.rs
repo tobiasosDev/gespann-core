@@ -542,7 +542,6 @@ mod tests {
                 ui: crate::ui::Ui::new("http://127.0.0.1:9", "fixture"),
                 cfg: Default::default(),
                 locks: Default::default(),
-                refresh_backoff: Default::default(),
             });
             let mut running = Running { tasks: JoinSet::new(), jobs: HashMap::new(), provider: HashMap::new() };
             tick(&ctx, "fixture", &mut running, true).unwrap();
