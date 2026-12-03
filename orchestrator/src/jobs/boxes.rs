@@ -190,12 +190,18 @@ chmod +x "$bin"
 
 async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     let home = cx.sb().home(&b.id);
-    let install = if cx.ctx.cfg.gespann_ref.is_empty() {
+    let lite = cx.ctx.cfg.lite_bundled_runner && cx.ctx.cfg.gespann_ref.is_empty();
+    let bundled = "/usr/local/bin/gespann-lite-runner";
+    let step_complete = cx.jr.step_done(key)?;
+    let already_in_image = lite && !step_complete && cx.sb().exec(&b.id, &format!("test -x {bundled}"), 30).await?.exit_code == Some(0);
+    let install = if step_complete || already_in_image {
+        ":".to_owned()
+    } else if cx.ctx.cfg.gespann_ref.is_empty() {
         bundled_install(cx, b).await?
     } else {
         install_script(&cx.ctx.cfg.gespann_ref, &b.core, "https://github.com/tobiasosDev/gespann-core.git", "\"$(npm prefix -g)/bin/gespann\"")
     };
-    let mut script = vec![runner_install(cx.ctx.cfg.lite_bundled_runner && cx.ctx.cfg.gespann_ref.is_empty(), "/usr/local/bin/gespann-lite-runner", &b.gespann, &install)];
+    let mut script = vec![runner_install(already_in_image, bundled, &b.gespann, &install)];
     // env.sh is the provider's to fill; emptied first, so a job never sources what an older script left.
     script.push(format!(": > {}/env.sh", b.gespann));
     if let Some(extra) = cx.sb().job_script(&home) {
