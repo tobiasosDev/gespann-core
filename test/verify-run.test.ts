@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { contextOf, expand, finish, prepare, readEnvFile, runCaptured, switchFlag, type RunContext } from "../src/verify/run.ts";
 import { judge, mergeSettled } from "../src/verify/verdict.ts";
+import { judgeProof } from "../src/server/judge-proof.ts";
 import { DEFAULT_CHECKS, setupPrompt, suggestPrompt, testerPrompt } from "../src/verify/prompt.ts";
 import { setupCopyHttp } from "./fixtures/copy-http.ts";
 
@@ -95,20 +96,60 @@ test("finish checks cited files when the proof manifest cannot be written", asyn
   mkdirSync(join(c.out, ".gespann-proof.json"), { recursive: true });
   writeFileSync(join(c.out, ".gespann-proof.json", "occupied"), "");
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass" }], proof: ["home.png"] }));
+  // Missing or broken in the sandbox when the verdict is judged: the PASS was not shown, so it is BLOCKED, never PASS or FAIL.
   for (const image of [null, Buffer.from("invalid"), PNG]) {
     if (image) writeFileSync(join(c.out, "home.png"), image);
     const result = await finish(c, r, 0);
-    assert.equal(result.outcome, "PASS");
-    assert.deepEqual(result.judged.proofWarnings, image === PNG ? undefined : ["proof files missing: home.png"]);
+    assert.equal(result.outcome, image === PNG ? "PASS" : "BLOCKED");
+    assert.equal(result.judged.outcome, result.outcome);
+    assert.deepEqual(result.judged.problems, image === PNG ? [] : ["proof files missing: home.png"]);
+    assert.equal(result.judged.proofWarnings, undefined);
     assert.equal(result.judged.proofManifest, undefined);
   }
   mkdirSync(join(c.out, "shots"));
   writeFileSync(join(c.out, "shots", "home.png"), PNG);
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass" }], proof: ["shots/home.png"] }));
   const result = await finish(c, r, 0);
-  assert.equal(result.outcome, "PASS");
-  assert.deepEqual(result.judged.proofWarnings, ["proof files missing: shots/home.png"]);
+  assert.equal(result.outcome, "BLOCKED");
+  assert.deepEqual(result.judged.problems, ["proof files missing: shots/home.png"]);
   assert.equal(result.judged.proofManifest, undefined);
+  // A FAIL keeps its outcome and names the gap.
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "FAIL", summary: "broken", checks: [{ expect: "e", observed: "o", result: "fail" }], proof: ["gone.png"] }));
+  const failed = await finish(c, r, 0);
+  assert.equal(failed.outcome, "FAIL");
+  assert.deepEqual(failed.judged.proofWarnings, ["proof files missing: gone.png"]);
+});
+
+test("finish blocks a PASS whose cited proof the manifest finds missing or broken in the sandbox", async (t) => {
+  const c = ctx();
+  t.after(() => rmSync(c.root, { recursive: true, force: true }));
+  const r = parseRecipe(RECIPE);
+  mkdirSync(c.out, { recursive: true });
+  const pass = (proof: string[]) => writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass", proof }], proof }));
+  pass(["ghost.png"]);
+  const ghost = await finish(c, r, 0);
+  assert.equal(ghost.outcome, "BLOCKED");
+  assert.deepEqual(ghost.judged.problems, ['Missing proof "ghost.png": file is missing.']);
+  writeFileSync(join(c.out, "home.png"), "invalid");
+  pass(["home.png"]);
+  const broken = await finish(c, r, 0);
+  assert.equal(broken.outcome, "BLOCKED");
+  assert.match(broken.judged.problems.join(" "), /Missing proof "home\.png": image (signature is missing or invalid|could not be decoded)/);
+  pass([]);
+  const none = await finish(c, r, 0);
+  assert.equal(none.outcome, "BLOCKED");
+  assert.deepEqual(none.judged.problems, ["PASS without a screenshot in proof"]);
+  writeFileSync(join(c.out, "home.png"), PNG);
+  pass(["home.png"]);
+  const shown = await finish(c, r, 0);
+  assert.equal(shown.outcome, "PASS");
+  assert.deepEqual(shown.judged.problems, []);
+  // Valid in the sandbox, lost in transfer: the server keeps the PASS and warns.
+  const entries = (shown.judged.proofManifest?.entries ?? []).map((e) => ({ ...e, reason: e.path === "home.png" ? "transfer failed" : undefined, published: e.path === "home.png" ? undefined : e.path }));
+  const answer = judgeProof(shown.judged, { version: 1, entries });
+  assert.equal(answer.outcome, "PASS");
+  assert.deepEqual(answer.problems, []);
+  assert.deepEqual(answer.proofWarnings, ['Missing proof "home.png": transfer failed.']);
 });
 
 test("without the worker's manifest announcement, finish judges proof for the previous top-level collector", async (t) => {
@@ -203,11 +244,10 @@ test("judge enforces the verdict rules", () => {
   const ok = (v: unknown, exists = true) => judge(JSON.stringify(v), () => exists);
   const pass = { verdict: "PASS", summary: "s", checks: [{ expect: "e", observed: "o", result: "pass" }], proof: ["a.png"] };
   assert.equal(ok(pass).outcome, "PASS");
-  assert.deepEqual(ok(pass, false).proofWarnings, ["proof files missing: a.png"]);
-  assert.equal(ok(pass, false).outcome, "PASS");
-  assert.deepEqual(ok({ ...pass, proof: [] }).proofWarnings, ["PASS without a screenshot in proof"]);
-  assert.equal(ok({ ...pass, proof: [] }).outcome, "PASS");
-  assert.deepEqual(ok({ ...pass, proof: ["../x.png"] }).proofWarnings, ["proof files missing: ../x.png"]);
+  // Proof the verdict claims but does not have when it is judged: BLOCKED with the reason, never PASS.
+  assert.deepEqual([ok(pass, false).outcome, ok(pass, false).problems], ["BLOCKED", ["proof files missing: a.png"]]);
+  assert.deepEqual([ok({ ...pass, proof: [] }).outcome, ok({ ...pass, proof: [] }).problems], ["BLOCKED", ["PASS without a screenshot in proof"]]);
+  assert.deepEqual([ok({ ...pass, proof: ["../x.png"] }).outcome, ok({ ...pass, proof: ["../x.png"] }).problems], ["BLOCKED", ["proof files missing: ../x.png"]]);
   assert.equal(ok({ verdict: "BLOCKED", summary: "The reader is missing.", checks: [{ expect: "Pay by card", result: "blocked", observed: "no card" }], proof: [] }).outcome, "BLOCKED");
   assert.equal(ok({ verdict: "BLOCKED", checks: [{ result: "blocked", observed: "" }] }).outcome, "FAIL");
   assert.equal(ok({ verdict: "BLOCKED", checks: [{ result: "blocked", observed: "x" }, { result: "fail" }] }).outcome, "FAIL");
@@ -215,7 +255,7 @@ test("judge enforces the verdict rules", () => {
   assert.equal(ok({ verdict: "SKIP", summary: "docs only" }).outcome, "SKIP");
   assert.equal(judge("nope", () => true).outcome, "FAIL");
   assert.equal(judge("null", () => true).outcome, "FAIL");
-  assert.equal(ok({ ...pass, proof: ["verdict.json"] }).outcome, "PASS");
+  assert.equal(ok({ ...pass, proof: ["verdict.json"] }).outcome, "BLOCKED", "PASS needs a screenshot");
 });
 
 test("SKIP cannot hide a failed or blocked check and still accepts a reason to skip", () => {

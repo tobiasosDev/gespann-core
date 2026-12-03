@@ -1070,11 +1070,9 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, m
     // unchecked, and a newer server checks the files that worker copied against it.
     judged.proofManifest = await writeProofManifest(ctx.out, judged.verdict);
     if (judged.proofManifest.signatureOnly) log(ctx, "Image decoder unavailable; checked image signatures and sizes instead.");
-    const missing = judged.proofManifest.entries.flatMap((e) => e.role === "proof" && e.reason ? [`Missing proof "${e.path}": ${e.reason}.`] : []);
-    if (missing.length) judged.proofWarnings = [...(judged.proofWarnings ?? []), ...missing];
+    outcome = unshownProof(judged, outcome, judged.proofManifest.entries.flatMap((e) => e.role === "proof" && e.reason ? [`Missing proof "${e.path}": ${e.reason}.`] : []));
   } catch (err) {
-    const missing = judged.verdict ? missingProofWarnings(judged.verdict, path => !path.includes("/") && legacyProofOk(ctx.out, path)) : [];
-    if (missing.length) judged.proofWarnings = [...(judged.proofWarnings ?? []), ...missing];
+    outcome = unshownProof(judged, outcome, judged.verdict ? missingProofWarnings(judged.verdict, path => !path.includes("/") && legacyProofOk(ctx.out, path)) : []);
     log(ctx, `Could not write the proof manifest. Using legacy collection: ${String(err)}`);
   }
   const result: Finished = { judged, alongside, outcome, teardownErrors };
@@ -1149,6 +1147,21 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   const ok = !res.error && res.status === 0;
   log(ctx, `${ok ? "✓" : "✗"} flag ${key} ${state}${ok ? "" : ` (exit ${res.status ?? res.signal ?? res.error?.message})`}`);
   return { ok, output };
+}
+
+/**
+ * Cited proof that is missing, unreadable or broken in the sandbox when the verdict is judged: a PASS resting on
+ * it was not shown, so it is BLOCKED with the reasons (`problems`). Any other outcome keeps its result and names
+ * the gap. Proof lost later, in collection or transfer, only warns (`judgeProof`, `Manifest::legacy_judged`).
+ */
+function unshownProof(judged: Judged, outcome: Judged["outcome"], missing: string[]): Judged["outcome"] {
+  if (!missing.length) return outcome;
+  if (outcome === "PASS") {
+    judged.problems.push(...missing);
+    return (judged.outcome = "BLOCKED");
+  }
+  judged.proofWarnings = [...(judged.proofWarnings ?? []), ...missing];
+  return outcome;
 }
 
 /** The feature flags found in the PR's diff (`flag-changes.json` in the work dir, written with the tester's prompt). */

@@ -68,6 +68,8 @@ const cases = [
   { name: "manifest FAIL", outcomes: ["FAIL"], manifest: "present", conclusion: "neutral" },
   { name: "previous server with complete proof", outcomes: ["PASS"], manifest: "present", oldServer: true, conclusion: "success" },
   { name: "previous server with missing proof", outcomes: ["PASS"], manifest: "missing", oldServer: true, conclusion: "success" },
+  // A newer worker reporting to a server of the proof stack: the server's BLOCKED counts, never a green check under its reasons.
+  { name: "proof-stack server with proof lost in transfer", outcomes: ["PASS"], manifest: "missing", proofStackServer: true, conclusion: "neutral" },
   { name: "FAIL with the gate off", outcomes: ["FAIL"], conclusion: "neutral" },
   { name: "tester crash without a verdict", outcomes: ["crash"], conclusion: "neutral" },
   {
@@ -271,11 +273,14 @@ test("signed GitHub webhook through the real server and worker", { concurrency: 
       const run = w.run();
       const judged = JSON.parse(run.verdict);
       const missing = scenario.manifest === "missing";
-      assert.equal(run.outcome, scenario.outcomes[0]);
+      assert.equal(run.outcome, scenario.proofStackServer ? "BLOCKED" : scenario.outcomes[0]);
       assert.deepEqual(checkHistory(w, run.head), history(run.head, scenario.conclusion));
       assert.equal(w.gh.comments.length, 1);
       assert.deepEqual(judged.verdict.proof, missing ? ["file-0.png"] : ["file-0.png", "file-1.png"]);
-      if (missing) {
+      if (scenario.proofStackServer) {
+        assert.match(w.gh.comments[0], /Proof incomplete[\s\S]*file-0\.png/);
+        assert.doesNotMatch(w.gh.comments[0], /Why it counts as failed/);
+      } else if (missing) {
         assert.match(w.gh.comments[0], /Could not show all proof[\s\S]*file-0\.png/);
         assert.deepEqual(judged.problems, []);
         assert.equal(judged.proofWarnings.length, 1);

@@ -775,7 +775,10 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     let written = if missed || checks.iter().any(|c| c["result"] == "fail") { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
     // A failure marked as already on the base branch is not the PR's (`judge` in verdict.ts); the base test checks the mark later.
     let failed = checks.iter().any(|c| c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()));
-    let mut problems: Vec<Value> = list(second, "problems");
+    // A second test whose finish made a PASS BLOCKED for proof it did not have names that proof in `problems`
+    // (`unshownProof` in run.ts): no rejected report, but evidence the merged result still lacks.
+    let unshown_second = second["outcome"] == "BLOCKED";
+    let (mut problems, mut unshown): (Vec<Value>, Vec<Value>) = if unshown_second { (vec![], list(second, "problems")) } else { (list(second, "problems"), vec![]) };
     let mut outcome = if missed || failed { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
     let mut warnings: Vec<Value> = list(second, "proofWarnings");
     if outcome == "PASS" {
@@ -783,12 +786,18 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
         if checks.is_empty() && !problems.iter().any(|p| p == "PASS without checks") {
             problems.push(Value::String("PASS without checks".into()));
         }
-        if !proof.iter().any(image) && !warnings.iter().any(|p| p == "PASS without a screenshot in proof") {
-            warnings.push(Value::String("PASS without a screenshot in proof".into()));
+        // Judged in the sandbox: a PASS without any screenshot was not shown (`judge` in verdict.ts).
+        if !proof.iter().any(image) && !unshown.iter().any(|p| p == "PASS without a screenshot in proof") {
+            unshown.push(Value::String("PASS without a screenshot in proof".into()));
         }
     }
     if !problems.is_empty() {
         outcome = "FAIL";
+    } else if outcome == "PASS" && !unshown.is_empty() {
+        outcome = "BLOCKED";
+        problems = unshown;
+    } else {
+        warnings.extend(unshown.into_iter().filter(|u| !list(second, "proofWarnings").contains(u)));
     }
     let s2 = sv["summary"].as_str().unwrap_or("").trim();
     let summary = if s2.contains(AFTER_FIX) {
@@ -1260,7 +1269,7 @@ mod tests {
     }
 
     #[test]
-    fn merged_retest_keeps_pass_when_no_screenshot_was_captured() {
+    fn merged_retest_without_any_screenshot_is_blocked_never_passed() {
         let settled = json!({"summary": "First attempt", "checks": [
             {"expect": "A", "observed": "worked", "result": "pass"},
             {"expect": "B", "observed": "missing seed", "result": "blocked"}
@@ -1269,9 +1278,19 @@ mod tests {
             {"expect": "B", "observed": "worked", "result": "pass"}
         ], "proof": []}));
         let merged = merge_settled(&settled, &retest);
-        assert_eq!(merged["outcome"], "PASS");
-        assert_eq!(merged["problems"], json!([]));
-        assert_eq!(merged["proofWarnings"], json!(["PASS without a screenshot in proof"]));
+        assert_eq!(merged["outcome"], "BLOCKED");
+        assert_eq!(merged["problems"], json!(["PASS without a screenshot in proof"]));
+        // With a screenshot it passes.
+        let mut shown = retest.clone();
+        shown["verdict"]["proof"] = json!(["b.png"]);
+        let merged = merge_settled(&settled, &shown);
+        assert_eq!((merged["outcome"].as_str(), merged["problems"].clone()), (Some("PASS"), json!([])));
+        // A second test whose finish blocked a PASS for a cited file it lacked stays BLOCKED, not FAIL.
+        let mut lacking = shown.clone();
+        lacking["outcome"] = json!("BLOCKED");
+        lacking["problems"] = json!(["Missing proof \"b.png\": file is missing."]);
+        let merged = merge_settled(&settled, &lacking);
+        assert_eq!((merged["outcome"].as_str(), merged["problems"].clone()), (Some("BLOCKED"), json!(["Missing proof \"b.png\": file is missing."])));
     }
 
     fn judged_of(verdict: Value) -> Value {

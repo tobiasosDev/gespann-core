@@ -103,13 +103,23 @@ export async function world(t, scenario) {
   }
   async function worker() {
     let ui = origin;
-    if (scenario.oldServer) {
+    if (scenario.oldServer || scenario.proofStackServer) {
       ui = await listen(t, async (method, url, body, headers) => {
-        if (url.pathname.endsWith("/judge-proof")) return { status: 404, body: "Not found" };
+        if (scenario.oldServer && url.pathname.endsWith("/judge-proof")) return { status: 404, body: "Not found" };
         const response = await fetch(origin + url.pathname + url.search, { method,
           headers: { authorization: headers.authorization, "content-type": "application/json" },
           ...(body && { body: JSON.stringify(body) }),
         });
+        // A server of the proof stack (#143/#161) answers BLOCKED with the missing proof as problems.
+        if (scenario.proofStackServer && url.pathname.endsWith("/judge-proof") && response.ok) {
+          const reply = await response.json();
+          if (reply.proofWarnings?.length && reply.outcome === "PASS") {
+            reply.outcome = reply.verdict.verdict = "BLOCKED";
+            reply.problems = [...reply.problems, ...reply.proofWarnings];
+            delete reply.proofWarnings;
+          }
+          return { status: 200, body: Buffer.from(JSON.stringify(reply)) };
+        }
         return { status: response.status, body: Buffer.from(await response.arrayBuffer()) };
       });
     }

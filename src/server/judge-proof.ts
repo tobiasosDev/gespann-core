@@ -32,7 +32,11 @@ export function judgeProof(input: Judged, manifest: ProofManifest): Judged {
     });
   }
   if (attachments.size) judged.attachments = [...attachments].map(([path, file]) => ({ path, file }));
-  if (missing.size) judged.proofWarnings = [...new Set([...(judged.proofWarnings ?? []), ...missing])];
+  // Lost after the sandbox judged the verdict: the verdict stands, the gap is shown. Proof already missing then
+  // made a PASS BLOCKED in `finish` and is named in `problems`; it is not repeated.
+  const named = (w: string) => judged.problems.some((p) => p.startsWith(w.slice(0, w.indexOf(":") + 1)));
+  const warnings = [...missing].filter((w) => !named(w));
+  if (warnings.length) judged.proofWarnings = [...new Set([...(judged.proofWarnings ?? []), ...warnings])];
   return judged;
 }
 

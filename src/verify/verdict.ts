@@ -132,7 +132,12 @@ export interface DataState {
 
 export interface Judged {
   proofManifest?: ProofManifest;
-  /** Visual evidence that could not be shown, separate from validation errors. */
+  /**
+   * Proof that existed in the sandbox when the verdict was judged but was lost later (collection, transfer
+   * limits, publication). The verdict stands; the run page, comment and MCP say what could not be shown.
+   * Proof already missing when the verdict is judged is no warning: a PASS citing it is BLOCKED, with the
+   * reasons in `problems`.
+   */
   proofWarnings?: string[];
   cuts?: { from: string; id: string; file: string }[];
   attachments?: { path: string; file: string }[];
@@ -335,6 +340,8 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
   const problems: string[] = [];
   const notes: string[] = [];
   const proofWarnings: string[] = [];
+  // Evidence the verdict claims but does not have now, in the sandbox: a PASS resting on it was not shown.
+  const unshown: string[] = [];
   validateEntries(v, problems);
   validateSkip(v, problems);
   if (!KINDS.has(string(v.verdict))) problems.push("verdict must be PASS, FAIL, BLOCKED or SKIP");
@@ -388,7 +395,7 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
         const own = checks.filter((c) => c.flag === f.flag && c.state === st && c.result !== "not_applicable");
         if (!own.length) problems.push(`flag ${f.flag} tested without a check with it ${st}`);
         // The run page and PR comment put the two states side by side: a state the copy reached needs a picture.
-        else if (own.some((c) => c.result !== "blocked") && !own.some((c) => c.proof?.some((x) => IMAGE.test(x)))) proofWarnings.push(`flag ${f.flag} tested ${st} without a screenshot`);
+        else if (own.some((c) => c.result !== "blocked") && !own.some((c) => c.proof?.some((x) => IMAGE.test(x)))) unshown.push(`flag ${f.flag} tested ${st} without a screenshot`);
       }
     } else if (!f.why) problems.push(`flag ${f.flag} not tested without saying why`);
   }
@@ -419,7 +426,7 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
   for (const r of refs) {
     if (!references.includes(r.image)) problems.push(`reference ${JSON.stringify(r.image)}, which is no image the tester was given`);
     // The run page and PR comment show the target next to the copy: a comparison needs the picture it was made with.
-    if (r.target && (r.result === "met" || r.result === "missed") && !r.proof?.some((x) => IMAGE.test(x))) proofWarnings.push(`image ${r.image} compared without a screenshot of the copy`);
+    if (r.target && (r.result === "met" || r.result === "missed") && !r.proof?.some((x) => IMAGE.test(x))) unshown.push(`image ${r.image} compared without a screenshot of the copy`);
   }
   const targets = refs.filter((r) => r.target);
   const proof = proofFiles(entries.proof);
@@ -435,7 +442,7 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
     if (checks.some((c) => c.result !== "pass" && c.result !== "not_applicable" && !preExisting(c))) problems.push("PASS with a check that did not pass");
     if (goals.some((g) => g.result !== "met")) problems.push("PASS with an issue goal that was not met");
     if (targets.some((r) => r.result !== "met")) problems.push("PASS with a target image the copy does not match");
-    if (!proof.some((f) => IMAGE.test(f))) proofWarnings.push("PASS without a screenshot in proof");
+    if (!proof.some((f) => IMAGE.test(f))) unshown.push("PASS without a screenshot in proof");
   } else if (kind === "BLOCKED") {
     if (!checks.some((c) => c.result === "blocked") && !blockedGoal) problems.push("BLOCKED without a blocked check");
     if (checks.some(failed)) problems.push("BLOCKED with a failed check");
@@ -448,8 +455,15 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
     if (issues.length && (!goals.length || goals.some((g) => g.result !== "met"))) problems.push("SKIP although the PR resolves an issue whose goal was not met");
     if (targets.some((r) => r.result !== "met")) problems.push("SKIP although a target image was not matched");
   }
-  if (proofExists) proofWarnings.push(...missingProofWarnings(verdict, proofExists));
-  return { verdict, outcome: problems.length ? "FAIL" : (kind as VerdictKind), problems, ...(notes.length ? { notes } : {}), ...(proofWarnings.length ? { proofWarnings } : {}) };
+  if (proofExists) unshown.push(...missingProofWarnings(verdict, proofExists));
+  let outcome = problems.length ? "FAIL" : (kind as VerdictKind);
+  // A PASS whose proof is missing when it is judged claims what it did not show: BLOCKED with the reasons, never PASS
+  // and never FAIL (the copy, not the PR, lacks the picture). Other verdicts keep their outcome and name the gap.
+  if (outcome === "PASS" && unshown.length) {
+    outcome = "BLOCKED";
+    problems.push(...unshown);
+  } else proofWarnings.push(...unshown);
+  return { verdict, outcome, problems, ...(notes.length ? { notes } : {}), ...(proofWarnings.length ? { proofWarnings } : {}) };
 }
 
 export function missingProofWarnings(verdict: Verdict, exists: (file: string) => boolean): string[] {

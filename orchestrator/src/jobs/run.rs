@@ -72,6 +72,12 @@ fn base_id(run: &Run) -> String {
 /// The attempt number of the test on the base branch, for its journal keys (`a3.*`).
 const ON_BASE: u32 = 3;
 
+/// Whether outcome `a` is stricter than `b`: FAIL over BLOCKED over PASS or SKIP.
+fn stricter(a: &str, b: &str) -> bool {
+    let rank = |o: &str| match o { "FAIL" => 2, "BLOCKED" => 1, _ => 0 };
+    rank(a) > rank(b)
+}
+
 /// Copies another test's screenshots that the combined result keeps (the first test's, or the base
 /// test's) next to this test's proof, renamed with `prefix`, and writes the combined verdict there.
 /// If a screenshot cannot be copied, collection records the unavailable citation.
@@ -475,7 +481,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     }
     // A run with merge conflicts tested nothing, so it has no outcome rather than a FAIL.
     let conflict = db.run(run.id)?.and_then(|r| r.conflict);
-    let outcome = if conflict.is_some() { None } else { Some(a.outcome.clone()) };
+    let mut outcome = if conflict.is_some() { None } else { Some(a.outcome.clone()) };
     // Several screen sizes: the same page at two sizes can look alike on a small thumbnail, and each size needs its own proof.
     // A tested feature flag too: its off and on screenshots often differ in one button and are shown side by side.
     let sizes = viewports_of(&web_viewports(&db.project(p.id)?.unwrap_or_else(|| p.clone()))).len();
@@ -526,6 +532,11 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
             }
             Ok(manifest.legacy_judged(j))
         }).await?;
+        // The stricter of the worker's and the server's outcome counts: a server of the proof stack (#143/#161)
+        // still answers BLOCKED for proof lost in transfer, and the check must not be green under its reasons.
+        if let (Some(o), Some(s)) = (outcome.as_mut(), judged["outcome"].as_str()) {
+            if o == "PASS" && stricter(s, o) { *o = s.to_string(); }
+        }
         if judged["verdict"].is_object() {
             match tokio::fs::write(dir_on_host.join("verdict.json"), format!("{:#}\n", judged["verdict"])).await {
                 Ok(()) => files.push("verdict.json".into()),
