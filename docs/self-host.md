@@ -13,7 +13,7 @@ docker volume create gespann-data
 docker network create gespann
 SECRET=$(openssl rand -hex 32)
 docker run -d --name gespann --network gespann -p 3000:3000 -v gespann-data:/data \
-  -e BASE_URL=https://gespann.example.com -e UI_URL=http://gespann:3000 \
+  -e BASE_URL=https://gespann.example.com \
   -e SESSION_SECRET=$SECRET \
   -e ADMIN_TOKEN=$(openssl rand -hex 16) \
   gespann
@@ -32,7 +32,6 @@ Both services:
 |---|---|
 | `BIND_HOST` | listen address, defaults to `127.0.0.1` in development and `0.0.0.0` in production |
 | `BASE_URL` | public https URL; GitHub sends webhooks and sign-ins here |
-| `UI_URL` | where the orchestrator reaches the UI (default `BASE_URL`); set it on both services so the UI accepts that hostname on its internal API |
 | `SESSION_SECRET` | at least 32 characters, the same for both; encrypts stored credentials and signs the orchestrator's internal calls. A local loopback setup can omit it and both services will use the private `.session-secret` file beside the database |
 | `DATA_DIR` | default `/data` in the images |
 
@@ -58,6 +57,7 @@ The orchestrator:
 | `SANDBOX_PROVIDER_MACOS` | `ssh` or `remote`: sandboxes for projects that run on macOS: iOS apps ([macOS](#macos)). Without it, their jobs stay queued |
 | `GESPANN_REF` | git ref of gespann-core that sandboxes install (default `main`) |
 | `MAX_PARALLEL_JOBS` | how many jobs each sandbox provider runs at once ([Parallel jobs](#parallel-jobs)); default: computed from its host, or what a sandbox service allows |
+| `UI_URL` | where the orchestrator reaches the UI (default `BASE_URL`) |
 | `HEALTH_PORT` | port of its `GET /healthz` (default 3001, loopback in development) |
 | `SSH_ALLOW_FORKS` | operator opt-in: `1` lets an `ssh` provider also test pull requests from forks. Off by default, because the `ssh` host keeps projects apart only by folder ([Pull requests from forks](#pull-requests-from-forks)) |
 

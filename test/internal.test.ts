@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -96,14 +96,29 @@ test("internal API: 401 without the token or with a wrong one", async () => {
   assert.equal(internalToken("s"), createHash("sha256").update("gespann-internal:s").digest("hex"));
 });
 
-test("internal API requires an approved Host in development, lite and production", async () => {
-  for (const env of [{}, { LITE: "1" }, { NODE_ENV: "production", BASE_URL: "https://gespann.example", UI_URL: "http://gespann:3000", SESSION_SECRET: SECRET.repeat(3) }]) {
+for (const nodeEnv of ["development", "production"]) {
+  test(`internal API accepts an internal hostname with an explicit secret in ${nodeEnv}`, async (t) => {
+    const { config, server, run } = setup({
+      env: { NODE_ENV: nodeEnv, BASE_URL: "https://gespann.example", SESSION_SECRET: SECRET.repeat(3) },
+    });
+    t.after(() => rmSync(config.dataDir, { recursive: true, force: true }));
+    const path = `/internal/runs/${run}/pull`;
+    const headers = { Host: "gespann:3000" };
+    const Authorization = `Bearer ${internalToken(config.sessionSecret)}`;
+    assert.equal((await server.request(path, { headers: { ...headers, Authorization } })).status, 200);
+    assert.equal((await server.request(path, { headers })).status, 401);
+  });
+}
+
+test("internal API requires a loopback Host with the generated secret", async (t) => {
+  for (const env of [{ SESSION_SECRET: undefined }, { SESSION_SECRET: undefined, LITE: "1" }]) {
     const { config, server, run } = setup({ env });
+    t.after(() => rmSync(config.dataDir, { recursive: true, force: true }));
     const path = `/internal/runs/${run}/pull`;
     const headers = { Authorization: `Bearer ${internalToken(config.sessionSecret)}` };
-    assert.equal((await server.request(path, { headers: { Host: "unlisted.example", "X-Forwarded-Host": "localhost" } })).status, 403);
+    assert.equal((await server.request(path, { headers: { ...headers, Host: "unlisted.example", "X-Forwarded-Host": "localhost" } })).status, 403);
     assert.equal((await server.request(path, { headers })).status, 403);
-    for (const host of ["127.0.0.1:3000", "[::1]:3000", new URL(config.baseUrl).host, new URL(config.uiUrl).host]) {
+    for (const host of ["127.0.0.1:3000", "[::1]:3000", new URL(config.baseUrl).host]) {
       assert.equal((await server.request(path, { headers: { ...headers, Host: host } })).status, 200);
     }
   }

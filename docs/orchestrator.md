@@ -41,8 +41,7 @@ takes them over at once, and exits.
 
 All under `/internal/`, `Authorization: Bearer <token>` with
 `token = hex(sha256("gespann-internal:" + SESSION_SECRET))`. Missing or invalid credentials get 401.
-The UI accepts the hostnames from `BASE_URL`, `UI_URL`, and loopback. Other hosts get 403.
-Set `UI_URL` on both services if the orchestrator uses a different hostname to reach the UI.
+When the UI uses the generated local secret, it also requires a loopback Host header. Other hosts get 403.
 The orchestrator calls `UI_URL` (default `BASE_URL`) and retries with backoff while the UI is down
 (a deploy), up to 20 minutes per call.
 

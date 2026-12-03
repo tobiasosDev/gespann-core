@@ -5,13 +5,13 @@ import { localSessionSecret } from "./session-secret.ts";
 
 export interface Config {
   baseUrl: string;
-  /** Alternate address the orchestrator uses, if it calls the UI directly. */
-  uiUrl: string;
   bindHost: string;
   port: number;
   dataDir: string;
   dbPath: string;
   sessionSecret: string;
+  /** Startup allows a generated secret only for a loopback development instance. */
+  usesGeneratedSessionSecret: boolean;
   /** `SERVER_MODULE`: path of a module that adds pages and a say over jobs; "" for none. */
   serverModule: string;
   /** Days after a PR closes unmerged until its runs' screenshots and recordings are deleted; null keeps them. */
@@ -80,14 +80,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const dbPath = env.DATABASE_PATH ?? join(dataDir, "gespann.sqlite");
   const mediaRetentionDays = days(env, "MEDIA_RETENTION_DAYS", "10");
   const mediaRetentionMergedDays = days(env, "MEDIA_RETENTION_MERGED_DAYS", "90");
+  const usesGeneratedSessionSecret = secretLength === 0;
   return {
     baseUrl,
-    uiUrl,
     bindHost,
     port,
     dataDir,
     dbPath,
-    sessionSecret: secretLength ? explicitSecret : localSessionSecret(dbPath),
+    sessionSecret: usesGeneratedSessionSecret ? localSessionSecret(dbPath) : explicitSecret,
+    usesGeneratedSessionSecret,
     serverModule: (env.SERVER_MODULE ?? "").trim(),
     mediaRetentionDays,
     mediaRetentionMergedDays,
