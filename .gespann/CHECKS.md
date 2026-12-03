@@ -6,6 +6,6 @@ If Setup or building blocks changed, follow the Building blocks and Prepare chec
 If instance administration changed, open /setup, sign in with `gespann-fixture-admin`, check the change with the connected gespann-fixture GitHub App, then click Open gespann and confirm Projects opens.
 Check the closest related flow. Confirm Codex is connected in /settings, or open /projects/new, filter for extra-demo, add it, and wait for Setup to show Recipe ready.
 Use /fixture/github/lifecycle to revoke a linked GitHub token, remove a member's repository access, or remove a repository from its installation.
-Use the same page to transfer the demo repository, suspend or delete its installation, and reinstall the App under a new installation ID.
+Use the same page to transfer the demo repository, suspend or delete its installation, and reinstall the App under a new installation ID. Check that the old PR URL redirects to the transferred repository and that an inactive installation cannot issue tokens.
 If a feature flag changed, repeat the affected flow with it on and off. For Merge gate on /projects/1/setup, click Turn on, reload to confirm it, then click Turn off and reload again.
 If the CI wait changed, open the local PR #42, click Report pending upstream CI, and test PR #42 again from Runs. Once it shows Waiting for CI, click Mark upstream CI failed on the local PR. Confirm the same run ends SKIP before any sandbox starts and gespann/verify names fixture/ci. Click Reset upstream CI.

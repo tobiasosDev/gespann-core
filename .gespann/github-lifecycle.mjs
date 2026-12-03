@@ -1,3 +1,21 @@
+import { verify } from "node:crypto";
+
+export function validAppJwt(bearer, appId, publicKey) {
+  const jwt = bearer?.match(/^Bearer ([\w-]+)\.([\w-]+)\.([\w-]+)$/);
+  if (!jwt || !publicKey) return false;
+  try {
+    const [, header, body, signature] = jwt;
+    const { alg } = JSON.parse(Buffer.from(header, "base64url"));
+    const { iat, exp, iss } = JSON.parse(Buffer.from(body, "base64url"));
+    const now = Math.floor(Date.now() / 1000);
+    return alg === "RS256" && String(iss) === appId && Number.isInteger(iat) && Number.isInteger(exp)
+      && iat <= now && exp > now && exp <= now + 600
+      && verify("RSA-SHA256", Buffer.from(`${header}.${body}`), publicKey, Buffer.from(signature, "base64url"));
+  } catch {
+    return false;
+  }
+}
+
 // Model the demo repository separately. The other seeded repositories stay on the original installation.
 export function createLifecycle(saved, repositories, originalInstallation) {
   const demo = repositories[0];
@@ -20,6 +38,7 @@ export function createLifecycle(saved, repositories, originalInstallation) {
   return {
     snapshot: () => ({ demoInstallation, state, transferred: demo.full_name === transferredName, authorizations: [...authorizations], removedMembers: [...removedMembers] }),
     idFor,
+    suspended: (id) => id === demoInstallation && state === "suspended",
     knowsInstallation: (id) => id === originalInstallation || (id === demoInstallation && state !== "deleted"),
     repoInstallation(repo) {
       if (repo.id === demo.id && ["deleted", "removed"].includes(state)) return null;
