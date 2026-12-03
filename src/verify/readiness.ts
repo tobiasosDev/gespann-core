@@ -1,14 +1,17 @@
+import { createConnection } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
+
 /** Why the copy could not reach the tester. Kept with prepare and finish for repair to consume. */
 export interface PrepareFailure {
   stage: "readiness";
   name: string;
   url?: string;
-  code: "invalid-url" | "redirect" | "http-status" | "unreachable" | "timeout" | "service-exited" | "simulator";
+  code: "invalid-url" | "redirect" | "http-status" | "unreachable" | "timeout" | "service-exited" | "simulator" | "validation";
   reason: string;
   logTail?: string;
 }
 
-export const READINESS_MS = 5_000;
+export const READINESS_MS = 30_000;
 
 export function httpUrl(value: string, base?: URL): URL | undefined {
   try {
@@ -21,54 +24,120 @@ export function httpUrl(value: string, base?: URL): URL | undefined {
   return undefined;
 }
 
-export function probeUrl(url: URL): string {
-  // A location may contain a short-lived sign-in token. Keep the failing origin and path.
-  return url.origin + url.pathname;
+export function tcpUrl(value: string): URL | undefined {
+  if (!/^(?:tcp|wss?):\/\//i.test(value) || /\s/.test(value)) return undefined;
+  try {
+    const url = new URL(value);
+    if (!url.hostname || url.username || url.password) return undefined;
+    if (url.protocol === "tcp:" && (!Number(url.port) || (url.pathname && url.pathname !== "/") || url.search || url.hash)) return undefined;
+    return url;
+  } catch {
+    return undefined;
+  }
 }
 
-type HttpFailure = Pick<PrepareFailure, "url" | "code" | "reason">;
+export function probeUrl(url: URL): string {
+  // A location may contain a short-lived sign-in token. Keep the failing origin and path.
+  return url.protocol === "tcp:" ? `tcp://${url.host}` : url.origin + url.pathname;
+}
+
+type ProbeFailure = Pick<PrepareFailure, "url" | "code" | "reason">;
 const REDIRECT = new Set([301, 302, 303, 307, 308]);
 
-/** Retry transient startup failures within the shared deadline. Check the origin before each request. */
-export async function probeHttp(entry: URL, origins: ReadonlySet<string>, deadline: number): Promise<HttpFailure | undefined> {
-  let failure: HttpFailure = { url: probeUrl(entry), code: "timeout", reason: "readiness check timed out" };
-  while (performance.now() < deadline) {
-    const signal = AbortSignal.timeout(Math.max(1, Math.ceil(deadline - performance.now())));
-    let target = entry;
-    for (let hops = 0; ; hops++) {
-      let response: Response;
-      try {
-        response = await fetch(target, { redirect: "manual", signal });
-      } catch (error) {
-        const code = (error as { cause?: { code?: string } } | null)?.cause?.code;
-        failure = signal.aborted
-          ? { url: probeUrl(target), code: "timeout", reason: "HTTP request timed out" }
-          : { url: probeUrl(target), code: "unreachable", reason: code ? `connection failed (${code})` : "connection failed" };
-        break;
-      }
-      const url = probeUrl(target);
-      void response.body?.cancel().catch(() => {});
-      if (response.ok) {
-        return performance.now() < deadline ? undefined : { url, code: "timeout", reason: "HTTP request timed out" };
-      }
-      if (!REDIRECT.has(response.status)) {
-        failure = { url, code: "http-status", reason: `HTTP ${response.status}` };
-        if (response.status < 500 && response.status !== 429) return failure;
-        break;
-      }
-      const location = response.headers.get("location");
-      const next = location ? httpUrl(location, target) : undefined;
-      if (!next) return { url, code: "redirect", reason: "redirect has no valid HTTP(S) Location" };
-      if (!origins.has(next.origin)) return { url, code: "redirect", reason: `redirect to undeclared origin ${next.origin}` };
-      if (hops >= 5) return { url, code: "redirect", reason: "more than five redirects" };
-      target = next;
+async function httpAttempt(entry: URL, origins: ReadonlySet<string>, signal: AbortSignal, liveness: boolean): Promise<ProbeFailure | undefined> {
+  let target = entry;
+  for (let hops = 0; ; hops++) {
+    let response: Response;
+    const url = probeUrl(target);
+    try {
+      response = await fetch(target, { redirect: "manual", signal });
+    } catch (error) {
+      return transportFailure(target, signal, error);
     }
+    void response.body?.cancel().catch(() => {});
+    // The entry URL only establishes that the copy answers. The tester handles sign-in and routes.
+    if (liveness || response.ok) return undefined;
+    if (!REDIRECT.has(response.status)) return { url, code: "http-status", reason: `HTTP ${response.status}` };
 
-    const wait = deadline - performance.now();
-    // Start the next attempt only when it has some time to answer. The last observed error is more
-    // useful than replacing it with a timeout from a request sent on the deadline.
-    if (wait <= 100) break;
-    await new Promise((done) => setTimeout(done, 100));
+    const location = response.headers.get("location");
+    const next = location ? httpUrl(location, target) : undefined;
+    if (!next) return { url, code: "redirect", reason: "redirect has no valid HTTP(S) Location" };
+    if (!origins.has(next.origin)) return { url, code: "redirect", reason: `redirect to undeclared origin ${next.origin}` };
+    if (hops >= 5) return { url, code: "redirect", reason: "more than five redirects" };
+    target = next;
   }
-  return failure;
+}
+
+async function tcpAttempt(url: URL, signal: AbortSignal): Promise<ProbeFailure | undefined> {
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const port = Number(url.port || (url.protocol === "wss:" ? 443 : 80));
+      const socket = createConnection({ host: url.hostname.replace(/^\[|\]$/g, ""), port, signal });
+      socket.once("error", reject);
+      socket.once("connect", () => {
+        socket.destroy();
+        resolve();
+      });
+    });
+    return undefined;
+  } catch (error) {
+    return transportFailure(url, signal, error);
+  }
+}
+
+function transportFailure(url: URL, signal: AbortSignal, error: unknown): ProbeFailure {
+  const err = error as { code?: string; cause?: { code?: string } } | null;
+  const code = err?.cause?.code ?? err?.code;
+  return signal.aborted
+    ? { url: probeUrl(url), code: "timeout", reason: "timed out waiting for an answer" }
+    : { url: probeUrl(url), code: "unreachable", reason: code ? `connection failed (${code})` : "connection failed" };
+}
+
+/** Retry a stalled GET without taking away the first request's chance to finish. */
+async function firstEntryAttempt(attempt: (signal: AbortSignal) => Promise<ProbeFailure | undefined>, signal: AbortSignal, wait: number): Promise<ProbeFailure | undefined> {
+  const delayed = new AbortController();
+  const requests = new AbortController();
+  const requestSignal = AbortSignal.any([signal, requests.signal]);
+  const first = attempt(requestSignal);
+  const slow = Symbol("slow");
+  try {
+    const result = await Promise.race([
+      first,
+      sleep(wait, slow, { signal: delayed.signal }).catch(() => undefined),
+    ]);
+    if (result !== slow) return result;
+    const second = attempt(requestSignal);
+    return await Promise.race([
+      first.then((failure) => failure ? second : undefined),
+      second.then((failure) => failure ? first : undefined),
+    ]);
+  } finally {
+    delayed.abort();
+    requests.abort();
+  }
+}
+
+/** Give a cold response the full remaining time. Retry quick transport and health failures in that same budget. */
+export async function probe(entry: URL, origins: ReadonlySet<string>, deadline: number, liveness: boolean): Promise<ProbeFailure | undefined> {
+  const tcp = entry.protocol !== "http:" && entry.protocol !== "https:";
+  const method = tcp ? "TCP connect" : "HTTP GET";
+  let failure: ProbeFailure = { url: probeUrl(entry), code: "timeout", reason: "setup deadline expired before the probe could start" };
+  let attempts = 0;
+  while (performance.now() < deadline) {
+    const remaining = deadline - performance.now();
+    const signal = AbortSignal.timeout(Math.max(1, Math.ceil(remaining)));
+    const attempt = (requestSignal: AbortSignal) => {
+      attempts++;
+      return tcp ? tcpAttempt(entry, requestSignal) : httpAttempt(entry, origins, requestSignal, liveness);
+    };
+    const result = !tcp && liveness && attempts === 0 && remaining >= 1000
+      ? await firstEntryAttempt(attempt, signal, Math.min(5000, remaining / 2))
+      : await attempt(signal);
+    if (!result) return undefined;
+    failure = result;
+    if (result.code === "redirect" || (result.code === "http-status" && !/^HTTP (429|5\d\d)$/.test(result.reason))) break;
+    if (deadline - performance.now() <= 250) break;
+    await sleep(250);
+  }
+  return { ...failure, reason: `${method} (${attempts} attempt${attempts === 1 ? "" : "s"}): ${failure.reason}` };
 }

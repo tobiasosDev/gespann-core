@@ -59,6 +59,8 @@ env:
       url: $WEB_URL/api/health
     - name: Worker
       url: $WORKER_URL/health
+  # entryProbe: $WEB_URL/health    # replaces the entry GET
+  # validate: { name: "seeded login and dashboard", run: "node test/copy-smoke.mjs" }
   # origins: [$TEST_LOGIN_ORIGIN]  # optional extra origin for a test sign-in provider
 
 replay:
@@ -112,11 +114,15 @@ Each alongside check has its own exit status file, even if two names produce the
 
 ## Readiness
 
-After `env.up` and any repair data script, gespann requests `env.url` and every URL in `env.readiness` in parallel. Add one named entry per critical HTTP dependency, such as an API or a worker with a health endpoint. URLs can use variables written to `GESPANN_ENV`. Each must answer an unauthenticated GET with HTTP 2xx. Transient startup failures are retried within a shared five-second window, or the remaining setup time if shorter.
+After `env.up` and any repair data script, gespann checks that the entry URL answers and runs the named probes in `env.readiness` in parallel. An HTTP response at the default entry URL establishes liveness, including 401, 404, and redirects to sign-in. This check stops at the first response. WebSocket and `tcp://host:port` addresses use a TCP connect. For `ios-simulator://<bundle id>`, gespann checks that the app runs in the booted simulator.
 
-Redirects can lead to any origin already declared by a probe URL, or one of the extra test origins in `env.origins`. An origin includes the scheme, host and port. Use those extra origins for a separate sign-in service on the test copy. For `ios-simulator://<bundle id>`, gespann checks the app is running in the booted simulator and also requests any declared HTTP readiness URLs.
+To replace the default entry check, set `env.entryProbe` to a health endpoint or a TCP address. Set it to `false` when `env.up` or a service's `ready` command already checks the entry. Use `env.readiness` for named checks of other critical services. A named check accepts an HTTP(S), WebSocket or TCP address, and `url: false` switches off that check. Probe addresses can use variables exported to `GESPANN_ENV`.
 
-A declared background service must still be running when the tester starts. Its existing `ready` command runs at startup and can export variables. If the service exits, gespann reports its last log lines and includes its readiness URL when the check has the same name. A failed probe blocks the run before the tester starts and records the check name, failing address when available and reason in `prepareFailure`.
+An explicit HTTP health endpoint must return 2xx. Its redirects can reach the origins declared by the entry URL, other enabled HTTP probes, or `env.origins`. An origin includes the scheme, host and port. Probes never request an undeclared redirect destination. Probes can retry for up to 30 seconds. The probe budget uses the time remaining on the shared setup clock, with a minimum of one second. A stalled entry GET can retry while the original request still has time to answer.
+
+A declared background service must still be running when the tester starts. Its `ready` command runs at startup and can export variables. If the service exits, gespann reports its last log lines and includes its readiness URL when a check has the same name. A failed probe blocks testing and records the check name, address when available, and what happened in `prepareFailure`.
+
+Use `env.validate: {name, run}` to check that the seeded login and a representative flow work on a fresh copy. The setup and recipe repair checks run it with `gespann verify prepare --validate-copy` after the readiness checks. The command gets the recipe environment and `$GESPANN_URL` and uses the same timeout as other foreground prepare commands. Have it exit nonzero and log the failing step when it finds a problem. Ordinary PR preparation skips this command so the tester can report product failures in those flows.
 
 ## When the copy lacks something
 
@@ -170,8 +176,10 @@ Every command runs with `sh -c` in the repo root. These variables are set:
 | `setup[]` | | `{name, run}` |
 | `services[]` | | `{name, run, ready?, readyTimeout?}`: background processes for the whole run. `ready` is polled every second until it exits 0 (default 60 s). |
 | `flags` | | `{run, admin?, switch?}`: `run` prints the flag state the tester judges against; `admin` is the page where it switches a flag; `switch` is a command that switches one flag on the running copy, with `GESPANN_FLAG` (the key) and `GESPANN_FLAG_STATE` (`on` or `off`), and exits 0 once the copy runs in that state. See [Feature flags](#feature-flags). |
-| `env` | yes | `{up, down, url, readiness?, origins?}`: `url` is where the tester finds the copy, `http(s)://…`, or for an iOS app in a macOS sandbox `ios-simulator://<bundle id>` (the app on the booted simulator) |
-| `env.readiness[]` | | `{name, url}`: additional health endpoints required before testing. |
+| `env` | yes | `{up, down, url, entryProbe?, readiness?, origins?, validate?}`: `url` is where the tester finds the copy. Use HTTP(S), WebSocket, TCP, or `ios-simulator://<bundle id>` in a macOS sandbox. |
+| `env.entryProbe` | | A health address or `false` to replace or turn off the default entry probe. |
+| `env.readiness[]` | | `{name, url}`: named health address, or `url: false` to disable the probe. |
+| `env.validate` | | `{name, run}`: command to check a seeded login and representative flow during setup validation. |
 | `env.origins` | | additional HTTP(S) test origins allowed as redirect targets. |
 | `replay.misses` | | directory where your own replay layer writes one file per request it had no recording for. A replay miss is never a failed check. gespann's own proxy (`access[].proxy`) needs no such entry. |
 | `alongside[]` | | `{name, run, output?, required?}`: scripted checks beside the tester. `output` is a file in `GESPANN_WORK` the tester reads. With `required` (default true) a non-zero exit fails the run. |

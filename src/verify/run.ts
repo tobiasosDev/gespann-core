@@ -8,7 +8,7 @@ import { FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
 import { judge, mergeSettled, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
-import { httpUrl, probeHttp, probeUrl, READINESS_MS, type PrepareFailure } from "./readiness.ts";
+import { httpUrl, probe, probeUrl, tcpUrl, READINESS_MS, type PrepareFailure } from "./readiness.ts";
 import { stepFileName, type Access, type Recipe, type Service, type Step } from "./recipe.ts";
 import { PLACEHOLDER, type ProxyConfig, readStats } from "./proxy.ts";
 import { cutSizes, MIRROR_LAYOUT } from "./sizes.ts";
@@ -429,16 +429,16 @@ async function captureSetup(ctx: RunContext, state: State | undefined, name: str
   return result;
 }
 
-async function runStep(ctx: RunContext, step: Step, timeoutMs: number, state?: State): Promise<{ ok: boolean; timedOut: boolean; stdout: string }> {
+async function runStep(ctx: RunContext, step: Step, timeoutMs: number, state?: State, vars = env(ctx)): Promise<{ ok: boolean; timedOut: boolean; stdout: string; status: string }> {
   log(ctx, `▶ ${step.name}`);
-  const r = await captureSetup(ctx, state, step.name, ["-c", step.run], env(ctx), timeoutMs);
+  const r = await captureSetup(ctx, state, step.name, ["-c", step.run], vars, timeoutMs);
   if (r.stdout) appendFileSync(logFile(ctx), scrub(r.stdout));
   if (r.stderr) appendFileSync(logFile(ctx), scrub(r.stderr));
   const expired = timedOut(r);
   const ok = !r.error && r.status === 0;
   const status = expired ? "timed out" : `exit ${r.status ?? r.signal ?? r.error?.message}`;
   log(ctx, `${ok ? "✓" : "✗"} ${step.name}${ok ? "" : ` (${status})`}`);
-  return { ok, timedOut: expired, stdout: scrub(r.stdout) };
+  return { ok, timedOut: expired, stdout: scrub(r.stdout), status };
 }
 
 /** Starts a long-running command in its own process group so teardown can stop all of it. */
@@ -602,7 +602,8 @@ function serviceFailure(ctx: RunContext, r: Recipe, state: State): PrepareFailur
   const stopped = state.services.find((s) => !alive(s.pid));
   if (!stopped) return undefined;
   const declared = r.env.readiness?.find((check) => check.name === stopped.name);
-  const url = declared && httpUrl(expand(declared.url, env(ctx)));
+  const address = declared?.url ? expand(declared.url, env(ctx)) : "";
+  const url = httpUrl(address) ?? tcpUrl(address);
   const log = join(ctx.work, `${stepFileName(stopped.name)}.log`);
   let logTail = "";
   try {
@@ -624,18 +625,25 @@ function serviceFailure(ctx: RunContext, r: Recipe, state: State): PrepareFailur
   return { stage: "readiness", name: stopped.name, ...(url ? { url: probeUrl(url) } : {}), code: "service-exited", reason: "background service exited before testing", ...(logTail ? { logTail } : {}) };
 }
 
-async function checkReadiness(ctx: RunContext, r: Recipe, state: State, url: string, deadline: number): Promise<PrepareFailure | undefined> {
+async function checkReadiness(ctx: RunContext, r: Recipe, state: State, url: string, timeoutMs: number): Promise<PrepareFailure | undefined> {
   const vars = env(ctx);
   const origins = new Set<string>();
-  const targets: { name: string; url: URL }[] = [];
-  const simulator = /^ios-simulator:\/\/([A-Za-z0-9][A-Za-z0-9.-]*)$/.exec(url);
-  const readiness = r.env.readiness ?? [];
-  const entries = simulator ? readiness : [{ name: "env.url", url }, ...readiness];
+  const targets: { name: string; url: URL; liveness: boolean }[] = [];
+  const simulator = r.env.entryProbe === undefined && simulatorBundle(url);
+  const entry = httpUrl(url);
+  if (entry) origins.add(entry.origin);
+  const entries = [
+    { name: "env.url", url: r.env.entryProbe ?? (simulator ? false : r.env.url), liveness: r.env.entryProbe === undefined },
+    ...(r.env.readiness ?? []).map((check) => ({ ...check, liveness: false })),
+  ];
   for (const entry of entries) {
-    const target = httpUrl(entry.name === "env.url" ? entry.url : expand(entry.url, vars));
-    if (!target) return { stage: "readiness", name: entry.name, code: "invalid-url", reason: "expected an absolute HTTP(S) URL without credentials" };
-    origins.add(target.origin);
-    targets.push({ name: entry.name, url: target });
+    if (entry.url === false) continue;
+    const value = entry.liveness ? url : expand(entry.url, vars);
+    const http = httpUrl(value);
+    const target = http ?? tcpUrl(value);
+    if (!target) return { stage: "readiness", name: entry.name, code: "invalid-url", reason: "expected an HTTP(S), WebSocket or tcp://host:port URL without credentials" };
+    if (http) origins.add(http.origin);
+    targets.push({ name: entry.name, url: target, liveness: entry.liveness });
   }
   for (const origin of r.env.origins ?? []) {
     const allowed = httpUrl(expand(origin, vars));
@@ -646,13 +654,13 @@ async function checkReadiness(ctx: RunContext, r: Recipe, state: State, url: str
   }
   const stopped = serviceFailure(ctx, r, state);
   if (stopped) return stopped;
-  const until = Math.min(deadline, performance.now() + READINESS_MS);
+  const until = performance.now() + Math.min(timeoutMs, READINESS_MS);
   const checks: Promise<PrepareFailure | undefined>[] = targets.map(async (target): Promise<PrepareFailure | undefined> => {
-    const failure = await probeHttp(target.url, origins, until);
+    const failure = await probe(target.url, origins, until, target.liveness);
     return failure && { stage: "readiness", name: target.name, ...failure };
   });
   if (simulator) {
-    const bundle = simulator[1];
+    const bundle = simulator;
     checks.push((async () => {
       const proc = await runCaptured("xcrun", ["simctl", "spawn", "booted", "launchctl", "list"], { cwd: ctx.root, env: process.env, timeout: left(until) });
       const running = proc.stdout.split("\n").some((line) => /^\s*\d+\s/.test(line) && line.includes(`UIKitApplication:${bundle}[`));
@@ -677,7 +685,7 @@ function readinessMessage(failure: PrepareFailure): string {
  * Brings the copy up. `fork`: the PR comes from a fork, so no recipe command gets a key, whether from
  * `keysFile` (still deleted at once) or from the environment.
  */
-export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] = [], keysFile?: string, fork = false, data?: string): Promise<Prepared> {
+export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] = [], keysFile?: string, fork = false, data?: string, validateCopy = false): Promise<Prepared> {
   mkdirSync(ctx.work, { recursive: true });
   mkdirSync(ctx.out, { recursive: true });
   const names = r.access.map((a) => a.name);
@@ -772,15 +780,25 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   if (upError) return fail(upError);
   const url = expand(r.env.url, env(ctx));
   state.url = url;
+  if (!isCopyUrl(url)) return failReadiness({ stage: "readiness", name: "env.url", code: "invalid-url", reason: "expected a valid copy URL after env.up" });
   if (data) {
     const loaded = await loadData(ctx, r, state, data, stepTime());
     if (loaded) return fail(loaded);
   }
 
   const readyAt = performance.now();
-  const unready = await checkReadiness(ctx, r, state, url, deadline);
+  const unready = await checkReadiness(ctx, r, state, url, stepTime());
   if (unready) return failReadiness(unready);
   log(ctx, `✓ copy readiness verified in ${Math.round(performance.now() - readyAt)} ms`);
+
+  if (validateCopy && r.env.validate) {
+    const check = r.env.validate;
+    const result = await runStep(ctx, check, stepTime(), state, { ...env(ctx), GESPANN_URL: url });
+    if (!result.ok) {
+      const target = httpUrl(url) ?? tcpUrl(url);
+      return failReadiness({ stage: "readiness", name: check.name, url: target ? probeUrl(target) : url, code: "validation", reason: `setup validation command ${result.status}; see the prepare log` });
+    }
+  }
 
   for (const [index, a] of r.alongside.entries()) {
     const statusFile = join(ctx.work, `alongside-${index + 1}.exit`);
@@ -791,7 +809,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     save(ctx, state);
   }
   save(ctx, state);
-  const mirror = viewports.length > 1 ? await mirrorUp(ctx, state, url, viewports) : undefined;
+  const mirror = viewports.length > 1 && httpUrl(url) ? await mirrorUp(ctx, state, url, viewports) : undefined;
   const stopped = serviceFailure(ctx, r, state);
   if (stopped) return failReadiness(stopped);
   log(ctx, `✓ copy is up at ${url}`);
@@ -1068,9 +1086,13 @@ export function proofOk(path: string): boolean {
   }
 }
 
-/** Where the copy runs: a web address, or an iOS app on the booted simulator (`ios-simulator://<bundle id>`). */
+function simulatorBundle(url: string): string | undefined {
+  return /^ios-simulator:\/\/([A-Za-z0-9][A-Za-z0-9.-]*)$/.exec(url)?.[1];
+}
+
+/** Where the tester finds the copy. */
 export function isCopyUrl(url: string): boolean {
-  return Boolean(httpUrl(url)) || /^ios-simulator:\/\/[A-Za-z0-9][A-Za-z0-9.-]*$/.test(url);
+  return Boolean(httpUrl(url) ?? tcpUrl(url) ?? simulatorBundle(url));
 }
 
 /** How `screenshot` tries to capture the screen, first try first. */

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
+import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -40,7 +41,7 @@ ${options}
 
 test("a dead entry URL blocks prepare before alongside and leaves a structured result for finish", async (t) => {
   const c = context(t);
-  const url = await server(t, (_, res) => { res.writeHead(503).end(); });
+  const url = await server(t, (req) => { req.socket.destroy(); });
   const r = parseRecipe(recipe(url, `
 timeout: 0.02
 alongside:
@@ -48,16 +49,16 @@ alongside:
 `));
   const p = await prepare(c, r);
   assert.equal(p.ok, false);
-  assert.match(p.error ?? "", /env\.url.*HTTP 503/);
+  assert.match(p.error ?? "", /env\.url.*HTTP GET.*connection failed/);
   assert.equal(existsSync(join(c.work, "alongside")), false);
   assert.equal(existsSync(join(c.work, "down")), true);
   const f = await finish(c, r, 0);
   assert.equal(f.outcome, "BLOCKED");
   assert.equal(f.judged.verdict, null);
   const persisted = JSON.parse(readFileSync(join(c.work, "result.json"), "utf8"));
-  assert.deepEqual(persisted.prepareFailure, {
-    stage: "readiness", name: "env.url", url: `${url}/`, code: "http-status", reason: "HTTP 503",
-  });
+  assert.deepEqual(persisted.prepareFailure, p.prepareFailure);
+  assert.equal(p.prepareFailure?.url, `${url}/`);
+  assert.equal(p.prepareFailure?.code, "unreachable");
 });
 
 test("probe follows a relative redirect and an explicitly declared test origin, and visits every readiness URL", async (t) => {
@@ -71,6 +72,7 @@ test("probe follows a relative redirect and an explicitly declared test origin, 
     res.end("ok");
   });
   const r = parseRecipe(recipe(web, `  origins: [${auth}]
+  entryProbe: ${web}
   readiness:
     - { name: API, url: ${web}/api/health }
     - { name: Worker, url: ${web}/worker/health }`));
@@ -80,12 +82,12 @@ test("probe follows a relative redirect and an explicitly declared test origin, 
   await finish(c, r, 0);
 });
 
-test("a redirect to an undeclared origin does not make a request to that origin", async (t) => {
+test("a declared health probe with a redirect to an undeclared origin does not make a request to that origin", async (t) => {
   const c = context(t);
   let calls = 0;
   const other = await server(t, (_, res) => { calls++; res.end("ok"); });
   const web = await server(t, (_, res) => { res.writeHead(302, { location: `${other}/outside` }).end(); });
-  const p = await prepare(c, parseRecipe(recipe(web)));
+  const p = await prepare(c, parseRecipe(recipe(web, `  entryProbe: ${web}`)));
   assert.equal(p.ok, false);
   assert.match(p.error ?? "", /env\.url.*redirect.*origin/);
   assert.equal(calls, 0);
@@ -106,7 +108,7 @@ services:
   assert.match(p.error ?? "", /Worker.*\/worker\/health.*exited.*worker lost its database/s);
 });
 
-test("a hung readiness endpoint consumes only the remaining setup budget and identifies the endpoint", async (t) => {
+test("a hung readiness endpoint uses the bounded setup allowance and identifies the endpoint", async (t) => {
   const c = context(t);
   const web = await server(t, (req, res) => { if (req.url !== "/hung") res.end("ok"); });
   const r = parseRecipe(recipe(web, `  readiness:
@@ -120,13 +122,24 @@ timeout: 0.015
   assert.ok(performance.now() - start < 2000);
 });
 
+test("readiness and setup validation can run after the shared setup clock expires", async (t) => {
+  const c = context(t);
+  const web = await server(t, (_, res) => { res.end("ok"); });
+  const r = parseRecipe(recipe(web, `  validate: { name: smoke, run: 'test "$GESPANN_URL" = "${web}"' }
+timeout: 0.005
+`).replace(`touch "$GESPANN_WORK/up"`, `sleep 0.5; touch "$GESPANN_WORK/up"`));
+  const p = await prepare(c, r, [], undefined, false, undefined, true);
+  assert.equal(p.ok, true, p.error);
+  await finish(c, r, 0);
+});
+
 test("a declared sign-in redirect must reach a healthy endpoint", async (t) => {
   const c = context(t);
   const auth = await server(t, (_, res) => { res.writeHead(404).end(); });
   const web = await server(t, (_, res) => { res.writeHead(302, { location: `${auth}/login` }).end(); });
-  const p = await prepare(c, parseRecipe(recipe(web, `  origins: [${auth}]`)));
+  const p = await prepare(c, parseRecipe(recipe(web, `  origins: [${auth}]\n  entryProbe: ${web}`)));
   assert.equal(p.ok, false);
-  assert.deepEqual(p.prepareFailure, { stage: "readiness", name: "env.url", url: `${auth}/login`, code: "http-status", reason: "HTTP 404" });
+  assert.deepEqual(p.prepareFailure, { stage: "readiness", name: "env.url", url: `${auth}/login`, code: "http-status", reason: "HTTP GET (1 attempt): HTTP 404" });
 });
 
 test("a readiness endpoint can use values exported by env.up and recover from startup", async (t) => {
@@ -159,5 +172,128 @@ test("simulator readiness requires a running process for the recipe's bundle ID"
   writeFileSync(xcrun, "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n123\\t0\\tUIKitApplication:test.copy[1]\\n'\n");
   const running = await prepare(c, r);
   assert.equal(running.ok, true, running.error);
+  await finish(c, r, 0);
+});
+
+test("the default entry probe measures liveness", async (t) => {
+  let outsideCalls = 0;
+  const login = await server(t, (_, res) => { outsideCalls++; res.end("login"); });
+  const web = await server(t, (req, res) => {
+    if (req.url === "/same-origin") res.writeHead(302, { location: "/" });
+    else if (req.url === "/login") res.writeHead(302, { location: login });
+    else if (req.url === "/cold") {
+      const timer = setTimeout(() => res.end("ready"), 5200);
+      res.once("close", () => clearTimeout(timer));
+      return;
+    } else if (req.url !== "/") res.writeHead(Number(req.url?.slice(1)));
+    res.end();
+  });
+  const tcp = createTcpServer((socket) => socket.end());
+  t.after(() => tcp.close());
+  await new Promise<void>((resolve) => tcp.listen(0, "127.0.0.1", resolve));
+  const address = tcp.address();
+  assert.ok(address && typeof address === "object");
+
+  const cases = [
+    ["200", web], ["same-origin redirect", `${web}/same-origin`], ["401", `${web}/401`], ["403", `${web}/403`], ["404", `${web}/404`],
+    ["426", `${web}/426`], ["503", `${web}/503`], ["undeclared login", `${web}/login`],
+    ["cold first response", `${web}/cold`],
+    ["WebSocket", `ws://127.0.0.1:${address.port}/socket`],
+    ["TCP", `tcp://127.0.0.1:${address.port}`],
+  ] as const;
+  for (const [name, url] of cases) {
+    await t.test(name, async (sub) => {
+      const c = context(sub);
+      const r = parseRecipe(recipe(url));
+      const p = await prepare(c, r);
+      assert.equal(p.ok, true, p.error);
+      await finish(c, r, 0);
+    });
+  }
+  assert.equal(outsideCalls, 0);
+});
+
+test("an unresponsive first entry request can recover on a retry within the setup budget", async (t) => {
+  let requests = 0;
+  const web = await server(t, (_, res) => { if (++requests > 1) res.end("ready"); });
+  const c = context(t);
+  const r = parseRecipe(recipe(web, "timeout: 0.04"));
+  const p = await prepare(c, r);
+  assert.equal(p.ok, true, p.error);
+  assert.equal(requests, 2);
+  await finish(c, r, 0);
+});
+
+test("named TCP probes report a refused connection and identify the service", async (t) => {
+  const tcp = createTcpServer();
+  await new Promise<void>((resolve) => tcp.listen(0, "127.0.0.1", resolve));
+  const address = tcp.address();
+  assert.ok(address && typeof address === "object");
+  await new Promise<void>((resolve) => tcp.close(() => resolve()));
+
+  const web = await server(t, (_, res) => { res.end("ready"); });
+  const c = context(t);
+  const r = parseRecipe(recipe(web, `  readiness:
+    - {name: Worker, url: tcp://127.0.0.1:${address.port}}
+timeout: 0.02`));
+  const p = await prepare(c, r);
+  assert.equal(p.ok, false);
+  assert.equal(p.prepareFailure?.code, "unreachable");
+  assert.match(p.error ?? "", /Worker.*tcp:\/\/127.*TCP connect.*ECONNREFUSED/);
+});
+
+test("an explicit probe can replace the entry GET, or be switched off", async (t) => {
+  let entryCalls = 0;
+  const web = await server(t, (req, res) => {
+    if (req.url === "/") { entryCalls++; req.socket.destroy(); }
+    else res.end();
+  });
+  for (const probe of [`${web}/health`, "false"]) {
+    const c = context(t);
+    const r = parseRecipe(recipe(web, `  entryProbe: ${probe}\n  readiness:\n    - {name: optional worker, url: false}`));
+    const p = await prepare(c, r);
+    assert.equal(p.ok, true, p.error);
+    await finish(c, r, 0);
+  }
+  assert.equal(entryCalls, 0);
+});
+
+test("a setup validation command catches a broken seeded login on a reachable app", async (t) => {
+  let loginWorks = false;
+  let dashboardWorks = true;
+  const web = await server(t, (req, res) => {
+    if (req.url === "/seeded-login") {
+      if (loginWorks && req.method === "POST") res.writeHead(200, { "Set-Cookie": "session=seeded" }).end();
+      else res.writeHead(401).end();
+    } else if (req.url === "/dashboard") {
+      res.writeHead(req.headers.cookie === "session=seeded" && dashboardWorks ? 200 : 403).end();
+    } else res.end();
+  });
+  const c = context(t);
+  writeFileSync(join(c.root, "validate.mjs"), `
+    const login = await fetch(new URL("/seeded-login", process.env.GESPANN_URL), { method: "POST" });
+    if (!login.ok) process.exit(1);
+    const dashboard = await fetch(new URL("/dashboard", process.env.GESPANN_URL), { headers: { cookie: login.headers.get("set-cookie") } });
+    if (!dashboard.ok) process.exit(2);
+  `);
+  const r = parseRecipe(recipe(web, `  validate:
+    name: seeded login and dashboard
+    run: 'node "$GESPANN_PROJECT/validate.mjs"'
+`));
+  const normal = await prepare(c, r);
+  assert.equal(normal.ok, true, normal.error);
+  await finish(c, r, 0);
+  const failed = await prepare(c, r, [], undefined, false, undefined, true);
+  assert.equal(failed.ok, false);
+  assert.match(failed.error ?? "", /seeded login and dashboard.*exit 1/);
+  assert.equal(existsSync(join(c.work, "down")), true);
+  loginWorks = true;
+  dashboardWorks = false;
+  const brokenFlow = await prepare(c, r, [], undefined, false, undefined, true);
+  assert.equal(brokenFlow.ok, false);
+  assert.match(brokenFlow.error ?? "", /seeded login and dashboard.*exit 2/);
+  dashboardWorks = true;
+  const passed = await prepare(c, r, [], undefined, false, undefined, true);
+  assert.equal(passed.ok, true, passed.error);
   await finish(c, r, 0);
 });

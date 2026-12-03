@@ -25,7 +25,7 @@ interface Args {
   flags: Record<string, string | boolean>;
 }
 
-const BOOL = new Set(["yes", "help", "version", "fork", "build", "follow"]);
+const BOOL = new Set(["yes", "help", "version", "fork", "build", "follow", "validate-copy"]);
 
 export function parseArgs(argv: string[]): Args {
   const out: Args = { _: [], flags: {} };
@@ -199,7 +199,7 @@ async function cmdVerify(root: string, args: Args) {
   const sub = args._[1];
   if (sub === "prepare") {
     const ctx = runContext(root, args, true);
-    const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true, str(args, "data"));
+    const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true, str(args, "data"), args.flags["validate-copy"] === true);
     say(JSON.stringify({ ...p, run: ctx.run, work: ctx.work, out: ctx.out }));
     // The copy runs on without this process: a handle a recipe's daemon left open must not keep the
     // command running, or the orchestrator waits for it until its timeout.
@@ -236,7 +236,7 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   recipe trigger --base b [--labels a,b] [--file f] < changed-files
                                          exit 0 when the PR runs, 1 when it does not
 
-  verify prepare [--recipe f] [--pr n --head sha --base sha] [--sizes phone-s,desktop] [--keys f] [--fork] [--data script]
+  verify prepare [--recipe f] [--pr n --head sha --base sha] [--sizes phone-s,desktop] [--keys f] [--fork] [--data script] [--validate-copy]
                                          bring the copy up; prints {"ok","url","mirror","run","work","out"}
                                          (two sizes or more also start the mirror; --fork: a PR from a fork,
                                          every outside service runs as a fake; --data: a script that sets up
