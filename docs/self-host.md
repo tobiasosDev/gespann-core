@@ -10,7 +10,7 @@ On upgrade, the server and orchestrator serialize SQLite schema changes. Project
 
 Use a dedicated Docker host. You need Docker, Git, curl and OpenSSL. This quickstart runs recipes that start app processes directly, such as a Node web app with a local SQLite database. Choose a repository that can run without Docker or Compose inside its sandbox. For an existing SSH worker, [prepare the worker and install its key](#prepare-a-debian-or-ubuntu-host) before using the [SSH provider](#ssh).
 
-Only the orchestrator mounts the Docker socket. Recipes and PR code run as an unprivileged user in sandbox containers with separate writable filesystems, process namespaces and bridge networks. They share the engine and its host kernel. Host and outbound network access still depend on the host firewall and engine configuration. Keep the Docker API inaccessible from sandbox networks. Standard GitHub fork approval rules apply to this Docker setup.
+Only the orchestrator mounts the Docker socket. Recipes and PR code run as an unprivileged user in sandbox containers with separate writable filesystems, process namespaces and bridge networks. They share the engine and its host kernel. Host and outbound network access still depend on the host firewall and engine configuration. Keep the Docker API inaccessible from sandbox networks. Standard GitHub fork approval rules apply to this Docker setup. The tester and recipe commands within each sandbox share a Unix account. Choose revisions you trust with the tester sign-in and the run’s evidence.
 
 Clone the source and build the UI, orchestrator and sandbox images on the same engine:
 

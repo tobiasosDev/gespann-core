@@ -85,6 +85,6 @@ Set `GESPANN_REF` when starting Lite to run a different version of the runner. J
 
 ## Security
 
-- The sandbox container runs `--privileged` (it runs Docker inside for your app's `docker compose`), and the `gespann-lite` container has the host's Docker socket. Anything that controls gespann lite controls Docker on your machine. Run it only on a machine you trust, and only test code you would run yourself.
+- The sandbox container runs `--privileged` (it runs Docker inside for your app's `docker compose`), and the `gespann-lite` container has the host's Docker socket. Anything that controls gespann lite controls Docker on your machine. Run it only on a machine you trust, and only test code you would run yourself. Within that sandbox the tester and recipe commands share a Unix account. Choose branches you trust with the tester sign-in and the run’s evidence.
 - `--root` is mounted read-only: gespann reads your repositories (git bundle of the local branches) and never writes to them. Git runs on them inside the `gespann-lite` container, so a filter set in a repository's own `.git/config` runs there too: test only repositories you trust.
 - The web app and MCP answer on 127.0.0.1 only and refuse requests for any other host name, so a web page cannot reach them through DNS rebinding. Do not publish the port.
