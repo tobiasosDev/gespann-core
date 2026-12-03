@@ -358,6 +358,14 @@ pub struct Db {
     conn: Arc<Mutex<rusqlite::Connection>>,
 }
 
+const ELIGIBLE_JOB: &str = "j.status = 'queued'
+         and (j.not_before is null or j.not_before <= ?1)
+         and not exists (select 1 from jobs r where r.project_id = j.project_id and r.status = 'running' and (r.kind = 'setup' or j.kind = 'setup'))
+         and not exists (select 1 from jobs s where s.project_id = j.project_id and s.kind = 'setup' and s.status = 'queued' and s.id < j.id)
+         and (u.max_jobs is null or (select count(*) from jobs o join projects op on op.id = o.project_id where o.status = 'running' and op.owner_id = u.id) < u.max_jobs)
+         and (u.job_cap is null or (select count(*) from jobs o join projects op on op.id = o.project_id where o.status = 'running' and op.owner_id = u.id) < u.job_cap)";
+const STALE_LEASE: &str = "(owner is null or heartbeat is null or heartbeat < ?1) and (owner is null or owner != ?2)";
+
 impl Db {
     /// Opens the database the UI made (it must exist, with its schema) and adds the orchestrator's tables.
     pub fn open(path: &str) -> Result<Db> {
@@ -577,18 +585,13 @@ impl Db {
     /// running jobs, so one owner's many jobs do not hold up everyone else's, then the oldest job.
     pub fn next_jobs(&self, skip: u32, limit: u32) -> Result<Vec<(Job, i64)>> {
         self.with(|c| {
-            let mut st = c.prepare(
-                "select j.*, p.owner_id as gespann_owner from jobs j join projects p on p.id = j.project_id join users u on u.id = p.owner_id where j.status = 'queued'
-         and (j.not_before is null or j.not_before <= ?1)
-         and not exists (select 1 from jobs r where r.project_id = j.project_id and r.status = 'running' and (r.kind = 'setup' or j.kind = 'setup'))
-         and not exists (select 1 from jobs s where s.project_id = j.project_id and s.kind = 'setup' and s.status = 'queued' and s.id < j.id)
-         and (u.max_jobs is null or (select count(*) from jobs o join projects op on op.id = o.project_id where o.status = 'running' and op.owner_id = u.id) < u.max_jobs)
-         and (u.job_cap is null or (select count(*) from jobs o join projects op on op.id = o.project_id where o.status = 'running' and op.owner_id = u.id) < u.job_cap)
+            let mut st = c.prepare(&format!(
+                "select j.*, p.owner_id as gespann_owner from jobs j join projects p on p.id = j.project_id join users u on u.id = p.owner_id where {ELIGIBLE_JOB}
  order by coalesce(u.job_priority, 0) desc,
          (select count(*) from jobs o join projects op on op.id = o.project_id where o.status = 'running' and op.owner_id = u.id),
          j.id
        limit ?2 offset ?3",
-            )?;
+            ))?;
             let rows = st.query_map(rusqlite::params![now(), limit, skip], |r| Ok((job_row(r)?, r.get::<_, i64>("gespann_owner")?)))?;
             rows.collect()
         })
@@ -639,6 +642,23 @@ impl Db {
                 .map(|n| n == 1)
         })
     }
+    /// Rechecks eligibility and claims in one SQLite statement, including cap and setup changes
+    /// made by the UI after the worker read its candidate page.
+    pub(crate) fn claim_eligible_job(&self, id: i64, owner: &str) -> Result<Option<Job>> {
+        let at = now();
+        self.with(|c| c.query_row(
+            &format!("update jobs set status = 'running', started = coalesce(started, ?1), heartbeat = ?1, owner = ?2
+                 where id in (select j.id from jobs j join projects p on p.id = j.project_id
+                              join users u on u.id = p.owner_id where j.id = ?3 and {ELIGIBLE_JOB})
+                 returning *"),
+            rusqlite::params![at, owner, id], job_row,
+        ).optional())
+    }
+
+    pub(crate) fn file_path(&self) -> Result<Option<std::path::PathBuf>> {
+        self.with(|c| Ok(c.path().filter(|p| !p.is_empty()).map(std::path::PathBuf::from)))
+    }
+
     /// Beats for the running jobs this owner holds.
     pub fn beat(&self, owner: &str, ids: &[i64]) -> Result<()> {
         let at = now();
@@ -650,32 +670,36 @@ impl Db {
             Ok(())
         })
     }
-    /// Takes over running jobs whose owner stopped beating before `before` (or that have no owner):
-    /// they become this owner's, `restarts + 1`, and a log line says the job is picked up again.
-    pub fn adopt_stale(&self, owner: &str, before: &str) -> Result<Vec<Job>> {
-        const STALE: &str = "status = 'running' and (owner is null or heartbeat is null or heartbeat < ?1) and (owner is null or owner != ?2)";
-        let line = log_line("the orchestrator restarted during this job; it picks the job up where it was");
-        let at = now();
+    /// Running jobs reserve their provider even if their previous worker beat recently.
+    /// The flag says whether the scheduler may resume the job now.
+    pub(crate) fn running_jobs(&self, owner: &str, before: &str) -> Result<Vec<(Job, bool)>> {
         self.with(|c| {
-            let ids = {
-                let mut st = c.prepare(&format!("select id from jobs where {STALE} order by id"))?;
-                let ids = st.query_map(rusqlite::params![before, owner], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                ids
-            };
-            let mut taken = Vec::new();
-            for id in ids {
-                // Conditional: another instance may take the same job at the same moment.
-                let n = c.execute(
-                    &format!("update jobs set owner = ?2, heartbeat = ?3, restarts = restarts + 1, log = substr(log || ?4, -200000) where id = ?5 and {STALE}"),
-                    rusqlite::params![before, owner, at, line, id],
-                )?;
-                if n == 1 {
-                    taken.push(c.query_row("select * from jobs where id = ?", [id], job_row)?);
-                }
-            }
-            Ok(taken)
+            let mut st = c.prepare(&format!("select *, ({STALE_LEASE}) from jobs where status = 'running' order by id"))?;
+            let rows = st.query_map(rusqlite::params![before, owner], |r| Ok((job_row(r)?, r.get(r.as_ref().column_count() - 1)?)))?;
+            rows.collect()
         })
     }
+
+    pub(crate) fn adopt_job(&self, id: i64, owner: &str, before: &str) -> Result<Option<Job>> {
+        let line = log_line("the orchestrator picked this job up where it was");
+        self.with(|c| c.query_row(
+            &format!("update jobs set owner = ?2, heartbeat = ?3, restarts = restarts + 1, log = substr(log || ?4, -200000)
+                     where id = ?5 and status = 'running' and {STALE_LEASE} returning *"),
+            rusqlite::params![before, owner, now(), line, id], job_row,
+        ).optional())
+    }
+
+    /// Takes over all stale rows. The worker uses the individual claims to observe provider limits.
+    pub fn adopt_stale(&self, owner: &str, before: &str) -> Result<Vec<Job>> {
+        let mut taken = Vec::new();
+        for (job, stale) in self.running_jobs(owner, before)? {
+            if stale {
+                taken.extend(self.adopt_job(job.id, owner, before)?);
+            }
+        }
+        Ok(taken)
+    }
+
     /// Releases this worker's running rows that have no corresponding task. Repeated each tick,
     /// including after a failed claim readback or a failed takeover partway through its batch.
     pub fn release_untracked(&self, owner: &str, live: &[i64]) -> Result<()> {
@@ -973,7 +997,7 @@ mod tests {
             assert_eq!(job.owner.as_deref(), Some("me"));
             assert_eq!(job.restarts, 1);
             let log = db.job_log(j).unwrap().unwrap();
-            assert!(log.ends_with(" the orchestrator restarted during this job; it picks the job up where it was\n"), "{log}");
+            assert!(log.ends_with(" the orchestrator picked this job up where it was\n"), "{log}");
             assert_eq!(log.as_bytes()[2], b':');
         }
         assert_eq!(db.job(fresh).unwrap().unwrap().restarts, 0);

@@ -97,7 +97,7 @@ async fn each_provider_runs_its_own_number_and_a_full_one_holds_up_no_one_else()
     assert_eq!((providers[1]["parallel"].as_u64(), providers[1]["default"].as_bool()), (Some(3), Some(true)));
 
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -115,7 +115,7 @@ async fn without_a_default_provider_only_named_users_get_sandboxes() {
     settle(&db, &[(1, 2), (2, 0)]).await;
 
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -134,7 +134,75 @@ async fn a_long_queue_for_a_full_provider_hides_no_job_of_another() {
     settle(&db, &[(1, 1), (2, 1)]).await;
 
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_second_worker_cannot_take_over_while_the_first_still_holds_the_queue() {
+    let ui = silent_ui().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let seed = Db::memory().unwrap();
+    let schema: Vec<String> = seed.with(|c| {
+        c.prepare("select sql from sqlite_master where type = 'table' and sql is not null and name not like 'sqlite_%'")?
+            .query_map([], |r| r.get(0))?.collect()
+    }).unwrap();
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    for sql in schema {
+        connection.execute_batch(&sql).unwrap();
+    }
+    drop(connection);
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    user_with_setups(&db, 1, "owner", 2);
+    db.claim_job(1, "paused").unwrap();
+    db.with(|c| c.execute("update jobs set heartbeat = '2000-01-01T00:00:00.000Z' where id = 1", [])).unwrap();
+    // Model a paused process: its heartbeat is stale, but the OS still holds its lock.
+    let first = std::fs::File::create(dir.path().join("db.sqlite.orchestrator.lock")).unwrap();
+    first.try_lock().unwrap();
+
+    let pool = Pool::single(Arc::new(Fake::default()), worker::Parallel { jobs: 1, why: "test".into() });
+    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::run(ctx, "replacement".into(), stop.clone()));
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let during_pause = db.job(1).unwrap().unwrap().owner;
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while db.job(1).unwrap().unwrap().owner.as_deref() != Some("replacement") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("takes over when the original worker exits");
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    assert_eq!(during_pause.as_deref(), Some("paused"));
+    assert_eq!(db.job(2).unwrap().unwrap().status, "queued");
+}
+
+#[tokio::test]
+async fn recovering_jobs_obey_the_provider_cap() {
+    let ui = silent_ui().await;
+    let db = Db::memory().unwrap();
+    user_with_setups(&db, 1, "owner", 3);
+    db.claim_job(1, "old").unwrap();
+    db.claim_job(2, "old").unwrap();
+    db.release_leases("old").unwrap();
+    let pool = Pool::single(Arc::new(Fake::default()), worker::Parallel { jobs: 1, why: "test".into() });
+    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::run(ctx, "me".into(), stop.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while db.job(1).unwrap().unwrap().owner.as_deref() != Some("me") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("the first job resumes");
+    let second = db.job(2).unwrap().unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    assert_eq!((second.owner, second.restarts), (None, 0));
+    assert_eq!(db.job(3).unwrap().unwrap().status, "queued");
 }
 
 fn running_on(db: &Db, platform: &str) -> i64 {
@@ -162,7 +230,7 @@ async fn macos_projects_go_to_the_macos_provider_and_wait_without_one() {
     assert_eq!(state["parallel"].as_u64(), Some(5), "the top number stays Linux's");
     assert_eq!(state["providers"][1]["platform"].as_str(), Some("macos"));
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
 
     // An instance without Mac sandboxes runs the web projects and leaves the iOS apps queued.
     let db = Db::memory().unwrap();
@@ -176,7 +244,7 @@ async fn macos_projects_go_to_the_macos_provider_and_wait_without_one() {
     settle(&db, &[(1, 2)]).await;
     assert_eq!(running_on(&db, "macos"), 0);
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
 }
 
 #[tokio::test]
