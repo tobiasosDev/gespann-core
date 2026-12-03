@@ -100,3 +100,13 @@ test("a text attachment cannot answer whether the failure existed on the base", 
   assert.equal(result.outcome, "BLOCKED");
   assert.equal(result.verdict?.checks[0]?.same, undefined);
 });
+
+test("a single base answer can cite its captured screenshot at the top level", () => {
+  const raw = JSON.stringify({ verdict:"FAIL", summary:"base", proof:["base.png"], checks:[
+    { expect:"cart opens", observed:"error", result:"fail", same:true, proof:[] },
+  ] });
+  const judged = judge(raw, () => true, [], [], [], [], { baseComparison:true,
+    capture: (check, file) => check.expect === "cart opens" && file === "base.png" });
+  assert.deepEqual(judged.verdict?.checks[0]?.captured, ["base.png"]);
+  assert.equal(judged.verdict?.checks[0]?.same, true);
+});

@@ -337,7 +337,8 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   // Capture evidence comes from the runner, never from fields supplied in verdict.json.
   for (const check of entriesOf(v, "checks")) {
     delete check.captured;
-    const files = check.proof ?? (entriesOf(v, "checks").length === 1 ? v.proof : []);
+    const own = proofFiles(check.proof);
+    const files = !own.length && entriesOf(v, "checks").length === 1 ? v.proof : own;
     const captured = proofFiles(files).filter((file) => attempt.capture?.(check, file));
     if (captured.length) check.captured = captured;
   }
