@@ -136,8 +136,35 @@ function start(o: LiteOptions, say: (s: string) => void, run: Docker): void {
   say(startedText(o.port, o.root));
 }
 
+const liteUsage = {
+  start: "gespann lite start [--port 3737] [--root <folder>] [--source <checkout or Git URL>] [--build]",
+  stop: "gespann lite stop",
+  status: "gespann lite status",
+  logs: "gespann lite logs [--tail 200] [--follow]",
+};
+
+const liteFlags = {
+  start: { port: "string", root: "string", source: "string", build: "boolean" },
+  stop: {},
+  status: {},
+  logs: { tail: "string", follow: "boolean" },
+};
+
+export function liteHelp(sub?: string): string {
+  if (sub === undefined) return Object.values(liteUsage).join("\n");
+  if (!Object.hasOwn(liteUsage, sub)) throw new Error("usage: gespann lite start|stop|status|logs; see gespann lite --help");
+  return liteUsage[sub as keyof typeof liteUsage];
+}
+
 /** Runs one `gespann lite` command. */
 export function liteCommand(sub: string | undefined, flags: Record<string, string | boolean>, say: (s: string) => void, run: Docker = docker): void {
+  const usage = liteHelp(sub);
+  const options: Record<string, string> = liteFlags[sub as keyof typeof liteFlags] ?? {};
+  for (const [key, value] of Object.entries(flags)) {
+    if (!Object.hasOwn(options, key)) throw new Error(`unknown option --${key}. Usage: ${usage}`);
+    if (options[key] === "string" && (typeof value !== "string" || !value.trim())) throw new Error(`--${key} requires a value. Usage: ${usage}`);
+    if (options[key] === "boolean" && value !== true) throw new Error(`--${key} does not take a value. Usage: ${usage}`);
+  }
   switch (sub) {
     case "start":
       return start(liteOptions(flags), say, run);
@@ -153,7 +180,8 @@ export function liteCommand(sub: string | undefined, flags: Record<string, strin
       return say(`${CONTAINER}: ${r.stdout.trim()}${ports ? `, on ${ports.split("\n")[0]}` : ""}`);
     }
     case "logs": {
-      const tail = typeof flags.tail === "string" && /^\d+$/.test(flags.tail) ? flags.tail : "200";
+      const tail = String(flags.tail ?? "200");
+      if (!/^\d+$/.test(tail)) throw new Error("--tail requires a non-negative integer");
       must(run(["logs", "--tail", tail, ...(flags.follow === true ? ["--follow"] : []), CONTAINER], loud), `docker logs ${CONTAINER}`);
       return;
     }
