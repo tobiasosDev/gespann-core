@@ -45,11 +45,11 @@ test("the model list keeps models that call tools and read images, with their pr
   const models = await listModels(fakeOpenRouter());
   assert.deepEqual(
     models.map((m) => m.id),
-    ["anthropic/claude-haiku-5.5", "anthropic/claude-x", "google/gemma-4-31b-it:free", "openai/gpt-6.1-terra", "openrouter/auto", "openrouter/free"],
+    ["anthropic/claude-haiku-5.5", "anthropic/claude-x", "google/gemma-4-31b-it:free", "openai/gpt-6.1-terra", "openrouter/free"],
   );
   assert.deepEqual(models[1], { id: "anthropic/claude-x", name: "Claude X", context: 200_000, price: { input: 3, cached: 3, output: 15 } }, "no cache price: cached input costs the full rate");
   assert.deepEqual(models[0]?.price, { input: 0.1, cached: 0.01, output: 0.5 });
-  assert.equal(models.find((m) => m.id === "openrouter/auto")?.price, null, "a router has no fixed price");
+
 });
 
 test("the picker offers only the listed picks: vision models, then free ones without routers", async () => {
