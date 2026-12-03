@@ -28,7 +28,7 @@ The scripts use the real service when `$MAC_PROVIDER_TOKEN` is set and the fake 
 
 Otherwise the variable is unset for every recipe command, even when the sandbox's own environment has it, so the fake runs.
 
-A recipe's flag command runs after prepare, so it may no longer have a directly injected key. The command identifies affected services and reports that the dependency comparison needs verification. If a flag switch restarts the app and an affected check depends on that service, confirm that both flag states use the same service mode before comparing them. A running recording proxy keeps its connection across an app restart.
+A recipe's flag command runs after prepare, so it no longer has a directly injected key. When a switch runs without the key of a service the copy used for real, gespann writes it to the run log and to `flag-switches.json` in the work dir. Checks of that flag state that passed then count as blocked (the state may have run against the fake while the other ran against the real service), so the run is BLOCKED, not PASS, and the PR comment's flag line says which service was possibly faked. To compare both states against the real service, give the service a `proxy` (a running recording proxy keeps its key across an app restart) or let the flag switch work without restarting the app.
 
 ## Recorded answers: gespann's proxy for HTTP APIs
 

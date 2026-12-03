@@ -1043,6 +1043,8 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   } finally {
     teardownErrors = await timing.during(() => teardown(ctx, r));
   }
+  blockFakedFlagChecks(judged, readFlagSwitches(ctx.work));
+  if (flagScanFailed(ctx)) (judged.notes ??= []).push("gespann could not scan the PR diff for feature flags; only flags the tester found in the code were judged.");
   const failedRequired = alongside.filter((a) => a.required && a.exit !== 0);
   let outcome = judged.outcome;
   if (failedRequired.length) {
@@ -1130,7 +1132,54 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   const warning = missing.length
     ? `Dependency comparison unverified for ${key} ${state}: the flag command had no key for ${missing.map((u) => u.name).join(", ")}. If it restarted a service, that service may be using a fake. Confirm the mode before comparing affected checks.\n`
     : "";
+  if (warning) {
+    appendFileSync(logFile(ctx), warning);
+    // `finish` reads it: a check of this state that passed is no comparison with the real service.
+    const switches = readFlagSwitches(ctx.work);
+    switches.push({ flag: key, state, services: missing.map((u) => u.name), at: new Date().toISOString() });
+    writeFileSync(join(ctx.work, FLAG_SWITCHES), `${JSON.stringify(switches, null, 2)}\n`);
+  }
   return { ok, output: warning ? `${output.trimEnd()}\n${warning}` : output };
+}
+
+/** Flag switches that ran without the key of a service the copy used for real (`switchFlag`), in the work dir. */
+export const FLAG_SWITCHES = "flag-switches.json";
+export interface FlagSwitch { flag: string; state: "on" | "off"; services: string[]; at: string }
+
+function readFlagSwitches(work: string): FlagSwitch[] {
+  try {
+    const list = JSON.parse(readFileSync(join(work, FLAG_SWITCHES), "utf8")) as unknown;
+    return Array.isArray(list)
+      ? list.filter((s): s is FlagSwitch => !!s && typeof s.flag === "string" && (s.state === "on" || s.state === "off") && Array.isArray(s.services))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * A flag check that passed in a state a switch reached without a service's key may have run against the
+ * fake, while the other state ran against the real service: no comparison. Its result becomes blocked, so
+ * the run cannot pass on it, and the repair or a recipe change can fix the copy. Failed checks stay.
+ */
+export function blockFakedFlagChecks(judged: Judged, switches: FlagSwitch[]): void {
+  const v = judged.verdict;
+  if (!v || !switches.length || (judged.outcome !== "PASS" && judged.outcome !== "BLOCKED")) return;
+  let changed = false;
+  for (const s of switches) {
+    const services = [...new Set(s.services)].join(", ");
+    for (const c of v.checks) {
+      if (c.flag !== s.flag || c.state !== s.state || c.result !== "pass") continue;
+      c.result = "blocked";
+      c.observed = `The flag switch to ${s.state} ran without the key for ${services}, so this state may have used the fake instead of the real service. Seen: ${c.observed}`;
+      c.fix = `give ${services} a proxy in the recipe's access list, or give the flag switch the service key`;
+      c.gap = "setup";
+      changed = true;
+    }
+    const f = v.flags?.find((x) => x.flag === s.flag);
+    if (f) f.faked = [...new Set([...(f.faked ?? []), ...s.services])];
+  }
+  if (changed) judged.outcome = "BLOCKED";
 }
 
 /** The feature flags found in the PR's diff (`flag-changes.json` in the work dir, written with the tester's prompt). */
@@ -1146,6 +1195,15 @@ function focusChecks(progress: string | undefined): string[] {
     });
   } catch {
     return [];
+  }
+}
+
+/** The prompt tool writes `null` to flag-changes.json when git could not read the PR's diff. */
+function flagScanFailed(ctx: RunContext): boolean {
+  try {
+    return JSON.parse(readFileSync(join(ctx.work, FLAG_CHANGES), "utf8")) === null;
+  } catch {
+    return false;
   }
 }
 

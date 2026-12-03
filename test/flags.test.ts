@@ -219,7 +219,10 @@ test("a difference with the flag off fails the PR, and the comment shows both st
   const body = renderComment({ outcome: j.outcome, judged: j, files: ["off.png", "on.png"], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
   assert.match(body, /- Feature flag `new-cart`: off <img [^>]*alt="Failed"> behaves as before the PR · on <img [^>]*alt="Passed"> the change works/);
   const unverified = judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false, why: "no time" }]);
-  assert.match(renderComment({ outcome: unverified.outcome, judged: unverified, files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" }), /Feature flag `new-cart`: coverage unverified, no time/);
+  assert.equal(unverified.outcome, "BLOCKED");
+  const blockedBody = renderComment({ outcome: unverified.outcome, judged: unverified, files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
+  assert.match(blockedBody, /Feature flag `new-cart`: <img [^>]*alt="Blocked"> blocked, never switched on in the test copy: no time/);
+  assert.match(blockedBody, /\*\*Missing in the test copy:\*\* add a flags\.switch command to the recipe that switches new-cart on the copy/);
   const skipped = judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false, exception: "removed", why: "the PR removes it" }]);
   assert.match(renderComment({ outcome: skipped.outcome, judged: skipped, files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" }), /Feature flag `new-cart`: not tested, the PR removes it/);
 });
@@ -285,8 +288,8 @@ test("a PR with an operator setting passes when its default works as intended, w
   const unlisted = judge(JSON.stringify({ verdict: "PASS", summary: "The opt-in could not be set on the copy.", checks: [changed], proof: ["fork.png"] }), () => true, [], []);
   assert.deepEqual(unlisted.problems, []);
   assert.equal(unlisted.outcome, "PASS");
-  // Listed by gespann but judged an operator setting.
-  const listed = judged("PASS", [changed], [{ flag: "new-cart", tested: false, why: "an operator setting, not a feature flag" }]);
+  // Listed by gespann but judged an operator setting: the exception says so.
+  const listed = judged("PASS", [changed], [{ flag: "new-cart", tested: false, exception: "operator_setting", why: "an operator setting, not a feature flag" }]);
   assert.deepEqual(listed.problems, []);
   assert.equal(listed.outcome, "PASS");
 });
@@ -306,4 +309,41 @@ test("a change to the literal inside a multiline SDK call is detected without ta
   assert.deepEqual(flagChanges(diff).map(({ key, kind }) => [key, kind]), [
     ["old-checkout", "removed"], ["new-checkout", "added"],
   ]);
+});
+
+test("a flag that was never switched on and has no valid exception is BLOCKED, never PASS", () => {
+  const other = { ...onCheck, flag: undefined, state: undefined };
+  const untested = judged("PASS", [other], [{ flag: "new-cart", tested: false, why: "the recipe has no flags.switch, so I could not turn it on" }]);
+  assert.deepEqual(untested.problems, []);
+  assert.equal(untested.outcome, "BLOCKED");
+  assert.deepEqual(untested.verdict?.checks.at(-1), {
+    id: "gespann:untested-flag:new-cart",
+    expect: "[new-cart on] the change behind the feature flag new-cart works with the flag on",
+    observed: "Not tested: the recipe has no flags.switch, so I could not turn it on. The flag was never switched on in the test copy, and no exception applies, so the change behind it was not exercised.",
+    result: "blocked",
+    fix: "add a flags.switch command to the recipe that switches new-cart on the copy",
+    gap: "setup",
+    flag: "new-cart",
+    state: "on",
+  });
+  // A FAIL stays a FAIL; a valid exception keeps a PASS.
+  assert.equal(judged("FAIL", [{ ...other, result: "fail" }], [{ flag: "new-cart", tested: false, why: "no time" }]).outcome, "FAIL");
+  for (const exception of ["operator_setting", "removed", "no_user_impact"]) {
+    assert.equal(judged("PASS", [other], [{ flag: "new-cart", tested: false, exception, why: "the PR text calls it an admin setting" }]).outcome, "PASS", exception);
+  }
+  // The scanner's false candidates: ordinary code passes when the reason cites it, and only then.
+  const notAFlag = (why: string) => judged("PASS", [other], [{ flag: "new-cart", tested: false, exception: "not_a_flag", why }]);
+  assert.equal(notAFlag("`cache.get(\"new-cart\")` in src/cart.ts:14 reads a cache entry, not a flag").outcome, "PASS");
+  assert.equal(notAFlag("src/cart.ts reads a cache entry named like this").outcome, "PASS");
+  const uncited = notAFlag("it is not really a flag");
+  assert.equal(uncited.outcome, "BLOCKED");
+  assert.equal(uncited.verdict?.flags?.[0]?.exception, undefined, "an exception without its code citation is not kept");
+  assert.match(judged("PASS", [other], [{ flag: "new-cart", tested: false, exception: "later", why: "x" }]).problems.join(), /exception must be operator_setting, removed, no_user_impact or not_a_flag/);
+  // A repair that switched the flag on in the second test passes: the blocked check is derived, never carried.
+  const settled = { summary: "s", checks: [other, untested.verdict?.checks.at(-1)], proof: ["on.png"], flags: [{ flag: "new-cart", tested: false, why: "no switch" }] };
+  const second = JSON.stringify({ verdict: "PASS", summary: "s2", checks: [offCheck, onCheck], flags: [{ flag: "new-cart", tested: true, how: "flags.switch" }], proof: ["off.png", "on.png"] });
+  const merged = judge(second, () => true, [], ["new-cart"], [], [], { settled });
+  assert.deepEqual(merged.problems, []);
+  assert.equal(merged.outcome, "PASS");
+  assert.equal(merged.verdict?.checks.some((c) => c.id?.startsWith("gespann:untested-flag:")), false);
 });

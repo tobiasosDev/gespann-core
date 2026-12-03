@@ -45,10 +45,44 @@ export interface FlagVerdict {
   tested: boolean;
   /** How the tester switched it (admin page, recipe command). */
   how?: string;
-  /** Applicable reason a candidate does not require an off/on comparison. */
-  exception?: "operator_setting" | "removed" | "no_user_impact";
+  /**
+   * Why a candidate needs no off/on comparison. Without a valid exception, a flag that was not tested
+   * keeps the run from passing (BLOCKED). `not_a_flag` (the scanner's candidate is ordinary code) counts
+   * only when `why` cites the code (`codeCited`).
+   */
+  exception?: FlagException;
   /** What in the change makes the exception applicable. */
   why?: string;
+  /** Services the copy may have faked in a state of this flag: a flag switch ran without their key (`switchFlag` in run.ts). */
+  faked?: string[];
+}
+
+export type FlagException = "operator_setting" | "removed" | "no_user_impact" | "not_a_flag";
+const EXCEPTIONS = new Set<string>(["operator_setting", "removed", "no_user_impact", "not_a_flag"]);
+
+/** A file, a `file:line` or a quoted piece of code: what a `not_a_flag` exception has to point at. */
+const CODE_CITATION = /`[^`\n]+`|[\w.-]+\/[\w./-]+|\b[\w-]+\.(?:[cm]?[jt]sx?|py|rb|go|rs|java|kt|swift|php|cs|ex|exs|vue|svelte|ya?ml|json|toml|env)(?::\d+)?\b/;
+export const codeCited = (why: string | undefined): boolean => !!why && CODE_CITATION.test(why);
+
+/**
+ * The ID of the blocked check `judge` adds for a flag that was not tested and has no valid exception
+ * (`UNTESTED_FLAG` in orchestrator/src/verify.rs). Derived, never carried: a merge drops it and judges again.
+ */
+export const UNTESTED_FLAG = "gespann:untested-flag:";
+export const isUntestedFlagCheck = (c: { id?: unknown }) => typeof c.id === "string" && c.id.startsWith(UNTESTED_FLAG);
+
+/** The blocked check for a flag the copy never switched on: the run cannot pass without it. */
+export function untestedFlagCheck(f: { flag: string; why?: string }): Check {
+  return {
+    id: `${UNTESTED_FLAG}${f.flag}`,
+    expect: `[${f.flag} on] the change behind the feature flag ${f.flag} works with the flag on`,
+    observed: `Not tested: ${f.why ?? "no reason given"}. The flag was never switched on in the test copy, and no exception applies, so the change behind it was not exercised.`,
+    result: "blocked",
+    fix: `add a flags.switch command to the recipe that switches ${f.flag} on the copy`,
+    gap: "setup",
+    flag: f.flag,
+    state: "on",
+  };
 }
 
 /** A failed check whose behaviour is the same on the base branch: shown, but not the PR's fault. */
@@ -207,6 +241,7 @@ function validateEntries(v: Entry, problems: string[]): void {
         requiredText(e, name, ["flag"]);
         if (typeof e.tested !== "boolean") problems.push(`${name} tested must be true or false`);
         for (const field of ["how", "why"]) if (e[field] !== undefined) requiredText(e, name, [field]);
+        if (e.exception != null && !EXCEPTIONS.has(string(e.exception))) problems.push(`${name} exception must be operator_setting, removed, no_user_impact or not_a_flag`);
       } else {
         requiredText(e, name, ["image"]);
         if (!nonempty(e.why)) problems.push(`image ${string(e.image)} without what it shows`);
@@ -333,8 +368,10 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   validateSkip(v, problems);
   if (!KINDS.has(string(v.verdict))) problems.push("verdict must be PASS, FAIL, BLOCKED or SKIP");
   validatePlan(attempt, v, problems, notes);
-  // The repair merge can substitute a result from the first test or discard an entry from the second.
-  const entries = problems.length || !attempt.settled ? v : mergeSettled(attempt.settled, v);
+  // The repair merge can substitute a result from the first test or discard an entry from the second. A blocked
+  // check for an untested flag is derived from the flags, so the merge drops it and the flags decide again.
+  const settled = attempt.settled && { ...attempt.settled, checks: entriesOf(attempt.settled, "checks").filter((c) => !isUntestedFlagCheck(c)) };
+  const entries = problems.length || !settled ? v : mergeSettled(settled, v);
   const written = string(entries.verdict);
   const checks: Check[] = [];
   for (const c of entriesOf(entries, "checks")) {
@@ -369,8 +406,11 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   for (const f of entriesOf(entries, "flags")) {
     const how = typeof f.how === "string" && f.how.trim() ? f.how.trim() : undefined;
     const why = typeof f.why === "string" && f.why.trim() ? f.why.trim() : undefined;
-    const exception = f.tested === false && (f.exception === "operator_setting" || f.exception === "removed" || f.exception === "no_user_impact") ? f.exception : undefined;
-    flagged.push({ flag: string(f.flag).trim(), tested: f.tested === true, ...(how ? { how } : {}), ...(why ? { why } : {}), ...(exception ? { exception } : {}) });
+    // Only a valid exception is kept: `not_a_flag` needs the code it points at.
+    const named = f.tested === false && EXCEPTIONS.has(string(f.exception)) ? (string(f.exception) as FlagException) : undefined;
+    const exception = named === "not_a_flag" && !codeCited(why) ? undefined : named;
+    const faked = listOf(f.faked).filter(nonempty);
+    flagged.push({ flag: string(f.flag).trim(), tested: f.tested === true, ...(how ? { how } : {}), ...(why ? { why } : {}), ...(exception ? { exception } : {}), ...(faked.length ? { faked } : {}) });
   }
   for (const key of flags) {
     const n = flagged.filter((f) => f.flag === key).length;
@@ -446,7 +486,15 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   const all = [...proof, ...checks.flatMap((c) => c.proof ?? []), ...goals.flatMap((g) => g.proof ?? []), ...refs.flatMap((r) => r.proof ?? [])];
   const missing = [...new Set(all.filter((f) => f.includes("/") || f.startsWith(".") || !proofExists(f)))];
   if (missing.length) problems.push(`proof files missing: ${missing.join(", ")}`);
-  return { verdict, outcome: problems.length ? "FAIL" : (kind as VerdictKind), problems, ...(notes.length ? { notes } : {}) };
+  // A flag the PR touches that nobody switched on, without a valid exception: the change behind it was never
+  // exercised. That is no PASS; the copy, not the PR, could not reach the state, so it is BLOCKED.
+  let outcome = problems.length ? "FAIL" : (kind as VerdictKind);
+  const untested = flagged.filter((f) => f.flag && !f.tested && f.why && !f.exception);
+  if (untested.length && (outcome === "PASS" || outcome === "BLOCKED")) {
+    outcome = "BLOCKED";
+    for (const f of untested) checks.push(untestedFlagCheck(f));
+  }
+  return { verdict, outcome, problems, ...(notes.length ? { notes } : {}) };
 }
 
 /** Where the orchestrator leaves what the first test settled, in the second test's work dir. */
