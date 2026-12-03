@@ -40,6 +40,7 @@ struct State {
     exec_ids: Vec<String>,
     /// The first test is blocked by a gap in the copy, so the run repairs it.
     gap: bool,
+    checkout_fault: Option<&'static str>,
     /// With `gap`: the first test also passed one check and failed another.
     mixed: bool,
     /// The repository keeps its own recipe in `.gespann/verify.yml`.
@@ -124,6 +125,14 @@ impl Sandboxes for FakeSandboxes {
             s.execs.push(command.into());
             s.exec_ids.push(id.into());
         });
+        if command.contains(&format!("checkout --quiet --force --detach {}", "c".repeat(40))) {
+            match self.state(|s| s.checkout_fault) {
+                Some("transport") => anyhow::bail!("provider connection lost"),
+                Some("exit") => return Ok(CommandResult { exit_code: Some(128), ..ok("index.lock exists") }),
+                Some("head") => return Ok(ok(&"b".repeat(40))),
+                _ => {}
+            }
+        }
         Ok(if command.contains("gespann verify recipe") {
             ok("{\"ok\":true,\"timeout\":30,\"prompt\":null}\n")
         } else if command.contains("curl -s -o /dev/null") {
@@ -719,6 +728,27 @@ async fn a_repository_recipe_is_used_as_the_pr_has_it_and_the_repair_leaves_it_a
     assert_eq!(outcome.as_deref(), Some("FAIL"));
     let results: Vec<&str> = verdict["verdict"]["checks"].as_array().unwrap().iter().map(|c| c["result"].as_str().unwrap()).collect();
     assert_eq!(results, ["pass", "fail", "blocked"]);
+}
+
+async fn assert_repair_checkout_failure(fault: &'static str, reason: &str) {
+    let w = repaired_world(None).await;
+    w.sb.state(|s| s.checkout_fault = Some(fault));
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert_eq!(w.sb.started("repair-prompt.txt"), 1, "{log}");
+    assert!(w.ctx.db.step_get(1, "a2.reset").unwrap().is_none(), "no second attempt: {log}");
+    assert!(log.contains(reason) && log.contains("The result of the first test stands."), "{log}");
+    assert_eq!(result_of(&w).0.as_deref(), Some("FAIL"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_repaired_retest_requires_a_verified_checkout() {
+    tokio::join!(
+        assert_repair_checkout_failure("transport", "provider connection lost"),
+        assert_repair_checkout_failure("exit", "index.lock exists"),
+        assert_repair_checkout_failure("head", "HEAD did not match")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
