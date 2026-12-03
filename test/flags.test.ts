@@ -326,8 +326,22 @@ test("a flag that was never switched on and has no valid exception is BLOCKED, n
     flag: "new-cart",
     state: "on",
   });
-  // A FAIL stays a FAIL; a valid exception keeps a PASS.
+  // A repair that switched the flag on in the second test passes: the blocked check is derived, never carried.
+  const settled = { summary: "s", checks: [other, untested.verdict?.checks.at(-1)], proof: ["on.png"], flags: [{ flag: "new-cart", tested: false, why: "no switch" }] };
+  const second = JSON.stringify({ verdict: "PASS", summary: "s2", checks: [offCheck, onCheck], flags: [{ flag: "new-cart", tested: true, how: "flags.switch" }], proof: ["off.png", "on.png"] });
+  const merged = judge(second, () => true, [], ["new-cart"], [], [], { settled });
+  assert.deepEqual(merged.problems, []);
+  assert.equal(merged.outcome, "PASS");
+  assert.equal(merged.verdict?.checks.some((c) => c.id?.startsWith("gespann:untested-flag:")), false);
+});
+
+test("a real failure stays failed beside an untested flag", () => {
+  const other = { ...onCheck, flag: undefined, state: undefined };
   assert.equal(judged("FAIL", [{ ...other, result: "fail" }], [{ flag: "new-cart", tested: false, why: "no time" }]).outcome, "FAIL");
+});
+
+test("an untested flag with an applicable exception keeps its PASS", () => {
+  const other = { ...onCheck, flag: undefined, state: undefined };
   for (const exception of ["operator_setting", "removed", "no_user_impact"]) {
     assert.equal(judged("PASS", [other], [{ flag: "new-cart", tested: false, exception, why: "the PR text calls it an admin setting" }]).outcome, "PASS", exception);
   }
@@ -339,11 +353,4 @@ test("a flag that was never switched on and has no valid exception is BLOCKED, n
   assert.equal(uncited.outcome, "BLOCKED");
   assert.equal(uncited.verdict?.flags?.[0]?.exception, undefined, "an exception without its code citation is not kept");
   assert.match(judged("PASS", [other], [{ flag: "new-cart", tested: false, exception: "later", why: "x" }]).problems.join(), /exception must be operator_setting, removed, no_user_impact or not_a_flag/);
-  // A repair that switched the flag on in the second test passes: the blocked check is derived, never carried.
-  const settled = { summary: "s", checks: [other, untested.verdict?.checks.at(-1)], proof: ["on.png"], flags: [{ flag: "new-cart", tested: false, why: "no switch" }] };
-  const second = JSON.stringify({ verdict: "PASS", summary: "s2", checks: [offCheck, onCheck], flags: [{ flag: "new-cart", tested: true, how: "flags.switch" }], proof: ["off.png", "on.png"] });
-  const merged = judge(second, () => true, [], ["new-cart"], [], [], { settled });
-  assert.deepEqual(merged.problems, []);
-  assert.equal(merged.outcome, "PASS");
-  assert.equal(merged.verdict?.checks.some((c) => c.id?.startsWith("gespann:untested-flag:")), false);
 });

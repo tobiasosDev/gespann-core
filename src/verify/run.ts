@@ -324,6 +324,8 @@ function env(ctx: RunContext): NodeJS.ProcessEnv {
     // Last: a step's $GESPANN_ENV line cannot hand out a key gespann withheld, or replace the stored one.
     ...unset,
     ...keyEnv,
+    // A consumer can expose its launch modes to the recipe's access-mode probe without exposing keys.
+    GESPANN_ACCESS_MODES: JSON.stringify(Object.fromEntries(services.map(a => [a.name, a.proxy ? "proxy" : keyEnv[a.name] ? "real" : "fake"]))),
   };
 }
 
@@ -1040,10 +1042,14 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
       const from = images.find((i) => i.file === r.image)?.from;
       if (from) r.from = from;
     }
+    const switches = readFlagSwitches(ctx.work);
+    if (switches.length) {
+      await closeFlagState(ctx, r, switches);
+      blockFakedFlagChecks(judged, switches);
+    }
   } finally {
     teardownErrors = await timing.during(() => teardown(ctx, r));
   }
-  blockFakedFlagChecks(judged, readFlagSwitches(ctx.work));
   if (flagScanFailed(ctx)) (judged.notes ??= []).push("gespann could not scan the PR diff for feature flags; only flags the tester found in the code were judged.");
   const failedRequired = alongside.filter((a) => a.required && a.exit !== 0);
   let outcome = judged.outcome;
@@ -1118,14 +1124,13 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   const uses = readAccess(ctx.work);
   const missing = uses.filter(lost);
   const note = (u: AccessUse) => lost(u) && !u.why.endsWith(NOTE);
-  if (uses.some(note)) {
+  if (uses.some(note) && !existsSync(join(dirname(resolve(ctx.recipeFile)), "access-mode"))) {
     const noted = uses.map((u) => (note(u) ? { ...u, why: `${u.why}${NOTE}` } : u));
     writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(noted, null, 2)}\n`);
   }
-  // Only recipe services establish that the app survived. A proxy or mirror can
-  // remain alive while an externally managed copy is replaced by env.up.
-  const appGroups = () => (load(ctx)?.services ?? []).filter(g => r.services.some(s => s.name === g.name));
-  const before = missing.length ? groupsStillRunning(appGroups()) : [];
+  const switches = readFlagSwitches(ctx.work);
+  const before = await dependencyModes(ctx, r);
+  recordChanges(switches.at(-1), before, true);
   log(ctx, `▶ flag ${key} ${state}`);
   // A switch that restarts the app leaves it running: no pipes it could hold.
   const res = await runCaptured("bash", ["-c", r.flags.switch], { cwd: ctx.root, env: { ...env(ctx), GESPANN_FLAG: key, GESPANN_FLAG_STATE: state }, timeout: 10 * 60_000 });
@@ -1133,26 +1138,59 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   if (output) appendFileSync(logFile(ctx), output);
   const ok = !res.error && res.status === 0;
   log(ctx, `${ok ? "✓" : "✗"} flag ${key} ${state}${ok ? "" : ` (exit ${res.status ?? res.signal ?? res.error?.message})`}`);
-  const warning = missing.length
+  const warning = missing.length && !existsSync(join(dirname(resolve(ctx.recipeFile)), "access-mode"))
     ? `Dependency comparison unverified for ${key} ${state}: the flag command had no key for ${missing.map((u) => u.name).join(", ")}. If it restarted a service, that service may be using a fake. Confirm the mode before comparing affected checks.\n`
     : "";
-  if (warning) {
-    appendFileSync(logFile(ctx), warning);
-    const after = groupsStillRunning(appGroups());
-    if (before.length && before.length === after.length && before.every(g => after.some(a => a.pid === g.pid && a.name === g.name))) {
-      return { ok, output: `${output.trimEnd()}\n${warning}` };
-    }
-    // `finish` reads it: a check of this state that passed is no comparison with the real service.
-    const switches = readFlagSwitches(ctx.work);
-    switches.push({ flag: key, state, services: missing.map((u) => u.name), at: new Date().toISOString() });
-    writeFileSync(join(ctx.work, FLAG_SWITCHES), `${JSON.stringify(switches, null, 2)}\n`);
+  if (warning) appendFileSync(logFile(ctx), warning);
+  if (Object.keys(before).length) {
+    // Compare every state with the first one, even when a later switch leaves an already changed mode alone.
+    const current: FlagSwitch = { flag: key, state, services: [], at: new Date().toISOString(), before: switches[0]?.before ?? before };
+    switches.push(current);
+    await closeFlagState(ctx, r, switches, false);
   }
   return { ok, output: warning ? `${output.trimEnd()}\n${warning}` : output };
 }
 
-/** Flag switches that ran without the key of a service the copy used for real (`switchFlag`), in the work dir. */
 export const FLAG_SWITCHES = "flag-switches.json";
-export interface FlagSwitch { flag: string; state: "on" | "off"; services: string[]; at: string }
+type DependencyMode = "real" | "proxy" | "fake" | "unverified" | "unavailable";
+interface FlagSwitch { flag: string; state: "on" | "off"; services: string[]; at: string; before?: Record<string, DependencyMode>; changes?: Record<string, string> }
+
+/** A probe belongs to the recipe, so external apps and recipe services report mode by the same contract. */
+async function dependencyModes(ctx: RunContext, r: Recipe): Promise<Record<string, DependencyMode>> {
+  const modes: Record<string, DependencyMode> = {};
+  const probe = join(dirname(resolve(ctx.recipeFile)), "access-mode");
+  const configured = existsSync(probe);
+  for (const use of readAccess(ctx.work)) {
+    const access = r.access.find(a => a.name === use.name);
+    if (!configured) {
+      // Only a direct key can be lost across two commands with different key handoffs.
+      if (use.real && !access?.proxy && !keyEnv[use.name]) modes[use.name] = "unverified";
+      continue;
+    }
+    const check = await runCaptured("bash", [probe, use.name], { cwd: ctx.root, env: { ...env(ctx), ...Object.fromEntries(r.access.map(a => [a.name, undefined])) }, timeout: 5000, max: 64 });
+    const mode = check.stdout.trim();
+    modes[use.name] = check.status === 0 && (mode === "real" || mode === "fake" || mode === "proxy" || mode === "unavailable") ? mode : "unverified";
+  }
+  return modes;
+}
+
+function recordChanges(current: FlagSwitch | undefined, modes: Record<string, DependencyMode>, closing: boolean): void {
+  if (!current?.before) return;
+  for (const [name, before] of Object.entries(current.before)) {
+    const after = modes[name] ?? "unverified";
+    if (after === "unavailable" || after === "unverified") {
+      // A restarting service can be unavailable immediately after the command returns.
+      if (!closing) continue;
+    } else if (before === after) continue;
+    if (!current.services.includes(name)) current.services.push(name);
+    (current.changes ??= {})[name] = `${before} to ${after}`;
+  }
+}
+
+async function closeFlagState(ctx: RunContext, r: Recipe, switches: FlagSwitch[], closing = true): Promise<void> {
+  recordChanges(switches.at(-1), await dependencyModes(ctx, r), closing);
+  writeJson(join(ctx.work, FLAG_SWITCHES), switches);
+}
 
 function readFlagSwitches(work: string): FlagSwitch[] {
   try {
@@ -1175,12 +1213,15 @@ export function blockFakedFlagChecks(judged: Judged, switches: FlagSwitch[]): vo
   if (!v || !switches.length || (judged.outcome !== "PASS" && judged.outcome !== "BLOCKED")) return;
   let changed = false;
   for (const s of switches) {
-    const services = [...new Set(s.services)].join(", ");
+    if (!s.services.length) continue;
+    const services = s.services.map(name => `${name} (${s.changes?.[name] ?? "unverified"})`).join(", ");
     for (const c of v.checks) {
       if (c.flag !== s.flag || c.state !== s.state || c.result !== "pass") continue;
       c.result = "blocked";
-      c.observed = `The flag switch to ${s.state} ran without the key for ${services}, so this state may have used the fake instead of the real service. Seen: ${c.observed}`;
-      c.fix = `give ${services} a proxy in the recipe's access list so its key survives an app restart, or make flags.switch switch the flag without restarting the app`;
+      c.observed = `Dependency comparison for ${s.flag} ${s.state}: ${services}. Seen: ${c.observed}`;
+      c.fix = services.includes("unverified")
+        ? "Have the recipe’s access-mode script read the ready app’s dependency mode and rerun the check."
+        : "Run the app in the same mode for this dependency in both flag states and retest.";
       c.gap = "setup";
       changed = true;
     }
