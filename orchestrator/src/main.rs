@@ -88,8 +88,13 @@ async fn run() -> i32 {
     let ui = Ui::new(&cfg.ui_url, &cfg.session_secret);
     let ctx = Arc::new(Ctx { db, pool, ui, cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     log("info", &format!("orchestrator {instance} started"));
-    worker::run(ctx, instance, shutdown).await;
-    0
+    match worker::run(ctx, instance, shutdown).await {
+        Ok(()) => 0,
+        Err(e) => {
+            log("error", &format!("orchestrator: {e:#}"));
+            1
+        }
+    }
 }
 
 /// SIGTERM (a deploy) or Ctrl-C: stop.
