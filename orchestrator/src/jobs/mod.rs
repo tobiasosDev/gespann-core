@@ -171,7 +171,7 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
             Ok(Flow::Ended) => return,
             Ok(Flow::Done) => {
                 // Stopped and freed while the job still counts as running, so no other job takes a sandbox mid-stop.
-                release_slots(&cx).await;
+                if !release_slots(&cx).await { return; }
                 finish(&cx, if cx.stopped() { "cancelled" } else { "done" }, None);
             }
             Err(e) => failed(&cx, &p, &format!("{e:#}")).await,
@@ -312,7 +312,7 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
     // The error reaches the job log, the run page, the PR comment and MCP.
     let message = &cx.public(message);
     cx.log(&format!("✗ {message}"));
-    release_slots(cx).await;
+    if !release_slots(cx).await { return; }
     if job.kind == "run" && cx.stopped() {
         return finish(cx, "cancelled", None);
     }
@@ -371,18 +371,27 @@ fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
 /// Frees the job's sandboxes, stopped first, also when the job failed halfway. A fork run's sandbox is
 /// deleted instead: on every way a job ends (done, failed, cancelled, after a takeover) it comes here,
 /// and the periodic sweep retries cleanup for any fork sandbox left after a job ends.
-async fn release_slots(cx: &Cx<'_>) {
+async fn release_slots(cx: &Cx<'_>) -> bool {
     let db = &cx.ctx.db;
     let scope = cx.ctx.sandbox_scope_of(cx.sb()).ok();
-    for s in db.slots(cx.job.project_id).unwrap_or_default().into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
+    let slots = match db.slots(cx.job.project_id) {
+        Ok(slots) => slots,
+        Err(e) => { cx.log(&format!("could not read slots for cleanup: {e:#}")); return false; }
+    };
+    for s in slots.into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
         if s.provider.is_some() && s.provider != scope {
             continue;
         }
-        if let Some(run) = cx.job.run_id.and_then(|id| db.run(id).ok().flatten()) {
+        let run = match cx.job.run_id.map(|id| db.run(id)).transpose() {
+            Ok(run) => run.flatten(),
+            Err(e) => { cx.log(&format!("could not read the run for cleanup: {e:#}")); return false; }
+        };
+        if let Some(run) = run {
             if let Err(err) = run::drop_proof(cx, &boxes::sbx(cx, s.clone()), &run).await {
                 cx.log(&format!("could not clean private run files: {err:#}"));
                 if let Err(e) = db.quarantine_slot(&s, cx.job.id) {
                     cx.log(&format!("could not persist sandbox retirement: {e:#}"));
+                    return false;
                 }
             }
         }
@@ -398,7 +407,7 @@ async fn release_slots(cx: &Cx<'_>) {
             }
         }
     }
-    let _ = db.release_slots(cx.job.id);
+    db.release_slots(cx.job.id).is_ok()
 }
 
 /// The worker spawns `process` on the runtime, so its future has to be Send.

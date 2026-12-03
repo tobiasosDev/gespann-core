@@ -1474,7 +1474,7 @@ pub(super) async fn drop_proof(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
             let outs = ids.iter().map(|id| format!("{}/runs/{id}/out", b.gespann)).collect::<Vec<_>>().join(" ");
             let raws = ids.iter().map(|id| format!("{}/runs/{id}/work/recording.raw.mp4", b.gespann)).collect::<Vec<_>>().join(" ");
             let work = ids.iter().map(|id| q(&format!("{}/runs/{id}/work", b.gespann))).collect::<Vec<_>>().join(" ");
-            let clean = format!("rm -rf {outs} {raws}; for w in {work}; do [ ! -d \"$w\" ] || find \"$w\" -mindepth 1 -maxdepth 1 ! -name state.json -exec rm -rf {{}} +; done");
+            let clean = format!("set -e; rm -rf {outs} {raws}; for w in {work}; do [ ! -d \"$w\" ] || find \"$w\" -mindepth 1 -maxdepth 1 ! -name state.json -exec rm -rf {{}} +; done");
             let response = cx.sb().exec(&b.id, &clean, 120).await?;
             if response.exit_code != Some(0) { bail!("could not clean private run files"); }
             Ok(())
