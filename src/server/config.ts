@@ -1,12 +1,17 @@
+import { isIP } from "node:net";
 import { isAbsolute, join, resolve } from "node:path";
 import { mailSettings } from "./mail.ts";
+import { localSessionSecret } from "./session-secret.ts";
 
 export interface Config {
   baseUrl: string;
+  bindHost: string;
   port: number;
   dataDir: string;
   dbPath: string;
   sessionSecret: string;
+  /** Startup allows a generated secret only for a loopback development instance. */
+  usesGeneratedSessionSecret: boolean;
   /** `SERVER_MODULE`: path of a module that adds pages and a say over jobs; "" for none. */
   serverModule: string;
   /** Days after a PR closes unmerged until its runs' screenshots and recordings are deleted; null keeps them. */
@@ -50,10 +55,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const dataDir = env.DATA_DIR ?? (production ? "/data" : join(process.cwd(), ".data"));
   const port = Number(env.PORT ?? 3000);
   const baseUrl = (env.BASE_URL ?? `http://localhost:${port}`).replace(/\/$/, "");
-  const sessionSecret = env.SESSION_SECRET ?? (production ? "" : "dev-only-session-secret");
-  // Lite serves only 127.0.0.1 (the launcher binds the port there), so plain http is fine for it.
-  if (production && ((!lite && !baseUrl.startsWith("https://")) || sessionSecret.length < 32)) {
-    throw new Error("production needs an https BASE_URL and a SESSION_SECRET of at least 32 characters");
+  const uiUrl = env.UI_URL ?? baseUrl;
+  const bindHost = env.BIND_HOST ?? (production ? "0.0.0.0" : "127.0.0.1");
+  const explicitSecret = env.SESSION_SECRET ?? "";
+  const secretLength = Array.from(explicitSecret.trim()).length;
+  const publicInstance = !isLoopbackIp(bindHost) || !isLoopbackUrl(baseUrl) || !isLoopbackUrl(uiUrl);
+  if (explicitSecret.trim() === "dev-only-session-secret" || ((production || publicInstance) && secretLength < 32)) {
+    throw new Error("Set SESSION_SECRET to a unique secret of at least 32 characters before serving outside loopback or in production.");
+  }
+  if (production && !lite && !baseUrl.startsWith("https://")) {
+    throw new Error("Set BASE_URL to the public HTTPS URL (https BASE_URL is required in production).");
   }
   const liteRoot = (env.LITE_ROOT ?? "/").trim() || "/";
   if (lite && !isAbsolute(liteRoot)) throw new Error(`LITE_ROOT ${liteRoot} is not an absolute path`);
@@ -66,15 +77,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (env.GITHUB_CLIENT_SECRET) github.clientSecret = env.GITHUB_CLIENT_SECRET;
   const allowedUsers = (env.ALLOWED_USERS ?? "").split(",").map((l) => l.trim().toLowerCase()).filter(Boolean);
   if (env.ALLOWED_USERS !== undefined && !allowedUsers.length) throw new Error("ALLOWED_USERS is set but names no GitHub login; remove it to let everyone sign in");
+  const dbPath = env.DATABASE_PATH ?? join(dataDir, "gespann.sqlite");
+  const mediaRetentionDays = days(env, "MEDIA_RETENTION_DAYS", "10");
+  const mediaRetentionMergedDays = days(env, "MEDIA_RETENTION_MERGED_DAYS", "90");
+  const usesGeneratedSessionSecret = secretLength === 0;
   return {
     baseUrl,
+    bindHost,
     port,
     dataDir,
-    dbPath: env.DATABASE_PATH ?? join(dataDir, "gespann.sqlite"),
-    sessionSecret,
+    dbPath,
+    sessionSecret: usesGeneratedSessionSecret ? localSessionSecret(dbPath) : explicitSecret,
+    usesGeneratedSessionSecret,
     serverModule: (env.SERVER_MODULE ?? "").trim(),
-    mediaRetentionDays: days(env, "MEDIA_RETENTION_DAYS", "10"),
-    mediaRetentionMergedDays: days(env, "MEDIA_RETENTION_MERGED_DAYS", "90"),
+    mediaRetentionDays,
+    mediaRetentionMergedDays,
     adminToken: env.ADMIN_TOKEN ?? "",
     allowedUsers,
     production,
@@ -86,6 +103,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     codexEndpoint: lite && !!env.CODEX_BASE_URL?.trim(),
     github,
   };
+}
+
+function isLoopbackIp(host: string): boolean {
+  return host === "::1" || (host.startsWith("127.") && isIP(host) === 4);
+}
+
+export function isLoopbackHostname(host: string): boolean {
+  return host === "localhost" || isLoopbackIp(host.replace(/^\[|\]$/g, ""));
+}
+
+function isLoopbackUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (url.protocol === "http:" || url.protocol === "https:") && isLoopbackHostname(url.hostname);
+  } catch {
+    return false;
+  }
 }
 
 /** A whole number of days, or null for `off`. */

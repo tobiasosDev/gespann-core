@@ -52,7 +52,8 @@ takes them over at once, and exits.
 ## Internal API (UI side)
 
 All under `/internal/`, `Authorization: Bearer <token>` with
-`token = hex(sha256("gespann-internal:" + SESSION_SECRET))`. Any other request gets 401. JSON in and out.
+`token = hex(sha256("gespann-internal:" + SESSION_SECRET))`. Missing or invalid credentials get 401.
+When the UI uses the generated local secret, it also requires a loopback Host header. Other hosts get 403.
 The orchestrator calls `UI_URL` (default `BASE_URL`). Ordinary calls retry with backoff while the UI
 is down, up to 20 minutes per call. Each outbox delivery for an ended job or run report makes one
 request with a ten-second deadline. The durable outbox row schedules later attempts.
