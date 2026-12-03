@@ -371,7 +371,20 @@ export class Db {
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.sql = new DatabaseSync(path);
-    this.sql.exec("pragma journal_mode = wal; pragma foreign_keys = on; pragma busy_timeout = 5000;");
+    try {
+      this.sql.exec("pragma busy_timeout = 5000; pragma journal_mode = wal; pragma foreign_keys = on;");
+      // Both the server and orchestrator acquire the write lock before reading the schema.
+      this.sql.exec("begin immediate");
+      this.migrate();
+      this.sql.exec("commit");
+    } catch (err) {
+      // Closing rolls back any uncommitted schema changes and backfills.
+      this.sql.close();
+      throw err;
+    }
+  }
+
+  private migrate(): void {
     this.sql.exec(SCHEMA);
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
@@ -404,13 +417,7 @@ export class Db {
       ["jira_token", "text"],
       ["jira_site", "text"],
     ] as const) {
-      if (cols.has(name)) continue;
-      try {
-        this.sql.exec(`alter table users add column ${name} ${def}`);
-      } catch (err) {
-        // The orchestrator adds the same columns and may have done so since `table_info` was read.
-        if (!String((err as Error).message).includes("duplicate column")) throw err;
-      }
+      if (!cols.has(name)) this.sql.exec(`alter table users add column ${name} ${def}`);
     }
     const pcols = new Set((this.sql.prepare("pragma table_info(projects)").all() as { name: string }[]).map((c) => c.name));
     if (!pcols.has("suggestion")) this.sql.exec("alter table projects add column suggestion text");
@@ -448,12 +455,7 @@ export class Db {
     if (!rcols.has("obsolete")) this.sql.exec("alter table runs add column obsolete integer not null default 0");
     if (!rcols.has("fork")) this.sql.exec("alter table runs add column fork integer not null default 0");
     const scols = new Set((this.sql.prepare("pragma table_info(slots)").all() as { name: string }[]).map((c) => c.name));
-    try {
-      if (!scols.has("fork")) this.sql.exec("alter table slots add column fork integer not null default 0");
-    } catch (err) {
-      // The orchestrator adds the same column and may have done so since `table_info` was read.
-      if (!String((err as Error).message).includes("duplicate column")) throw err;
-    }
+    if (!scols.has("fork")) this.sql.exec("alter table slots add column fork integer not null default 0");
     const ucols = new Set((this.sql.prepare("pragma table_info(pulls)").all() as { name: string }[]).map((c) => c.name));
     if (!ucols.has("title")) this.sql.exec("alter table pulls add column title text");
     if (!rcols.has("branch")) this.sql.exec("alter table runs add column branch text");

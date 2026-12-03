@@ -4,6 +4,8 @@
 
 gespann is two services that share one SQLite database and its files under `DATA_DIR` (one volume, one host): the **UI** (`gespann serve`, Node: web app, MCP, GitHub webhook, everything that talks to GitHub) and the **orchestrator** (Rust: the job queue, sandboxes and every job step). A deploy of the UI leaves running tests alone. How they talk to each other: [orchestrator.md](orchestrator.md). PR code runs in sandboxes on Docker or on your own CI server over SSH ([Sandboxes](#sandboxes)); the agent runs on each user's own account (Codex on their ChatGPT plan or OpenRouter key, or Claude Code, the Copilot CLI or the Grok CLI on their key), so the instance pays no model costs.
 
+On upgrade, the server and orchestrator serialize SQLite schema changes. Projects created before the merge gate setting keep the gate enabled. New projects start with it off.
+
 ## Run
 
 ```bash
