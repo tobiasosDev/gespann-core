@@ -21,7 +21,7 @@ export async function runnerProtocol(t, verdict, image, run) {
     env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, TEST_VALUE: "PASS" },
   })).stdout.trim();
   const prepare = await invoke("prepare");
-  writeFileSync(join(root, "out", "cart.png"), image);
+  writeFileSync(join(root, "out", verdict.proof[0]), image);
   writeFileSync(join(root, "out", "verdict.json"), JSON.stringify(verdict));
   const finish = await invoke("finish");
   return { prepare, finish, result: readFileSync(join(root, "work", "result.json")) };

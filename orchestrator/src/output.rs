@@ -92,25 +92,29 @@ impl Output {
         text
     }
 
-    pub fn json(&self, value: &mut Value) {
+    pub fn json(&self, value: &mut Value, path: &str) {
         match value {
-            Value::String(text) => *text = self.text(text),
-            Value::Array(items) => items.iter_mut().for_each(|item| self.json(item)),
+            Value::String(text) => {
+                let typed = match path {
+                    "verdict.verdict" | "judged.outcome" => matches!(text.as_str(), "PASS" | "FAIL" | "BLOCKED" | "SKIP"),
+                    "progress.checks[].result" | "verdict.checks[].result" => matches!(text.as_str(), "pass" | "fail" | "blocked" | "not_applicable"),
+                    "verdict.references[].result" | "verdict.goals[].result" => matches!(text.as_str(), "met" | "missed" | "blocked"),
+                    "progress.checks[].state" | "verdict.checks[].state" => matches!(text.as_str(), "off" | "on"),
+                    "verdict.checks[].gap" => matches!(text.as_str(), "setup" | "data"),
+                    _ => false,
+                };
+                if !typed { *text = self.text(text); }
+            }
+            Value::Array(items) => {
+                for item in items { self.json(item, &format!("{path}[]")); }
+            }
             Value::Object(fields) => {
                 for (name, field) in fields {
-                    // These fields are read back as typed protocol values by the runner and server.
-                    if let Some(text) = field.as_str() {
-                        let typed = match name.as_str() {
-                            "id" => true,
-                            "verdict" | "outcome" => matches!(text, "PASS" | "FAIL" | "BLOCKED" | "SKIP"),
-                            "result" => matches!(text, "pass" | "fail" | "blocked" | "not_applicable" | "met" | "missed"),
-                            "state" => matches!(text, "off" | "on"),
-                            "gap" => matches!(text, "setup" | "data"),
-                            _ => false,
-                        };
-                        if typed { continue; }
-                    }
-                    self.json(field);
+                    // Unknown keys cannot construct a schema path.
+                    let child = if name.contains(['.', '[', ']']) { "metadata".into() }
+                        else if path == "judged" && name == "verdict" { "verdict".into() }
+                        else { format!("{path}.{name}") };
+                    self.json(field, &child);
                 }
             }
             _ => {}
@@ -172,7 +176,7 @@ mod tests {
         assert_eq!(filter.text(&base64::engine::general_purpose::STANDARD.encode("opaque value")), marker);
         assert_ne!(Output::new(values, Some("second-run")).text("opaque value"), marker);
         let mut verdict = serde_json::json!({"verdict":"PASS","summary":"PASS"});
-        Output::new(vec!["PASS".into()], Some("run")).json(&mut verdict);
+        Output::new(vec!["PASS".into()], Some("run")).json(&mut verdict, "verdict");
         assert_eq!(verdict["verdict"], "PASS");
         assert_ne!(verdict["summary"], "PASS");
     }
@@ -183,7 +187,7 @@ mod tests {
         let secret = "GESPANN_FIXTURE_two words";
         let filter = Output::new(vec![secret.to_string()], None);
         let mut data = serde_json::json!({"observed": format!("ready {secret} {github} GESPANN_FIXTURE_two+words")});
-        filter.json(&mut data);
+        filter.json(&mut data, "metadata");
         assert_eq!(data["observed"], "ready [redacted run credential] [redacted GitHub token] [redacted run credential]");
         for version in [include_str!("../../test/process/fixtures/pass-comment.md"), include_str!("../../test/process/fixtures/fail-comment.md")] {
             assert_eq!(filter.text(version), version);

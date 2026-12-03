@@ -1261,6 +1261,40 @@ impl Db {
             Ok(n > 0)
         })
     }
+    /// Use the existing disposable-slot queue so older workers also exclude a dirty slot.
+    pub(crate) fn quarantine_slot(&self, slot: &Slot, job: i64) -> Result<()> {
+        self.with(|c| c.execute("update slots set fork=1 where id=? and sandbox_id=? and job_id=?",
+            rusqlite::params![slot.id, slot.sandbox_id, job]).map(|_| ()))
+    }
+
+    /// A second slot is held only while the worker reads the project's pre-bundle recipe.
+    pub(crate) fn claim_recipe_source(&self, slot: &Slot, job: &Job, provider: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let claimed = tx.execute("update slots set job_id=?1 where id=?2 and sandbox_id=?3 and project_id=?4 and fork=0
+            and (provider=?5 or provider is null) and not exists(select 1 from jobs where id=slots.job_id and status in ('queued','running'))
+            and exists(select 1 from jobs where id=?1 and owner is ?6 and restarts=?7 and status='running')",
+            rusqlite::params![job.id, slot.id, slot.sandbox_id, job.project_id, provider, job.owner, job.restarts])? == 1;
+        if claimed {
+            tx.execute("insert into job_steps(job_id,key,result) values(?,'recipe.source',?)", (job.id, slot.id.to_string()))?;
+        }
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    pub(crate) fn release_recipe_source(&self, job: &Job) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let owned: bool = tx.query_row("select exists(select 1 from jobs where id=? and owner is ? and restarts=?)",
+            rusqlite::params![job.id, job.owner, job.restarts], |r| r.get(0))?;
+        if owned {
+            tx.execute("update slots set job_id=null where job_id=?1 and id=(select result from job_steps where job_id=?1 and key='recipe.source')", [job.id])?;
+            tx.execute("delete from job_steps where job_id=? and key='recipe.source'", [job.id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn release_slots(&self, job_id: i64) -> Result<()> {
         self.with(|c| c.execute("update slots set job_id = null where job_id = ?", [job_id]).map(|_| ()))
     }
@@ -1861,6 +1895,33 @@ mod tests {
         assert!(db.slot(slot.id).unwrap().is_none());
         assert!(db.orphan_creates("provider-b").unwrap().is_empty());
         assert_eq!(db.orphan_creates("provider-a").unwrap()[0].sandbox_id.as_deref(), Some("sandbox-a"));
+    }
+
+    #[test]
+    fn a_private_cleanup_failure_excludes_the_slot_from_future_jobs() {
+        let db = Db::memory().unwrap();
+        let (_, p, _) = owner(&db, 1, "tester");
+        let job = db.enqueue(p, "run", None).unwrap();
+        let slot = db.add_slot(p, "unclean", job).unwrap();
+        db.quarantine_slot(&slot, job).unwrap();
+        db.release_slots(job).unwrap();
+        assert!(db.take_slot(p, job + 1).unwrap().is_none());
+        assert!(db.slot(slot.id).unwrap().unwrap().fork);
+    }
+
+    #[test]
+    fn a_recipe_source_is_claimed_until_the_read_finishes() {
+        let db = Db::memory().unwrap();
+        let (_, p, _) = owner(&db, 1, "tester");
+        let job = db.enqueue(p, "run", None).unwrap();
+        db.claim_job(job, "worker").unwrap();
+        let job = db.job(job).unwrap().unwrap();
+        let slot = db.add_slot(p, "source", job.id).unwrap();
+        db.release_slots(job.id).unwrap();
+        assert!(db.claim_recipe_source(&slot, &job, "linux").unwrap());
+        assert!(db.take_slot(p, job.id + 1).unwrap().is_none());
+        db.release_recipe_source(&job).unwrap();
+        assert_eq!(db.take_slot(p, job.id + 1).unwrap().unwrap().id, slot.id);
     }
 
     #[test]

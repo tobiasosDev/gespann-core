@@ -51,20 +51,40 @@ export function outputFilter(values: Iterable<string> = [], seed?: string): (tex
   };
 }
 
-const enums = new Set(["PASS", "FAIL", "BLOCKED", "SKIP", "pass", "fail", "blocked", "not_applicable", "met", "missed", "on", "off", "data", "setup", "queued", "running", "done", "failed", "cancelled", "ok", "error"]);
-/** Preserve routing fields and typed state while filtering human-readable evidence. */
-export function filterEvidence<T>(value: T, filter: (text: string) => string): T {
-  return JSON.parse(JSON.stringify(value, (key, field: unknown) => {
+type Schema = "run" | "judged" | "verdict" | "finish" | "metadata";
+
+/** Only the caller knows whether a JSON object is a protocol response or arbitrary evidence. */
+export function filterEvidence<T>(value: T, filter: (text: string) => string, schema: Schema = "run"): T {
+  const visit = (field: unknown, path: string): unknown => {
+    if (Array.isArray(field)) return field.map(entry => visit(entry, path + "[]"));
+    if (field && typeof field === "object") {
+      return Object.fromEntries(Object.entries(field).map(([key, entry]) => [key, visit(entry, /[.\[\]]/.test(key) ? "metadata." : path ? path + "." + key : key)]));
+    }
     if (typeof field !== "string") return field;
-    if (["id", "head", "base", "token", "created", "finished", "started"].includes(key)) return field;
-    if (["result", "verdict", "verdict_written", "status", "outcome", "state", "gap"].includes(key) && enums.has(field)) return field;
+    const verdict = /^(PASS|FAIL|BLOCKED|SKIP)$/;
+    if (schema !== "metadata") {
+      if (schema === "run" && ((path === "token" && /^[0-9a-f]{32}$/.test(field)) ||
+        (["head", "base"].includes(path) && /^[0-9a-f]{40,64}$/.test(field)) ||
+        (path === "status" && /^(queued|running|done|failed|cancelled)$/.test(field)))) return field;
+      if (["outcome", "judged.outcome", "verdict.outcome", "verdict_written"].includes(path) && verdict.test(field)) return field;
+      const prefix = schema === "finish" ? "judged.verdict." : schema === "judged" ? "verdict." : schema === "run" && path.startsWith("verdict.verdict.") ? "verdict.verdict." : "";
+      if (path.startsWith(prefix)) {
+        const key = path.slice(prefix.length);
+        if (key === "verdict" && verdict.test(field)) return field;
+        if (/^(checks|goals|references)\[\]\.result$/.test(key) && /^(pass|fail|blocked|not_applicable|met|missed)$/.test(field)) return field;
+        if ((key === "checks[].gap" && /^(setup|data)$/.test(field)) || (key === "checks[].state" && /^(on|off)$/.test(field))) return field;
+        // The worker reads these references and the corresponding guest filenames together.
+        if (schema === "finish" && /^(?:(?:checks|goals|references)\[\]\.)?proof\[\]$/.test(key) && /^[a-zA-Z0-9_.-]+$/.test(field)) return field;
+      }
+    }
     return filter(field);
-  })) as T;
+  };
+  return visit(value, "") as T;
 }
 
 export function filterArtifact(file: string, text: string, filter: (s: string) => string): string {
   const json = (line: string) => {
-    try { return JSON.stringify(filterEvidence(JSON.parse(line), filter)); }
+    try { return JSON.stringify(filterEvidence(JSON.parse(line), filter, file === "verdict.json" ? "verdict" : "metadata")); }
     catch { return filter(line); }
   };
   if (file.endsWith(".json")) return json(text);

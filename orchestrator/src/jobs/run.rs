@@ -809,7 +809,7 @@ fn plan_snapshot(raw: &str) -> Option<Value> {
 async fn read_tester(cx: &Cx<'_>, b: &Sbx, live_run: Option<i64>, file: &str, key: &str, attempt: u32) -> Result<()> {
     let raw = cx.sb().read_file(&b.id, file).await.ok().flatten().and_then(|raw| {
         let mut progress: Value = serde_json::from_str(&raw).ok()?;
-        cx.jr.json(&mut progress);
+        cx.jr.json(&mut progress, "progress");
         Some(progress.to_string())
     });
     if let Some(plan) = raw.as_deref().and_then(plan_snapshot) {
@@ -914,7 +914,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         crate::timing::incomplete();
     }
     let mut judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
-    if let Some(judged) = &mut judged { cx.jr.json(judged); }
+    if let Some(judged) = &mut judged { cx.jr.json(judged, "judged"); }
     crate::timing::verdict_checks(n, judged.as_ref());
     let mut videos = None;
     // A job taken over from an orchestrator that still made them alongside finish: made already.
@@ -1438,7 +1438,7 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
         let res = res.and_then(|bytes| match f.as_str() {
             "verdict.json" => {
                 let mut verdict: Value = serde_json::from_slice(&bytes)?;
-                cx.jr.json(&mut verdict);
+                cx.jr.json(&mut verdict, "verdict");
                 let filtered = serde_json::to_vec(&verdict)?;
                 Ok(aliased_verdict(&filtered, &alias).unwrap_or(filtered))
             }

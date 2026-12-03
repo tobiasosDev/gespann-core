@@ -29,3 +29,31 @@ test("typed fields survive when a short credential equals a verdict", () => {
   assert.equal(result.id, "c1");
   assert.doesNotMatch(result.summary, /PASS/);
 });
+
+test("file metadata and unknown nested fields receive ordinary filtering", () => {
+  const filter = outputFilter(["fixture-value", "PASS"]);
+  const value = { token: "fixture-value", id: "fixture-value", result: "PASS", nested: { status: "PASS" } };
+  assert.equal(JSON.stringify(JSON.parse(filterArtifact("metadata.json", JSON.stringify(value), filter))).includes("fixture-value"), false);
+  assert.doesNotMatch(filterArtifact("metadata.json", JSON.stringify(value), filter), /PASS/);
+  assert.doesNotMatch(filterArtifact("verdict.json", JSON.stringify({ verdict: "PASS", metadata: value }), filter), /fixture-value/);
+});
+
+test("ambiguous key continuations survive privately after the public truncation boundary", async () => {
+  const digest = "0123456789abcdef".repeat(4) + "\n";
+  const source = (async function* () { yield "-----BEGIN PRIVATE KEY-----\n"; for (let i=0; i<1200; i++) yield digest; yield "ready!\n"; })();
+  let output = "", continuation = "";
+  for await (const part of filteredOutput(source, [], undefined, text => { continuation += text; })) output += part;
+  assert.ok(continuation.includes(digest));
+  assert.ok(output.includes("ready!"));
+  assert.ok(!output.includes(digest));
+});
+
+import { filterArtifact } from "../src/verify/output.ts";
+
+test("the runner keeps proof basenames until collection sees the manifest", () => {
+  const proof = ["cart.png", "PASS.png"];
+  const judged = { verdict: { verdict: "PASS", proof, checks: [{ result: "pass", proof }] } };
+  const result = filterEvidence({ judged, outcome: "PASS" }, outputFilter(["PASS"]), "finish");
+  assert.deepEqual(result.judged.verdict.proof, proof);
+  assert.deepEqual(result.judged.verdict.checks[0]?.proof, proof);
+});

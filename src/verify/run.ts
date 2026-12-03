@@ -1008,7 +1008,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
     const teardownErrors = await timing.during(() => teardown(ctx, r));
     const judged: Judged = { verdict: null, outcome: "BLOCKED", problems: [readinessMessage(prepareFailure)] };
     const result: Finished = { judged, outcome: "BLOCKED", alongside: [], teardownErrors, prepareFailure };
-    writeJson(join(ctx.work, "result.json"), filterEvidence({ ...result, timing: timing.result() }, scrub));
+    writeJson(join(ctx.work, "result.json"), filterEvidence({ ...result, timing: timing.result() }, scrub, "finish"));
     return result;
   }
   const checks = state?.alongside ?? [];
@@ -1061,7 +1061,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
   const result: Finished = { judged, alongside, outcome, teardownErrors };
-  writeJson(join(ctx.work, "result.json"), filterEvidence({ ...result, timing: timing.result() }, scrub));
+  writeJson(join(ctx.work, "result.json"), filterEvidence({ ...result, timing: timing.result() }, scrub, "finish"));
   return result;
 }
 

@@ -59,6 +59,7 @@ const cases = [
       assert.doesNotMatch(log, /recipe: \.gespann\/verify\.yml of this PR/);
     },
   },
+  { name: "proof basename matches a runner credential", image: "PASS.png", realRunner: true, outcomes: ["PASS"], conclusion: "success" },
   { name: "FAIL with the gate off", outcomes: ["FAIL"], conclusion: "neutral" },
   { name: "tester crash without a verdict", outcomes: ["crash"], conclusion: "neutral" },
   {
@@ -183,10 +184,11 @@ async function assertVerdict(w, run, outcome) {
   let expected = readFileSync(new URL(`fixtures/${outcome.toLowerCase()}-comment.md`, import.meta.url), "utf8").trimEnd()
     .replaceAll("{{token}}", run.token).replaceAll("{{run}}", String(run.id)).replaceAll("{{head}}", run.head.slice(0, 7)) + `\n\nTest duration: ${seconds} s.`;
   if (w.realRunner) expected = expected.replace("<details><summary>1 screenshot", "<details><summary>How the test copy was set up: fakes stood in for fixture</summary>\n\n**Tested against a fake:** fixture. What the app does with this service was tested, not the real one; a key on the project's Setup page tests the real one on PRs that change its code.\n\n</details>\n\n<details><summary>1 screenshot");
+  expected = expected.replaceAll("cart.png", w.image);
   assert.deepEqual(w.gh.comments, [expected]);
-  assert.deepEqual(JSON.parse(run.files).sort(), ["cart.png", "verdict.json"]);
+  assert.deepEqual(JSON.parse(run.files).sort(), [w.image, "verdict.json"].sort());
   const proofUrl = `${w.origin}/proof/${run.token}`;
-  const proof = await fetch(`${proofUrl}/cart.png`, { signal: AbortSignal.timeout(waitMs) });
+  const proof = await fetch(`${proofUrl}/${w.image}`, { signal: AbortSignal.timeout(waitMs) });
   assert.equal(proof.status, 200);
   assert.deepEqual(Buffer.from(await proof.arrayBuffer()), png);
   const verdict = await fetch(`${proofUrl}/verdict.json`, { signal: AbortSignal.timeout(waitMs) });

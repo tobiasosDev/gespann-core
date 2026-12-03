@@ -652,11 +652,18 @@ pub(crate) async fn sync_recipe(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<boo
             // Never from a fork run's sandbox, this one included: what a fork leaves there must not become the project's recipe.
             let others: Vec<Slot> = db.slots(p.id)?.into_iter().filter(|s| s.id != b.slot.id && !busy(s) && !s.fork).collect();
             for s in std::iter::once(b.slot.clone()).filter(|s| !s.fork).chain(others) {
-                let other = if s.id == b.slot.id { b.clone() } else { sbx(cx, s) };
-                if !sb.exists(&other.id).await.unwrap_or(false) || !has_recipe(cx, &other).await.unwrap_or(false) {
+                let sibling = s.id != b.slot.id;
+                if sibling && !db.claim_recipe_source(&s, cx.job, &cx.ctx.sandbox_scope_of(sb)?)? {
                     continue;
                 }
-                save_bundle(cx, p, &other).await?;
+                let other = sbx(cx, s);
+                let read = async {
+                    if !sb.exists(&other.id).await? || !has_recipe(cx, &other).await? { return Ok(false); }
+                    save_bundle(cx, p, &other).await?;
+                    Ok::<_, anyhow::Error>(true)
+                }.await;
+                if sibling { db.release_recipe_source(cx.job)?; }
+                if !read? { continue; }
                 break;
             }
         }
