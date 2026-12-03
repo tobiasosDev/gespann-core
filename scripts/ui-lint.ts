@@ -1,7 +1,7 @@
 // Guards the design system (web/DESIGN.md): pages use tokens and the primitives in
 // web/src/components/ui/, not their own colours, font sizes, arbitrary values or controls.
 //
-//   node scripts/ui-lint.ts            fails when web/src has a violation that web/ui-lint-allow.json does not list
+//   node scripts/ui-lint.ts            fails on new violations or a stale allowlist
 //   node scripts/ui-lint.ts --update   rewrites the list to the listed violations still there (never adds one)
 //
 // The allowlist holds each violation that existed when the check came in: its file, rule, the
@@ -173,15 +173,17 @@ function main(): void {
   const allow = JSON.parse(readFileSync(listFile, "utf8")) as Allow;
   const hits = scan(web);
   const m = match(hits, allow);
-  if (process.argv.includes("--update")) writeFileSync(listFile, serialise(updated(m)));
+  const update = process.argv.includes("--update");
+  if (update) writeFileSync(listFile, serialise(updated(m)));
   for (const h of m.fresh) console.error(`web/${h.file}:${h.line}  ${h.rule}: ${h.text}\n  Fix: ${RULES[h.rule].fix}.`);
   const moved = m.allowed.filter((a) => a.file !== a.hit.file || a.entry[2] !== a.hit.source).length;
-  if (!process.argv.includes("--update") && (m.unused.length || moved))
-    console.log(`ui-lint: ${m.unused.length} listed violation(s) are gone and ${moved} moved. Run \`npm run ui-lint -- --update\` and commit the list.`);
+  const stale = !update && (m.unused.length > 0 || moved > 0);
+  if (stale)
+    console.error(`ui-lint: ${m.unused.length} listed violation(s) are gone and ${moved} moved. Run \`npm run ui-lint -- --update\` and commit the list.`);
   if (m.fresh.length) {
     console.error(`\n${m.fresh.length} new violation(s). The rules: web/DESIGN.md. Do not add to web/ui-lint-allow.json; use a token or a primitive instead.`);
-    process.exit(1);
   }
+  if (stale || m.fresh.length) process.exit(1);
   console.log(`ui-lint: ok (${m.allowed.length} known violations left in web/ui-lint-allow.json).`);
 }
 

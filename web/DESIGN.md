@@ -87,5 +87,5 @@ Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Cap
 
 - A violation the list does not hold fails the check, with its line and the fix.
 - The list follows violations by what they are, not only by file, so splitting or moving a file needs no new allowance. A violation counts as listed when the same rule and text sit in the same file (on the same or an edited line), or else in another file (a line that was moved, as is or edited). The same file always comes first, so a new violation is reported where it was added. Each entry allows one hit, so no rule and no text ever gets more than it had.
-- After you remove, move or split something, run `npm run ui-lint -- --update` and commit the list. `--update` drops what is gone and records where moved violations sit now; it never adds one.
+- CI fails when an allowlist entry is unused or the listed file or source line has changed. Run `npm run ui-lint -- --update` and commit the list with the code change. The update drops fixed cases and records moves and edits to listed lines. It never adds allowances.
 - Never add to the list by hand to get a page through. Use a token or a primitive; if one is missing, add it to `components/ui/`.
