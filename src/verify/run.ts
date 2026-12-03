@@ -995,7 +995,7 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   return errors;
 }
 
-export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): Promise<Finished> {
+export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, repairWorker = true): Promise<Finished> {
   mkdirSync(ctx.work, { recursive: true });
   const timing = snapshotTimings(ctx.work);
   useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
@@ -1034,6 +1034,13 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
       focusChecks(progress),
       { capture: (check, file) => capturedFor(ctx.work, ctx.out, ctx.run, check, file), progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work) },
     );
+    if (!repairWorker) {
+      for (const check of judged.verdict?.checks ?? []) {
+        if (check.result !== "blocked" || !check.fix || check.gap === "data") continue;
+        check.observed += ` Suggested repair: ${check.fix}. Update the worker to verify and save recipe repairs.`;
+        delete check.fix;
+      }
+    }
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {
       const url = issues.find((i) => i.ref.trim().toLowerCase() === g.issue.trim().toLowerCase())?.url;
