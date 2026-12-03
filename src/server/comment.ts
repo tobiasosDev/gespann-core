@@ -55,6 +55,8 @@ const SAME: Status = ["same", "Same on the base"];
 const UNTESTED: Status = ["untested", WORDS.error];
 /** Nothing was tested and the PR's agent updates the branch: grey, as in the app. */
 const CONFLICT: Status = ["skip", WORDS.conflict];
+/** The status icon per state, the same as the app's (`web/src/outcome.ts`, badge per key); test/comment.test.ts compares them. */
+export const BADGES = { pass: VERDICT.PASS[0], fail: VERDICT.FAIL[0], blocked: VERDICT.BLOCKED[0], skip: VERDICT.SKIP[0], error: UNTESTED[0], conflict: CONFLICT[0] } as const;
 const HOME = "https://gespann.app/?utm_source=github&utm_medium=pr_comment";
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 /** GitHub refuses a comment or check summary over 65,536 characters; gespann stays below with room to spare. */

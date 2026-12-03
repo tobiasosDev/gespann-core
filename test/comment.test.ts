@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { existsSync } from "node:fs";
-import { checkText, checkTitle, COMMENT_LIMIT, type CommentInput, renderComment, SKIPPED_FOR_CHECKS, stopCause, WORDS } from "../src/server/comment.ts";
+import { BADGES, checkText, checkTitle, COMMENT_LIMIT, type CommentInput, renderComment, SKIPPED_FOR_CHECKS, stopCause, WORDS } from "../src/server/comment.ts";
 import { checkConclusion } from "../src/server/jobs.ts";
 import type { Check, Judged, VerdictKind } from "../src/verify/verdict.ts";
 
@@ -119,11 +119,12 @@ test("a huge run stays under GitHub's comment limit: the essentials stay, folded
   assert.match(body, /Tested by gespann\]\(https:\/\/gespann\.app\/[^)]*\)<\/sub>$/, "the footer stays last");
 });
 
-test("the comment uses the app's words for each state (web/src/outcome.ts)", async (t) => {
+test("the comment uses the app's words and icons for each state (web/src/outcome.ts)", async (t) => {
   const app = new URL("../web/src/outcome.ts", import.meta.url);
   if (!existsSync(app)) return t.skip("the app's outcome vocabulary is not on this branch yet");
-  const { OUTCOMES } = (await import(app.href)) as { OUTCOMES: Record<string, { word: string }> };
+  const { OUTCOMES } = (await import(app.href)) as { OUTCOMES: Record<string, { word: string; badge: string }> };
   for (const [key, word] of Object.entries(WORDS)) assert.equal(word, OUTCOMES[key]?.word, `the word for ${key}`);
+  for (const [key, badge] of Object.entries(BADGES)) assert.equal(badge, OUTCOMES[key]?.badge, `the icon for ${key}`);
 });
 
 test("one word per state: a gespann error is 'Could not test', a blocked check 'Blocked', never 'Not tested'", () => {
