@@ -136,6 +136,14 @@ impl Sandboxes for Ssh {
         "ssh"
     }
 
+    async fn probe(&self) -> Result<()> {
+        let r = self.raw("true", None, Duration::from_secs(4)).await?;
+        if r.code != Some(0) {
+            bail!("ssh probe: remote command did not succeed");
+        }
+        Ok(())
+    }
+
     async fn create(&self, opts: CreateOpts) -> Result<String> {
         let name = sandbox_name(&opts.name);
         let r = self.raw(&format!(r#"set -e; d={}/{}; mkdir -p "$d"; cd "$d"; pwd -P"#, self.root_expr(), q(&name)), None, Duration::from_secs(60)).await?;

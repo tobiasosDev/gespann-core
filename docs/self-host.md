@@ -6,25 +6,74 @@ gespann is two services that share one SQLite database and its files under `DATA
 
 ## Run
 
+Use a dedicated Docker host for the quickstart. You need Docker, Git, curl and OpenSSL. The example uses the sandbox image from this repo with its own Docker engine. It needs privileged containers to run Docker inside the sandbox. Read [the sandbox provider details](#sandboxes) before connecting repositories you do not control. For an existing SSH worker, [prepare the worker and install its key](#prepare-a-debian-or-ubuntu-host) before using the [SSH provider](#ssh).
+
+Clone the source and build the UI, orchestrator and sandbox images on the same engine:
+
 ```bash
+git clone https://github.com/tobiasosDev/gespann-core.git
+cd gespann-core
 docker build -t gespann .
 docker build -f orchestrator/Dockerfile -t gespann-orchestrator .
+docker build -f lite/sandbox.Dockerfile -t gespann-sandbox .
 docker volume create gespann-data
 docker network create gespann
-SECRET=$(openssl rand -hex 32)
-docker run -d --name gespann --network gespann -p 3000:3000 -v gespann-data:/data \
-  -e BASE_URL=https://gespann.example.com \
-  -e SESSION_SECRET=$SECRET \
-  -e ADMIN_TOKEN=$(openssl rand -hex 16) \
-  gespann
-docker run -d --name gespann-orchestrator --network gespann -v gespann-data:/data \
-  -e BASE_URL=https://gespann.example.com -e UI_URL=http://gespann:3000 \
-  -e SESSION_SECRET=$SECRET \
-  -e SANDBOX_PROVIDER=ssh -e SSH_HOST=gespann@ci.example.com -e SSH_PRIVATE_KEY="$(cat gespann_ci)" \
-  gespann-orchestrator
+
+# Read the socket group from inside the engine. This works with Docker on macOS too.
+SOCKET_GID=$(docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro alpine:3 stat -c '%g' /var/run/docker.sock)
+export SESSION_SECRET=$(openssl rand -hex 32)
+export ADMIN_TOKEN=$(openssl rand -hex 32)
 ```
 
-Both images run as uid 1000, so both can write the shared volume. The orchestrator needs no public port; it reaches the UI at `UI_URL` (default `BASE_URL`).
+Keep `SESSION_SECRET` in your secret store before restarting or moving the instance. It encrypts credentials in the shared database. Keep `ADMIN_TOKEN` in this shell for GitHub App setup.
+
+Choose the address before starting the services:
+
+- **Local smoke test.** Run `export NODE_ENV=development BASE_URL=http://localhost:3000`. The UI is reachable from this host. Use it to check both services and the sandbox provider before deploying.
+- **Deployment with GitHub.** Point a DNS record at the Docker host, open inbound TCP ports 80 and 443, then set your hostname. The example uses [Caddy](https://caddyserver.com/docs/automatic-https) to obtain and renew the certificate.
+
+  ```bash
+  export GESPANN_HOST=gespann.example.com  # replace with your DNS name
+  export NODE_ENV=production BASE_URL="https://$GESPANN_HOST"
+  ```
+
+Start both services in the same shell:
+
+```bash
+docker run -d --name gespann --restart unless-stopped --network gespann \
+  -p 127.0.0.1:3000:3000 -v gespann-data:/data \
+  -e NODE_ENV -e BASE_URL -e SESSION_SECRET -e ADMIN_TOKEN gespann
+
+docker run -d --name gespann-orchestrator --restart unless-stopped --network gespann \
+  -p 127.0.0.1:3001:3001 -v gespann-data:/data \
+  -v /var/run/docker.sock:/var/run/docker.sock --group-add "$SOCKET_GID" \
+  -e NODE_ENV -e BASE_URL -e SESSION_SECRET -e UI_URL=http://gespann:3000 \
+  -e SANDBOX_PROVIDER=docker -e SANDBOX_IMAGE=gespann-sandbox \
+  -e SANDBOX_USER=user -e SANDBOX_DOCKER_ARGS=--privileged gespann-orchestrator
+```
+
+Both services run as uid 1000 and write to the shared volume. Check liveness and provider readiness:
+
+```bash
+curl -fsS http://127.0.0.1:3000/healthz
+curl -fsS http://127.0.0.1:3001/healthz
+curl -sS -w '\nHTTP %{http_code}\n' http://127.0.0.1:3001/readyz
+```
+
+Readiness should say `linux:docker: reachable` with HTTP 200. If it returns 503, check `docker logs gespann-orchestrator`. Check that both services use the same volume and that the orchestrator can inspect `gespann-sandbox` through the engine's socket. [Health and readiness](orchestrator.md#health-and-readiness) explains what each check covers.
+
+For deployment, start the HTTPS proxy on the same Docker network and verify it from a machine that can resolve the public address:
+
+```bash
+printf '%s {\n  reverse_proxy gespann:3000\n}\n' "$GESPANN_HOST" > Caddyfile
+docker volume create gespann-caddy-data
+docker run -d --name gespann-caddy --restart unless-stopped --network gespann \
+  -p 80:80 -p 443:443 -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" \
+  -v gespann-caddy-data:/data caddy:2-alpine
+curl -fsS "$BASE_URL/healthz"
+```
+
+Continue to [GitHub App](#github-app) and [First tested PR](#first-tested-pr).
 
 Both services:
 
@@ -132,7 +181,7 @@ The Mac needs what every sandbox needs (`bash`, `git`, `curl`, Node.js 22.18 or 
 | `SANDBOX_HOME` | the sandbox's home directory (default `/home/user`); letters, digits, `. _ - /` only |
 | `DOCKER_HOST`, `DOCKER_CONTEXT` | which engine, as for the `docker` CLI. `ssh://user@host` reaches a CI server; the key comes from `~/.ssh` of the user running the orchestrator |
 
-The orchestrator image contains the `docker` CLI. For the local engine, mount its socket into the orchestrator and give its user access: `-v /var/run/docker.sock:/var/run/docker.sock --group-add $(stat -c %g /var/run/docker.sock)`. A stopped container keeps its disk; `docker rm` deletes a sandbox, and gespann makes a new one on the next job.
+The orchestrator image contains the `docker` CLI. For the local engine, use the socket mount and group from [the quickstart](#run). A stopped container keeps its disk; `docker rm` deletes a sandbox, and gespann makes a new one on the next job.
 
 ### SSH
 
@@ -311,7 +360,16 @@ The address comes from the sign-in: GitHub's verified primary address (the app n
 
 ## GitHub App
 
-Open `https://<BASE_URL>/setup?token=<ADMIN_TOKEN>` and click **Create GitHub App**. GitHub creates the app from a manifest (checks write, pull requests write, contents write, commit statuses read, email addresses read, `pull_request` and `issue_comment` events) and sends you back; gespann stores the credentials. Add `&org=<name>` to create it under an organization. Then install the app on the repositories to test.
+Open `<BASE_URL>/setup?token=<ADMIN_TOKEN>` and click **Create GitHub App**. GitHub creates the app from a manifest (checks write, pull requests write, contents write, commit statuses read, email addresses read, `pull_request` and `issue_comment` events) and sends you back; gespann stores the credentials. Add `&org=<name>` to create it under an organization. GitHub then opens the app installation page. Install it on the repositories to test. After setup, recreate the UI container with the same volume and session secret, leaving out `-e ADMIN_TOKEN` unless you need the [operator API](#operator-api).
+
+You can configure an existing app through the UI service's environment. Set `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`. These override the stored values. The app's webhook URL is `<BASE_URL>/github/webhook` and its user authorization callback is `<BASE_URL>/auth/github/callback`.
+
+### First tested PR
+
+1. Visit your HTTPS address, sign in and select a tester in **Settings**. Complete the sign-in or provide your own API key. Tester time is charged to that account.
+2. Install the GitHub App on a repository you control. On **Projects**, add that repository. Wait for the project's environment setup to finish.
+3. Check the recipe and target branches on the project page, then click **Start** to enable PR testing.
+4. Open a ready-for-review PR from a branch of that repository. Make a small visible change that matches the recipe's triggers and targets an enabled branch. After its CI passes, look for `gespann/verify` on the PR and the run on the project page.
 
 ## How a project works
 
@@ -337,12 +395,25 @@ Fork runs start only on sandbox providers that keep projects apart: `docker` and
 
 The remaining risk is the one GitHub Actions has for outside contributors: an approved fork head runs in the project's sandbox while the agent's sign-in is there, so approve only code you have read.
 
+## Operator API
+
+Instance operators can use `Authorization: Bearer <ADMIN_TOKEN>` for these routes. The token has access across all projects. Removing `ADMIN_TOKEN` disables these routes.
+
+| Request | Result |
+|---|---|
+| `GET /ops/projects` | projects, sandboxes and recent runs |
+| `POST /ops/projects/:id/runs` with `{"pr":123}` | queues or joins a run for that PR and returns its run ID |
+| `POST /ops/projects/:id/suggest` | queues a recipe suggestion |
+| `GET /ops/projects/:id/jobs` | recent jobs for the project |
+| `GET /ops/runs/:id` | run state, verdict and job details |
+
 ## Agent access (MCP)
 
 Coding agents read runs over MCP at `<BASE_URL>/mcp` (Streamable HTTP, JSON responses, no sessions). An agent signs in with OAuth: it opens gespann in the browser, the user signs in with GitHub and allows it once. Agents without OAuth (CI, scripts) send a personal token from **Settings → Agent access** instead. Either way the agent sees the projects its user sees; `ADMIN_TOKEN` sees all of them. Only hashes of tokens are stored, and every sign-in and token can be revoked under **Settings → Agent access**. Which repositories a user can access is what GitHub reported at their last sign-in; access relies on that for 7 days, then the user signs in again (an OAuth agent sends them through the browser on its own). Every tool only reads, except `rerun`; none cancels or approves anything:
 
 | Tool | Returns |
 |---|---|
+| `list_repos` | repositories this account can add through its GitHub App installations |
 | `list_projects` | projects with setup state and newest run |
 | `list_runs` | runs of a project, optionally of one PR |
 | `get_run` | status, verdict, summary, every check, per linked issue (GitHub, Linear or Jira) whether its goal was met, the `issues` to act on and the run's files; `repo` + `pr` gives the newest run of a PR |
