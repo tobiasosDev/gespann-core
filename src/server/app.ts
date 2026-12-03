@@ -23,7 +23,7 @@ import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
-import { APPROVE, applyGate, approve, GATE_LABEL, gated, MAY_APPROVE, matchesPull, neutralizeObsoleteCheck, offTarget, refreshComment, releaseAll, skipClosedRuns, trackerTitles, withPrLock } from "./gate.ts";
+import { APPROVE, applyGate, approve, GATE_LABEL, gated, MAY_APPROVE, matchesPull, neutralizeObsoleteCheck, offTarget, reconcileGateReleases, refreshComment, releaseAll, skipClosedRuns, trackerTitles, withPrLock } from "./gate.ts";
 import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tracker-policy.ts";
 import { appManifest, CHECK_NAME, convertManifest, Github, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
@@ -939,8 +939,8 @@ export function createApp(d: AppDeps): Hono<Env> {
     const p = project(c);
     if (p.source) throw new HttpError(409, "a local repository has no pull requests to gate");
     const { gate } = await c.req.json<{ gate: boolean }>();
-    db.updateProject(p.id, { gate: gate ? 1 : 0 });
-    if (!gate) void releaseAll({ db, github: d.github, baseUrl: config.baseUrl }, { ...p, gate: 0 });
+    db.setProjectGate(p.id, !!gate);
+    if (!gate) void reconcileGateReleases({ db, github: d.github, baseUrl: config.baseUrl }, p.id).catch((err: Error) => logError("release gate", err));
     return c.json({ ok: true });
   });
 
@@ -1369,6 +1369,11 @@ const cancelChecks = async (d: AppDeps, runs: Run[], locked: boolean) => {
   }
 };
 
+function checkTriggerSettings(db: Db, p: Project): void {
+  const current = db.project(p.id);
+  if (!current || current.gate !== p.gate || current.branches !== p.branches || current.recipe !== p.recipe) throw new StaleRunSnapshot();
+}
+
 async function queueCurrentRun(d: AppDeps, p: Project, pr: number): Promise<number> {
   return withPrLock(p, pr, () => retryRunSnapshot(async () => {
     const project = d.db.project(p.id) ?? p;
@@ -1389,7 +1394,10 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = fal
   const { run, joined, superseded } = d.db.queueRun({
     project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha,
     base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork, automatic,
-  }, delivery, () => checkRunSnapshot(d.db, p.id, pr));
+  }, delivery, () => {
+    checkRunSnapshot(d.db, p.id, pr);
+    if (automatic) checkTriggerSettings(d.db, p);
+  });
   if (!joined) {
     void recordPush(d.db, d.github(), p.installation_id, pr, run.id).catch(() => {});
     await cancelChecks(d, superseded, locked);
@@ -1428,17 +1436,18 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
   if (!ACTIONS.has(action) || !event || event.state !== "open") return;
   // Of the edits, only a new target branch matters: the PR may now go into a tested branch, or out of one.
   if (action === "edited" && !(payload.changes as { base?: unknown } | undefined)?.base) return;
-  const p = d.db.projectByRepoId(repo.id);
-  if (!p || !p.active || p.setup !== "ready" || !p.recipe) return;
-  const fromRecipe = parseRecipe(p.recipe).trigger;
-  // The target branches set on the project page take the place of the recipe's.
-  const trigger: Trigger = { ...fromRecipe, branches: targetBranches(p, fromRecipe.branches) };
-  const label = (payload.label as { name?: string } | undefined)?.name;
-  if ((action === "labeled" || action === "unlabeled") && label !== trigger.label && label !== GATE_LABEL) return;
+  const project = d.db.projectByRepoId(repo.id);
+  if (!project) return;
   const deps = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
-  await withPrLock(p, event.number, () => retryRunSnapshot(async () => {
-    // Events arrive out of order: act on the PR as it is now, not on the event's snapshot.
+  await withPrLock(project, event.number, () => retryRunSnapshot(async () => {
+    const p = d.db.project(project.id);
+    if (!p?.active || p.setup !== "ready" || !p.recipe) return;
+    const fromRecipe = parseRecipe(p.recipe).trigger;
+    const trigger: Trigger = { ...fromRecipe, branches: targetBranches(p, fromRecipe.branches) };
+    const label = (payload.label as { name?: string } | undefined)?.name;
+    if ((action === "labeled" || action === "unlabeled") && label !== trigger.label && label !== GATE_LABEL) return;
     let pr = await readRunSnapshot(d, p, event.number);
+    checkTriggerSettings(d.db, p);
     // Found by the repository's id, fetched by its stored name: only the same repository counts.
     if (!sameRepository(p, pr)) throw new Error(`${p.repo}#${event.number} is in another repository than the event`);
     if (pr.state !== "open") return;
@@ -1451,6 +1460,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
     }
     const { retargeted, obsolete } = d.db.writeRunChange(() => {
       checkRunSnapshot(d.db, p.id, pr);
+      checkTriggerSettings(d.db, p);
       const latest = d.db.runsOfPr(p.id, pr.number, 1)[0];
       const previousTarget = hold?.target_branch ?? latest?.base_ref;
       const retargeted = previousTarget !== undefined && previousTarget !== pr.base.ref;
@@ -1533,6 +1543,7 @@ async function waitForMaintainer(d: AppDeps, p: Project, pr: RunSnapshot, fork: 
   if (!force && hold?.wait_head === pr.head.sha && hold.wait_check) return;
   const { superseded, generation } = d.db.writeRunChange(() => {
     checkRunSnapshot(d.db, p.id, pr);
+    if (!force) checkTriggerSettings(d.db, p);
     d.db.advanceRunGeneration(p.id, pr.number);
     return { superseded: d.db.supersedeRuns(p.id, pr.number), generation: d.db.runGeneration(p.id, pr.number) };
   });

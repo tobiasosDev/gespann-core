@@ -5,7 +5,7 @@ import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import type { Db, Job, Project, Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
-import { acceptanceHistory, applyGate, approvedCheck, approvedHead, automaticTestAllowed, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
+import { acceptanceHistory, applyGate, approvedCheck, approvedHead, automaticTestAllowed, ciPageLimitBlocked, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, publishFailedCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
 import { GithubCiPageLimit, GithubError, GithubRateLimited, type Github, type LinkedIssue, type OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
@@ -170,7 +170,7 @@ export async function publishRun(d: ReportDeps, id: number, locked = false): Pro
             : gh.updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: "cancelled", title: "Test cancelled", summary: reason }),
         );
       } else if (checkId && (latest.status === "done" || latest.status === "failed")) {
-        await reportLocked(d, p, { ...latest, check_run_id: checkId }, JSON.parse(latest.verdict ?? "null") as Judged | null, JSON.parse(latest.files) as string[], console.error, owns);
+        await reportLocked(d, p, { ...latest, check_run_id: checkId }, JSON.parse(latest.verdict ?? "null") as Judged | null, JSON.parse(latest.files) as string[], console.error, { owns, rearm: () => d.db.rearmRunPublication(id, attempt.tries) });
       } else if (checkId) {
         const hold = d.db.hold(p.id, run.pr);
         if (hold?.approved_head === run.head && hold.approved_by) {
@@ -202,7 +202,8 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
   await withPrLock(started, run.pr, () => reportLocked(d, started, run, judged, files, log));
 }
 
-async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: Judged | null, files: string[], log: (s: string) => void, owns?: () => boolean): Promise<void> {
+async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: Judged | null, files: string[], log: (s: string) => void, publication?: { owns: () => boolean; rearm: () => void }): Promise<void> {
+  const owns = publication?.owns;
   // A lite project has no pull request to report to.
   if (started.source) return;
   const gh = d.github();
@@ -250,13 +251,17 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
       log(`could not complete the GitHub check: ${err.message}`);
     });
   } else if (checkId) {
-    await publishPhase(d.db, run.id, "Publish check", () => gh.updateCheck(p.installation_id, p.repo, checkId, skip ?? {
-        status: "completed",
-        conclusion,
-        // The same words as the comment's title; a run gespann could not finish says so, never as the PR's failure.
-        title: checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref }),
-        summary,
-      }), !!judged?.verdict && !conflict)
+    const output = {
+      title: checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref }),
+      summary,
+    };
+    await publishPhase(d.db, run.id, "Publish check", async () => {
+      if ((outcome === "FAIL" && !conflict && judged?.verdict) || ciPageLimitBlocked(run)) {
+        await publishFailedCheck(gate, p, run, checkId, skip ?? output, pull ?? undefined, publication);
+      } else {
+        await gh.updateCheck(p.installation_id, p.repo, checkId, skip ?? { status: "completed", conclusion, ...output });
+      }
+    }, !!judged?.verdict && !conflict)
       .catch((err: Error) => {
         if (owns) throw err;
         log(`could not complete the GitHub check: ${err.message}`);
@@ -322,7 +327,7 @@ export function ciStep(c: OtherChecks, ageMs: number): CiStep {
 async function ciSkipCheck(d: ReportDeps, p: Project, run: Run): Promise<Parameters<Github["updateCheck"]>[3] | undefined> {
   const reason = run.error;
   if (!reason) return;
-  const blocked = run.outcome === "BLOCKED" && reason.includes("100-page limit");
+  const blocked = ciPageLimitBlocked(run);
   const unread = run.outcome === "SKIP" && reason.startsWith("could not read the PR's other checks");
   const failed = run.outcome === "SKIP" && reason.startsWith("the PR's other checks failed first");
   if (!blocked && !unread && !failed) return;

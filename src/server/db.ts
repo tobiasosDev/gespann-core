@@ -248,6 +248,13 @@ create table if not exists projects (
   codex text not null default 'none', codex_login text,
   setup text not null default 'none', setup_error text, recipe text, notes text,
   active integer not null default 0, created text not null);
+create table if not exists gate_check_writes (
+  token text primary key, run_id integer not null references runs(id) on delete cascade,
+  check_id integer not null, retry_at integer not null);
+create table if not exists gate_release_requests (
+  project_id integer primary key references projects(id) on delete cascade,
+  token text not null
+);
 create table if not exists runs (
   id integer primary key, project_id integer not null references projects(id), pr integer not null, title text,
   head text not null, base text not null, base_ref text not null,
@@ -974,6 +981,56 @@ export class Db {
     );
   }
 
+  /** A gate-off setting and its GitHub reconciliation must survive a restart together. */
+  setProjectGate(id: number, gate: boolean): void {
+    this.sql.exec("begin immediate");
+    try {
+      this.updateProject(id, { gate: gate ? 1 : 0 });
+      this.run("update pr_run_generations set generation = generation + 1 where project_id = ?", id);
+      if (gate) this.run("delete from gate_release_requests where project_id = ?", id);
+      else this.requestGateRelease(id);
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  // Each outstanding PATCH owns a row. Another server completing a newer PATCH cannot
+  // acknowledge this one. If its sender dies, the next sweep can repair the same check.
+  startGateCheckWrite(runId: number, checkId: number): string {
+    const token = randomBytes(16).toString("hex");
+    this.run("insert into gate_check_writes values (?, ?, ?, ?)", token, runId, checkId, Date.now() + 60_000);
+    return token;
+  }
+
+  finishGateCheckWrite(token: string): void {
+    this.run("delete from gate_check_writes where token = ?", token);
+  }
+
+  retryGateCheckWrite(token: string, runId: number, checkId: number): void {
+    this.run("insert into gate_check_writes values (?, ?, ?, 0) on conflict(token) do update set retry_at = 0", token, runId, checkId);
+  }
+
+  dueGateCheckWrites(projectId?: number): { token: string; run_id: number; check_id: number }[] {
+    return this.all(`select w.* from gate_check_writes w join runs r on r.id = w.run_id
+      where retry_at <= ? and (? is null or r.project_id = ?) order by retry_at, token`, Date.now(), projectId ?? null, projectId ?? null);
+  }
+
+  requestGateRelease(id: number): void {
+    this.run("insert into gate_release_requests (project_id, token) values (?, ?) on conflict (project_id) do update set token = excluded.token", id, randomBytes(16).toString("hex"));
+  }
+
+  gateReleaseRequests(projectId?: number): { project_id: number; token: string }[] {
+    return projectId === undefined
+      ? this.all("select project_id, token from gate_release_requests order by project_id")
+      : this.all("select project_id, token from gate_release_requests where project_id = ?", projectId);
+  }
+
+  finishGateRelease(projectId: number, token: string): void {
+    this.run("delete from gate_release_requests where project_id = ? and token = ?", projectId, token);
+  }
+
   updateProject(id: number, fields: Partial<Omit<Project, "id">>): void {
     const keys = Object.keys(fields);
     if (!keys.length) return;
@@ -1242,8 +1299,16 @@ export class Db {
     return this.all<{ run_id: number }>("select run_id from run_publications where due <= ? order by due, run_id limit 20", now()).map((row) => row.run_id);
   }
 
+  hasPendingRunPublication(id: number): boolean {
+    return !!this.one("select 1 from run_publications where run_id = ?", id);
+  }
+
+  rearmRunPublication(id: number, tries: number): void {
+    this.run("update run_publications set due = '' where run_id = ? and tries = ?", id, tries);
+  }
+
   takeRunPublication(id: number): { tries: number } | undefined {
-    return this.one<{ tries: number }>("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? returning tries", new Date(Date.now() + 120_000).toISOString(), id, now());
+    return this.one<{ tries: number }>("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? and not exists (select 1 from gate_check_writes where run_id = run_publications.run_id) returning tries", new Date(Date.now() + 120_000).toISOString(), id, now());
   }
 
   ownsRunPublication(id: number, tries: number): boolean {
@@ -1264,7 +1329,7 @@ export class Db {
 
   finishRunPublication(id: number, tries: number, status: Run["status"]): void {
     this.write(() => {
-      this.run("delete from run_publications where run_id = ? and tries = ? and (select status from runs where id = ?) = ?", id, tries, id, status);
+      this.run("delete from run_publications where run_id = ? and tries = ? and due != '' and (select status from runs where id = ?) = ?", id, tries, id, status);
       this.run("update run_publications set due = '' where run_id = ? and tries = ?", id, tries);
     });
   }
@@ -1389,6 +1454,23 @@ export class Db {
   /** The newest run whose result is in this comment (one comment per PR, edited by each run). */
   runWithComment(projectId: number, pr: number, commentId: number): Run | undefined {
     return this.one<Run>("select * from runs where project_id = ? and pr = ? and comment_id = ? order by id desc limit 1", projectId, pr, commentId);
+  }
+
+  /** PRs with a check that could have failed while the gate was on. Merged PRs need no update. */
+  failedCheckPrs(projectId: number): number[] {
+    return this.all<{ pr: number }>(
+      `select distinct r.pr from runs r where r.project_id = ? and r.status = 'done' and r.check_run_id is not null
+       and ((r.outcome = 'FAIL' and r.verdict is not null and r.conflict is null)
+         or (r.outcome = 'BLOCKED' and instr(r.error, '100-page limit') > 0))
+       and not exists (select 1 from pulls c where c.project_id = r.project_id and c.pr = r.pr and c.merged = 1)
+       order by r.pr`,
+      projectId,
+    ).map((r) => r.pr);
+  }
+
+  /** The newest published check for this PR's current head. */
+  runWithCheckForHead(projectId: number, pr: number, head: string): Run | undefined {
+    return this.one<Run>("select * from runs where project_id = ? and pr = ? and head = ? and check_run_id is not null order by id desc limit 1", projectId, pr, head);
   }
 
   /** PRs gespann holds as drafts right now. */
