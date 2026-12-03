@@ -2152,6 +2152,11 @@ export class Db {
     return this.all<Run>("select * from runs where project_id = ? and pr = ? order by id desc limit ?", projectId, pr, limit);
   }
 
+  /** A PR's runs, newest first, with only what a run page compares: no verdict, progress or files. */
+  runBriefsOfPr(projectId: number, pr: number, limit = 50): Pick<Run, "id" | "head" | "base" | "status" | "outcome" | "conflict" | "branch">[] {
+    return this.all("select id, head, base, status, outcome, conflict, branch from runs where project_id = ? and pr = ? order by id desc limit ?", projectId, pr, limit);
+  }
+
   jobOfRun(runId: number): Job | undefined {
     return this.one<Job>("select * from jobs where run_id = ? order by id desc limit 1", runId);
   }

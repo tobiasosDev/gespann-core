@@ -15,7 +15,8 @@ export const buttonClass = cva(
   {
     variants: {
       variant: {
-        default: "bg-primary text-primary-foreground hover:opacity-90",
+        // Forced colours drop the fill: a thicker border keeps the main action apart from an outlined one.
+        default: "bg-primary text-primary-foreground hover:opacity-90 forced-colors:border-2",
         outline: "border border-border bg-card hover:bg-accent",
         ghost: "hover:bg-accent",
         danger: "border border-border text-bad hover:bg-accent",

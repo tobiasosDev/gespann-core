@@ -7,10 +7,10 @@ import { Timeline } from "../components/Timeline.tsx";
 import { PageState } from "../components/states.tsx";
 import { Button, Card, CardHeader, Empty, Fold, LinkButton, Log, Mono, Notice, Section, VerdictBand } from "../components/ui.tsx";
 import { cn } from "../cn.ts";
-import { navigate, setHash, useHash, useResource, useTick } from "../live.ts";
+import { holdInView, navigate, setHash, useHash, useResource, useTick } from "../live.ts";
 import { Link } from "../nav.tsx";
-import { type Action, bandOf, ERROR_STEPS } from "../run-state.ts";
-import { cutsOf, sizeOfFile } from "../sizes.ts";
+import { type Action, bandOf, ERROR_STEPS, named as nameCount, type Note } from "../run-state.ts";
+import { cutsOf, proofCut, sizeOfFile, sizesNamed } from "../sizes.ts";
 
 // The part of the recording that shows the change, and that part per state of the PR's feature flags (orchestrator/src/jobs/run.rs).
 const CLIP = "change.mp4";
@@ -101,19 +101,22 @@ interface Item {
 /**
  * The ref of the one thing a link points to (`#check-5`): it opens the fold around or inside it and brings it
  * into view, on load and on every new link. A ref, so it runs once per element the link lands on.
+ *
+ * It jumps, in both motion settings: a smooth scroll that runs while lazy screenshots above the target load
+ * stops short of it. Proof frames have their height before their image loads, and `holdInView` puts the target
+ * back while the rest of the page settles. `scroll-mt-*` on the target keeps its heading clear of a sticky bar.
  */
 function bringIntoView(el: HTMLElement | null) {
   if (!el) return;
   const fold = el.closest("details") ?? el.querySelector<HTMLDetailsElement>(":scope > details");
   if (fold && !fold.open) fold.open = true;
-  const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
-  requestAnimationFrame(() => {
-    el.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
-    // Focus lands on it for keyboard and screen-reader users, without leaving a tab stop behind.
-    el.setAttribute("tabindex", "-1");
-    el.addEventListener("blur", () => el.removeAttribute("tabindex"), { once: true });
-    el.focus({ preventScroll: true });
-  });
+  // Right away, not in an animation frame: the ref runs once the element is in the page, and a frame can wait
+  // for the first paint, which on a fresh load left the target unfocused and the page at its top.
+  holdInView(el);
+  // Focus lands on it for keyboard and screen-reader users, without leaving a tab stop behind.
+  el.setAttribute("tabindex", "-1");
+  el.addEventListener("blur", () => el.removeAttribute("tabindex"), { once: true });
+  el.focus({ preventScroll: true });
 }
 const aim = (hash: string, key: string) => (hash === key ? bringIntoView : undefined);
 
@@ -223,6 +226,8 @@ export function Run({ id }: { id: number }) {
 
   /** The screenshots that prove an item, with what each one shows. */
   const shotsOf = (it: Item): ProofShot[] => it.proof.filter(isImage).map((f) => ({ file: f, caption: it.title, result: it.result }));
+  /** The sizes a check names ("[Small phone 375x667] ..."): its proof shows that size. */
+  const namedOf = (it: Item) => sizesNamed(it.check?.expect ?? it.title, it.observed);
   const lost = (it: Item) => it.proof.filter((f) => isImageName(f) && !has(f));
   const missingText = (it: Item) =>
     r.media_cleared
@@ -260,7 +265,7 @@ export function Run({ id }: { id: number }) {
       );
     if (a.kind === "setup")
       return (
-        <LinkButton key="setup" variant={variant} {...internal(`/projects/${r.project.id}/setup${a.access ? `?access=${encodeURIComponent(a.access)}` : ""}`)}>
+        <LinkButton key="setup" variant={variant} {...internal(`/projects/${r.project.id}/setup${a.access ? `?access=${encodeURIComponent(a.access)}` : ""}${!a.access && a.section ? `#${a.section}` : ""}`)}>
           {a.label}
         </LinkButton>
       );
@@ -307,14 +312,16 @@ export function Run({ id }: { id: number }) {
         </p>
       )}
       {it.observed && <p className="mt-1 text-body break-words text-muted-foreground">{it.observed}</p>}
-      {it.check?.fix && it.group === "blocked" && (
-        <p className="mt-2 text-body break-words">
-          <span className="font-semibold">The copy lacked:</span> {it.check.fix}
-        </p>
-      )}
+      {/* A blocked check with a base claim is a failure whose comparison with the base gave no answer: the claim is
+          the tester's, not a finding, and what is missing is that answer, not something in the copy. */}
       {it.check?.pre_existing && (
         <p className="mt-2 text-body break-words">
-          <span className="font-semibold">Same on {r.base_ref}:</span> {it.check.pre_existing}
+          <span className="font-semibold">{it.group === "blocked" ? `The tester said it fails on ${r.base_ref} too:` : `Same on ${r.base_ref}:`}</span> {it.check.pre_existing}
+        </p>
+      )}
+      {it.check?.fix && it.group === "blocked" && (
+        <p className="mt-2 text-body break-words">
+          <span className="font-semibold">{it.check.pre_existing ? `No answer from ${r.base_ref} yet:` : "The copy lacked:"}</span> {it.check.fix}
         </p>
       )}
       {it.ref && (
@@ -328,6 +335,7 @@ export function Run({ id }: { id: number }) {
   /** The proof beside an item: its screenshot on the mat, or a frame that says why there is none. */
   const proofOf = (it: Item, compact = false) => {
     const shots = shotsOf(it);
+    const named = namedOf(it);
     const target = it.ref && has(it.ref.image) ? it.ref.image : null;
     const all: ProofShot[] = [...(target && it.ref ? [{ file: target, caption: `Target: ${it.ref.why}` }] : []), ...shots];
     if (!compact && it.ref) {
@@ -335,11 +343,11 @@ export function Run({ id }: { id: number }) {
         <div className="grid grid-cols-2 gap-3">
           <div className="min-w-0">
             <p className="mb-1.5 text-small font-medium">Target</p>
-            {target ? <ProofPreview shots={all} files={r.files} src={src} /> : <MissingProof>An image of a private issue, shown only to the tester.</MissingProof>}
+            {target ? <ProofPreview shots={all} files={r.files} src={src} short={many} /> : <MissingProof>An image of a private issue, shown only to the tester.</MissingProof>}
           </div>
           <div className="min-w-0">
             <p className="mb-1.5 text-small font-medium">The copy</p>
-            {shots.length ? <ProofPreview shots={shots} files={r.files} src={src} /> : <MissingProof>{missingText(it)}</MissingProof>}
+            {shots.length ? <ProofPreview shots={shots} files={r.files} src={src} named={named} short={many} /> : <MissingProof>{missingText(it)}</MissingProof>}
           </div>
         </div>
       );
@@ -347,7 +355,7 @@ export function Run({ id }: { id: number }) {
     if (!all.length) return <MissingProof compact={compact}>{missingText(it)}</MissingProof>;
     return (
       <>
-        <ProofPreview shots={all} files={r.files} src={src} compact={compact} />
+        <ProofPreview shots={all} files={r.files} src={src} named={named} compact={compact} short={many} />
         {!compact && lost(it).length > 0 && !r.media_cleared && (
           <p className="mt-1.5 text-small text-muted-foreground">{lost(it).length === 1 ? "1 screenshot" : `${lost(it).length} screenshots`} could not be shown.</p>
         )}
@@ -355,16 +363,24 @@ export function Run({ id }: { id: number }) {
     );
   };
 
-  /** A check that needs a look: what it expected and saw on the left, its proof on the right. */
-  const card = (it: Item) => (
+  /**
+   * A check that needs a look: what it expected and saw, then its proof at a readable scale. A phone-shaped
+   * screenshot stands beside the text; a wide one takes the card's full width under it, where it is large
+   * enough to read. A long list keeps each card short with a lower frame.
+   */
+  const card = (it: Item) => {
+    const first = shotsOf(it)[0];
+    const size = first ? proofCut(r.files, first.file, namedOf(it)).size : null;
+    const tall = !!size && size.height > size.width;
+    return (
     <article
       key={it.key}
       id={it.key}
       ref={aim(hash, it.key)}
       aria-labelledby={`${it.key}-title`}
-      className={cn("scroll-mt-4 rounded-lg border border-border bg-card focus:outline-none", hash === it.key && "ring-2 ring-info")}
+      className={cn("scroll-mt-16 rounded-lg border border-border bg-card focus:outline-none md:scroll-mt-4", hash === it.key && "ring-2 ring-info")}
     >
-      <div className={cn("grid gap-4 p-4 sm:p-5", many ? "lg:grid-cols-[minmax(0,1fr)_16rem]" : "lg:grid-cols-[minmax(0,1fr)_minmax(15rem,24rem)]")}>
+      <div className={cn("grid gap-4 p-4 sm:p-5", many ? "md:grid-cols-[minmax(0,1fr)_minmax(0,20rem)]" : tall && !it.ref ? "md:grid-cols-[minmax(0,1fr)_minmax(0,19rem)]" : "")}>
         <div className="min-w-0">
           <div className="grid grid-cols-[1rem_minmax(0,1fr)_auto] items-start gap-x-2.5">
             <span className="flex h-6 items-center">{RESULT_ICON[it.result]}</span>
@@ -381,11 +397,14 @@ export function Run({ id }: { id: number }) {
         <div className="min-w-0">{proofOf(it)}</div>
       </div>
     </article>
-  );
+    );
+  };
 
+  /** "What failed: 2 checks and 1 issue goal": the heading names what it counts, as the band does. */
+  const countOf = (list: Item[]) => nameCount({ checks: list.filter((x) => x.kind === "check").length, goals: list.filter((x) => x.kind === "goal").length, targets: list.filter((x) => x.kind === "target").length });
   const group = (title: string, list: Item[], description?: string) =>
     list.length > 0 && (
-      <Section title={`${title} (${list.length})`} description={description}>
+      <Section title={`${title}: ${countOf(list)}`} description={description}>
         <div className="flex flex-col gap-3">{list.map(card)}</div>
       </Section>
     );
@@ -497,7 +516,9 @@ export function Run({ id }: { id: number }) {
     const na = passed.length - p.length;
     const nChecks = p.filter((it) => it.kind === "check").length;
     const nOther = p.length - nChecks;
-    return [nChecks && `${nChecks} passed ${nChecks === 1 ? "check" : "checks"}`, nOther && `${nOther} met ${nOther === 1 ? "goal or target" : "goals and targets"}`, na && `${na} did not apply`].filter(Boolean).join(", ");
+    const what = [nChecks && `${nChecks} passed ${nChecks === 1 ? "check" : "checks"}`, nOther && `${nOther} met ${nOther === 1 ? "goal or target" : "goals and targets"}`, na && `${na} did not apply`].filter(Boolean).join(", ");
+    // A report gespann did not accept passed nothing: these are the tester's claims.
+    return band.form === "untested" ? `Reported by the tester: ${what}` : what;
   })();
 
   const passedFold = passed.length > 0 && (
@@ -517,7 +538,7 @@ export function Run({ id }: { id: number }) {
             key={it.key}
             id={it.key}
             ref={aim(hash, it.key)}
-                  className={cn("grid scroll-mt-4 grid-cols-[1rem_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 px-4 py-3 focus:outline-none sm:grid-cols-[1rem_minmax(0,1fr)_8rem_auto]", hash === it.key && "bg-accent")}
+                  className={cn("grid scroll-mt-16 grid-cols-[1rem_minmax(0,1fr)_auto] md:scroll-mt-4 items-start gap-x-3 gap-y-2 px-4 py-3 focus:outline-none sm:grid-cols-[1rem_minmax(0,1fr)_8rem_auto]", hash === it.key && "bg-accent")}
           >
             <span className="flex h-6 items-center">{RESULT_ICON[it.result]}</span>
             <div className="min-w-0">
@@ -538,21 +559,41 @@ export function Run({ id }: { id: number }) {
     </Fold>
   );
 
-  /** With many to look at, a short index first: each one a link to its card. */
+  /**
+   * With many to look at, a short index first, by what each one means for the PR: each one a link to its card.
+   * On a phone it starts folded, so the first card is not pushed past the second screen.
+   */
   const index = many && (
-    <nav aria-label="What needs a look" className="rounded-lg border border-border bg-card px-4 py-3 print:hidden">
-      <p className="mb-2 text-small text-muted-foreground">{look.length} need a look. Jump to one:</p>
-      <ol className="grid gap-x-6 gap-y-1 md:grid-cols-2">
-        {look.map((it) => (
-          <li key={it.key} className="min-w-0">
-            <a href={`#${it.key}`} className="grid min-h-8 grid-cols-[1rem_minmax(0,1fr)] items-start gap-x-2 rounded-md py-1 text-body underline-offset-2 hover:underline">
-              <span className="flex h-6 items-center">{RESULT_ICON[it.result]}</span>
-              <span className="line-clamp-2 break-words">{it.title}</span>
-            </a>
-          </li>
-        ))}
-      </ol>
-    </nav>
+    <Fold title={`${look.length} to look at: jump to one`} defaultOpen={matchMedia("(min-width: 48rem)").matches} className="print:hidden">
+      <nav aria-label="What needs a look" className="space-y-3 px-4 py-3">
+        {(
+          [
+            ["Failed", failed],
+            ["Blocked", blocked],
+            [`Already broken on ${r.base_ref}`, onBase],
+          ] as const
+        ).map(
+          ([title, list]) =>
+            list.length > 0 && (
+              <div key={title}>
+                <p className="mb-1 text-small font-medium text-muted-foreground">
+                  {title}: {countOf(list)}
+                </p>
+                <ol className="grid gap-x-6 gap-y-1 md:grid-cols-2">
+                  {list.map((it) => (
+                    <li key={it.key} className="min-w-0">
+                      <a href={`#${it.key}`} className="grid min-h-8 grid-cols-[1rem_minmax(0,1fr)] items-start gap-x-2 rounded-md py-1 text-body underline-offset-2 hover:underline">
+                        <span className="flex h-6 items-center">{RESULT_ICON[it.result]}</span>
+                        <span className="line-clamp-2 break-words">{it.title}</span>
+                      </a>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            ),
+        )}
+      </nav>
+    </Fold>
   );
 
   const fakes = r.verdict?.access?.filter((a) => !a.real && !a.recorded) ?? [];
@@ -625,7 +666,7 @@ export function Run({ id }: { id: number }) {
         {flagShots.map((f, i) => {
           const worst = f.states.some((s) => s.result === "fail") ? "fail" : f.states.some((s) => s.result === "blocked") ? "blocked" : "pass";
           return (
-            <div key={f.flag} id={`flag-${i + 1}`} ref={aim(hash, `flag-${i + 1}`)} className="scroll-mt-4 focus:outline-none">
+            <div key={f.flag} id={`flag-${i + 1}`} ref={aim(hash, `flag-${i + 1}`)} className="scroll-mt-16 focus:outline-none md:scroll-mt-4">
             <Fold
               defaultOpen={worst !== "pass" || hash === `flag-${i + 1}`}
               title={
@@ -681,7 +722,7 @@ export function Run({ id }: { id: number }) {
           </p>
         ))}
         {loose.map((file, i) => (
-          <div key={file} id={`shot-${i + 1}`} ref={aim(hash, `shot-${i + 1}`)} className="scroll-mt-4 focus:outline-none">
+          <div key={file} id={`shot-${i + 1}`} ref={aim(hash, `shot-${i + 1}`)} className="scroll-mt-16 focus:outline-none md:scroll-mt-4">
             <p className="mb-1.5 font-mono text-small break-all text-muted-foreground">{file}</p>
             <ProofShots shots={[{ file, caption: file }]} files={r.files} src={src} />
           </div>
@@ -696,7 +737,6 @@ export function Run({ id }: { id: number }) {
     </Fold>
   );
 
-  const problems = r.verdict?.problems ?? [];
   const warnings = r.verdict?.proofWarnings ?? [];
 
   /** The parts below the title, by state: what was judged, or why nothing was. */
@@ -730,7 +770,7 @@ export function Run({ id }: { id: number }) {
       <div className="flex flex-col gap-6">
         <Section
           title="Files in conflict"
-          description="Resolving them is up to the PR's author or coding agent; gespann says so on the pull request and over MCP. Once the branch is updated and pushed, gespann tests the new head. If no run starts (a draft, or a PR outside the recipe's triggers), use Rerun."
+          description="Resolving them is up to the PR's author or coding agent; gespann says so on the pull request, and to a coding agent connected over MCP. Once the branch is updated and pushed, gespann tests the new head. If no run starts (a draft, or a PR outside the recipe's triggers), use Rerun."
         >
           <Card className="px-4 py-3">
             <ul className="space-y-1">
@@ -749,7 +789,11 @@ export function Run({ id }: { id: number }) {
     body = (
       <div className="flex flex-col gap-6">
         <Section title="Where it stopped">
-          <StageStrip progress={r.progress} queued={false} stopped={r.finished} />
+          {band.errorKind === "recipe" && !r.progress ? (
+            <p className="text-body text-muted-foreground">Before the sandbox: there was no saved test setup to start.</p>
+          ) : (
+            <StageStrip progress={r.progress} queued={false} stopped={r.finished} />
+          )}
         </Section>
         <Section title="What to do">
           <ol className="list-decimal space-y-1 pl-5 text-body">
@@ -766,6 +810,31 @@ export function Run({ id }: { id: number }) {
         {logFold}
       </div>
     );
+  } else if (band.key === "interrupted") {
+    const partial = r.verdict?.partialChecks ?? [];
+    body = (
+      <div className="flex flex-col gap-6">
+        <Section title="Where it stopped">
+          <StageStrip progress={r.progress} queued={false} stopped={r.finished} />
+        </Section>
+        {partial.length > 0 && (
+          <Section title="What the tester got through" description="Before it stopped. These are no verdict: the tester did not finish, and gespann did not judge them.">
+            <Card className="divide-y divide-border">
+              {partial.map((c, i) => (
+                <div key={`${i}-${c.expect}`} className="grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 px-4 py-3">
+                  <span className="flex h-6 items-center">{c.result ? RESULT_ICON[c.result] : null}</span>
+                  <div className="min-w-0">
+                    <p className="text-body break-words">{c.expect}</p>
+                    {c.observed && <p className="text-small break-words text-muted-foreground">{c.observed}</p>}
+                  </div>
+                </div>
+              ))}
+            </Card>
+          </Section>
+        )}
+        {logFold}
+      </div>
+    );
   } else if (!v && !r.files.length) {
     // Cancelled, superseded or skipped before a verdict: nothing was judged, the log says the rest.
     body = <div className="flex flex-col gap-6">{logFold}</div>;
@@ -773,12 +842,8 @@ export function Run({ id }: { id: number }) {
     body = (
       <div className="flex flex-col gap-8">
         {index}
-        {group("What failed", failed, band.key === "rejected" ? undefined : "Each one with what the tester expected, what it saw, and its screenshot.")}
-        {group(
-          "Blocked",
-          blocked,
-          r.fork ? "The test copy lacked something these needed. A PR from a fork never gets the project's keys." : "The test copy lacked something these needed. Add it in Setup and rerun; it is no fault of the PR.",
-        )}
+        {group(band.form === "untested" ? "Reported as failed" : "What failed", failed, band.form === "untested" ? "What the tester reported. gespann did not accept the report, so these are no verdict on the PR." : undefined)}
+        {group("Blocked", blocked, "The tester could not finish these in the test copy; each says what it lacked where the tester named it.")}
         {group(`Already broken on ${r.base_ref}`, onBase, `These fail on ${r.base_ref} too, without this PR, so they do not count against it.`)}
         {look.length === 0 && !passed.length && !hasVideo && !flagShots.length && !loose.length && (
           <Empty>{r.media_cleared ? `The recording and screenshots were deleted ${ago(r.media_cleared)}, after the pull request closed.` : "The tester reported no checks. The log says why."}</Empty>
@@ -815,29 +880,32 @@ export function Run({ id }: { id: number }) {
         word={band.word}
         kicker={band.kicker}
         counts={band.counts}
-        reason={band.reason}
-        notes={
-          band.notes.length > 0 &&
-          band.notes.map((n) => (
-            <p key={n.text} className="break-words">
-              {n.text}
-              {n.code && (
-                <>
-                  {" "}
-                  <Mono className="break-all">{n.code}</Mono>
-                </>
+        detail={
+          (band.lacked || band.problems.length > 0) && (
+            <>
+              {band.lacked && (
+                <p className="break-words">
+                  <span className="font-semibold">The copy lacked:</span> {band.lacked}
+                  {blocked.length > 1 && <span className="text-muted-foreground"> ({blocked.length - 1} more below)</span>}
+                </p>
               )}
-              {n.run && !(band.primary?.kind === "run" && band.primary.id === n.run) && (
-                <>
-                  {" "}
-                  <Link to={`/runs/${n.run}`} className="font-medium underline underline-offset-2">
-                    Open run {n.run}
-                  </Link>
-                </>
-              )}
-            </p>
-          ))
+              {band.problems.map((p) => (
+                <div key={p.cause}>
+                  <p className="font-semibold">{p.lead}</p>
+                  <ul className="mt-0.5 list-disc space-y-0.5 pl-5">
+                    {p.items.map((x) => (
+                      <li key={x} className="break-words">
+                        {x}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </>
+          )
         }
+        reason={band.reason}
+        notes={band.notes.length > 0 && band.notes.map((n) => <BandNote key={`${n.kind}|${n.text}`} note={n} primary={band.primary} />)}
         actions={actions.length > 0 && actions}
       />
       {rerunError && (
@@ -850,14 +918,15 @@ export function Run({ id }: { id: number }) {
         <h2 className="text-title font-semibold break-words">
           <Mono className="text-title font-normal text-muted-foreground">{changeLabel(r)}</Mono> {r.title}
         </h2>
+        {/* On a phone the line keeps to one row (head and base), so the first finding starts on the first screen. */}
         <dl className="mt-2 flex flex-wrap gap-x-6 gap-y-1 text-small text-muted-foreground">
           {[
             ["Head", r.head.slice(0, 12)],
             ["Base", `${r.base_ref} @ ${r.base.slice(0, 7)}`],
             [live ? "Running for" : "Took", duration(r.started, r.finished)],
             ["Started", ago(r.started ?? r.created)],
-          ].map(([k, val]) => (
-            <div key={k} className="flex gap-1.5 whitespace-nowrap">
+          ].map(([k, val], i) => (
+            <div key={k} className={cn("flex gap-1.5 whitespace-nowrap", i > 1 && "max-sm:hidden")}>
               <dt>{k}</dt>
               <dd className="font-mono text-foreground">{val}</dd>
             </div>
@@ -865,26 +934,11 @@ export function Run({ id }: { id: number }) {
         </dl>
       </div>
 
-      <Timeline spans={r.spans ?? []} />
+      {live && <Timeline spans={r.spans ?? []} />}
       {r.tracker_notice && (
         <Notice tone="info" className="mb-4">
           {r.tracker_notice}
         </Notice>
-      )}
-      {problems.length > 0 && (
-        <Card className="mb-6">
-          <CardHeader
-            title={r.outcome === "BLOCKED" ? "Proof incomplete" : "Why this run counts as failed"}
-            description={r.outcome === "BLOCKED" ? undefined : "The tester's report broke these rules. gespann does not trust a report like this, even when its checks passed."}
-          />
-          <ul className="list-disc space-y-1 py-3 pr-4 pl-9 text-body">
-            {problems.map((p) => (
-              <li key={p} className="break-words">
-                {p}
-              </li>
-            ))}
-          </ul>
-        </Card>
       )}
       {warnings.length > 0 && (
         <Card className="mb-6">
@@ -899,6 +953,35 @@ export function Run({ id }: { id: number }) {
         </Card>
       )}
       {body}
+      {/* A finished run's timing comes after its findings: it answers "why did it take so long", not "what broke". */}
+      {!live && (
+        <div className="mt-6">
+          <Timeline spans={r.spans ?? []} />
+        </div>
+      )}
     </div>
+  );
+}
+
+/** One line under the band's reason. A note of a kind this page does not know shows as plain text. */
+function BandNote({ note: n, primary }: { note: Note; primary: Action | null }) {
+  return (
+    <p className="break-words" data-note={n.kind}>
+      {n.text}
+      {n.code && (
+        <>
+          {" "}
+          <Mono className="break-all">{n.code}</Mono>
+        </>
+      )}
+      {n.run && !(primary?.kind === "run" && primary.id === n.run) && (
+        <>
+          {" "}
+          <Link to={`/runs/${n.run}`} className="font-medium underline underline-offset-2">
+            Open run {n.run}
+          </Link>
+        </>
+      )}
+    </p>
   );
 }

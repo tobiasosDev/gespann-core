@@ -2006,12 +2006,14 @@ const recipeToken = (recipe: string | null) => createHash("sha256").update(recip
 
 /**
  * The PR's other runs, as far as its run page needs them: the newest run when it is newer than this one (a
- * superseded run links to it), the runs of the same head (a later pass marks a failure as a likely false
- * alarm), and a fork's newest head that waits for a maintainer's `/gespann test`.
+ * superseded run links to it), the runs of the same head with the base each was merged onto (the page says
+ * when the same commit came to another result), and a fork's newest head that waits for a maintainer's
+ * `/gespann test`. Reads only the columns it compares, since a live run's page asks on every poll.
  */
 export function runHistory(db: Db, p: Project, run: Run) {
-  const brief = (r: Run) => ({ id: r.id, head: r.head, status: r.status, outcome: r.outcome, conflict: !!r.conflict });
-  const others = db.runsOfPr(run.project_id, run.pr, 50).filter((r) => r.id !== run.id && (r.branch ?? null) === (run.branch ?? null));
+  type Brief = ReturnType<Db["runBriefsOfPr"]>[number];
+  const brief = (r: Brief) => ({ id: r.id, head: r.head, base: r.base, status: r.status, outcome: r.outcome, conflict: !!r.conflict });
+  const others = db.runBriefsOfPr(run.project_id, run.pr, 50).filter((r) => r.id !== run.id && (r.branch ?? null) === (run.branch ?? null));
   const newest = others[0] && others[0].id > run.id ? brief(others[0]) : null;
   const hold = p.source ? undefined : db.hold(p.id, run.pr);
   const waits = hold?.wait_head && hold.wait_head !== hold.test_head && hold.wait_head !== run.head && !others.some((r) => r.head === hold.wait_head) ? hold.wait_head : null;

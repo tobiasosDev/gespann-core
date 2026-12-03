@@ -38,7 +38,7 @@ A state never rests on colour alone, and the cue that carries it measures 3:1 or
 - The current project's row is in semibold, named "open now" for screen readers, and has the `ui-selected` ring (7.9:1 against the night sidebar by day, 7.8:1 by night). In the switcher the open project has the ring (7.5:1 / 6.8:1 on `card`, 6.2:1 / 5.9:1 on the highlighted row), a check and semibold.
 - The selected option of a `Segmented` (and of the building-block choice) has the 1.5 px `info` ring of `ui-selected` inside its fill (5.9:1 or more in every theme and in the sidebar).
 - Status marks have a shape as well as a colour: the badges' glyphs (✓ ✕ –) also sit inside a PR's run squares, and a project's mark in the sidebar is a cross (failed, setup failed), a bar (blocked), a ring around a dot (waiting for approval, preparing, running) or an empty ring (could not test, paused, not set up); its word joins the row's accessible name. "Needs a look" rows say their state in words too.
-- One filled `primary` button per view: the step that moves the user on. A selection is never a filled button; use `Segmented`, `Chip` or `RadioList`.
+- At most one filled `primary` button per view: the step that moves the user on, and none where that step happens elsewhere. A selection is never a filled button; use `Segmented`, `Chip` or `RadioList`.
 
 Customer media (screenshots, videos, thumbnails) are never dimmed, tinted or filtered to show a state, in either theme: mark the selected one with a ring and a stronger caption.
 
@@ -82,7 +82,7 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `Button`, `LinkButton` | Actions. `default` for the one main action of a view, `outline` for a second, `ghost` in rows and toolbars, `danger` to delete or stop. `size`: `md`, `sm`, `icon`, `icon-sm` (give icon buttons an `aria-label`). `md` and `icon` are 44 px high on phones; `touch` and `icon-touch` up to 1023 px, for the top bar and the drawer. `size={null}` sets no height, for a button whose content sets it (two lines). |
 | `Badge` | A short state next to a name ("in the recipe"). Not for run or PR states. |
 | `OutcomeBadge` | How a run, PR or job stands, in the words of `outcome.ts`, with its glyph. `verdict` makes it the large one beside a run's title, the word in Geist Pixel. |
-| `VerdictBand` | The top of a run page: the verdict word (the page's h1), whose problem it is, the counts, the reason, notes and the one primary action. See "The run page" below. |
+| `VerdictBand` | The top of a run page: the verdict word (the page's h1), whose problem it is, the counts, a detail (what the copy lacked, why a report was not accepted), the reason, notes and the actions. See "The run page" below. |
 | `Fold` | A part that starts closed and says what it holds ("27 passed checks"). Opens for printing; `open` and `onOpenChange` let a link open it. |
 | `VerdictMark` | A verdict in a small space (lists, the gallery). The only place capitals are used. |
 | `OutcomeIcon` | The outcome's glyph in its tone, e.g. in front of each check. |
@@ -137,10 +137,30 @@ Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Cap
 
 People land on a run from the PR's check, mostly because something failed. The page answers in this order: did my PR break something, what exactly, where is the proof, what do I do next. `web/src/run-state.ts` (no React, tested in `test/run-state.test.ts`) decides what the band says for each state; `pages/Run.tsx` lays it out.
 
-- The band's form says whose problem it is, so it reads without colour too: `verdict` is solid (the tester judged the PR: Passed, Failed, Skipped), `copy` has a hatched leading edge (Blocked: the test copy lacked something), `untested` is a dashed outline on grey (nothing was judged: Could not test, Merge conflict, Superseded, Cancelled, and Waiting for checks after the PR's other checks failed), `live` is quiet (Running, Queued, Waiting for checks). The line under the word always says whose problem it is in words.
-- One filled button: the next step for that state. Everything else is outlined.
-- Below the title come only what failed, what was blocked and what is already broken on the base branch, each as a card with its screenshot on the mat. Passed checks fold away with their count; with nothing to look at they open by themselves. Six or more to look at get a short index of links first.
-- Every check, goal, target, flag and loose screenshot has its own address (`#check-5`); a link opens the fold it sits in, scrolls to it and moves focus there. The link button on each card copies it.
+- The page says only what gespann knows. A sentence that puts the cause on the PR, the test copy or gespann needs a result that shows it: a check that failed with the change, a prerequisite the tester named, a comparison on the base branch, an error gespann wrote. Otherwise it states the fact. Two runs of the same commit with different results read "This commit passed in run 37. The two results differ; run 37 is the newer one." (with the base commits when they differ), never "likely a false alarm".
+- The band's form follows what was judged, not the stored verdict word, so it reads without colour too. `bandKeyOf` is the one place that decides it, and `BANDS` is the table:
+
+| State | Form | Word | Filled action |
+|---|---|---|---|
+| Passed (also with a failure on the base branch) | solid | Passed | none |
+| Failed (checks, issue goals or target images that failed with the change; also when the report broke a rule besides) | solid | Failed | none |
+| Skipped | solid | Skipped | none |
+| Blocked, the tester named what the copy lacked | hatched edge | Blocked | the setting: "Add the Twint key" (`?access=`), "Add the test data" or "Fix the test copy" (`#environment`) |
+| Blocked, a failure the tester put down to the base branch where the comparison gave no answer | hatched edge | Blocked | Rerun |
+| Blocked, nothing named; or on a fork for a key; or a newer run of the same commit got further; or the result no longer counts | hatched edge | Blocked | none |
+| Report not accepted (rules), screenshots missing, tester stopped before it finished | dashed grey | Not judged | Rerun |
+| Could not test | dashed grey | Could not test | Rerun, or Open setup when there is no setup |
+| PR's other checks failed first, Merge conflict | dashed grey | Waiting for checks, Merge conflict | none |
+| Superseded | dashed grey | Superseded | Open run N (the run that replaced it) |
+| Cancelled (draft, retarget, by hand) / closed | dashed grey | Cancelled | Rerun / none |
+| Running, Queued, Waiting for checks | live | the state | none |
+
+- A filled button appears only where this page offers the real next step. After a verdict the next step (fix and push) happens elsewhere, so Failed and Passed have none; "Open pull request" and "Rerun" are outlined.
+- The band names what it counts ("2 checks and 1 issue goal failed"), and the headings below use the same words ("What failed: 2 checks and 1 issue goal"). Blocked puts the first thing the copy lacked in the band; a report gespann did not accept lists why in the band, grouped by cause.
+- Notes under the band have a `kind`. A kind the page does not know (from a newer server or runner) shows as a plain note: never dropped, never given another meaning.
+- Below the title come only what failed, what was blocked and what is already broken on the base branch, each as a card with its proof. Passed checks fold away with their count; with nothing to look at they open by themselves. Six or more to look at get a short index first, grouped by Failed and Blocked (folded on phones). The run timeline comes after the findings.
+- Proof is readable where it stands: the cut of the size the check names ("[Laptop 1280x800] …"), else the smallest, at 3/4 of its own pixels or more, cropped from the top left (the proof lens in `components/ui/ui.css`). A phone-shaped shot stands beside the text, a wide one takes the card's width. The frame has its height before the image loads. The full screenshot and every size are one click away.
+- Every check, goal, target, flag and loose screenshot has its own address (`#check-5`); a link opens the fold it sits in, jumps to it (no smooth scroll, in either motion setting), holds it there while the page settles and moves focus there. The browser suite checks both motion settings. The link button on each card copies it.
 - A screenshot the verdict cites but the server does not have shows a dashed frame that says so; the finding stands.
 
 ## Rules

@@ -255,6 +255,32 @@ export function useHash(): string {
   return useSyncExternalStore(onHashChange, () => location.hash.slice(1));
 }
 
+/** What a person does to take the scroll over from a link: the page stops holding the target then. */
+const TAKE_OVER = ["wheel", "touchstart", "keydown", "pointerdown"] as const;
+
+/**
+ * Jumps to `el` (top edge, minus its `scroll-margin-top`) and holds it there while the page above it may still
+ * change size (a video's metadata, the fonts, a screenshot of unknown size), for a few seconds or until the
+ * reader scrolls, taps or types. Always a jump, in both motion settings: a smooth scroll that runs while the
+ * page grows stops short of its target.
+ */
+export function holdInView(el: HTMLElement, ms = 4000): void {
+  const land = () => {
+    if (el.isConnected) el.scrollIntoView({ behavior: "instant", block: "start" });
+  };
+  land();
+  const page = document.getElementById("main") ?? document.body;
+  const hold = new ResizeObserver(land);
+  const stop = () => {
+    hold.disconnect();
+    clearTimeout(timer);
+    for (const t of TAKE_OVER) window.removeEventListener(t, stop, true);
+  };
+  const timer = setTimeout(stop, ms);
+  for (const t of TAKE_OVER) window.addEventListener(t, stop, { capture: true, passive: true });
+  hold.observe(page);
+}
+
 /** Sets the fragment as a new history entry, without the browser's jump to an element of that id. */
 export function setHash(hash: string): void {
   if (location.hash.slice(1) === hash) return;

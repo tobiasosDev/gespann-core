@@ -447,6 +447,8 @@ export interface Check {
   pre_existing?: string;
   /** For a blocked check: what the copy of the app lacked. */
   fix?: string;
+  /** For a blocked check with a fix: whether the copy lacked part of its setup or data (newer runners). */
+  gap?: "setup" | "data";
   /** A check of a feature flag the PR touches: its key, and the state the copy ran it in. */
   flag?: string;
   state?: "off" | "on";
@@ -507,6 +509,8 @@ export interface RunBrief {
   status: RunRow["status"];
   outcome: Outcome | null;
   conflict: boolean;
+  /** The base commit it was merged onto (newer servers). */
+  base?: string;
 }
 
 /** The PR's other runs, as far as the run page needs them (newer servers; absent before). */
@@ -517,6 +521,37 @@ export interface RunHistory {
   sameHead: RunBrief[];
   /** A fork's newest head that waits for a maintainer's `/gespann test`. */
   awaitingApproval: string | null;
+}
+
+/** A check the tester got through before it stopped, from a result that is not complete (newer runners). */
+export interface PartialCheck {
+  expect: string;
+  result: Check["result"] | null;
+  observed?: string;
+}
+
+/** A notice on a run that newer runners or servers may add: its kind decides where it goes; an unknown kind shows as a plain note. */
+export interface RunNotice {
+  kind: string;
+  text: string;
+}
+
+/** The run's result as gespann judged the tester's report. */
+export interface Judged {
+  verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null;
+  problems: string[];
+  /** Screenshots that were valid in the sandbox but could not be shown later: the verdict stands. */
+  proofWarnings?: string[];
+  /** Plain notes on the result, such as a feature-flag scan that failed. */
+  notes?: string[];
+  notices?: RunNotice[];
+  /** false when the tester stopped before it finished; `partialChecks` holds what it got through. */
+  complete?: boolean;
+  partialChecks?: PartialCheck[];
+  access?: AccessUse[];
+  data?: DataState[];
+  /** Notes on feature flags that do not change the result (src/verify/verdict.ts). */
+  flagNotes?: string[];
 }
 
 export interface RunDetail extends RunRow {
@@ -534,7 +569,9 @@ export interface RunDetail extends RunRow {
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string; source?: string | null };
-  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null; problems: string[]; proofWarnings?: string[]; access?: AccessUse[]; data?: DataState[]; flagNotes?: string[] } | null;
+  verdict: Judged | null;
+  /** A long-lived tester credential was inside the sandbox during this run, in one sentence (newer servers). */
+  credential_note?: string | null;
   files: string[];
   token: string;
   progress: Progress | null;

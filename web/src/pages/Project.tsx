@@ -10,7 +10,7 @@ import { ShotList } from "../components/Shots.tsx";
 import { branchesSummary, TargetBranches } from "../components/TargetBranches.tsx";
 import { PageState } from "../components/states.tsx";
 import { Button, Card, CardHeader, Checkbox, Input, LinkButton, Log, Mono, Segmented, Textarea } from "../components/ui.tsx";
-import { navigate, useResource } from "../live.ts";
+import { navigate, useHash, useResource } from "../live.ts";
 import { JobStatus, ProjectStatus } from "../nav.tsx";
 
 type StepState = "done" | "running" | "failed" | "todo";
@@ -23,8 +23,10 @@ function StepIcon({ state }: { state: StepState }) {
 }
 
 function Step({ n, title, state, summary, action, children, id }: { n: number; title: string; state: StepState; summary: ReactNode; action?: ReactNode; children?: ReactNode; id?: string }) {
+  // A link to this step (a run page's "Fix the test copy" leads to #environment) lands on it once the page shows.
+  const hash = useHash();
   return (
-    <div id={id} className="scroll-mt-4 border-b border-border last:border-0">
+    <div id={id} ref={id && hash === id ? (el) => el?.scrollIntoView({ block: "start" }) : undefined} className="scroll-mt-16 border-b border-border last:border-0 md:scroll-mt-4">
       <div className="flex flex-wrap items-center gap-3 px-4 py-3">
         <StepIcon state={state} />
         <span className="w-4 font-mono text-small text-muted-foreground">{n}</span>

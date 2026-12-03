@@ -38,6 +38,7 @@ export function VerdictBand({
   word,
   kicker,
   counts,
+  detail,
   reason,
   notes,
   actions,
@@ -49,6 +50,8 @@ export function VerdictBand({
   word: string;
   kicker: ReactNode;
   counts?: ReactNode;
+  /** What the band knows beyond the counts, before the tester's own words: what the copy lacked, why a report was not accepted. */
+  detail?: ReactNode;
   reason?: ReactNode;
   notes?: ReactNode;
   actions?: ReactNode;
@@ -88,6 +91,9 @@ export function VerdictBand({
       className={cn(
         "relative min-w-0 overflow-hidden rounded-xl",
         form === "untested" ? "border-2 border-dashed border-input bg-muted" : form === "live" && o.tone !== "info" ? "border border-border bg-card" : cn("border", SURFACE[tone]),
+        // Forced colours drop the hatch and the filled disc: the forms keep apart by their borders instead.
+        form === "copy" && "forced-colors:border-l-8 forced-colors:border-double",
+        form === "verdict" && "forced-colors:border-2",
         className,
       )}
     >
@@ -105,6 +111,7 @@ export function VerdictBand({
           </div>
           <p className="mt-3 max-w-[68ch] text-body font-semibold text-foreground">{kicker}</p>
           {counts && <p className="mt-1 max-w-[68ch] text-body text-foreground">{counts}</p>}
+          {detail && <div className="mt-3 max-w-[72ch] space-y-2 text-body text-foreground">{detail}</div>}
           {reason && <p className="mt-3 max-w-[72ch] text-body break-words text-muted-foreground">{reason}</p>}
           {notes && <div className="mt-3 max-w-[72ch] space-y-1.5 text-small text-foreground">{notes}</div>}
         </div>

@@ -39,6 +39,7 @@ async function seed({ db, projectId, fixtureDir, proofDir }) {
     running: insert(506, { status: "running", finished: null }),
     queued: insert(507, { status: "queued", started: null, finished: null }),
     superseded: insert(508, { status: "cancelled", error: "superseded by a newer push" }),
+    rejected: insert(510, { outcome: "FAIL", verdict: judged("PASS", [{ expect: "It works", observed: "It does.", result: "pass", proof: [] }], { outcome: "FAIL", problems: ["A passed check has no screenshot."] }) }),
   };
   ids.newer = insert(508, { head: "d".repeat(40), outcome: "PASS", verdict: judged("PASS", []) });
   ids.falseAlarm = insert(509, { outcome: "FAIL", verdict: judged("FAIL", [{ expect: "Widget shows", observed: "Not within 10 s.", result: "fail" }]) });
@@ -65,16 +66,17 @@ async function open(page, context, demo, path, width = 1280) {
 }
 
 const states = [
-  // state, form, verdict word, primary action (the one filled button), whose problem it is
-  ["fail", "verdict", "Failed", "Open pull request", /Your PR broke something/],
-  ["pass", "verdict", "Passed", "Open pull request", /worked/],
+  // state, form, verdict word, the one filled button (only where this page offers the real next step), whose problem it is
+  ["fail", "verdict", "Failed", null, /A verdict on this PR: 2 checks failed with your change/],
+  ["pass", "verdict", "Passed", null, /worked/],
   ["blocked", "copy", "Blocked", "Fix the test copy", /Not a verdict on your code/],
+  ["rejected", "untested", "Not judged", "Rerun", /Not a verdict on your PR/],
   ["error", "untested", "Could not test", "Rerun", /This is not a verdict on the PR/],
-  ["conflict", "untested", "Merge conflict", "Open pull request", /Nothing was tested/],
+  ["conflict", "untested", "Merge conflict", null, /Nothing was tested/],
   ["running", "live", "Running", null, /working through the change/],
   ["queued", "live", "Queued", null, /waits for a free sandbox/],
   ["superseded", "untested", "Superseded", "Open run", /not a verdict on the PR/],
-  ["falseAlarm", "verdict", "Failed", "Open run", /Likely not your PR's fault/],
+  ["falseAlarm", "verdict", "Failed", null, /A verdict on this PR: 1 check failed/],
 ];
 
 for (const [state, form, word, primary, kicker] of states) {
@@ -104,8 +106,10 @@ test("a primary action that leads to another run goes there", async ({ page, con
 
 test("failures and blocked checks come first; passes are folded with their count", async ({ page, context, demo }) => {
   await open(page, context, demo, `/runs/${demo.seeded.fail}`);
-  await expect(page.getByRole("heading", { level: 2, name: "What failed (2)" })).toBeVisible();
-  await expect(page.getByRole("heading", { level: 2, name: "Blocked (1)" })).toBeVisible();
+  // The headings name what they count, as the band does ("2 failed" over "What failed: 2 checks").
+  await expect(page.locator("section[data-form]")).toContainText("27 of 30 checks passed, 2 failed, 1 blocked.");
+  await expect(page.getByRole("heading", { level: 2, name: "What failed: 2 checks" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 2, name: "Blocked: 1 check" })).toBeVisible();
   const fold = page.locator("#passed");
   await expect(fold.locator("summary")).toContainText("27 passed checks");
   await expect(page.locator("#check-4")).toBeHidden();
@@ -115,14 +119,37 @@ test("failures and blocked checks come first; passes are folded with their count
   await expect(page.locator("#check-2")).toContainText("The screenshot missing.png could not be shown. The tester's finding stands without it.");
 });
 
-for (const width of [375, 1280]) {
-  test(`a link to a folded check opens the fold and lands on it at ${width}`, async ({ page, context, demo }) => {
-    await open(page, context, demo, `/runs/${demo.seeded.fail}#check-20`, width);
-    const target = page.locator("#check-20");
-    await expect(target).toBeVisible();
-    await expect(target).toBeFocused();
-    await expect(target).toBeInViewport();
-  });
+/** Where the target's top sits once the page has settled, and how far down a sticky bar at the top reaches. */
+async function landing(page, selector) {
+  await page.waitForLoadState("networkidle");
+  await page.waitForTimeout(1200);
+  return page.evaluate((sel) => {
+    const bar = [...document.querySelectorAll("body *")].find((h) => {
+      const r = h.getBoundingClientRect();
+      return getComputedStyle(h).position === "sticky" && r.height > 0 && r.top >= 0 && r.top < 2;
+    });
+    return { top: document.querySelector(sel).getBoundingClientRect().top, below: bar ? bar.getBoundingClientRect().bottom : 0 };
+  }, selector);
+}
+
+// Links open with and without reduced motion: a smooth scroll that ran while screenshots above loaded used to stop
+// hundreds of pixels short of the target, and the suite's default (reduced motion) never saw it. check-1 is a card
+// at the top, check-20 sits in the folded passes.
+for (const motion of ["reduce", "no-preference"]) {
+  for (const width of [375, 1280]) {
+    for (const key of ["check-1", "check-20"]) {
+      test(`a link to ${key} lands with its heading in view at ${width}, motion ${motion}`, async ({ page, context, demo }) => {
+        await page.emulateMedia({ reducedMotion: motion });
+        await open(page, context, demo, `/runs/${demo.seeded.fail}#${key}`, width);
+        const target = page.locator(`#${key}`);
+        await expect(target).toBeVisible();
+        await expect(target).toBeFocused();
+        const at = await landing(page, `#${key}`);
+        expect(at.top, "below any sticky bar").toBeGreaterThanOrEqual(at.below);
+        expect(at.top, "near the top of the screen").toBeLessThan(at.below + 80);
+      });
+    }
+  }
 }
 
 test("copying a link to one check puts it in the address bar", async ({ page, context, demo }) => {
@@ -134,9 +161,33 @@ test("copying a link to one check puts it in the address bar", async ({ page, co
   expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/\/runs\/\d+#check-1$/);
 });
 
-test("a retest that passed says the earlier failure was likely a false alarm", async ({ page, context, demo }) => {
+test("two runs of the same commit with different results say so as a fact, in both directions", async ({ page, context, demo }) => {
   await open(page, context, demo, `/runs/${demo.seeded.retest}`);
-  await expect(page.locator("section[data-form]")).toContainText(`This is a retest: run ${demo.seeded.falseAlarm} of the same commit failed`);
+  await expect(page.locator("section[data-form]")).toContainText(`This commit failed in run ${demo.seeded.falseAlarm}. The two results differ; this run is the newer one.`);
+  await open(page, context, demo, `/runs/${demo.seeded.falseAlarm}`);
+  const band = page.locator("section[data-form]");
+  await expect(band).toContainText(`This commit passed in run ${demo.seeded.retest}. The two results differ; run ${demo.seeded.retest} is the newer one.`);
+  await expect(band).not.toContainText(/likely|false alarm|fault/i);
+});
+
+test("a report gespann did not accept lists why in the band, by cause", async ({ page, context, demo }) => {
+  await open(page, context, demo, `/runs/${demo.seeded.rejected}`);
+  const band = page.locator("section[data-form]");
+  await expect(band).toContainText("Screenshots the result needs are missing.");
+  await expect(band).toContainText("A passed check has no screenshot.");
+  await expect(band).not.toContainText("1 of 1 checks passed");
+});
+
+test("on a phone the first failed check and its proof start within the first two screens", async ({ page, context, demo }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
+  await page.goto(`${demo.baseURL}/runs/${demo.seeded.fail}`);
+  const card = page.locator("#check-1");
+  await expect(card).toBeVisible();
+  const title = await card.locator("h3").boundingBox();
+  const proof = await card.locator("figure").boundingBox();
+  expect(title.y).toBeLessThan(812);
+  expect(proof.y).toBeLessThan(812 * 2);
 });
 
 test("on a phone the verdict comes before the title and the actions fill the band", async ({ page, context, demo }) => {

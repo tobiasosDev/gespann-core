@@ -1,6 +1,6 @@
 import { ExternalLink, ImageOff, Maximize2 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useState } from "react";
-import { aspect, cutsOf, type Size } from "../sizes.ts";
+import { aspect, cutsOf, proofCut, type Size } from "../sizes.ts";
 import { type Shot, type ShotResult, ShotViewer } from "./Shots.tsx";
 import { cn, MediaFrame, MediaImage } from "./ui.tsx";
 
@@ -153,23 +153,57 @@ function viewerShots(shots: ProofShot[], files: string[], src: (f: string) => st
 }
 
 /**
- * The proof of one check as a single picture on the neutral mat: the first screenshot at its largest size.
- * It opens the full-screen viewer with every screenshot and size of the check. `compact` is the small
- * thumbnail of a folded row.
+ * The proof of one check, readable where it stands: the cut of the size the check names (or the smallest one),
+ * shown at three quarters of its own pixels or more, so the app's text can be read on the page. The frame has
+ * its height before the image loads, so nothing below it moves; what does not fit is cropped from the top
+ * left, and the whole screenshot, every size of it and the check's other screenshots are one click away.
+ * `compact` is the small thumbnail of a folded row; `short` a lower frame for a long list of cards.
  */
-export function ProofPreview({ shots, files, src, compact, className }: { shots: ProofShot[]; files: string[]; src: (f: string) => string; compact?: boolean; className?: string }) {
+export function ProofPreview({ shots, files, src, named = [], compact, short, className }: { shots: ProofShot[]; files: string[]; src: (f: string) => string; named?: Size[]; compact?: boolean; short?: boolean; className?: string }) {
   const [open, setOpen] = useState<number | null>(null);
   const first = shots[0];
   if (!first) return null;
   const flat = viewerShots(shots, files, src);
   const more = flat.length - 1;
+  const cut = proofCut(files, first.file, named);
+  const at = Math.max(0, flat.findIndex((x) => x.src === src(cut.file)));
+  const viewer = open !== null && <ShotViewer shots={flat} index={open} onIndex={setOpen} onClose={() => setOpen(null)} />;
+  if (compact)
+    return (
+      <figure className={cn("min-w-0", className)}>
+        <Zoom label={`View full screen: ${first.caption}`} onClick={() => setOpen(at)}>
+          <img src={src(cut.file)} alt={first.caption} loading="lazy" className="block aspect-4/3 w-full object-cover object-left-top" />
+        </Zoom>
+        {viewer}
+      </figure>
+    );
+  const size = cut.size;
+  const frame = (size ? { "--shot-w": size.width, "--shot-h": size.height } : {}) as CSSProperties;
   return (
-    <figure className={cn("min-w-0", className)}>
-      <Zoom label={`View full screen: ${first.caption}`} onClick={() => setOpen(0)}>
-        <img src={src(thumbOf(files, first.file))} alt={first.caption} loading="lazy" className={cn("block w-full object-cover object-left-top", compact ? "aspect-4/3" : "h-auto max-h-80")} />
+    <figure className={cn("proof-lens min-w-0", short && "proof-lens-short", className)}>
+      <Zoom label={`View full screen: ${size ? `${size.name}, ` : ""}${first.caption}`} onClick={() => setOpen(at)}>
+        <span className="proof-lens-frame block" style={frame}>
+          <img
+            src={src(cut.file)}
+            alt={`${size ? `${size.name}: ` : ""}${first.caption}`}
+            loading="lazy"
+            className="block"
+            // A screenshot of unknown size learns its size once it loads; its frame keeps its height either way.
+            onLoad={
+              size
+                ? undefined
+                : (e) => {
+                    e.currentTarget.style.setProperty("--shot-w", String(e.currentTarget.naturalWidth));
+                    e.currentTarget.style.setProperty("--shot-h", String(e.currentTarget.naturalHeight));
+                  }
+            }
+          />
+        </span>
       </Zoom>
-      {!compact && more > 0 && <figcaption className="mt-1.5 text-small text-muted-foreground">{more === 1 ? "1 more image" : `${more} more images`} in full screen</figcaption>}
-      {open !== null && <ShotViewer shots={flat} index={open} onIndex={setOpen} onClose={() => setOpen(null)} />}
+      <figcaption className="mt-1.5 text-small text-muted-foreground">
+        {size ? `${size.name}, ${size.width}x${size.height}. ` : ""}Select it for the whole screen{more > 0 ? ` and ${more === 1 ? "1 more image" : `${more} more images`}` : ""}.
+      </figcaption>
+      {viewer}
     </figure>
   );
 }
