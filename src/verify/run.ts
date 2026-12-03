@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { matchesAny } from "../glob.ts";
@@ -10,7 +10,7 @@ import { judge, mergeSettled, SETTLED, type AccessUse, type DataState, type Judg
 import { KITS_FILE, type KitUse } from "./kits.ts";
 import type { Access, Recipe, Service, Step } from "./recipe.ts";
 import { PLACEHOLDER, type ProxyConfig, readStats } from "./proxy.ts";
-import { cutSizes, MIRROR_LAYOUT } from "./sizes.ts";
+import { cutSizes, MIRROR_LAYOUT, removeStaleSizeCrops } from "./sizes.ts";
 import type { Viewport } from "./viewports.ts";
 
 /**
@@ -814,15 +814,25 @@ export function screenshotTries(file: string, platform: NodeJS.Platform = proces
  * With the mirror on screen, every size is also saved on its own (`<file>.size-<id>.png`, sizes.ts).
  */
 export function screenshot(file: string): boolean {
-  mkdirSync(dirname(resolve(file)), { recursive: true });
+  const full = resolve(file);
+  const out = dirname(full);
+  mkdirSync(out, { recursive: true });
+  const stage = mkdtempSync(join(out, ".gespann-shot-"));
   const display = process.env.DISPLAY || ":0";
-  for (const t of screenshotTries(file, process.platform, display)) {
-    const r = spawnSync("bash", ["-c", t], { env: { ...process.env, DISPLAY: display }, timeout: 20_000 });
-    if (r.status === 0 && existsSync(resolve(file))) {
-      // With the mirror on screen, each size is cut out too, for the run page and the PR comment.
-      if (process.platform !== "darwin") cutSizes(file, display);
+  const staged = join(stage, basename(full));
+  const mac = process.platform === "darwin";
+  try {
+    if (!mac && cutSizes(full, display, stage)) return true;
+    for (const t of screenshotTries(staged, process.platform, display)) {
+      rmSync(staged, { force: true });
+      const r = spawnSync("bash", ["-c", t], { env: { ...process.env, DISPLAY: display }, timeout: 20_000 });
+      if (r.status !== 0 || !existsSync(staged)) continue;
+      renameSync(staged, full);
+      if (!mac) removeStaleSizeCrops(full);
       return true;
     }
+    return false;
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
   }
-  return false;
 }
