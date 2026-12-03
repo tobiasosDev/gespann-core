@@ -249,7 +249,7 @@ pub fn merge_tester(p: &Progress, raw: Option<&str>, at: &str) -> Progress {
             let expect = if c.is_string() { text(Some(c)) } else { text(c.get("expect")) };
             let Some(expect) = expect else { continue };
             let raw_result = c.get("result").and_then(Value::as_str);
-            let result = raw_result.filter(|r| ["pass", "fail", "blocked"].contains(r)).map(String::from);
+            let result = raw_result.filter(|r| ["pass", "fail", "blocked", "not_applicable"].contains(r)).map(String::from);
             let before = p.checks.iter().find(|b| b.expect == expect);
             let observed = if result.is_some() { text(c.get("observed")) } else { None };
             let active = result.is_none() && raw_result == Some("running");
@@ -892,14 +892,18 @@ pub fn base_claims(j: Option<&Value>) -> Vec<Value> {
 /// test's proof files to keep, renamed with `BASE`.
 pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str) -> (Value, Vec<String>) {
     let mut judged = judged.clone();
-    let base_checks = base.and_then(|b| b["verdict"]["checks"].as_array().cloned()).unwrap_or_default();
+    let base_checks = base.filter(|b| clean(b)).and_then(|b| b["verdict"]["checks"].as_array().cloned()).unwrap_or_default();
     let mut carried: Vec<String> = vec![];
     let mut unconfirmed = 0;
     // Each base answer goes to the one claim with its text, never by its place: an answer about another
     // check (another heading, another screen size) must not confirm this one.
     let mut used = vec![false; base_checks.len()];
     // Why a claim without an answer of its own was not confirmed.
-    let why = if base.is_some() { "the test there gave no answer for this check" } else { why };
+    let why = match base {
+        Some(b) if !clean(b) => "the verdict on the base was rejected",
+        Some(_) => "the test there gave no answer for this check",
+        None => why,
+    };
     if let Some(checks) = judged["verdict"]["checks"].as_array_mut() {
         for c in checks.iter_mut().filter(|c| is_claim(c)) {
             let found = base_checks.iter().enumerate().position(|(j, b)| !used[j] && same_check(&b["expect"], &c["expect"])).map(|j| {
@@ -1541,6 +1545,15 @@ mod tests {
         assert_eq!(c["proof"], json!(["video.png", "base-video.png"]));
         assert_eq!(carried, vec!["video.png".to_string()]);
         assert_eq!(j["verdict"]["summary"], "It works.");
+    }
+
+    #[test]
+    fn a_rejected_verdict_on_the_base_cannot_confirm_a_claim() {
+        let mut base = on_base("fail", true);
+        base["problems"] = json!(["checks entry 1 needs nonempty text for observed"]);
+        let (j, carried) = confirm_on_base(&claimed("PASS"), Some(&base), "main", "");
+        assert_eq!(j["outcome"], "FAIL");
+        assert!(carried.is_empty());
     }
 
     #[test]

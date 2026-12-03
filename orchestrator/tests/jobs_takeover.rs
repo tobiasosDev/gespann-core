@@ -424,10 +424,20 @@ fn outbox_ended(w: &World) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() {
     let w = world("run", None).await;
+    let dir = format!("{SB}/gespann/runs/0123456789ab");
+    let progress_file = format!("{dir}/work/progress.json");
+    let planned = serde_json::json!({"id":"save","expect":"Save invoice","result":"fail","flag":"new-cart","state":"off","focus":true});
+    let observed = serde_json::json!({"checks":[planned],"now":"Saving the invoice"});
+    w.sb.state(|s| s.files.insert(progress_file.clone(), observed.to_string().into_bytes()));
     let job = w.ctx.db.job(1).unwrap().unwrap();
     let first = tokio::spawn(process(w.ctx.clone(), job));
     // The first poll happens after the orchestrator has recorded the process for takeover.
     until("the tester is recorded and polled", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    until("the tester reports the planned check", 60, || {
+        w.ctx.db.run(1).unwrap().unwrap().progress.is_some_and(|p| p.contains("Save invoice"))
+    }).await;
+    // The file disappears after the first worker observed it. The replacement must still pass it to finish.
+    w.sb.state(|s| s.files.remove(&progress_file));
     first.abort();
     let _ = first.await;
     assert_eq!(w.sb.state(|s| s.stops), 0, "the sandbox keeps running while its tester works");
@@ -443,7 +453,9 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     w.sb.state(|s| s.tester_done = true);
     tokio::time::timeout(Duration::from_secs(60), second).await.expect("the job ends once the tester exited").unwrap();
 
-    let dir = format!("{SB}/gespann/runs/0123456789ab");
+    let snapshots = w.sb.state(|s| s.files.get(&format!("{dir}/work/progress-observed.json")).cloned()).unwrap();
+    let snapshots: serde_json::Value = serde_json::from_slice(&snapshots).unwrap();
+    assert_eq!(snapshots, serde_json::json!([{"checks":[planned]}]));
     assert_eq!(w.sb.started("codex exec"), 1, "the tester started once");
     assert_eq!(w.sb.state(|s| s.kills.clone()), Vec::<u64>::new(), "nothing was killed");
     assert_eq!(w.sb.started("verify prepare"), 1, "the copy came up once");

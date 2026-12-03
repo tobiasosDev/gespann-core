@@ -18,6 +18,7 @@ export const RESULT_ICON = {
   pass: <Check className="size-4 text-ok" aria-label="passed" />,
   fail: <X className="size-4 text-bad" aria-label="failed" />,
   blocked: <Minus className="size-4 text-warn" aria-label="blocked" />,
+  not_applicable: <Minus className="size-4 text-muted-foreground" aria-label="not applicable" />,
 };
 
 const LABEL: Record<Stage, string> = { sandbox: "Sandbox", copy: "Copy up", read: "Read change", checks: "Checks", verdict: "Verdict" };

@@ -26,7 +26,7 @@ export interface CommentInput {
 /** A status icon: the badge's name and its alt text, which mail notifications show instead. */
 type Status = readonly [name: "pass" | "fail" | "blocked" | "skip" | "same", alt: string];
 const OUTCOME: Record<VerdictKind, Status> = { PASS: ["pass", "Passed"], FAIL: ["fail", "Failed"], BLOCKED: ["blocked", "Blocked"], SKIP: ["skip", "Skipped"] };
-const MARK: Record<Check["result"], Status> = { pass: ["pass", "Passed"], fail: ["fail", "Failed"], blocked: ["blocked", "Blocked"] };
+const MARK: Record<Check["result"], Status> = { pass: ["pass", "Passed"], fail: ["fail", "Failed"], blocked: ["blocked", "Blocked"], not_applicable: ["skip", "Not applicable"] };
 const GOAL: Record<Goal["result"], Status> = { met: ["pass", "Met"], missed: ["fail", "Missed"], blocked: ["blocked", "Blocked"] };
 const UNKNOWN: Status = ["skip", "Unknown"];
 const SAME: Status = ["same", "Same on the base"];
@@ -135,7 +135,7 @@ function stateMark(checks: Check[], flag: string, state: "off" | "on"): Status {
   const own = checks.filter((x) => x.flag === flag && x.state === state);
   if (own.some((x) => x.result === "fail" && !preExisting(x))) return MARK.fail;
   if (own.some((x) => x.result === "blocked")) return MARK.blocked;
-  return own.length ? MARK.pass : UNKNOWN;
+  return own.some((c) => c.result !== "not_applicable") ? MARK.pass : UNKNOWN;
 }
 
 /** One line per feature flag the PR touches: off (no user notices the PR) and on (the change works). */
@@ -231,7 +231,8 @@ export function renderComment(c: CommentInput): string {
   const checks = v?.checks ?? [];
   const passed = checks.filter((x) => x.result === "pass");
   const onBase = checks.filter(preExisting);
-  const open = checks.filter((x) => x.result !== "pass" && !preExisting(x));
+  const open = checks.filter((x) => (x.result === "fail" || x.result === "blocked") && !preExisting(x));
+  const inapplicable = checks.filter((x) => x.result === "not_applicable");
 
   // GitHub plays no video from another site, so the leading video is a button in the title.
   // change.mp4 is the part of the recording that shows what the PR changes; it leads when there is one.
@@ -271,6 +272,7 @@ export function renderComment(c: CommentInput): string {
   if (v?.flags?.length) lines.push("", ...flagLines(base, v), ...sideBySide.lines);
   if (v) lines.push(...accessLines(c.judged?.access ?? [], c.fork), ...dataLines(c.judged?.data ?? []));
   if (open.length) lines.push("", "<h3>Open checks</h3>", "", ...table(base, open));
+  if (inapplicable.length) lines.push("", "<h3>Not applicable</h3>", "", ...table(base, inapplicable));
   if (onBase.length)
     lines.push(
       "",

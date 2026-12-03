@@ -348,7 +348,7 @@ export interface ProjectDetail extends ProjectRow {
 export interface Check {
   expect: string;
   observed: string;
-  result: "pass" | "fail" | "blocked";
+  result: "pass" | "fail" | "blocked" | "not_applicable";
   proof?: string[];
   /** A failed check that fails the same way on the base branch: how the tester confirmed it. */
   pre_existing?: string;

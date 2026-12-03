@@ -3,7 +3,7 @@ import { type ReactNode, useCallback, useRef, useState } from "react";
 import { aspect, type Size } from "../sizes.ts";
 import { cn } from "./ui.tsx";
 
-export type ShotResult = "pass" | "fail" | "blocked";
+export type ShotResult = "pass" | "fail" | "blocked" | "not_applicable";
 
 export interface Shot {
   src: string;
@@ -15,6 +15,7 @@ const RESULT: Record<ShotResult, { icon: ReactNode; label: string; bar: string }
   pass: { icon: <Check className="size-4 shrink-0 text-ok" />, label: "Check passed", bar: "bg-ok" },
   fail: { icon: <X className="size-4 shrink-0 text-bad" />, label: "Check failed", bar: "bg-bad" },
   blocked: { icon: <Minus className="size-4 shrink-0 text-warn" />, label: "Check blocked", bar: "bg-warn" },
+  not_applicable: { icon: <Minus className="size-4 shrink-0 text-muted-foreground" />, label: "Check not applicable", bar: "bg-muted-foreground" },
 };
 
 function ResultIcon({ result }: { result?: ShotResult }) {
