@@ -513,7 +513,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
   const fixed = new Set(authHeader === "accept-encoding" ? [] : ["accept-encoding"]);
   const known = new Set([...tracked, ...fixed]);
   const eligible = (rec: Recording) => replayable(rec, known, fixed, credentialField);
-  const stats: ProxyStats = { replayed: 0, live: 0, missed: 0, overBudget: 0 };
+  const stats: ProxyStats = { replayed: 0, live: 0, missed: 0, overBudget: 0, ...(cfg.progress ? { byCheck: Object.create(null) as Record<string, string[]> } : {}) };
   const seen = new Map<string, number>();
   const saveStats = () => {
     if (cfg.stats) writeFileSync(cfg.stats, `${JSON.stringify(stats)}\n`);

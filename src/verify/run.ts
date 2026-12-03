@@ -281,7 +281,7 @@ function proxyCounts(ctx: RunContext, r: Recipe): void {
     const parts = [`${s.replayed} replayed`, `${s.live} real`, `${s.missed} without an answer${s.overBudget ? ` (${s.overBudget} over budget)` : ""}`];
     // An all-live proxy can replay only a carried answer during a retest.
     const carried = u.proxyMode === "all" && s.replayed > 0;
-    return { ...u, byCheck: s.byCheck ?? {}, ...(carried ? { proxyMode: "miss" as const } : {}), real: s.live > 0, why: `${u.why} · ${parts.join(", ")}` };
+    return { ...u, ...(s.byCheck ? { byCheck: s.byCheck } : {}), ...(carried ? { proxyMode: "miss" as const } : {}), real: s.live > 0, why: `${u.why} · ${parts.join(", ")}` };
   });
   if (changed) writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(next, null, 2)}\n`);
 }

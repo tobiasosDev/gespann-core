@@ -452,7 +452,14 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   }
   const all = [...proof, ...checks.flatMap((c) => c.proof ?? []), ...goals.flatMap((g) => g.proof ?? []), ...refs.flatMap((r) => r.proof ?? [])];
   const missing = [...new Set(all.filter((f) => f.includes("/") || f.startsWith(".") || !proofExists(f)))];
-  if (missing.length) problems.push(`proof files missing: ${missing.join(", ")}`);
+  if (missing.length) {
+    if (attempt.baseComparison) {
+      notes.push(`Unavailable base citations: ${missing.join(", ")}`);
+      const available = (files: string[]) => files.filter((f) => !missing.includes(f));
+      verdict.proof = available(verdict.proof);
+      for (const row of [...checks, ...goals, ...refs]) if (row.proof) row.proof = available(row.proof);
+    } else problems.push(`proof files missing: ${missing.join(", ")}`);
+  }
   if (attempt.baseComparison && !problems.length) {
     for (const check of checks) {
       if (check.result !== "blocked" && !check.captured?.length) {
