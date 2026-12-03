@@ -1,3 +1,5 @@
+import { checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
+import { readPrState } from "./pulls.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import type { Context, Hono } from "hono";
@@ -5,7 +7,7 @@ import type { Judged } from "../verify/verdict.ts";
 import type { AppDeps, Env } from "./app.ts";
 import { isLoopbackHostname } from "./config.ts";
 import type { Db, Project, Run } from "./db.ts";
-import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, skipClosedRuns, withPrLock } from "./gate.ts";
+import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, withPrLock } from "./gate.ts";
 import { sameRepository } from "./fork.ts";
 import { GithubError } from "./github.ts";
 import { isWait, priorityFor } from "./extension.ts";
@@ -233,11 +235,13 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     if (!found) return notFound(c, "run");
     const { p, run } = found;
     if (p.source) return c.json({ skipped: false });
-    const pr = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
-    // Only this run: an answer that is already stale must not cancel a run queued after a reopen.
-    if (!pr || pr.state === "open") return c.json({ skipped: false });
-    const skipped = await withPrLock(p, run.pr, () => skipClosedRuns(d, p, pr, run.id));
-    return c.json({ skipped: skipped.some((r) => r.id === run.id) });
+    return withPrLock(p, run.pr, () => retryRunSnapshot(async () => {
+      const result = await readPrState(d, p, run.pr, run.id).catch((err: unknown) => {
+        if (err instanceof StaleRunSnapshot) throw err;
+        return null;
+      });
+      return c.json({ skipped: !!result?.skipped.length });
+    }));
   });
 
   // The PR's other checks come first: "later" put the job back into the queue (not_before), "skipped" ended the run as SKIP.
@@ -253,23 +257,30 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     if (step !== "go") return c.json({ step });
     const { p, run } = found;
     // Check again after CI, immediately before the orchestrator can request a sandbox.
-    return withPrLock(p, run.pr, async () => {
+    return withPrLock(p, run.pr, () => retryRunSnapshot(async () => {
+      const result = await readPrState(d, p, run.pr, run.id).catch((err: unknown) => {
+        if (err instanceof StaleRunSnapshot) throw err;
+        return null;
+      });
       const current = db.run_(run.id);
       if (!current || current.status === "cancelled") return c.json({ step: "skipped" });
-      const pr = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
-      if (!pr) return c.json({ step: "go" });
-      if (pr.state !== "open" && sameRepository(p, pr)) {
-        await skipClosedRuns(d, p, pr, run.id);
-        return c.json({ step: "skipped" });
-      }
-      const project = db.project(p.id) ?? p;
-      if (sameRepository(project, pr) && matchesPull(current, pr) && (!current.automatic || automaticTestAllowed(db, project, pr))) return c.json({ step: "go" });
+      if (!result) return c.json({ step: "go" });
+      const { pr } = result;
       const reason = "the pull request changed or is outside automatic testing";
-      for (const old of db.cancelQueuedRuns(p.id, run.pr, reason, run.id)) {
+      const obsolete = db.writeRunChange(() => {
+        checkRunSnapshot(db, p.id, pr);
+        const project = db.project(p.id) ?? p;
+        const latest = db.run_(run.id);
+        if (latest?.status === "cancelled") return [];
+        if (latest && pr.state === "open" && sameRepository(project, pr) && matchesPull(latest, pr) && (!latest.automatic || automaticTestAllowed(db, project, pr))) return null;
+        return db.cancelQueuedRuns(p.id, run.pr, reason, run.id);
+      });
+      if (!obsolete) return c.json({ step: "go" });
+      for (const old of obsolete) {
         await neutralizeObsoleteCheck(d, p, old, reason).catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
       }
       return c.json({ step: "skipped" });
-    });
+    }));
   });
 
   app.post("/internal/runs/:id/check", async (c) => {

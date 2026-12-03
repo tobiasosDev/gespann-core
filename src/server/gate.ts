@@ -63,9 +63,8 @@ export function gateState(db: Db, p: Project, pr: Pick<PullRequest, "number" | "
  * A merged or closed PR needs no test: its queued runs are cancelled and their checks skipped, so the
  * queue moves on to PRs that are still open.
  */
-export async function skipClosedRuns(d: Pick<GateDeps, "db" | "github">, p: Project, pr: Pick<PullRequest, "number" | "merged">, only?: number): Promise<Run[]> {
+export async function publishClosedChecks(d: Pick<GateDeps, "db" | "github">, p: Project, pr: Pick<PullRequest, "merged">, runs: Run[]): Promise<Run[]> {
   const what = pr.merged ? "merged" : "closed";
-  const runs = d.db.cancelQueuedRuns(p.id, pr.number, `the PR was ${what} before its test started`, only);
   for (const r of runs) {
     const check = r.check_run_id;
     if (check) await publishPhase(d.db, r.id, "Publish check", () => d.github().updateCheck(p.installation_id, p.repo, check, { status: "completed", conclusion: "skipped", title: `Skipped: the PR was ${what}`, summary: `The PR was ${what} before gespann started its test.` }))
