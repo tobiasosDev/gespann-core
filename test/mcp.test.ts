@@ -36,6 +36,7 @@ function setup(gh?: unknown, persistent = false) {
       checks: [
         { expect: "Cart shows the item", observed: "It does", result: "pass", proof: ["cart.png"] },
         { expect: "Pay opens the payment page", observed: "Nothing happens on click", result: "fail", proof: ["pay.png"] },
+        { expect: "Print a receipt", observed: "This order only has an electronic receipt.", result: "not_applicable" },
         { expect: "The cart badge counts items", observed: "It shows 0", result: "fail", pre_existing: "Badge.tsx is unchanged and reads the old count on main too" },
       ],
     },
@@ -149,7 +150,8 @@ test("MCP: an agent reads the newest run of its PR: status, issues, review, scre
     { kind: "check_failed", text: "Pay opens the payment page", observed: "Nothing happens on click", proof: ["pay.png"] },
     { kind: "pre_existing", text: "The cart badge counts items", observed: "It shows 0", base: "Badge.tsx is unchanged and reads the old count on main too" },
   ]);
-  assert.equal(r.checks.length, 3);
+  assert.equal(r.checks.length, 4);
+  assert.equal(r.checks[2].result, "not_applicable");
   assert.deepEqual(r.files.map((f: { kind: string }) => f.kind), ["image", "image", "video", "data"]);
   assert.equal(r.files[2].url, `http://localhost:3000/proof/${"2".repeat(32)}/recording.mp4`);
   // What the agent shows the person: the failed check's screenshot first, then the passed one, and the video.
@@ -168,7 +170,7 @@ test("MCP: an agent reads the newest run of its PR: status, issues, review, scre
   assert.match((await call(token, "get_review", { run_id: run })).content[0].text, /^Not posted on the pull request/, "no comment id: an ungated SKIP or a failed post");
   db.updateRun(run, { comment_id: 99 });
   const review = (await call(token, "get_review", { run_id: run })).content[0].text as string;
-  assert.match(review, /^<h2>.*alt="Failed"> Failed · 1\/3 checks passed · 1 already on <code>main<\/code><\/h2>/);
+  assert.match(review, /^<h2>.*alt="Failed"> Failed · 1\/4 checks passed · 1 already on <code>main<\/code><\/h2>/);
   assert.match(review, /Pay opens the payment page/);
 
   const shot = await call(token, "get_run_file", { run_id: run, file: "pay.png" });
