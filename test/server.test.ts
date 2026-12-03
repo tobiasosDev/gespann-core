@@ -53,7 +53,7 @@ test("a newer push supersedes the PR's queued and running runs; its job keeps th
   assert.equal(db.run_(other)?.status, "running", "another PR's run goes on");
 });
 
-test("API: anonymous me, setup hidden without the admin token, auth needed, CSRF header, webhook signature, SPA fallback", async () => {
+test("API: anonymous me, setup requires sign-in, auth needed, CSRF header, webhook signature, SPA fallback", async () => {
   const config = loadConfig({ DATA_DIR: "/tmp/gespann-test-data", ADMIN_TOKEN: "adm" });
   const db = new Db(":memory:");
   const app = { appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "cid", clientSecret: "cs" };
@@ -61,7 +61,7 @@ test("API: anonymous me, setup hidden without the admin token, auth needed, CSRF
   const server = createApp({ config, db, github: () => new Github(app), githubReady: () => true });
   const me = await (await server.request("/api/me")).json();
   assert.deepEqual(me, { user: null, githubReady: true, installUrl: "https://github.com/apps/gespann-test/installations/new", links: [], askEmail: false, signIn: [] });
-  assert.equal((await server.request("/setup")).status, 404);
+  assert.match(await (await server.request("/setup")).text(), /Administrator token/);
   assert.equal((await server.request("/setup/github/created?state=x&code=y")).status, 409, "an instance with an app never replaces it");
   assert.equal((await server.request("/api/projects", { headers: { "x-gespann": "1" } })).status, 401);
   const auth = await server.request("/auth/github");
@@ -153,7 +153,7 @@ test("the GitHub App setup accepts only the server-side nonce", async () => {
   const config = loadConfig({ DATA_DIR: "/tmp/gespann-test-data", ADMIN_TOKEN: "adm" });
   const db = new Db(":memory:");
   const server = createApp({ config, db, github: () => { throw new Error("no app"); }, githubReady: () => false });
-  const page = await (await server.request("/setup?token=adm")).text();
+  const page = await (await server.request("/setup", { headers: { Authorization: "Bearer adm" } })).text();
   const state = /state=([0-9a-f]{32})/.exec(page)?.[1];
   assert.ok(state);
   assert.equal((await server.request("/setup/github/created?state=forged&code=x", { headers: { Cookie: "gs_setup=forged" } })).status, 400);

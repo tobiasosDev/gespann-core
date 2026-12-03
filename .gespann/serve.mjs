@@ -308,7 +308,7 @@ const listener = getRequestListener(async (request) => {
   if (pathname === "/fixture/reference/target.png" || pathname === "/fixture/reference/before.png") return new Response(readFileSync(`/acceptance/reference-${pathname.split("/").pop()}`), { headers: { "content-type": "image/png" } });
   if (pathname === "/fixture/jira/browse/FIX-42" && process.env.ACCEPTANCE_JIRA === "1") return new Response('<!doctype html><html><head><title>FIX-42 - Acceptance Jira</title></head><body><h1>FIX-42: Make release notes discoverable</h1><p>Show a Release notes link to /release-notes on the demo home page.</p></body></html>', { headers: { "content-type": "text/html; charset=utf-8" } });
   if (pathname === "/fixture/linear" && process.env.ACCEPTANCE_LINEAR === "1") return linearFixture.browser(request);
-  const setupLink = "/setup?token=gespann-fixture-admin";
+  const setupLink = "/setup";
   if (pathname === "/fixture/github-app") {
     if (request.method === "POST") {
       db.setSetting("github_app", "");
