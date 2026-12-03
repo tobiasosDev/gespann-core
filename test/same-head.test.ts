@@ -48,8 +48,8 @@ class FakeGithub {
   async pull(_installation: number) {
     return this.current;
   }
-  async changedFiles() {
-    return ["src/a.ts"];
+  async matchChangedFiles() {
+    return "match";
   }
   async createCheck() {
     return ++this.checks;
@@ -137,7 +137,7 @@ test("a failed PR delivery is retried after a moved repository reconnects", { ti
   gh.projectRepository = async () => gh.repositoryLookups === 0
     ? lookup()
     : { repo_id: 42, installation_id: 10, full_name: "o/renamed", default_branch: "main", private: true };
-  gh.changedFiles = async () => ["src/a.ts"];
+  gh.matchChangedFiles = async () => "match";
   gh.createCheck = async () => ++gh.checks;
   const queued = whenQueued(t, db);
 

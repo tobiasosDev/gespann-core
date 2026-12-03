@@ -11,7 +11,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { report } from "../src/server/jobs.ts";
 import { judge } from "../src/verify/verdict.ts";
-import type { Github, PullRequest } from "../src/server/github.ts";
+import { Github, GithubError, type PullRequest } from "../src/server/github.ts";
 
 const RECIPE = (branches = "") => `
 version: 1
@@ -43,8 +43,11 @@ class FakeGithub {
   calls: string[] = [];
   current = pr("main");
   comments: string[] = [];
-  async changedFiles() {
-    return ["src/app.ts"]; // matches the recipe's paths: only the target branch decides
+  async matchChangedFiles() {
+    return "match"; // matches the recipe's paths: only the target branch decides
+  }
+  async compareFiles() {
+    return [];
   }
   async createCheck() {
     this.calls.push("check");
@@ -316,4 +319,93 @@ test("an author draft pauses automatic testing and an explicit test of a draft c
   assert.equal(manual.status, 200);
   await send({ action: "converted_to_draft", pull_request: gh.current });
   assert.equal(db.runs(id)[0]?.status, "queued");
+});
+
+test("a trigger label can start a run while the GitHub files endpoint is down", async (t) => {
+  const { gh, send, runs } = setup(RECIPE("main").replace('  paths:', '  label: "please-test"\n  paths:'));
+  t.mock.method(gh, "matchChangedFiles", async () => { throw new Error("GitHub files unavailable"); });
+  gh.current = pr("main", { labels: [{ name: "please-test" }] });
+  await send({ action: "labeled", label: { name: "please-test" }, pull_request: gh.current });
+  assert.equal(runs(), 1);
+  gh.current = pr("develop", { number: 8, labels: [{ name: "please-test" }] });
+  await send({ action: "labeled", label: { name: "please-test" }, pull_request: gh.current });
+  assert.equal(runs(), 1);
+});
+
+test("a PR known to exceed GitHub's file listing cap runs without requesting any pages", async (t) => {
+  const { db, gh, id, send, runs } = setup();
+  gh.current = pr("main", { changed_files: 3_001 });
+  const pages: number[] = [];
+  const real = new Github({ appId: "", slug: "", privateKey: "", webhookSecret: "", clientId: "", clientSecret: "" });
+  t.mock.method(real, "asInstallation", async (_i: number, _method: string, path: string) => {
+    const page = Number(new URL(path, "https://api.github.com").searchParams.get("page"));
+    pages.push(page);
+    return Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${page}-${i}.md` }));
+  });
+  t.mock.method(gh, "matchChangedFiles", real.matchChangedFiles.bind(real));
+  await send({ action: "opened", pull_request: gh.current });
+  assert.deepEqual(pages, []);
+  assert.equal(runs(), 1);
+  assert.match(db.jobOfRun(db.runs(id)[0]!.id)?.log ?? "", /GitHub did not list all changed files/);
+
+  pages.length = 0;
+  gh.current = pr("main", { number: 8, changed_files: 3_000 });
+  await send({ action: "opened", pull_request: gh.current });
+  assert.equal(pages.length, 30);
+  assert.equal(runs(), 1, "a complete list of exactly 3,000 nonmatching files does not run");
+});
+
+test("an interrupted file listing still starts an eligible PR and keeps branch and fork checks", async (t) => {
+  const { db, gh, id, send, runs } = setup(RECIPE("main"));
+  const pages: number[] = [];
+  const real = new Github({ appId: "", slug: "", privateKey: "", webhookSecret: "", clientId: "", clientSecret: "" });
+  t.mock.method(real, "asInstallation", async (_i: number, _method: string, path: string) => {
+    const page = Number(new URL(path, "https://api.github.com").searchParams.get("page"));
+    pages.push(page);
+    if (page === 2) throw new GithubError(502, "bad gateway");
+    return Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${i}.md` }));
+  });
+  t.mock.method(gh, "matchChangedFiles", real.matchChangedFiles.bind(real));
+  gh.current = pr("main", { changed_files: 101 });
+  await send({ action: "opened", pull_request: gh.current });
+  assert.deepEqual(pages, [1, 2]);
+  assert.equal(runs(), 1);
+  assert.match(db.jobOfRun(db.runs(id)[0]!.id)?.log ?? "", /GitHub did not list all changed files/);
+
+  pages.length = 0;
+  gh.current = pr("develop", { number: 8, changed_files: 101 });
+  await send({ action: "opened", pull_request: gh.current });
+  assert.deepEqual(pages, []);
+  assert.equal(runs(), 1);
+
+  db.setSetting("orchestrator", JSON.stringify({
+    kind: "docker", parallel: 1, why: "", instance: "test", beat: new Date().toISOString(),
+    providers: [{ spec: "docker", kind: "docker", parallel: 1, why: "", logins: [], default: true, platform: "linux", forks: true }],
+  }));
+  gh.current = pr("main", {
+    number: 9, changed_files: 101, author_association: "CONTRIBUTOR",
+    head: { ...gh.current.head, repo: { full_name: "fork/r" } },
+  });
+  await send({ action: "opened", pull_request: gh.current });
+  assert.deepEqual(pages, [1, 2]);
+  assert.equal(runs(), 1);
+  assert.equal(db.hold(id, 9)?.wait_head, gh.current.head.sha);
+  assert.equal(db.hold(id, 9)?.scan_head, gh.current.head.sha, "the fork reached the maintainer approval flow");
+});
+
+test("a matching rename on a later page stops the files read immediately", async (t) => {
+  const { gh, send, runs } = setup();
+  gh.current = pr("main", { changed_files: 225 });
+  const pages: number[] = [];
+  const real = new Github({ appId: "", slug: "", privateKey: "", webhookSecret: "", clientId: "", clientSecret: "" });
+  t.mock.method(real, "asInstallation", async (_i: number, _method: string, path: string) => {
+    const page = Number(new URL(path, "https://api.github.com").searchParams.get("page"));
+    pages.push(page);
+    const files = Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${page}-${i}.md` }));
+    return page === 2 ? [{ filename: "docs/moved.md", previous_filename: "src/moved.ts" }, ...files.slice(1)] : files;
+  });
+  t.mock.method(gh, "matchChangedFiles", real.matchChangedFiles.bind(real));
+  await send({ action: "opened", pull_request: gh.current });
+  assert.deepEqual(pages, [1, 2]);
+  assert.equal(runs(), 1);
 });

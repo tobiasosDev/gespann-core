@@ -44,8 +44,8 @@ function pr(over: Partial<PullRequest> = {}): PullRequest {
 class FakeGithub {
   calls: string[] = [];
   current = pr();
-  async changedFiles() {
-    return ["docs/readme.md"]; // does not match the recipe's paths: only the label starts a run
+  async matchChangedFiles() {
+    return "no-match"; // does not match the recipe's paths: only the label starts a run
   }
   async createCheck() {
     this.calls.push("check");
