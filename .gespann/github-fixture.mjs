@@ -154,6 +154,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   }
 
   const checkout = checkoutTokens(process.env.ACCEPTANCE_STATE_DIR ?? dirname(stateFile));
+  checkout.publishVisibility(repositories);
   async function api(target, options = {}) {
     const url = new URL(target);
     const path = url.pathname;
@@ -421,6 +422,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         if (!repo || !["public", "private"].includes(visibility) || !["change", "webhook"].includes(action)) return new Response("Invalid visibility action", { status: 400 });
         repo.private = visibility === "private";
         save();
+        checkout.publishVisibility(repositories);
         if (action === "webhook") {
           const response = await deliver(webhook("repository", { id: repo.id, repo: repo.full_name }, { action: "edited" }));
           if (!response.ok) return new Response("The app rejected the fixture webhook.", { status: 502 });

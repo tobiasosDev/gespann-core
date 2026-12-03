@@ -59,6 +59,7 @@ npm run test:browser
 echo "+++ clean sandbox checkout uses the fixture HTTPS Git endpoint"
 docker run --rm --network none --add-host github.com:127.0.0.1 \
   -v "$PWD/.gespann:/acceptance:ro" -v "$PWD/dist:/app/dist:ro" \
+  -v "$PWD/node_modules:/app/node_modules:ro" \
   -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
   "$viewport_image" bash /acceptance/probe-git-https.sh
 docker image rm "$viewport_image" >/dev/null 2>&1 || true

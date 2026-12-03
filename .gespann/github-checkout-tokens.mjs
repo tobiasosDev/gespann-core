@@ -1,23 +1,36 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // The fixture API and the isolated Git HTTPS host share only this fixture state.
 export function checkoutTokens(stateDir) {
   const directory = join(stateDir, "checkout-tokens");
+  const visibilityFile = join(stateDir, "git-public-repositories.json");
   const tokenPath = (token) => /^fixture-checkout-token-[0-9a-f-]{36}$/.test(token) ? join(directory, token) : null;
-  function read(token) {
-    const path = tokenPath(token);
-    if (!path) return null;
+  function readState(file) {
     try {
-      const record = JSON.parse(readFileSync(path, "utf8"));
-      return record.expires > Date.now() ? record : null;
+      return JSON.parse(readFileSync(file, "utf8"));
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       return null;
     }
   }
+  function read(token) {
+    const path = tokenPath(token);
+    if (!path) return null;
+    const record = readState(path);
+    return record?.expires > Date.now() ? record : null;
+  }
   return {
+    publishVisibility(repositories) {
+      const publicRepos = repositories.filter((repo) => !repo.private).map((repo) => repo.full_name);
+      const temporary = visibilityFile + ".tmp";
+      writeFileSync(temporary, JSON.stringify(publicRepos));
+      renameSync(temporary, visibilityFile);
+    },
+    isPublic(repo) {
+      return readState(visibilityFile)?.includes(repo) ?? false;
+    },
     issue(repositories) {
       const token = `fixture-checkout-token-${randomUUID()}`;
       const expires = Date.now() + 3_600_000;

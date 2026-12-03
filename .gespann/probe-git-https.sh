@@ -46,7 +46,7 @@ git_with_token() {
     -c "credential.$origin.helper=!f() { if [ \"\$1\" = get ]; then printf \"username=x-access-token\\npassword=%s\\n\" \"\$GESPANN_GIT_TOKEN\"; fi; }; f" \
     -c http.followRedirects=false "$@"
 }
-token_operation() {
+fixture_operation() {
   node --input-type=module - "$fixture/github-fixture.mjs" "$@" <<'JS'
 import { generateKeyPairSync } from "node:crypto";
 import { join } from "node:path";
@@ -56,7 +56,15 @@ const fixture = createGithubFixture("http://127.0.0.1:3000", { quoteHeads: {}, s
   join(process.env.ACCEPTANCE_STATE_DIR, "github.json"), {});
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const github = fixture.github({ ...githubAppSettings, privateKey: privateKey.export({ format: "pem", type: "pkcs8" }) });
-if (operation === "issue") console.log(await github.checkoutToken(501, Number(argument)));
+if (operation === "visibility") {
+  const origin = "http://127.0.0.1:3000";
+  const response = await fixture.browser(new Request(`${origin}/fixture/github/visibility`, {
+    method: "POST",
+    headers: { origin },
+    body: new URLSearchParams({ repo: "acceptance-fixture/gespann-demo", visibility: argument, action: "change" }),
+  }), {});
+  if (response.status !== 303) throw new Error(`Visibility change failed: ${response.status}`);
+} else if (operation === "issue") console.log(await github.checkoutToken(501, Number(argument)));
 else await github.revokeCheckoutToken(argument);
 JS
 }
@@ -76,15 +84,27 @@ for repo in gespann-demo extra-demo; do
   fi
   repo_id=2001
   if [[ "$repo" == extra-demo ]]; then repo_id=2002; fi
-  token=$(token_operation issue "$repo_id")
+  token=$(fixture_operation issue "$repo_id")
   git_with_token clone -q "$url" "$ACCEPTANCE_STATE_DIR/$repo"
   git_with_token -C "$ACCEPTANCE_STATE_DIR/$repo" fetch -q origin refs/pull/42/head
   test "$(git -C "$ACCEPTANCE_STATE_DIR/$repo" rev-parse HEAD)" = "$(git -C "$ACCEPTANCE_STATE_DIR/$repo" rev-parse FETCH_HEAD)"
   wrong_repo=extra-demo
   if [[ "$repo" == extra-demo ]]; then wrong_repo=gespann-demo; fi
   test "$(status -u "x-access-token:$token" "$origin/acceptance-fixture/$wrong_repo.git/info/refs?service=git-upload-pack")" = 404
-  token_operation revoke "$token"
+  fixture_operation revoke "$token"
   test "$(status -u "x-access-token:$token" "$discovery")" = 401
   test "$(status -u "x-access-token:$token" -X POST "$url/git-upload-pack")" = 401
 done
 git "${git_options[@]}" ls-remote "$origin/tobiasosDev/gespann-core.git" HEAD | grep -q HEAD
+
+demo_url="$origin/acceptance-fixture/gespann-demo.git"
+demo_discovery="$demo_url/info/refs?service=git-upload-pack"
+token=$(fixture_operation issue 2001)
+fixture_operation visibility public
+test "$(status "$demo_discovery")" = 200 || { echo "Public demo refused anonymous Git discovery" >&2; exit 1; }
+git "${git_options[@]}" ls-remote "$demo_url" HEAD | grep -q HEAD
+fixture_operation visibility private
+test "$(status "$demo_discovery")" = 401
+test "$(status -X POST "$demo_url/git-upload-pack")" = 401
+git_with_token ls-remote "$demo_url" HEAD | grep -q HEAD
+fixture_operation revoke "$token"
