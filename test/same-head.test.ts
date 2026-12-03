@@ -158,7 +158,7 @@ for (const change of ["push", "retarget"] as const) {
   });
 }
 
-test("an in-flight webhook snapshot cannot supersede a run started by another server", { timeout: 10_000 }, async (t) => {
+for (const blockedRead of [1, 2]) test(`webhook read ${blockedRead} cannot supersede a run started by another server`, { timeout: 10_000 }, async (t) => {
   const { db, gh, webhook, path, config, id, runs } = setup(true);
   let seen!: () => void;
   let release!: (pr: PullRequest) => void;
@@ -166,7 +166,7 @@ test("an in-flight webhook snapshot cannot supersede a run started by another se
   const stale = new Promise<PullRequest>((resolve) => { release = resolve; });
   let reads = 0;
   gh.pull = async () => {
-    if (++reads !== 2) return gh.current;
+    if (++reads !== blockedRead) return gh.current;
     seen();
     return stale;
   };
@@ -208,7 +208,7 @@ test("an in-flight webhook snapshot cannot supersede a run started by another se
     worker.once("error", reject);
   });
   assert.equal(result.status, 200);
-  release(pr());
+  release(blockedRead === 1 ? { ...pr(), base: { ...pr().base, ref: "old" } } : pr());
   await delivery;
   assert.deepEqual(runs().map((run) => [run.id, run.head, run.status]), [[result.body.runId, newer.head.sha, "queued"]]);
   assert.ok(reads > 2, "a stale generation forces a fresh GitHub read");

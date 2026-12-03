@@ -371,7 +371,7 @@ test("a waiting fork head is scanned once: a clean scan goes into its check, wit
   assert.equal(wait.title, "Waiting for a maintainer: comment /gespann test <commit>");
   assert.match(wait.summary ?? "", /\*\*Scan: nothing found in 1 file\*\* for head `aaaaaaa`/);
   assert.deepEqual(gh.comments, [], "nothing found: no comment");
-  assert.equal(hold()?.scan_head, HEAD);
+  assert.deepEqual(JSON.parse(hold()?.scan_head ?? "null"), [gh.current.base.ref, gh.current.base.sha, HEAD]);
   assert.deepEqual(gh.compared, [`${"b".repeat(40)}...${HEAD}`], "the scan reads the diff of exactly this head, not the PR as it is later");
   // The same head again (a label, a second webhook) is not scanned again.
   gh.files = [STEAL];
@@ -454,5 +454,12 @@ for (const changed of ["pushed", "retargeted"] as const) {
     await command;
     assert.deepEqual(runs(), []);
     assert.equal(hold()?.test_head, null);
+    if (changed === "retargeted") {
+      let comparisons = 0;
+      gh.compareFiles = async () => { comparisons++; return gh.files; };
+      await say(`/gespann test ${HEAD}`, "MEMBER");
+      assert.equal(comparisons, 1);
+      assert.equal(runs()[0]?.base_ref, "develop");
+    }
   });
 }

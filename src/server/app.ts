@@ -1,3 +1,4 @@
+import { readRunSnapshot, checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot, type RunSnapshot } from "./observations.ts";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
@@ -1136,7 +1137,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.onError((err, c) => {
-    const status = err instanceof HttpError ? err.status : 500;
+    const status = err instanceof HttpError ? err.status : err instanceof StaleRunSnapshot ? 409 : 500;
     if (status === 500) console.error(JSON.stringify({ level: "error", path: c.req.path, message: err.message }));
     return c.json({ error: err.message }, status);
   });
@@ -1144,33 +1145,6 @@ export function createApp(d: AppDeps): Hono<Env> {
 }
 
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
-
-type RunSnapshot = PullRequest & { runGeneration: number };
-
-class StaleRunSnapshot extends HttpError {
-  constructor() {
-    super(409, "The pull request changed while gespann was starting a test. Try again.");
-  }
-}
-
-async function readRunSnapshot(d: AppDeps, p: Project, number: number): Promise<RunSnapshot> {
-  const runGeneration = d.db.runGeneration(p.id, number);
-  return { ...await d.github().pull(p.installation_id, p.repo, number), runGeneration };
-}
-
-async function retryRunSnapshot<T>(attempt: () => Promise<T>): Promise<T> {
-  for (let retries = 0; ; retries++) {
-    try {
-      return await attempt();
-    } catch (err) {
-      if (!(err instanceof StaleRunSnapshot) || retries === 2) throw err;
-    }
-  }
-}
-
-function checkRunSnapshot(db: Db, projectId: number, pr: PullRequest): void {
-  if ("runGeneration" in pr && db.runGeneration(projectId, pr.number) !== pr.runGeneration) throw new StaleRunSnapshot();
-}
 
 async function queueCurrentRun(d: AppDeps, p: Project, number: number): Promise<number> {
   return withPrLock(p, number, () => retryRunSnapshot(async () => {
@@ -1296,28 +1270,31 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
       await approve(deps, p, pr, sender.login);
       return;
     }
-    const latest = d.db.runsOfPr(p.id, pr.number, 1)[0];
-    const previousTarget = hold?.target_branch ?? latest?.base_ref;
-    const retargeted = previousTarget !== undefined && previousTarget !== pr.base.ref;
-    if ((retargeted && latest?.base_ref !== pr.base.ref) || (pr.draft && !hold?.held && latest?.automatic)) {
-      const reason = retargeted ? "the pull request changed target branch" : "the pull request became a draft";
-      for (const run of d.db.supersedeRuns(p.id, pr.number, reason)) {
-        await neutralizeObsoleteCheck(d, p, run, reason).catch((err: Error) => logError("obsolete-check", err));
+    const { retargeted, obsolete } = d.db.writeRunChange(() => {
+      checkRunSnapshot(d.db, p.id, pr);
+      const latest = d.db.runsOfPr(p.id, pr.number, 1)[0];
+      const previousTarget = hold?.target_branch ?? latest?.base_ref;
+      const retargeted = previousTarget !== undefined && previousTarget !== pr.base.ref;
+      const obsolete: Run[] = [];
+      if ((retargeted && latest?.base_ref !== pr.base.ref) || (pr.draft && !hold?.held && latest?.automatic)) {
+        obsolete.push(...d.db.supersedeRuns(p.id, pr.number, retargeted ? "the pull request changed target branch" : "the pull request became a draft"));
       }
-    }
-    if (retargeted) {
-      const old = d.db.runForHead(p.id, pr.number, pr.head.sha);
-      d.db.invalidateTestsAgainstOtherBranches(p.id, pr.number, pr.base.ref);
-      if (old?.status === "done" && old.base_ref !== pr.base.ref) {
-        await neutralizeObsoleteCheck(d, p, old, "the pull request changed target branch").catch((err: Error) => logError("obsolete-check", err));
+      if (retargeted) {
+        const old = d.db.runForHead(p.id, pr.number, pr.head.sha);
+        d.db.invalidateTestsAgainstOtherBranches(p.id, pr.number, pr.base.ref);
+        d.db.recordRetarget(p.id, pr.number, pr.base.ref);
+        if (old?.status === "done" && old.base_ref !== pr.base.ref) obsolete.push(old);
       }
+      return { retargeted, obsolete };
+    });
+    for (const run of obsolete) {
+      await neutralizeObsoleteCheck(d, p, run, retargeted ? "the pull request changed target branch" : "the pull request became a draft").catch((err: Error) => logError("obsolete-check", err));
     }
     // Release a draft made by the gate before checking whether to queue a test.
     const releasing = hold?.held && !gated(p, pr);
     if (releasing) await applyGate(deps, p, pr);
     if (retargeted) {
       await refreshComment(deps, p, pr, { retargeted: true });
-      d.db.recordRetarget(p.id, pr.number, pr.base.ref);
     } else if (releasing) {
       await refreshComment(deps, p, pr);
     }
@@ -1400,10 +1377,11 @@ async function scanFork(d: AppDeps, p: Project, pr: PullRequest): Promise<ScanNo
   const fileUrl = repo ? (file: string, line: number | null) => `https://github.com/${repo}/blob/${pr.head.sha}/${file.split("/").map((x) => encodeURIComponent(x).replace(/[()]/g, (c) => `%${c.charCodeAt(0).toString(16)}`)).join("/")}${line ? `#L${line}` : ""}` : undefined;
   const hold = d.db.hold(p.id, pr.number);
   const command = testCommand(pr);
-  if (hold?.scan_head === pr.head.sha && hold.scan) return { scan: JSON.parse(hold.scan) as Scan, fileUrl, command, fresh: false };
+  const comparison = JSON.stringify([pr.base.ref, pr.base.sha, pr.head.sha]);
+  if (hold?.scan_head === comparison && hold.scan) return { scan: JSON.parse(hold.scan) as Scan, fileUrl, command, fresh: false };
   try {
     const scan = scanDiff(pr.head.sha, await d.github().compareFiles(p.installation_id, p.repo, pr.base.sha, pr.head.sha), pr.changed_files);
-    d.db.setHold(p.id, pr.number, { scan_head: pr.head.sha, scan: JSON.stringify(scan) });
+    d.db.setHold(p.id, pr.number, { scan_head: comparison, scan: JSON.stringify(scan) });
     return { scan, fileUrl, command, fresh: true };
   } catch (err) {
     logError("scan", err as Error);

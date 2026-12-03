@@ -252,6 +252,7 @@ create table if not exists pr_run_generations (
   pr integer not null, generation integer not null,
   primary key (project_id, pr)
 );
+create table if not exists pr_observed_times (project_id integer not null references projects(id) on delete cascade, pr integer not null, updated_at text not null, primary key (project_id, pr));
 create trigger if not exists advance_pr_run_generation after insert on runs begin
   insert into pr_run_generations (project_id, pr, generation) values (new.project_id, new.pr, 1)
   on conflict (project_id, pr) do update set generation = generation + 1;
@@ -1299,6 +1300,17 @@ export class Db {
 
   advanceRunGeneration(projectId: number, pr: number): void {
     this.run("insert into pr_run_generations (project_id, pr, generation) values (?, ?, 1) on conflict (project_id, pr) do update set generation = generation + 1", projectId, pr);
+  }
+
+  observePull(projectId: number, pr: number, updatedAt?: string): boolean {
+    if (updatedAt) {
+      const wrote = this.sql.prepare(`insert into pr_observed_times values (?, ?, ?)
+        on conflict(project_id, pr) do update set updated_at = excluded.updated_at
+        where excluded.updated_at >= updated_at`).run(projectId, pr, updatedAt);
+      if (!wrote.changes) return false;
+    }
+    this.advanceRunGeneration(projectId, pr);
+    return true;
   }
 
   beginRunChange(validate: () => void): { commit: () => void; commitOnDispose: () => void; [Symbol.dispose]: () => void } {

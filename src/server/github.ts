@@ -60,6 +60,7 @@ export interface PullRequest {
   body: string | null;
   draft: boolean;
   state: string;
+  updated_at?: string;
   merged?: boolean;
   closed_at?: string | null;
   head: { sha: string; ref: string; repo: { full_name: string } | null };
