@@ -92,6 +92,36 @@ pub async fn spawn_collect(cmd: &str, args: &[String], input: Option<&[u8]>, tim
     }
 }
 
+/// Copies stdout in fixed-size chunks. Dropping the future also closes and kills the local client.
+pub async fn spawn_download(cmd: &str, args: &[String], dest: &mut super::ProofSink<'_>, limit: u64) -> Result<u64> {
+    let mut child = tokio::process::Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut chunk = [0; 32 * 1024];
+    let mut bytes = 0;
+    loop {
+        let n = stdout.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        bytes += n as u64;
+        if bytes > limit {
+            bail!("proof exceeds the listed size of {limit} bytes");
+        }
+        dest.write(&chunk[..n]).await?;
+    }
+    let status = child.wait().await?;
+    if !status.success() {
+        bail!("{cmd} proof download failed ({status})");
+    }
+    Ok(bytes)
+}
+
 async fn collect(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Vec<u8>>>) {
     let mut chunk = [0u8; 16 * 1024];
     loop {

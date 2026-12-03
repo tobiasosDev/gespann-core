@@ -22,6 +22,9 @@ pub struct Info {
     pub kind: String,
     /// The sandboxes' home directory; the same for every sandbox.
     pub home: String,
+    /// Supported proof download protocols, read once on connect.
+    #[serde(default)]
+    pub downloads: Vec<String>,
     /// How many jobs the service allows at once.
     #[serde(default)]
     pub max_jobs: Option<u32>,
@@ -39,6 +42,7 @@ pub struct Info {
     pub tester_note: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Remote {
     base: String,
     token: String,
@@ -169,6 +173,58 @@ impl Remote {
             bail!("sandbox service: POST /sandboxes answered no id");
         }
         Ok(id)
+    }
+
+    /// Retry a streaming GET until the headers arrive. The caller owns the body and its deadline.
+    async fn open(&self, path: &str) -> Result<reqwest::Response> {
+        let started = Instant::now();
+        let mut wait = Duration::from_millis(500);
+        loop {
+            let req = self.http.get(self.url(path)).bearer_auth(&self.token);
+            let attempt = self.patience.saturating_sub(started.elapsed()).min(Duration::from_secs(90));
+            let retry_why = match tokio::time::timeout(attempt, req.send()).await {
+                Ok(Ok(res)) if matches!(
+                    res.status(),
+                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+                ) => res.status().to_string(),
+                Ok(Ok(res)) => return Ok(res),
+                Ok(Err(e)) if e.is_connect() || e.is_request() || e.is_timeout() => e.to_string(),
+                Ok(Err(e)) => return Err(anyhow!("sandbox service GET {path}: {e}")),
+                Err(_) => "timed out waiting for response headers".to_string(),
+            };
+            if started.elapsed() + wait > self.patience {
+                bail!("sandbox service GET {path}: no answer for {} s ({retry_why})", started.elapsed().as_secs());
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(Duration::from_secs(15));
+        }
+    }
+
+    async fn stream_proof(&self, p: &str, dest: &mut super::ProofSink<'_>, limit: u64) -> Result<u64> {
+        let mut res = self.open(p).await?;
+        let status = res.status();
+        if !status.is_success() {
+            const ERROR_BYTES: usize = 4096;
+            let mut detail = Vec::new();
+            while detail.len() < ERROR_BYTES {
+                let Ok(Some(chunk)) = res.chunk().await else { break };
+                detail.extend_from_slice(&chunk[..chunk.len().min(ERROR_BYTES - detail.len())]);
+            }
+            bail!("sandbox service GET {p}: {status} {}", error_text(&String::from_utf8_lossy(&detail)));
+        }
+        if res.content_length().is_some_and(|n| n > limit) {
+            bail!("proof exceeds the listed size of {limit} bytes");
+        }
+        let mut bytes = 0;
+        while let Some(chunk) = res.chunk().await? {
+            bytes += chunk.len() as u64;
+            if bytes > limit {
+                bail!("proof exceeds the listed size of {limit} bytes");
+            }
+            dest.write(&chunk).await?;
+        }
+        Ok(bytes)
     }
 
     fn sandbox(id: &str) -> String {
@@ -310,6 +366,38 @@ impl Sandboxes for Remote {
             bail!("sandbox service GET {p}: {status} {}", error_text(&String::from_utf8_lossy(&bytes)));
         }
         Ok(bytes)
+    }
+
+    async fn download_to(&self, id: &str, root: &str, path: &str, dest: &mut super::ProofSink<'_>, limit: u64) -> Result<u64> {
+        if self.info.downloads.iter().any(|cap| cap == "rooted") {
+            let p = format!("{}/download?root={}&relative={}", Self::sandbox(id), enc(root), enc(path));
+            return self.stream_proof(&p, dest, limit).await;
+        }
+
+        // Older services only download by absolute path. Stage from the checked handle
+        // inside the sandbox, and release the snapshot even if collection is cancelled.
+        let snapshot = format!("/tmp/gespann-proof-{:032x}", rand::random::<u128>());
+        let script = super::scripts::proof_command(&self.info.home, root, path);
+        let command = format!("{script} {} {limit}", q(&snapshot));
+        let legacy = format!("{}/download?path={}", Self::sandbox(id), enc(&snapshot));
+        let remote = self.clone();
+        let sandbox = id.to_owned();
+        let (ready, staged) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let cleanup = tokio::spawn(async move {
+            let result = remote.exec(&sandbox, &command, 120).await.and_then(|r| {
+                if r.exit_code == Some(0) { Ok(()) } else { bail!("could not stage the requested proof file") }
+            });
+            if ready.send(result).is_ok() { let _ = released.await; }
+            let _ = remote.exec(&sandbox, &format!("rm -f {}", q(&snapshot)), 15).await;
+        });
+        let result = match staged.await? {
+            Ok(()) => self.stream_proof(&legacy, dest, limit).await,
+            Err(error) => Err(error),
+        };
+        drop(release);
+        cleanup.await?;
+        result
     }
 
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {

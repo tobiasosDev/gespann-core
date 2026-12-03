@@ -16,7 +16,7 @@
 
 | Call | Body | Answer | Does |
 |---|---|---|---|
-| `GET /info` | – | `{ kind, home, maxJobs?, pollSeconds?, jobScript?, testerNote? }` | Read once at startup. `kind`: the name users see in job logs ("created sandbox … (cloud)"). `home`: the sandboxes' home directory, absolute, the same for all. `maxJobs`: how many jobs the orchestrator runs on this service at once (`MAX_PARALLEL_JOBS` overrides it; without either, 2). `pollSeconds`: poll running processes no more often than this (default 2 s), which keeps the request rate down with many jobs. `jobScript`: a shell script run in the sandbox before every job, after gespann is installed (it may write `export` lines to `$HOME/gespann/env.sh`, which every recipe and Codex command sources). `testerNote`: text added to the tester, setup and repair prompts, e.g. how to drive the sandbox's browser. |
+| `GET /info` | – | `{ kind, home, maxJobs?, pollSeconds?, jobScript?, testerNote?, downloads? }` | Read once at startup. `kind`: the name users see in job logs ("created sandbox … (cloud)"). `home`: the sandboxes' home directory, absolute, the same for all. `maxJobs`: how many jobs the orchestrator runs on this service at once (`MAX_PARALLEL_JOBS` overrides it; without either, 2). `pollSeconds`: poll running processes no more often than this (default 2 s), which keeps the request rate down with many jobs. `jobScript`: a shell script run in the sandbox before every job, after gespann is installed (it may write `export` lines to `$HOME/gespann/env.sh`, which every recipe and Codex command sources). `testerNote`: text added to the tester, setup and repair prompts, e.g. how to drive the sandbox's browser. |
 | `POST /sandboxes` | `{ name, purpose: "project"\|"login", labels: {…}, ttlSeconds: number\|null }` | `{ id }` | Makes a sandbox. `project`: it builds and runs the app, kept between jobs. `login`: it only runs `codex login`, removed after it. `ttlSeconds` null: no auto-delete. |
 | `GET /sandboxes/:id` | – | `{ state }` or 404 | Exists? Any 2xx means yes. |
 | `POST /sandboxes/:id/running` | `{}` | `{}` | Starts or resumes the sandbox and answers once it runs commands. May take minutes. Every run calls it again before the copy comes up, after it wrote the screen it needs to `<home>/.gespann-screen` (`WxHx24`, enough to show every screen size the project tests side by side) or removed that file (no sizes: the sandbox's own screen). A service whose screen can change size sizes it then, so the recording and each size's cut-out keep full resolution; one that cannot keeps its screen, and the sizes come out smaller. |
@@ -30,8 +30,11 @@
 | `GET /sandboxes/:id/file?path=P` | – | `{ content }` or 404 | A text file. |
 | `PUT /sandboxes/:id/file` | `{ path, base64 }` | `{}` | Writes a file (parent directories exist), replacing it. |
 | `GET /sandboxes/:id/download?path=P` | – | the raw bytes | A file of any size and type (screenshots, the run's video). |
+| `GET /sandboxes/:id/download?root=R&relative=P` | – | raw bytes | Stream a regular proof file beneath output directory R. Resolve the configured sandbox home once (it may be a link). Require R at or below that home. Reject links below home, including components of R and the final file. Reject absolute P and empty, `.` or `..` components. Open and validate the same file handle before streaming to avoid races. |
 | `POST /sandboxes/:id/recording` | `{ file }` | `{}` | Starts recording the sandbox's screen to an mp4 at `file`. An error says why there is no recording; the run goes on without one. For per-size proof, write the first frame’s Unix timestamp in seconds (fractional seconds allowed) to `<file>.start`, using the sandbox clock. Gespann aligns that timestamp with the mirror’s layout changes and scales the crop to the recording’s resolution. For older realtime recorders, Gespann samples the sandbox clock before starting and after stopping the recorder and uses the video stream’s duration to bound the first frame. This fallback uses the Linux sandbox’s `date +%s.%N` and `ffprobe`. The cut-outs show the full screen whenever the mirror’s geometry is missing or could have changed within the clock bounds. |
 | `DELETE /sandboxes/:id/recording` | – | `{}` | Stops it and finishes the file. |
+
+Either the adapter or core can deploy first. Advertise `"downloads": ["rooted"]` in `/info` when the rooted call is supported. The worker reads this once per service at startup. For one release, workers using an older service validate and copy the opened file inside the sandbox through `exec`, download the private temporary copy with `?path=`, then delete it. Keep the absolute-path form for old workers and non-proof downloads. A missing or refused rooted file returns 404; it must never fall back to an unchecked path.
 
 ## Recovering an interrupted allocation
 
@@ -65,3 +68,8 @@ of `ok` or `error`. A phase with the suffix ` request` measures request acceptan
 resume without that suffix includes readiness. These optional entries describe operations inside that
 request. The orchestrator also times the whole request locally. An older
 service can keep returning the original response.
+
+Proof downloads stream to temporary files, with eight concurrent transfers across the worker and a two-minute timeout per attempt. The worker checks a manifest entry's size and SHA-256 before publishing it. See [collection limits](recipe.md#collecting-proof).
+The streaming request retries transient failures before it accepts a response. If the body is interrupted, the collector discards the partial file and retries required proof into a fresh temporary file.
+
+Out-of-tree Rust sandbox providers must implement `Sandboxes::download_to` for both manifest and legacy proof collection. The default returns an error.
