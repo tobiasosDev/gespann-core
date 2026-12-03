@@ -402,7 +402,7 @@ pub async fn refresh_heartbeat(ctx: &Ctx, provider: &str, sandbox_id: &str, ever
 pub async fn sweep_doomed(ctx: &Ctx) {
     let Ok(doomed) = ctx.db.doomed_sandboxes(&crate::db::now()) else { return };
     for (provider, id) in doomed {
-        let Some(p) = ctx.pool.providers().iter().find(|p| p.key() == provider) else { continue };
+        let Some(p) = ctx.pool.providers().find(|p| p.key() == provider) else { continue };
         match p.sb.remove(&id).await {
             Ok(()) => {
                 let _ = ctx.db.undoom_sandbox(&provider, &id);

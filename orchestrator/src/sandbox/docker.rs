@@ -292,6 +292,11 @@ impl Sandboxes for Docker {
         spawn_download(&self.bin, &args, dest, limit).await
     }
 
+    async fn check_connection(&self) -> Result<()> {
+        self.must(&args(&["version", "--format", "{{.Server.Version}}"]), "version", Duration::from_secs(60)).await?;
+        Ok(())
+    }
+
     /// The engine's machine, which a remote `DOCKER_HOST` makes the CI server.
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
         let info = self.must(&args(&["info", "--format", "{{.NCPU}} {{.MemTotal}}"]), "info", Duration::from_secs(60)).await?;
