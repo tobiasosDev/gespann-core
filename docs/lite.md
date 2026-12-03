@@ -4,7 +4,7 @@ gespann lite runs gespann on your own machine for one person: no GitHub App or G
 
 It is for developers who cannot install a GitHub App (company policy, another code host, no remote at all) or want everything to stay on their laptop. For teams and pull requests, use [app.gespann.app](https://app.gespann.app).
 
-You need Docker Engine 25 or later (including Docker Desktop or OrbStack), the engine’s local Docker builder, and Node ≥ 22.18 for the launcher. Building the images needs network access to the image and package registries, and to GitHub when using the default source. Once built, Lite includes its matching runner and can test without GitHub access. Your recipe, container image pulls and model provider can still require network access.
+You need Docker Engine 25 or later (including Docker Desktop or OrbStack), the engine’s local Docker builder, and Node ≥ 22.18 for the launcher. Building the images needs network access to the image and package registries, and to GitHub when using the default source. Once built, Lite includes its matching runner and recipe documentation and can test without GitHub access. Your recipe, container image pulls and model provider can still require network access.
 
 ## Start
 

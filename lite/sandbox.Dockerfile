@@ -11,6 +11,7 @@ WORKDIR /app
 COPY package.json package-lock.json tsconfig.json tsconfig.build.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY src ./src
+COPY docs ./docs
 RUN npm run build:runner && npm prune --omit=dev
 
 FROM ${LITE_RUNNER_IMAGE} AS bundled
@@ -40,6 +41,7 @@ COPY --chown=user:user lite/sandbox/codex-config.toml /home/user/.codex/config.t
 COPY lite/sandbox/start.sh /usr/local/bin/gespann-sandbox-start
 COPY --from=bundled /app/package.json /opt/gespann/package.json
 COPY --from=bundled /app/dist /opt/gespann/dist
+COPY --from=bundled /app/docs /opt/gespann/docs
 COPY --from=bundled /app/node_modules /opt/gespann/node_modules
 RUN printf '#!/bin/sh\nexec node /opt/gespann/dist/bin.js "$@"\n' > /usr/local/bin/gespann-lite-runner \
   && chmod +x /usr/local/bin/gespann-lite-runner

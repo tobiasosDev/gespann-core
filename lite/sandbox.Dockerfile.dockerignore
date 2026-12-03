@@ -1,4 +1,4 @@
-# Keep the runner's sources and the sandbox entrypoint.
+# Keep the runner's sources and docs and the sandbox entrypoint.
 *
 !lite/sandbox
 !package.json
@@ -6,3 +6,4 @@
 !tsconfig.json
 !tsconfig.build.json
 !src
+!docs

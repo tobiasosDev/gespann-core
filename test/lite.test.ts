@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -11,6 +11,7 @@ import { Db } from "../src/server/db.ts";
 import type { Github } from "../src/server/github.ts";
 import { internalToken } from "../src/server/internal.ts";
 import { refusal } from "../src/server/jobs.ts";
+import { repairPrompt, setupPrompt } from "../src/verify/prompt.ts";
 
 const SECRET = "lite-test-secret";
 const AUTH = { Authorization: `Bearer ${internalToken(SECRET)}` };
@@ -539,4 +540,30 @@ test("lite verify explains Git metadata outside the mount, including an inaccess
   // In the container, the absolute pointer exists but its target is absent.
   writeFileSync(join(worktree, ".git"), `gitdir: ${parent}/missing/.git/worktrees/work\n`);
   assert.match((await verify()).content[0]!.text, /Git metadata outside .*--root/);
+});
+
+test("both Lite runner images ship every setup and repair documentation reference", () => {
+  const root = join(import.meta.dirname, "..");
+  const input = { repo: "o/r", repoDir: "/repo", projectDir: "/gespann/project", criteria: "" };
+  const prompts = [
+    setupPrompt(input),
+    setupPrompt({ ...input, platform: "macos" }),
+    repairPrompt({ ...input, gaps: [] }),
+    repairPrompt({ ...input, dataDir: "/gespann/data", gaps: [{ gap: "data", expect: "item", observed: "absent", fix: "seed item" }] }),
+  ];
+  for (const prompt of prompts) {
+    // Project and run files belong to the job. Only runner-owned docs come from the image.
+    const references = [...prompt.matchAll(/`([^`\n]+\/docs\/[\w./-]+\.md)`|(\/[^\s`]+\/docs\/[\w./-]+\.md)\b/g)].map(([, quoted, bare]) => (quoted ?? bare)!);
+    assert.ok(references.length > 0, "prompt must point to the recipe reference");
+    for (const path of references) {
+      assert.ok(path.startsWith(join(root, "docs") + "/"), `Reference must resolve relative to the installed runner: ${path}`);
+      assert.ok(readFileSync(path, "utf8").trim(), `Missing or empty runner documentation: ${path}`);
+    }
+  }
+
+  const sandbox = readFileSync(join(root, "lite/sandbox.Dockerfile"), "utf8");
+  assert.match(sandbox, /^COPY docs \.\/docs$/m, "standalone runner stage must include the docs");
+  assert.match(sandbox, /^COPY --from=bundled \/app\/docs \/opt\/gespann\/docs$/m, "sandbox must copy the bundled docs");
+  assert.match(readFileSync(join(root, "lite/Dockerfile"), "utf8"), /^COPY docs \.\/docs$/m, "paired UI image must include the docs");
+  assert.match(readFileSync(join(root, "lite/sandbox.Dockerfile.dockerignore"), "utf8"), /^!docs$/m, "standalone build context must include the docs");
 });

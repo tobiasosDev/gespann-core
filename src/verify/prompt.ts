@@ -377,6 +377,9 @@ export function basePrompt(t: TesterInput & { claims: Claim[] }): string {
   return `${parts.join("\n")}\n`;
 }
 
+// Both a source checkout and a built runner put docs beside src/ or dist/.
+const RECIPE_REFERENCE = join(import.meta.dirname, "../../docs/recipe.md");
+
 export interface SetupInput {
   repo: string;
   repoDir: string;
@@ -398,7 +401,7 @@ ${s.criteria.trim() || DEFAULT_CHECKS}
 
 Write these files into ${s.projectDir} (not into the repository):
 
-1. ${s.projectDir}/verify.yml, a gespann recipe. Read the format reference in ${s.projectDir}/../core/docs/recipe.md. Every command runs with bash in the repo checkout; scripts you write live in ${s.projectDir} and are called as "$GESPANN_PROJECT/<script>". If the repo already has .gespann/verify.yml, start from it.
+1. ${s.projectDir}/verify.yml, a gespann recipe. Read the format reference in \`${RECIPE_REFERENCE}\`. Every command runs with bash in the repo checkout; scripts you write live in ${s.projectDir} and are called as "$GESPANN_PROJECT/<script>". If the repo already has .gespann/verify.yml, start from it.
 2. The scripts the recipe calls: build or pull images, start the app with its database and workers as close to production as possible (production build, production settings), including every site the repo deploys that users pass through (landing page, app, admin), so links between them work on the copy, seed one login account for the tester, and replace external providers (payment, mail, LLM, OCR, storage) with local fakes so nothing reaches a real service and no real secret is needed. ${ACCESS_RULE} Skip edge cases; the copy has to start reliably, not cover everything. Builds must be fast for every PR: Docker builds keep a BuildKit cache between runs, so keep \`--mount=type=cache\` for package managers and compilers; a rebuild then redoes only the steps whose inputs changed.
    ${kitRule(s.kits)}
    If the app has feature flags, add \`flags\` to the recipe: \`run\` prints which flags the copy runs, \`admin\` the page where an admin switches them (if the app has one), and \`switch\`: a command that switches one flag on the running copy, given GESPANN_FLAG (its key) and GESPANN_FLAG_STATE (on or off), restarting what reads the flag. The tester tests every flag a PR touches off and on with it.
@@ -423,7 +426,7 @@ ${s.criteria.trim() || DEFAULT_CHECKS}
 
 Write these files into ${s.projectDir} (not into the repository):
 
-1. ${s.projectDir}/verify.yml, a gespann recipe. Read the format reference in ${s.projectDir}/../core/docs/recipe.md. Every command runs with bash in the repo checkout; scripts you write live in ${s.projectDir} and are called as "$GESPANN_PROJECT/<script>". If the repo already has .gespann/verify.yml, start from it.
+1. ${s.projectDir}/verify.yml, a gespann recipe. Read the format reference in \`${RECIPE_REFERENCE}\`. Every command runs with bash in the repo checkout; scripts you write live in ${s.projectDir} and are called as "$GESPANN_PROJECT/<script>". If the repo already has .gespann/verify.yml, start from it.
 2. The scripts the recipe calls: resolve packages (Swift Package Manager, CocoaPods), build the app for the iOS Simulator with \`xcodebuild\` in a configuration close to the App Store build, keep DerivedData under $HOME so later PRs build incrementally, boot one simulator (pick a current iPhone with \`xcrun simctl list devices available\`), install and launch the app. \`env.up\` does that; \`env.url\` is \`ios-simulator://<bundle id>\` (e.g. \`ios-simulator://com.acme.shop\`), and gespann checks that this app runs in the booted simulator; \`env.down\` terminates the app and shuts the simulator down. If the app talks to a backend, start a local copy of it or a local fake, and point the app at it (a launch argument, an environment variable, a debug setting), so nothing reaches a real service and no real secret is needed. Replace other external providers (payment, push, analytics, LLM) with local fakes the same way. ${ACCESS_RULE}
 3. ${s.projectDir}/NOTES.md: what the copy contains, what is faked, the login, which flows cannot work in the simulator (camera, push, purchases) and why, and ${COVERED_NOTE}. The tester reads it.
 4. ${s.projectDir}/CHECKS.md: the checks above made concrete for this app, one per line, 2 to 6 lines, in plain words a tester can follow (name the real screens and flows, e.g. "Change the currency in Settings, the Cart tab shows prices in it"). Only flows that work in the simulator. ${CHECKS_SCOPE}
@@ -527,7 +530,7 @@ const gapList = (gaps: RepairInput["gaps"]) => gaps.map((g) => `- Check: ${g.exp
  * as it is unless a setup gap needs changing too. The tester itself never writes data: it only tests.
  */
 function dataRepairPrompt(r: RepairInput, dir: string, data: RepairInput["gaps"], setup: RepairInput["gaps"]): string {
-  return `You maintain the production-near copy that acceptance tests of ${r.repo} run on. The repository is checked out at ${r.repoDir}, as the pull request merged onto its base. The recipe and its scripts are in ${r.projectDir} (verify.yml, scripts, NOTES.md, CHECKS.md); the recipe format is in ${r.projectDir}/../core/docs/recipe.md.
+  return `You maintain the production-near copy that acceptance tests of ${r.repo} run on. The repository is checked out at ${r.repoDir}, as the pull request merged onto its base. The recipe and its scripts are in ${r.projectDir} (verify.yml, scripts, NOTES.md, CHECKS.md); the recipe format is in \`${RECIPE_REFERENCE}\`.
 
 A tester just ran on this copy and could not test these checks, because the copy lacks stored data that only this pull request's test needs and no user can create through the app during the test:
 ${gapList(data)}
@@ -557,7 +560,7 @@ ${
 }
 
 function setupRepairPrompt(r: RepairInput, gaps: RepairInput["gaps"]): string {
-  return `You maintain the production-near copy that acceptance tests of ${r.repo} run on. The repository is checked out at ${r.repoDir}. The recipe and its scripts are in ${r.projectDir} (verify.yml, scripts, NOTES.md, CHECKS.md); the recipe format is in ${r.projectDir}/../core/docs/recipe.md.
+  return `You maintain the production-near copy that acceptance tests of ${r.repo} run on. The repository is checked out at ${r.repoDir}. The recipe and its scripts are in ${r.projectDir} (verify.yml, scripts, NOTES.md, CHECKS.md); the recipe format is in \`${RECIPE_REFERENCE}\`.
 
 A tester just ran on this copy and could not test these checks, because the copy is incomplete:
 ${gapList(gaps)}
