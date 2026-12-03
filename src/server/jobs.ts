@@ -7,7 +7,7 @@ import type { Config } from "./config.ts";
 import { type Db, type Job, MAX_PUBLICATION_ATTEMPTS, type Project, type Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
 import { acceptanceHistory, applyGate, approvedCheck, approvedHead, automaticTestAllowed, ciPageLimitBlocked, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, publishFailedCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
-import { GithubCiPageLimit, GithubError, GithubRateLimited, type Github, type LinkedIssue, type OtherChecks } from "./github.ts";
+import { GithubCiPageLimit, GithubError, GithubRateLimited, type CheckIdentity, type Github, type LinkedIssue, type OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
 import { linearIssues } from "./linear.ts";
@@ -365,20 +365,12 @@ async function ciSkipCheck(d: ReportDeps, p: Project, run: Run): Promise<Paramet
   };
 }
 
-/** A run whose PR failed its other checks ends as SKIP, without a sandbox; a held PR stays held for a person. */
-async function skipForChecks(d: ReportDeps, run: Run, step: Extract<CiStep, { kind: "skip" }>, checks: OtherChecks | null, log: (s: string) => void): Promise<void> {
-  const { reason, blocked } = step;
-  const outcome = blocked ? "BLOCKED" : "SKIP";
-  d.db.updateRun(run.id, { status: "done", outcome, error: reason, ci_failed: checks?.failed.length ? JSON.stringify(checks.observations?.filter((o) => o.result === "failed").map((o) => o.check) ?? checks.failed) : null, finished: new Date().toISOString() });
-  log(`${blocked ? "blocked" : "skipped"}: ${reason}`);
-  await publishRun(d, run.id, false, log);
-}
-
 /** Marks the run's check as waiting or testing, unless a person approved its head: that check stays neutral. */
-export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: { status: "queued" | "in_progress"; title: string; summary: string }): Promise<void> {
+export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: { status: "queued" | "in_progress"; title: string; summary: string }, owns = () => true): Promise<void> {
   if (p.source) return;
   // In the PR's lock, so an approval that lands at the same time is not undone.
   await withPrLock(p, run.pr, async () => {
+    if (!owns()) return;
     const latest = d.db.run_(run.id);
     if (!latest?.check_run_id || (latest.status !== "queued" && latest.status !== "running")) return;
     if (!approvedHead(d.db, p, latest.pr, latest.head)) await d.github().updateCheck(p.installation_id, p.repo, latest.check_run_id, fields);
@@ -405,10 +397,18 @@ async function readOtherChecks(d: ReportDeps, p: Project, run: Run): Promise<Oth
   }
 }
 
-/** "go" when the run may take a sandbox now; otherwise the job went back into the queue or the run ended. */
-export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run, log: (s: string) => void): Promise<"go" | "later" | "skipped"> {
-  if (p.source) return "go";
-  waitPhase(d.db, run.id, "Upstream CI");
+/**
+ * Sent by workers that save BLOCKED and the failed checks' identities from a CI skip. A worker without it
+ * gets the legacy handler: the server applies the wait or the skip under the worker's claim.
+ */
+export const CI_DECISION_PROTOCOL = 2;
+
+export type CiDecision = Exclude<CiStep, { kind: "skip" }> | {
+  kind: "skip"; reason: string; blocked?: true; failed?: (string | CheckIdentity)[];
+};
+
+/** The worker applies this decision under its job lease. */
+export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run): Promise<{ decision: CiDecision; rateLimited: boolean }> {
   const created = Date.parse(run.created);
   let checks: OtherChecks | null = null;
   let unread = "";
@@ -421,7 +421,6 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
     pageLimit = err instanceof GithubCiPageLimit;
     if (err instanceof GithubRateLimited) retryAt = err.retryAt;
   }
-  if (d.db.run_(run.id)?.status === "cancelled") return "go";
   const now = Date.now();
   const age = now - created;
   // Spread retries across jobs that were deferred to the same installation reset time.
@@ -434,25 +433,48 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
         ? { kind: "skip", unread: true, reason: `could not read the PR's other checks for an hour (${unread})` }
         : { kind: "wait", ms: Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn), line: `could not read the PR's other checks (${unread}): trying again` };
   if (step.kind === "go") {
-    waitPhase(d.db, run.id, "Queue wait");
-    if (step.note) log(step.note);
-    if (checks?.checkRuns === false && !job.log.includes("could not read check runs")) log("the GitHub App could not read check runs: check its Checks permission");
-    if (checks && !checks.statuses && !job.log.includes("commit statuses")) log("the GitHub App may not read commit statuses: only check runs count as other checks");
-    return "go";
+    const notes = [step.note];
+    if (checks?.checkRuns === false && !job.log.includes("could not read check runs")) notes.push("the GitHub App could not read check runs: check its Checks permission");
+    if (checks && !checks.statuses && !job.log.includes("commit statuses")) notes.push("the GitHub App may not read commit statuses: only check runs count as other checks");
+    const note = notes.filter(Boolean).join("\n");
+    return { decision: { kind: "go", ...(note ? { note } : {}) }, rateLimited: false };
   }
   if (step.kind === "skip") {
-    await skipForChecks(d, run, step, checks, log);
-    logTimings(d.db, run.id);
-    return "skipped";
-  }
-  const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1) ?? "";
-  if (!last.endsWith(step.line)) {
-    log(step.line);
-    if (run.check_run_id && !retryAt) await pendingCheck(d, p, run, { status: "queued", title: "Waiting for the other checks", summary: `gespann tests this PR once its other checks pass. ${step.line[0]?.toUpperCase()}${step.line.slice(1)}.` });
+    const failed = checks?.failed.length ? checks.observations?.filter((o) => o.result === "failed").map((o) => o.check) ?? checks.failed : undefined;
+    return { decision: { kind: "skip", reason: step.reason, ...(step.blocked ? { blocked: true } : {}), ...(failed ? { failed } : {}) }, rateLimited: false };
   }
   const jitter = !retryAt && step.ms === CI_POLL_MS ? (job.id * 997) % 2000 : 0;
-  d.db.deferJob(job.id, new Date(Math.min(now + step.ms + jitter, created + CI_MAX_WAIT_MS)).toISOString());
-  return "later";
+  return { decision: { ...step, ms: Math.max(1, Math.min(step.ms + jitter, created + CI_MAX_WAIT_MS - now)) }, rateLimited: !!retryAt };
+}
+
+/** Compatibility path for workers that expect the server to apply CI waits and skips. */
+export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run, log: (s: string) => void, result?: Awaited<ReturnType<typeof ciDecision>>): Promise<"go" | "later" | "skipped"> {
+  if (p.source) return "go";
+  waitPhase(d.db, run.id, "Upstream CI");
+  const { decision, rateLimited } = result ?? await ciDecision(d, job, p, run);
+  if (!d.db.ownsCiJob(job)) return "go";
+  if (decision.kind === "go") {
+    waitPhase(d.db, run.id, "Queue wait");
+    if (decision.note) for (const line of decision.note.split("\n")) log(line);
+    return "go";
+  }
+  if (decision.kind === "wait") await publishCiWait(d, job, p, run, decision, rateLimited);
+  if (!d.db.applyLegacyCi(job, decision)) return "go";
+  if (decision.kind === "wait") return "later";
+  await publishRun(d, run.id, false, log);
+  logTimings(d.db, run.id);
+  return "skipped";
+}
+
+export async function publishCiWait(d: ReportDeps, job: Job, p: Project, run: Run, decision: Extract<CiDecision, { kind: "wait" }>, rateLimited: boolean): Promise<void> {
+  if (rateLimited) return;
+  const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1);
+  if (last?.endsWith(decision.line)) return;
+  await pendingCheck(d, p, run, {
+    status: "queued",
+    title: "Waiting for the other checks",
+    summary: `gespann tests this PR once its other checks pass. ${decision.line[0]?.toUpperCase()}${decision.line.slice(1)}.`,
+  }, () => d.db.ownsCiJob(job));
 }
 
 /** What the server module's calls need. */

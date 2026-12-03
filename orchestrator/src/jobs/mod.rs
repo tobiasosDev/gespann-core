@@ -239,8 +239,8 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
                         ctx.db.defer_ci(job, ms, &cx.public(&line))?;
                         false
                     }
-                    CiDecision::Skip { reason } => {
-                        ctx.db.skip_ci(job, &cx.public(&reason))?;
+                    CiDecision::Skip { reason, blocked, failed } => {
+                        ctx.db.skip_ci(job, &cx.public(&reason), blocked, failed.as_deref())?;
                         false
                     }
                     CiDecision::LegacyWait => {

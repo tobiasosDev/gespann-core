@@ -25,10 +25,11 @@ export function recordPrState(
 }
 
 /** Closure and cancellation are effects of the same versioned PR read. Only HTTP runs after commit. */
-export async function readPrState(d: { db: Db; github: () => Github }, p: Project, number: number, onlyRun?: number) {
+export async function readPrState(d: { db: Db; github: () => Github }, p: Project, number: number, onlyRun?: number, owns = () => true) {
   let changed = false;
   let skipped: Run[] = [];
   const pr = await readRunSnapshot(d, p, number, (pull) => {
+    if (!owns()) return;
     changed = recordPrState(d.db, p.id, pull);
     if (pull.state !== "open") skipped = d.db.cancelQueuedRuns(p.id, number, `the PR was ${pull.merged ? "merged" : "closed"} before its test started`, onlyRun);
   });

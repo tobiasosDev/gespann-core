@@ -1,3 +1,4 @@
+import { waitPhase } from "./timings.ts";
 import { checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { readPrState } from "./pulls.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -10,7 +11,7 @@ import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, withPrLock 
 import { sameRepository } from "./fork.ts";
 import { GithubError } from "./github.ts";
 import { isWait, priorityFor } from "./extension.ts";
-import { awaitChecks, ended, issuesText, pendingCheck, prContext, publishRun, refusal } from "./jobs.ts";
+import { awaitChecks, CI_DECISION_PROTOCOL, ciDecision, ended, issuesText, pendingCheck, prContext, publishCiWait, publishRun, refusal } from "./jobs.ts";
 import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
 import { type ImageNet, saveImages } from "./references.ts";
 import { open } from "./openrouter.ts";
@@ -243,30 +244,51 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }));
   });
 
-  // The PR's other checks come first: "later" put the job back into the queue (not_before), "skipped" ended the run as SKIP.
-  app.post("/internal/runs/:id/await-checks", async (c) => {
+  const ci = (route: "legacy" | "decision") => async (c: Context<Env>) => {
     const found = runOf(c);
-    const { jobId } = await c.req.json<{ jobId?: number }>();
-    const job = db.job(Number(jobId));
-    if (!found || !job) return notFound(c, found ? "job" : "run");
-    // A local branch has no CI that gespann could wait for.
-    if (found.p.source) return c.json({ step: "go" });
-    const log = (s: string) => db.appendLog(job.id, s);
-    const step = await awaitChecks(d, job, found.p, found.run, log);
-    if (step !== "go") return c.json({ step });
+    if (!found) return notFound(c, "run");
     const { p, run } = found;
-    // Check again after CI, immediately before the orchestrator can request a sandbox.
+    const { jobId, protocol } = await c.req.json<{ jobId?: number; protocol?: number }>();
+    const job = db.job(Number(jobId));
+    if (!job || job.run_id !== run.id) return notFound(c, "job");
+    // A worker that does not announce protocol 2 saves every CI skip as a plain SKIP. It gets the legacy
+    // handler: the server applies the wait or the skip (BLOCKED, failed checks) under the worker's claim.
+    const legacy = route === "legacy" || protocol !== CI_DECISION_PROTOCOL;
+    if (p.source) return c.json(legacy ? { step: "go" } : { kind: "go" });
+    if (legacy && run.status === "done" && (run.outcome === "SKIP" || run.outcome === "BLOCKED")) return c.json({ step: "skipped" });
+    const log = (s: string) => db.appendLog(job.id, s);
+    const result = await ciDecision(d, job, p, run);
+    const { decision } = result;
+    const owns = () => db.ownsCiJob(job);
+    if (!owns()) return c.json(legacy ? { step: "go" } : { kind: "go" });
+    if (legacy) {
+      const step = await awaitChecks(d, job, p, run, log, result);
+      if (step !== "go") return c.json({ step });
+    } else {
+      waitPhase(db, run.id, "Upstream CI");
+      if (decision.kind !== "go") {
+        if (decision.kind === "wait") await publishCiWait(d, job, p, run, decision, result.rateLimited);
+        return c.json(decision);
+      }
+      waitPhase(db, run.id, "Queue wait");
+    }
+    const go = () => c.json(legacy ? { step: "go" } : decision);
+    const reason = "the pull request changed or is outside automatic testing";
+    const skip = () => c.json(legacy ? { step: "skipped" } : { kind: "skip", reason });
+    // Revalidate the PR before allowing the worker to request a sandbox.
     return withPrLock(p, run.pr, () => retryRunSnapshot(async () => {
-      const result = await readPrState(d, p, run.pr, run.id).catch((err: unknown) => {
+      if (!owns()) return go();
+      const result = await readPrState(d, p, run.pr, run.id, owns).catch((err: unknown) => {
         if (err instanceof StaleRunSnapshot) throw err;
         return null;
       });
+      if (!owns()) return go();
       const current = db.run_(run.id);
-      if (!current || current.status === "cancelled") return c.json({ step: "skipped" });
-      if (!result) return c.json({ step: "go" });
+      if (!current || current.status === "cancelled") return skip();
+      if (!result) return go();
       const { pr } = result;
-      const reason = "the pull request changed or is outside automatic testing";
       const obsolete = db.writeRunChange(() => {
+        if (!owns()) return null;
         checkRunSnapshot(db, p.id, pr);
         const project = db.project(p.id) ?? p;
         const latest = db.run_(run.id);
@@ -274,13 +296,16 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
         if (latest && pr.state === "open" && sameRepository(project, pr) && matchesPull(latest, pr) && (!latest.automatic || automaticTestAllowed(db, project, pr))) return null;
         return db.cancelQueuedRuns(p.id, run.pr, reason, run.id);
       });
-      if (!obsolete) return c.json({ step: "go" });
+      if (!obsolete) return go();
       for (const old of obsolete) {
         await neutralizeObsoleteCheck(d, p, old, reason).catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
       }
-      return c.json({ step: "skipped" });
+      return skip();
     }));
-  });
+  };
+
+  app.post("/internal/runs/:id/ci-decision", ci("decision"));
+  app.post("/internal/runs/:id/await-checks", ci("legacy"));
 
   app.post("/internal/runs/:id/check", async (c) => {
     const found = runOf(c);
