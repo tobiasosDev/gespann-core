@@ -93,6 +93,13 @@ pub struct CreateOpts {
     pub ttl_seconds: Option<u64>,
 }
 
+/// Where sandboxes reach the worker's model relay: `host` in their address, `bind` the worker's listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayRoute {
+    pub host: String,
+    pub bind: std::net::IpAddr,
+}
+
 /// A sandbox provider: Docker, SSH, or a sandbox service over HTTP (`remote`).
 /// Recovery of a quarantined directory on a shared host.
 #[derive(Clone, Copy)]
@@ -157,9 +164,9 @@ pub trait Sandboxes: Send + Sync {
     async fn check_connection(&self) -> Result<()> {
         Ok(())
     }
-    /// The host name or address under which this sandbox reaches the worker's model relay, as the worker
-    /// knows it (never asked inside the sandbox); None: the relay needs `MODEL_RELAY_URL`.
-    async fn relay_host(&self, _id: &str) -> Result<Option<String>> {
+    /// How this provider's sandboxes reach a relay on the worker's own machine, found at start; None: they
+    /// cannot, and only `MODEL_RELAY_URL` relays them.
+    async fn relay_route(&self) -> Result<Option<RelayRoute>> {
         Ok(None)
     }
     /// CPUs and memory in GB of the machine sandboxes run on, when the provider can tell.

@@ -96,7 +96,7 @@ impl Provider {
     }
 
     /// What Settings asks for when the key is missing.
-    fn missing_key(self) -> &'static str {
+    pub(crate) fn missing_key(self) -> &'static str {
         match self {
             Provider::Openrouter => "Add your OpenRouter key in Settings first: the agent runs on your OpenRouter key.",
             Provider::Claude => "Add your Anthropic API key or Claude token in Settings first: the tester runs in Claude Code on it.",

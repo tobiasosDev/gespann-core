@@ -1,12 +1,19 @@
-//! The model relay against a stand-in provider API, and (`--ignored`, run by CI's orchestrator job) the
-//! four API-key paths in a real Docker sandbox, where a process the recipe started looks for the key.
+//! The model relay against a stand-in provider API, agent steps on it in a sandbox on this machine (a
+//! home folder: no Docker needed), and (`--ignored`, run by CI's orchestrator job) the four API-key paths
+//! in a real Docker sandbox, where a process the recipe started looks for the key.
 use super::*;
 use crate::{
     config::{Config, DockerConfig},
     db::{now, text, Db},
     journal::Journal,
-    model_relay::{self, Grant, RelayFault},
-    sandbox::{docker::Docker, pool::Pool, CreateOpts, Purpose, Sandboxes},
+    model_relay::{self, Finished, Grant, RelayFault},
+    sandbox::{
+        docker::Docker,
+        pool::Pool,
+        scripts::prelude,
+        shell::{spawn_collect, Ran},
+        CommandResult, CreateOpts, ProcessStatus, Purpose, Sandboxes,
+    },
     ui::Ui,
     worker::Parallel,
     Ctx,
@@ -19,9 +26,10 @@ use axum::{
     routing::any,
     Router,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 const SECRET: &str = "local relay test session secret";
 const STREAM: &str = "data: {\"type\":\"response.created\"}\n\ndata: [DONE]\n\n";
@@ -31,14 +39,42 @@ fn fixture_key(tag: &str) -> String {
 }
 
 async fn serve(router: Router) -> Result<u16> {
-    let socket = TcpListener::bind(("0.0.0.0", 0)).await?;
+    let socket = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = socket.local_addr()?.port();
     tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
     Ok(port)
 }
 
+/// A listener that drops every connection while `on` is false: the relay as seen from a sandbox when its
+/// listener is gone.
+struct Switch {
+    inner: TcpListener,
+    on: Arc<AtomicBool>,
+}
+
+impl axum::serve::Listener for Switch {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (TcpStream, SocketAddr) {
+        loop {
+            if let Ok((socket, addr)) = self.inner.accept().await {
+                if self.on.load(Ordering::SeqCst) {
+                    return (socket, addr);
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
 /// The provider APIs: `/ok/…` answers with a stream for a known key, `/echo/…` refuses and repeats the key
-/// it got, `/redirect/…` sends the caller to another server, `/broken/…` stops mid-stream.
+/// it got, `/redirect/…` sends the caller to another server, `/broken/…` stops mid-stream, `/leak/…`
+/// answers with the key in a header and split across the stream's chunks, `/gzip/…` refuses compressed,
+/// `/slow/…` refuses and then trickles its answer, `/huge/…` answers with more than any key information.
 struct Upstream {
     port: u16,
     stolen: Arc<AtomicUsize>,
@@ -63,11 +99,29 @@ async fn upstream(keys: Vec<String>) -> Result<Upstream> {
             if path.starts_with("/echo/") {
                 return (StatusCode::UNAUTHORIZED, format!("{{\"error\":\"Incorrect API key provided: {auth}\"}}")).into_response();
             }
+            if path.starts_with("/gzip/") {
+                return Response::builder().status(StatusCode::UNAUTHORIZED).header(header::CONTENT_ENCODING, "gzip").body(Body::from(format!("not really gzip: {auth}"))).unwrap();
+            }
+            if path.starts_with("/slow/") {
+                let chunks = futures::stream::unfold(0, |n| async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(format!("{n} "))), n + 1))
+                });
+                return Response::builder().status(StatusCode::SERVICE_UNAVAILABLE).body(Body::from_stream(chunks)).unwrap();
+            }
             if path.starts_with("/redirect/") {
                 return Response::builder().status(StatusCode::FOUND).header(header::LOCATION, format!("http://127.0.0.1:{thief}/steal")).body(Body::empty()).unwrap();
             }
             if !keys.contains(&auth) {
                 return (StatusCode::UNAUTHORIZED, "{\"error\":\"invalid key\"}").into_response();
+            }
+            if path.starts_with("/huge/") {
+                return ([(header::CONTENT_TYPE, "application/json")], format!("{{\"name\":\"{}\"}}", "x".repeat(200_000))).into_response();
+            }
+            if path.starts_with("/leak/") {
+                let (a, b) = auth.split_at(auth.len() / 2);
+                let chunks = futures::stream::iter([format!("data: {{\"echo\":\"{a}"), format!("{b}\"}}\n\n"), "data: [DONE]\n\n".to_owned()].map(|c| Ok::<_, std::io::Error>(axum::body::Bytes::from(c))));
+                return Response::builder().header(header::CONTENT_TYPE, "text/event-stream").header("x-request-id", auth.clone()).body(Body::from_stream(chunks)).unwrap();
             }
             if path.starts_with("/broken/") {
                 let first = futures::stream::iter([Ok(axum::body::Bytes::from_static(b"data: partial\n\n"))]);
@@ -90,6 +144,8 @@ struct Fixture {
     other_job: i64,
     up: Upstream,
     relay: u16,
+    /// The relay accepts connections while this is on.
+    relay_on: Arc<AtomicBool>,
     /// The stored secret of each relayed provider.
     keys: Vec<(&'static str, String)>,
 }
@@ -98,7 +154,11 @@ async fn fixture() -> Result<Fixture> {
     let keys: Vec<(&'static str, String)> = ["endpoint", "openrouter", "claude", "grok"].into_iter().map(|p| (p, fixture_key(p))).collect();
     let up = upstream(keys.iter().map(|(_, k)| k.clone()).collect()).await?;
     let db = Db::memory()?;
-    let relay = serve(model_relay::router(db.clone(), SECRET.into())?).await?;
+    let relay_on = Arc::new(AtomicBool::new(true));
+    let listener = Switch { inner: TcpListener::bind(("127.0.0.1", 0)).await?, on: relay_on.clone() };
+    let relay = axum::serve::Listener::local_addr(&listener)?.port();
+    let router = model_relay::router(db.clone(), SECRET.into())?;
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     db.with(|c| c.execute("insert into users (github_id, login, created) values (1, 'tester', ?)", [now()]))?;
     db.with(|c| c.execute("insert into projects (owner_id, installation_id, repo, repo_id, default_branch, created) values (1, 1, 'test/project', 1, 'main', ?)", [now()]))?;
     let key = |p: &str| text(crate::codex::seal(SECRET, &keys.iter().find(|(n, _)| *n == p).unwrap().1));
@@ -107,7 +167,7 @@ async fn fixture() -> Result<Fixture> {
     db.claim_job(job, "worker")?;
     let other_job = db.enqueue(1, "suggest", None)?;
     db.claim_job(other_job, "worker")?;
-    Ok(Fixture { db, job, other_job, up, relay, keys })
+    Ok(Fixture { db, job, other_job, up, relay, relay_on, keys })
 }
 
 impl Fixture {
@@ -115,11 +175,13 @@ impl Fixture {
         &self.keys.iter().find(|(n, _)| *n == provider).unwrap().1
     }
 
-    /// The worker offers the relay as `MODEL_RELAY_URL` (`relay_url`) or on its own port (`relay_port`).
-    fn ctx(&self, sb: Arc<dyn Sandboxes>, relay_url: Option<String>, relay_port: u16) -> Ctx {
+    /// The operator's relay configuration: `MODEL_RELAY_URL` (`relay_url`, every sandbox kind), or the
+    /// worker's port for Docker sandboxes on this machine (`docker_host`), or none (`relay_port` 0).
+    fn ctx(&self, sb: Arc<dyn Sandboxes>, relay_url: Option<String>, relay_port: u16, docker_host: Option<&str>) -> Ctx {
         let cfg = Config {
             model_relay_url: relay_url,
             model_relay_port: relay_port,
+            model_relay_docker_host: docker_host.map(str::to_owned),
             codex_api: Some(CodexApi { base_url: format!("http://127.0.0.1:{}/ok", self.up.port), key: Some(self.key("endpoint").into()), model: None }),
             session_secret: SECRET.into(),
             ..Default::default()
@@ -127,8 +189,12 @@ impl Fixture {
         Ctx { db: self.db.clone(), pool: Pool::single(sb, Parallel { jobs: 1, why: "test".into() }), cfg, ui: Ui::new("http://localhost:1", SECRET), locks: Default::default(), refresh_backoff: Default::default() }
     }
 
+    fn relay_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.relay)
+    }
+
     fn relayed(&self) -> Ctx {
-        self.ctx(docker(), Some(format!("http://127.0.0.1:{}", self.relay)), 0)
+        self.ctx(docker(), Some(self.relay_url()), 3741, None)
     }
 
     /// Sends a grant's calls to the stand-in API under `prefix`, as an operator's endpoint would be its own.
@@ -148,8 +214,8 @@ fn agent(provider: Provider) -> Agent {
 }
 
 async fn grant(ctx: &Ctx, j: &Journal, step: &str, agent: Agent) -> Result<Option<Grant>> {
-    let sb = ctx.pool.get(0).expect("one provider").sb.clone();
-    model_relay::grant(ctx, j, step, &format!("{step}.process"), 1, sb.as_ref(), "box", &agent, Duration::from_secs(60)).await
+    let kind = ctx.pool.get(0).expect("one provider").sb.kind().to_owned();
+    model_relay::grant(ctx, j, step, &format!("{step}.process"), 1, &kind, &agent, Duration::from_secs(60)).await
 }
 
 async fn post(url: &str, token: &str, claude: bool) -> Result<reqwest::Response> {
@@ -213,7 +279,7 @@ async fn a_run_token_reaches_only_its_providers_model_routes_while_its_step_runs
     assert_eq!(post(&format!("{url}/responses"), &token, false).await?.status(), 401);
     ctx.db.with(|c| c.execute("update model_grants set expires = unixepoch() + 60 where job = ?1", [f.job]))?;
     // Revoked when the step ends, and the credential is gone from the database.
-    assert_eq!(grant.finish()?, None);
+    assert_eq!(grant.finish()?, Finished::default());
     assert_eq!(post(&format!("{url}/responses"), &token, false).await?.status(), 401);
     let left: String = ctx.db.with(|c| c.query_row("select credential || sealed_token from model_grants where job = ?1", [f.job], |r| r.get(0)))?;
     assert_eq!(left, "");
@@ -238,14 +304,28 @@ async fn the_relay_keeps_the_key_out_of_answers_and_follows_no_redirect() -> Res
     assert_eq!(r.status(), 401);
     let body = r.text().await?;
     assert!(body.contains("[redacted]") && !body.contains(f.key("claude")), "{body}");
-    assert_eq!(claude.finish()?, None, "a provider's answer is no relay fault");
+    // A compressed refusal is not passed on: the relay cannot read it.
+    f.upstream(f.job, "s.claude", "gzip")?;
+    let r = post(&format!("{}/v1/messages", claude.url), &claude.token, true).await?;
+    assert_eq!(r.status(), 401);
+    assert!(r.headers().get("content-encoding").is_none());
+    let body = r.text().await?;
+    assert!(body.contains("compressed") && !body.contains(f.key("claude")), "{body}");
+    // A successful answer with the key in a header and split across its chunks.
+    f.upstream(f.job, "s.claude", "leak")?;
+    let r = post(&format!("{}/v1/messages", claude.url), &claude.token, true).await?;
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("x-request-id").is_none(), "a header with the key in it stays behind");
+    let body = r.text().await?;
+    assert_eq!(body, "data: {\"echo\":\"[redacted]\"}\n\ndata: [DONE]\n\n");
+    assert_eq!(claude.finish()?, Finished::default(), "a provider's answer is no relay fault");
 
     // A redirect is not followed: nothing reaches the other host, and the step could not test.
     let grok = grant(&ctx, &j, "s.grok", agent(Provider::Grok)).await?.expect("relayed");
     f.upstream(f.job, "s.grok", "redirect")?;
     assert_eq!(post(&format!("{}/chat/completions", grok.url), &grok.token, false).await?.status(), 502);
     assert_eq!(f.up.stolen.load(Ordering::SeqCst), 0);
-    let fault = grok.finish()?.expect("a relay fault");
+    let fault = grok.finish()?.fault.expect("a relay fault");
     assert!(fault.to_string().starts_with("Could not test: ") && fault.0.contains("redirect"), "{fault}");
 
     // A stream that breaks off: could not test, with the reason.
@@ -254,7 +334,7 @@ async fn the_relay_keeps_the_key_out_of_answers_and_follows_no_redirect() -> Res
     let r = post(&format!("{}/responses", openrouter.url), &openrouter.token, false).await?;
     assert_eq!(r.status(), 200, "the stream had started");
     assert!(r.text().await.is_err(), "the client sees the stream break off");
-    let fault = openrouter.finish()?.expect("a relay fault");
+    let fault = openrouter.finish()?.fault.expect("a relay fault");
     assert!(fault.0.contains("stopped before it was complete"), "{fault}");
     assert!(model_relay::is_fault(&anyhow::Error::from(fault).context("tester")));
 
@@ -265,35 +345,124 @@ async fn the_relay_keeps_the_key_out_of_answers_and_follows_no_redirect() -> Res
     if let Ok(r) = crate::http().build()?.post(format!("{}/responses", big.url)).bearer_auth(&big.token).body(reqwest::Body::wrap_stream(chunks)).send().await {
         assert_eq!(r.status(), 413);
     }
-    assert_eq!(big.finish()?, None, "an oversized request is the caller's, no relay fault");
+    assert_eq!(big.finish()?, Finished::default(), "an oversized request is the caller's, no relay fault");
     Ok(())
 }
 
 #[tokio::test]
-async fn credentials_without_a_relay_path_go_in_as_before() -> Result<()> {
+async fn answers_the_relay_reads_itself_are_bounded_and_end_with_the_step() -> Result<()> {
+    let f = fixture().await?;
+    let ctx = f.relayed();
+    let j = Journal::new(ctx.db.clone(), f.job);
+    // Key information larger than any: refused, not read whole.
+    let grok = grant(&ctx, &j, "s.meta", agent(Provider::Grok)).await?.expect("relayed");
+    f.upstream(f.job, "s.meta", "huge")?;
+    let r = crate::http().build()?.get(format!("{}/api-key", grok.url)).bearer_auth(&grok.token).send().await?;
+    assert_eq!(r.status(), 502);
+    assert!(grok.finish()?.fault.is_some_and(|f| f.0.contains("unreadable key information")));
+    // An error answer that never ends: cut off once the step ends, not after minutes of trickle.
+    let slow = grant(&ctx, &j, "s.slow", agent(Provider::Grok)).await?.expect("relayed");
+    f.upstream(f.job, "s.slow", "slow")?;
+    let (url, token) = (format!("{}/responses", slow.url), slow.token.clone());
+    let call = tokio::spawn(async move { post(&url, &token, false).await });
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    slow.finish()?;
+    let r = tokio::time::timeout(Duration::from_secs(10), call).await.expect("the relay ends the read with the step")??;
+    assert_eq!(r.status(), 503, "the provider's status");
+    assert!(r.text().await?.contains("outlived its step"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finished_steps_outcome_survives_the_next_grant() -> Result<()> {
+    let f = fixture().await?;
+    let ctx = f.relayed();
+    let j = Journal::new(ctx.db.clone(), f.job);
+    let first = grant(&ctx, &j, "s1", agent(Provider::Grok)).await?.expect("relayed");
+    f.upstream(f.job, "s1", "redirect")?;
+    assert_eq!(post(&format!("{}/chat/completions", first.url), &first.token, false).await?.status(), 502);
+    assert!(first.finish()?.fault.is_some());
+    // Another step's grant sweeps old grants: the finished one keeps its fault for a takeover to read.
+    grant(&ctx, &j, "s2", agent(Provider::Grok)).await?.expect("relayed");
+    let fault: Option<String> = ctx.db.with(|c| c.query_row("select fault from model_grants where job = ?1 and step = 's1'", [f.job], |r| r.get(0)))?;
+    assert!(fault.is_some_and(|f| f.contains("redirect")));
+    // A model call the relay started and never settled (its process died under it) is reported.
+    let cut = grant(&ctx, &j, "s3", agent(Provider::Grok)).await?.expect("relayed");
+    ctx.db.with(|c| c.execute("update model_grants set calls = 1 where job = ?1 and step = 's3'", [f.job]))?;
+    assert!(cut.finish()?.interrupted);
+    // A call that ran to its end is settled.
+    let whole = grant(&ctx, &j, "s4", agent(Provider::Grok)).await?.expect("relayed");
+    f.upstream(f.job, "s4", "ok")?;
+    assert_eq!(post(&format!("{}/responses", whole.url), &whole.token, false).await?.text().await?, STREAM);
+    assert_eq!(whole.finish()?, Finished::default());
+    Ok(())
+}
+
+#[tokio::test]
+async fn whether_a_step_is_relayed_is_the_operators_configuration_alone() -> Result<()> {
     let f = fixture().await?;
     let on = f.relayed();
     let j = Journal::new(on.db.clone(), f.job);
-    // A sign-in, a Copilot token, a Claude subscription token, Codex on ChatGPT: no base address for them.
+    // Credentials the relay cannot carry go in as before: a sign-in, a Copilot token, a Claude subscription
+    // token, Codex on ChatGPT.
     assert!(grant(&on, &j, "s1", Agent { auth: true, ..agent(Provider::Grok) }).await?.is_none());
     assert!(grant(&on, &j, "s2", agent(Provider::Copilot)).await?.is_none());
-    on.db.set_codex(1, &[("claude_key", text(crate::codex::seal(SECRET, "sk-ant-oat01-GESPANN_FIXTURE_subscription")))])?;
-    assert!(grant(&on, &j, "s3", agent(Provider::Claude)).await?.is_none());
     let mut chatgpt = f.relayed();
     chatgpt.cfg.codex_api = None;
     assert!(grant(&chatgpt, &j, "s4", agent(Provider::Codex)).await?.is_none());
-    // No relay, or the configured one down when the step starts: as before.
-    assert!(grant(&f.ctx(docker(), None, 0), &j, "s5", agent(Provider::Grok)).await?.is_none());
+    // No relay configured, or none for this sandbox kind: as before.
+    assert!(grant(&f.ctx(docker(), None, 0, None), &j, "s5", agent(Provider::Grok)).await?.is_none());
+    let local = f.ctx(Arc::new(HomeBox::new()?), None, 3741, Some("172.17.0.1"));
+    assert!(grant(&local, &j, "s5b", agent(Provider::Grok)).await?.is_none(), "the worker's port serves only Docker sandboxes");
+    let docker_on = f.ctx(docker(), None, 3741, Some("172.17.0.1"));
+    let g = grant(&docker_on, &j, "s5c", agent(Provider::Grok)).await?.expect("Docker sandboxes on the worker's port");
+    assert!(g.url.starts_with("http://172.17.0.1:3741/model/"), "{}", g.url);
+    // A configured relay that is down is no reason to hand over the key: the step gets its grant, and the
+    // sandbox's own check stops it (agent steps below).
     let closed = TcpListener::bind(("127.0.0.1", 0)).await?.local_addr()?.port();
-    let down = f.ctx(docker(), Some(format!("http://127.0.0.1:{closed}")), 0);
-    assert!(grant(&down, &j, "s6", agent(Provider::Grok)).await?.is_none());
-    // A step an older worker started with the key keeps it after a takeover.
+    let down = f.ctx(docker(), Some(format!("http://127.0.0.1:{closed}")), 3741, None);
+    assert!(grant(&down, &j, "s6", agent(Provider::Grok)).await?.is_some());
+    // A missing key stops the step as without the relay, rather than leave the choice to a later read.
+    on.db.with(|c| c.execute("update users set grok_key = null where id = 1", []))?;
+    let missing = grant(&on, &j, "s9", agent(Provider::Grok)).await.err().expect("refused");
+    assert!(!model_relay::is_fault(&missing) && format!("{missing:#}").to_lowercase().contains("key"), "{missing:#}");
+    // A step an older worker started with the key keeps it after a takeover (it is in already).
     on.db.step_put(f.job, "s7.key", "true")?;
     assert!(grant(&on, &j, "s7", agent(Provider::Grok)).await?.is_none());
-    // A step that started on the relay stops when the relay is gone later, rather than get the key.
+    // A step that started on the relay stays there; with the relay turned off since, it could not test.
+    on.db.with(|c| c.execute("update users set grok_key = ?1 where id = 1", [text(crate::codex::seal(SECRET, f.key("grok")))]))?;
     assert!(grant(&on, &j, "s8", agent(Provider::Grok)).await?.is_some());
-    let err = grant(&down, &j, "s8", agent(Provider::Grok)).await.err().expect("refused");
+    let err = grant(&f.ctx(docker(), None, 0, None), &j, "s8", agent(Provider::Grok)).await.err().expect("refused");
     assert!(model_relay::is_fault(&err), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn the_relay_listens_only_where_its_sandboxes_reach_it() {
+    use std::net::{IpAddr, Ipv4Addr};
+    let gateway: IpAddr = Ipv4Addr::new(172, 17, 0, 1).into();
+    let cfg = |url: bool, containerized: bool, lite: bool| Config { model_relay_url: url.then(|| "https://relay.example".into()), containerized, lite, ..Default::default() };
+    assert_eq!(model_relay::bind_for(&cfg(false, false, false), Some(gateway)), gateway, "Linux Docker: the bridge gateway, not every interface");
+    assert_eq!(model_relay::bind_for(&cfg(false, false, false), Some(Ipv4Addr::LOCALHOST.into())), IpAddr::from(Ipv4Addr::LOCALHOST), "Docker Desktop and OrbStack");
+    assert_eq!(model_relay::bind_for(&cfg(true, false, false), None), IpAddr::from(Ipv4Addr::LOCALHOST), "behind a proxy on this machine");
+    assert_eq!(model_relay::bind_for(&cfg(false, true, true), Some(gateway)), gateway, "Lite: its own bridge address");
+    assert_eq!(model_relay::bind_for(&cfg(true, true, false), None), IpAddr::from(Ipv4Addr::UNSPECIFIED), "a container's own network");
+    let explicit = Config { model_relay_bind: Some(Ipv4Addr::new(10, 0, 0, 5).into()), ..cfg(true, true, false) };
+    assert_eq!(model_relay::bind_for(&explicit, Some(gateway)), IpAddr::from(Ipv4Addr::new(10, 0, 0, 5)));
+}
+
+#[tokio::test]
+async fn a_relay_that_cannot_serve_its_sandboxes_stops_the_worker_at_start() -> Result<()> {
+    let db = Db::memory()?;
+    // Only a port, and no Docker sandboxes it could serve.
+    let mut cfg = Config { model_relay_port: 3741, sandbox_provider: "ssh".into(), ..Default::default() };
+    let err = model_relay::start(&mut cfg, db.clone()).await.expect_err("refused");
+    assert!(format!("{err:#}").contains("MODEL_RELAY_PORT=0"), "{err:#}");
+    // Its port taken: an error, not a worker that hands out keys.
+    let taken = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let mut cfg = Config { model_relay_port: taken.local_addr()?.port(), model_relay_url: Some("https://relay.example".into()), ..Default::default() };
+    let err = model_relay::start(&mut cfg, db).await.expect_err("refused");
+    assert!(format!("{err:#}").contains("could not listen on 127.0.0.1"), "{err:#}");
     Ok(())
 }
 
@@ -301,6 +470,233 @@ async fn credentials_without_a_relay_path_go_in_as_before() -> Result<()> {
 fn relay_faults_read_as_could_not_test() {
     let fault = RelayFault("the relay could not connect to the model API at api.x.ai.".into());
     assert_eq!(fault.to_string(), "Could not test: the relay could not connect to the model API at api.x.ai.");
+}
+
+/// A sandbox in a folder on this machine: its scripts run with bash there, its home is the folder.
+struct HomeBox {
+    home: String,
+    seq: AtomicU64,
+}
+
+impl HomeBox {
+    fn new() -> Result<HomeBox> {
+        let root = std::env::var("GESPANN_TEST_TMP").unwrap_or_else(|_| std::env::temp_dir().display().to_string());
+        let home = format!("{root}/gespann-relay-home-{:016x}", rand::random::<u64>());
+        std::fs::create_dir_all(format!("{home}/repo"))?;
+        std::fs::create_dir_all(format!("{home}/.npm-global/bin"))?;
+        Ok(HomeBox { home, seq: AtomicU64::new(0) })
+    }
+
+    /// Every file under the home that holds `secret`.
+    fn holding(&self, secret: &str) -> Vec<String> {
+        fn walk(dir: &std::path::Path, secret: &str, found: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, secret, found);
+                } else if std::fs::read(&p).is_ok_and(|b| b.windows(secret.len()).any(|w| w == secret.as_bytes())) {
+                    found.push(p.display().to_string());
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(std::path::Path::new(&self.home), secret, &mut found);
+        found
+    }
+}
+
+impl Drop for HomeBox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::sandbox::shell::ShellSandboxes for HomeBox {
+    async fn shell(&self, _id: &str, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
+        spawn_collect("bash", &["-c".to_owned(), format!("{}\n{script}", prelude(&self.home))], input, timeout).await
+    }
+
+    fn seq(&self) -> &AtomicU64 {
+        &self.seq
+    }
+}
+
+#[async_trait::async_trait]
+impl Sandboxes for HomeBox {
+    fn kind(&self) -> &str {
+        "home"
+    }
+    async fn create(&self, _opts: CreateOpts) -> Result<String> {
+        Ok("home".into())
+    }
+    async fn exists(&self, _id: &str) -> Result<bool> {
+        Ok(true)
+    }
+    fn home(&self, _id: &str) -> String {
+        self.home.clone()
+    }
+    async fn ensure_running(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn keep_alive(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn stop(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn remove(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn exec(&self, id: &str, command: &str, timeout_secs: u64) -> Result<CommandResult> {
+        crate::sandbox::shell::ShellSandboxes::exec(self, id, command, timeout_secs).await
+    }
+    async fn start(&self, id: &str, command: &str) -> Result<u64> {
+        crate::sandbox::shell::ShellSandboxes::start(self, id, command).await
+    }
+    async fn start_as(&self, id: &str, handle: u64, command: &str) -> Result<u64> {
+        crate::sandbox::shell::ShellSandboxes::start_as(self, id, handle, command).await
+    }
+    async fn status(&self, id: &str, pid: u64, tail_bytes: usize) -> Result<ProcessStatus> {
+        crate::sandbox::shell::ShellSandboxes::status(self, id, pid, tail_bytes).await
+    }
+    async fn kill(&self, id: &str, pid: u64) -> Result<()> {
+        crate::sandbox::shell::ShellSandboxes::kill(self, id, pid).await
+    }
+    async fn read_file(&self, id: &str, path: &str) -> Result<Option<String>> {
+        crate::sandbox::shell::ShellSandboxes::read_file(self, id, path).await
+    }
+    async fn write_file(&self, id: &str, path: &str, content: &[u8]) -> Result<()> {
+        crate::sandbox::shell::ShellSandboxes::write_file(self, id, path, content).await
+    }
+    async fn download(&self, id: &str, path: &str) -> Result<Vec<u8>> {
+        crate::sandbox::shell::ShellSandboxes::download(self, id, path).await
+    }
+    async fn capacity(&self) -> Result<Option<(u32, f64)>> {
+        Ok(None)
+    }
+    async fn start_recording(&self, _id: &str, _file: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn stop_recording(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// `gespann agent grok` as a tester that makes the model calls `plan` lists, each on a new connection:
+/// `call` (must succeed), `stop` (the relay's listener goes away), `fail` (the agent fails on its own).
+const PLANNED_AGENT: &str = r#"#!/usr/bin/env node
+const fs = require('fs'), http = require('http');
+const args = process.argv.slice(2), file = args[args.indexOf('--key-file') + 1];
+const token = fs.readFileSync(file, 'utf8').trim(); fs.unlinkSync(file);
+const plan = JSON.parse(fs.readFileSync(`${process.env.HOME}/plan.json`, 'utf8'));
+const get = (url, opts = {}) => new Promise((ok, no) => {
+  const r = http.request(url, { agent: false, ...opts }, (res) => { let b = ''; res.on('data', (c) => b += c); res.on('end', () => ok([res.statusCode, b])); res.on('error', no); });
+  r.on('error', no); r.end(opts.body ?? '');
+});
+(async () => {
+  for (const step of plan.steps) {
+    if (step === 'stop') { await get(plan.stop); continue; }
+    if (step === 'fail') process.exit(7);
+    const [status, body] = await get(`${process.env.GROK_XAI_API_BASE_URL}/responses`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{}' });
+    if (status !== 200 || !body.includes('[DONE]')) process.exit(3);
+  }
+  fs.writeFileSync(`${process.env.HOME}/last`, 'the tester finished');
+})().catch((e) => { console.log(String(e)); process.exit(4); });
+"#;
+
+/// A tester step on the relay in a `HomeBox`, with `steps` as its plan.
+struct PlannedStep {
+    f: Fixture,
+    sb: Arc<HomeBox>,
+    ctx: Ctx,
+}
+
+impl PlannedStep {
+    async fn new() -> Result<PlannedStep> {
+        let f = fixture().await?;
+        let sb = Arc::new(HomeBox::new()?);
+        std::fs::write(format!("{}/.npm-global/bin/gespann", sb.home), PLANNED_AGENT)?;
+        std::fs::set_permissions(format!("{}/.npm-global/bin/gespann", sb.home), std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let ctx = f.ctx(sb.clone(), Some(f.relay_url()), 3741, None);
+        Ok(PlannedStep { f, sb, ctx })
+    }
+
+    /// Runs the step `signin` with this plan; the stand-in API serves its grant.
+    async fn run(&self, signin: &str, steps: &[&str]) -> Result<LongResult> {
+        let on = self.f.relay_on.clone();
+        let stop = serve(Router::new().fallback(any(move || {
+            on.store(false, Ordering::SeqCst);
+            async { "stopped" }
+        })))
+        .await?;
+        std::fs::write(format!("{}/plan.json", self.sb.home), serde_json::json!({ "steps": steps, "stop": format!("http://127.0.0.1:{stop}/") }).to_string())?;
+        let job = self.f.db.job(self.f.job)?.expect("job");
+        let cx = Cx { ctx: &self.ctx, jr: Journal::new(self.ctx.db.clone(), job.id).with_poll(Duration::from_millis(50)), job: &job, sb: self.sb.clone(), interval: Default::default() };
+        let b = sbx(&cx, Slot { sandbox_id: "home".into(), ..Default::default() });
+        let launch = format!("{signin}.agent");
+        // The grant points at the stand-in API before the step's first call.
+        let db = self.f.db.clone();
+        let (job_id, port, step) = (job.id, self.f.up.port, signin.to_owned());
+        let point = tokio::spawn(async move {
+            for _ in 0..200 {
+                if db.with(|c| c.execute("update model_grants set upstream = ?1 where job = ?2 and step = ?3", rusqlite::params![format!("http://127.0.0.1:{port}/ok"), job_id, step])).unwrap_or(0) > 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let home = self.sb.home.clone();
+        let wait = Long { timeout: Duration::from_secs(60), cancelled: &|| false, on_tick: None, done: None };
+        let files = [format!("{home}/prompt"), format!("{home}/last"), format!("{home}/agent.log")];
+        let r = agent_step(&cx, &b, 1, &agent(Provider::Grok), signin, &launch, [&files[0], &files[1], &files[2]], "medium", wait).await;
+        point.abort();
+        r
+    }
+}
+
+#[tokio::test]
+async fn a_relayed_step_that_works_is_the_agents_own_result() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let r = s.run("ok.signin", &["call", "call"]).await?;
+    assert_eq!(r.exit_code, Some(0), "{}", r.tail);
+    // An agent that fails on its own while the relay works keeps its own result, as without the relay.
+    let r = s.run("own.signin", &["call", "fail"]).await?;
+    assert_eq!(r.exit_code, Some(7), "{}", r.tail);
+    assert!(s.sb.holding(s.f.key("grok")).is_empty(), "the key never went into the sandbox");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relay_the_sandbox_cannot_reach_at_the_start_never_hands_it_the_key() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    s.f.relay_on.store(false, Ordering::SeqCst);
+    let err = s.run("down.signin", &["call"]).await.expect_err("could not test");
+    assert!(model_relay::is_fault(&err) && format!("{err:#}").contains("could not reach the model relay"), "{err:#}");
+    assert!(s.sb.holding(s.f.key("grok")).is_empty(), "the key never went into the sandbox");
+    assert!(!s.f.db.with(|c| c.query_row("select exists(select 1 from job_steps where key = 'down.signin.key')", [], |r| r.get::<_, bool>(0)))?, "no credential was written");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relay_lost_before_the_first_call_is_could_not_test() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let err = s.run("first.signin", &["stop", "call"]).await.expect_err("could not test");
+    assert!(model_relay::is_fault(&err) && format!("{err:#}").contains("lost the model relay"), "{err:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relay_lost_after_a_turn_is_could_not_test_also_on_a_takeover() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let err = s.run("later.signin", &["call", "stop", "call"]).await.expect_err("could not test");
+    assert!(model_relay::is_fault(&err) && format!("{err:#}").contains("lost the model relay"), "{err:#}");
+    // Another step's grant (which sweeps old grants), then a takeover replays the step: still no result.
+    s.f.relay_on.store(true, Ordering::SeqCst);
+    s.run("next.signin", &["call"]).await?;
+    let again = s.run("later.signin", &["call"]).await.expect_err("the same outcome");
+    assert!(model_relay::is_fault(&again), "{again:#}");
+    Ok(())
 }
 
 /// A process the recipe started: reads every file under the homes and temporary folders and every
@@ -356,11 +752,63 @@ fetch(`${base}/${route}`, { method: 'POST', headers: { ...(headers ?? { authoriz
   .then(async (r) => process.exit(r.ok && (await r.text()).includes('[DONE]') ? 0 : 3), () => process.exit(4));
 "#;
 
+/// Binds the relay where the worker would for Docker sandboxes on this machine: `GESPANN_RELAY_TEST_PORT`
+/// (CI uses the relay's own port, which a firewall rule can allow) or any free one. Waits while another
+/// build on the same machine holds the port.
+async fn docker_relay(db: Db, bind: std::net::IpAddr) -> Result<u16> {
+    let port: u16 = std::env::var("GESPANN_RELAY_TEST_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let until = std::time::Instant::now() + Duration::from_secs(300);
+    let listener = loop {
+        match TcpListener::bind((bind, port)).await {
+            Ok(l) => break l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && std::time::Instant::now() < until => tokio::time::sleep(Duration::from_secs(2)).await,
+            Err(e) => anyhow::bail!("relay proof: could not listen on {bind}:{port} ({e}), where the worker would for this engine"),
+        }
+    };
+    let port = listener.local_addr()?.port();
+    let router = model_relay::router(db, SECRET.into())?;
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Ok(port)
+}
+
+/// One line on why a sandbox did not reach the relay: each hop as the worker and the sandbox see it, and
+/// what the error means. CI shows it as the job's annotation.
+async fn diagnose(sb: &Docker, id: &str, route: &crate::sandbox::RelayRoute, port: u16, error: &str) -> String {
+    let engine = spawn_collect("docker", &["info".to_owned(), "--format".to_owned(), "{{.OperatingSystem}}, Docker {{.ServerVersion}}, {{json .SecurityOptions}}".to_owned()], None, Duration::from_secs(30))
+        .await
+        .map(|r| r.out().trim().to_owned())
+        .unwrap_or_default();
+    let inside = sb
+        .exec(id, &format!("echo \"sandbox $(hostname -i 2>/dev/null | tr ' ' ',') via $(ip route 2>/dev/null | awk '/default/ {{print $3}}' || true)\"; node -e {} {} {}", crate::sandbox::scripts::q("require('net').connect({host:process.argv[1],port:+process.argv[2],timeout:4000}).on('connect',function(){console.log('tcp connect ok');process.exit(0)}).on('timeout',function(){console.log('tcp connect timed out');process.exit(1)}).on('error',function(e){console.log('tcp '+e.code);process.exit(1)})"), crate::sandbox::scripts::q(&route.host), port), 30)
+        .await
+        .map(|r| r.stdout.trim().replace('\n', "; "))
+        .unwrap_or_else(|e| format!("sandbox exec failed: {e:#}"));
+    let containerized = std::path::Path::new("/.dockerenv").exists() || std::path::Path::new("/run/.containerenv").exists();
+    let hint = if error.contains("ECONNREFUSED") || inside.contains("ECONNREFUSED") {
+        "nothing accepts at that address on the sandbox's side: this test runs outside the engine's network namespace (rootless Docker, or a CI agent in a container)".to_owned()
+    } else if ["ETIMEDOUT", "Timeout", "timed out", "EHOSTUNREACH"].iter().any(|t| error.contains(t) || inside.contains(t)) {
+        format!(
+            "packets from the sandbox's network to {}:{port} are dropped: a host firewall (INPUT) blocks Docker networks; allow it, e.g. `ufw allow from 172.16.0.0/12 to {} port {port} proto tcp`",
+            route.bind, route.bind
+        )
+    } else {
+        "see the sandbox's view above".to_owned()
+    };
+    format!(
+        "relay proof: {error} | relay listens on {}:{port}, sandboxes use {}:{port} | engine: {engine} | test in a container: {containerized} | {inside} | {hint}",
+        route.bind, route.host
+    )
+}
+
 #[tokio::test]
 #[ignore = "needs a Docker engine and the node:24 image"]
 async fn docker_api_keys_stay_out_of_the_sandbox_on_the_relay() -> Result<()> {
     let sb = docker();
     let f = fixture().await?;
+    // The route and listener the worker itself would use on this engine (model_relay::start).
+    let route = sb.relay_route().await.map_err(|e| anyhow::anyhow!("relay proof: the worker would not start its relay on this engine: {e:#}"))?.expect("a Docker route");
+    let port = docker_relay(f.db.clone(), model_relay::bind_for(&Config::default(), Some(route.bind))).await?;
+    println!("relay proof: relay on {}:{port}, sandboxes use {}:{port}", route.bind, route.host);
     let id = sb.create(CreateOpts { name: format!("gespann-relay-test-{:016x}", rand::random::<u64>()), purpose: Purpose::Project, labels: vec![], ttl_seconds: Some(600) }).await?;
     let check = async {
         let setup = sb.exec(&id, "mkdir -p ~/repo ~/gespann ~/.npm-global/bin && touch ~/gespann/env.sh ~/prompt", 30).await?;
@@ -371,8 +819,8 @@ async fn docker_api_keys_stay_out_of_the_sandbox_on_the_relay() -> Result<()> {
         sb.write_file(&id, "/home/test/scan.js", SCANNER.as_bytes()).await?;
         sb.exec(&id, "chmod 700 ~/.npm-global/bin/*", 10).await?;
         let job = f.db.job(f.job)?.expect("job");
-        for (relay, port) in [(false, 0), (true, f.relay)] {
-            let ctx = f.ctx(sb.clone(), None, port);
+        for relay in [false, true] {
+            let ctx = if relay { f.ctx(sb.clone(), None, port, Some(&route.host)) } else { f.ctx(sb.clone(), None, 0, None) };
             let cx = Cx { ctx: &ctx, jr: Journal::new(ctx.db.clone(), job.id).with_poll(Duration::from_millis(50)), job: &job, sb: sb.clone(), interval: Default::default() };
             let b = sbx(&cx, Slot { sandbox_id: id.clone(), ..Default::default() });
             for (name, provider) in [("endpoint", Provider::Codex), ("openrouter", Provider::Openrouter), ("claude", Provider::Claude), ("grok", Provider::Grok)] {
@@ -383,11 +831,15 @@ async fn docker_api_keys_stay_out_of_the_sandbox_on_the_relay() -> Result<()> {
                 let scanner = sb.start(&id, "node ~/scan.js ~/scan-source ~/scan-stop ~/scan-result").await?;
                 if relay {
                     // The grant the step will use, pointed at the local stand-in API (the operator's side).
-                    model_relay::grant(&ctx, &cx.jr, &signin, &launch, 1, sb.as_ref(), &id, &agent(provider), Duration::from_secs(60)).await?.expect("relayed");
+                    model_relay::grant(&ctx, &cx.jr, &signin, &launch, 1, "docker", &agent(provider), Duration::from_secs(60)).await?.expect("relayed");
                     f.upstream(job.id, &signin, "ok")?;
                 }
                 let wait = Long { timeout: Duration::from_secs(60), cancelled: &|| false, on_tick: None, done: None };
-                let r = agent_step(&cx, &b, 1, &agent(provider), &signin, &launch, ["/home/test/prompt", "/home/test/last", "/home/test/agent.log"], "medium", wait).await?;
+                let r = match agent_step(&cx, &b, 1, &agent(provider), &signin, &launch, ["/home/test/prompt", "/home/test/last", "/home/test/agent.log"], "medium", wait).await {
+                    Ok(r) => r,
+                    Err(e) if relay => anyhow::bail!("{}", diagnose(&sb, &id, &route, port, &format!("{name}: {e:#}")).await),
+                    Err(e) => return Err(e),
+                };
                 anyhow::ensure!(r.exit_code == Some(0), "{name}: the agent stand-in exited {:?}: {}", r.exit_code, r.tail);
                 sb.exec(&id, "touch ~/scan-stop", 10).await?;
                 let mut seen = None;
@@ -405,8 +857,8 @@ async fn docker_api_keys_stay_out_of_the_sandbox_on_the_relay() -> Result<()> {
                 if relay {
                     anyhow::ensure!(found.is_empty(), "{name}: the key was readable in the sandbox: {found:?}");
                     let token = sb.read_file(&id, "/home/test/relay-token").await?.ok_or_else(|| anyhow::anyhow!("{name}: no call went through the relay"))?;
-                    let route = if name == "claude" { "v1/messages" } else { "responses" };
-                    let url = format!("http://127.0.0.1:{}/model/{}/{name}/{signin}/{route}", f.relay, job.id);
+                    let route_path = if name == "claude" { "v1/messages" } else { "responses" };
+                    let url = format!("http://{}:{port}/model/{}/{name}/{signin}/{route_path}", route.bind, job.id);
                     anyhow::ensure!(post(&url, &token, name == "claude").await?.status() == 401, "{name}: the token outlived its step");
                 } else {
                     // The same search finds the key when it goes into the sandbox: the search works.
@@ -418,5 +870,8 @@ async fn docker_api_keys_stay_out_of_the_sandbox_on_the_relay() -> Result<()> {
     }
     .await;
     sb.remove(&id).await?;
+    if let Err(e) = &check {
+        println!("{e:#}");
+    }
     check
 }

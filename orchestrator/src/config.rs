@@ -95,9 +95,17 @@ pub struct Config {
     pub health_port: u16,
     /// `MODEL_RELAY_URL`: the HTTPS address under which sandboxes reach the model relay (every sandbox kind).
     pub model_relay_url: Option<String>,
-    /// The relay's port on this worker (`MODEL_RELAY_PORT`, default 3741); 0: no relay. Set to 0 at start
-    /// when it cannot listen, so local sandboxes get their credential as before.
+    /// The relay's port on this worker (`MODEL_RELAY_PORT`); 0: no relay. Only the operator turns the relay
+    /// on (`MODEL_RELAY_URL` or `MODEL_RELAY_PORT`; Lite: on unless `MODEL_RELAY_PORT=0`) or off. Once on, a
+    /// step whose relay fails could not test: its API key never goes into the sandbox instead.
     pub model_relay_port: u16,
+    /// `MODEL_RELAY_BIND`: the address the relay listens on; None: chosen at start (model_relay.rs `bind_for`).
+    pub model_relay_bind: Option<std::net::IpAddr>,
+    /// Where Docker sandboxes on this machine's engine reach the relay (`http://<this>:<port>`), found at
+    /// start when the relay serves them without `MODEL_RELAY_URL`; None: Docker sandboxes are not relayed.
+    pub model_relay_docker_host: Option<String>,
+    /// The orchestrator itself runs in a container.
+    pub containerized: bool,
     pub production: bool,
     /// Shared providers are restricted to this GitHub login unless sharing was explicitly enabled.
     pub sandbox_trusted_owner: Option<String>,
@@ -232,13 +240,18 @@ impl Config {
             }
             None => None,
         };
-        // A worker in a container reaches its local sandboxes only through a published port (docs/self-host.md),
-        // so there the relay is off until configured. Lite's sandboxes reach its container directly.
         let containerized = Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
+        // Off unless the operator turns it on: an installation that never set it runs exactly as before.
+        // Lite configures it itself (its sandboxes reach its container on Docker's default bridge).
         let model_relay_port = match nonempty("MODEL_RELAY_PORT") {
             Some(p) => p.parse().map_err(|_| anyhow::anyhow!("MODEL_RELAY_PORT {p} is not a port"))?,
-            None if model_relay_url.is_some() || lite || !containerized => 3741,
+            None if model_relay_url.is_some() || lite => 3741,
             None => 0,
+        };
+        anyhow::ensure!(model_relay_port != 0 || model_relay_url.is_none(), "MODEL_RELAY_URL needs the relay's port: remove MODEL_RELAY_PORT=0, or MODEL_RELAY_URL to turn the relay off");
+        let model_relay_bind = match nonempty("MODEL_RELAY_BIND") {
+            Some(a) => Some(a.parse().map_err(|_| anyhow::anyhow!("MODEL_RELAY_BIND {a} is not an IP address"))?),
+            None => None,
         };
         let db_path = env("DATABASE_PATH").unwrap_or_else(|| format!("{data_dir}/gespann.sqlite"));
         let session_secret = if secret.is_empty() { local_session_secret(Path::new(&db_path))? } else { explicit_secret };
@@ -261,6 +274,9 @@ impl Config {
             health_port,
             model_relay_url,
             model_relay_port,
+            model_relay_bind,
+            model_relay_docker_host: None,
+            containerized,
             production,
             sandbox_trusted_owner,
             sandbox_allow_unsafe_sharing,

@@ -55,6 +55,14 @@ impl Journal {
         Ok(self.db.step_get(self.job_id, key)?.is_some())
     }
 
+    /// The stored result of `key`, if it has one.
+    pub fn stored<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        match self.db.step_get(self.job_id, key)? {
+            Some(stored) => Ok(Some(serde_json::from_str(&stored).map_err(|e| anyhow::anyhow!("journal step {key} of job {}: {e}", self.job_id))?)),
+            None => Ok(None),
+        }
+    }
+
     /// The stored result of `key`, or runs `f` and stores its result. An error is not stored, so the
     /// step runs again on the next takeover.
     pub async fn step<T, F, Fut>(&self, key: &str, f: F) -> Result<T>
