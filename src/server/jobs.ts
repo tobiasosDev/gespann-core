@@ -278,6 +278,26 @@ export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: 
   }).catch(() => undefined);
 }
 
+// Concurrent jobs for the same repository and commit share the upstream read. The result is not
+// cached after the read finishes: a later check cycle may see a new status or a retried check.
+const pendingChecks = new WeakMap<Db, Map<string, Promise<OtherChecks>>>();
+
+async function readOtherChecks(d: ReportDeps, p: Project, run: Run): Promise<OtherChecks> {
+  const pending = pendingChecks.get(d.db) ?? new Map<string, Promise<OtherChecks>>();
+  pendingChecks.set(d.db, pending);
+  const revision = d.db.ciRevision(p.repo_id, run.head);
+  const key = JSON.stringify([p.installation_id, p.repo, run.head, run.base_ref, revision]);
+  const existing = pending.get(key);
+  if (existing) return existing;
+  const request = d.github().otherChecks(p.installation_id, p.repo, run.head, d.db, [run.base_ref, revision]);
+  pending.set(key, request);
+  try {
+    return await request;
+  } finally {
+    pending.delete(key);
+  }
+}
+
 /** "go" when the run may take a sandbox now; otherwise the job went back into the queue or the run ended. */
 export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run, log: (s: string) => void): Promise<"go" | "later" | "skipped"> {
   if (p.source) return "go";
@@ -287,7 +307,7 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
   let unread = "";
   let retryAt = 0;
   try {
-    checks = await d.github().otherChecks(p.installation_id, p.repo, run.head, d.db);
+    checks = await readOtherChecks(d, p, run);
   } catch (err) {
     unread = (err as Error).message.slice(0, 200);
     if (err instanceof GithubRateLimited) retryAt = err.retryAt;
@@ -319,7 +339,8 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
     log(step.line);
     if (run.check_run_id && !retryAt) await pendingCheck(d, p, run, { status: "queued", title: "Waiting for the other checks", summary: `gespann tests this PR once its other checks pass. ${step.line[0]?.toUpperCase()}${step.line.slice(1)}.` });
   }
-  d.db.deferJob(job.id, new Date(Math.min(now + step.ms, created + CI_MAX_WAIT_MS)).toISOString());
+  const jitter = !retryAt && step.ms === CI_POLL_MS ? (job.id * 997) % 2000 : 0;
+  d.db.deferJob(job.id, new Date(Math.min(now + step.ms + jitter, created + CI_MAX_WAIT_MS)).toISOString());
   return "later";
 }
 

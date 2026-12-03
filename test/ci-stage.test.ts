@@ -30,6 +30,42 @@ test("other checks: gespann's own check never counts; check runs and commit stat
 
 const none: OtherChecks = { pending: [], failed: [], passed: [], statuses: true };
 
+test("concurrent CI checks share one upstream read for the same head", async () => {
+  const t = setup(none);
+  let reads = 0;
+  let resolve!: (checks: OtherChecks) => void;
+  const promise = new Promise<OtherChecks>((done) => { resolve = done; });
+  const github = t.deps.github();
+  github.otherChecks = async () => {
+    reads++;
+    return promise;
+  };
+  const secondJob = t.db.job(t.db.enqueue(1, "run", t.id))!;
+  const other = () => awaitChecks(t.deps, secondJob, t.db.project(1)!, t.db.run_(t.id)!, () => {});
+  const first = t.ask();
+  const second = other();
+  assert.equal(reads, 1);
+  resolve({ ...none, passed: ["build"] });
+  assert.deepEqual(await Promise.all([first, second]), ["go", "go"]);
+  assert.equal(await t.ask(), "go");
+  assert.equal(reads, 2, "the next check cycle reads fresh results");
+});
+
+test("a check change isolates fresh CI reads from an older green response", async () => {
+  const t = setup(none);
+  let resolve!: (checks: OtherChecks) => void;
+  const oldRead = new Promise<OtherChecks>((done) => { resolve = done; });
+  const github = t.deps.github();
+  github.otherChecks = async () => oldRead;
+  const old = t.ask();
+  t.db.changedChecks(1, "h", false);
+  github.otherChecks = async () => ({ ...none, pending: ["build"] });
+  const job = t.db.job(t.db.enqueue(1, "run", t.id))!;
+  const fresh = awaitChecks(t.deps, job, t.db.project(1)!, t.db.run_(t.id)!, () => {});
+  resolve({ ...none, passed: ["build"] });
+  assert.deepEqual(await Promise.all([old, fresh]), ["go", "later"]);
+});
+
 test("ci stage: a red check skips, a running one waits, green goes; no checks get a minute to appear; a stuck check stops holding after an hour", () => {
   assert.deepEqual(ciStep({ ...none, failed: ["check"], pending: ["e2e"] }, 0), { kind: "skip", reason: "the PR's other checks failed first (check); gespann tests once they pass" });
   assert.deepEqual(ciStep({ ...none, pending: ["check"] }, 60_000), { kind: "wait", ms: CI_POLL_MS, line: "waiting for the PR's other checks: check" });

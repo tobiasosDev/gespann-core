@@ -24,7 +24,7 @@ import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintaine
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
 import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, matchesPull, neutralizeObsoleteCheck, offTarget, refreshComment, releaseAll, skipClosedRuns, trackerTitles, withPrLock } from "./gate.ts";
 import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tracker-policy.ts";
-import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
+import { appManifest, CHECK_NAME, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
@@ -1263,6 +1263,18 @@ export function createApp(d: AppDeps): Hono<Env> {
     // Every event that names the repository says whether it is private; it can switch either way.
     const repository = payload.repository as { id?: unknown; private?: unknown } | undefined;
     if (typeof repository?.id === "number" && typeof repository.private === "boolean") db.setRepoPrivate(repository.id, repository.private);
+    if (typeof repository?.id === "number") {
+      const check = payload.check_run as { head_sha?: unknown; name?: string; app?: { slug?: string } } | undefined;
+      if (event === "check_run" && typeof check?.head_sha === "string" && check.name !== CHECK_NAME && check.app?.slug !== gapp.slug &&
+          (payload.action === "created" || payload.action === "rerequested" || payload.action === "completed")) {
+        db.changedChecks(repository.id, check.head_sha, payload.action === "completed");
+      }
+      const state = payload.state;
+      if (event === "status" && typeof payload.sha === "string" && typeof payload.context === "string" && payload.context !== CHECK_NAME &&
+          (state === "pending" || state === "success" || state === "failure" || state === "error")) {
+        db.changedChecks(repository.id, payload.sha, state !== "pending");
+      }
+    }
     const handler = event === "pull_request" ? onPullRequest : event === "issue_comment" ? onIssueComment : null;
     const reconcile = () => installationEvent(db, d.github, event, payload);
     if (handler) {

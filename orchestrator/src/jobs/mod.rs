@@ -20,7 +20,7 @@ use anyhow::{anyhow, Result};
 use crate::db::{self, Job, Project};
 use crate::journal::Journal;
 use crate::sandbox::Sandboxes;
-use crate::ui::Admission;
+use crate::ui::{Admission, CiDecision};
 use crate::{worker, Ctx};
 
 /// One job on its way: what every step needs.
@@ -134,7 +134,7 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
         }
     };
     // Takeovers also pass here, even if the scheduler's slot is already occupied.
-    let _mac_job = if ctx.pool.key_of(sb.as_ref()).as_deref() == Some("macos:ssh") {
+    let _mac_job = if !job.is_preflight() && ctx.pool.key_of(sb.as_ref()).as_deref() == Some("macos:ssh") {
         Some(ctx.locks.lock("macos-ssh-job", 0).await)
     } else {
         None
@@ -206,42 +206,61 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             // A run whose test started goes on to its own stop, which ends what still runs of it.
             let started = ctx.db.step_get(job.id, "started")?.is_some();
             if run.status == "cancelled" && !started {
-                ctx.db.finish_job(job.id, "cancelled", None)?;
+                ctx.db.cancel_unstarted(job)?;
                 return Ok(Flow::Ended);
             }
-            // A PR merged or closed while its run waited (also before gespann heard of it) is not tested.
-            // When GitHub does not answer, the run goes ahead as before. Asked once: after a takeover the test has started.
-            let run_id = run.id;
-            let pull = cx.jr.step("pull", || async move { Ok(ctx.ui.pull(run_id).await.unwrap_or(None)) }).await?;
-            // Only this run: an answer that is already stale must not cancel a run queued after a reopen.
-            // Reopened (or GitHub silent) when the UI asked again: the run goes ahead.
-            if let Some(pr) = pull.filter(|pr| pr.state != "open" && !started) {
-                if ctx.ui.skip_closed(run.id).await? {
-                    cx.log(&format!("skipped: the PR was {} before its test started", if pr.merged { "merged" } else { "closed" }));
-                    ctx.db.finish_job(job.id, "cancelled", None)?;
-                    return Ok(Flow::Ended);
-                }
+            let preflight = job.is_preflight();
+            let checks = !preflight && ctx.db.step_get(job.id, "checks")?.is_some();
+            // Check the open PR in the initial preflight and when refreshing an expired decision.
+            // Routine CI polls only read checks until a decision would let the job start.
+            let read_pull = if preflight { job.not_before.is_none() } else { !checks };
+            if read_pull && !started && skip_closed(cx, run.id).await? {
+                return Ok(Flow::Ended);
             }
             // The other checks first: a run whose CI is red or still running never asks the server module or
             // takes a sandbox. "go" is kept: after a takeover the test has started.
-            let step = match ctx.db.step_get(job.id, "checks")? {
-                Some(_) => "go".to_string(),
-                None => ctx.ui.await_checks(run.id, job.id).await?,
-            };
-            match step.as_str() {
-                "go" => {
-                    ctx.db.step_put(job.id, "checks", "\"go\"")?;
-                    // Passed its CI checks: no longer shown as waiting for them, also after a restart.
-                    ctx.db.with(|c| c.execute("update jobs set not_before = null where id = ?", [job.id]))?;
-                }
-                "later" => {
-                    ctx.db.forget_deferred(job.id)?;
+            let revision = if preflight { ctx.db.ci_revision(p.id, &run.head)? } else { 0 };
+            if !checks {
+                let go = match ctx.ui.await_checks(run.id, job.id).await? {
+                    CiDecision::Go { note } if preflight => {
+                        let checked_at = chrono::Utc::now();
+                        if !read_pull && skip_closed(cx, run.id).await? {
+                            return Ok(Flow::Ended);
+                        }
+                        if cx.stopped() {
+                            ctx.db.cancel_unstarted(job)?;
+                        } else {
+                            ctx.db.preflight_ready(job, &run.head, revision, checked_at, note.map(|line| cx.public(&line)).as_deref())?;
+                        }
+                        return Ok(Flow::Ended);
+                    }
+                    CiDecision::Go { note } => ctx.db.ci_go(job, note.map(|line| cx.public(&line)).as_deref())?,
+                    CiDecision::Wait { ms, line } => {
+                        ctx.db.defer_ci(job, ms, &cx.public(&line))?;
+                        false
+                    }
+                    CiDecision::Skip { reason } => {
+                        ctx.db.skip_ci(job, &cx.public(&reason))?;
+                        false
+                    }
+                    CiDecision::LegacyWait => {
+                        ctx.db.finish_legacy_ci_wait(job)?;
+                        false
+                    }
+                    CiDecision::LegacySkip => {
+                        ctx.db.finish_legacy_ci_skip(job)?;
+                        false
+                    }
+                };
+                if !go {
+                    if ctx.db.run(run.id)?.is_some_and(|r| r.status == "cancelled") {
+                        ctx.db.cancel_unstarted(job)?;
+                    }
                     return Ok(Flow::Ended);
                 }
-                _ => {
-                    ctx.db.end_unstarted(job.id)?;
-                    return Ok(Flow::Ended);
-                }
+            }
+            if !ctx.db.owns_job(job)? {
+                return Ok(Flow::Ended);
             }
             if run.fork {
                 crate::codex::check_fork_endpoint(ctx, true)?;
@@ -249,7 +268,7 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             let admitted = admit(cx).await;
             // Closed or superseded while GitHub (or the server module) answered.
             if !started && ctx.db.run(run.id)?.is_some_and(|r| r.status == "cancelled") {
-                ctx.db.finish_job(job.id, "cancelled", None)?;
+                ctx.db.cancel_admitted(job)?;
                 return Ok(Flow::Ended);
             }
             if !admitted? {
@@ -259,6 +278,23 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             Ok(Flow::Done)
         }
     }
+}
+
+/// Check again before ending the run so a stale reply cannot cancel a reopened PR.
+async fn skip_closed(cx: &Cx<'_>, run_id: i64) -> Result<bool> {
+    let ctx = cx.ctx;
+    let pull = if cx.job.is_preflight() {
+        ctx.ui.pull(run_id).await.unwrap_or(None)
+    } else {
+        cx.jr.step("pull", || async move { Ok(ctx.ui.pull(run_id).await.unwrap_or(None)) }).await?
+    };
+    let Some(pr) = pull.filter(|pr| pr.state != "open") else { return Ok(false) };
+    if !ctx.ui.skip_closed(run_id).await? {
+        return Ok(false);
+    }
+    cx.log(&format!("skipped: the PR was {} before its test started", if pr.merged { "merged" } else { "closed" }));
+    ctx.db.cancel_unstarted(cx.job)?;
+    Ok(true)
 }
 
 /// The end of a job that threw: it fails (or counts as cancelled when it was stopped), and a run

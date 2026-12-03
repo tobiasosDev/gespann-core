@@ -97,6 +97,19 @@ orchestrator: the UI writes it to `users.job_cap` every 10 s, and the orchestrat
 owner who already runs that many. Its `priority` goes to `users.job_priority` the same way. The orchestrator
 takes queued jobs by priority (higher first), then the owner with fewer running jobs, then the oldest.
 
+PRs waiting for upstream CI use a separate pool of up to eight preflight jobs per orchestrator.
+They hold neither a sandbox lane nor an owner sandbox slot. Concurrent reads of the same commit's
+checks share one upstream request sequence. **Check run** and **Commit status** webhooks invalidate
+readiness for that repository and commit. Completions also wake scheduled CI waits. Existing GitHub Apps
+can subscribe to these events in their app settings. Readiness expires after 10 seconds and is refreshed
+in preflight. The sandbox claim checks readiness and both per-owner caps in the same transaction.
+Polling continues with staggered retries when no webhook arrives. The server module still makes its
+admission decision when a sandbox has room. If the UI offers the read-only CI decision endpoint,
+the worker applies its decision under the current job lease. Older UIs use the existing await-checks endpoint.
+
+During a rolling upgrade, old orchestrators continue to check upstream CI themselves and use their existing
+owner-cap behavior until they stop.
+
 Agent provider: `users.agent` is `codex` (the ChatGPT plan), `openrouter`, `claude`, `copilot` or `grok`. The UI checks an OpenRouter key with
 OpenRouter and stores it sealed in `users.openrouter_key` (same scheme as `codex_auth`), with `openrouter_model` and its
 `openrouter_context`. Each job decides its agent once (journal step `agent`, so a takeover keeps it) and runs every
