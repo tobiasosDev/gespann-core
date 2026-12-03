@@ -390,7 +390,7 @@ test("an interrupted file listing still starts an eligible PR and keeps branch a
   assert.deepEqual(pages, [1, 2]);
   assert.equal(runs(), 1);
   assert.equal(db.hold(id, 9)?.wait_head, gh.current.head.sha);
-  assert.equal(db.hold(id, 9)?.scan_head, gh.current.head.sha, "the fork reached the maintainer approval flow");
+  assert.equal(db.hold(id, 9)?.scan_head, JSON.stringify([gh.current.base.ref, gh.current.base.sha, gh.current.head.sha]), "the fork reached the maintainer approval flow");
 });
 
 test("a matching rename on a later page stops the files read immediately", async (t) => {
