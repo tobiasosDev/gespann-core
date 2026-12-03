@@ -264,6 +264,10 @@ create table if not exists slots (
 create table if not exists api_tokens (
   id integer primary key, user_id integer not null references users(id), name text not null,
   hash text not null unique, hint text not null, created text not null, last_used text);
+create table if not exists oauth_grants (
+  hash text primary key, user_id integer not null references users(id) on delete cascade,
+  client text not null, name text not null, redirect text not null, challenge text not null, expires integer not null);
+create index if not exists oauth_grants_expires on oauth_grants(expires);
 create table if not exists alert_rules (
   user_id integer not null references users(id), category text not null, "on" integer not null, after integer not null,
   primary key (user_id, category));
@@ -1114,8 +1118,43 @@ export class Db {
     return this.one<{ n: number }>("select count(*) as n from api_tokens where user_id = ? and client is null", userId)?.n ?? 0;
   }
 
+  /** Stores only a hash of the short-lived code returned to the client. */
+  saveOAuthGrant(code: string, userId: number, client: string, name: string, redirect: string, challenge: string, expires: number): void {
+    this.run("delete from oauth_grants where expires <= ?", Date.now());
+    this.run(
+      "insert into oauth_grants (hash, user_id, client, name, redirect, challenge, expires) values (?, ?, ?, ?, ?, ?, ?)",
+      tokenHash(code), userId, client, name, redirect, challenge, expires,
+    );
+  }
+
+  /** Consumes the grant and issues tokens together under the SQLite write lock. */
+  exchangeOAuthGrant(code: string, client: string, redirect: string, challenge: string | null): { access: string; refresh: string } | "unknown" | "redirect" | "verifier" {
+    return this.oauthWrite(() => {
+      const grant = this.one<{ user_id: number; client: string; name: string; redirect: string; challenge: string; expires: number }>(
+        "delete from oauth_grants where hash = ? returning user_id, client, name, redirect, challenge, expires",
+        tokenHash(code),
+      );
+      if (!grant || grant.expires <= Date.now() || grant.client !== client) return "unknown";
+      if (redirect && redirect !== grant.redirect) return "redirect";
+      if (challenge !== grant.challenge) return "verifier";
+      return this.createOAuthToken(grant.user_id, client, grant.name);
+    });
+  }
+
+  private oauthWrite<T>(write: () => T): T {
+    this.sql.exec("begin immediate");
+    try {
+      const result = write();
+      this.sql.exec("commit");
+      return result;
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
   /** Starts an agent's OAuth sign-in: an access token and a refresh token, returned once. */
-  createOAuthToken(userId: number, client: string, name: string): { access: string; refresh: string } {
+  private createOAuthToken(userId: number, client: string, name: string): { access: string; refresh: string } {
     // Sign-ins nobody renewed for a month cannot be renewed any more: drop them.
     this.run("delete from api_tokens where user_id = ? and client is not null and expires < ?", userId, new Date(Date.now() - REFRESH_DAYS * 86_400_000).toISOString());
     const access = `gsp_${randomBytes(24).toString("hex")}`;
@@ -1143,28 +1182,32 @@ export class Db {
   refreshOAuthToken(refresh: string, client: string, allowed: (u: User) => boolean): { access: string; refresh: string } | "unknown" | "denied" {
     // A refresh token names its sign-in, so an old one is recognised however many renewals ago it was spent.
     const [, id, family] = /^gsr_(\d+)_([0-9a-f]{32})_[0-9a-f]{48}$/.exec(refresh) ?? [];
-    const row = id ? this.one<{ id: number; user_id: number; expires: string; refresh_hash: string; family: string }>("select id, user_id, expires, refresh_hash, family from api_tokens where id = ? and client = ?", Number(id), client) : undefined;
-    if (!row || row.family !== tokenHash(family!)) return "unknown";
-    if (row.refresh_hash !== tokenHash(refresh)) {
-      this.run("delete from api_tokens where id = ?", row.id);
-      return "unknown";
-    }
-    if (Date.parse(row.expires) < Date.now() - REFRESH_DAYS * 86_400_000) {
-      this.run("delete from api_tokens where id = ?", row.id);
-      return "unknown";
-    }
-    if (!allowed(this.one<User>("select * from users where id = ?", row.user_id) as User)) return "denied";
-    const access = `gsp_${randomBytes(24).toString("hex")}`;
-    const next = refreshToken(row.id, family!);
-    this.run(
-      "update api_tokens set hash = ?, hint = ?, refresh_hash = ?, expires = ? where id = ?",
-      tokenHash(access),
-      access.slice(-4),
-      tokenHash(next),
-      new Date(Date.now() + ACCESS_SECONDS * 1000).toISOString(),
-      row.id,
-    );
-    return { access, refresh: next };
+    if (!id || !family) return "unknown";
+    return this.oauthWrite(() => {
+      const row = this.one<{ id: number; user_id: number; expires: string; refresh_hash: string; family: string }>("select id, user_id, expires, refresh_hash, family from api_tokens where id = ? and client = ?", Number(id), client);
+      if (!row || row.family !== tokenHash(family)) return "unknown";
+      if (row.refresh_hash !== tokenHash(refresh)) {
+        this.run("delete from api_tokens where id = ?", row.id);
+        return "unknown";
+      }
+      if (Date.parse(row.expires) < Date.now() - REFRESH_DAYS * 86_400_000) {
+        this.run("delete from api_tokens where id = ?", row.id);
+        return "unknown";
+      }
+      const user = this.user(row.user_id);
+      if (!user || !allowed(user)) return "denied";
+      const access = `gsp_${randomBytes(24).toString("hex")}`;
+      const next = refreshToken(row.id, family);
+      this.run(
+        "update api_tokens set hash = ?, hint = ?, refresh_hash = ?, expires = ? where id = ?",
+        tokenHash(access),
+        access.slice(-4),
+        tokenHash(next),
+        new Date(Date.now() + ACCESS_SECONDS * 1000).toISOString(),
+        row.id,
+      );
+      return { access, refresh: next };
+    });
   }
 
   deleteToken(userId: number, id: number): void {
