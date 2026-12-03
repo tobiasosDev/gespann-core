@@ -132,6 +132,10 @@ docker build --tag "$image" .
 test "$(docker run --rm "$image" gespann --version)" = "$version"
 docker run --rm "$image" gespann --help
 
+echo "+++ the acceptance copy can fail repair restore and SQLite writes"
+docker run --rm --network none -v "$PWD/.gespann:/acceptance:ro" \
+  "$image" node /acceptance/probe-repair-failures.mjs
+
 echo "+++ the acceptance copy can read the image's capabilities"
 (
   export GESPANN_RUN=ci

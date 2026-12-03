@@ -29,6 +29,7 @@ RUN apt-get update \
     && passwd -d node \
     && install -d /run/sshd /opt/fixture/bin \
     && if [ "$CODEX_REAL" = 1 ]; then npm install -g --no-audit --no-fund @openai/codex; else ln -s /acceptance/fixture-codex.mjs /opt/fixture/bin/codex; fi \
+    && ln -s /acceptance/fixture-restore-git.sh /opt/fixture/bin/git \
     && ln -s /acceptance/fixture-claude.mjs /opt/fixture/bin/claude \
     && if [ "$COPILOT_REAL" = 1 ]; then npm install -g --no-audit --no-fund @github/copilot; else ln -s /acceptance/fixture-claude.mjs /opt/fixture/bin/copilot; fi \
     && ln -s /acceptance/fixture-claude.mjs /opt/fixture/bin/grok
