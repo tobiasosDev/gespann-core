@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::repair::{keep_fixed, repair};
-use super::setup::{confirm_teardown, finish_reported, setup};
+use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
 use crate::codex::with_agent_for;
 use crate::db::{now, opt_text, text, Db, Project, Run};
@@ -24,7 +24,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_claims, claim_checks, confirm_on_base, proved, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -538,7 +538,7 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let (n, pr_gid) = if dir.ends_with(&format!("/{again}")) { (2, again) } else { (1, first) };
     let reported = cx.ctx.db.step_get(cx.job.id, &format!("a{n}.finish"))?
         .and_then(|raw| serde_json::from_str::<LongResult>(&raw).ok())
-        .is_some_and(|fin| finish_reported(&fin, &pr_gid));
+        .is_some_and(|fin| super::setup::finish_reported(&fin, &pr_gid));
     let mut own = a.judged.clone().unwrap_or_default();
     if !reported {
         for c in own["verdict"]["checks"].as_array_mut().into_iter().flatten() {
@@ -546,7 +546,7 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
         }
     }
     // Only a failure the PR proved is worth comparing: an unproved one is BLOCKED whatever the base shows.
-    let claims: Vec<Value> = base_claims(Some(&own)).into_iter().zip(claim_checks(&own)).filter(|(_, c)| proved(c)).map(|(claim, _)| claim).collect();
+    let claims: Vec<Value> = base_claims(Some(&own)).into_iter().zip(crate::verify::claim_checks(&own)).filter(|(_, c)| crate::verify::proved(c)).map(|(claim, _)| claim).collect();
     let judged = &own;
     if claims.is_empty() {
         let (judged, _) = confirm_on_base(judged, None, &format!("{} at {}", run.base_ref, cut(&run.base, 12)), "no failure the PR proved needed a comparison");

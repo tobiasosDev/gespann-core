@@ -999,7 +999,15 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   return errors;
 }
 
-export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, baseComparison = false, comparisonWorker = true): Promise<Finished> {
+/** How finish was asked to run. Other PRs add their own fields here. */
+export interface FinishOptions {
+  /** This attempt runs the PR's claimed failures on the base branch. */
+  baseComparison?: boolean;
+  /** The worker compares claims on the base branch with verified evidence (`--comparison-worker`). */
+  comparisonWorker?: boolean;
+}
+
+export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, { baseComparison = false, comparisonWorker = true }: FinishOptions = {}): Promise<Finished> {
   mkdirSync(ctx.work, { recursive: true });
   const timing = snapshotTimings(ctx.work);
   useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));

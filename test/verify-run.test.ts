@@ -839,7 +839,7 @@ test("an older worker cannot confirm a claim with an unverified comparison", asy
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict:"PASS", summary:"ok", proof:["home.png"], checks:[
     { expect:"cart", observed:"old error", result:"fail", pre_existing:"same code", proof:["home.png"] },
   ] }));
-  const f = await finish(c, r, 10000, false, false);
+  const f = await finish(c, r, 10000, { comparisonWorker: false });
   assert.equal(f.outcome, "BLOCKED");
   assert.equal(f.judged.verdict?.checks[0]?.pre_existing, undefined);
 });
@@ -857,7 +857,7 @@ test("#210 with an older worker: a failure the PR proved with its own verified s
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", proof: ["cart.png"], checks: [
     { expect: "cart", observed: "old error", result: "fail", pre_existing: "same code", proof: ["cart.png"] },
   ] }));
-  const f = await finish(c, r, 10000, false, false);
+  const f = await finish(c, r, 10000, { comparisonWorker: false });
   assert.equal(f.outcome, "FAIL", f.judged.problems.join("; "));
   const check = f.judged.verdict?.checks[0];
   assert.equal(check?.result, "fail");
