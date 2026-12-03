@@ -88,6 +88,8 @@ function fakeDocker(dir: string): { log: string; seed: string } {
     join(bin, "docker"),
     `#!/bin/sh
 echo "$*" >> ${JSON.stringify(log)}
+# A container that was never started is not ready: real docker fails port and exec before run.
+case "$1" in port|exec) grep -q '^run ' ${JSON.stringify(log)} || exit 1 ;; esac
 case "$1" in
   run) exec sleep 60 ;;
   port) echo "127.0.0.1:5555" ;;
