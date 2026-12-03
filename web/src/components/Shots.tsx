@@ -162,7 +162,7 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
         else if (e.key === "ArrowLeft") go(-1);
         else if (e.key === "f" || e.key === "1") setActual((a) => !a);
       }}
-      className="shot-viewer fixed inset-0 m-0 flex h-dvh max-h-none w-screen max-w-none flex-col bg-stage p-0 text-stage-foreground backdrop:bg-transparent"
+      className="shot-viewer dark fixed inset-0 m-0 flex h-dvh max-h-none w-screen max-w-none flex-col bg-stage p-0 text-stage-foreground backdrop:bg-transparent"
     >
       <div className="flex h-14 shrink-0 items-center gap-1 px-2 sm:px-4">
         <span className="px-2 font-mono text-small text-stage-foreground/60 tabular-nums">

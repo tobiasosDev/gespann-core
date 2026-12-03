@@ -8,7 +8,7 @@ The app wears the look of gespann.app, so the landing page and the product read 
 
 The theme follows the system. The switch at the foot of the sidebar (a single button in the rail) picks light or dark and is remembered in this browser (`localStorage` key `gespann-theme`, `web/src/theme.ts`). `web/public/theme.js` runs in the `<head>` before the first paint and sets the `dark` class, so a reload never flashes the other theme; it is a file, not inline, because the CSP allows no inline script. Changing the theme has no transition, so it also respects reduced motion.
 
-Customer screenshots and videos never sit straight on the tinted paper or night: they sit on a neutral `mat` (white by day, neutral grey by night) inside a `border-border` frame, and full-screen media play on the dark `stage`.
+Customer screenshots and videos never sit straight on the tinted paper or night: they sit on a neutral `mat` (white by day, neutral grey by night) inside a `border-border` frame, and full-screen media play on the dark `stage`. The screenshot viewer carries the `dark` class, so its status icons and text use the night values in both themes.
 
 ## Tokens
 
