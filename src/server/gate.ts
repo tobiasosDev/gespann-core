@@ -165,13 +165,26 @@ export function gateLine(state: GateState, approvedBy?: string | null): string {
   }
 }
 
+export function acceptanceHistory(db: Db, baseUrl: string, run: Run): string {
+  const attempts = db.completedAttempts(run);
+  const first = attempts[0];
+  if (!first) return "";
+  const failures = attempts.filter(({ outcome }) => outcome === "FAIL" || outcome === "BLOCKED" || outcome === "SKIP");
+  const project = db.project(run.project_id);
+  const previous = db.run_(first.id);
+  const restricted = project && previous && trackerTitles(project, previous, previous.verdict ? JSON.parse(previous.verdict) as Judged : null);
+  const detail = (restricted ? "" : first.error ?? "").replaceAll(/\s+/g, " ").slice(0, 240);
+  const failureLinks = failures.slice(-5).map((attempt) => `[${attempt.outcome}](${baseUrl}/runs/${attempt.id})`).join(", ");
+  return `\n\nAcceptance attempts on this head. First [${first.outcome}](${baseUrl}/runs/${first.id})${detail ? ` (${detail})` : ""}. Current [${run.outcome ?? "FAIL"}](${baseUrl}/runs/${run.id}).${failures.length ? ` Earlier non-passing attempts (${failures.length}) ${failureLinks}.` : ""}`;
+}
+
 /** The result comment for a finished run, with the gate as it is now. */
 export function trackerTitles(p: Project, run: Run, judged: Judged | null): TrackerIssueTitle[] | null {
   const oldRunHasTrackerGoals = !!judged?.verdict?.goals?.some((g) => !/^#\d+$/.test(g.issue));
   return restrictedTrackerReport(run.tracker_context, p.tracker_policy, p.private === 1, oldRunHasTrackerGoals);
 }
 
-export function runComment(baseUrl: string, run: Run, judged: Judged | null, files: string[], gate: string, log = "", titles?: TrackerIssueTitle[] | null): string {
+export function runComment(baseUrl: string, run: Run, judged: Judged | null, files: string[], gate: string, log = "", titles?: TrackerIssueTitle[] | null, db?: Db): string {
   const body = renderComment({
     outcome: run.outcome ?? "FAIL",
     judged,
@@ -190,7 +203,8 @@ export function runComment(baseUrl: string, run: Run, judged: Judged | null, fil
     trackerNotice: run.tracker_notice,
   });
   const seconds = run.finished && run.started ? Math.round((Date.parse(run.finished) - Date.parse(run.started)) / 1000) : NaN;
-  return !titles && !run.tracker_notice && seconds >= 0 ? body + "\n\nTest duration: " + seconds + " s." : body;
+  const history = db ? acceptanceHistory(db, baseUrl, run) : "";
+  return (!titles && !run.tracker_notice && seconds >= 0 ? body + "\n\nTest duration: " + seconds + " s." : body) + history;
 }
 
 /** Edits gespann's one comment on the PR, or writes it; remembers its id for the PR. */
@@ -228,7 +242,7 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, {
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
   if (run && !run.obsolete && matchesPull(run, pr)) {
     const judged = run.verdict ? (JSON.parse(run.verdict) as Judged) : null;
-    await upsertComment(d, p, pr.number, runComment(d.baseUrl, run, judged, JSON.parse(run.files) as string[], line, d.db.jobOfRun(run.id)?.log, trackerTitles(d.db.project(p.id) ?? p, run, judged))).catch(() => undefined);
+    await upsertComment(d, p, pr.number, runComment(d.baseUrl, run, judged, JSON.parse(run.files) as string[], line, d.db.jobOfRun(run.id)?.log, trackerTitles(d.db.project(p.id) ?? p, run, judged), d.db)).catch(() => undefined);
   } else if (retargeted && commentId) {
     const next = offTarget(p, pr) ? "Automatic testing does not cover this branch." : "Waiting for a test result for this target branch.";
     await upsertComment(d, p, pr.number, [`The target branch changed to \`${pr.base.ref}\`. The earlier result no longer applies. ${next}`, line].filter(Boolean).join("\n\n")).catch(() => undefined);
