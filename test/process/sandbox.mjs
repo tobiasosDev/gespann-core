@@ -3,7 +3,7 @@ import { listen } from "./child.mjs";
 import { b } from "./github.mjs";
 
 export const sandboxToken = "local-test-sandbox-token-not-a-credential";
-export const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aTxcAAAAASUVORK5CYII=", "base64");
+export const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaHD4DwADBAHAqetaQwAAAABJRU5ErkJggg==", "base64");
 export const expect = "The cart shows its total";
 export const summaries = { PASS: "The total is visible", FAIL: "The total is missing", BLOCKED: "The copy has no cart data" };
 
@@ -15,7 +15,7 @@ function verdict(outcome) {
     expect, observed, result: outcome.toLowerCase(), proof,
     ...(blocked && { fix: "Seed the cart in this run", gap: "data" }),
   };
-  return JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: { verdict: outcome, summary: observed, checks: [check], proof } } });
+  return { verdict: outcome, summary: observed, checks: [check], proof };
 }
 
 // Same script and result protocol as jobs_takeover.rs, over the real remote provider.
@@ -121,8 +121,12 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
       if (process.work) {
         if (!process.released && !kills.includes(pid)) return ok({ state: "running" });
         if (kills.includes(pid) || process.outcome === "crash") return exited("", 1);
-        files.set(`${process.work}/result.json`, Buffer.from(verdict(process.outcome)));
-        if (process.outcome !== "BLOCKED") files.set(`${process.work.slice(0, -"/work".length)}/out/cart.png`, png);
+        const outcome = process.outcome;
+        const result = verdict(outcome);
+        const out = `${process.work.slice(0, -"/work".length)}/out`;
+        files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
+        files.set(`${process.work}/result.json`, Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
+        if (outcome !== "BLOCKED") files.set(`${out}/cart.png`, png);
         return exited();
       }
       if (process.command.includes("verify prepare")) return exited('{"ok":true,"url":"http://127.0.0.1:4000/","run":"fixture"}\n');

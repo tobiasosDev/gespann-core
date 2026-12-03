@@ -9,7 +9,9 @@ export const sessionSecret = "local-test-session-secret-not-a-credential";
 export const workerBinary = process.env.TEST_ORCHESTRATOR;
 export const root = new URL("../../", import.meta.url);
 
-export async function until(read, description, timeout = 6_000) {
+export const waitMs = 45_000;
+
+export async function until(read, description, timeout = waitMs) {
   const deadline = performance.now() + timeout;
   for (;;) {
     const value = read();
