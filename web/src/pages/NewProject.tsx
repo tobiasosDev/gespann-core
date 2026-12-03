@@ -51,7 +51,7 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
                       Open
                     </Button>
                   ) : (
-                    <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => add(g.installation, r.id)}>
+                    <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void add(g.installation, r.id).catch(reportError)}>
                       {busy === r.id ? "Adding…" : "Add"}
                     </Button>
                   )}

@@ -390,9 +390,11 @@ function OpenRouterSettings({ d, reload }: { d: Settings; reload: () => Promise<
           ) : (
             <form
               className="flex flex-wrap items-center gap-2 px-4 py-4"
-              onSubmit={async (e) => {
+              onSubmit={(e) => {
                 e.preventDefault();
-                if (await run(() => api("/settings/openrouter/key", { key: key.trim() }), setKeyError)) setKey("");
+                void run(() => api("/settings/openrouter/key", { key: key.trim() }), setKeyError).then((saved) => {
+                  if (saved) setKey("");
+                }).catch(reportError);
               }}
             >
               <Input type="password" aria-label="OpenRouter API key" autoComplete="off" className="max-w-sm font-mono" placeholder="sk-or-v1-…" value={key} onChange={(e) => setKey(e.target.value)} />
@@ -410,9 +412,11 @@ function OpenRouterSettings({ d, reload }: { d: Settings; reload: () => Promise<
       <Block title="Model" aside="Required. For all projects, unless a project sets its own in Setup">
         <form
           className="flex flex-wrap items-center gap-2"
-          onSubmit={async (e) => {
+          onSubmit={(e) => {
             e.preventDefault();
-            if (await run(() => api("/settings/openrouter/model", { model: model.trim() }), setModelError)) setModelDraft(null);
+            void run(() => api("/settings/openrouter/model", { model: model.trim() }), setModelError).then((saved) => {
+              if (saved) setModelDraft(null);
+            }).catch(reportError);
           }}
         >
           <Input aria-label="OpenRouter model" className="max-w-sm font-mono" placeholder="vendor/model" value={model} onChange={(e) => setModelDraft(e.target.value)} maxLength={160} spellCheck={false} autoComplete="off" />
@@ -489,9 +493,11 @@ function KeyAgentSettings({ a, reload }: { a: KeyAgent; reload: () => Promise<vo
               <p className="text-body text-muted-foreground">{a.signIn ? "Or paste a key or token:" : "Paste the token or key:"}</p>
               <form
                 className="flex flex-wrap items-center gap-2"
-                onSubmit={async (e) => {
+                onSubmit={(e) => {
                   e.preventDefault();
-                  if (await run(() => api(`${base}/key`, { key: key.trim() }), setKeyError)) setKey("");
+                  void run(() => api(`${base}/key`, { key: key.trim() }), setKeyError).then((saved) => {
+                    if (saved) setKey("");
+                  }).catch(reportError);
                 }}
               >
                 <Input type="password" aria-label={`${a.name} key`} autoComplete="off" className="max-w-sm font-mono" value={key} onChange={(e) => setKey(e.target.value)} />
@@ -510,9 +516,11 @@ function KeyAgentSettings({ a, reload }: { a: KeyAgent; reload: () => Promise<vo
       <Block title="Model" aside="Optional. For all projects, unless a project sets its own in Setup">
         <form
           className="flex flex-wrap items-center gap-2"
-          onSubmit={async (e) => {
+          onSubmit={(e) => {
             e.preventDefault();
-            if (await run(() => api(`${base}/model`, { model: model.trim() }), setModelError)) setModelDraft(null);
+            void run(() => api(`${base}/model`, { model: model.trim() }), setModelError).then((saved) => {
+              if (saved) setModelDraft(null);
+            }).catch(reportError);
           }}
         >
           <Input aria-label={`${a.name} model`} list={`${a.id}-models`} className="max-w-sm font-mono" placeholder={`${a.name}'s default`} value={model} onChange={(e) => setModelDraft(e.target.value)} maxLength={100} />

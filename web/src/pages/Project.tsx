@@ -38,7 +38,7 @@ function Step({ n, title, state, summary, action, children }: { n: number; title
 
 const jobsBusy = (d: ProjectDetail) => d.jobs.some((j) => j.status === "queued" || j.status === "running");
 
-export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setup"; onChange?: () => void }) {
+export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setup"; onChange?: () => Promise<void> }) {
   const { data: p, error, reload } = useResource<ProjectDetail>(`/projects/${id}`, jobsBusy);
   const [criteria, setCriteria] = useState("");
   const [model, setModel] = useState("");
@@ -62,7 +62,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
     } finally {
       setBusy(false);
       await reload();
-      onChange?.();
+      await onChange?.();
     }
   };
   const edit = (text: string) => {
@@ -154,7 +154,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           action={
             !editing && (
               <div className="flex gap-2">
-                <Button size="sm" disabled={busy || suggesting || codex !== "done"} onClick={() => post("/suggest")} title={codex !== "done" ? "Connect an agent in Settings first" : undefined}>
+                <Button size="sm" disabled={busy || suggesting || codex !== "done"} onClick={() => void post("/suggest").catch(reportError)} title={codex !== "done" ? "Connect an agent in Settings first" : undefined}>
                   {suggesting ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" /> : <Sparkles className="size-3.5" />} Suggest checks
                 </Button>
                 <Button size="sm" variant="outline" onClick={() => edit(p.criteria)}>
@@ -177,7 +177,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                 >
                   Review and use
                 </Button>
-                <Button size="sm" variant="ghost" disabled={busy} onClick={() => post("/suggestion/dismiss")}>
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => void post("/suggestion/dismiss").catch(reportError)}>
                   Dismiss
                 </Button>
               </div>
@@ -187,10 +187,9 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           {editing ? (
             <form
               className="space-y-3"
-              onSubmit={async (e) => {
+              onSubmit={(e) => {
                 e.preventDefault();
-                await post("/criteria", { criteria, model });
-                setEditing(false);
+                void post("/criteria", { criteria, model }).then(() => setEditing(false)).catch(reportError);
               }}
             >
               <Textarea value={criteria} onChange={(e) => setCriteria(e.target.value)} placeholder={p.default_checks} />
@@ -230,10 +229,10 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                   aria-pressed={p.platform === pl}
                   disabled={busy || (pl !== p.platform && pl === "macos" && !p.macos_available)}
                   title={pl === "macos" && !p.macos_available ? "This instance has no macOS sandboxes" : undefined}
-                  onClick={async () => {
+                  onClick={() => {
                     if (pl === p.platform) return;
                     if (setup !== "todo" && !window.confirm("Switching the platform resets the environment: Prepare runs again in a sandbox of the new platform.")) return;
-                    await post("/platform", { platform: pl });
+                    void post("/platform", { platform: pl }).catch(reportError);
                   }}
                 >
                   {pl === "linux" ? "Web app" : "iOS app"}
@@ -261,13 +260,9 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
             presets={p.viewport_presets}
             selected={chosen}
             disabled={sizes !== null}
-            onChange={async (next) => {
+            onChange={(next) => {
               setSizes(next);
-              try {
-                await post("/viewports", { viewports: next });
-              } finally {
-                setSizes(null);
-              }
+              void post("/viewports", { viewports: next }).finally(() => setSizes(null)).catch(reportError);
             }}
           />
           {chosen.length > 1 && <p className="mt-2 text-body text-muted-foreground">The tester sees every size at once; each size beyond the first adds about a quarter of the run time.</p>}
@@ -282,13 +277,9 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               own={ownBranches}
               recipe={p.recipe_branches}
               disabled={targets !== undefined}
-              onChange={async (next) => {
+              onChange={(next) => {
                 setTargets(next);
-                try {
-                  await post("/branches", { branches: next });
-                } finally {
-                  setTargets(undefined);
-                }
+                void post("/branches", { branches: next }).finally(() => setTargets(undefined)).catch(reportError);
               }}
             />
           </Step>
@@ -309,7 +300,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           }
           action={
             setup !== "running" && (
-              <Button size="sm" variant={setup === "done" ? "outline" : "default"} disabled={busy || codex !== "done"} onClick={() => post("/setup")}>
+              <Button size="sm" variant={setup === "done" ? "outline" : "default"} disabled={busy || codex !== "done"} onClick={() => void post("/setup").catch(reportError)}>
                 {setup === "todo" ? "Prepare" : "Prepare again"}
               </Button>
             )
@@ -354,7 +345,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               state={start}
               summary={p.active ? "On: every matching PR gets the check gespann/verify and a comment." : "Off."}
               action={
-                <Button size="sm" variant={p.active ? "outline" : "default"} disabled={busy || setup !== "done"} onClick={() => post("/active", { active: !p.active })}>
+                <Button size="sm" variant={p.active ? "outline" : "default"} disabled={busy || setup !== "done"} onClick={() => void post("/active", { active: !p.active }).catch(reportError)}>
                   {p.active ? "Pause" : "Start"}
                 </Button>
               }
@@ -366,7 +357,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               state={p.gate ? "done" : "todo"}
               summary={p.gate ? "On: a FAIL fails the check gespann/verify, and PRs with the label gespann stay drafts until they pass." : "Off: results are reported, the check never fails, merging stays free."}
               action={
-                <Button size="sm" variant={p.gate ? "outline" : "default"} disabled={busy} onClick={() => post("/gate", { gate: !p.gate })}>
+                <Button size="sm" variant={p.gate ? "outline" : "default"} disabled={busy} onClick={() => void post("/gate", { gate: !p.gate }).catch(reportError)}>
                   {p.gate ? "Turn off" : "Turn on"}
                 </Button>
               }
@@ -382,7 +373,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               state={p.target_images ? "done" : "todo"}
               summary={p.target_images ? "On: a mockup or design in the PR or its issues is compared with the copy, and a PR that looks different fails." : "Off: images in the PR and its issues are not read."}
               action={
-                <Button size="sm" variant={p.target_images ? "outline" : "default"} disabled={busy} onClick={() => post("/target-images", { on: !p.target_images })}>
+                <Button size="sm" variant={p.target_images ? "outline" : "default"} disabled={busy} onClick={() => void post("/target-images", { on: !p.target_images }).catch(reportError)}>
                   {p.target_images ? "Turn off" : "Turn on"}
                 </Button>
               }
@@ -435,7 +426,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               <Card className="mb-6 border-warn/40">
                 <div className="flex flex-wrap items-center gap-3 px-4 py-3">
                   <span className="min-w-0 flex-1 text-body">New pull requests are not tested automatically while testing is paused.</span>
-                  <Button size="sm" disabled={busy} onClick={() => post("/active", { active: true })}>
+                  <Button size="sm" disabled={busy} onClick={() => void post("/active", { active: true }).catch(reportError)}>
                     Start testing
                   </Button>
                 </div>
@@ -467,12 +458,13 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                       !local && (
                         <form
                           className="flex items-center gap-2"
-                          onSubmit={async (e) => {
+                          onSubmit={(e) => {
                             e.preventDefault();
                             setRefused(null);
-                            const r = await attempt(post("/runs", { pr: Number(pr) }));
-                            if (r.error !== undefined) setRefused({ pr, why: r.error });
-                            else if (r.value.runId) navigate(`/runs/${r.value.runId}`);
+                            void attempt(post("/runs", { pr: Number(pr) })).then((r) => {
+                              if (r.error !== undefined) setRefused({ pr, why: r.error });
+                              else if (r.value.runId) navigate(`/runs/${r.value.runId}`);
+                            }).catch(reportError);
                           }}
                         >
                           <Input value={pr} onChange={(e) => setPr(e.target.value.replace(/\D/g, ""))} placeholder="PR #" inputMode="numeric" aria-label="Pull request number" className="h-11 w-20 font-mono sm:h-9" disabled={setup !== "done"} />
