@@ -185,7 +185,7 @@ async function publishOnce(d: ReportDeps, p: Project, run: Run, tries: number, l
   if (!run.check_run_id) {
     const check = retry || !d.db.canCreateRunCheck(run) ? await gh.findCheck(p.installation_id, p.repo, run.head, detailsUrl, externalId) : null;
     if (!owns()) return;
-    const checkId = check ?? (d.db.canCreateRunCheck(run) ? await gh.createCheck(p.installation_id, p.repo, run.head, detailsUrl, externalId) : null);
+    const checkId = check ?? (d.db.canCreateRunCheck(run) ? await gh.createCheck(p.installation_id, p.repo, run.head, detailsUrl, false, externalId) : null);
     if (!checkId || !owns()) return;
     d.db.setPublicationCheck(run.id, tries, null, checkId);
   }
@@ -379,7 +379,9 @@ export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: 
   if (p.source) return;
   // In the PR's lock, so an approval that lands at the same time is not undone.
   await withPrLock(p, run.pr, async () => {
-    if (run.check_run_id && d.db.run_(run.id)?.status !== "cancelled" && !approvedHead(d.db, p, run.pr, run.head)) await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, fields);
+    const latest = d.db.run_(run.id);
+    if (!latest?.check_run_id || (latest.status !== "queued" && latest.status !== "running")) return;
+    if (!approvedHead(d.db, p, latest.pr, latest.head)) await d.github().updateCheck(p.installation_id, p.repo, latest.check_run_id, fields);
   }).catch(() => undefined);
 }
 
