@@ -135,7 +135,7 @@ export interface Judged {
   outcome: VerdictKind;
   problems: string[];
   complete?: false;
-  partialChecks?: Pick<Check, "id" | "expect" | "result" | "flag" | "state">[];
+  partialChecks?: (Pick<Check, "expect" | "result"> & Partial<Pick<Check, "observed" | "flag" | "state">> & { id?: string | number })[];
   /** Progress diagnostics that do not change the outcome. */
   notes?: string[];
   /** The recipe's outside services as this run used them; absent when the recipe lists none. */

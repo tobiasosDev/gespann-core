@@ -800,10 +800,41 @@ fn plan_snapshot(raw: &str) -> Option<Value> {
     }
     for check in checks.iter_mut() {
         if let Some(row) = check.as_object_mut() {
-            row.retain(|key, _| ["id", "expect", "flag", "state", "result", "focus"].contains(&key.as_str()));
+            let finished = completed_check(row.get("result"));
+            row.retain(|key, value| ["id", "expect", "flag", "state", "result", "focus"].contains(&key.as_str()) || (finished && key == "observed" && value.is_string()));
+            if let Some(observed) = row.get_mut("observed").filter(|v| v.as_str().is_some_and(|s| s.len() > 500)) {
+                *observed = cut(observed.as_str().unwrap_or(""), 500).into();
+            }
         }
     }
     Some(json!({ "checks": checks }))
+}
+
+fn completed_check(result: Option<&Value>) -> bool {
+    matches!(result.and_then(Value::as_str), Some("pass" | "fail" | "blocked" | "not_applicable"))
+}
+
+/// Keep the last completed observation per ID, even if a later plan omits the check.
+/// Starting a retry invalidates that ID's previous observation.
+fn partial_checks(plans: &[Value]) -> Vec<&Value> {
+    let mut by_id = BTreeMap::new();
+    let mut anonymous = vec![];
+    for plan in plans {
+        anonymous.clear();
+        for check in plan["checks"].as_array().into_iter().flatten() {
+            let id = match &check["id"] {
+                Value::String(id) if !id.trim().is_empty() => Some(id.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+            if completed_check(check.get("result")) {
+                if let Some(id) = id { by_id.insert(id, check); } else { anonymous.push(check); }
+            } else if let Some(id) = id.filter(|_| check["result"] == "running") {
+                by_id.remove(&id);
+            }
+        }
+    }
+    by_id.into_values().chain(anonymous).collect()
 }
 
 /// Keep observed plans in the job journal so a takeover or a missing final file cannot erase them.
@@ -891,18 +922,21 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         return Ok(Attempt::failed(clean));
     }
     let parsed = result.as_deref().and_then(|r| serde_json::from_str::<Value>(r).ok());
-    if saved_plan.is_err() {
+    if error.is_none() && saved_plan.is_err() {
         error = Some("Could not preserve the tester's plan for verdict validation. Rerun verification.".into());
     }
-    if error.is_none() && !parsed.as_ref().is_some_and(|r| {
-        matches!(r["outcome"].as_str(), Some("PASS" | "FAIL" | "SKIP" | "BLOCKED"))
-            && (has_verdict(r.get("judged")) || r["outcome"] == "BLOCKED")
-    }) {
-        let reason = if fin.timed_out {
-            "Verification timed out while finishing"
-        } else { parsed.as_ref().and_then(|r| r["judged"]["problems"][0].as_str())
-            .unwrap_or("Verification finished without a usable result") };
-        error = Some(format!("{}. Check the run log and rerun verification.", cut(&cx.public(reason), 400)));
+    if error.is_none() {
+        if fin.timed_out {
+            error = Some("Verification timed out while finishing. Check the run log and rerun verification.".into());
+        } else if !matches!(fin.exit_code, Some(0 | 1)) {
+            error = Some(format!("Verification stopped while finishing (exit {}). Check the run log and rerun verification.", js_code(fin.exit_code)));
+        } else if !parsed.as_ref().is_some_and(|r| {
+            matches!(r["outcome"].as_str(), Some("PASS" | "FAIL" | "SKIP" | "BLOCKED"))
+                && (has_verdict(r.get("judged")) || (r["outcome"] == "BLOCKED" && r["judged"]["outcome"] == "BLOCKED"))
+        }) {
+            let reason = parsed.as_ref().and_then(|r| r["judged"]["problems"][0].as_str()).unwrap_or("Verification finished without a usable result");
+            error = Some(format!("{}. Check the run log and rerun verification.", cut(&cx.public(reason), 400)));
+        }
     }
     let timing = parsed.as_ref().and_then(|r| r.get("timing"));
     if let Some(raw) = timing.and_then(|t| t["events"].as_str()) {
@@ -919,8 +953,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         let plans = cx.ctx.db.step_get(cx.jr.job_id, &k("tester.plans"))?
             .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok()).unwrap_or_default();
         Some(json!({"outcome":"BLOCKED", "verdict":null, "problems":[reason], "complete":false,
-            "partialChecks": plans.last().and_then(|p| p["checks"].as_array()).into_iter().flatten()
-                .filter(|c| matches!(c["result"].as_str(), Some("pass" | "fail" | "blocked" | "not_applicable"))).collect::<Vec<_>>() }))
+            "partialChecks": partial_checks(&plans) }))
     } else { judged };
     crate::timing::verdict_checks(n, judged.as_ref());
     let mut videos = None;

@@ -1302,6 +1302,12 @@ async fn a_failed_base_checkout_and_a_superseded_comparison_have_distinct_outcom
 async fn a_crashed_tester_cannot_leave_a_passing_verdict() {
     let w = world("run", None).await;
     w.sb.state(|s| { s.tester_done = true; s.tester_exit = Some(17); });
+    let done = serde_json::json!({"id":"login","expect":"sign in","result":"pass","observed":"home page opened"});
+    let snapshots = serde_json::json!([
+        {"checks":[done, {"id":"save","result":"fail"}]},
+        {"checks":[{"id":"save","result":"running"}]}
+    ]);
+    w.ctx.db.step_put(1, "a1.tester.plans", &snapshots.to_string()).unwrap();
     process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
     let (outcome, judged) = result_of(&w);
     assert_eq!(outcome.as_deref(), Some("BLOCKED"));
@@ -1309,4 +1315,30 @@ async fn a_crashed_tester_cannot_leave_a_passing_verdict() {
     let reason = judged["problems"][0].as_str().unwrap();
     assert!(reason.contains("17") && reason.contains("usage limit") && !reason.contains("private detail"));
     assert_eq!(judged["complete"], false);
+    assert_eq!(judged["partialChecks"], serde_json::json!([done]));
+}
+
+#[tokio::test]
+async fn takeover_keeps_a_timed_out_tester_blocked_even_with_a_zero_exit() {
+    let w = world("run", None).await;
+    w.ctx.db.step_put(1, "a1.tester", r#"{"timed_out":true,"exit_code":0,"tail":""}"#).unwrap();
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (outcome, result) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("BLOCKED"));
+    assert!(result["problems"][0].as_str().unwrap().contains("ran out of time"));
+    assert_eq!(w.sb.started("verify finish"), 1);
+}
+
+#[tokio::test]
+async fn an_interrupted_finish_cannot_publish_an_existing_pass() {
+    for (timeout, exit, reason) in [(true, 0, "timed out"), (false, 17, "exit 17")] {
+        let w = world("run", None).await;
+        w.sb.state(|s| s.tester_done = true);
+        let finish = serde_json::json!({"timed_out":timeout,"exit_code":exit,"tail":""});
+        w.ctx.db.step_put(1, "a1.finish", &finish.to_string()).unwrap();
+        process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+        let (outcome, result) = result_of(&w);
+        assert_eq!(outcome.as_deref(), Some("BLOCKED"));
+        assert!(result["problems"][0].as_str().unwrap().contains(reason));
+    }
 }
