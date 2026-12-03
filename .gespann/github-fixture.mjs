@@ -139,6 +139,14 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   const [demoPull, ...otherPulls] = pulls;
   const quotePulls = new Map(quoteScenarios.filter(({ number }) => commits.quoteHeads[number]).map((scenario) => [scenario.number, scenario]));
   const scenarioPulls = new Map([mixedRepairPr, setupRepairPr, performancePr].filter(({ number }) => commits.scenarioHeads[number]).map((scenario) => [scenario.number, scenario]));
+  for (const { id, pr } of pulls) {
+    ci.remember(id, commits.base);
+    ci.remember(id, pr.base.sha);
+    ci.remember(id, pr.head.sha, true);
+  }
+  for (const head of [commits.operatorHead, commits.dataHead, commits.release, ...Object.values(commits.quoteHeads), ...Object.values(commits.scenarioHeads)]) {
+    ci.remember(demoPull.id, head);
+  }
   const callback = `${origin}/auth/github/callback`;
 
   function save() {
@@ -274,10 +282,13 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       try { return json({ files: compareDemo(compare[1], compare[2]) }); }
       catch { return json({ message: "Not Found" }, 404); }
     }
-    const ciPath = path.slice(apiRepo.length).match(/^\/commits\/([a-f0-9]{40})\/(status|statuses|check-runs)$/);
+    const ciPath = path.slice(apiRepo.length).match(/^\/commits\/([^/]+)\/(status|statuses|check-runs)$/);
     if (method === "GET" && ciPath) {
       const upstream = (pull === demoPull || routing || pull.id === redisDemo.id) && (supportsUpstreamCi || ownerCapScenario);
-      return ci.read(url, pull.id, ciPath[1], ciPath[2], checks, appSlug, upstream);
+      ci.remember(pull.id, pr.base.sha);
+      const ref = ciPath[1];
+      const head = ref === pr.head.ref ? pr.head.sha : ref === pr.base.ref ? pr.base.sha : ref;
+      return ci.read(url, pull.id, head, ciPath[2], checks, appSlug, upstream);
     }
     if (method === "POST" && path === `${apiRepo}/check-runs`) {
       const id = checks.size + 1;
@@ -501,6 +512,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
           if (form.get("branch-event") === "edited" && previous === next) return new Response("Choose a different target branch for an edited event.", { status: 400 });
           pr.base.ref = next;
           pr.base.sha = next === "main" ? demoMain() : commits.release;
+          ci.remember(pull.id, pr.base.sha);
           delivery = webhook("pull_request", pull, { action: form.get("branch-event"), number: pr.number, pull_request: pr, ...(form.get("branch-event") === "edited" ? { changes: { base: { ref: { from: previous } } } } : {}) });
         } else if (supportsFork && pull === demoPull && ["branch", "trusted", "untrusted"].includes(form.get("fork"))) {
           const mode = form.get("fork");
@@ -511,6 +523,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         } else if (supportsFork && existsSync("/app/dist/server/scan.js") && pull === demoPull && ["clean", "suspicious", "malicious"].includes(form.get("scan"))) {
           const before = pr.head.sha;
           pr.head.sha = pushScanHead(before, form.get("scan"));
+          ci.remember(pull.id, pr.head.sha, true);
           delivery = webhook("pull_request", pull, { action: "synchronize", number: pr.number, before, after: pr.head.sha, pull_request: pr });
         } else if (hasJiraControl && ["name", "unname"].includes(form.get("jira"))) {
           jiraNamed = form.get("jira") === "name";
@@ -566,16 +579,20 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         } else if (hasSizeControl && ["without", "with"].includes(form.get("fixture-flag"))) {
           const before = pr.head.sha;
           pr.head.sha = pushDemoHead(before, false, form.get("fixture-flag"));
+          ci.remember(pull.id, pr.head.sha, true);
           delivery = webhook("pull_request", pull, { action: "synchronize", number: pr.number, before, after: pr.head.sha, pull_request: pr });
         } else if (hasAccessControl && form.get("push") === "provider") {
           const before = pr.head.sha;
           pr.head.sha = pushDemoHead(before, true);
+          ci.remember(pull.id, pr.head.sha, true);
           providerChanged = true;
           delivery = webhook("pull_request", pull, { action: "synchronize", number: pr.number, before, after: pr.head.sha, pull_request: pr });
         } else if (hasApprovalControl && form.get("push") === "head") {
           const before = pr.head.sha;
           pr.head.sha = pushDemoHead(before);
+          ci.remember(pull.id, pr.head.sha, true);
           if (hasBaseControl && pr.base.ref === "main") pr.base.sha = demoMain();
+          ci.remember(pull.id, pr.base.sha);
           delivery = webhook("pull_request", pull, { action: "synchronize", number: pr.number, before, after: pr.head.sha, pull_request: pr });
         } else if (selectedTest) {
           writeFileSync(failingDemoTestFile, selectedTest.mode);

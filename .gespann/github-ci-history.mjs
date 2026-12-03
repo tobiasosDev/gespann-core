@@ -19,17 +19,31 @@ function page(url, items, wrap = (rows) => rows) {
 }
 
 export function createCiFixture(saved, demoId) {
+  const known = new Set(saved.ciKnownCommits ?? []);
+  const seededGreen = new Set(saved.ciGreenHeads ?? []);
   const history = new Map(saved.ciHistory ?? []);
   let limitedUntil = saved.ciLimitedUntil ?? 0;
   const key = (repoId, head) => `${repoId}:${head}`;
   for (const [head, state] of saved.upstreamOverrides ?? []) {
     if (!history.has(key(demoId, head))) history.set(key(demoId, head), [state]);
   }
-  const attempts = (repoId, head) => history.get(key(repoId, head)) ?? ["success"];
+  for (const commit of history.keys()) known.add(commit);
+  const attempts = (repoId, head) => {
+    const commit = key(repoId, head);
+    return history.get(commit) ?? (seededGreen.has(commit) ? ["success"] : []);
+  };
 
   return {
-    snapshot: () => ({ ciHistory: [...history], ciLimitedUntil: limitedUntil }),
-    state: (repoId, head) => attempts(repoId, head)[0],
+    remember(repoId, head, green = false) {
+      if (!head) return;
+      const commit = key(repoId, head);
+      known.add(commit);
+      if (green) seededGreen.add(commit);
+    },
+    snapshot: () => ({
+      ciHistory: [...history], ciLimitedUntil: limitedUntil, ciKnownCommits: [...known], ciGreenHeads: [...seededGreen],
+    }),
+    state: (repoId, head) => attempts(repoId, head)[0] ?? "pending",
     update(repoId, head, action) {
       if (action === "limit") limitedUntil = Date.now() + rateLimitSeconds * 1000;
       else if (action === "reset") {
@@ -41,6 +55,13 @@ export function createCiFixture(saved, demoId) {
       }
     },
     read(url, repoId, head, endpoint, publishedChecks, appSlug, upstream) {
+      const hasCommit = known.has(key(repoId, head));
+      if (!hasCommit && endpoint === "check-runs") {
+        return Response.json({ message: `No commit found for SHA: ${head}`, status: "422" }, { status: 422 });
+      }
+      if (!hasCommit && !/^[0-9a-f]{40}$/i.test(head)) {
+        return Response.json({ message: endpoint === "status" ? "Ref not found" : "Not Found" }, { status: 404 });
+      }
       if (upstream && Date.now() < limitedUntil && !url.searchParams.has("check_name")) {
         return Response.json({ message: "Fixture installation rate limit" }, {
           status: 429, headers: { "retry-after": String(Math.ceil((limitedUntil - Date.now()) / 1000)) },
@@ -52,7 +73,7 @@ export function createCiFixture(saved, demoId) {
         target_url: `https://fixture-ci.example.test/${head}/${states.length - index}`,
       }));
       if (endpoint === "status") return page(url, statuses.slice(0, 1), (rows) => ({
-        state: statuses[0]?.state ?? "pending", statuses: rows, total_count: statuses.length ? 1 : 0,
+        state: statuses[0]?.state ?? "pending", sha: head, statuses: rows, total_count: statuses.length ? 1 : 0,
       }));
       if (endpoint === "statuses") return page(url, statuses);
 

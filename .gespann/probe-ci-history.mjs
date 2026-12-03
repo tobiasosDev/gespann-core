@@ -25,6 +25,20 @@ try {
     assert.equal(result.status, 303);
   };
   const checks = () => github.otherChecks(501, repo, head, db, "main", 0);
+  const read = (ref, endpoint) => fixture.api(`https://api.github.com/repos/${repo}/commits/${ref}/${endpoint}`, {
+    headers: { Authorization: "Bearer fixture-installation-token" },
+  });
+  const wrongHead = "0".repeat(40);
+  assert.equal((await read(wrongHead, "check-runs")).status, 422);
+  assert.deepEqual(await (await read(wrongHead, "status")).json(), { state: "pending", sha: wrongHead, statuses: [], total_count: 0 });
+  assert.deepEqual(await (await read(wrongHead, "statuses")).json(), []);
+  assert.equal((await read("missing-ref", "status")).status, 404);
+  assert.equal((await read("missing-ref", "statuses")).status, 404);
+  assert.equal((await read("missing-ref", "check-runs")).status, 422);
+  assert.deepEqual(await (await read("main", "status")).json(), { state: "pending", sha: commits.base, statuses: [], total_count: 0 });
+  assert.deepEqual(await (await read(commits.base, "statuses")).json(), []);
+  assert.deepEqual(await (await read(commits.base, "check-runs")).json(), { total_count: 0, check_runs: [] });
+  assert.ok((await checks()).passed.length);
   await change("failure");
   assert.ok((await checks()).failed.length);
   await change("success");
