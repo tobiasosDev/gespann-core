@@ -51,8 +51,8 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
                       Open
                     </Button>
                   ) : (
-                    <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void add(g.installation, r.id).catch(reportError)}>
-                      {busy === r.id ? "Adding…" : "Add"}
+                    <Button variant="outline" size="sm" disabled={busy !== null || !r.canAdd} onClick={() => void add(g.installation, r.id).catch(reportError)}>
+                      {!r.canAdd ? "Admin access required" : busy === r.id ? "Adding…" : "Add"}
                     </Button>
                   )}
                 </div>

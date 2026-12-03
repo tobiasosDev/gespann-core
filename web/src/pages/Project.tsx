@@ -1,3 +1,4 @@
+import { canRun } from "../api.ts";
 import { Check, Circle, ExternalLink, Loader2, Play, Sparkles, Wrench, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { ago, api, attempt, type ProjectDetail } from "../api.ts";
@@ -105,8 +106,9 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
         </span>
       </div>
 
+      {p.role !== "manage" && <p className="mb-4 text-body text-muted-foreground">{canRun(p.role) ? "You can run tests. The project creator or a GitHub admin can change setup." : "You have read access. Ask a repository writer to run tests or an admin to change setup."}</p>}
       {tab === "setup" ? (
-        <>
+        <fieldset disabled={p.role !== "manage"} className="min-w-0">
       <Card className="mb-6">
         <CardHeader title="Setup" description={local ? "Once per repository. The first verify call of your coding agent prepares it if you have not." : "Once per repository. After that every pull request is tested automatically."} />
 
@@ -386,9 +388,9 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
         )}
       </Card>
 
-      {p.platform === "linux" && <KitsCard projectId={p.id} kits={p.kits} own={p.own} onChange={reload} />}
+      {p.platform === "linux" && <KitsCard projectId={p.id} kits={p.kits} own={p.role === "manage"} onChange={reload} />}
 
-      <AccessCard projectId={p.id} entries={p.access} own={p.own} focus={new URLSearchParams(location.search).get("access")} onChange={reload} />
+      <AccessCard projectId={p.id} entries={p.access} own={p.role === "manage"} focus={new URLSearchParams(location.search).get("access")} onChange={reload} />
 
       {p.jobs.some((j) => j.kind !== "run") && (
         <details className="mt-6">
@@ -408,7 +410,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           </Card>
         </details>
       )}
-        </>
+        </fieldset>
       ) : (
         <>
           {local ? null : setup !== "done" ? (
@@ -426,7 +428,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               <Card className="mb-6 border-warn/40">
                 <div className="flex flex-wrap items-center gap-3 px-4 py-3">
                   <span className="min-w-0 flex-1 text-body">New pull requests are not tested automatically while testing is paused.</span>
-                  <Button size="sm" disabled={busy} onClick={() => void post("/active", { active: true }).catch(reportError)}>
+                  <Button size="sm" disabled={busy || p.role !== "manage"} onClick={() => void post("/active", { active: true }).catch(reportError)}>
                     Start testing
                   </Button>
                 </div>
@@ -455,7 +457,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                     // Phones show the title alone, so it centres on the taller form beside it.
                     className="items-center sm:items-start"
                     action={
-                      !local && (
+                      !local && canRun(p.role) && (
                         <form
                           className="flex items-center gap-2"
                           onSubmit={(e) => {

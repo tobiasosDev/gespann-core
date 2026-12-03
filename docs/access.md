@@ -5,6 +5,18 @@ Some checks need something the copy does not have: a payment provider, a mail se
 - **Fake (default).** The copy stands in for the service with a local fake that answers the way the real one does. Every PR is tested against it, with no account, no cost and no secret in the sandbox. What gets tested is the app's own code around the service: its pages, its state, its errors.
 - **Key.** The project stores a key for the service. PRs that change the code that talks to the service then run against the real one; every other PR keeps the fake.
 
+## Project roles
+
+The web app and personal MCP tokens use the same project roles. Sign in again to refresh the permissions GitHub reports for your account. Only a repository admin can add a new GitHub project.
+
+| Role | Who gets it | What they can do |
+| --- | --- | --- |
+| Read | Anyone with repository access through the GitHub App | View the project, its settings, runs, proof and release notes. |
+| Run | Anyone with GitHub push access | Also start and rerun tests, draft, edit and publish release notes. |
+| Manage | GitHub repository admins and the person who added the project, while they retain repository access | Also change setup, automatic testing, merge gates and project keys, and delete release notes. |
+
+Account settings, including tester and tracker connections and sandbox limits, belong to the signed-in person. The local lite user manages their local projects. Existing grants with no permission level give read access until the next sign-in, with the same creator rule.
+
 ## How a fake comes about
 
 When the tester is blocked because the copy lacks an outside service, it says so in the check's `fix`. gespann's repair then builds a fake for it, lists it in the recipe's `access` list and tests the PR again ([recipe.md](recipe.md)). The setup does the same for every provider it fakes from the start. A repair gives up (`cannot:`) only when not even a fake can stand in, such as physical hardware the app reads (a camera, a sensor).
@@ -73,7 +85,7 @@ The run page, the PR comment and `get_run` show for each proxied service how man
 
 ## Storing a key
 
-On the project's **Setup** page, **Outside services** lists every service of the recipe. The owner pastes a key with **Store key** (at least 8 characters). gespann keeps it encrypted with `SESSION_SECRET`, the way it keeps agent keys, and never shows it again (only its last four characters, for keys of 16 characters or more). **Remove key** forgets it. The run page's link "Store a key" leads to the service's row.
+On the project's **Setup** page, **Outside services** lists every service of the recipe. A project manager pastes a key with **Store key** (at least 8 characters). gespann keeps it encrypted with `SESSION_SECRET`, the way it keeps agent keys, and never shows it again (only its last four characters, for keys of 16 characters or more). **Remove key** forgets it. The run page's link "Store a key" leads to the service's row.
 
 Use a test account with a small budget. While a run that gets the key starts, the PR's own code runs as the sandbox's user and can read the key, just as it can read the agent's key. That is why a PR from a fork never gets a key (below).
 

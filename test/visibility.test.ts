@@ -59,7 +59,7 @@ test("a project takes its visibility from the repository list and keeps it fresh
   db.setSetting("github_app", JSON.stringify({ appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" }));
   const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
   db.createSession("s".repeat(64), u.id);
-  db.setRepos(u.id, [repo(11, "tobi/lib", false)]);
+  db.setRepos(u.id, [{ ...repo(11, "tobi/lib", false), role: "manage" }]);
   const server = createApp({ config, db, github: () => { throw new Error("no github"); }, githubReady: () => true });
   const res = await server.request("/api/projects", { method: "POST", body: JSON.stringify({ installation: 9, repo: 11 }), headers: { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1", "content-type": "application/json" } });
   assert.equal(res.status, 200);
@@ -91,6 +91,7 @@ test("projects from before the column start private, also when an old repository
   const raw = new DatabaseSync(file);
   raw.exec("alter table projects drop column private");
   raw.exec("insert into users (id, github_id, login, created) values (1, 1, 'tobi', '2026-01-01')");
+  raw.exec("alter table user_repos drop column role");
   raw.exec("insert into user_repos values (1, 11, 9, 'tobi', 'tobi/lib', 0, 'main'), (1, 12, 9, 'tobi', 'tobi/app', 1, 'main')");
   for (const [id, name] of [
     [11, "tobi/lib"],
