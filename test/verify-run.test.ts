@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -479,21 +479,58 @@ test("a step that ignores SIGTERM ends by SIGKILL soon after its timeout", async
   assert.match(r.stdout, /stubborn/);
 });
 
-test("a daemon a step leaves behind neither holds the step nor dies of its closed pipe", async () => {
+test("a daemon a step leaves behind neither holds the step nor dies of its closed pipe", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "gespann-daemon-"));
+  const pidFile = join(dir, "daemon.pid");
+  const writes = join(dir, "daemon.writes");
+  t.after(() => {
+    try {
+      const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
+      if (Number.isSafeInteger(pid) && pid > 1) process.kill(pid, "SIGKILL");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Record progress only after writing to both pipes. Exit even if the test cannot
+  // clean up, and use synchronous writes so a broken pipe stops the daemon.
+  const daemon = `
+    const { appendFileSync, writeSync } = require("node:fs");
+    const write = () => {
+      writeSync(1, "stdout from daemon\\n".repeat(64));
+      writeSync(2, "stderr from daemon\\n".repeat(64));
+      appendFileSync("daemon.writes", ".");
+    };
+    setTimeout(() => process.exit(0), 15_000);
+    write();
+    setInterval(write, 10);
+  `;
   const t0 = Date.now();
-  const r = await runCaptured("bash", ["-c", "(while true; do echo spam; sleep 0.01; done) & echo $!; echo started"], { cwd: dir, env: process.env, timeout: 30_000, max: 1000 });
-  const pid = Number(r.stdout.split("\n")[0]);
-  try {
-    assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
-    assert.equal(r.status, 0);
-    assert.match(r.stdout, /started/);
-    await new Promise((d) => setTimeout(d, 500));
-    assert.doesNotThrow(() => process.kill(pid, 0), "the daemon still writes, into /dev/null");
-    assert.deepEqual(readdirSync(dir), [], "nothing it writes is kept");
-  } finally {
-    process.kill(pid, "SIGKILL");
+  const r = await runCaptured("bash", ["-c", `
+    "$1" -e "$2" "$PWD" &
+    pid=$!
+    echo "$pid" > daemon.pid
+    while [[ ! -s daemon.writes ]] && kill -0 "$pid" 2>/dev/null; do sleep 0.01; done
+    test -s daemon.writes
+  `, "daemon-step", process.execPath, daemon], { cwd: dir, env: process.env, timeout: 10_000, max: 1000 });
+  assert.equal(r.status, 0);
+  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+  assert.equal(r.stdout.length, 1000);
+  assert.match(r.stdout, /stdout from daemon/);
+  assert.equal(r.stderr.length, 1000);
+  assert.match(r.stderr, /stderr from daemon/);
+
+  // Give a failed sink time to close its copy of the pipes before sampling.
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const before = statSync(writes).size;
+  const deadline = Date.now() + 2000;
+  while (statSync(writes).size === before && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
+  assert.ok(statSync(writes).size > before, "the daemon still writes after capture returns");
+  assert.deepEqual(readdirSync(dir).sort(), ["daemon.pid", "daemon.writes"], "no capture file");
 });
 
 test("prepare returns as soon as env.up has started a daemon that keeps running", async () => {
