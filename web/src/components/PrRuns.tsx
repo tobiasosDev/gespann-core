@@ -1,10 +1,10 @@
-import { ChevronRight, Clapperboard, ExternalLink } from "lucide-react";
-import type { ReactNode } from "react";
-import { ago, changeLabel, duration, type RunRow } from "../api.ts";
-import { navigate } from "../live.ts";
+import { ChevronRight, Clapperboard, ExternalLink, Search } from "lucide-react";
+import { type ReactNode, useState } from "react";
+import { ago, api, attempt, changeLabel, duration, type RunRow, type RunsPage } from "../api.ts";
+import { debounce, navigate, useResource } from "../live.ts";
 import { Link, RunStatus } from "../nav.tsx";
-import { type ClosedPr, counts, groupByPr, type PrGroup, type PrState, result, type RunResult, usualSeconds } from "../runs.ts";
-import { Button, Card, cn, Empty, LinkButton, Mono } from "./ui.tsx";
+import { type ClosedPr, counts, groupByPr, keepWithOlder, mergeRuns, type PrGroup, type PrState, result, type RunResult, total, usualSeconds } from "../runs.ts";
+import { Button, Card, cn, EmptyState, ErrorState, Input, LinkButton, Loading, Mono, Notice, Select, Toolbar } from "./ui.tsx";
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
@@ -69,14 +69,19 @@ const SECTION: Record<PrState, (n: number) => ReactNode> = {
 };
 const TITLE: Record<PrState, string> = { running: "Running", attention: "Needs a look", error: "Could not test", conflict: "Merge conflict", passing: "Passing", cancelled: "Cancelled", closed: "Merged or closed" };
 
-function Section({ state, groups }: { state: PrState; groups: PrGroup<RunRow>[] }) {
+/**
+ * `heading`: under a result filter every open PR lands in one section, named after the filter: "Needs a look"
+ * would claim a PR still fails when only an older run of it did.
+ */
+function Section({ state, groups, heading }: { state: PrState; groups: PrGroup<RunRow>[]; heading?: string }) {
   if (groups.length === 0) return null;
+  const named = heading !== undefined && state !== "closed";
   return (
     // Running PRs sit in the side panel on wide screens and in a strip above the table below that.
     <tbody className={state === "running" ? "hidden panel:table-row-group" : undefined}>
       <tr className="border-b border-border">
         <th colSpan={7} scope="colgroup" className="px-4 pt-4 pb-2 text-left font-semibold">
-          {TITLE[state]} <span className="ml-1.5 font-normal text-muted-foreground">{SECTION[state](groups.length)}</span>
+          {named ? heading : TITLE[state]} <span className="ml-1.5 font-normal text-muted-foreground">{named ? plural(groups.length, "pull request") : SECTION[state](groups.length)}</span>
         </th>
       </tr>
       {groups.map((g) => (
@@ -122,21 +127,136 @@ function Section({ state, groups }: { state: PrState; groups: PrGroup<RunRow>[] 
   );
 }
 
-/** The project's runs as one row per pull request, grouped by where each PR stands. */
-export function PrRuns({ runs, closed, header }: { runs: RunRow[]; closed: ClosedPr[]; header: ReactNode }) {
+/** The result filter's choices, what needs a look first. */
+const FILTER_ORDER: RunResult[] = ["fail", "blocked", "error", "conflict", "pass", "skip", "running", "queued", "cancelled"];
+/** Below this many runs the list fits on a screen or two, and the filters would only be in the way. */
+const FILTER_FROM = 10;
+const n = (x: number) => x.toLocaleString("en-US");
+const pageBusy = (d: RunsPage) => d.runs.some((r) => r.status === "running" || r.status === "queued");
+
+/**
+ * The project's runs as one row per pull request, grouped by where each PR stands. `runs` are the newest
+ * runs the project page polls; older ones and filtered ones come page by page from `/projects/:id/runs`,
+ * and the footer says how many of how many are shown, so nothing drops off the list unnoticed.
+ */
+export function PrRuns({ projectId, runs: newest, counts: all, closed, header, branches }: { projectId: number; runs: RunRow[]; counts: Partial<Record<RunResult, number>>; closed: ClosedPr[]; header: ReactNode; branches?: boolean }) {
+  const [want, setWant] = useState<RunResult | "">("");
+  /** What the field shows, at once; `search` follows it once typing pauses, and only `search` asks the server. */
+  const [q, setQ] = useState("");
+  const [search, setSearch] = useState("");
+  const [later] = useState(() => debounce((v: string) => setSearch(v.trim()), 250));
+  /** Runs kept by "Show older runs", for the filter they were loaded under (keepWithOlder). */
+  const [older, setOlder] = useState<{ key: string; runs: RunRow[]; more: boolean } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const params = new URLSearchParams({ ...(want ? { result: want } : {}), ...(search ? { q: search } : {}) });
+  const key = params.toString();
+  const filtered = key !== "";
+  const page = useResource<RunsPage>(filtered ? `/projects/${projectId}/runs?${key}` : null, pageBusy);
+  // While the next filter loads, the last answer stays on screen (dimmed) instead of a blank "Loading…".
+  const [shownPage, setShownPage] = useState<RunsPage | null>(null);
+  if (filtered && page.data && page.data !== shownPage) setShownPage(page.data);
+  if (!filtered && shownPage) setShownPage(null);
+  const data = filtered ? (page.data ?? shownPage) : null;
+  const stale = filtered && !page.data && !page.error;
+  const failed = filtered && !page.data && !!page.error;
+  const extra = older?.key === key ? older : null;
+  const first = filtered ? (data?.runs ?? newest) : newest;
+  const runs = extra ? mergeRuns(first, extra.runs) : first;
+  // Counts follow the search but not the result filter, so each choice says how many runs it would show.
+  const facets = filtered ? (data?.counts ?? all) : all;
+  const matching = want ? (facets[want] ?? 0) : total(facets);
+  const more = extra ? extra.more : filtered ? !!data?.more : total(all) > newest.length;
+
   const groups = groupByPr(runs, closed);
   const usual = usualSeconds(runs);
   const of = (s: PrState) => groups.filter((g) => g.state === s);
   const running = of("running");
   // One strip per running or queued run, not per PR: a new push can queue a run while the last one still runs.
   const live = runs.filter((r) => r.status === "running" || r.status === "queued");
+
+  const loadOlder = async () => {
+    const last = runs[runs.length - 1];
+    if (!last) return;
+    const at = key;
+    const onScreen = runs;
+    setLoading(true);
+    setLoadError(null);
+    const next = new URLSearchParams(params);
+    next.set("before", String(last.id));
+    next.set("limit", "100");
+    const r = await attempt(api<RunsPage>(`/projects/${projectId}/runs?${next}`));
+    setLoading(false);
+    if (r.error !== undefined) setLoadError(r.error);
+    else setOlder({ key: at, runs: keepWithOlder(onScreen, r.value.runs), more: r.value.more });
+  };
+  const type = (v: string) => {
+    setQ(v);
+    // An emptied field shows every run at once; there is nothing to wait for.
+    if (v.trim() === "") {
+      later.cancel();
+      setSearch("");
+    } else later(v);
+  };
+  const clear = () => {
+    later.cancel();
+    setWant("");
+    setQ("");
+    setSearch("");
+  };
+  const what = want ? `${PHONE[want].word.toLowerCase()} runs` : "runs";
+  const heading = want ? `${PHONE[want].word} runs` : undefined;
+  const typed = q.trim();
+  // Typing has not paused yet, or the answer for what was typed is on its way.
+  const busy = stale || typed !== search;
+
   return (
     <Card>
       {header}
-      {runs.length === 0 ? (
-        <Empty>No runs yet.</Empty>
+      {(filtered || q !== "" || total(all) > FILTER_FROM) && (
+        <Toolbar className="border-b border-border px-4 py-3">
+          <div role="search" className="relative min-w-0 flex-1 basis-56">
+            <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              type="search"
+              value={q}
+              onChange={(e) => type(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && later.now()}
+              placeholder={branches ? "Branch name" : "PR number or title"}
+              aria-label={branches ? "Find a branch" : "Find a pull request by number or title"}
+              className="pl-8"
+            />
+          </div>
+          <Select value={want} onChange={(e) => setWant(e.target.value as RunResult | "")} aria-label="Show runs that ended as" wrapperClassName="w-auto max-w-full grow sm:grow-0">
+            <option value="">All results ({n(total(facets))})</option>
+            {FILTER_ORDER.filter((r) => (facets[r] ?? 0) > 0 || r === want).map((r) => (
+              <option key={r} value={r}>
+                {PHONE[r].word} ({n(facets[r] ?? 0)})
+              </option>
+            ))}
+          </Select>
+        </Toolbar>
+      )}
+      {failed ? (
+        <ErrorState className="m-4" title="The runs for this search did not load." detail={page.error} onRetry={() => void page.reload()} />
+      ) : runs.length === 0 ? (
+        busy ? (
+          <Loading lines={4} label="Loading runs" className="p-4" />
+        ) : filtered ? (
+          <EmptyState
+            title={`No ${what} ${search ? `match “${search}”` : "yet"}`}
+            action={
+              <Button variant="outline" onClick={clear}>
+                Show all runs
+              </Button>
+            }
+          />
+        ) : (
+          <EmptyState title="No runs yet">Open or push to a pull request, and its run shows here.</EmptyState>
+        )
       ) : (
-        <>
+        // Dimmed while the next search loads; the fade waits a moment, so a fast answer never flickers.
+        <div aria-busy={busy || undefined} className={cn("transition-opacity motion-reduce:transition-none", busy && "opacity-50 delay-150")}>
           {live.map((r) => (
             <div key={r.id} className="hidden grid-cols-[auto_1fr_auto] items-center gap-x-4 gap-y-2 border-b border-border px-4 py-3 sm:grid panel:hidden md:grid-cols-[auto_minmax(0,1fr)_16rem_auto]">
               <RunStatus run={r} />
@@ -151,7 +271,7 @@ export function PrRuns({ runs, closed, header }: { runs: RunRow[]; closed: Close
               </Button>
             </div>
           ))}
-          <PhoneList groups={groups} live={live} usual={usual} />
+          <PhoneList groups={groups} live={live} usual={usual} heading={heading} />
           <div className="hidden overflow-x-auto sm:block">
             <table className="w-full text-body">
               <thead className="text-left text-small whitespace-nowrap text-muted-foreground">
@@ -165,16 +285,41 @@ export function PrRuns({ runs, closed, header }: { runs: RunRow[]; closed: Close
                   <th className="w-9" />
                 </tr>
               </thead>
-              <Section state="running" groups={running} />
-              <Section state="attention" groups={of("attention")} />
-              <Section state="error" groups={of("error")} />
-              <Section state="conflict" groups={of("conflict")} />
-              <Section state="passing" groups={of("passing")} />
-              <Section state="cancelled" groups={of("cancelled")} />
-              <Section state="closed" groups={of("closed")} />
+              <Section state="running" groups={running} heading={heading} />
+              <Section state="attention" groups={of("attention")} heading={heading} />
+              <Section state="error" groups={of("error")} heading={heading} />
+              <Section state="conflict" groups={of("conflict")} heading={heading} />
+              <Section state="passing" groups={of("passing")} heading={heading} />
+              <Section state="cancelled" groups={of("cancelled")} heading={heading} />
+              <Section state="closed" groups={of("closed")} heading={heading} />
             </table>
           </div>
-        </>
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-border px-4 py-3 text-body text-muted-foreground">
+            <p aria-live="polite">
+              {busy
+                ? `Looking for ${what}${typed ? ` matching “${typed}”` : ""}…`
+                : `${more ? `Showing the newest ${n(runs.length)} of ${n(Math.max(matching, runs.length))} ${what}` : `All ${n(runs.length)} ${what}`}${search ? ` matching “${search}”` : ""}, in ${n(groups.length)} ${branches ? (groups.length === 1 ? "branch" : "branches") : groups.length === 1 ? "pull request" : "pull requests"}.`}
+            </p>
+            {more && !busy && (
+              <Button variant="outline" className="w-full text-foreground sm:w-auto" disabled={loading} onClick={() => void loadOlder()}>
+                {loading ? "Loading…" : "Show older runs"}
+              </Button>
+            )}
+            {loadError && (
+              <Notice
+                tone="bad"
+                className="basis-full"
+                action={
+                  <Button variant="outline" size="sm" disabled={loading} onClick={() => void loadOlder()}>
+                    Try again
+                  </Button>
+                }
+              >
+                Older runs did not load: {loadError}
+              </Notice>
+            )}
+          </div>
+        </div>
       )}
     </Card>
   );
@@ -241,7 +386,7 @@ function PhoneRow({ run, group, usual, commit }: { run: RunRow; group: PrGroup<R
       >
         <span aria-hidden="true" className={cn("absolute inset-y-3 left-0 w-1 rounded-r-full", look.stripe, done && "opacity-40")} />
         <div className="min-w-0 flex-1">
-          <span className={cn("block leading-snug [overflow-wrap:anywhere]", done && "text-muted-foreground")}>{title}</span>
+          <span className={cn("block leading-snug wrap-anywhere", done && "text-muted-foreground")}>{title}</span>
           <span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-small whitespace-nowrap text-muted-foreground">
             <span className={cn("font-medium", done ? "text-muted-foreground" : look.text)}>{look.word}</span>
             {named && <span className="tabular-nums">{changeLabel(run)}</span>}
@@ -279,7 +424,7 @@ function PhoneRow({ run, group, usual, commit }: { run: RunRow; group: PrGroup<R
  * Back returns in one step. Running shows one row per running or queued run, like the strip on wider screens,
  * so a run that a newer push queued behind does not hide the one still running.
  */
-function PhoneList({ groups, live, usual }: { groups: PrGroup<RunRow>[]; live: RunRow[]; usual: number | null }) {
+function PhoneList({ groups, live, usual, heading }: { groups: PrGroup<RunRow>[]; live: RunRow[]; usual: number | null; heading?: string }) {
   return (
     // Clips the last row's press highlight to the card's rounded corners.
     <div className="overflow-hidden rounded-b-lg sm:hidden">
@@ -287,9 +432,9 @@ function PhoneList({ groups, live, usual }: { groups: PrGroup<RunRow>[]; live: R
         const shown = state === "running" ? [...live].sort((a, b) => Number(b.status === "running") - Number(a.status === "running")).map((r) => ({ run: r, group: groups.find((g) => g.pr === r.pr) })) : groups.filter((g) => g.state === state).map((g) => ({ run: g.latest, group: g }));
         if (shown.length === 0) return null;
         return (
-          <section key={state} aria-label={TITLE[state]} className="border-t border-border first:border-t-0">
+          <section key={state} aria-label={heading !== undefined && state !== "closed" ? heading : TITLE[state]} className="border-t border-border first:border-t-0">
             <h3 className="px-4 pt-4 pb-1.5 text-small font-semibold text-foreground/80">
-              {TITLE[state]} <span className="ml-1 font-normal text-muted-foreground tabular-nums">{state === "running" ? runningCount(live) : shown.length}</span>
+              {heading !== undefined && state !== "closed" ? heading : TITLE[state]} <span className="ml-1 font-normal text-muted-foreground tabular-nums">{state === "running" ? runningCount(live) : shown.length}</span>
             </h3>
             <ul className="divide-y divide-border">
               {shown.map(({ run, group }) => (

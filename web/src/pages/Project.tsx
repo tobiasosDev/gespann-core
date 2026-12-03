@@ -482,7 +482,10 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           <div className="flex items-start gap-6">
             <div className="min-w-0 flex-1">
               <PrRuns
+                projectId={p.id}
                 runs={p.runs}
+                counts={p.run_counts}
+                branches={local}
                 closed={p.closed}
                 header={
                   <CardHeader

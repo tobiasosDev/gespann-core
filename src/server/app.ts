@@ -701,12 +701,17 @@ export function createApp(d: AppDeps): Hono<Env> {
     return { catalog: catalog(), chosen: kitChoices(p.kits), used };
   };
 
+  // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
+  const runRows = (projectId: number, runs: Run[]) => {
+    const ciWait = db.runsWaitingForChecks(projectId);
+    return runs.map((r) => ({ ...r, waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") }));
+  };
+
   app.get("/api/projects/:id", (c) => {
     const p = project(c);
     const { codex_login: _unused, codex: _old, tracker_policy: policy, jira_legacy_scope: legacyScope, ...rest } = p;
     const owner = db.codex(p.owner_id);
     const agent = db.agent(p.owner_id);
-    const ciWait = db.runsWaitingForChecks(p.id);
     const savedPolicy = readTrackerPolicy(policy);
     const jira = p.source ? null : db.jira(p.owner_id);
     const legacyProjects = legacyJiraProjects(legacyScope, jira?.jira_token ? jira.jira_url : null);
@@ -738,11 +743,25 @@ export function createApp(d: AppDeps): Hono<Env> {
         ? "Jira is connected. To read issues without a Jira remote link, add their project keys in Setup → Tracker access → Jira project keys."
         : null,
       hasLegacyJiraProjects: legacyProjects.length > 0,
-      // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
-      runs: db.runs(p.id).map((r) => ({ ...r, waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") })),
+      runs: runRows(p.id, db.runs(p.id)),
+      /** All of the project's runs by how they ended, so the list can say how many it does not show yet. */
+      run_counts: db.runCounts(p.id),
       closed: db.closedPrs(p.id),
       jobs: db.jobs(p.id, 30).map((j) => ({ ...j, log: j.kind === "run" ? "" : j.log })),
     });
+  });
+
+  // Older runs and filtered runs for the runs list, newest first; the project above carries the newest 50.
+  app.get("/api/projects/:id/runs", (c) => {
+    const p = project(c);
+    const result = c.req.query("result") || undefined;
+    // The words of web/src/runs.ts `result`.
+    if (result && !/^(running|queued|pass|fail|blocked|skip|conflict|error|cancelled)$/.test(result)) throw new HttpError(400, "result: one of running, queued, pass, fail, blocked, skip, conflict, error, cancelled");
+    const q = (c.req.query("q") ?? "").trim().slice(0, 200) || undefined;
+    const before = Number(c.req.query("before")) || undefined;
+    const limit = Math.min(200, Math.max(1, Number(c.req.query("limit")) || 50));
+    const page = db.runsPage(p.id, { before, result, q, limit });
+    return c.json({ runs: runRows(p.id, page.runs), more: page.more, counts: db.runCounts(p.id, q) });
   });
 
   // The weekly report (report.ts): `week` is any day of the week, default the current one.

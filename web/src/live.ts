@@ -25,6 +25,8 @@ interface Entry {
   gen: number;
   pending: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** Cancels the request on its way, when a newer one replaces it or nobody shows the path any more. */
+  ctl: AbortController | undefined;
 }
 
 const EMPTY: Snapshot<never> = { data: null, error: null, at: 0 };
@@ -44,11 +46,13 @@ function schedule(e: Entry): void {
   }, Math.min(...waits));
 }
 
-/** Fetches now; an answer that a newer fetch overtook is dropped. */
+/** Fetches now; the request a newer fetch overtakes is cancelled and its answer dropped. */
 function load(e: Entry): Promise<void> {
   const gen = ++e.gen;
   e.pending = true;
-  return api<unknown>(e.path).then(
+  e.ctl?.abort();
+  const ctl = (e.ctl = new AbortController());
+  return api<unknown>(e.path, undefined, ctl.signal).then(
     (data) => settle(e, gen, { data, error: null }),
     (err: Error) => settle(e, gen, { data: e.snap.data, error: err.message }),
   );
@@ -57,6 +61,7 @@ function load(e: Entry): Promise<void> {
 function settle(e: Entry, gen: number, next: Omit<Snapshot<unknown>, "at">): void {
   if (gen !== e.gen || entries.get(e.path) !== e) return;
   e.pending = false;
+  e.ctl = undefined;
   e.snap = { ...next, at: Date.now() };
   for (const notify of e.subs.keys()) notify();
   schedule(e);
@@ -66,7 +71,7 @@ function subscribe(path: string, sub: Subscriber, notify: () => void): () => voi
   let e = entries.get(path);
   const fresh = !e;
   if (!e) {
-    e = { path, snap: EMPTY, subs: new Map(), gen: 0, pending: false, timer: undefined };
+    e = { path, snap: EMPTY, subs: new Map(), gen: 0, pending: false, timer: undefined, ctl: undefined };
     entries.set(path, e);
   }
   e.subs.set(notify, sub);
@@ -80,6 +85,8 @@ function subscribe(path: string, sub: Subscriber, notify: () => void): () => voi
     queueMicrotask(() => {
       if (entry.subs.size || entries.get(path) !== entry) return;
       clearTimeout(entry.timer);
+      // A search typed further, or a page left: its answer would land nowhere.
+      entry.ctl?.abort();
       entries.delete(path);
     });
   };
@@ -175,4 +182,35 @@ const still = () => () => undefined;
 /** Re-renders once a second while `on`, so running clocks count. */
 export function useTick(on: boolean): void {
   useSyncExternalStore(on ? onTick : still, () => tick);
+}
+
+/**
+ * `fn` called once `ms` after the last call, for typing that asks the server: a search field sends one
+ * request when the typing pauses, not one per key. `now` runs a waiting call at once (Enter), `cancel` drops it.
+ */
+export function debounce<A extends unknown[]>(fn: (...args: A) => void, ms: number): ((...args: A) => void) & { now: () => void; cancel: () => void } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let waiting: A | undefined;
+  const fire = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    const args = waiting;
+    waiting = undefined;
+    if (args) fn(...args);
+  };
+  return Object.assign(
+    (...args: A) => {
+      waiting = args;
+      clearTimeout(timer);
+      timer = setTimeout(fire, ms);
+    },
+    {
+      now: fire,
+      cancel: () => {
+        clearTimeout(timer);
+        timer = undefined;
+        waiting = undefined;
+      },
+    },
+  );
 }

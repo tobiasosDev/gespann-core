@@ -1,3 +1,5 @@
+import type { RunResult } from "./runs.ts";
+
 export type Outcome = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
 
 export interface Me {
@@ -342,10 +344,22 @@ export interface ProjectDetail extends ProjectRow {
   access: AccessEntry[];
   /** Building blocks: the catalog, the team's choices and what the recipe uses. */
   kits: Kits;
+  /** The newest 50 runs; older ones come from `/projects/:id/runs` (RunsPage). */
   runs: RunRow[];
+  /** All of the project's runs by how they ended (web/src/runs.ts `result`); results without runs are left out. */
+  run_counts: Partial<Record<RunResult, number>>;
   /** PRs with runs that are merged or closed. */
   closed: { pr: number; merged: boolean }[];
   jobs: JobRow[];
+}
+
+/** `/projects/:id/runs`: one page of runs, newest first, filtered by result and a search. */
+export interface RunsPage {
+  runs: RunRow[];
+  /** Older runs match too. */
+  more: boolean;
+  /** The runs that match the search, by result, whatever the result filter. */
+  counts: Partial<Record<RunResult, number>>;
 }
 
 export interface Check {
@@ -433,8 +447,9 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T>(path: string, body?: unknown): Promise<T> {
+export async function api<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`/api${path}`, {
+    signal,
     method: body === undefined ? "GET" : "POST",
     credentials: "same-origin",
     headers: { "x-gespann": "1", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
