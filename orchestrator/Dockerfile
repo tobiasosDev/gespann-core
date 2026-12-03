@@ -1,5 +1,5 @@
 # gespann-orchestrator. Build from the repo root: docker build -f orchestrator/Dockerfile .
-FROM rust:1-slim-bookworm AS build
+FROM rust:1-slim-trixie AS build
 WORKDIR /src/orchestrator
 # Dependencies first, against a dummy crate, so a source change does not rebuild them.
 COPY orchestrator/Cargo.toml orchestrator/Cargo.lock ./
@@ -12,8 +12,9 @@ COPY orchestrator/assets ./assets
 # COPY keeps the files' old times; touch them so cargo rebuilds the crate itself.
 RUN touch src/main.rs src/lib.rs && cargo build --release --locked
 
-FROM debian:bookworm-slim
-# Clients for the docker and ssh sandbox providers (SANDBOX_PROVIDER).
+FROM debian:trixie-slim
+# Clients for the docker and ssh sandbox providers (SANDBOX_PROVIDER). Trixie's OpenSSH 10 uses the
+# post-quantum key exchange mlkem768x25519-sha256 by default.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssh-client && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:28-cli /usr/local/bin/docker /usr/local/bin/docker
 # uid and gid 1000 like the UI image's node user: both write the same /data volume.

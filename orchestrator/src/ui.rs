@@ -83,7 +83,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Ui {
     pub fn new(base: &str, session_secret: &str) -> Ui {
-        let http = reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build().unwrap_or_default();
+        let http = crate::http().timeout(REQUEST_TIMEOUT).build().unwrap_or_default();
         Ui { base: base.trim_end_matches('/').to_string(), token: internal_token(session_secret), http, patience: std::time::Duration::from_secs(20 * 60) }
     }
 

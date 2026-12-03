@@ -138,7 +138,7 @@ impl Remote {
 
 fn client() -> Result<reqwest::Client> {
     // Generous: `running` may wait for a stopped sandbox to resume, `exec` for a command's timeout.
-    Ok(reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30 * 60)).build()?)
+    Ok(crate::http().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30 * 60)).build()?)
 }
 
 fn error_text(text: &str) -> String {

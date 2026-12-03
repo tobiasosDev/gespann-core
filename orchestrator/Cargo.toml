@@ -20,7 +20,9 @@ futures = "0.3"
 hex = "0.4"
 rand = "0.8"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
+# aws-lc-rs, not ring: only it offers the post-quantum key exchange X25519MLKEM768 (see `http` in lib.rs).
+rustls = "0.23"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -120,7 +120,7 @@ pub async fn refresh_grok(endpoint: &str, auth: &str, now_ms: i64) -> Result<Str
     let (_, e) = grok_entry(auth).ok_or_else(|| anyhow!("not a Grok sign-in"))?;
     let refresh = e.get("refresh_token").and_then(|t| t.as_str()).unwrap_or("");
     let client = e.get("oidc_client_id").and_then(|t| t.as_str()).unwrap_or("");
-    let res = reqwest::Client::builder()
+    let res = crate::http()
         .timeout(Duration::from_secs(30))
         .build()?
         .post(endpoint)
