@@ -23,21 +23,39 @@ export interface CommentInput {
   fork?: boolean;
 }
 
+/**
+ * The words for each state, the same as the app's (`web/src/outcome.ts`, word per key): the comment, the
+ * check's title and the app call one state by one word. The server cannot import the app's file (it is
+ * built from `src/` only), so test/comment.test.ts fails when the two drift apart.
+ */
+export const WORDS = {
+  pass: "Passed",
+  fail: "Failed",
+  blocked: "Blocked",
+  skip: "Skipped",
+  /** gespann, not the PR, broke off before a verdict. */
+  error: "Could not test",
+  conflict: "Merge conflict",
+} as const;
+
 /** A status icon: the badge's name and its alt text, which mail notifications show instead. */
 type Status = readonly [name: "pass" | "fail" | "blocked" | "skip" | "same" | "untested", alt: string];
-const OUTCOME: Record<VerdictKind, Status> = { PASS: ["pass", "Passed"], FAIL: ["fail", "Failed"], BLOCKED: ["blocked", "Blocked"], SKIP: ["skip", "Skipped"] };
-const MARK: Record<Check["result"], Status> = { pass: ["pass", "Passed"], fail: ["fail", "Failed"], blocked: ["blocked", "Not tested"] };
-const GOAL: Record<Goal["result"], Status> = { met: ["pass", "Met"], missed: ["fail", "Missed"], blocked: ["blocked", "Blocked"] };
+const VERDICT: Record<VerdictKind, Status> = { PASS: ["pass", WORDS.pass], FAIL: ["fail", WORDS.fail], BLOCKED: ["blocked", WORDS.blocked], SKIP: ["skip", WORDS.skip] };
+const MARK: Record<Check["result"], Status> = { pass: ["pass", WORDS.pass], fail: ["fail", WORDS.fail], blocked: ["blocked", WORDS.blocked] };
+const GOAL: Record<Goal["result"], Status> = { met: ["pass", "Met"], missed: ["fail", "Missed"], blocked: ["blocked", WORDS.blocked] };
 const UNKNOWN: Status = ["skip", "Unknown"];
 const SAME: Status = ["same", "Same on the base"];
 /** gespann, not the PR, stopped the run: grey and hollow, never the red of a failed PR. */
-const UNTESTED: Status = ["untested", "Not tested"];
+const UNTESTED: Status = ["untested", WORDS.error];
+const CONFLICT: Status = ["blocked", WORDS.conflict];
 const HOME = "https://gespann.app/?utm_source=github&utm_medium=pr_comment";
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 /** GitHub refuses a comment or check summary over 65,536 characters; gespann stays below with room to spare. */
 export const COMMENT_LIMIT = 60_000;
 /** Open checks listed one by one; more are counted and left to the run page, so the comment stays readable. */
 const OPEN_MAX = 25;
+/** Issue goals listed one by one, for the same reason. */
+const GOAL_MAX = 25;
 
 /** The conflicting files for one line of text, at most five by name. */
 function fileList(files: string[]): string {
@@ -52,7 +70,7 @@ function fileList(files: string[]): string {
  */
 export function conflictNote(baseRef: string, files: string[]): { title: string; fix: string } {
   return {
-    title: `Not tested: the PR has merge conflicts with ${baseRef} in ${fileList(files)}`,
+    title: `${WORDS.conflict} with ${baseRef} in ${fileList(files)}`,
     fix: `Merge ${baseRef} into the PR branch (or rebase onto it), resolve the conflicts in ${fileList(files)} and push. gespann tests the new head when the push starts a run; if none starts (a draft, or a PR outside the recipe's triggers), use Rerun on the run page.`,
   };
 }
@@ -68,7 +86,7 @@ export function cell(text: string, max: number): string {
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 /** The base URL of gespann's badges, without a trailing slash. */
-const badges = (c: CommentInput) => `${c.baseUrl.replace(/\/+$/, "")}/badges`;
+const badges = (c: Pick<CommentInput, "baseUrl">) => `${c.baseUrl.replace(/\/+$/, "")}/badges`;
 
 /** A status icon from gespann's badges in place of an emoji. */
 const icon = (base: string, [name, alt]: Status, size = 16) => `<img src="${base}/${name}.svg" width="${size}" height="${size}" align="absmiddle" alt="${alt}">`;
@@ -89,11 +107,6 @@ export function sentences(text: string, max: number): string {
   return out.trim() || cell(flat, max);
 }
 
-/**
- * A check's text for people: the tester starts it with the screen size or flag state in brackets
- * (`[Small phone 375x667] …`, `[new-cart off] …`, src/verify/prompt.ts), which reads as an internal tag.
- * The bracket moves into a small label after the text, in words.
- */
 /**
  * A check's text without the screen size or flag state the tester starts it with in brackets
  * (`[Small phone 375x667] …`, `[new-cart off] …`, src/verify/prompt.ts), and that size or state in words.
@@ -157,9 +170,20 @@ function issueCell(g: Goal): string {
   return g.url && /^https?:\/\/[^\s()<>]+$/.test(g.url) ? `[${ref}](${g.url})` : ref;
 }
 
-/** Whether the PR reaches what each linked issue asks for; always in the open, it is the PR's purpose. */
-function goalTable(base: string, goals: Goal[]): string[] {
-  return ["| | Issue | Goal | What the tester saw |", "|:-:|---|---|---|", ...goals.map((g) => `| ${icon(base, GOAL[g.result] ?? UNKNOWN)} | ${issueCell(g)} | ${cell(g.goal, 80)} | ${cell(g.observed, 130)} |`)];
+/**
+ * Whether the PR reaches what each linked issue asks for; always in the open, it is the PR's purpose. The icon
+ * sits in the text's cell (in a column of its own, a phone shrank it to a dot); past `GOAL_MAX` goals the rest
+ * are counted, so the comment stays readable and inside GitHub's limit.
+ */
+function goalTable(base: string, goals: Goal[], runUrl: string): string[] {
+  const shown = goals.slice(0, GOAL_MAX);
+  const more = goals.length - shown.length;
+  return [
+    "| Goal | What the tester saw |",
+    "|---|---|",
+    ...shown.map((g) => `| ${icon(base, GOAL[g.result] ?? UNKNOWN)} ${issueCell(g)}: ${cell(g.goal, 80)} | ${cell(g.observed, 130)} |`),
+    ...(more > 0 ? ["", `${count(more, "more goal")} on the [run page](${runUrl}).`] : []),
+  ];
 }
 
 /** Where a reference image was: the PR text or an issue. */
@@ -289,22 +313,28 @@ const cap = (s: string) => `${s[0]?.toUpperCase() ?? ""}${s.slice(1)}`;
 export function stopCause(error: string): { title: string; what: string } {
   const e = error.toLowerCase();
   const rerun = "then use Rerun on the run page";
-  if (/spending limit|test minutes|trial (has )?ended|billing/.test(e)) return { title: "Not tested: the plan's test minutes are used up", what: `Raise the spending limit or change the plan in gespann's Settings, ${rerun}.` };
-  if (/sandbox|\bvm\b|out of memory|\boom\b|no space left|docker/.test(e)) return { title: "Not tested: the test machine failed", what: `This is usually brief: use Rerun on the run page. If it fails again, the run page shows the log.` };
-  if (/codex|claude|openrouter|anthropic|openai|sign-?in|usage limit|rate limit|\b429\b|unauthori[sz]ed|\b401\b/.test(e)) return { title: "Not tested: the tester could not run", what: `Check the tester's sign-in and usage limit in gespann's Settings, ${rerun}.` };
-  if (/recipe|env\.up|prepare|install|build|checkout|migrat|cannot find module/.test(e)) return { title: "Not tested: the app did not start in the test copy", what: `If this PR changes dependencies or the build, check those first. Otherwise fix the setup on the project's Setup page, ${rerun}.` };
-  return { title: "Not tested: gespann stopped before a verdict", what: "Use Rerun on the run page. If it fails again, the run page shows the log." };
+  if (/spending limit|test minutes|trial (has )?ended|billing/.test(e)) return { title: "Could not test: the plan's test minutes are used up", what: `Raise the spending limit or change the plan in gespann's Settings, ${rerun}.` };
+  if (/sandbox|\bvm\b|out of memory|\boom\b|no space left|docker/.test(e)) return { title: "Could not test: the test machine failed", what: `This is usually brief: use Rerun on the run page. If it fails again, the run page shows the log.` };
+  if (/codex|claude|openrouter|anthropic|openai|sign-?in|usage limit|rate limit|\b429\b|unauthori[sz]ed|\b401\b/.test(e)) return { title: "Could not test: the tester could not run", what: `Check the tester's sign-in and usage limit in gespann's Settings, ${rerun}.` };
+  if (/recipe|env\.up|prepare|install|build|checkout|migrat|cannot find module/.test(e)) return { title: "Could not test: the app did not start in the test copy", what: `If this PR changes dependencies or the build, check those first. Otherwise fix the setup on the project's Setup page, ${rerun}.` };
+  return { title: "Could not test: gespann stopped before a verdict", what: "Use Rerun on the run page. If it fails again, the run page shows the log." };
 }
 
-/** The outcome in words with the one count that matters, as the comment's title and the check's title. */
 /** What the title needs to know about a run. */
 type TitleInput = Pick<CommentInput, "outcome" | "judged" | "error" | "conflict" | "baseRef">;
 
-function headline(c: TitleInput): { status: Status; text: string } {
+/** A run skipped because the PR's other checks failed first (src/server/jobs.ts). */
+export const SKIPPED_FOR_CHECKS = `${WORDS.skip}: other checks failed first`;
+
+/**
+ * The outcome in words with the one count that matters: the one source of the comment's title and the check's
+ * title, also for a short report that leaves out the details. A run gespann could not finish is never a verdict.
+ */
+export function headline(c: TitleInput): { status: Status; text: string } {
   const v = c.judged?.verdict ?? null;
-  if (c.conflict?.length) return { status: OUTCOME.BLOCKED, text: "Not tested: merge conflict" };
+  if (c.conflict?.length) return { status: CONFLICT, text: `${WORDS.conflict} with ${c.baseRef}` };
   if (!v) {
-    if (c.outcome === "SKIP") return { status: OUTCOME.SKIP, text: /other checks failed/i.test(c.error ?? "") ? "Not tested: other checks failed first" : "Not tested" };
+    if (c.outcome === "SKIP") return { status: VERDICT.SKIP, text: /other checks failed/i.test(c.error ?? "") ? SKIPPED_FOR_CHECKS : WORDS.skip };
     return { status: UNTESTED, text: stopCause(c.error ?? "").title };
   }
   const checks = v.checks;
@@ -312,7 +342,7 @@ function headline(c: TitleInput): { status: Status; text: string } {
   const blocked = checks.filter((x) => x.result === "blocked");
   const passed = checks.filter((x) => x.result === "pass");
   const onBase = checks.filter(preExisting);
-  const status = OUTCOME[c.outcome];
+  const status = VERDICT[c.outcome];
   switch (c.outcome) {
     case "FAIL": {
       if (failed.length) return { status, text: `Failed: ${failed.length} of ${count(checks.length, "check")}` };
@@ -323,20 +353,30 @@ function headline(c: TitleInput): { status: Status; text: string } {
       return { status, text: "Failed" };
     }
     case "BLOCKED":
-      return { status, text: blocked.length ? `Blocked: ${blocked.length} of ${count(checks.length, "check")} not tested` : "Blocked: not everything could be tested" };
+      return { status, text: blocked.length ? `${WORDS.blocked}: ${blocked.length} of ${count(checks.length, "check")}` : "Blocked: not everything could be tested" };
     case "PASS":
       if (onBase.length) return { status, text: `Passed: ${count(passed.length, "check")}, ${onBase.length} already broken on ${c.baseRef}` };
-      return { status, text: checks.length > 1 ? `Passed: all ${checks.length} checks` : checks.length ? "Passed: 1 check" : "Passed" };
+      return { status, text: checks.length ? `${WORDS.pass}: ${count(checks.length, "check")}` : WORDS.pass };
     default:
       return { status, text: "Skipped: nothing to test in this change" };
   }
 }
 
-/** The gespann/verify check's title: the same words as the comment's title, so the PR's checks list and the comment agree. */
+/** The gespann/verify check's title: the same words as the comment's title, so the PR's checks list and the comment agree. Use it for every finished check, also a short one. */
 export function checkTitle(c: TitleInput): string {
   // A check's title is plain text: no backticks.
   if (c.conflict?.length) return conflictNote(c.baseRef, c.conflict).title.replace(/`/g, "").slice(0, 200);
   return headline(c).text.slice(0, 200);
+}
+
+/**
+ * The comment's first lines: the status icon and `headline`, then the buttons. Every report of a run starts
+ * with it, also a short one that leaves the details on the run page, so a run gespann could not finish never
+ * reads as a failed PR.
+ */
+export function heading(c: TitleInput & Pick<CommentInput, "baseUrl">, buttons: string): string[] {
+  const head = headline(c);
+  return [`<h2>${icon(badges(c), head.status, 20)} ${esc(head.text)}</h2>`, "", buttons];
 }
 
 /** The raw error, folded: what support or the operator needs, not what a reviewer reads first. */
@@ -375,7 +415,10 @@ function fit(parts: Part[], limit: number): string {
     if (p.short) parts[i] = { lines: p.short };
   }
   const out = text();
-  return out.length <= limit ? out : `${out.slice(0, limit - 80)}\n\n…cut to fit GitHub. Everything is on the run page.`;
+  if (out.length <= limit) return out;
+  // Cut at a line, never inside a tag or a table row, so GitHub shows no half element.
+  const head = out.slice(0, limit - 80);
+  return `${head.slice(0, Math.max(0, head.lastIndexOf("\n")))}\n\n…cut to fit GitHub. Everything is on the run page.`;
 }
 
 /**
@@ -408,18 +451,17 @@ export function renderComment(c: CommentInput): string {
     button(base, "view", "View in gespann", c.runUrl) +
     (lead ? ` ${button(base, "change", "Watch the change", c.fileUrl(lead))}` : whole ? ` ${button(base, "recording", "Watch recording", c.fileUrl(whole))}` : "");
 
-  const head = headline(c);
-  const top: string[] = [`<h2>${icon(base, head.status, 20)} ${esc(head.text)}</h2>`, "", buttons];
+  const top: string[] = heading(c, buttons);
   if (c.conflict?.length) {
     const n = conflictNote(c.baseRef, c.conflict);
-    top.push("", `${cap(n.title.replace(/^Not tested: /, ""))}.`, "", n.fix);
+    top.push("", `${n.title}: nothing was tested.`, "", n.fix);
   } else if (!v && c.outcome === "SKIP") {
     top.push("", `${cap(cell(c.error ?? "gespann did not test this head", 300))}.`.replace(/\.\.$/, "."));
   } else if (!v) {
     top.push("", `**This is not a verdict on the PR:** gespann could not finish its test. ${stopCause(c.error ?? "").what}`);
   } else if (c.judged?.problems.length) {
     // The tester's own words may say it passed: they come after why the report does not count.
-    top.push("", `**Why it counts as failed:** gespann rejected the tester's report: ${c.judged.problems.map((p) => cell(p, 200)).join("; ")}. Use Rerun on the run page for a new report.`);
+    top.push("", `**Why it counts as failed:** gespann rejected the tester's report: ${c.judged.problems.map((p) => cell(p, 200).replace(/[.!?]+$/, "")).join("; ")}. Use Rerun on the run page for a new report.`);
     if (v.summary.trim()) top.push("", `The tester wrote: ${sentences(v.summary, 200)}`);
   } else if (v.summary.trim()) {
     top.push("", sentences(v.summary, 260));
@@ -428,8 +470,8 @@ export function renderComment(c: CommentInput): string {
   // GitHub plays no video in a comment but shows a GIF: the tester's path at the top, linked to the video it was made from.
   const full = [CLIP, FLAG_CLIP.on, "recording.mp4"].find((f) => videos.includes(f)) ?? whole;
   if (c.files.includes(GIF) && !c.conflict?.length) top.push("", `<a href="${esc(full ? c.fileUrl(full) : c.runUrl)}"><img src="${esc(c.fileUrl(GIF))}" alt="The tester's path, sped up"></a>`);
-  top.push(...openList(base, "Failed checks", failed, c), ...openList(base, "Not tested", blocked, c));
-  if (v?.goals?.length) top.push("", "<h3>Issue goals</h3>", "", ...goalTable(base, v.goals));
+  top.push(...openList(base, "Failed checks", failed, c), ...openList(base, "Blocked checks", blocked, c));
+  if (v?.goals?.length) top.push("", "<h3>Issue goals</h3>", "", ...goalTable(base, v.goals, c.runUrl));
   const compared = v ? referenceLines(v, c) : { lines: [], shown: new Set<string>() };
   top.push(...compared.lines);
   const sideBySide = v ? flagShots(v, c) : { lines: [], shown: new Set<string>() };

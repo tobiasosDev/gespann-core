@@ -288,13 +288,13 @@ test("the PR comment shows what needs a person and folds the rest away", () => {
     () => true,
   );
   const body = renderComment({ outcome: judged.outcome, judged, files: ["a.png", "b.png", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main", gate: gateLine("failed") });
-  assert.match(body, /^<h2><img src="https:\/\/x\/badges\/blocked\.svg"[^>]*alt="Blocked"> Blocked: 1 of 2 checks not tested<\/h2>/);
+  assert.match(body, /^<h2><img src="https:\/\/x\/badges\/blocked\.svg"[^>]*alt="Blocked"> Blocked: 1 of 2 checks<\/h2>/);
   assert.match(body, /\n\nMost flows work\./, "the tester's summary follows the title in plain words");
   assert.match(body, /Held as draft/);
   // The blocked check is in the open, the passed one inside <details>.
   const open = body.slice(0, body.indexOf("<details>"));
-  // In the open: what was expected and what was seen, its proof, under a heading that says it was not tested.
-  assert.match(open, /<h3>Not tested<\/h3>\n\n<img [^>]*alt="Not tested"> \*\*Expected:\*\* Pricing \\\| shows the new plan<br>\*\*Seen:\*\* Landing not built · \[Screenshot\]\(https:\/\/x\/b\.png\)/);
+  // In the open: what was expected and what was seen, its proof, under a heading that says it was blocked.
+  assert.match(open, /<h3>Blocked checks<\/h3>\n\n<img [^>]*alt="Blocked"> \*\*Expected:\*\* Pricing \\\| shows the new plan<br>\*\*Seen:\*\* Landing not built · \[Screenshot\]\(https:\/\/x\/b\.png\)/);
   assert.doesNotMatch(open, /Sign in works/);
   assert.match(body, /<summary>1 passed check<\/summary>/);
   assert.match(body, /<summary>2 screenshots<\/summary>/);
@@ -312,7 +312,7 @@ test("the PR comment shows what needs a person and folds the rest away", () => {
   assert.doesNotMatch(clipped, /change\.gif/, "no GIF, no image");
   // With the GIF, the tester's path plays at the top, before the checks, linked to the full video; the button stays.
   const gif = renderComment({ outcome: judged.outcome, judged, files: ["a.png", "change.gif", "change.mp4", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main", gate: gateLine("failed") });
-  assert.match(gif, /Held as draft[^\n]*\n\n<a href="https:\/\/x\/change\.mp4"><img src="https:\/\/x\/change\.gif" alt="The tester's path, sped up"><\/a>\n\n<h3>Not tested/);
+  assert.match(gif, /Held as draft[^\n]*\n\n<a href="https:\/\/x\/change\.mp4"><img src="https:\/\/x\/change\.gif" alt="The tester's path, sped up"><\/a>\n\n<h3>Blocked checks/);
   assert.match(gif, /alt="Watch the change"/);
   assert.equal(gif.match(/change\.gif/g)?.length, 1, "the GIF is no screenshot");
   const gifOnly = renderComment({ outcome: judged.outcome, judged, files: ["change.gif", "demo.webm", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
@@ -320,7 +320,7 @@ test("the PR comment shows what needs a person and folds the rest away", () => {
   const flagOn = renderComment({ outcome: judged.outcome, judged, files: ["change.gif", "change-flag-on.mp4", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
   assert.match(flagOn, /<a href="https:\/\/x\/change-flag-on\.mp4"><img src="https:\/\/x\/change\.gif"/, "the GIF links the video it was made from");
   const none = renderComment({ outcome: "FAIL", judged: null, error: "sandbox 502", files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "h", baseRef: "main" });
-  assert.match(none, /^<h2><img src="https:\/\/x\/badges\/untested\.svg"[^>]*alt="Not tested"> Not tested: the test machine failed<\/h2>/, "gespann's own failure is grey, never the red of a failed PR");
+  assert.match(none, /^<h2><img src="https:\/\/x\/badges\/untested\.svg"[^>]*alt="Could not test"> Could not test: the test machine failed<\/h2>/, "gespann's own failure is grey, never the red of a failed PR");
   assert.doesNotMatch(none, /fail\.svg/);
   assert.match(none, /\*\*This is not a verdict on the PR:\*\*.*use Rerun on the run page/);
   assert.match(none, /<details><summary>What went wrong<\/summary>\n\n```text\nsandbox 502\n```/, "the raw error is folded");

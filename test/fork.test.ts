@@ -303,7 +303,7 @@ test("on an ssh sandbox host fork PRs are not started, also not with /gespann te
   assert.deepEqual(runs(), [], "the project's owner is served by ssh: not even a trusted author's fork PR runs there");
   const check = gh.updates.at(-1)!;
   assert.equal(check.conclusion, "neutral");
-  assert.equal(check.title, "Not tested: this instance does not test pull requests from forks");
+  assert.equal(check.title, "Skipped: this instance does not test pull requests from forks");
   assert.match(check.summary ?? "", /sandbox host \(ssh\) does not keep projects apart.*SSH_ALLOW_FORKS=1/);
   await say("/gespann test", "OWNER");
   assert.deepEqual(runs(), []);

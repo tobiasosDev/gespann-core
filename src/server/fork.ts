@@ -90,7 +90,7 @@ export interface ScanNote {
 /** The gespann check of a fork head that waits: for a maintainer (pending), or because of the host (neutral). */
 export function waitingCheck(g: Pick<ForkGate, "refused" | "waits">, again: boolean, note?: ScanNote) {
   if (g.waits === "host") {
-    return { status: "completed" as const, conclusion: "neutral" as const, title: "Not tested: this instance does not test pull requests from forks", summary: `${cap(g.refused ?? "")}.` };
+    return { status: "completed" as const, conclusion: "neutral" as const, title: "Skipped: this instance does not test pull requests from forks", summary: `${cap(g.refused ?? "")}.` };
   }
   const push = again ? "The approval held for an earlier commit only: this push needs a new `/gespann test` naming it. " : "";
   const scanned = note?.scan ? `\n\n${renderScan(note.scan, note.fileUrl, note.command)}` : note?.error ? `\n\ngespann could not scan this commit (${note.error}). Read the change yourself.` : "";

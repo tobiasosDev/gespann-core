@@ -203,7 +203,13 @@ async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: 
     if (checkId)
       await d
         .github()
-        .updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: "skipped", title: "Skipped: other checks failed first", summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. Fix them, then push or start gespann again.` })
+        .updateCheck(p.installation_id, p.repo, checkId, {
+          status: "completed",
+          conclusion: "skipped",
+          // The same title as the comment's (comment.ts headline): one source for both.
+          title: checkTitle({ outcome: "SKIP", judged: null, error: reason, conflict: null, baseRef: run.base_ref }),
+          summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. Fix them, then push or start gespann again.`,
+        })
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     const pull = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
     if (pull && pull.state === "open" && gated(p, pull) && pull.head.sha === run.head) {
