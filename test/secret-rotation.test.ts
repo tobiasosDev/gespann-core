@@ -82,3 +82,17 @@ test("incident revocation removes browser and OAuth credentials once and keeps p
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a working override repairs a dormant field with the old server still connected", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rotate-test-"));
+  const config = { ...old, dbPath: join(dir, "db"), github: { ...old.github, privateKey: "working" } };
+  const db = new Db(config.dbPath);
+  try {
+    db.setSetting("github_app", JSON.stringify({ sealed: true, privateKey: "unreadable", slug: "kept" }));
+    rotation.repairGithubSecret(config, "privateKey");
+    const row = JSON.parse(db.setting("github_app")!);
+    assert.equal(open(old.sessionSecret, row.privateKey), "working");
+    assert.equal(row.slug, "kept");
+    assert.throws(() => rotation.repairGithubSecret(config, "clientSecret"), /overridden/);
+  } finally { db.sql.close(); rmSync(dir, { recursive: true, force: true }); }
+});
