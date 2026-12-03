@@ -210,7 +210,7 @@ async function cmdVerify(root: string, args: Args) {
     const wait = Number(str(args, "wait") ?? 600);
     const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000);
     say(JSON.stringify({ outcome: f.outcome, problems: f.judged.problems, alongside: f.alongside, teardownErrors: f.teardownErrors, run: ctx.run }));
-    if (f.outcome === "FAIL") process.exitCode = 1;
+    if (f.outcome === "FAIL" || f.teardownErrors.length) process.exitCode = 1;
     return;
   }
   if (sub === "flag") {

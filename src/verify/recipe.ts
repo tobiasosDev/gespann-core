@@ -17,7 +17,7 @@ import { PRESETS, type ProxySpec } from "./proxy.ts";
 export interface Recipe {
   version: 1;
   trigger: Trigger;
-  /** Minutes for the whole run, setup to verdict. */
+  /** Minutes for setup. The orchestrator also uses it as the base tester budget. */
   timeout: number;
   /** Building blocks from gespann's catalog (src/verify/kits.ts): started first, before `setup`, removed at the end. */
   uses: KitUse[];
@@ -331,6 +331,9 @@ function kitUses(v: unknown, problems: string[]): KitUse[] {
   return out;
 }
 
+/** Basename for the log and exit marker of a named background step. */
+export const stepFileName = (name: string): string => name.replace(/[^A-Za-z0-9._-]+/g, "-");
+
 export function parseRecipe(text: string): Recipe {
   const problems: string[] = [];
   let raw: unknown;
@@ -394,6 +397,14 @@ export function parseRecipe(text: string): Recipe {
     }),
     cleanup: top.list("cleanup").map((s) => step(s)),
   };
+  // Match on case-insensitive filesystems too, and reserve logs the runner can write itself.
+  const files = new Map(["run", "mirror", ...uses.map((u) => `kit ${u.kit}`), ...recipe.access.filter((a) => a.proxy).map((a) => `proxy-${a.name}`)].map((n) => [stepFileName(n).toLowerCase(), n]));
+  for (const name of new Set([...services, ...alongside].map((step) => step.name).filter(Boolean))) {
+    const file = stepFileName(name).toLowerCase();
+    const old = files.get(file);
+    if (old !== undefined) problems.push(`"${old}" and "${name}" use the same file name (${file}.log); rename the background step`);
+    else files.set(file, name);
+  }
   const access = recipe.access.map((a) => a.name).filter(Boolean);
   for (const n of new Set(access.filter((n, i) => access.indexOf(n) !== i))) problems.push(`access "${n}" is listed twice`);
   const urls = recipe.access.flatMap((a) => (a.proxy?.url ? [a.proxy.url] : []));
