@@ -33,7 +33,8 @@ run that failed), so the server module hears of every job and the PR of every fa
 UI is down right then or the orchestrator stops in between.
 
 Leases: `jobs.owner` is the orchestrator instance, `jobs.heartbeat` its last beat (every 2 s). A job
-whose owner has not beaten for 60 s is taken over. On SIGTERM the orchestrator stops claiming jobs,
+whose owner has not beaten for 60 s is taken over. A running job left without a task after a database
+error is picked up again on a queue pass, with its journal intact. On SIGTERM the orchestrator stops claiming jobs,
 stops its job tasks (their background processes keep running), clears its leases so the next instance
 takes them over at once, and exits.
 

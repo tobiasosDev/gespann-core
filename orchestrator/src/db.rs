@@ -676,6 +676,19 @@ impl Db {
             Ok(taken)
         })
     }
+    /// Releases this worker's running rows that have no corresponding task. Repeated each tick,
+    /// including after a failed claim readback or a failed takeover partway through its batch.
+    pub fn release_untracked(&self, owner: &str, live: &[i64]) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "update jobs set heartbeat = null, owner = null where owner = ? and status = 'running'
+                 and id not in (select value from json_each(?))",
+                rusqlite::params![owner, serde_json::json!(live).to_string()],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// On shutdown: this owner's running jobs lose their lease, so the next orchestrator takes them at once.
     pub fn release_leases(&self, owner: &str) -> Result<()> {
         self.with(|c| c.execute("update jobs set heartbeat = null, owner = null where owner = ? and status = 'running'", [owner]).map(|_| ()))
