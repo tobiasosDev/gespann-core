@@ -1337,10 +1337,12 @@ async fn an_interrupted_finish_cannot_publish_an_existing_pass() {
         w.sb.state(|s| s.tester_done = true);
         let finish = serde_json::json!({"timed_out":timeout,"exit_code":exit,"tail":""});
         w.ctx.db.step_put(1, "a1.finish", &finish.to_string()).unwrap();
+        w.ctx.db.step_put(1, "collect", r#"{"files":["verdict.json"],"alias":{},"complete":true}"#).unwrap();
         process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
         let (outcome, result) = result_of(&w);
         assert_eq!(outcome.as_deref(), Some("BLOCKED"));
         assert!(result["problems"][0].as_str().unwrap().contains(reason));
+        assert!(!w.ctx.db.run(1).unwrap().unwrap().files.contains("verdict.json"));
     }
 }
 

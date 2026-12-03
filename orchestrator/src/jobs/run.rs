@@ -475,9 +475,13 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     let out = format!("{dir}/out");
     let dedupe = sizes < 2 && !tests_a_flag(a.judged.as_ref());
     let first_out = format!("{first_dir}/out");
-    let col: Collected = cx.jr.step("collect", || collect(cx, b, run, &out, &first_out, dedupe, a.error.is_none())).await?;
+    let mut col: Collected = cx.jr.step("collect", || collect(cx, b, run, &out, &first_out, dedupe, a.error.is_none())).await?;
     if cancelled() {
         return stop(cx, b, run).await;
+    }
+    if a.error.is_some() {
+        // An older worker may already have journaled the legacy collector's file list.
+        col.files.retain(|file| file != "verdict.json");
     }
     if col.complete {
         drop_proof(cx, b, run).await?;
