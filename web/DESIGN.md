@@ -74,7 +74,7 @@ Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Cap
 
 1. Colours, font sizes and radii come from tokens. No hex, `rgb()`, Tailwind palette colours (`bg-red-500`, `text-white`) or `text-sm`/`text-xl`/`text-[…]` outside `index.css`.
 2. Pages build no controls of their own: no raw `<button>`, `<input>`, `<select>`, `<textarea>`, `<dialog>` or `role="tab|radio|switch"`. If a primitive is missing, add it to `components/ui/` with a gallery entry, then use it.
-3. Arbitrary values (`w-[…]`, `pl-[…]`, `bg-foreground/[0.04]`) belong in primitives, not in pages. Grid templates (`grid-cols-[…]`) and container-query breakpoints (`@min-[40rem]:`) are layout and fine in pages.
+3. Arbitrary values and properties (`w-[…]`, `pl-[…]`, `bg-foreground/[0.04]`, `[overflow-wrap:anywhere]`) belong in primitives, not in pages. Grid templates (`grid-cols-[…]`) and container-query breakpoints (`@min-[40rem]:`) are layout and fine in pages.
 4. Every page and block that loads has all three states: `Loading`, `ErrorState` (with Try again), and an `EmptyState` that says what to do.
 5. Every primitive works from 320 px to wide screens, by keyboard, with the visible focus ring (`index.css`), and with reduced motion. On phones everything a thumb taps is at least 44 × 44 px: fields and `md` buttons grow, smaller controls carry the invisible hit area `ui-hit` (`ui.css`).
 6. Form controls work both ways: controlled (`value`/`checked` with `onChange`) and in a plain `<form>` read with `FormData` (`name` and a default). A primitive that takes `className` puts it on the element a caller would size.
@@ -83,8 +83,9 @@ Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Cap
 
 ## The check
 
-`npm run lint` runs `scripts/ui-lint.ts` (also alone: `npm run ui-lint`), so CI enforces rules 1 to 3 everywhere in `web/src` except `components/ui/`. `web/ui-lint-allow.json` lists the violations that existed when the check came in, per file and rule. It only shrinks:
+`npm run lint` runs `scripts/ui-lint.ts` (also alone: `npm run ui-lint`), so CI enforces rules 1 to 3 everywhere in `web/src` except `components/ui/`. `web/ui-lint-allow.json` lists each violation that existed when the check came in: its file, rule, the offending text and the line it sits on. It only shrinks:
 
-- A file with more violations than its allowance fails the check, with each line and the fix.
-- After you remove some, run `npm run ui-lint -- --update` and commit the smaller list. `--update` never raises a number or adds a file.
-- Never raise the list by hand to get a page through. Use a token or a primitive; if one is missing, add it to `components/ui/`.
+- A violation the list does not hold fails the check, with its line and the fix.
+- The list follows violations by what they are, not only by file, so splitting or moving a file needs no new allowance. A violation counts as listed when the same rule and text sit in the same file (on the same or an edited line), or else in another file (a line that was moved, as is or edited). The same file always comes first, so a new violation is reported where it was added. Each entry allows one hit, so no rule and no text ever gets more than it had.
+- After you remove, move or split something, run `npm run ui-lint -- --update` and commit the list. `--update` drops what is gone and records where moved violations sit now; it never adds one.
+- Never add to the list by hand to get a page through. Use a token or a primitive; if one is missing, add it to `components/ui/`.
