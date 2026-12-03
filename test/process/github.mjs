@@ -9,7 +9,8 @@ export const webhookSecret = "local-test-webhook-secret";
 export const repo = { full_name: "example/shop", id: 42, private: false };
 const prefix = `/repos/${repo.full_name}`;
 
-export async function github(t, { fork = false, failPublication = false, beforeCreate, beforeRetry } = {}) {
+export async function github(t, { fork = false, failPublication = false, failedCi = [], beforeCreate, beforeRetry } = {}) {
+  const statuses = [{ context: "fixture/ci", state: "success" }, ...failedCi.map((context) => ({ context, state: "failure" }))];
   const checks = new Map();
   const history = [];
   const comments = [];
@@ -46,8 +47,11 @@ export async function github(t, { fork = false, failPublication = false, beforeC
       return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [] } } } } });
     }
     if (method === "GET" && path === `/repositories/${repo.id}`) return json(repo);
-    if (method === "GET" && path.endsWith("/status")) return json({ statuses: [{ context: "fixture/ci", state: "success" }] });
-    if (method === "GET" && path.endsWith("/statuses")) return json([{ context: "fixture/ci", state: "success" }]);
+    // A failed check reads the base branch's required checks: none here, so every failed check counts.
+    if (method === "GET" && path === `${prefix}/branches/main`) return json({ name: "main", protected: false });
+    if (method === "GET" && path === `${prefix}/rules/branches/main`) return json([]);
+    if (method === "GET" && path.endsWith("/status")) return json({ state: failedCi.length ? "failure" : "success", statuses });
+    if (method === "GET" && path.endsWith("/statuses")) return json(statuses);
     if (method === "GET" && path.endsWith("/check-runs")) {
       const existing = searchParams.get("check_name") === "gespann/verify"
         ? [...checks].filter(([, check]) => path.includes(`/${check.head_sha}/`)).map(([id, check]) => ({ ...check, id, app: { slug: "fixture" } }))

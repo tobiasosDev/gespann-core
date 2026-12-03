@@ -1,13 +1,14 @@
 import { localSpan, snapshotTimings } from "./timings.ts";
+import { legacyCollected, writeProofManifest } from "./proof-files.ts";
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
-import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { matchesAny } from "../glob.ts";
 import { FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
-import { judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
+import { missingProofProblems, judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
 import { httpUrl, probe, probeUrl, tcpUrl, READINESS_MS, type PrepareFailure, type ProbeMode } from "./readiness.ts";
 import { stepFileName, type Access, type Recipe, type Service, type Step } from "./recipe.ts";
@@ -995,7 +996,14 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   return errors;
 }
 
-export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): Promise<Finished> {
+/**
+ * Set by a worker that collects proof from the runner's manifest. A worker without it copies only top-level
+ * files with plain names, so without it the runner judges proof as before the manifest: a cited file must be
+ * one such a worker copies.
+ */
+export const PROOF_MANIFEST_ENV = "GESPANN_PROOF_MANIFEST";
+
+export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, manifestCollector = process.env[PROOF_MANIFEST_ENV] === "1"): Promise<Finished> {
   mkdirSync(ctx.work, { recursive: true });
   const timing = snapshotTimings(ctx.work);
   useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
@@ -1027,7 +1035,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
     const progress = readIfPresent(join(ctx.work, "progress.json"));
     judged = judge(
       readIfPresent(file) ?? null,
-      (f) => proofOk(join(ctx.out, f)),
+      manifestCollector ? null : (f) => legacyCollected(ctx.out, f),
       issues.map((i) => i.ref),
       flagKeys(ctx),
       images.map((i) => i.file),
@@ -1057,6 +1065,24 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   if (access.length) judged.access = access;
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
+  try {
+    // Without the announcement the manifest is only a record for the server: an older worker saves it
+    // unchecked, and a newer server checks the files that worker copied against it.
+    judged.proofManifest = await writeProofManifest(ctx.out, judged.verdict);
+    if (judged.proofManifest.signatureOnly) log(ctx, "Image decoder unavailable; checked image signatures and sizes instead.");
+    const missing = judged.proofManifest.entries.filter((e) => e.role === "proof" && e.reason);
+    if (manifestCollector && missing.length && outcome === "PASS") {
+      outcome = judged.outcome = "BLOCKED";
+      judged.problems.push(...missing.map((e) => `Missing proof "${e.path}": ${e.reason}.`));
+    }
+  } catch (err) {
+    const missing = manifestCollector && judged.verdict ? missingProofProblems(judged.verdict, (path) => legacyCollected(ctx.out, path)) : [];
+    if (missing.length) {
+      judged.problems.push(...missing);
+      outcome = judged.outcome = "FAIL";
+    }
+    log(ctx, `Could not write the proof manifest. Using legacy collection: ${String(err)}`);
+  }
   const result: Finished = { judged, alongside, outcome, teardownErrors };
   writeJson(join(ctx.work, "result.json"), { ...result, timing: timing.result() });
   return result;
@@ -1155,23 +1181,6 @@ function flagKeys(ctx: RunContext): string[] {
     return Array.isArray(list) ? list.map((f) => String(f?.key ?? "")).filter(Boolean) : [];
   } catch {
     return [];
-  }
-}
-
-/** A proof file exists; an image must also start like a PNG, JPEG, GIF or WebP. */
-export function proofOk(path: string): boolean {
-  try {
-    if (!statSync(path).isFile()) return false;
-    if (!/\.(png|jpe?g|gif|webp)$/i.test(path)) return true;
-    const head = Buffer.alloc(12);
-    const fd = openSync(path, "r");
-    const n = readSync(fd, head, 0, 12, 0);
-    closeSync(fd);
-    const hex = head.subarray(0, n).toString("hex");
-    const text = head.subarray(0, n).toString("latin1");
-    return hex.startsWith("89504e470d0a1a0a") || hex.startsWith("ffd8ff") || text.startsWith("GIF87a") || text.startsWith("GIF89a") || (n === 12 && text.startsWith("RIFF") && text.slice(8, 12) === "WEBP");
-  } catch {
-    return false;
   }
 }
 

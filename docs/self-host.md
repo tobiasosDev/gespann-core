@@ -126,7 +126,7 @@ The orchestrator:
 | `SANDBOX_PROVIDER` | `docker`, `ssh` or `remote` ([Sandboxes](#sandboxes)). Without a provider, jobs stay queued |
 | `SANDBOX_PROVIDER_BY_USER` | other providers for some users, e.g. `alice=ssh` ([Several providers](#several-providers)) |
 | `SANDBOX_PROVIDER_MACOS` | `ssh` or `remote`: sandboxes for projects that run on macOS: iOS apps ([macOS](#macos)). Without it, their jobs stay queued |
-| `GESPANN_REF` | git ref of gespann-core that sandboxes install (default `main`) |
+| `GESPANN_REF` | git ref of gespann-core that sandboxes install (default `main`). Pin it to the release you deploy ([Upgrading](#upgrading)) |
 | `MAX_PARALLEL_JOBS` | how many jobs each sandbox provider runs at once ([Parallel jobs](#parallel-jobs)); default: computed from its host, or what a sandbox service allows |
 | `UI_URL` | where the orchestrator reaches the UI (default `BASE_URL`) |
 | `HEALTH_PORT` | port of its `GET /healthz` (default 3001, loopback in development) |
@@ -135,6 +135,21 @@ The orchestrator:
 | `SSH_ALLOW_FORKS` | operator opt-in: `1` lets an `ssh` provider also test pull requests from forks. Off by default, because the `ssh` host keeps projects apart only by folder ([Pull requests from forks](#pull-requests-from-forks)) |
 
 Restarting or redeploying either service never loses a job. Every long step runs as a background process in the sandbox; when the orchestrator stops (a deploy, a crash), the next one picks each job up where it was and attaches to what still runs. While the UI is down, the orchestrator waits for it, up to 20 minutes per call; a longer outage can fail the job. A job taken over more than ten times fails instead of starting again.
+
+## Upgrading
+
+Three parts change version separately: the UI server, the orchestrator, and the runner (the `gespann` CLI inside each sandbox). The orchestrator installs the runner into every new sandbox from `GESPANN_REF`, default `main`. Without a pin, a change merged into `main` reaches your sandboxes at once, while your server and orchestrator keep the version you deployed until your next deploy, possibly for days.
+
+Pin `GESPANN_REF` to the release you deploy (a tag or a commit), and move it with each deploy, after the server and the orchestrator. Lite bundles its runner and needs no pin.
+
+Server and orchestrator can be upgraded in either order:
+
+- **CI decisions.** A newer orchestrator falls back to the older server's `/await-checks`. An older orchestrator gets that same answer from a newer server, which applies the wait or the skip itself, so a red CI or a BLOCKED result still ends the run.
+- **Proof.** The runner checks proof for the orchestrator that started it. A newer orchestrator tells it that it collects proof by the runner's manifest. Without that, the runner uses the previous rules: a cited file must be a top-level file the older orchestrator copies, otherwise the run fails. A newer server checks a PASS from an older orchestrator against the cited files it actually received and saves BLOCKED when one is missing or differs. A newer orchestrator with an older server checks collected proof itself.
+
+With server and orchestrator both older than the runner, nothing newer runs after the runner: a cited file lost after the runner finished can still pass, as before. Pinning `GESPANN_REF` avoids that state.
+
+Keep the shared `DATA_DIR` and session secret across upgrades. Schema changes are applied automatically.
 
 ## Sandboxes
 

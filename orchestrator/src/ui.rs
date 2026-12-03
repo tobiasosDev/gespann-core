@@ -142,6 +142,8 @@ impl Ui {
             if matches!(reply.get("error").and_then(Value::as_str), Some("job not found" | "run not found" | "job for this run not found")) {
                 return Err(Failure::Fatal(MissingTarget(err).into()));
             }
+            // Rolling upgrade: only this optional route may be absent on the previous server.
+            if path.ends_with("/judge-proof") { return Ok(Value::Null); }
             return Err(Failure::NotFound(err));
         }
         if status.is_server_error() || status.as_u16() == 429 {
@@ -280,6 +282,9 @@ impl Ui {
     pub async fn context(&self, run_id: i64) -> Result<Context> {
         let v = self.get(&format!("/internal/runs/{run_id}/context")).await?;
         Ok(serde_json::from_value(v)?)
+    }
+    pub async fn judge_proof(&self, run_id: i64, judged: &Value, manifest: &Value) -> Result<Value> {
+        self.post(&format!("/internal/runs/{run_id}/judge-proof"), json!({ "judged": judged, "manifest": manifest })).await
     }
     pub async fn report(&self, run_id: i64, job_id: i64, judged: Option<&Value>, files: &[String]) -> Result<()> {
         let body = json!({ "jobId": job_id, "judged": judged, "files": files });

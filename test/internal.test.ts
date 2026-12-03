@@ -323,6 +323,54 @@ test("internal API: report publishes the saved verdict once", async () => {
   assert.match(db.job(job)?.log ?? "", /this result is no longer current/);
 });
 
+test("internal API: a manifest PASS from an older worker is published only with every cited file on the server", async () => {
+  const png = Buffer.from("89504e470d0a1a0a0000000d", "hex");
+  const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+  const entry = (path: string, bytes: Buffer, role: "proof" | "artifact" | "control" = "proof") => ({ path, role, size: bytes.length, sha256: sha(bytes) });
+  const cases = [
+    { name: "complete", proof: ["cart.png"], disk: { "cart.png": png }, outcome: "PASS", conclusion: "success" },
+    { name: "nested citation an older worker never copies", proof: ["shots/cart.png"], disk: {}, outcome: "BLOCKED", conclusion: "neutral" },
+    { name: "file lost after the manifest", proof: ["cart.png", "gone.png"], disk: { "cart.png": png }, outcome: "BLOCKED", conclusion: "neutral" },
+    { name: "different bytes on the server", proof: ["cart.png"], disk: { "cart.png": Buffer.from("not the tested file") }, outcome: "BLOCKED", conclusion: "neutral" },
+  ] as const;
+  for (const c of cases) {
+    const { config, db, p, run, gh, call } = setup();
+    const job = db.enqueue(p, "run", run);
+    db.updateRun(run, { check_run_id: 31 });
+    const judged = judge(JSON.stringify({ verdict: "PASS", summary: "Checkout works.", checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: c.proof }], proof: c.proof }), null);
+    judged.proofManifest = { version: 1, entries: c.proof.map((path) => entry(path, png)) };
+    const dir = join(config.dataDir, "runs", String(run));
+    mkdirSync(dir, { recursive: true });
+    for (const [file, bytes] of Object.entries(c.disk)) writeFileSync(join(dir, file), bytes);
+    const files = [...Object.keys(c.disk), "verdict.json"];
+    writeFileSync(join(dir, "verdict.json"), JSON.stringify(judged.verdict));
+    db.updateRun(run, { status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(files) });
+    assert.equal(db.run_(run)?.outcome, "BLOCKED", `${c.name}: held in the same write until the server checked the files`);
+    assert.equal(JSON.parse(db.run_(run)?.verdict ?? "null").verdict.verdict, "BLOCKED");
+    await call("POST", `/internal/runs/${run}/report`, { jobId: job });
+    const saved = db.run_(run);
+    assert.equal(saved?.outcome, c.outcome, c.name);
+    const after = JSON.parse(saved?.verdict ?? "null");
+    assert.equal(after.verdict.verdict, c.outcome);
+    assert.equal(after.proofPending, undefined);
+    assert.equal(gh.checks.at(-1)?.conclusion, c.conclusion, c.name);
+    if (c.outcome === "BLOCKED") assert.match(after.problems.join("\n"), /Missing proof/);
+    // Saving the settled result again does not hold it a second time.
+    db.updateRun(run, { status: "done" });
+    assert.equal(db.run_(run)?.outcome, c.outcome);
+  }
+
+  // A worker that collected the manifest, and a runner without one, keep their PASS.
+  for (const manifest of [{ version: 1, collected: true, entries: [entry("cart.png", png)] }, undefined]) {
+    const { db, p, run } = setup();
+    const judged = judge(JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass", proof: ["cart.png"] }], proof: ["cart.png"] }), () => true);
+    if (manifest) judged.proofManifest = manifest as typeof judged.proofManifest;
+    db.enqueue(p, "run", run);
+    db.updateRun(run, { status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(["cart.png"]) });
+    assert.equal(db.run_(run)?.outcome, "PASS");
+  }
+});
+
 test("internal API: the PR check includes the full recipe validation error", async () => {
   const { config, db, p, run, gh, call } = setup();
   const file = join(config.dataDir, "verify.yml");

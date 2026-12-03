@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -187,7 +188,7 @@ test("a Linear goal links to its issue: finish adds the url, the PR comment link
   assert.ok((await prepare(c, r)).ok);
   mkdirSync(c.out, { recursive: true });
   writeFileSync(join(c.work, "issues.json"), JSON.stringify([{ ref: "#2", url: "https://github.com/acme/shop/issues/2" }, { ref: "ENG-12", url: "https://linear.app/acme/issue/ENG-12/x" }]));
-  writeFileSync(join(c.out, "a.png"), Buffer.from("89504e470d0a1a0a", "hex"));
+  writeFileSync(join(c.out, "a.png"), readFileSync(new URL("fixtures/screenshot.png", import.meta.url)));
   const goal = (issue: string) => ({ issue, goal: "it works", observed: "it works", result: "met", proof: ["a.png"] });
   const check = { expect: "Export works", observed: "CSV downloaded", result: "pass", proof: ["a.png"] };
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "s", checks: [check], goals: [goal("#2"), goal("eng-12")], proof: ["a.png"] }));

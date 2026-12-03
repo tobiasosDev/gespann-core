@@ -232,7 +232,7 @@ test("finish requires an entry for each image in references.json and names where
   assert.ok((await prepare(c, recipe)).ok);
   mkdirSync(c.out, { recursive: true });
   writeFileSync(join(c.work, "references.json"), JSON.stringify([{ file: "reference-1.png", from: "#12", alt: "" }, { file: "reference-2.png", from: "PR", alt: "" }, { file: "../evil.png", from: "PR", alt: "" }]));
-  writeFileSync(join(c.out, "cart.png"), PNG);
+  writeFileSync(join(c.out, "cart.png"), readFileSync(new URL("fixtures/screenshot.png", import.meta.url)));
   writeFileSync(join(c.out, "verdict.json"), verdict("PASS", [target]));
   const f = await finish(c, recipe, 1000);
   assert.equal(f.outcome, "FAIL");

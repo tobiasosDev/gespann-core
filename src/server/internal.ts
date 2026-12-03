@@ -1,6 +1,9 @@
 import { waitPhase } from "./timings.ts";
 import { checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { readPrState } from "./pulls.ts";
+import { judgeProof, settleProof } from "./judge-proof.ts";
+import type { ProofManifest } from "../verify/proof.ts";
+import type { Judged } from "../verify/verdict.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import type { Context, Hono } from "hono";
@@ -380,11 +383,20 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }
   });
 
+  app.post("/internal/runs/:id/judge-proof", async (c) => {
+    if (!runOf(c)) return notFound(c, "run");
+    const { judged, manifest } = await c.req.json<{ judged: Judged; manifest: ProofManifest }>();
+    return c.json(judgeProof(judged, manifest));
+  });
+
   app.post("/internal/runs/:id/report", async (c) => {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
     // No check, no comment, no gate: the calling agent reads the result over MCP.
-    if (found.p.source) return c.json({});
+    if (found.p.source) {
+      settleProof(db, config.dataDir, found.run.id);
+      return c.json({});
+    }
     const body = await c.req.json<{ jobId?: number }>();
     const jobId = Number(body.jobId);
     const log = (s: string) => (Number.isInteger(jobId) && jobId > 0 ? db.appendLog(jobId, s) : undefined);

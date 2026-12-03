@@ -593,6 +593,21 @@ export class Db {
             error = case when due = '9999' then null else error end,
             due = case when due = '9999' then '' else due end;
       end`);
+    // An orchestrator without manifest collection saves a manifest-bearing PASS whose cited files it may never
+    // have copied. In the same transaction as that write, the run is held as BLOCKED until the server has
+    // checked the cited files it actually holds (settleProof). Manifests a worker collected say so.
+    this.sql.exec(`
+      drop trigger if exists hold_uncollected_proof;
+      create trigger hold_uncollected_proof after update of status, outcome, verdict on runs
+      when new.status = 'done' and new.outcome = 'PASS' and json_valid(new.verdict)
+        and json_type(new.verdict, '$.proofManifest') = 'object'
+        and json_extract(new.verdict, '$.proofManifest.collected') is not 1
+        and json_extract(new.verdict, '$.proofChecked') is null
+      begin
+        update runs set outcome = 'BLOCKED',
+          verdict = json_set(new.verdict, '$.proofPending', json('true'), '$.outcome', 'BLOCKED', '$.verdict.verdict', 'BLOCKED')
+          where id = new.id;
+      end`);
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
     if (!hcols.has("target_branch")) this.sql.exec("alter table holds add column target_branch text");
     if (!hcols.has("comment_id")) this.sql.exec("alter table holds add column comment_id integer");
@@ -1347,6 +1362,11 @@ export class Db {
   /** Marks the job's end as told to the server module; false when it already was. */
   noteEnded(id: number): boolean {
     return Number(this.sql.prepare("update jobs set ended_noted = ? where id = ? and ended_noted is null").run(now(), id).changes) > 0;
+  }
+
+  /** Saves the server's proof check of a held run, unless the run changed since `verdict` was read. */
+  settleProof(id: number, verdict: string, outcome: "PASS" | "BLOCKED", settled: string): boolean {
+    return this.run("update runs set outcome = ?, verdict = ? where id = ? and status = 'done' and verdict = ?", outcome, settled, id, verdict) > 0;
   }
 
   appendLog(id: number, line: string): void {

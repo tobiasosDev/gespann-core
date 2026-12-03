@@ -173,14 +173,17 @@ export function Run({ id }: { id: number }) {
   const v = r.verdict?.verdict ?? null;
   const src = (f: string) => `/proof/${r.token}/${encodeURIComponent(f)}`;
   const has = (f: string) => r.files.includes(f);
+  const attachments = r.verdict?.attachments?.filter((a) => has(a.file)) ?? [];
   // A cut-out of one screen size (`checkout.size-phone-s.png`) is shown with the file it was cut from.
   // The images of the PR and its issues (`reference-1.png`) show as targets, not among the tester's screenshots.
   const references = v?.references ?? [];
   const targets = references.filter((x) => x.target);
   // change.gif is the PR comment's sped-up GIF of the video, no screenshot.
-  const images = r.files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f) && f !== "change.gif" && !sizeOfFile(f) && !/^(private-)?reference-\d+\./.test(f));
+  const mapped = r.verdict?.cuts;
+  const isCut = (file: string) => mapped ? mapped.some((c) => c.file === file) : !!sizeOfFile(file);
+  const images = r.files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f) && f !== "change.gif" && !isCut(f) && !/^(private-)?reference-\d+\./.test(f));
   const isImage = (f: string) => images.includes(f);
-  const videos = r.files.filter((f) => /\.(mp4|webm)$/i.test(f) && !sizeOfFile(f));
+  const videos = r.files.filter((f) => /\.(mp4|webm)$/i.test(f) && !isCut(f));
   // change.mp4 is the part of the recording that shows what the PR changes (orchestrator/src/jobs/run.rs).
   const clip = videos.find((f) => f === CLIP);
   const whole = videos.find((f) => !CLIPS.has(f));
@@ -189,7 +192,7 @@ export function Run({ id }: { id: number }) {
   const short = pair || !!clip;
   const video = short && !wholeTest ? (pair ? null : clip) : (whole ?? clip);
   // The video on screen, cut to each screen size of the mirror (src/verify/sizes.ts).
-  const videoCuts = cutsOf(r.files, video);
+  const videoCuts = cutsOf(r.files, video, mapped);
   const bySize = videoCuts.length > 0 && !together;
   const hasVideo = pair || !!video;
   const live = r.status === "queued" || r.status === "running";
@@ -235,7 +238,7 @@ export function Run({ id }: { id: number }) {
     if (it.kind === "target" && has(it.ref.image)) return it.ref.image;
     if (it.kind === "flag") return flagShots.find((f) => f.flag === it.flag)?.states.flatMap((s) => s.files)[0] ?? null;
     const first = proofOf(it)[0];
-    return first ? thumbOf(r.files, first.file) : null;
+    return first ? thumbOf(r.files, first.file, mapped) : null;
   };
   const resultOf = (it: Item): Check["result"] | undefined =>
     it.kind === "check"
@@ -311,7 +314,7 @@ export function Run({ id }: { id: number }) {
       <div className="flex flex-wrap items-start gap-3 p-4 sm:flex-nowrap">
         {[...videoCuts].reverse().map((c) => {
           // Before it plays, each size shows the first screenshot at that size.
-          const still = images.map((f) => cutsOf(r.files, f).find((x) => x.size.id === c.size.id)).find(Boolean);
+          const still = images.map((f) => cutsOf(r.files, f, mapped).find((x) => x.size.id === c.size.id)).find(Boolean);
           return (
             <figure key={c.file} {...sizeCell(c.size)}>
               <figcaption className="mb-1.5 text-small leading-tight text-muted-foreground">
@@ -368,7 +371,7 @@ export function Run({ id }: { id: number }) {
                   <span className="min-w-0">{stateLabel(st.state)}</span>
                 </h4>
                 {st.files.length ? (
-                  <ProofShots
+                  <ProofShots mapped={mapped}
                     shots={st.files.map((x) => {
                       const c = checks.find((k) => k.proof?.includes(x) && k.flag === it.flag && k.state === st.state);
                       return { file: x, caption: c?.expect ?? x, ...(c ? { result: c.result } : {}) };
@@ -405,7 +408,7 @@ export function Run({ id }: { id: number }) {
           </div>
           <div className="mt-5">
             {shots.length ? (
-              <ProofShots shots={shots} files={r.files} src={src} label={() => <p className="mb-1.5 text-small font-medium">The copy</p>} />
+              <ProofShots mapped={mapped} shots={shots} files={r.files} src={src} label={() => <p className="mb-1.5 text-small font-medium">The copy</p>} />
             ) : (
               <p className="text-body text-muted-foreground">{missing}</p>
             )}
@@ -431,7 +434,7 @@ export function Run({ id }: { id: number }) {
     return (
       <>
         {head(title, body)}
-        <div className="mt-4">{shots.length ? <ProofShots shots={shots} files={r.files} src={src} /> : <p className="text-body text-muted-foreground">{missing}</p>}</div>
+        <div className="mt-4">{shots.length ? <ProofShots mapped={mapped} shots={shots} files={r.files} src={src} /> : <p className="text-body text-muted-foreground">{missing}</p>}</div>
       </>
     );
   };
@@ -599,6 +602,11 @@ export function Run({ id }: { id: number }) {
       ) : null}
 
       {/* The log is for digging; a run without a verdict opens it, since it says why. */}
+      {attachments.length > 0 && (
+        <Section icon={<ExternalLink className="size-4" />} title="Attachments" count={attachments.length}>
+          {attachments.map(({ path, file }) => <a key={file} href={src(file)} className="block break-all py-1 underline">{path}</a>)}
+        </Section>
+      )}
       <details className="group border-t border-border" open={!v}>
         <summary className="flex cursor-pointer list-none items-center gap-2.5 py-3 text-body text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
           <SquareTerminal className="size-4" aria-hidden />
@@ -767,7 +775,7 @@ export function Run({ id }: { id: number }) {
       {r.publicationError && <Log text={r.publicationError} className="mb-4 border-bad/40 text-bad" />}
       {r.verdict?.problems.length ? (
         <Card className="mb-4 border-bad/40">
-          <CardHeader title="Verdict rejected" description="The tester's verdict broke the rules, so the run counts as FAIL." />
+          <CardHeader title={r.outcome === "BLOCKED" ? "Proof incomplete" : "Verdict rejected"} />
           <ul className="list-disc px-8 py-3 text-body text-bad">
             {r.verdict.problems.map((p) => (
               <li key={p}>{p}</li>

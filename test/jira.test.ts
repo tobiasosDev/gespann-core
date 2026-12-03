@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -298,7 +299,7 @@ test("a goal from a self-hosted Jira over http keeps its link on the run and in 
   assert.ok((await prepare(c, r)).ok);
   mkdirSync(c.out, { recursive: true });
   writeFileSync(join(c.work, "issues.json"), JSON.stringify([{ ref: "FIX-42", url: "http://jira.internal:8080/browse/FIX-42" }, { ref: "X-1", url: "javascript:alert(1)" }]));
-  writeFileSync(join(c.out, "a.png"), Buffer.from("89504e470d0a1a0a", "hex"));
+  writeFileSync(join(c.out, "a.png"), readFileSync(new URL("fixtures/screenshot.png", import.meta.url)));
   const goal = (issue: string) => ({ issue, goal: "it works", observed: "it works", result: "met", proof: ["a.png"] });
   const check = { expect: "Export works", observed: "CSV downloaded", result: "pass", proof: ["a.png"] };
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "s", checks: [check], goals: [goal("FIX-42"), goal("X-1")], proof: ["a.png"] }));

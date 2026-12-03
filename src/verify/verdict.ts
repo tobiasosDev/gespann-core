@@ -1,3 +1,5 @@
+import { proofGroups, proofPath, type ProofManifest } from "./proof.ts";
+
 export type VerdictKind = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
 export type CheckResult = "pass" | "fail" | "blocked" | "not_applicable";
 export type GoalResult = "met" | "missed" | "blocked";
@@ -129,6 +131,9 @@ export interface DataState {
 }
 
 export interface Judged {
+  proofManifest?: ProofManifest;
+  cuts?: { from: string; id: string; file: string }[];
+  attachments?: { path: string; file: string }[];
   /** The verdict as written, when it was readable at all. */
   verdict: Verdict | null;
   /** What the run counts: the written verdict, or FAIL when the file is missing or rejected. */
@@ -315,7 +320,7 @@ function validateSkip(v: Entry, problems: string[]): void {
  * match fails the PR like a missed goal. Progress checks are reconciled with this attempt's verdict
  * by ID before a repair merges results from the previous attempt.
  */
-export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = [], attempt: { progress?: string; observedProgress?: string; settled?: Entry } = {}): Judged {
+export function judge(raw: string | null, proofExists: ((file: string) => boolean) | null, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = [], attempt: { progress?: string; observedProgress?: string; settled?: Entry } = {}): Judged {
   const focused = new Set(focus.map(sameCheck));
   if (raw === null) return { verdict: null, outcome: "FAIL", problems: ["the tester wrote no verdict.json"] };
   let v: unknown;
@@ -440,10 +445,14 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (issues.length && (!goals.length || goals.some((g) => g.result !== "met"))) problems.push("SKIP although the PR resolves an issue whose goal was not met");
     if (targets.some((r) => r.result !== "met")) problems.push("SKIP although a target image was not matched");
   }
-  const all = [...proof, ...checks.flatMap((c) => c.proof ?? []), ...goals.flatMap((g) => g.proof ?? []), ...refs.flatMap((r) => r.proof ?? [])];
-  const missing = [...new Set(all.filter((f) => f.includes("/") || f.startsWith(".") || !proofExists(f)))];
-  if (missing.length) problems.push(`proof files missing: ${missing.join(", ")}`);
+  if (proofExists) problems.push(...missingProofProblems(verdict, proofExists));
   return { verdict, outcome: problems.length ? "FAIL" : (kind as VerdictKind), problems, ...(notes.length ? { notes } : {}) };
+}
+
+export function missingProofProblems(verdict: Verdict, exists: (file: string) => boolean): string[] {
+  const paths = new Set(proofGroups(verdict).flatMap(group => group.proof ?? []));
+  const missing = [...paths].filter(path => !proofPath(path) || !exists(path));
+  return missing.length ? [`proof files missing: ${missing.join(", ")}`] : [];
 }
 
 /** Where the orchestrator leaves what the first test settled, in the second test's work dir. */
