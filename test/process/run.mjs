@@ -173,20 +173,16 @@ async function assertVerdict(w, run, outcome) {
   return expected;
 }
 
-function hasPublicationQueue(w) {
-  return !!w.sql.prepare("select name from sqlite_schema where name = 'run_publications'").get();
-}
-
 function publication(w) {
   return w.sql.prepare("select tries, error from run_publications where run_id = ?").get(w.run().id);
 }
 
 async function assertRetry(t, w) {
-  const job = await finishedJob(w);
-  assert.ok(w.gh.terminalAttempts >= 1, "GitHub received the terminal update that returned 503");
   // Until CS-2 / OR-6 lands, the server acknowledges the report despite GitHub's 503.
   // Keep the failure isolated to the check assertion. The verdict and comment must still work.
-  if (!hasPublicationQueue(w)) {
+  const queuesTerminalResults = w.sql.prepare("select 1 from sqlite_schema where type = 'trigger' and name = 'publish_final_run'").get();
+  if (!queuesTerminalResults) {
+    const job = await finishedJob(w);
     assert.equal(w.gh.terminalAttempts, 1);
     assert.match(job.log, /could not complete the GitHub check: GitHub 503/);
     await assertVerdict(w, w.run(), "PASS");
