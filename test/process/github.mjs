@@ -25,7 +25,15 @@ export async function github(t, { fork = false, failPublication = false, beforeC
     const json = (body, status) => ({ body, status });
     if (method === "POST" && path === "/app/installations/9/access_tokens") {
       assert.match(headers.authorization, /^Bearer .+\..+\..+$/);
+      if (body?.repository_ids) {
+        assert.deepEqual(body, { repository_ids: [repo.id], permissions: { contents: "read" } });
+        return json({ token: "fixture-checkout-token", repositories: [{ id: repo.id }], permissions: { contents: "read" } }, 201);
+      }
       return json({ token: "fixture-installation-token", expires_at: "2099-01-01T00:00:00Z" }, 201);
+    }
+    if (method === "DELETE" && path === "/installation/token") {
+      assert.equal(headers.authorization, "Bearer fixture-checkout-token");
+      return { status: 204 };
     }
     assert.equal(headers.authorization, "Bearer fixture-installation-token");
     if (method === "GET" && path === `${prefix}/pulls/7`) return json(pr);

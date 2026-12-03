@@ -151,6 +151,8 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     renameSync(temp, stateFile);
   }
 
+  let nextCheckoutToken = 0;
+  const checkoutTokens = new Set();
   async function api(target, options = {}) {
     const url = new URL(target);
     const path = url.pathname;
@@ -168,9 +170,18 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     }
     if (url.origin !== "https://api.github.com") return json({ message: "External requests are unavailable in the fixture" }, 404);
     if (path === `/app/installations/${installation}/access_tokens` && method === "POST") {
+      if (data.repository_ids) {
+        const selected = repositories.filter((repo) => data.repository_ids.includes(repo.id));
+        const token = `fixture-checkout-token-${++nextCheckoutToken}`;
+        checkoutTokens.add(`Bearer ${token}`);
+        return json({ token, repositories: selected, permissions: { contents: "read" } });
+      }
       return json({ token: installationToken, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
     }
     const bearer = options.headers?.Authorization;
+    if (method === "DELETE" && path === "/installation/token") {
+      return checkoutTokens.delete(bearer) ? new Response(null, { status: 204 }) : json({ message: "Invalid checkout token" }, 401);
+    }
     const account = accounts.find((account) => bearer === `Bearer ${tokenFor(account)}`);
     if (account && method === "GET") {
       if (path === "/user") return json(account);
