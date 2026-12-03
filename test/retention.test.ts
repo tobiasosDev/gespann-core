@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github } from "../src/server/github.ts";
-import { sweepMedia } from "../src/server/retention.ts";
+import { privateInputSweep, sweepMedia } from "../src/server/retention.ts";
 
 const DAY = 86_400_000;
 
@@ -92,4 +92,30 @@ test("MEDIA_RETENTION_DAYS: 10 by default, merged PRs 90, off keeps media, anyth
   assert.equal(loadConfig({ MEDIA_RETENTION_DAYS: "30" }).mediaRetentionDays, 30);
   assert.equal(loadConfig({ MEDIA_RETENTION_DAYS: "off" }).mediaRetentionDays, null);
   assert.throws(() => loadConfig({ MEDIA_RETENTION_DAYS: "ten" }), /MEDIA_RETENTION_DAYS/);
+});
+
+test("temporary tracker images are removed for terminal and missing runs independently of proof retention", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "gespann-tracker-retention-"));
+  const db = new Db(":memory:");
+  try {
+    const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
+    const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
+    const runs = ["running", "done", "failed", "cancelled"].map((status, i) => {
+      const id = db.createRun({ project_id: p, pr: i + 1, title: null, head: "h", base: "b", base_ref: "main", token: String(i).repeat(32) });
+      db.updateRun(id, { status: status as "running" | "done" | "failed" | "cancelled" });
+      return String(id);
+    });
+    const dirs = [...runs, "10000"].map((id) => join(dataDir, "runs", id));
+    for (const dir of dirs) {
+      mkdirSync(join(dir, ".tracker-inputs"), { recursive: true });
+      writeFileSync(join(dir, ".tracker-inputs", "private-reference-1.png"), "x");
+      writeFileSync(join(dir, "private-reference-2.jpg"), "old");
+      writeFileSync(join(dir, "reference-1.png"), "proof");
+    }
+    assert.equal(privateInputSweep({ db, dataDir })(), false, "finished in one batch");
+    assert.equal(existsSync(join(dirs[0]!, ".tracker-inputs")), true);
+    for (const dir of dirs.slice(1)) assert.deepEqual(readdirSync(dir), ["reference-1.png"]);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });

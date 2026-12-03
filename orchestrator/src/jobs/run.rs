@@ -929,7 +929,16 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             let mut given = vec![];
             for r in pr.references.iter().filter(|r| is_given(&r.file)) {
                 // A target the tester never sees cannot be checked: the attempt fails instead of passing without it.
-                let bytes = std::fs::read(format!("{local}/{}", r.file)).map_err(|e| anyhow!("could not hand {} to the tester: {e}", r.file))?;
+                let read = || {
+                    if r.file.starts_with("private-") {
+                        match std::fs::read(format!("{local}/.tracker-inputs/{}", r.file)) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // Before the private directory existed.
+                            other => return other,
+                        }
+                    }
+                    std::fs::read(format!("{local}/{}", r.file))
+                };
+                let bytes = read().map_err(|e| anyhow!("could not hand {} to the tester: {e}", r.file))?;
                 sb.write_file(&b.id, &format!("{dir}/work/references/{}", r.file), &bytes).await?;
                 given.push(json!({ "file": r.file, "from": r.from, "alt": r.alt }));
             }
