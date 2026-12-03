@@ -340,7 +340,8 @@ pub(crate) fn bundle_fetch_script(repo: &str, bundle: &str) -> String {
 const CLEANUP_BUDGET: Duration = Duration::from_secs(120);
 
 fn cleanup_work(cx: &Cx<'_>, slot: &Slot, remove: bool, teardown: Option<String>) -> Result<SlotCleanup> {
-    let provider = cx.ctx.pool.key_of(cx.sb()).context("the cleanup provider is missing from the pool")?;
+    let provider = cx.ctx.pool.provider_of(cx.sb())
+        .context("the cleanup provider is missing from the pool")?.cleanup_key();
     Ok(SlotCleanup { slot_id: slot.id, sandbox_id: slot.sandbox_id.clone(), provider, remove, teardown })
 }
 
@@ -385,7 +386,7 @@ pub(crate) fn quarantine_teardown(cx: &Cx<'_>, b: &Sbx, command: &str, run: Opti
 }
 
 pub(crate) async fn retry_slot_cleanup(ctx: &crate::Ctx, work: &SlotCleanup, escalate: bool) -> Result<()> {
-    let provider = ctx.pool.providers().iter().find(|p| p.key() == work.provider).context("the original cleanup provider is unavailable")?;
+    let provider = ctx.pool.providers().iter().find(|p| p.matches_cleanup_key(&work.provider)).context("the original cleanup provider is unavailable")?;
     let sb = provider.sb.as_ref();
     let id = &work.sandbox_id;
     let ssh = provider.spec == "ssh";

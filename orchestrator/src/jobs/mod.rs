@@ -321,6 +321,9 @@ async fn release_slots(cx: &Cx<'_>) {
 
 pub(crate) const SLOT_CLEANUP_ATTEMPTS: u32 = 3;
 
+pub(crate) const SSH_CLEANUP_ACTION: &str =
+    "Ask the operator to clear leftover processes, containers and occupied ports, and fix any failing recipe teardown.";
+
 /// Retry quarantined sandboxes outside the queue, even if their slot is gone.
 pub async fn sweep_sandboxes(ctx: &Ctx) {
     use futures::{stream, StreamExt};
@@ -336,7 +339,7 @@ pub async fn sweep_sandboxes(ctx: &Ctx) {
             let (level, action) = if attempts < SLOT_CLEANUP_ATTEMPTS {
                 ("warn", "Sandbox remains quarantined. Cleanup will retry.")
             } else if work.provider.ends_with(":ssh") {
-                ("error", "SSH host degraded. Jobs for this project must wait. Check the sandbox's leftover processes, containers and ports.")
+                ("error", "SSH host degraded. New jobs for this project fail until cleanup is confirmed. Check the sandbox for leftover processes, containers, occupied ports and failing recipe teardown.")
             } else {
                 ("error", "Sandbox remains quarantined. Deletion will retry with the original provider.")
             };

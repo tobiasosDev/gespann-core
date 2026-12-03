@@ -205,6 +205,15 @@ impl ShellSandboxes for Ssh {
 
 #[async_trait]
 impl Sandboxes for Ssh {
+    fn ssh_target(&self) -> Option<String> {
+        let port = &self.o.port;
+        Some(if port.is_empty() || port == "22" {
+            self.o.host.clone()
+        } else {
+            format!("{} (port {port})", self.o.host)
+        })
+    }
+
     fn public(&self, text: &str) -> String {
         public_text(&self.o.host, text)
     }

@@ -113,6 +113,9 @@ impl Running {
 /// Runs until `shutdown` is cancelled, then stops claiming, aborts its job tasks (their background
 /// processes keep running), releases its leases and returns.
 pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::CancellationToken) {
+    if let Err(e) = reconcile_ssh_on_startup(&ctx) {
+        crate::log("error", &format!("could not reconcile SSH quarantines at startup: {e:#}"));
+    }
     let mut running = Running { tasks: JoinSet::new(), jobs: HashMap::new(), provider: HashMap::new() };
     let mut logins: JoinSet<()> = JoinSet::new();
     let mut signing_in: HashMap<Id, i64> = HashMap::new();
@@ -223,9 +226,43 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
     }
 }
 
+/// Forget quarantines of removed SSH hosts before admitting jobs. Their directories are on
+/// the old host, so drop the matching slots without issuing a delete on the replacement.
+fn reconcile_ssh_on_startup(ctx: &Ctx) -> anyhow::Result<()> {
+    use crate::sandbox::Platform;
+
+    for (work, attempts) in ctx.db.ssh_slot_cleanups()? {
+        if let Some(provider) = ctx.pool.providers().iter().find(|p| p.matches_cleanup_key(&work.provider)) {
+            if attempts >= crate::jobs::SLOT_CLEANUP_ATTEMPTS {
+                crate::log("error", &format!("SSH host {} is still degraded at startup. Sandbox {}: {}",
+                    provider.cleanup_key(), work.sandbox_id, crate::jobs::SSH_CLEANUP_ACTION));
+            }
+        } else if ctx.cfg.macos.provider == "ssh" && work.provider.starts_with("macos:") && !ctx.pool.serves(Platform::Macos) {
+            // A configured Mac whose provider failed to initialize is not a removed host.
+            crate::log("error", &format!("Cannot check quarantine of sandbox {} on unavailable SSH provider {} at startup.",
+                work.sandbox_id, work.provider));
+        } else {
+            ctx.db.slot_cleanup_done(&work, true)?;
+            crate::log("error", &format!("Dropped quarantine for sandbox {} on removed SSH provider {}. Check the old host for leftover processes, containers and ports.", work.sandbox_id, work.provider));
+        }
+    }
+    Ok(())
+}
+
 /// One pass: beat, take over stale jobs, claim queued ones.
 fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result<()> {
     ctx.db.beat(instance, &running.ids())?;
+    let attempts = crate::jobs::SLOT_CLEANUP_ATTEMPTS;
+    for key in ctx.db.degraded_ssh_providers(attempts)? {
+        let Some(provider) = ctx.pool.providers().iter().find(|p| p.matches_cleanup_key(&key)) else { continue };
+        // Identify the host by config field on GitHub. The address belongs in the operator log.
+        let host = match provider.platform {
+            crate::sandbox::Platform::Linux => "Linux SSH host (SSH_HOST)",
+            crate::sandbox::Platform::Macos => "macOS SSH host (MACOS_SSH_HOST)",
+        };
+        let error = format!("Sandbox cleanup on the {host} failed after {attempts} attempts. {}", crate::jobs::SSH_CLEANUP_ACTION);
+        ctx.db.fail_jobs_for_ssh_cleanup(&key, attempts, &error)?;
+    }
     // By project: its owner and its platform pick the provider.
     let mut projects: HashMap<i64, Option<usize>> = HashMap::new();
     let mut provider_of = |project: i64| -> anyhow::Result<Option<usize>> {
@@ -297,8 +334,8 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
         // `forks`: whether the UI may start pull requests from forks on it (`Config::forks_on`).
         .map(|p| {
             let mut provider = serde_json::json!({ "spec": p.spec, "platform": p.platform.as_str(), "kind": p.sb.kind(), "parallel": p.parallel.jobs, "why": p.parallel.why, "logins": p.logins, "default": p.default, "forks": ctx.cfg.forks_on(&p.spec) });
-            if degraded.contains(&p.key()) {
-                provider["degraded"] = "SSH cleanup is unconfirmed. Check leftover processes, containers and ports on this host.".into();
+            if degraded.iter().any(|key| p.matches_cleanup_key(key)) {
+                provider["degraded"] = "SSH cleanup is unconfirmed. Affected jobs fail until cleanup is confirmed.".into();
             }
             provider
         })

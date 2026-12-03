@@ -149,6 +149,10 @@ pub trait Sandboxes: Send + Sync {
     fn tester_note(&self) -> Option<String> {
         None
     }
+    /// The configured SSH destination, for cleanup identity and operator logs only.
+    fn ssh_target(&self) -> Option<String> {
+        None
+    }
     /// `text` as users may read it in a job log, a run's error or Settings: without the provider's
     /// internals (an SSH host's address, its directories). The orchestrator's own log keeps them.
     fn public(&self, text: &str) -> String {

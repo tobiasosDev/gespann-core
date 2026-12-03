@@ -30,6 +30,20 @@ impl Provider {
         format!("{}:{}", self.platform.as_str(), self.spec)
     }
 
+    /// Unlike a provider spec, this identifies the configured SSH host across restarts.
+    pub(crate) fn cleanup_key(&self) -> String {
+        match self.sb.ssh_target() {
+            Some(target) => format!("{}:{target}:ssh", self.platform.as_str()),
+            None => self.key(),
+        }
+    }
+
+    pub(crate) fn matches_cleanup_key(&self, key: &str) -> bool {
+        // Older quarantines stored the platform and spec only. Keep them fenced if SSH
+        // is still configured for that platform, as there is no recorded host to compare.
+        self.key() == key || self.cleanup_key() == key
+    }
+
     /// For the log: whom it serves, e.g. "tobi, ops" or "everyone else".
     pub fn serves(&self, named: bool) -> String {
         if self.platform == Platform::Macos {
@@ -95,8 +109,11 @@ impl Pool {
 
     /// The key (`Provider::key`) of the provider whose sandboxes `sb` is, or None.
     pub fn key_of(&self, sb: &dyn Sandboxes) -> Option<String> {
-        let want = sb as *const dyn Sandboxes as *const ();
-        self.providers.iter().find(|p| Arc::as_ptr(&p.sb) as *const () == want).map(Provider::key)
+        self.provider_of(sb).map(Provider::key)
+    }
+
+    pub(crate) fn provider_of(&self, sb: &dyn Sandboxes) -> Option<&Provider> {
+        self.providers.iter().find(|p| std::ptr::addr_eq(p.sb.as_ref(), sb))
     }
 
     pub fn is_empty(&self) -> bool {
