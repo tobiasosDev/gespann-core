@@ -21,6 +21,8 @@ struct Seen {
     busy: usize,
     /// The first `gateway` requests answer 502.
     gateway: usize,
+    /// Disconnect after sending successful headers and a truncated body.
+    truncate: usize,
 }
 
 /// A sandbox service with one sandbox `sbx-1`, as a raw HTTP server.
@@ -57,24 +59,27 @@ async fn service(busy: usize) -> (String, Arc<Mutex<Seen>>) {
                 let line = head.lines().next().unwrap_or("").rsplit_once(' ').map(|(a, _)| a.to_string()).unwrap_or_default();
                 let auth_ok = head.lines().any(|l| l.eq_ignore_ascii_case(&format!("authorization: Bearer {TOKEN}")));
                 let line = line.replacen("/sandboxes-api", "", 1);
-                let (status, reply): (u16, Vec<u8>) = {
+                let (status, reply, truncate): (u16, Vec<u8>, bool) = {
                     let mut st = seen.lock().unwrap();
                     st.lines.push(line.clone());
                     st.bodies.push(serde_json::from_slice(&body).unwrap_or(Value::Null));
                     st.auth_ok.push(auth_ok);
                     if st.busy > 0 {
                         st.busy -= 1;
-                        (503, b"{}".to_vec())
+                        (503, b"{}".to_vec(), false)
                     } else if st.gateway > 0 {
                         st.gateway -= 1;
-                        (502, b"{}".to_vec())
+                        (502, b"{}".to_vec(), false)
                     } else {
-                        answer(&line)
+                        let (status, reply) = answer(&line);
+                        let truncate = st.truncate > 0;
+                        st.truncate = st.truncate.saturating_sub(1);
+                        (status, reply, truncate)
                     }
                 };
                 let out = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", reply.len());
                 let _ = s.write_all(out.as_bytes()).await;
-                let _ = s.write_all(&reply).await;
+                let _ = s.write_all(if truncate { &reply[..1] } else { &reply }).await;
             });
         }
     });
@@ -161,4 +166,17 @@ async fn a_busy_or_deploying_service_is_waited_for() {
     assert_eq!(seen.lock().unwrap().lines.len(), before + 1, "the start was sent once");
     seen.lock().unwrap().gateway = 1;
     assert!(r.exists("sbx-1").await.unwrap(), "a read tries again after a 502");
+}
+
+#[tokio::test]
+async fn a_disconnect_after_headers_retries_reads_but_never_starts_a_process_twice() {
+    let (base, seen) = service(0).await;
+    let remote = Remote::connect(&base, TOKEN).await.unwrap().with_patience(Duration::from_secs(2));
+    seen.lock().unwrap().truncate = 1;
+    assert_eq!(remote.status("sbx-1", 42, 100).await.unwrap().exit_code, Some(3));
+    seen.lock().unwrap().truncate = 1;
+    assert!(remote.start("sbx-1", "codex exec").await.is_err());
+    let st = seen.lock().unwrap();
+    assert_eq!(st.lines.iter().filter(|line| line.starts_with("GET /sandboxes/sbx-1/processes/")).count(), 2);
+    assert_eq!(st.lines.iter().filter(|line| line.as_str() == "POST /sandboxes/sbx-1/processes").count(), 1);
 }
