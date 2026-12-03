@@ -292,8 +292,8 @@ async fn ui_stub(refuse: Option<&'static str>) -> (String, Arc<Mutex<Vec<String>
                     serde_json::json!({ "refused": refuse }).to_string()
                 } else if path.ends_with("/pull") {
                     r#"{"pull":{"state":"open","merged":false,"head":"h"}}"#.to_string()
-                } else if path.ends_with("/await-checks") {
-                    r#"{"step":"go"}"#.to_string()
+                } else if path.ends_with("/ci-decision") {
+                    r#"{"kind":"go"}"#.to_string()
                 } else if path.ends_with("/git-token") {
                     r#"{"token":"ghs_test"}"#.to_string()
                 } else if path.ends_with("/context") {
@@ -419,7 +419,7 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     assert_eq!(reports, 1, "the PR got one report");
     let admits = w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/admit")).count();
     assert_eq!(admits, 1, "the server module was asked once");
-    let checks = w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/await-checks")).count();
+    let checks = w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/ci-decision")).count();
     assert_eq!(checks, 1, "the PR's other checks were asked once: after the takeover the test had started");
     assert_eq!(outbox_ended(&w), 1, "the UI hears once that the job ended");
     let progress: serde_json::Value = serde_json::from_str(run.progress.as_deref().unwrap()).unwrap();

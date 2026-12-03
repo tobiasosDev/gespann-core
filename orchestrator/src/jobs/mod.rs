@@ -19,7 +19,7 @@ use anyhow::{anyhow, Result};
 use crate::db::{self, Job, Project};
 use crate::journal::Journal;
 use crate::sandbox::Sandboxes;
-use crate::ui::Admission;
+use crate::ui::{Admission, CiDecision};
 use crate::{worker, Ctx};
 
 /// One job on its way: what every step needs.
@@ -193,24 +193,27 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             }
             // The other checks first: a run whose CI is red or still running never asks the server module or
             // takes a sandbox. "go" is kept: after a takeover the test has started.
-            let step = match ctx.db.step_get(job.id, "checks")? {
-                Some(_) => "go".to_string(),
-                None => ctx.ui.await_checks(run.id, job.id).await?,
-            };
-            match step.as_str() {
-                "go" => {
-                    ctx.db.step_put(job.id, "checks", "\"go\"")?;
-                    // Passed its CI checks: no longer shown as waiting for them, also after a restart.
-                    ctx.db.with(|c| c.execute("update jobs set not_before = null where id = ?", [job.id]))?;
-                }
-                "later" => {
-                    ctx.db.forget_deferred(job.id)?;
+            if ctx.db.step_get(job.id, "checks")?.is_none() {
+                let go = match ctx.ui.await_checks(run.id, job.id).await? {
+                    CiDecision::Go { note } => ctx.db.ci_go(job, note.map(|note| cx.public(&note)).as_deref())?,
+                    CiDecision::Wait { ms, line } => {
+                        ctx.db.defer_ci(job, ms, &cx.public(&line))?;
+                        false
+                    }
+                    CiDecision::Skip { reason } => {
+                        ctx.db.skip_ci(job, &cx.public(&reason))?;
+                        false
+                    }
+                };
+                if !go {
+                    if ctx.db.run(run.id)?.is_some_and(|r| r.status == "cancelled") {
+                        ctx.db.cancel_unstarted(job)?;
+                    }
                     return Ok(Flow::Ended);
                 }
-                _ => {
-                    ctx.db.end_unstarted(job.id)?;
-                    return Ok(Flow::Ended);
-                }
+            }
+            if !ctx.db.owns_job(job)? {
+                return Ok(Flow::Ended);
             }
             // The UI starts no fork run on a host that does not keep projects apart; this holds when the
             // operator changed the host or SSH_ALLOW_FORKS since.

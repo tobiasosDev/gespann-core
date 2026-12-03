@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { type CheckRun, Github, type OtherChecks, otherChecks } from "../src/server/github.ts";
-import { awaitChecks, CI_GRACE_MS, CI_MAX_WAIT_MS, CI_POLL_MS, ciStep, report } from "../src/server/jobs.ts";
+import { awaitChecks, CI_GRACE_MS, CI_MAX_WAIT_MS, CI_POLL_MS, ciStep, drainRunPublications, report } from "../src/server/jobs.ts";
 import { judge } from "../src/verify/verdict.ts";
 import { startJob } from "./jobs.ts";
 
@@ -62,60 +62,34 @@ function setup(checks: OtherChecks | Error) {
   const job = db.job(db.enqueue(p, "run", id))!;
   startJob(db, job.id);
   const deps = { db, github: () => github, config };
-  /** What the orchestrator asks before it takes a sandbox (POST /internal/runs/:id/await-checks). */
-  const ask = () => awaitChecks(deps, db.job(job.id)!, db.project(p)!, db.run_(id)!, (l) => db.appendLog(job.id, l));
+  const ask = () => awaitChecks(deps, db.project(p)!, db.run_(id)!);
   return { db, deps, job, id, updates, ask };
 }
 
-test("ci stage: a run waiting for CI leaves the neutral check of a head a person approved", async () => {
+test("ci stage: pending CI leaves the neutral check of a head a person approved", async () => {
   const t = setup({ ...none, pending: ["check"] });
   t.db.setHold(1, 4, { approved_by: "tobi", approved_head: "h" });
-  assert.equal(await t.ask(), "later");
-  assert.equal(t.db.job(t.job.id)?.status, "queued", "it still waits to test");
-  assert.deepEqual(t.updates, [], "no queued check over the approval");
+  assert.equal((await t.ask()).kind, "wait");
+  assert.deepEqual(t.updates, []);
 });
 
-test("ci stage: a run whose PR still runs its other checks goes back into the queue without a sandbox, and the wait is no sandbox time", async () => {
-  const t = setup({ ...none, pending: ["check"] });
-  assert.equal(await t.ask(), "later");
-  const job = t.db.job(t.job.id)!;
-  assert.equal(job.status, "queued");
-  assert.equal(job.started, null);
-  assert.ok(job.not_before && Date.parse(job.not_before) > Date.now(), "waits before it is taken again");
-  assert.deepEqual(t.db.queuedJobs(1), { sandbox: 0, checks: 1 }, "Settings says it waits for CI, not for a sandbox");
-  assert.deepEqual([...t.db.runsWaitingForChecks(1)], [t.id], "the Runs list says so too");
-  assert.equal(t.db.run_(t.id)?.status, "queued");
-  assert.deepEqual(t.updates, [{ status: "queued", title: "Waiting for the other checks", summary: "gespann tests this PR once its other checks pass. Waiting for the PR's other checks: check." }]);
-  assert.match(job.log, /waiting for the PR's other checks: check/);
-  // The same wait again adds no log line and no check update.
-  startJob(t.db, job.id);
-  assert.equal(await t.ask(), "later");
-  assert.equal(t.db.job(job.id)?.log.match(/waiting for/g)?.length, 1);
-  assert.equal(t.updates.length, 1);
-});
-
-test("ci stage: a run whose PR failed its other checks ends as SKIP without a sandbox, and its check says why", async () => {
+test("ci stage: a saved red-CI skip publishes its conclusion and reason", async () => {
   const t = setup({ ...none, failed: ["check"] });
-  assert.equal(await t.ask(), "skipped");
-  const r = t.db.run_(t.id)!;
-  assert.equal(r.status, "done");
-  assert.equal(r.outcome, "SKIP");
-  assert.equal(r.error, "the PR's other checks failed first (check); gespann tests once they pass");
+  const step = await t.ask();
+  assert.equal(step.kind, "skip");
+  if (step.kind !== "skip") return;
+  // Rust commits this decision with the unstarted job's end.
+  t.db.updateRun(t.id, { status: "done", outcome: "SKIP", error: step.reason });
+  await drainRunPublications(t.deps);
   assert.equal(t.updates.at(-1)?.conclusion, "skipped");
   assert.equal(t.updates.at(-1)?.title, "Skipped: other checks failed first");
 });
 
-test("ci stage: when GitHub does not answer about the other checks, the run waits and asks again instead of starting", async () => {
+test("ci stage: a temporary GitHub failure asks the worker to wait", async () => {
   const t = setup(new Error("GitHub 502: bad gateway"));
-  assert.equal(await t.ask(), "later");
-  assert.equal(t.db.job(t.job.id)?.status, "queued");
-  assert.match(t.db.job(t.job.id)?.log ?? "", /could not read the PR's other checks \(GitHub 502: bad gateway\): trying again/);
-});
-
-test("ci stage: a run whose other checks passed may take a sandbox", async () => {
-  const t = setup({ ...none, passed: ["check"] });
-  assert.equal(await t.ask(), "go");
-  assert.notEqual(t.db.run_(t.id)?.outcome, "SKIP");
+  assert.deepEqual(await t.ask(), {
+    kind: "wait", ms: CI_POLL_MS, line: "could not read the PR's other checks (GitHub 502: bad gateway): trying again",
+  });
 });
 
 test("github: a source GitHub refuses for good (404) counts as none; a 502 throws so the run asks again", async () => {

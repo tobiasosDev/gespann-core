@@ -18,6 +18,14 @@ pub enum Admission {
     Refused(String),
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CiDecision {
+    Go { note: Option<String> },
+    Wait { ms: i64, line: String },
+    Skip { reason: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pull {
     /// "open" or "closed".
@@ -180,14 +188,10 @@ impl Ui {
         let body = json!({ "title": title, "summary": summary });
         let _ = self.call(true, &format!("/internal/runs/{run_id}/check"), body, Some(3)).await;
     }
-    /// The PR's other checks first: "go", "later" (the UI put the job back into the queue until they may
-    /// have finished) or "skipped" (they failed; the UI ended the run as SKIP).
-    pub async fn await_checks(&self, run_id: i64, job_id: i64) -> Result<String> {
-        let v = self.post(&format!("/internal/runs/{run_id}/await-checks"), json!({ "jobId": job_id })).await?;
-        match v.get("step").and_then(Value::as_str) {
-            Some(s @ ("go" | "later" | "skipped")) => Ok(s.to_string()),
-            _ => bail!("/internal/runs/{run_id}/await-checks answered {v}"),
-        }
+    /// Read the PR's other checks. Only the job owner can apply the decision.
+    pub async fn await_checks(&self, run_id: i64, job_id: i64) -> Result<CiDecision> {
+        let v = self.post(&format!("/internal/runs/{run_id}/ci-decision"), json!({ "jobId": job_id })).await?;
+        Ok(serde_json::from_value(v)?)
     }
     pub async fn git_token(&self, project_id: i64) -> Result<String> {
         let v = self.post(&format!("/internal/projects/{project_id}/git-token"), json!({})).await?;

@@ -638,21 +638,54 @@ impl Db {
             rows.collect()
         })
     }
-    /// `endUnstarted`: ends a job that never touched a sandbox (its PR failed CI first); no sandbox time.
-    pub fn end_unstarted(&self, id: i64) -> Result<()> {
-        self.with(|c| c.execute("update jobs set status = 'done', started = null, heartbeat = null, owner = null, finished = ? where id = ?", rusqlite::params![now(), id]))?;
-        Ok(())
+    /// Saves CI's green decision with the claim that read it.
+    pub fn ci_go(&self, job: &Job, note: Option<&str>) -> Result<bool> {
+        Ok(self.with_job_lease(job, |tx| {
+            let live = tx.query_row("select exists(select 1 from runs where id = ? and status in ('queued', 'running'))", [job.run_id], |r| r.get::<_, bool>(0))?;
+            if live {
+                tx.execute("update jobs set not_before = null, log = substr(log || ?, -200000) where id = ?", rusqlite::params![note.map_or_else(String::new, log_line), job.id])?;
+                tx.execute("insert or ignore into job_steps (job_id, key, result) values (?, 'checks', ?)", rusqlite::params![job.id, r#""go""#])?;
+            }
+            Ok(live)
+        })?.unwrap_or(false))
     }
-    /// A job the UI put back into the queue (`deferJob`) starts over when it is taken again: nothing of
-    /// it ran yet, and the next pass must ask everything again.
-    pub fn forget_deferred(&self, id: i64) -> Result<()> {
-        self.with(|c| {
-            c.execute("delete from job_steps where job_id = ?", [id])?;
-            c.execute("delete from job_procs where job_id = ?", [id])?;
-            c.execute("update jobs set owner = null where id = ? and status = 'queued'", [id])
-        })?;
-        Ok(())
+
+    /// A CI wait releases the lease, records the next check and discards preflight's journal atomically.
+    pub fn defer_ci(&self, job: &Job, wait_ms: i64, line: &str) -> Result<bool> {
+        let until = ts(chrono::Utc::now() + chrono::Duration::milliseconds(wait_ms.clamp(1, 60_000)));
+        Ok(self.with_job_lease(job, |tx| {
+            let moved = tx.execute(
+                "update jobs set status = 'queued', started = null, heartbeat = null, owner = null, not_before = ?1, waiting = null,
+                   log = case when substr(log, -(length(?2) + 1)) = ?2 || char(10) then log else substr(log || ?3, -200000) end
+                 where id = ?4 and exists (select 1 from runs where id = ?5 and status = 'queued')",
+                rusqlite::params![until, line, log_line(line), job.id, job.run_id],
+            )?;
+            if moved == 1 {
+                tx.execute("delete from job_steps where job_id = ?", [job.id])?;
+                tx.execute("delete from job_procs where job_id = ?", [job.id])?;
+            }
+            Ok(moved == 1)
+        })?.unwrap_or(false))
     }
+
+    /// Red CI ends the run and its unstarted job together under the same claim.
+    pub fn skip_ci(&self, job: &Job, reason: &str) -> Result<bool> {
+        Ok(self.with_job_lease(job, |tx| {
+            let at = now();
+            let changed = tx.execute(
+                "update runs set status = 'done', outcome = 'SKIP', finished = ?, error = ? where id = ? and status = 'queued'",
+                rusqlite::params![at, reason, job.run_id],
+            )?;
+            if changed == 1 {
+                tx.execute(
+                    "update jobs set status = 'done', started = null, heartbeat = null, owner = null, finished = ?, log = substr(log || ?, -200000) where id = ?",
+                    rusqlite::params![at, log_line(&format!("skipped: {reason}")), job.id],
+                )?;
+            }
+            Ok(changed == 1)
+        })?.unwrap_or(false))
+    }
+
     /// The server module said wait: the job this `owner` (lease) runs goes back into the queue for
     /// `wait_ms` with its reason (`waiting`) and the owner's priority the module saw, its lease and
     /// journal cleared, in one transaction, so a crash in between cannot leave a queued job with old
@@ -1158,24 +1191,33 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_job_waits_for_not_before_and_starts_over() {
+    fn ci_decisions_are_applied_only_by_the_current_claim() {
         let db = Db::memory().unwrap();
         let (_, a, _) = owner(&db, 1, "t");
-        let j = db.enqueue(a, "run", None).unwrap();
-        assert!(db.claim_job(j, "me").unwrap());
+        set(&db, "insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) values (1, ?, 7, 'h', 'b', 'main', 'queued', 't', '2026')", [a]);
+        let j = db.enqueue(a, "run", Some(1)).unwrap();
+        assert!(db.claim_job(j, "one").unwrap());
+        let old = db.job(j).unwrap().unwrap();
         db.step_put(j, "pull", "null").unwrap();
-        // What the UI's deferJob does while the PR's other checks run.
-        set(&db, "update jobs set status = 'queued', started = null, heartbeat = null, not_before = '2999-01-01T00:00:00.000Z' where id = ?", [j]);
-        db.forget_deferred(j).unwrap();
-        assert_eq!(db.step_count(j).unwrap(), 0, "the next pass asks everything again");
+        assert!(db.defer_ci(&old, 60_000, "waiting for CI").unwrap());
+        assert_eq!(db.step_count(j).unwrap(), 0, "the next claim asks again");
         assert_eq!(db.job(j).unwrap().unwrap().owner, None);
         assert!(db.next_job().unwrap().is_none(), "not before its time");
+
         set(&db, "update jobs set not_before = '2000-01-01T00:00:00.000Z' where id = ?", [j]);
-        assert_eq!(db.next_job().unwrap().map(|x| x.id), Some(j));
-        assert!(db.claim_job(j, "me").unwrap());
-        db.end_unstarted(j).unwrap();
+        assert!(db.claim_job(j, "two").unwrap());
+        let new = db.job(j).unwrap().unwrap();
+        db.step_put(j, "pull", "null").unwrap();
+        assert!(!db.defer_ci(&old, 60_000, "stale wait").unwrap());
+        assert!(!db.skip_ci(&old, "stale failure").unwrap());
+        assert!(!db.ci_go(&old, None).unwrap());
+        assert_eq!(db.step_count(j).unwrap(), 1, "a late response leaves the new journal alone");
+        assert_eq!(db.run(1).unwrap().unwrap().status, "queued");
+        assert!(db.skip_ci(&new, "real failure").unwrap());
         let ended = db.job(j).unwrap().unwrap();
-        assert_eq!((ended.status.as_str(), ended.started, ended.owner), ("done", None, None));
+        assert_eq!(ended.status, "done");
+        assert!(ended.started.is_none(), "no sandbox time for a CI skip");
+        assert_eq!(db.run(1).unwrap().unwrap().outcome.as_deref(), Some("SKIP"));
     }
 
     #[test]

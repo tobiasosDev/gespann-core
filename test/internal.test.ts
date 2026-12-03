@@ -141,26 +141,20 @@ test("internal API: pull, skip-closed, check, git-token and context ask GitHub",
   assert.deepEqual(gh.checks.at(-1), { id: 31, status: "completed", conclusion: "skipped", title: "Skipped: the PR was merged", summary: "The PR was merged before gespann started its test." });
 });
 
-test("internal API: await-checks lets a green PR go, puts a running CI back into the queue, and skips a red one", async () => {
+test("internal API: CI returns a decision without changing the job or verdict", async () => {
   const { db, p, run, gh, call } = setup();
-  const job = () => {
-    const id = db.enqueue(p, "run", run);
-    startJob(db, id);
-    return id;
-  };
-  const go = job();
-  assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId: go })).body, { step: "go" });
+  const jobId = db.enqueue(p, "run", run);
+  startJob(db, jobId);
+  const path = `/internal/runs/${run}/ci-decision`;
+  assert.deepEqual((await call("POST", path, { jobId })).body, { kind: "go" });
   gh.other = { pending: ["ci"], failed: [], passed: [], statuses: true };
-  const later = job();
-  assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId: later })).body, { step: "later" });
-  const deferred = db.job(later);
-  assert.equal(deferred?.status, "queued");
-  assert.ok(deferred?.not_before, "back in the queue until its CI may have finished");
+  assert.deepEqual((await call("POST", path, { jobId })).body, { kind: "wait", ms: 10000, line: "waiting for the PR's other checks: ci" });
   gh.other = { pending: [], failed: ["ci"], passed: [], statuses: true };
-  const red = job();
-  assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId: red })).body, { step: "skipped" });
-  assert.equal(db.run_(run)?.outcome, "SKIP");
-  assert.equal((await call("POST", `/internal/runs/${run}/await-checks`, { jobId: 999 })).status, 404);
+  assert.deepEqual((await call("POST", path, { jobId })).body, { kind: "skip", reason: "the PR's other checks failed first (ci); gespann tests once they pass" });
+  assert.equal(db.job(jobId)?.status, "running");
+  assert.equal(db.job(jobId)?.not_before, null);
+  assert.equal(db.run_(run)?.outcome, null);
+  assert.equal((await call("POST", path, { jobId: 999 })).status, 404);
 });
 
 test("internal API: report publishes the saved verdict once", async () => {

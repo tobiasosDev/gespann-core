@@ -252,13 +252,6 @@ export function ciStep(c: OtherChecks, ageMs: number): CiStep {
   return { kind: "go" };
 }
 
-/** A run whose PR failed its other checks ends as SKIP, without a sandbox; a held PR stays held for a person. */
-async function skipForChecks(d: ReportDeps, run: Run, reason: string, log: (s: string) => void): Promise<void> {
-  d.db.updateRun(run.id, { status: "done", outcome: "SKIP", error: reason, finished: new Date().toISOString() });
-  log(`skipped: ${reason}`);
-  await publishRun(d, run.id, false, log);
-}
-
 /** Marks the run's check as waiting or testing, unless a person approved its head: that check stays neutral. */
 export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: { status: "queued" | "in_progress"; title: string; summary: string }): Promise<void> {
   if (p.source) return;
@@ -270,39 +263,22 @@ export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: 
   }).catch(() => undefined);
 }
 
-/** "go" when the run may take a sandbox now; otherwise the job went back into the queue or the run ended. */
-export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run, log: (s: string) => void): Promise<"go" | "later" | "skipped"> {
-  if (p.source) return "go";
+/** The worker that owns the job applies this decision in SQLite. */
+export async function awaitChecks(d: ReportDeps, p: Project, run: Run): Promise<CiStep> {
   const age = Date.now() - Date.parse(run.created);
-  let checks: OtherChecks | null = null;
-  let unread = "";
   try {
-    checks = await d.github().otherChecks(p.installation_id, p.repo, run.head);
+    const checks = await d.github().otherChecks(p.installation_id, p.repo, run.head);
+    const step = ciStep(checks, age);
+    if (step.kind === "go" && !checks.statuses && !step.note) {
+      return { kind: "go", note: "the GitHub App may not read commit statuses: only check runs count as other checks" };
+    }
+    return step;
   } catch (err) {
-    unread = (err as Error).message.slice(0, 200);
-  }
-  if (d.db.run_(run.id)?.status === "cancelled") return "go";
-  const step: CiStep = checks
-    ? ciStep(checks, age)
-    : age >= CI_MAX_WAIT_MS
+    const unread = errText(err).slice(0, 200);
+    return age >= CI_MAX_WAIT_MS
       ? { kind: "go", note: `could not read the PR's other checks for an hour (${unread}): testing anyway` }
       : { kind: "wait", ms: CI_POLL_MS, line: `could not read the PR's other checks (${unread}): trying again` };
-  if (step.kind === "go") {
-    if (step.note) log(step.note);
-    if (checks && !checks.statuses && !job.log.includes("commit statuses")) log("the GitHub App may not read commit statuses: only check runs count as other checks");
-    return "go";
   }
-  if (step.kind === "skip") {
-    await skipForChecks(d, run, step.reason, log);
-    return "skipped";
-  }
-  const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1) ?? "";
-  if (!last.endsWith(step.line)) {
-    log(step.line);
-    if (run.check_run_id) await pendingCheck(d, p, run, { status: "queued", title: "Waiting for the other checks", summary: `gespann tests this PR once its other checks pass. ${step.line[0]?.toUpperCase()}${step.line.slice(1)}.` });
-  }
-  d.db.deferJob(job.id, new Date(Date.now() + step.ms).toISOString());
-  return "later";
 }
 
 /** What the server module's calls need. */

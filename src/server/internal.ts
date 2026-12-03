@@ -220,16 +220,13 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     return c.json({ skipped: skipped.some((r) => r.id === run.id) });
   });
 
-  // The PR's other checks come first: "later" put the job back into the queue (not_before), "skipped" ended the run as SKIP.
-  app.post("/internal/runs/:id/await-checks", async (c) => {
+  app.post("/internal/runs/:id/ci-decision", async (c) => {
     const found = runOf(c);
+    if (!found) return notFound(c, "run");
     const { jobId } = await c.req.json<{ jobId?: number }>();
-    const job = db.job(Number(jobId));
-    if (!found || !job) return notFound(c, found ? "job" : "run");
-    // A local branch has no CI that gespann could wait for.
-    if (found.p.source) return c.json({ step: "go" });
-    const log = (s: string) => db.appendLog(job.id, s);
-    return c.json({ step: await awaitChecks(d, job, found.p, found.run, log) });
+    if (db.job(Number(jobId))?.run_id !== found.run.id) return notFound(c, "job for this run");
+    if (found.p.source) return c.json({ kind: "go" });
+    return c.json(await awaitChecks(d, found.p, found.run));
   });
 
   app.post("/internal/runs/:id/check", async (c) => {

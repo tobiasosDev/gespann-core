@@ -50,7 +50,7 @@ The orchestrator calls `UI_URL` (default `BASE_URL`) and retries with backoff wh
 | `POST /internal/jobs/:id/ended` | – | `{}` or 503 | The server module's `jobEnded`, once per job: `jobs.ended_noted` is set after it went through, so a second call does nothing; 503 when it failed (the orchestrator sends it again). |
 | `GET /internal/runs/:id/pull` | – | `{ "pull": { "state": "open"\|"closed", "merged": bool, "head": sha } \| null }` | The run's PR on GitHub; null when GitHub does not answer. |
 | `POST /internal/runs/:id/skip-closed` | – | `{ "skipped": bool }` | Under the PR lock: `skipClosedRuns` for this run when the PR is still merged or closed; `false` when it reopened or GitHub did not answer (the run goes ahead). |
-| `POST /internal/runs/:id/await-checks` | `{ "jobId" }` | `{ "step": "go"\|"later"\|"skipped" }` | The PR's other checks first (`awaitChecks`): `later` put the job back into the queue until `not_before`, `skipped` ended the run as SKIP (the orchestrator then ends the job unstarted). |
+| `POST /internal/runs/:id/ci-decision` | `{ "jobId" }` | `{ "kind": "go", "note"?: string }`, `{ "kind": "wait", "ms": number, "line": string }`, or `{ "kind": "skip", "reason": string }` | Reads the other checks. The job owner applies the result under its lease. |
 | `POST /internal/runs/:id/check` | `{ "title", "summary" }` | `{}` | Moves the run's GitHub check to in progress with this text (nothing without a check). |
 | `POST /internal/projects/:id/git-token` | – | `{ "token" }` | A short-lived installation token that may read the repo. |
 | `GET /internal/runs/:id/context` | – | `{ "prText", "issues": [{ref,title,url,body}], "issuesMd", "unread": string \| null }` | PR title and body as the tester reads them (`# title\n\nbody\n`), the issues it resolves, `issuesText(issues)`, and the note when GitHub did not list them. |
@@ -103,7 +103,7 @@ prepares the environment (`auto_setup` skips projects with a `source`). The UI a
 |---|---|
 | `GET /internal/runs/:id/pull` | `{ "pull": null }` |
 | `POST /internal/runs/:id/skip-closed` | `{ "skipped": false }` |
-| `POST /internal/runs/:id/await-checks` | `{ "step": "go" }` |
+| `POST /internal/runs/:id/ci-decision` | `{ "jobId" }` | `{ "kind": "go", "note"?: string }`, `{ "kind": "wait", "ms": number, "line": string }`, or `{ "kind": "skip", "reason": string }` | Reads the other checks. The job owner applies the result under its lease. |
 | `POST /internal/runs/:id/check` | `{}`, nothing sent |
 | `GET /internal/runs/:id/context` | `{ "prText": "# <title>\n\n<summary>\n", "issues": [], "issuesMd": "", "references": [], "unread": null }` |
 | `POST /internal/runs/:id/report` | `{}`: no check, no comment, no gate |
@@ -137,3 +137,5 @@ The web service commits a queued run and its worker job together. After a restar
 GitHub webhook deliveries are stored before acknowledgement. The web service retries failed deliveries after a restart and a redelivered test command keeps its original run.
 
 A saved verdict queues publication to GitHub in the same SQLite transaction. The web service retries a failed check or PR update without holding a sandbox. The run page shows permission errors that need an operator to act.
+
+Update the UI and orchestrator together when upgrading across the CI decision endpoint change. It keeps the check lookup read-only. The orchestrator records the decision, requeues a wait or ends a skip under the current job lease.

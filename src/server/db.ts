@@ -950,11 +950,6 @@ export class Db {
     return new Set(this.all<{ run_id: number }>("select run_id from jobs where project_id = ? and status = 'queued' and run_id is not null and not_before is not null and waiting is null", projectId).map((j) => j.run_id));
   }
 
-  /** Puts a running job that has not touched a sandbox back into the queue until `until`; the wait is no sandbox time. */
-  deferJob(id: number, until: string): void {
-    this.run("update jobs set status = 'queued', started = null, heartbeat = null, not_before = ?, waiting = null where id = ? and status = 'running'", until, id);
-  }
-
   /** Marks the job's end as told to the server module; false when it already was. */
   noteEnded(id: number): boolean {
     return Number(this.sql.prepare("update jobs set ended_noted = ? where id = ? and ended_noted is null").run(now(), id).changes) > 0;
