@@ -8,7 +8,8 @@
 //! read for the decision, so a key replaced in Settings meanwhile cannot slip in under a decision made
 //! for another one. Every path runs through here: an agent step's first delivery (setup, tester, repair,
 //! suggestion, release notes), a takeover or retry of it, a fork step's rewrite, and the Codex refresh
-//! sandbox. `tests::every_credential_write_goes_through_deliver` keeps it that way.
+//! sandbox. `paths::every_credential_write_goes_through_deliver` keeps it that way, reading the crate's
+//! production code (delivery_paths_tests.rs).
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Result};
@@ -61,16 +62,11 @@ pub fn is_claude_subscription(key: &str) -> bool {
 }
 
 /// Permission to write one long-lived credential into a sandbox of one kind. Only `decide` makes one, and
-/// only when the relay does not carry that credential there.
+/// only when the relay does not carry that credential there. Its fields are private and it has no accessor:
+/// the credential leaves it only through `deliver`.
 pub struct Direct {
     secret: Secret,
     kind: String,
-}
-
-impl Direct {
-    pub fn secret(&self) -> &Secret {
-        &self.secret
-    }
 }
 
 /// What `decide` made of a credential.
@@ -115,8 +111,8 @@ fn key_place(provider: Provider) -> Result<Place> {
 pub async fn deliver(cfg: &Config, sb: &dyn Sandboxes, id: &str, what: Delivery<'_>) -> Result<()> {
     let (place, value) = match what {
         Delivery::Direct(d) => {
-            ensure!(d.kind == sb.kind(), "a credential decided for {} sandboxes cannot go into a {} sandbox", d.kind, sb.kind());
-            if let (Some(_), Some(provider)) = (model_relay::address(cfg, sb.kind()), d.secret.relay_name()) {
+            ensure!(d.kind == sb.relay_kind(), "a credential decided for {} sandboxes cannot go into a {} sandbox", d.kind, sb.relay_kind());
+            if let (Some(_), Some(provider)) = (model_relay::address(cfg, sb.relay_kind()), d.secret.relay_name()) {
                 return Err(RelayFault(format!("the model relay carries the {provider} credential on this installation, so it does not go into the sandbox. Retry the run.")).into());
             }
             let place = match &d.secret {
@@ -236,6 +232,10 @@ pub async fn route(ctx: &Ctx, j: &Journal, step: &str, launch: &str, owner: i64,
 }
 
 #[cfg(test)]
+#[path = "delivery_paths_tests.rs"]
+mod paths;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -298,76 +298,5 @@ mod tests {
         // A decision for another kind of sandbox does not hold for this one.
         let Decision::Direct(d) = decide(&cfg(false, 3741, true), "ssh", Secret::AgentKey(Provider::Grok, "xai-fixture".into())) else { panic!("ssh is not relayed") };
         assert!(deliver(&cfg(false, 3741, true), &sb, "never-created", Delivery::Direct(&d)).await.is_err());
-    }
-
-    /// Lines of the orchestrator's own code (tests excluded) that match `pattern`, as `file: line`.
-    fn sites(pattern: &str) -> Vec<String> {
-        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for e in std::fs::read_dir(dir).expect("src").flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(&p, out);
-                } else if p.extension().is_some_and(|x| x == "rs") {
-                    out.push(p);
-                }
-            }
-        }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        walk(&root, &mut files);
-        files.sort();
-        let re = regex::Regex::new(pattern).expect("pattern");
-        let mut found = Vec::new();
-        for f in files {
-            let name = f.strip_prefix(&root).expect("under src").display().to_string();
-            if name.ends_with("tests.rs") || name.starts_with("sandbox/") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&f).expect("readable");
-            // Unit tests sit at the end of a file.
-            let code = text.split("\n#[cfg(test)]").next().unwrap_or("");
-            for line in code.lines().filter(|l| re.is_match(l) && !l.trim_start().starts_with("//")) {
-                found.push(format!("{name}: {}", line.trim()));
-            }
-        }
-        found
-    }
-
-    #[test]
-    fn every_credential_write_goes_through_deliver() {
-        // Writes into a sandbox outside this module: none of them carries a tester credential. A new one
-        // fails here until it is listed, and it is listed only when it carries none.
-        let writes = sites(r"\.write_file\(");
-        let allowed = [
-            "jobs/boxes.rs: sb.write_file(&b.id, &dest, &data).await?;",
-            "jobs/boxes.rs: sb.write_file(&b.id, &format!(\"{tgz}.b64\"), base64::engine::general_purpose::STANDARD.encode(data).as_bytes()).await?;",
-            "jobs/boxes.rs: sb.write_file(&b.id, &input_file, input.to_string().as_bytes()).await?;",
-            "jobs/run.rs: cx.sb().write_file(&b.id, &format!(\"{to}/verdict.json\"), format!(\"{:#}\\n\", judged[\"verdict\"]).as_bytes()).await.context(\"could not write the combined verdict.json\")",
-            "jobs/run.rs: match sb.write_file(&b.id, &format!(\"{dir}/work/settled.json\"), format!(\"{:#}\\n\", s.verdict).as_bytes()).await {",
-            "jobs/run.rs: sb.write_file(&b.id, &format!(\"{to}/verdict.json\"), format!(\"{verdict:#}\\n\").as_bytes()).await.context(\"could not write the combined verdict.json\")?;",
-            "jobs/run.rs: sb.write_file(&b.id, &format!(\"{dir}/work/progress-observed.json\"), plan.as_bytes()).await?;",
-            "jobs/run.rs: let put = async { sb.write_file(&b.id, &intro, REPLAY_INTRO).await?; sb.write_file(&b.id, &outro, REPLAY_OUTRO).await };",
-            "jobs/run.rs: sb.write_file(&b.id, &format!(\"{dir}/work/pr.md\"), pr.pr_text.as_bytes()).await?;",
-            "jobs/run.rs: sb.write_file(&b.id, &format!(\"{dir}/work/issues.md\"), pr.issues_md.as_bytes()).await?;",
-            "jobs/run.rs: sb.write_file(&b.id, &format!(\"{dir}/work/issues.json\"), format!(\"{}\\n\", Value::Array(refs)).as_bytes()).await?;",
-            "jobs/run.rs: sb.write_file(&b.id, &format!(\"{dir}/work/references/{}\", r.file), &bytes).await?;",
-            "jobs/run.rs: sb.write_file(&b.id, &format!(\"{dir}/work/references.json\"), format!(\"{}\\n\", Value::Array(given)).as_bytes()).await?;",
-            "jobs/run.rs: Some(screen) => sb.write_file(&b.id, &file, format!(\"{screen}\\n\").as_bytes()).await?,",
-            // The project's keys for its outside services (docs/access.md), not a tester credential.
-            "jobs/run.rs: sb.write_file(&b.id, keys_file, Value::Object(keys).to_string().as_bytes()).await?;",
-        ];
-        let unknown: Vec<&String> = writes.iter().filter(|w| !w.starts_with("delivery.rs: ") && !allowed.contains(&w.as_str())).collect();
-        assert!(unknown.is_empty(), "sandbox writes outside delivery.rs that are not known to carry no credential: {unknown:#?}");
-        // Where a stored tester credential is read: to decide (route), to refresh or keep a sign-in, or to
-        // let a step's own sign-in code decide its copy. Never next to a write of its own.
-        let reads = sites(r"\.(agent_key|codex_auth|grok_auth)\(|fresh_grok_auth\(|codex_api\b.*\.key\b");
-        let readers: std::collections::BTreeSet<&str> = reads.iter().map(|r| r.split(':').next().unwrap_or("")).collect();
-        assert_eq!(readers, ["agent_auth.rs", "codex.rs", "delivery.rs", "model_relay.rs"].into_iter().collect(), "{reads:#?}");
-        // Every credential path ends in `deliver`: first delivery, takeover, retry and the relay token
-        // (`codex::with_secret`), a Codex sign-in also on a fork step's rewrite (`codex::with_codex_signin`),
-        // an xAI sign-in also on a rewrite (`agent_auth::with_grok_auth`), the Codex refresh sandbox.
-        let delivers = sites(r"delivery::deliver\(");
-        let callers: Vec<&str> = delivers.iter().map(|d| d.split(':').next().unwrap_or("")).collect();
-        assert_eq!(callers, ["agent_auth.rs", "codex.rs", "codex.rs", "codex.rs", "codex.rs"], "{delivers:#?}");
     }
 }

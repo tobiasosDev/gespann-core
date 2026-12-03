@@ -224,7 +224,7 @@ fn agent(provider: Provider) -> Agent {
 }
 
 async fn grant(ctx: &Ctx, j: &Journal, step: &str, agent: Agent) -> Result<Option<Grant>> {
-    let kind = ctx.pool.get(0).expect("one provider").sb.kind().to_owned();
+    let kind = ctx.pool.get(0).expect("one provider").sb.relay_kind().to_owned();
     model_relay::grant(ctx, j, step, &format!("{step}.process"), 1, &kind, &agent, Duration::from_secs(60)).await
 }
 
@@ -486,6 +486,8 @@ fn relay_faults_read_as_could_not_test() {
 struct HomeBox {
     home: String,
     seq: AtomicU64,
+    /// The worker cannot ask the sandbox whether it reaches the relay: its check fails to run.
+    probe_fails: AtomicBool,
 }
 
 impl HomeBox {
@@ -494,7 +496,7 @@ impl HomeBox {
         let home = format!("{root}/gespann-relay-home-{:016x}", rand::random::<u64>());
         std::fs::create_dir_all(format!("{home}/repo"))?;
         std::fs::create_dir_all(format!("{home}/.npm-global/bin"))?;
-        Ok(HomeBox { home, seq: AtomicU64::new(0) })
+        Ok(HomeBox { home, seq: AtomicU64::new(0), probe_fails: AtomicBool::new(false) })
     }
 
     /// Every file under the home that holds `secret`.
@@ -559,6 +561,9 @@ impl Sandboxes for HomeBox {
         Ok(())
     }
     async fn exec(&self, id: &str, command: &str, timeout_secs: u64) -> Result<CommandResult> {
+        if self.probe_fails.load(Ordering::SeqCst) && command.contains("/model/healthz") {
+            anyhow::bail!("the sandbox provider did not answer");
+        }
         crate::sandbox::shell::ShellSandboxes::exec(self, id, command, timeout_secs).await
     }
     async fn start(&self, id: &str, command: &str) -> Result<u64> {
@@ -596,7 +601,8 @@ impl Sandboxes for HomeBox {
 /// `gespann agent grok` as a tester that makes the model calls `plan` lists, each on a new connection:
 /// `call` (must succeed), `stop` (the relay's listener goes away), `fail` (the agent fails on its own),
 /// `ghost` (the relay counts a model call it never settles, as one a worker that died was carrying),
-/// `hang` (the agent waits until its time runs out), `cut` (it drops a model call's answer midway and fails).
+/// `hang` (the agent waits until its time runs out), `cut` (it drops a model call's answer midway and fails),
+/// `drop` (it drops a model call's answer midway and goes on).
 const PLANNED_AGENT: &str = r#"#!/usr/bin/env node
 const fs = require('fs'), http = require('http');
 const args = process.argv.slice(2), file = args[args.indexOf('--key-file') + 1];
@@ -612,13 +618,14 @@ const get = (url, opts = {}) => new Promise((ok, no) => {
     if (step === 'fail') process.exit(7);
     if (step === 'ghost') { await get(plan.ghost); continue; }
     if (step === 'hang') await new Promise(() => setInterval(() => {}, 1000));
-    if (step === 'cut') {
+    if (step === 'cut' || step === 'drop') {
       await new Promise((ok) => {
         const r = http.request(`${process.env.GROK_XAI_API_BASE_URL}/responses`, { method: 'POST', agent: false, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' } }, (res) => {
           res.once('data', () => { r.destroy(); setTimeout(ok, 500); });
         });
         r.on('error', () => {}); r.end('trickle');
       });
+      if (step === 'drop') continue;
       process.exit(6);
     }
     const [status, body] = await get(`${process.env.GROK_XAI_API_BASE_URL}/responses`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{}' });
@@ -652,6 +659,11 @@ impl PlannedStep {
 
     /// `run` with the step's time limit `limit`.
     async fn run_for(&self, signin: &str, steps: &[&str], limit: Duration) -> Result<LongResult> {
+        self.run_on(&self.ctx, signin, steps, limit).await
+    }
+
+    /// `run_for` on a worker configured as `ctx` (a takeover by a worker whose relay configuration differs).
+    async fn run_on(&self, ctx: &Ctx, signin: &str, steps: &[&str], limit: Duration) -> Result<LongResult> {
         let on = self.f.relay_on.clone();
         let stop = serve(Router::new().fallback(any(move || {
             on.store(false, Ordering::SeqCst);
@@ -667,7 +679,7 @@ impl PlannedStep {
         let plan = serde_json::json!({ "steps": steps, "stop": format!("http://127.0.0.1:{stop}/"), "ghost": format!("http://127.0.0.1:{ghost}/") });
         std::fs::write(format!("{}/plan.json", self.sb.home), plan.to_string())?;
         let job = self.f.db.job(self.f.job)?.expect("job");
-        let cx = Cx { ctx: &self.ctx, jr: Journal::new(self.ctx.db.clone(), job.id).with_poll(Duration::from_millis(50)), job: &job, sb: self.sb.clone(), interval: Default::default() };
+        let cx = Cx { ctx, jr: Journal::new(ctx.db.clone(), job.id).with_poll(Duration::from_millis(50)), job: &job, sb: self.sb.clone(), interval: Default::default() };
         let b = sbx(&cx, Slot { sandbox_id: "home".into(), ..Default::default() });
         let launch = format!("{signin}.agent");
         // The grant points at the stand-in API before the step's first call.
@@ -695,10 +707,59 @@ async fn a_relayed_step_that_works_is_the_agents_own_result() -> Result<()> {
     let s = PlannedStep::new().await?;
     let r = s.run("ok.signin", &["call", "call"]).await?;
     assert_eq!(r.exit_code, Some(0), "{}", r.tail);
-    // An agent that fails on its own while the relay works keeps its own result, as without the relay.
-    let r = s.run("own.signin", &["call", "fail"]).await?;
-    assert_eq!(r.exit_code, Some(7), "{}", r.tail);
+    // A call whose answer the agent dropped and made again: it got what it needed.
+    let r = s.run("retried.signin", &["call", "drop", "call"]).await?;
+    assert_eq!(r.exit_code, Some(0), "{}", r.tail);
     assert!(s.sb.holding(s.f.key("grok")).is_empty(), "the key never went into the sandbox");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_agent_on_the_relay_is_could_not_test_even_when_the_relay_works() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    // Its calls all completed and the sandbox still reaches the relay at the end, but a call that never
+    // reached the relay (a name or route outage in front of it) leaves no trace there: the failure could be
+    // the relay's, and no verdict is built on it.
+    let err = s.run("own.signin", &["call", "fail"]).await.expect_err("could not test");
+    assert!(model_relay::is_fault(&err) && format!("{err:#}").contains("cannot tell"), "{err:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tester_that_ran_out_of_time_after_a_dropped_answer_is_could_not_test() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    // The answer broke off on the way and the agent ran out of time: the relay reaches the sandbox again at
+    // the end, which says nothing about the turn the agent missed.
+    let err = s.run_for("drop.signin", &["call", "drop", "hang"], Duration::from_secs(3)).await.expect_err("could not test");
+    assert!(model_relay::is_fault(&err) && format!("{err:#}").contains("broke off"), "{err:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relay_check_the_worker_could_not_run_is_could_not_test() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    // The step started (its start check is in the journal); the check at its end fails to run at all.
+    s.f.db.step_put(s.f.job, "probe.signin.relay-ready", "null")?;
+    s.sb.probe_fails.store(true, Ordering::SeqCst);
+    let err = s.run_for("probe.signin", &["call", "hang"], Duration::from_secs(3)).await.expect_err("could not test");
+    assert!(model_relay::is_fault(&err), "an unknown end is not the agent's own result: {err:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_compaction_cut_off_under_the_step_is_known() -> Result<()> {
+    let f = fixture().await?;
+    let ctx = f.relayed();
+    let j = Journal::new(ctx.db.clone(), f.job);
+    let g = grant(&ctx, &j, "compact", agent(Provider::Grok)).await?.expect("relayed");
+    f.upstream(f.job, "compact", "ok")?;
+    // A compaction whose answer the client stops reading midway.
+    let r = crate::http().no_proxy().build()?.post(format!("{}/responses/compact", g.url)).bearer_auth(&g.token).body("trickle").send().await?;
+    let mut chunks = r.bytes_stream();
+    assert!(futures::StreamExt::next(&mut chunks).await.is_some());
+    drop(chunks);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(g.finish()?.unfinished, "compaction is model work: one cut off is reported");
     Ok(())
 }
 
@@ -1001,5 +1062,73 @@ async fn a_credential_replaced_after_the_decision_never_goes_in_under_it() -> Re
     // The next step decides on the API key: the relay carries it.
     let next = crate::delivery::route(&s.ctx, &j, "next.signin", "next.agent", 1, "home", &agent(Provider::Claude), Duration::from_secs(60)).await?;
     assert!(matches!(next, crate::delivery::Route::Relay(_)));
+    Ok(())
+}
+
+/// A step on the relay whose model call failed at the relay (a redirect it refuses), then a call that went
+/// through; its journal as a takeover finds it at `point`: the agent still `running`, its process `exited`
+/// with success, or the step `done`.
+async fn faulted_step(s: &PlannedStep, signin: &str, point: &str) -> Result<()> {
+    let j = Journal::new(s.ctx.db.clone(), s.f.job);
+    let launch = format!("{signin}.agent");
+    let g = model_relay::grant(&s.ctx, &j, signin, &launch, 1, "home", &agent(Provider::Grok), Duration::from_secs(60)).await?.expect("relayed");
+    s.f.upstream(s.f.job, signin, "redirect")?;
+    assert_eq!(post(&format!("{}/responses", g.url), &g.token, false).await?.status(), 502);
+    s.f.upstream(s.f.job, signin, "ok")?;
+    assert_eq!(post(&format!("{}/responses", g.url), &g.token, false).await?.text().await?, STREAM, "a later call goes through");
+    let put = |k: &str, v: &str| s.f.db.step_put(s.f.job, &format!("{signin}{k}"), v);
+    put(".relay-ready", "null")?;
+    put(".key", "true")?;
+    if point != "running" {
+        s.f.db.step_put(s.f.job, &launch, &serde_json::to_string(&LongResult { exit_code: Some(0), tail: String::new(), timed_out: false })?)?;
+    }
+    if point == "done" {
+        put(".done", "true")?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relay_fault_decides_the_step_on_every_takeover() -> Result<()> {
+    for point in ["running", "exited", "done"] {
+        for relay in [true, false] {
+            let s = PlannedStep::new().await?;
+            faulted_step(&s, "taken.signin", point).await?;
+            // Another worker takes the job over: one with the same relay, or one whose relay is off by now.
+            let worker = if relay { s.f.ctx(s.sb.clone(), Some(s.f.relay_url()), 3741, None) } else { s.f.ctx(s.sb.clone(), None, 0, None) };
+            let err = s.run_on(&worker, "taken.signin", &["call"], Duration::from_secs(10)).await.expect_err("could not test");
+            assert!(model_relay::is_fault(&err) && format!("{err:#}").contains("redirect"), "{point}, relay {relay}: {err:#}");
+            assert!(!std::path::Path::new(&format!("{}/last", s.sb.home)).exists(), "{point}, relay {relay}: the agent never ran again");
+            // And once more, as a restarted worker would.
+            let again = s.run_on(&worker, "taken.signin", &["call"], Duration::from_secs(10)).await.expect_err("the same outcome");
+            assert_eq!(format!("{again:#}"), format!("{err:#}"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_grant_is_kept_until_its_steps_outcome_is_in_the_journal() -> Result<()> {
+    let f = fixture().await?;
+    let ctx = f.relayed();
+    let j = Journal::new(ctx.db.clone(), f.job);
+    grant(&ctx, &j, "old", agent(Provider::Grok)).await?.expect("relayed");
+    // Two days ago a worker died under one of the step's model calls, after the step's end was journaled and
+    // before its outcome was.
+    ctx.db.with(|c| c.execute("update model_grants set calls = 1, expires = unixepoch() - 2 * 86400 where job = ?1 and step = 'old'", [f.job]))?;
+    ctx.db.step_put(f.job, "old.done", "true")?;
+    // Another step's grant sweeps old grants: this one stays, and a takeover still judges it.
+    grant(&ctx, &j, "new", agent(Provider::Grok)).await?.expect("relayed");
+    let kept = model_relay::resume(&ctx, &j, "old", "docker")?.expect("the grant is kept for the takeover");
+    assert!(kept.finish()?.interrupted);
+    // A grant whose record is gone all the same is could not test, never a step without a grant.
+    ctx.db.with(|c| c.execute("delete from model_grants where job = ?1 and step = 'old'", [f.job]))?;
+    let err = model_relay::resume(&ctx, &j, "old", "docker").err().expect("refused");
+    assert!(model_relay::is_fault(&err), "{err:#}");
+    // Once the outcome is journaled (or the job ended), the sweep takes it.
+    ctx.db.with(|c| c.execute("update model_grants set expires = unixepoch() - 2 * 86400 where job = ?1 and step = 'new'", [f.job]))?;
+    ctx.db.step_put(f.job, "new.relay-outcome", "null")?;
+    grant(&ctx, &j, "third", agent(Provider::Grok)).await?.expect("relayed");
+    assert!(!ctx.db.with(|c| c.query_row("select exists(select 1 from model_grants where job = ?1 and step = 'new')", [f.job], |r| r.get::<_, bool>(0)))?);
     Ok(())
 }

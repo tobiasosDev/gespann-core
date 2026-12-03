@@ -172,7 +172,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let route = crate::delivery::route(ctx, j, key, launch, owner_id, sb.kind(), agent, Duration::from_millis(step_ms.max(0) as u64)).await?;
+    let route = crate::delivery::route(ctx, j, key, launch, owner_id, sb.relay_kind(), agent, Duration::from_millis(step_ms.max(0) as u64)).await?;
     if let Route::Relay(grant) = &route {
         grant.finish()?;
         return Err(crate::model_relay::RelayFault("this step's credential goes through the model relay, and the step was not started on it. Retry the run.".into()).into());
@@ -514,7 +514,7 @@ async fn refresh_in_own_sandbox(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, fr
         sb.ensure_running(&id).await?;
         let file = auth_file(sb, &id);
         // A sandbox of its own that never sees PR code; still the one way a credential goes into a sandbox.
-        let Decision::Direct(signin) = decide(&ctx.cfg, sb.kind(), Secret::CodexSignin { auth: backdated(&before)?, access_only: false }) else {
+        let Decision::Direct(signin) = decide(&ctx.cfg, sb.relay_kind(), Secret::CodexSignin { auth: backdated(&before)?, access_only: false }) else {
             bail!("a ChatGPT sign-in cannot go through the model relay");
         };
         crate::delivery::deliver(&ctx.cfg, sb, &id, Delivery::Direct(&signin)).await?;
@@ -639,7 +639,7 @@ where
     let before = before;
     // A fork run's sandbox never sees the refresh token.
     let written = if j.fork { access_only(&before)? } else { before.clone() };
-    let Decision::Direct(direct) = decide(&ctx.cfg, sb.kind(), Secret::CodexSignin { auth: written, access_only: j.fork }) else {
+    let Decision::Direct(direct) = decide(&ctx.cfg, sb.relay_kind(), Secret::CodexSignin { auth: written, access_only: j.fork }) else {
         bail!("a ChatGPT sign-in cannot go through the model relay");
     };
     let write = || async {
