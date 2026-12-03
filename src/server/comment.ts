@@ -47,7 +47,8 @@ const UNKNOWN: Status = ["skip", "Unknown"];
 const SAME: Status = ["same", "Same on the base"];
 /** gespann, not the PR, stopped the run: grey and hollow, never the red of a failed PR. */
 const UNTESTED: Status = ["untested", WORDS.error];
-const CONFLICT: Status = ["blocked", WORDS.conflict];
+/** Nothing was tested and the PR's agent updates the branch: grey, as in the app. */
+const CONFLICT: Status = ["skip", WORDS.conflict];
 const HOME = "https://gespann.app/?utm_source=github&utm_medium=pr_comment";
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 /** GitHub refuses a comment or check summary over 65,536 characters; gespann stays below with room to spare. */
@@ -454,7 +455,7 @@ export function renderComment(c: CommentInput): string {
   const top: string[] = heading(c, buttons);
   if (c.conflict?.length) {
     const n = conflictNote(c.baseRef, c.conflict);
-    top.push("", `${n.title}: nothing was tested.`, "", n.fix);
+    top.push("", `Nothing was tested: the PR does not merge onto ${c.baseRef}. ${n.fix}`);
   } else if (!v && c.outcome === "SKIP") {
     top.push("", `${cap(cell(c.error ?? "gespann did not test this head", 300))}.`.replace(/\.\.$/, "."));
   } else if (!v) {
