@@ -133,6 +133,11 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
             return;
         }
     };
+    // This worker records what it writes into the job's sandbox (credential_note.rs): said before it can
+    // write anything, for this start or takeover. Without the row the run's record stays unknown.
+    if let Err(e) = crate::credential_note::record_lease(&ctx.db, job.id, job.restarts) {
+        crate::log("warn", &format!("job {}: could not record that this worker runs it; its run's credential record stays unknown: {e:#}", job.id));
+    }
     // Takeovers also pass here, even if the scheduler's slot is already occupied.
     let _mac_job = if !job.is_preflight() && ctx.pool.key_of(sb.as_ref()).as_deref() == Some("macos:ssh") {
         Some(ctx.locks.lock("macos-ssh-job", 0).await)

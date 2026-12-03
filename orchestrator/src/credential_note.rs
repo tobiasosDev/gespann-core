@@ -1,16 +1,23 @@
 //! What a job records when it writes a tester credential into its sandbox: the fact, from the write
-//! itself (`delivery::deliver`), never a plan made before it. Each write of a credential step is a row in
+//! itself (`delivery::deliver`), never a plan made before it. Each attempt to write is a row of its own in
 //! `credential_writes`: `pending` right before the bytes go out, then, in one transaction with the job
-//! log's sentence and the run's `credential_note`, what happened (`written`, `partial`). A relay token
-//! (`token`) or an endpoint without a key (`none`) is recorded without a sentence. A row still `pending`
-//! (the worker stopped mid-write, or recording the outcome failed) means: unknown.
+//! log's sentence and the run's `credential_note`, what happened to that attempt (`written`, `partial`). A
+//! retry adds a row; it never overwrites an earlier attempt's. A relay token (`token`) or an endpoint
+//! without a key (`none`) is recorded without a sentence. A row still `pending` (the worker stopped
+//! mid-write, or recording the outcome failed) means: unknown, for good.
+//!
+//! The run's note only grows: each sentence of a write is added once, and nothing a later attempt does
+//! takes one away. Exposure is a fact about the run.
+//!
+//! Which workers ran a job is recorded too: this worker adds a row to `credential_leases` each time it
+//! starts or takes over a job (`record_lease`, under the job's `restarts` count). An older worker adds none.
 //!
 //! `runs.credential_record` is set only when the run's job ends, in the transaction that ends it: 1 when
-//! every credential step in the job's journal has a settled row, so a run without a note had no credential
-//! inside; null when one is pending or was written without a row (an older worker, before or after a
-//! takeover): unknown. docs/access.md.
+//! every job of the run was run only by workers that record (a lease row for every takeover), every
+//! credential step in their journals has a settled row, and no attempt is pending; so a run without a note
+//! had no credential inside. Otherwise null: unknown. docs/access.md.
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use crate::db::Db;
 
@@ -64,27 +71,33 @@ pub struct Note<'a> {
     pub key: &'a str,
 }
 
+/// One attempt to write, as `Note::pending` recorded it; `None`: the job is not in the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attempt(Option<i64>);
+
 impl Note<'_> {
-    /// Before the bytes go out, durably: from here until `settle` the run's record is unknown. An error
-    /// here means the write must not happen.
-    pub fn pending(&self, kind: Kind<'_>) -> Result<()> {
+    /// Before the bytes go out, durably, as a new attempt: from here until `settle` the run's record is
+    /// unknown. An error here means the write must not happen.
+    pub fn pending(&self, kind: Kind<'_>) -> Result<Attempt> {
         let (what, class) = match kind {
             Kind::Credential(what, class) => (what, class.name()),
             Kind::Token => ("model relay token", "token"),
         };
-        self.db.with(|c| {
-            c.execute(
-                "insert into credential_writes (job, key, what, class, state) select ?1, ?2, ?3, ?4, 'pending' where exists (select 1 from jobs where id = ?1)
-                 on conflict (job, key) do update set what = excluded.what, class = excluded.class, state = 'pending'",
+        let id = self.db.with(|c| {
+            c.query_row(
+                "insert into credential_writes (job, key, what, class, state) select ?1, ?2, ?3, ?4, 'pending' where exists (select 1 from jobs where id = ?1) returning id",
                 params![self.job, self.key, what, class],
+                |r| r.get::<_, i64>(0),
             )
+            .optional()
         })?;
-        Ok(())
+        Ok(Attempt(id))
     }
 
-    /// The write's outcome, in one transaction with its sentence in the job log and the run's note. When
+    /// That attempt's outcome, in one transaction with its sentence in the job log and the run's note. When
     /// that fails the row stays pending (unknown), and the job log says so where it can.
-    pub fn settle(&self, kind: Kind<'_>, written: bool) {
+    pub fn settle(&self, attempt: Attempt, kind: Kind<'_>, written: bool) {
+        let Attempt(Some(id)) = attempt else { return };
         let recorded = self.db.with(|c| {
             let tx = c.unchecked_transaction()?;
             let state = match (kind, written) {
@@ -92,14 +105,18 @@ impl Note<'_> {
                 (_, true) => "written",
                 (_, false) => "partial",
             };
-            let changed = tx.execute("update credential_writes set state = ?3 where job = ?1 and key = ?2 and state = 'pending'", params![self.job, self.key, state])?;
+            let changed = tx.execute("update credential_writes set state = ?2 where id = ?1 and state = 'pending'", params![id, state])?;
             if let (1, Kind::Credential(what, class)) = (changed, kind) {
                 let line = sentence(what, class, written);
                 tx.execute("update jobs set log = substr(log || ?1, -200000) where id = ?2", params![format!("{} {line}\n", &crate::db::now()[11..19]), self.job])?;
-                // A definite note replaces a partial one; a partial one never replaces anything.
+                // The note only grows: each sentence once, after what earlier attempts put there.
                 tx.execute(
-                    "update runs set credential_note = ?1 where id = (select run_id from jobs where id = ?2) and (credential_note is null or ?3)",
-                    params![line, self.job, written],
+                    "update runs set credential_note = case
+                        when credential_note is null or credential_note = '' then ?1
+                        when instr(char(10) || credential_note || char(10), char(10) || ?1 || char(10)) > 0 then credential_note
+                        else credential_note || char(10) || ?1 end
+                     where id = (select run_id from jobs where id = ?2)",
+                    params![line, self.job],
                 )?;
             }
             tx.commit()
@@ -110,12 +127,11 @@ impl Note<'_> {
         }
     }
 
-    /// Nothing went in for this step (an endpoint without a key).
+    /// Nothing went in for this step (an endpoint without a key): an attempt of its own, settled at once.
     pub fn nothing(&self) -> Result<()> {
         self.db.with(|c| {
             c.execute(
-                "insert into credential_writes (job, key, what, class, state) select ?1, ?2, 'nothing', 'none', 'none' where exists (select 1 from jobs where id = ?1)
-                 on conflict (job, key) do update set state = case when credential_writes.state = 'pending' then 'pending' else 'none' end",
+                "insert into credential_writes (job, key, what, class, state) select ?1, ?2, 'nothing', 'none', 'none' where exists (select 1 from jobs where id = ?1)",
                 params![self.job, self.key],
             )
         })?;
@@ -123,11 +139,23 @@ impl Note<'_> {
     }
 }
 
-/// Run by `Db::finish_job_and` in the transaction that ends job `?1`: the run's record is 1 only when every
-/// credential step in its journal has a settled row and none is pending; otherwise unknown.
+/// This worker runs job `job` under its `restarts` count: whatever it writes into the job's sandbox from
+/// here on is recorded. A takeover by an older worker adds no row, which leaves the run's record unknown.
+pub fn record_lease(db: &Db, job: i64, restarts: i64) -> Result<()> {
+    db.with(|c| c.execute("insert or ignore into credential_leases (job, restarts) values (?1, ?2)", params![job, restarts]))?;
+    Ok(())
+}
+
+/// Run by `Db::finish_job_and` in the transaction that ends job `?1`. Over every job of its run that
+/// started: the run's record is 1 only when each was run by recording workers alone (a lease row for each
+/// of its `restarts` counts, 0 to now), every credential step in its journal has a settled attempt, and no
+/// attempt is pending; otherwise unknown.
 pub const RECORD_AT_END: &str = "update runs set credential_record = case when
-        not exists (select 1 from job_steps s where s.job_id = ?1 and (s.key like '%.key' or s.key like '%.auth' or s.key like '%.grok')
+        not exists (select 1 from jobs j where j.run_id = runs.id and (j.started is not null or j.id = ?1)
+            and (select count(*) from credential_leases l where l.job = j.id and l.restarts between 0 and j.restarts) != j.restarts + 1)
+        and not exists (select 1 from job_steps s join jobs j on j.id = s.job_id where j.run_id = runs.id
+            and (s.key like '%.key' or s.key like '%.auth' or s.key like '%.grok')
             and not exists (select 1 from credential_writes w where w.job = s.job_id and w.key = s.key and w.state != 'pending'))
-        and not exists (select 1 from credential_writes w where w.job = ?1 and w.state = 'pending')
+        and not exists (select 1 from credential_writes w join jobs j on j.id = w.job where j.run_id = runs.id and w.state = 'pending')
     then 1 else null end
     where id = (select run_id from jobs where id = ?1)";

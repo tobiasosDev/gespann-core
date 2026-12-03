@@ -1169,6 +1169,12 @@ impl PlannedStep {
             c.execute("update jobs set run_id = ?1 where id = ?2", rusqlite::params![run, self.f.job])?;
             Ok(run)
         })
+        .and_then(|run| {
+            // This worker runs the job, as `jobs::process` records before anything else.
+            let restarts = self.f.db.job(self.f.job)?.expect("job").restarts;
+            crate::credential_note::record_lease(&self.f.db, self.f.job, restarts)?;
+            Ok(run)
+        })
     }
 
     fn log(&self) -> Result<String> {
@@ -1221,7 +1227,8 @@ async fn a_write_that_failed_partway_is_recorded_as_maybe() -> Result<()> {
     s.sb.fail_writes.store(false, Ordering::SeqCst);
     s.direct_step(&agent(Provider::Grok), "p.signin").await?;
     let (note, record) = s.ended(run)?;
-    assert!(note.is_some_and(|n| n.starts_with("The tester's xAI API key was inside")) && record == Some(1));
+    let note = note.expect("a note");
+    assert!(note.contains("failed partway") && note.contains("The tester's xAI API key was inside") && record == Some(1), "{note}");
     Ok(())
 }
 
@@ -1257,7 +1264,7 @@ async fn a_worker_that_stopped_mid_write_leaves_the_run_unknown() -> Result<()> 
     let s = PlannedStep::new().await?;
     let run = s.with_run()?;
     // The worker marked the write and stopped before its outcome; the job then ended without it.
-    crate::credential_note::Note { db: &s.f.db, job: s.f.job, key: "w.signin.key" }.pending(crate::credential_note::Kind::Credential("xAI API key", crate::credential_note::Class::Reusable))?;
+    let _ = crate::credential_note::Note { db: &s.f.db, job: s.f.job, key: "w.signin.key" }.pending(crate::credential_note::Kind::Credential("xAI API key", crate::credential_note::Class::Reusable))?;
     assert_eq!(s.ended(run)?, (None, None));
     Ok(())
 }
@@ -1284,4 +1291,53 @@ fn each_credential_class_says_what_a_copy_can_do() {
     assert!(sentence("ChatGPT sign-in", Class::Renewable, true).contains("with its refresh token"));
     assert!(sentence("xAI sign-in", Class::AccessOnly, true).starts_with("An access-only copy of the tester's xAI sign-in"));
     assert!(sentence("GitHub token for Copilot", Class::Reusable, true).contains("until it is revoked"));
+}
+
+#[tokio::test]
+async fn a_retry_never_erases_an_earlier_attempts_unknown_write() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    let seal = |v: &str| text(crate::codex::seal(SECRET, v));
+    // A Claude subscription token goes into the sandbox; the worker stops before it records the outcome
+    // (here: recording fails) and before the step is journaled.
+    let subscription = format!("sk-ant-oat01-GESPANN_FIXTURE_{:016x}", rand::random::<u64>());
+    s.f.db.set_codex(1, &[("claude_key", seal(&subscription))])?;
+    s.f.db.with(|c| c.execute_batch("create trigger no_settle before update of state on credential_writes begin select raise(abort, 'disk I/O error'); end;"))?;
+    s.direct_step(&agent(Provider::Claude), "x.signin").await?;
+    s.f.db.with(|c| c.execute_batch("drop trigger no_settle; delete from job_steps where key like 'x.signin%'; delete from job_procs where key like 'x.signin%';"))?;
+    // The owner switches to an API key, which the relay carries, and the step runs again under the same key.
+    s.f.db.set_codex(1, &[("claude_key", seal(s.f.key("claude")))])?;
+    s.run_as(&s.ctx, &agent(Provider::Claude), "x.signin", &[], Duration::from_secs(60)).await?;
+    assert_eq!(s.ended(run)?.1, None, "the first attempt may have put the subscription token in: unknown, not \"nothing went in\"");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_runs_note_keeps_every_credential_any_attempt_wrote() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    s.direct_step(&agent(Provider::Grok), "y.signin").await?;
+    // A retry of the step after the owner switched to a Claude subscription token.
+    s.f.db.with(|c| c.execute_batch("delete from job_steps where key like 'y.signin%'; delete from job_procs where key like 'y.signin%';"))?;
+    let subscription = format!("sk-ant-oat01-GESPANN_FIXTURE_{:016x}", rand::random::<u64>());
+    s.f.db.set_codex(1, &[("claude_key", text(crate::codex::seal(SECRET, &subscription)))])?;
+    s.direct_step(&agent(Provider::Claude), "y.signin").await?;
+    let (note, record) = s.ended(run)?;
+    let note = note.expect("a note");
+    assert!(note.contains("xAI API key") && note.contains("Claude subscription token"), "both were inside: {note}");
+    assert_eq!(record, Some(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_an_older_worker_held_in_between_stays_unknown() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    s.run("r.signin", &["call"]).await?;
+    // An older worker took the job over (restarts 1) and stopped before anything of it reached the journal;
+    // then this worker took it over again (restarts 2) and finished it. Every visible step is accounted for.
+    s.f.db.with(|c| c.execute("update jobs set restarts = 2 where id = ?1", [s.f.job]))?;
+    crate::credential_note::record_lease(&s.f.db, s.f.job, 2)?;
+    assert_eq!(s.ended(run)?.1, None, "what the older worker may have written is unknown");
+    Ok(())
 }

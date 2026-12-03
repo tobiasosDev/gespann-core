@@ -1,17 +1,16 @@
 import { Copy, ExternalLink, Loader2, Plus } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
-import { type AgentProvider, ago, api, type Boxes, type CodexModel, type KeyAgent, type MailSettings, type OpenRouterModel, type SandboxPlace, type SandboxPlacement, type Settings, type SettingsSection, type Tokens } from "../api.ts";
+import { type AgentProvider, ago, api, type Boxes, type CodexModel, type KeyAgent, type MailSettings, type OpenRouterModel, type Settings, type SettingsSection, type Tokens } from "../api.ts";
 import { ModuleSection } from "../components/ModuleSection.tsx";
 import { Block, Connected, Radio, Rows, SettingsPane } from "../components/settings.tsx";
 import { setHash, useHash, useResource, useTick } from "../live.ts";
-import { placementLive, withoutExpired } from "../placement.ts";
+import { KEPT, keptNote, placementLive, sandboxNote, withoutExpired } from "../placement.ts";
 import { PageState } from "../components/states.tsx";
 import { Badge, Button, cn, Input, LinkButton, Loading, Log, Mono } from "../components/ui.tsx";
 import { MailSection } from "./Mail.tsx";
 import { boxesLive, Sandboxes } from "./Sandboxes.tsx";
 
 const codexPending = (d: Settings) => d.codex.state === "pending" || d.keyAgents.some((a) => a.login?.state === "pending");
-
 
 /** Who can run the tester; `short` names the choice in the list of sections. */
 const AGENTS: { id: AgentProvider; title: string; short: string; text: string }[] = [
@@ -98,35 +97,6 @@ function AccountRow({ label, note, button, busy, onRemove }: { label: string; no
     </div>
   );
 }
-
-const KEPT = "Kept encrypted and put into a sandbox only while a job runs.";
-
-const PLATFORM = { linux: "Linux", macos: "macOS" } as const;
-
-/**
- * What this installation is configured to do with an account during a test, said as configuration: a
- * run's own log records what actually went into its sandbox.
- */
-function sandboxNote(s: SandboxPlacement | undefined, what: string): string {
-  if (!s) return "";
-  const on = (place: SandboxPlace) => s.platforms.filter((p) => p.place === place).map((p) => PLATFORM[p.platform]).join(" and ");
-  switch (s.place) {
-    case "keyless":
-      return "This endpoint uses no key.";
-    case "out":
-      return `This installation keeps ${what} out of project sandboxes: a test gets a token that works only for its own model calls while it runs.`;
-    case "in":
-      return `This installation puts ${what} into the project sandbox during a test, where code in the pull request can read it.`;
-    case "mixed":
-      return `This installation keeps ${what} out of ${on("out")} sandboxes. In ${on("in")} sandboxes it goes in during a test, where code in the pull request can read it.`;
-    default:
-      return `This installation has not said whether it keeps ${what} out of project sandboxes.`;
-  }
-}
-
-/** `KEPT`, or for an account the installation keeps out of sandboxes "Kept encrypted.", then where it is during a test. */
-const keptNote = (s: SandboxPlacement | undefined, what: string, extra = "") =>
-  [s?.place === "out" ? "Kept encrypted." : KEPT, extra, sandboxNote(s, what)].filter(Boolean).join(" ");
 
 /* ---------------------------------------------------------------- Codex */
 
@@ -911,11 +881,11 @@ const Dot = ({ tone }: { tone: "info" | "warn" }) => <span className={cn("size-1
 /** Settings: a list of sections, one open at a time. `/settings#<id>` opens one (`#plan`, `#sandboxes`, `#mail`, …); the agent opens by default. */
 export function SettingsPage() {
   const hash = useHash();
-  const { data: answer, okAt, reload } = useResource<Settings>("/settings", codexPending, 3000);
+  const { data: answer, okSent, reload } = useResource<Settings>("/settings", codexPending, 3000);
   // While a place rests on a heartbeat: asked again every 15 s, and judged against the clock every second.
   useResource<Settings>("/settings", placementLive, 15_000);
   useTick(!!answer && placementLive(answer));
-  const data = answer && withoutExpired(answer, okAt, Date.now());
+  const data = answer && withoutExpired(answer, okSent, performance.now());
   const modules = useResource<{ sections: SettingsSection[]; error?: string }>("/settings/sections");
   const boxes = useResource<Boxes>("/boxes", boxesLive, 5000).data;
   const tokens = useResource<Tokens>("/tokens").data;

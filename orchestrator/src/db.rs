@@ -255,9 +255,11 @@ create table if not exists model_grants (
     calls integer not null default 0, settled integer not null default 0, completed integer not null default 0, primary key (job, step)
 );
 create table if not exists credential_writes (
-    job integer not null references jobs(id) on delete cascade, key text not null, what text not null, class text not null, state text not null,
-    primary key (job, key)
+    id integer primary key autoincrement, job integer not null references jobs(id) on delete cascade, key text not null, what text not null,
+    class text not null, state text not null
 );
+create index if not exists credential_writes_job on credential_writes (job, key);
+create table if not exists credential_leases (job integer not null references jobs(id) on delete cascade, restarts integer not null, primary key (job, restarts));
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
 

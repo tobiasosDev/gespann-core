@@ -144,12 +144,10 @@ pub async fn deliver(cfg: &Config, sb: &dyn Sandboxes, id: &str, what: Delivery<
             (file, next.into_bytes())
         }
     };
-    if let Some(note) = note {
-        note.pending(kind)?;
-    }
+    let attempt = note.map(|n| n.pending(kind)).transpose()?;
     let wrote = sb.write_file(id, &file, &bytes).await;
-    if let Some(note) = note {
-        note.settle(kind, wrote.is_ok());
+    if let (Some(note), Some(attempt)) = (note, attempt) {
+        note.settle(attempt, kind, wrote.is_ok());
     }
     wrote
 }

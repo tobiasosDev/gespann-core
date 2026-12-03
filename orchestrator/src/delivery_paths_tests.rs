@@ -305,6 +305,7 @@ const READS: &[(&str, &str, &str)] = &[
     ("codex::check_fork_endpoint", "reads the endpoint key", "whether a key exists: fork runs refuse a shared key"),
     ("jobs::boxes::provider_flags", "reads the endpoint key", "whether a key exists: Codex then reads it from env.sh, written by deliver"),
     ("model_relay::start", "reads the endpoint key", "whether a key exists: the worker checks it reaches the endpoint"),
+    ("worker::published", "reads the endpoint key", "whether a key exists, for Settings"),
     ("config::CodexApi::fmt", "reads the endpoint key", "Debug output, which shows … instead of the key"),
     // The relay's own reads, on the worker.
     ("model_relay::forward", "reads open", "the relay calls the provider with the key from the worker"),

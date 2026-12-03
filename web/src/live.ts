@@ -15,6 +15,12 @@ export interface Snapshot<T> {
   at: number;
   /** When `data` arrived, 0 before the first good answer: with `error` set, what is on screen dates from then. */
   okAt: number;
+  /**
+   * When the request that brought `data` was sent, on the page's monotonic clock (`performance.now()`), 0
+   * before the first good answer. A lifetime the server gave in its answer counts from here: the time the
+   * answer spent on the way is part of it.
+   */
+  okSent: number;
 }
 
 interface Subscriber {
@@ -35,7 +41,7 @@ interface Entry {
   failures: number;
 }
 
-const EMPTY: Snapshot<never> = { data: null, error: null, status: null, at: 0, okAt: 0 };
+const EMPTY: Snapshot<never> = { data: null, error: null, status: null, at: 0, okAt: 0, okSent: 0 };
 const entries = new Map<string, Entry>();
 
 /** Offline and server errors pass; a 4xx (not found, no access) stays until something changes. */
@@ -65,20 +71,21 @@ function load(e: Entry): Promise<void> {
   e.pending = true;
   e.ctl?.abort();
   const ctl = (e.ctl = new AbortController());
+  const sent = performance.now();
   return api<unknown>(e.path, undefined, ctl.signal).then(
-    (data) => settle(e, gen, data, null),
-    (err: Error) => settle(e, gen, e.snap.data, err),
+    (data) => settle(e, gen, data, null, sent),
+    (err: Error) => settle(e, gen, e.snap.data, err, sent),
   );
 }
 
-function settle(e: Entry, gen: number, data: unknown, err: Error | null): void {
+function settle(e: Entry, gen: number, data: unknown, err: Error | null, sent: number): void {
   if (gen !== e.gen || entries.get(e.path) !== e) return;
   e.pending = false;
   e.ctl = undefined;
   const now = Date.now();
   const status = err ? (err instanceof ApiError ? err.status : 0) : null;
   e.failures = err && retryable(status) ? e.failures + 1 : 0;
-  e.snap = { data, error: err ? err.message || "Request failed" : null, status, at: now, okAt: err ? e.snap.okAt : now };
+  e.snap = { data, error: err ? err.message || "Request failed" : null, status, at: now, okAt: err ? e.snap.okAt : now, okSent: err ? e.snap.okSent : sent };
   for (const notify of e.subs.keys()) notify();
   schedule(e);
   checkStale();

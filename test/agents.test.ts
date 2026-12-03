@@ -504,8 +504,13 @@ test("API: Claude Code, Copilot and Grok keys and models; setup starts once the 
   assert.equal((await place("claude")).place, "in", "a Claude subscription token cannot go through the relay");
   say([provider("linux", true), provider("macos", false)]);
   assert.deepEqual(await place("grok"), { place: "mixed", platforms: [{ platform: "linux", place: "out" }, { platform: "macos", place: "in" }] }, "every platform that serves the user counts");
+  // The worker's clock does not count: a heartbeat stamped ten minutes in the past that just arrived is
+  // current, and one stamped five minutes ahead lasts no longer than any other.
   say([provider("linux", true)], { beat: new Date(Date.now() - 10 * 60_000).toISOString() });
-  assert.equal((await place("grok")).place, "unknown", "a stale heartbeat promises nothing");
+  assert.equal((await place("grok")).place, "out", "a worker clock behind does not cut the promise short");
+  say([provider("linux", true)], { beat: new Date(Date.now() + 5 * 60_000).toISOString() });
+  const ahead = (await placed("grok")).expiresIn;
+  assert.ok(ahead > 0 && ahead <= 60_000, `a worker clock ahead does not lengthen it: ${ahead}`);
   say([provider("linux", true)], { relayVersion: undefined });
   assert.equal((await place("grok")).place, "unknown", "an orchestrator that may still fall back promises nothing");
   say([provider("linux", false)]);

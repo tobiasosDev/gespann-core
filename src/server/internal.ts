@@ -93,17 +93,57 @@ export interface SandboxPlacement {
 }
 
 /**
+ * When the orchestrator's heartbeat changed, by this server's own monotonic clock: the worker's `beat`
+ * timestamp never counts, so a worker clock ahead cannot lengthen a promise and one behind cannot cut it
+ * short. A heartbeat this server sees for the first time was written after the look before, which still
+ * saw the previous one; the first look after this server started cannot tell when its heartbeat was
+ * written, so nothing rests on it until the next one arrives.
+ */
+export class BeatWatch {
+  private raw: string | null | undefined = undefined;
+  private lastLook: number | undefined = undefined;
+  private since: number | undefined = undefined;
+
+  /** Looks at the stored heartbeat `raw` at `now` (this server's `performance.now()`). */
+  look(raw: string | null, now: number): void {
+    if (raw !== this.raw) {
+      this.since = this.raw === undefined ? undefined : this.lastLook;
+      this.raw = raw;
+    }
+    this.lastLook = now;
+  }
+
+  /** The heartbeat `raw` was written no earlier than this; undefined: this server cannot tell. */
+  writtenSince(raw: string | null): number | undefined {
+    return raw === this.raw ? this.since : undefined;
+  }
+}
+
+/** This server process's view of the heartbeat. */
+export const beats = new BeatWatch();
+/** How often the server looks at the heartbeat; a look is also taken with every Settings answer. */
+export const BEAT_LOOK_MS = 2_000;
+
+/** Looks at the heartbeat now and every `BEAT_LOOK_MS`, so a new one is dated within that. */
+export function watchBeats(db: Db): void {
+  const look = () => beats.look(db.setting("orchestrator") ?? null, performance.now());
+  look();
+  setInterval(look, BEAT_LOOK_MS).unref();
+}
+
+/**
  * What this installation is configured to do with one tester account in this user's project sandboxes:
  * `account` "key" is an API key the model relay can carry, "other" a credential it cannot (a sign-in, a
  * Copilot or Claude subscription token), "endpoint" the instance's own Codex endpoint, which may have no
- * key. Every answer that rests on the orchestrator (out, in for a key, no key at all) needs its heartbeat
- * to be current now, from an orchestrator that says it never falls back (`relayVersion` 1); otherwise
- * unknown. `expiresIn` says how long that heartbeat stays current.
+ * key. Every answer that rests on the orchestrator (out, in for a key, no key at all) needs a heartbeat
+ * written less than `PRESENT_MS` ago by this server's clock (`written`, from `BeatWatch`; `now` on the same
+ * clock), from an orchestrator that says it never falls back (`relayVersion` 1); otherwise unknown.
+ * `expiresIn` says how long that stays so: the promise ends at most `PRESENT_MS` after the heartbeat was
+ * written, whatever the worker's clock says.
  */
-export function sandboxPlacement(s: OrchestratorState | null, login: string, account: "key" | "other" | "endpoint", now = Date.now()): SandboxPlacement {
-  const beat = typeof s?.beat === "number" ? s.beat : Date.parse(String(s?.beat ?? ""));
-  const current = !!s && Number.isFinite(beat) && now - beat < PRESENT_MS;
-  const expiresIn = current ? beat + PRESENT_MS - now : undefined;
+export function sandboxPlacement(s: OrchestratorState | null, login: string, account: "key" | "other" | "endpoint", written: number | undefined, now: number): SandboxPlacement {
+  const current = !!s && written !== undefined && now - written < PRESENT_MS;
+  const expiresIn = current ? written + PRESENT_MS - now : undefined;
   if (account === "endpoint") {
     if (current && s?.relayVersion === 1 && s.endpointKey === false) return { place: "keyless", platforms: [], expiresIn };
     account = "key";
@@ -145,8 +185,13 @@ export function unservedBy(s: OrchestratorState | null, login: string): boolean 
 }
 
 export function orchestratorState(db: Db): OrchestratorState | null {
+  return stateOf(db.setting("orchestrator") ?? null);
+}
+
+/** The stored heartbeat `raw`, read. */
+export function stateOf(raw: string | null): OrchestratorState | null {
   try {
-    const s = JSON.parse(db.setting("orchestrator") ?? "null") as OrchestratorState | null;
+    const s = JSON.parse(raw ?? "null") as OrchestratorState | null;
     return s && typeof s === "object" ? s : null;
   } catch {
     return null;
