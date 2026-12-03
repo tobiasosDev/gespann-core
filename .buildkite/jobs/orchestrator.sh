@@ -11,5 +11,7 @@ cargo --version
 node --version
 echo "+++ clippy"
 cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets --locked -- -D warnings
+echo "+++ npm ci (real server for process tests)"
+npm ci --omit=dev --no-audit --no-fund --ignore-scripts
 echo "+++ tests"
 cargo test --manifest-path orchestrator/Cargo.toml --locked

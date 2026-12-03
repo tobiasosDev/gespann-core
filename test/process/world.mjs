@@ -1,0 +1,104 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { Db } from "../../src/server/db.ts";
+import { seal } from "../../src/server/openrouter.ts";
+import { root, sessionSecret, start, until, workerBinary } from "./child.mjs";
+import { github, repo, webhookSecret } from "./github.mjs";
+import { sandbox, sandboxToken } from "./sandbox.mjs";
+
+export const baseUrl = "https://gespann.example.invalid";
+export const recipe = `version: 1
+trigger:
+  paths: ["**"]
+env:
+  up: "true"
+  down: "true"
+  url: http://127.0.0.1:4000
+`;
+const { privateKey } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  publicKeyEncoding: { type: "spki", format: "pem" },
+});
+
+export function dataDirectory() {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-process-"));
+  return { dir, path: join(dir, "gespann.sqlite"), remove: () => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) };
+}
+
+export function startServer(t, dir, { port = 0, githubUrl } = {}) {
+  return start(t, process.execPath, ["--import", fileURLToPath(new URL("test/process/github-fetch.mjs", root)), "src/bin.ts", "serve"], {
+    DATA_DIR: dir, BASE_URL: baseUrl, PORT: String(port),
+    GITHUB_APP_ID: "1", GITHUB_APP_SLUG: "fixture", GITHUB_APP_PRIVATE_KEY: privateKey,
+    GITHUB_WEBHOOK_SECRET: webhookSecret, TEST_GITHUB_URL: githubUrl ?? "",
+    GITHUB_CLIENT_ID: "fixture-client", GITHUB_CLIENT_SECRET: "fixture-client-secret",
+  });
+}
+
+export function startWorker(t, dir, { origin = "", sandboxUrl = "" } = {}) {
+  assert.ok(workerBinary, "Run through cargo test --test process_integration");
+  return start(t, workerBinary, [], {
+    DATA_DIR: dir, BASE_URL: baseUrl, UI_URL: origin, HEALTH_PORT: "0",
+    ...(sandboxUrl && { SANDBOX_PROVIDER: "remote", SANDBOX_REMOTE_URL: sandboxUrl, SANDBOX_REMOTE_TOKEN: sandboxToken, MAX_PARALLEL_JOBS: "1" }),
+  });
+}
+
+export async function world(t, scenario) {
+  const data = dataDirectory();
+  const gh = await github(t, scenario);
+  const sb = await sandbox(t, scenario);
+  // Keep the Sqlite connection open for read-only observations across both children.
+  const seeded = new Db(data.path);
+  const u = seeded.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null });
+  const exp = Math.floor(Date.now() / 1000) + 86400 * 5;
+  const access_token = `e30.${Buffer.from(JSON.stringify({ exp })).toString("base64url")}.sig`;
+  seeded.setCodex(u.id, {
+    codex_state: "connected",
+    codex_auth: seal(sessionSecret, JSON.stringify({
+      last_refresh: new Date().toISOString(),
+      tokens: { access_token, refresh_token: "fake-refresh", id_token: "fake-id", account_id: "fake-account" },
+    })),
+  });
+  const project = seeded.createProject({ owner_id: u.id, installation_id: 9, repo: repo.full_name, repo_id: repo.id, default_branch: "main" });
+  seeded.updateProject(project, { setup: "ready", active: 1, recipe });
+  seeded.sql.close();
+  const sql = new DatabaseSync(data.path, { readOnly: true });
+  sql.exec("pragma busy_timeout = 2000");
+  const children = [];
+  const jobLogs = () => sql.prepare("select status, log from jobs order by id").all();
+  t.after(async () => {
+    await Promise.all(children.map((child) => child.stop()));
+    if (t.error) t.diagnostic(JSON.stringify(jobLogs()));
+    sql.close();
+    data.remove();
+  });
+  let port = 0;
+  let origin;
+  async function server() {
+    const child = startServer(t, data.dir, { port, githubUrl: gh.url });
+    children.push(child);
+    const [, bound] = await child.wait(/gespann listening on (\d+)/);
+    port = Number(bound);
+    origin = `http://127.0.0.1:${port}`;
+    return child;
+  }
+  async function worker() {
+    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url });
+    children.push(child);
+    await child.wait(/orchestrator \w+ started/);
+    await until(() => sql.prepare("select value from settings where key = 'orchestrator'").get(), "worker to advertise sandbox capabilities");
+    return child;
+  }
+  function run(head = gh.pr.head.sha) {
+    return sql.prepare("select * from runs where pr = 7 and head = ?").get(head);
+  }
+  function job(head = gh.pr.head.sha) {
+    return sql.prepare("select jobs.* from jobs join runs on runs.id = jobs.run_id where runs.pr = 7 and runs.head = ?").get(head);
+  }
+  return { gh, sb, run, job, sql, server, worker, get origin() { return origin; } };
+}
