@@ -3,3 +3,5 @@ dist/
 *.tgz
 .data/
 /test-results/
+.session-secret
+.session-secret-*

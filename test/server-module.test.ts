@@ -18,7 +18,7 @@ test("SERVER_MODULE loads a module file that gets the environment; none without 
   assert.equal(await loadServerModule("", {}), null);
   writeFileSync(join(dir, "bad.mjs"), "export const x = 1;\n");
   await assert.rejects(loadServerModule(join(dir, "bad.mjs"), {}), /no default export function/);
-  assert.equal(loadConfig({ SERVER_MODULE: ` ${file} ` }).serverModule, file);
+  assert.equal(loadConfig({ SESSION_SECRET: "test-session-secret", SERVER_MODULE: ` ${file} ` }).serverModule, file);
 });
 
 test("the module's routes see the signed-in user and come before the web app; its links show in /api/me", async () => {

@@ -41,7 +41,8 @@ async fn run() -> i32 {
     let shutdown = CancellationToken::new();
     tokio::spawn(signals(shutdown.clone()));
 
-    let health = match TcpListener::bind(("0.0.0.0", cfg.health_port)).await {
+    let health_host = if cfg.production { "0.0.0.0" } else { "127.0.0.1" };
+    let health = match TcpListener::bind((health_host, cfg.health_port)).await {
         Ok(l) => l,
         Err(e) => {
             log("error", &format!("health endpoint on port {}: {e}", cfg.health_port));

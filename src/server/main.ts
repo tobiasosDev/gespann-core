@@ -39,7 +39,7 @@ export async function serve(): Promise<void> {
   setInterval(publish, 10_000).unref();
   startWeeklyReports({ db, baseUrl: config.baseUrl, mailer });
   if (!config.lite) startMediaSweep({ db, github, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });
-  listen({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }, (info) => {
+  listen({ fetch: app.fetch, port: config.port, hostname: config.bindHost }, (info) => {
     console.log(JSON.stringify({ level: "info", message: `gespann listening on ${info.port}`, baseUrl: config.baseUrl }));
   });
 }

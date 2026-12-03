@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { Context, Hono } from "hono";
 import type { Judged } from "../verify/verdict.ts";
 import type { AppDeps, Env } from "./app.ts";
+import { isLoopbackHostname } from "./config.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, skipClosedRuns, withPrLock } from "./gate.ts";
 import { sameRepository } from "./fork.ts";
@@ -152,6 +153,14 @@ function isOwnProof(baseUrl: string, u: URL): boolean {
 
 export function mountInternal(app: Hono<Env>, d: AppDeps): void {
   const { db, config } = d;
+  if (config.usesGeneratedSessionSecret) {
+    app.use("/internal/*", async (c, next) => {
+      // Check Host itself: the request URL and forwarded headers can come from a proxy.
+      const host = c.req.header("host")?.toLowerCase().match(/^(\[[a-f0-9:.]+\]|[a-z0-9._-]+)(?::\d{1,5})?$/)?.[1];
+      if (!host || !isLoopbackHostname(host)) return c.json({ error: "internal API host not allowed" }, 403);
+      return next();
+    });
+  }
   const want = Buffer.from(`Bearer ${internalToken(config.sessionSecret)}`);
   app.use("/internal/*", async (c, next) => {
     const got = Buffer.from(c.req.header("authorization") ?? "");

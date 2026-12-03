@@ -1,7 +1,12 @@
 //! The orchestrator's settings, from the same environment variables as `gespann serve`
-//! (`src/server/config.ts`), plus `UI_URL` and `HEALTH_PORT`.
+//! (`src/server/config.ts`), plus the health and sandbox settings.
 
-use anyhow::{bail, Result};
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use rand::{rngs::OsRng, RngCore};
 
 use crate::sandbox::docker::has_isolated_args;
 use crate::sandbox::scripts::{safe_path, words};
@@ -107,9 +112,15 @@ impl Config {
         let production = get("NODE_ENV") == "production";
         let data_dir = env("DATA_DIR").unwrap_or_else(|| if production { "/data".into() } else { ".data".into() });
         let base_url = env("BASE_URL").unwrap_or_else(|| "http://localhost:3000".into()).trim_end_matches('/').to_string();
-        let session_secret = env("SESSION_SECRET").unwrap_or_else(|| if production { String::new() } else { "dev-only-session-secret".into() });
-        if production && (!base_url.starts_with("https://") || session_secret.len() < 32) {
-            bail!("production needs an https BASE_URL and a SESSION_SECRET of at least 32 characters");
+        let ui_url = env("UI_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| base_url.clone());
+        let explicit_secret = get("SESSION_SECRET");
+        let secret = explicit_secret.trim();
+        let public_instance = !loopback_url(&base_url) || !loopback_url(&ui_url);
+        if secret == "dev-only-session-secret" || ((production || public_instance) && secret.chars().count() < 32) {
+            bail!("Set SESSION_SECRET to the UI's unique secret of at least 32 characters before running outside loopback or in production.");
+        }
+        if production && get("LITE") != "1" && !base_url.starts_with("https://") {
+            bail!("Set BASE_URL to the public HTTPS URL in production.");
         }
         let sandbox_provider = get("SANDBOX_PROVIDER").trim().to_string();
         if !["docker", "ssh", "remote", ""].contains(&sandbox_provider.as_str()) {
@@ -203,9 +214,11 @@ impl Config {
             Some(p) => p.parse().map_err(|_| anyhow::anyhow!("HEALTH_PORT {p} is not a port"))?,
             None => 3001,
         };
+        let db_path = env("DATABASE_PATH").unwrap_or_else(|| format!("{data_dir}/gespann.sqlite"));
+        let session_secret = if secret.is_empty() { local_session_secret(Path::new(&db_path))? } else { explicit_secret };
         Ok(Config {
-            ui_url: env("UI_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| base_url.clone()),
-            db_path: env("DATABASE_PATH").unwrap_or_else(|| format!("{data_dir}/gespann.sqlite")),
+            ui_url,
+            db_path,
             base_url,
             data_dir,
             session_secret,
@@ -260,6 +273,47 @@ impl Config {
         }
     }
 
+}
+
+/// Same file and format as the UI. Either process can start first.
+fn local_session_secret(db_path: &Path) -> Result<String> {
+    let dir = db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let path = dir.join(".session-secret");
+    let read_or_create = || -> Result<String> {
+        let secret = match fs::read_to_string(&path) {
+            Ok(secret) => secret,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(dir)?;
+                let mut bytes = [0u8; 32];
+                OsRng.try_fill_bytes(&mut bytes).map_err(|_| anyhow::anyhow!("Could not generate a random session secret"))?;
+                let mut file = tempfile::Builder::new().prefix(".session-secret-").tempfile_in(dir)?;
+                file.write_all(hex::encode(bytes).as_bytes())?;
+                // Publish the complete file without overwriting another process's secret.
+                if let Err(e) = file.persist_noclobber(&path) {
+                    if e.error.kind() != ErrorKind::AlreadyExists {
+                        return Err(e.error.into());
+                    }
+                }
+                fs::read_to_string(&path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if secret.len() != 64 || !secret.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            bail!("Expected 32 bytes encoded as lowercase hex.");
+        }
+        Ok(secret)
+    };
+    read_or_create().with_context(|| format!("Could not load a local session secret from {}. Check the file and directory or set SESSION_SECRET for both processes.", path.display()))
+}
+
+fn loopback_url(value: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value) else { return false };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let host = url.host_str().unwrap_or("");
+    host == "localhost" || host.trim_start_matches('[').trim_end_matches(']')
+        .parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn ssh_config(get: &dyn Fn(&str) -> String) -> SshConfig {
@@ -333,8 +387,38 @@ mod tests {
     use super::*;
 
     fn cfg(vars: &[(&str, &str)]) -> Result<Config> {
-        let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        Config::from(|k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+        let dir = tempfile::tempdir()?;
+        Config::from(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+            .or_else(|| (k == "DATA_DIR").then(|| dir.path().display().to_string())))
+    }
+
+    #[test]
+    fn local_start_persists_a_private_secret_next_to_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db/gespann.sqlite");
+        let vars = [("DATABASE_PATH", db.to_str().unwrap())];
+        let first = cfg(&vars).unwrap();
+        assert_eq!(first.session_secret.len(), 64);
+        let persisted = std::fs::read_to_string(db.with_file_name(".session-secret")).unwrap();
+        assert!(first.session_secret == persisted);
+        assert!(cfg(&vars).unwrap().session_secret == persisted);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(db.with_file_name(".session-secret")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn remote_ui_or_base_url_requires_a_secret() {
+        assert!(cfg(&[("SESSION_SECRET", "dev-only-session-secret")]).is_err());
+        assert!(cfg(&[("BASE_URL", "http://127.0.0.1:3000"), ("UI_URL", "http://[::1]:3000")]).is_ok());
+        for name in ["BASE_URL", "UI_URL"] {
+            let endpoint = (name, "https://gespann.example.com");
+            assert!(cfg(&[endpoint]).unwrap_err().to_string().contains("SESSION_SECRET"));
+            assert!(cfg(&[endpoint, ("SESSION_SECRET", "short")]).is_err());
+            assert!(cfg(&[endpoint, ("SESSION_SECRET", &"x".repeat(40))]).is_ok());
+        }
     }
 
     #[test]

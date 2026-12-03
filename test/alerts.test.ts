@@ -330,7 +330,7 @@ test("the orchestrator's job end mails through the internal API, once per job", 
   const job = db.enqueue(p, "setup");
   startJob(db, job);
   endJob(db, job, "failed");
-  const call = () => server.request(`/internal/jobs/${job}/ended`, { method: "POST", headers: { Authorization: `Bearer ${internalToken(SECRET)}` } });
+  const call = () => server.request(`/internal/jobs/${job}/ended`, { method: "POST", headers: { Host: new URL(BASE).host, Authorization: `Bearer ${internalToken(SECRET)}` } });
   assert.equal((await call()).status, 200);
   assert.equal((await call()).status, 200);
   await new Promise((r) => setImmediate(r));

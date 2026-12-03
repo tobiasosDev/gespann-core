@@ -32,8 +32,9 @@ Both services:
 
 | Variable | |
 |---|---|
+| `BIND_HOST` | listen address, defaults to `127.0.0.1` in development and `0.0.0.0` in production |
 | `BASE_URL` | public https URL; GitHub sends webhooks and sign-ins here |
-| `SESSION_SECRET` | at least 32 characters, the same for both; encrypts the stored Codex sign-ins, agent keys and GitHub tokens and signs the orchestrator's calls to the UI, so keep it stable |
+| `SESSION_SECRET` | at least 32 characters, the same for both; encrypts stored credentials and signs the orchestrator's internal calls. A local loopback setup can omit it and both services will use the private `.session-secret` file beside the database |
 | `DATA_DIR` | default `/data` in the images |
 
 The UI (`gespann serve`):
@@ -58,8 +59,8 @@ The orchestrator:
 | `SANDBOX_PROVIDER_MACOS` | `ssh` or `remote`: sandboxes for projects that run on macOS: iOS apps ([macOS](#macos)). Without it, their jobs stay queued |
 | `GESPANN_REF` | git ref of gespann-core that sandboxes install (default `main`) |
 | `MAX_PARALLEL_JOBS` | how many jobs each sandbox provider runs at once ([Parallel jobs](#parallel-jobs)); default: computed from its host, or what a sandbox service allows |
-| `UI_URL` | where it reaches the UI (default `BASE_URL`) |
-| `HEALTH_PORT` | port of its `GET /healthz` (default 3001) |
+| `UI_URL` | where the orchestrator reaches the UI (default `BASE_URL`) |
+| `HEALTH_PORT` | port of its `GET /healthz` (default 3001, loopback in development) |
 | `SANDBOX_TRUSTED_OWNER` | one GitHub login allowed to use shared SSH and custom Docker sandboxes, including sign-ins. A single explicit by-user route suffices when no shared provider is the default. The orchestrator remembers the login’s GitHub account ID the first time it serves that owner. Lite uses its local user |
 | `SANDBOX_ALLOW_UNSAFE_SHARING` | `1` allows multiple owners and fork PRs on shared providers. Use only on dedicated infrastructure with mutually trusted owners and code |
 | `SSH_ALLOW_FORKS` | operator opt-in: `1` lets an `ssh` provider also test pull requests from forks. Off by default, because the `ssh` host keeps projects apart only by folder ([Pull requests from forks](#pull-requests-from-forks)) |
