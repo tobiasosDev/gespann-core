@@ -232,6 +232,11 @@ impl Config {
             Some(url) if !(url.starts_with("http://") || url.starts_with("https://")) || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\') => {
                 bail!("CODEX_BASE_URL {} is not an http(s) URL", shown_address(&url))
             }
+            // A user name or password in the address is a credential that would go into every sandbox's command
+            // line (without the relay) or past the relay's key handling: the key belongs in CODEX_API_KEY.
+            Some(url) if reqwest::Url::parse(&url).map_or(true, |u| !u.username().is_empty() || u.password().is_some()) => {
+                bail!("CODEX_BASE_URL {} carries a user name or password, which would reach every sandbox. Remove it and set CODEX_API_KEY to the key instead", shown_address(&url))
+            }
             Some(url) => Some(CodexApi { base_url: url.trim_end_matches('/').to_string(), key: nonempty("CODEX_API_KEY"), model: nonempty("CODEX_MODEL") }),
         };
         let health_port = match env("HEALTH_PORT") {
@@ -592,6 +597,12 @@ mod tests {
         assert_eq!(shown_address("https://llm.example.com/v1"), "https://llm.example.com");
         let bad = cfg(&[("LITE", "1"), ("CODEX_BASE_URL", "https://user:hunter2@llm.example.com/v1?key=a b")]).expect_err("refused");
         assert!(!format!("{bad:#}").contains("hunter2") && !format!("{bad:#}").contains("key="), "{bad:#}");
+        // Credentials in the endpoint's address would go into the sandbox with the address.
+        for bad in ["https://user:hunter2@llm.example.com/v1", "https://hunter2@llm.example.com/v1", "http://:hunter2@127.0.0.1:8080"] {
+            let err = cfg(&[("LITE", "1"), ("CODEX_BASE_URL", bad)]).expect_err("refused");
+            assert!(!format!("{err:#}").contains("hunter2") && format!("{err:#}").contains("CODEX_API_KEY"), "{err:#}");
+        }
+        assert!(cfg(&[("LITE", "1"), ("CODEX_BASE_URL", "http://127.0.0.1:8080/v1")]).is_ok(), "a plain address stays fine");
         let bad = cfg(&[("MODEL_RELAY_URL", "not a url hunter2")]).expect_err("refused");
         assert!(!format!("{bad:#}").contains("hunter2"), "{bad:#}");
     }

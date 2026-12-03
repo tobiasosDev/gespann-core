@@ -105,6 +105,12 @@ pub struct RelayRoute {
 pub trait Sandboxes: Send + Sync {
     /// "ssh", "docker" or the sandbox service's own name, for logs.
     fn kind(&self) -> &str;
+    /// What the model relay's configuration is decided for (`model_relay::address`): the provider's type as
+    /// the operator configured it ("docker", "ssh", "remote"), never a name the provider reports itself. A
+    /// sandbox service that calls itself "docker" is not this worker's Docker engine.
+    fn relay_kind(&self) -> &str {
+        self.kind()
+    }
     /// The new sandbox's id (SSH: its absolute directory; Docker: the container name).
     async fn create(&self, opts: CreateOpts) -> Result<String>;
     /// Whether this provider can recover an allocation after a create reply is lost.

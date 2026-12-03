@@ -34,6 +34,9 @@ tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+# delivery.rs's test reads the crate's own production code to check every way a credential reaches a sandbox.
+syn = { version = "2", features = ["full", "visit"] }
+quote = "1"
 
 [profile.release]
 strip = true

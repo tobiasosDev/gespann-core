@@ -217,6 +217,10 @@ impl Sandboxes for Remote {
         self.create_sandbox(None, opts).await
     }
 
+    fn relay_kind(&self) -> &str {
+        "remote"
+    }
+
     fn recoverable_creates(&self) -> bool {
         self.info.recoverable_creates
     }

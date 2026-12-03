@@ -280,12 +280,14 @@ struct AgentFiles<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, signin: &str, launch: &str, files: [&str; 3], effort: &str, wait: Long<'_>) -> Result<LongResult> {
     let timeout = wait.timeout;
-    // A finished step on the relay replays its outcome.
-    let outcome_key = format!("{signin}.relay-outcome");
-    if let Some(Some(reason)) = cx.jr.stored::<Option<String>>(&outcome_key)? {
+    // The relay's outcome comes before anything else of the step: a fault the relay recorded (the same write
+    // put it here), or the outcome judged at the step's end. On this worker, a takeover or a restarted one,
+    // whatever the relay's configuration is now.
+    if let Some(Some(reason)) = cx.jr.stored::<Option<String>>(&crate::model_relay::outcome_key(signin))? {
+        crate::model_relay::revoke(&cx.ctx.db, cx.jr.job_id, signin)?;
         return Err(crate::model_relay::RelayFault(reason).into());
     }
-    let route = crate::delivery::route(cx.ctx, &cx.jr, signin, launch, owner, cx.sb().kind(), agent, timeout).await?;
+    let route = crate::delivery::route(cx.ctx, &cx.jr, signin, launch, owner, cx.sb().relay_kind(), agent, timeout).await?;
     let grant = match &route {
         crate::delivery::Route::Relay(g) => Some(g),
         _ => None,
@@ -302,32 +304,35 @@ pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, 
     let unreachable: Option<String> = cx.jr.step(&format!("{signin}.relay-ready"), || relay_probe(cx, b, grant.origin())).await?;
     if let Some(why) = unreachable {
         grant.finish()?;
-        return Err(crate::model_relay::RelayFault(format!(
+        let reason = crate::model_relay::settle_outcome(&cx.ctx.db, cx.jr.job_id, signin, Some(format!(
             "the sandbox could not reach the model relay at {} ({why}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry.",
-            grant.origin()
-        ))
-        .into());
+            crate::config::shown_address(grant.origin())
+        )))?;
+        return Err(crate::model_relay::RelayFault(reason.unwrap_or_else(|| "the sandbox could not reach the model relay. Retry the run.".into())).into());
     }
     let result = crate::codex::with_route(cx.ctx, &cx.jr, signin, owner, cx.sb(), &b.id, agent, step_ms, launch, &route, run).await;
-    // Revoked and judged before the result is used, under the journal so a takeover replays the same outcome.
+    // Revoked and judged before the result is used. The first outcome stored stands (a fault the relay
+    // recorded meanwhile wins), so a takeover replays the same one.
     let ended = match &result {
         Ok(r) if r.timed_out => crate::model_relay::Ended::TimedOut,
         Ok(r) if r.exit_code == Some(0) => crate::model_relay::Ended::Succeeded,
         _ => crate::model_relay::Ended::Failed,
     };
-    let outcome: Option<String> = cx
-        .jr
-        .step(&outcome_key, || async {
-            Ok(match crate::model_relay::judge(&grant.finish()?, ended) {
-                crate::model_relay::Judged::CouldNotTest(reason) => Some(reason),
-                crate::model_relay::Judged::Own => None,
-                crate::model_relay::Judged::AskSandbox => relay_probe(cx, b, grant.origin()).await?.map(|why| {
-                    format!("the sandbox lost the model relay at {} during the step ({why}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry.", grant.origin())
-                }),
-            })
-        })
-        .await?;
-    if let Some(reason) = outcome {
+    let decided = match crate::model_relay::judge(&grant.finish()?, ended) {
+        crate::model_relay::Judged::CouldNotTest(reason) => Some(reason),
+        crate::model_relay::Judged::Own => None,
+        crate::model_relay::Judged::AskSandbox { otherwise } => match relay_probe(cx, b, grant.origin()).await {
+            Ok(None) => otherwise,
+            Ok(Some(why)) => Some(format!(
+                "the sandbox lost the model relay at {} during the step ({why}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry.",
+                crate::config::shown_address(grant.origin())
+            )),
+            // Whether the sandbox still reaches the relay is unknown: so is whether the agent's end was its own.
+            // (The provider's error can echo the probe's command, which names the relay's path.)
+            Err(_) => Some("the worker could not ask the sandbox whether it still reaches the model relay. Retry the run.".into()),
+        },
+    };
+    if let Some(reason) = crate::model_relay::settle_outcome(&cx.ctx.db, cx.jr.job_id, signin, decided)? {
         return Err(crate::model_relay::RelayFault(reason).into());
     }
     result

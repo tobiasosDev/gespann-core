@@ -214,7 +214,7 @@ where
             bail!("the Grok sign-in's access token does not last this step ({} hours with margin), and a fork run never gets its refresh token", need / 3_600_000);
         }
         let auth = if j.fork { grok_access_only(&auth)? } else { auth };
-        let Decision::Direct(signin) = decide(&ctx.cfg, sb.kind(), Secret::GrokSignin { auth, access_only: j.fork }) else {
+        let Decision::Direct(signin) = decide(&ctx.cfg, sb.relay_kind(), Secret::GrokSignin { auth, access_only: j.fork }) else {
             bail!("an xAI sign-in cannot go through the model relay");
         };
         crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, Delivery::Direct(&signin)).await?;
