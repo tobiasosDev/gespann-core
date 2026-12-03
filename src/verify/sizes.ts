@@ -71,16 +71,21 @@ export function streamSize(log: string): { w: number; h: number } | null {
   return m ? { w: Number(m[1]), h: Number(m[2]) } : null;
 }
 
+/** Removes crops from a replaced screenshot that the new capture did not produce. */
+export function removeStaleSizeCrops(file: string, names: string[] = []): void {
+  const out = dirname(file);
+  const name = basename(file);
+  for (const old of readdirSync(out)) {
+    if (sizeOfFile(old)?.from === name && !names.includes(old)) rmSync(join(out, old), { force: true });
+  }
+}
+
 /** Captures the mirror once for the full screenshot and every crop. False asks the caller to take a normal screenshot. */
-export function cutSizes(file: string, display: string): boolean {
+export function cutSizes(file: string, display: string, stage: string): boolean {
   const full = resolve(file);
   const out = dirname(full);
   const name = basename(full);
   const work = join(out, "..", "work");
-  // These crops belong to the old screenshot even if the new layout is absent or has different sizes.
-  for (const old of readdirSync(out)) {
-    if (sizeOfFile(old)?.from === name) rmSync(join(out, old), { force: true });
-  }
   const layoutFile = join(work, MIRROR_LAYOUT);
   if (!existsSync(layoutFile)) return false;
   const layout = parseLayout(readFileSync(layoutFile, "utf8"));
@@ -98,15 +103,14 @@ export function cutSizes(file: string, display: string): boolean {
   if (!crops.length) return false;
   const names = crops.map((c) => sizeFile(name, c.id));
   const filter = `[0]split=${crops.length + 1}[all]${crops.map((_, i) => `[s${i}]`).join("")};${crops.map((c, i) => `[s${i}]crop=${c.w}:${c.h}:${c.x}:${c.y}[c${i}]`).join(";")}`;
-  const args = ["-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", `${screen.w}x${screen.h}`, "-i", "-", "-filter_complex", filter, "-map", "[all]", "-frames:v", "1", `${full}.tmp.png`];
-  names.forEach((n, i) => args.push("-map", `[c${i}]`, "-frames:v", "1", join(out, n)));
+  const stagedFull = join(stage, "full.tmp.png");
+  const args = ["-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", `${screen.w}x${screen.h}`, "-i", "-", "-filter_complex", filter, "-map", "[all]", "-frames:v", "1", stagedFull];
+  names.forEach((n, i) => args.push("-map", `[c${i}]`, "-frames:v", "1", join(stage, n)));
   const cut = spawnSync("ffmpeg", args, { input: grab.stdout, timeout: 20_000 });
-  if (cut.status !== 0 || !existsSync(`${full}.tmp.png`) || names.some((n) => !existsSync(join(out, n)))) {
-    rmSync(`${full}.tmp.png`, { force: true });
-    for (const n of names) rmSync(join(out, n), { force: true });
-    return false;
-  }
-  renameSync(`${full}.tmp.png`, full);
+  if (cut.status !== 0 || !existsSync(stagedFull) || names.some((n) => !existsSync(join(stage, n)))) return false;
+  renameSync(stagedFull, full);
+  for (const n of names) renameSync(join(stage, n), join(out, n));
+  removeStaleSizeCrops(full, names);
   // The video is cut the same way: the window does not move during a run.
   writeFileSync(join(work, MIRROR_CROPS), `${JSON.stringify({ screen, frames: crops } satisfies Crops)}\n`);
   return true;
