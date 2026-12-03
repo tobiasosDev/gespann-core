@@ -337,28 +337,36 @@ test("a green commit with 1,001 statuses can start acceptance after reading page
   assert.deepEqual(pages, Array.from({ length: 11 }, (_, i) => i + 1));
 });
 
-test("reaching the page limit blocks acceptance and explains the incomplete CI read", async (t) => {
-  const job = setup(none);
-  let pages = 0;
-  const gh = new Github({ slug: "gespann" } as GithubApp, async (url) => {
-    const { pathname } = new URL(String(url));
-    if (pathname.endsWith("/check-runs")) return Response.json({ total_count: 0, check_runs: [] });
-    if (!pathname.endsWith("/status")) return new Response(null, { status: 404 });
-    pages++;
-    return Response.json({
-      total_count: 10_001,
-      statuses: Array.from({ length: 100 }, (_, i) => ({ context: `CI ${pages}/${i}`, state: "success" })),
+for (const { gate, approved, conclusion } of [
+  { gate: false, approved: false, conclusion: "neutral" },
+  { gate: true, approved: false, conclusion: "failure" },
+  { gate: true, approved: true, conclusion: "neutral" },
+]) {
+  test(`reaching the CI page limit blocks acceptance and reports ${conclusion} with gate=${gate}, approved=${approved}`, async (t) => {
+    const job = setup(none);
+    if (gate) job.db.updateProject(1, { gate: 1 });
+    if (approved) job.db.setHold(1, 4, { approved_by: "tobi", approved_head: "h" });
+    let pages = 0;
+    const gh = new Github({ slug: "gespann" } as GithubApp, async (url) => {
+      const { pathname } = new URL(String(url));
+      if (pathname.endsWith("/check-runs")) return Response.json({ total_count: 0, check_runs: [] });
+      if (!pathname.endsWith("/status")) return new Response(null, { status: 404 });
+      pages++;
+      return Response.json({
+        total_count: 10_001,
+        statuses: Array.from({ length: 100 }, (_, i) => ({ context: `CI ${pages}/${i}`, state: "success" })),
+      });
     });
+    t.mock.method(gh, "installationToken", async () => "test");
+    t.mock.method(gh, "updateCheck", job.deps.github().updateCheck);
+    job.deps.github = () => gh;
+    await job.ask();
+    assert.equal(pages, 100);
+    assert.equal(job.db.run_(job.id)?.outcome, "BLOCKED");
+    assert.equal(job.updates.at(-1)?.conclusion, conclusion);
+    assert.match(job.updates.at(-1)?.summary ?? "", /100-page limit.*10000 of 10001/);
   });
-  t.mock.method(gh, "installationToken", async () => "test");
-  t.mock.method(gh, "updateCheck", job.deps.github().updateCheck);
-  job.deps.github = () => gh;
-  await job.ask();
-  assert.equal(pages, 100);
-  assert.equal(job.db.run_(job.id)?.outcome, "BLOCKED");
-  assert.equal(job.updates.at(-1)?.conclusion, "failure");
-  assert.match(job.updates.at(-1)?.summary ?? "", /100-page limit.*10000 of 10001/);
-});
+}
 
 test("CI history preserves earlier failures during and after a retry and excludes acceptance itself", async () => {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });

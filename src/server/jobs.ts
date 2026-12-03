@@ -225,7 +225,7 @@ async function skipForChecks(d: ReportDeps, started: Project, run: Run, step: Ex
     if (checkId)
       await d
         .github()
-        .updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: blocked ? (approvedHead(d.db, p, run.pr, run.head) ? "neutral" : "failure") : "skipped", title, summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. ${action}${acceptanceHistory(d.db, d.config.baseUrl, finished)}${await earlierCiFailures(d, p, run)}`.slice(0, 60_000) })
+        .updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: blocked ? (p.gate === 1 && !approvedHead(d.db, p, run.pr, run.head) ? "failure" : "neutral") : "skipped", title, summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. ${action}${acceptanceHistory(d.db, d.config.baseUrl, finished)}${await earlierCiFailures(d, p, run)}`.slice(0, 60_000) })
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     const pull = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
     if (pull && pull.state === "open" && gated(p, pull) && matchesPull(run, pull) && d.db.runsOfPr(p.id, run.pr, 1)[0]?.id === run.id) {
