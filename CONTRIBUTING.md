@@ -4,7 +4,7 @@ Thank you for helping. gespann is source available under [FSL-1.1-ALv2](LICENSE)
 
 ## Set up and run the checks
 
-You need Node 24 (at least 22.18) and a stable Rust toolchain with clippy.
+You need Node 24 (at least 22.18) and a stable Rust toolchain with clippy. The CLI docs check reads shell blocks and inline examples. An inline command missing from help gets a warning because prose can mention agent-only commands.
 
 ```bash
 npm install

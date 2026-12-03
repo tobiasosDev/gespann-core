@@ -236,19 +236,20 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   recipe trigger --base b [--labels a,b] [--file f] < changed-files
                                          exit 0 when the PR runs, 1 when it does not
 
-  verify prepare [--recipe f] [--pr n --head sha --base sha] [--sizes phone-s,desktop] [--keys f] [--fork] [--data script]
+  verify prepare [--recipe f] [--pr n --head sha --base sha] [--run id] [--dir d] [--sizes phone-s,desktop] [--keys f] [--fork] [--data script]
                                          bring the copy up; prints {"ok","url","mirror","run","work","out"}
                                          (two sizes or more also start the mirror; --fork: a PR from a fork,
                                          every outside service runs as a fake; --data: a script that sets up
                                          data for this run on the running copy, data.json next to it)
-  verify finish [--run id] [--wait s]    wait for alongside checks, judge verdict.json, tear down
+  verify finish [--recipe f] [--pr n --head sha --base sha] [--run id] [--dir d] [--wait s]
+                                         wait for alongside checks, judge verdict.json, tear down
   verify recipe --recipe f               check a recipe; prints {"ok","timeout","prompt"} or {"ok":false,"error"}
   verify flag <key> on|off --work dir    switch one feature flag on the running copy (for the tester)
   verify prompt <tester|base|setup|repair|suggest|release> --input f.json
                                          print an agent prompt (used by the orchestrator)
   verify proxy --config f --url-file f   one outside service's recording proxy for a run, key on stdin
                                          (started by verify prepare)
-  proxy <anthropic|openai|openrouter|mistral> --recordings dir [--key-env NAME] [--budget n] [--port n]
+  proxy <anthropic|openai|openrouter|mistral> --recordings dir [--key-env NAME] [--budget n] [--port n] [--ignore paths] [--url-file f]
   proxy --upstream u --auth bearer|<header> --recordings dir [--key-env NAME]
                                          answer an HTTP API from recordings in dir; with --key-env, a call
                                          without one goes to the real API and is recorded (until stopped)
@@ -266,7 +267,7 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
                                          MCP and sandboxes for repositories under --root
   lite stop                              remove the container (data stays)
   lite status                            show the container state
-  lite logs [--follow]                   show the container log
+  lite logs [--follow] [--tail n]         show the container log
   --help                                 show this help
   --version                              show the installed version
 
