@@ -3,7 +3,7 @@ import { listen } from "./child.mjs";
 import { b } from "./github.mjs";
 
 export const sandboxToken = "local-test-sandbox-token-not-a-credential";
-export const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aTxcAAAAASUVORK5CYII=", "base64");
+export const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaHD4DwADBAHAqetaQwAAAABJRU5ErkJggg==", "base64");
 export const expect = "The cart shows its total";
 export const summaries = { PASS: "The total is visible", FAIL: "The total is missing", BLOCKED: "The copy has no cart data" };
 
