@@ -1,3 +1,4 @@
+import { outputFilter } from "./output.ts";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
@@ -187,7 +188,7 @@ function describeRequest(
     }
   }
   const clean = (value: string, values = secrets) => {
-    const result = redact(value, values);
+    const result = filterCredentialFormats(redact(value, values));
     if (result !== value) redacted = true;
     return result;
   };
@@ -341,6 +342,8 @@ function escapedSecrets(secrets: Set<string>): Set<string> {
   }
   return escaped;
 }
+
+const filterCredentialFormats = outputFilter();
 
 function redact(text: string, secrets: Set<string>): string {
   for (const key of secrets) if (key) text = text.split(key).join("[key]");
@@ -559,6 +562,10 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
   const written = new Map<string, number[]>();
   function record(id: string, nth: number, request: RecordedRequest, answer: Recorded) {
     if (!cfg.write) return;
+    // A credential returned in a response must not be kept as a replay input.
+    const body = answer.base64 === undefined ? "" : Buffer.from(answer.base64, "base64").toString("latin1");
+    const text = JSON.stringify(answer);
+    if (filterCredentialFormats(text) !== text || filterCredentialFormats(body) !== body) return;
     const file = fileOf(cfg.write, id);
     const previous = readRecording(file);
     const rec: Recording = previous?.matchingVersion === 1 && variantKey(previous.request) === id && eligible(previous)
@@ -607,10 +614,10 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
     let id = variantKey(request);
     const event = (type: ProxyEventType, reason: string, status?: number) => {
       if (!cfg.events) return;
-      appendFileSync(cfg.events, `${JSON.stringify({
+      appendFileSync(cfg.events, `${filterCredentialFormats(JSON.stringify({
         timestamp: new Date().toISOString(), startedAt, service: cfg.name, type, reason, status, check,
         call: id.slice(0, 16), request: eventRequest(request), nearest: nearest(request, candidates.values()),
-      })}\n`, { mode: 0o600 });
+      }))}\n`, { mode: 0o600 });
     };
     try {
       const body = await readBody(req, maxBytes, signal);

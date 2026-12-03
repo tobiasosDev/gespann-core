@@ -60,9 +60,21 @@ once it is reachable again.
 
 ## Internal API (UI side)
 
-All under `/internal/`, `Authorization: Bearer <token>` with
-`token = hex(sha256("gespann-internal:" + SESSION_SECRET))`. Missing or invalid credentials get 401.
-When the UI uses the generated local secret, it also requires a loopback Host header. Other hosts get 403.
+The server authenticates requests under `/internal/` with a bearer token.
+Set distinct random `GESPANN_CONTROL_TOKEN` and `GESPANN_CHECKOUT_TOKEN` values
+of at least 32 characters on the server and orchestrator. The checkout token
+covers only issuing and revoking repository tokens and creating local bundles.
+The control token covers job and run coordination.
+
+For an existing installation, first deploy the server with the two tokens and
+`GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN=1`. Then deploy the orchestrator with both
+new tokens. Remove the legacy flag from the server after the worker is running
+with the new credentials. An installation that omits both scoped settings
+still uses the legacy bearer derived from `SESSION_SECRET`. When the server
+uses the generated local secret, requests also require a loopback Host header.
+Keep Docker-network HTTP on the same isolated host. Use a verified HTTPS
+endpoint across hosts.
+
 The orchestrator calls `UI_URL` (default `BASE_URL`). Ordinary calls retry with backoff while the UI
 is down, up to 20 minutes per call. Each outbox delivery for an ended job or run report makes one
 request with a ten-second deadline. The durable outbox row schedules later attempts.
@@ -231,3 +243,14 @@ It returns 503 while the queue is waiting or draining. With Docker: [self-host.m
 The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions. For fresh legacy runs, GitHub check recovery gives the previous server two minutes to finish its request. Recovery finds checks by the run URL, then publishes any verdict or cancellation already saved.
 
 Webhook deliveries for connected projects are stored before acknowledgement. Ordinary PR comments are ignored. Failed deliveries are retried after a restart. The server discards payloads when a delivery succeeds or runs out of retries, and keeps IDs for up to seven days to recognize redeliveries.
+
+Scoped requests carry a 30-second proof of their route and assignment. A job
+must still own the lease for the target project or run. Queued publication and
+billing events use their own outbox assignment. Server and worker keep the same
+instance key. During a rolling server upgrade, leave existing credentials in
+place until all replicas have updated. Change worker credentials only after
+that, and disable legacy access after the last old worker exits.
+
+Use verified HTTPS for worker endpoints across hosts. For services on one
+machine, set `GESPANN_SAME_HOST_HTTP_ORIGIN` to the exact private HTTP origin
+(scheme, hostname and port). Loopback HTTP works without a setting.

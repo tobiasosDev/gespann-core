@@ -1,9 +1,11 @@
+import { randomBytes } from "node:crypto";
 import { localSpan, snapshotTimings } from "./timings.ts";
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { filterEvidence, outputFilter } from "./output.ts";
 import { matchesAny } from "../glob.ts";
 import { FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
@@ -75,7 +77,7 @@ const envFile = (ctx: RunContext) => join(ctx.work, "env");
 const logFile = (ctx: RunContext) => join(ctx.work, "run.log");
 
 function log(ctx: RunContext, line: string): void {
-  appendFileSync(logFile(ctx), `${new Date().toISOString()} ${line}\n`);
+  appendFileSync(logFile(ctx), `${new Date().toISOString()} ${scrub(line)}\n`);
 }
 
 export const ACCESS_FILE = "access.json";
@@ -88,11 +90,8 @@ let services: Access[] = [];
 let keyEnv: Record<string, string> = {};
 
 /** Command output with every key handed out replaced, before it reaches a log the tester or a user reads. */
-function scrub(text: string): string {
-  let out = text;
-  for (const v of Object.values(keyEnv)) if (v.length >= 8) out = out.split(v).join("[key]");
-  return out;
-}
+let scrub = outputFilter();
+let outputSeed = "";
 
 /**
  * The keys stored for this run. From `--keys`, a JSON object `{NAME: key}` the orchestrator writes just
@@ -159,6 +158,11 @@ function useAccess(ctx: RunContext, r: Recipe, keys: Record<string, string>): vo
   const real = new Set(readAccess(ctx.work).filter((a) => a.real).map((a) => a.name));
   const proxied = new Set(r.access.filter((a) => a.proxy).map((a) => a.name));
   keyEnv = Object.fromEntries(Object.entries(keys).filter(([n]) => real.has(n) && !proxied.has(n)));
+  const seedFile = join(ctx.work, ".output-seed");
+  try { writeFileSync(seedFile, randomBytes(32).toString("hex"), { mode: 0o600, flag: "wx" }); }
+  catch (err) { if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err; }
+  outputSeed = readFileSync(seedFile, "utf8");
+  scrub = outputFilter(Object.values(keys), outputSeed);
 }
 
 /** What a service's proxy does in this run: every call real, only calls without a recording, or none. */
@@ -490,9 +494,9 @@ async function runStep(ctx: RunContext, step: Step, timeoutMs: number, state?: S
 function background(ctx: RunContext, name: string, command: string): ChildProcess {
   const up = localSpan(ctx.work, "Prepare step", scrub(name));
   const file = join(ctx.work, `${stepFileName(name)}.log`);
-  const fd = openSync(file, "a");
-  const child = spawn("bash", ["-c", command], { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
-  closeSync(fd);
+  const pipe = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./output-pipe.ts" : "./output-pipe.js", import.meta.url));
+  const child = spawn(process.execPath, [pipe, file, command, ...Object.keys(keyEnv)],
+    { cwd: ctx.root, env: { ...env(ctx), GESPANN_OUTPUT_SEED: outputSeed }, detached: true, stdio: "ignore" });
   child.on("error", (error) => log(ctx, `✗ ${name}: ${error.message}`));
   child.unref();
   up(!!child.pid);
@@ -634,6 +638,7 @@ async function startService(ctx: RunContext, state: State, watched: WatchedServi
   const ready = localSpan(ctx.work, "Readiness", scrub(s.name));
   const until = performance.now() + s.readyTimeout * 1000;
   let last = "";
+  let interval = 50;
   const canServe = () => child.exitCode === 0 || alive(pid);
   while (left(until) && canServe()) {
     const check = await captureSetup(ctx, state, `${s.name} readiness check`, ["-c", s.ready], env(ctx), Math.max(100, Math.min(30_000, left(until))), 4096);
@@ -644,7 +649,8 @@ async function startService(ctx: RunContext, state: State, watched: WatchedServi
     }
     last = `${check.stdout}${check.stderr}`.trim();
     if (!canServe()) break;
-    await sleep(Math.min(1000, left(until)));
+    await sleep(Math.min(interval, left(until)));
+    interval = Math.min(1000, interval * 2);
   }
   ready(false);
   if (last) appendFileSync(logFile(ctx), `${scrub(last)}\n`);
@@ -840,7 +846,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   if (r.flags) {
     const f = await runStep(ctx, { name: "feature flags", run: r.flags.run }, stepTime(), state);
     if (!f.ok) return fail(`the feature-flag step ${f.timedOut ? "timed out" : "failed"}`);
-    writeFileSync(join(ctx.work, "flags.md"), f.stdout);
+    writeFileSync(join(ctx.work, "flags.md"), scrub(f.stdout));
   }
 
   state.upDone = true;
@@ -1002,7 +1008,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
     const teardownErrors = await timing.during(() => teardown(ctx, r));
     const judged: Judged = { verdict: null, outcome: "BLOCKED", problems: [readinessMessage(prepareFailure)] };
     const result: Finished = { judged, outcome: "BLOCKED", alongside: [], teardownErrors, prepareFailure };
-    writeJson(join(ctx.work, "result.json"), { ...result, timing: timing.result() });
+    writeJson(join(ctx.work, "result.json"), filterEvidence({ ...result, timing: timing.result() }, scrub));
     return result;
   }
   const checks = state?.alongside ?? [];
@@ -1055,7 +1061,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
   const result: Finished = { judged, alongside, outcome, teardownErrors };
-  writeJson(join(ctx.work, "result.json"), { ...result, timing: timing.result() });
+  writeJson(join(ctx.work, "result.json"), filterEvidence({ ...result, timing: timing.result() }, scrub));
   return result;
 }
 

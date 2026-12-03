@@ -82,6 +82,8 @@ Try the [static-site recipe](docs/examples/static-site.md) with Lite or a GitHub
 
 Up to `v0.2.0` gespann was a rule loop (observe sessions, propose and approve versioned rules, measure them in a trial). That code is archived at the tag [`v0.2.0`](https://github.com/tobiasosDev/gespann-core/tree/v0.2.0). `gespann init` removes the hooks it installed.
 
+Codex and Grok steps use an access-only copy of a connected login. The orchestrator handles renewal before a step starts. See [tester credentials](docs/access.md).
+
 ## Develop
 
 ```bash
@@ -97,7 +99,7 @@ Development listens on loopback by default. On first start, the UI or orchestrat
 
 The UI (TypeScript) serves the web app, MCP and the GitHub webhook; the orchestrator (Rust, `orchestrator/`) runs every job in the sandboxes. Server modules can read each job’s confirmed sandbox intervals separately from its total elapsed time. Both share the database under `DATA_DIR`. One orchestrator at a time holds the queue for that database. Unreachable sandbox providers are retried independently so healthy queues can start. Jobs can start in free sandbox slots while other jobs await recovery. Docker and SSH allocations can be recovered after an interrupted create. See [docs/orchestrator.md](docs/orchestrator.md).
 
-Each GitHub checkout uses a fresh read-only token for the repository under test. Gespann requests revocation before running the recipe. [Checkout access](docs/access.md#github-checkout)
+Each GitHub checkout uses a fresh read-only token for the repository under test. Gespann requests revocation before running the recipe. Run text filters credentials. Keep credentials out of the screens used for proof. [Checkout access](docs/access.md#github-checkout)
 
 Container builds use reviewed image and tool pins. See [Refresh build inputs](CONTRIBUTING.md#refresh-build-inputs).
 
@@ -116,3 +118,5 @@ We support the hosted service only. Self-hosted instances get no help with setup
 [FSL-1.1-ALv2](LICENSE) (Functional Source License, Apache-2.0 future license). Versions up to v0.2.0: Apache-2.0.
 
 Web bundle notices are in `dist/web/licenses/` (`/licenses/` when served). The UI and Lite images carry the project license at `/app/LICENSE`. The orchestrator's dependency notices are under `/usr/local/share/doc/gespann-orchestrator/third-party/` in both the orchestrator and Lite images. Both images also carry the [Docker CLI license and notice](https://github.com/docker/cli/tree/v28.5.2) in `/usr/local/share/doc/docker-cli/`.
+
+Self-hosted operators can [rotate the instance secret](docs/self-host.md#rotate-the-instance-secret) and optionally sign out all browser sessions.

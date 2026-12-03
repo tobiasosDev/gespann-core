@@ -1,4 +1,10 @@
 # gespann-orchestrator. Build from the repo root: docker build -f orchestrator/Dockerfile .
+FROM node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS codex-login
+WORKDIR /cli
+COPY src/verify/toolchain/codex-login/package*.json ./
+RUN npm ci --no-audit --no-fund \
+    && cp /cli/node_modules/@openai/codex-linux-*/vendor/*/bin/codex /codex
+
 FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS build
 WORKDIR /src/orchestrator
 # Dependencies first, against a dummy crate, so a source change does not rebuild them.
@@ -11,6 +17,7 @@ COPY package.json package-lock.json LICENSE /src/
 COPY src /src/src
 COPY docs /src/docs
 COPY orchestrator/src ./src
+COPY src/verify/output-patterns.json /src/src/verify/
 # The intro and outro cards of the run videos, built into the binary.
 COPY orchestrator/assets ./assets
 # COPY keeps the files' old times; touch them so cargo rebuilds the crate itself.
@@ -25,6 +32,8 @@ RUN sed -i -E 's@https?://deb.debian.org/debian-security@http://snapshot.debian.
     && printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99snapshot \
     && apt-get update && apt-get install -y --no-install-recommends ca-certificates openssh-client && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=codex-login /codex /usr/local/bin/codex
+COPY licenses/codex/ /usr/local/share/doc/codex/
 COPY licenses/docker-cli/ /usr/local/share/doc/docker-cli/
 # uid and gid 1000 like the UI image's node user: both write the same /data volume.
 RUN groupadd --gid 1000 gespann && useradd --uid 1000 --gid 1000 --create-home gespann \

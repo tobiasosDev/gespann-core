@@ -1,6 +1,12 @@
 # gespann lite: the UI and the orchestrator in one container on a developer's machine, sandboxes on the
 # same Docker engine (its socket is mounted). Build from the repo root: docker build -f lite/Dockerfile .
 # `gespann lite start` builds and runs it; the sandbox image is lite/sandbox.Dockerfile.
+FROM node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS codex-login
+WORKDIR /cli
+COPY src/verify/toolchain/codex-login/package*.json ./
+RUN npm ci --no-audit --no-fund \
+    && cp /cli/node_modules/@openai/codex-linux-*/vendor/*/bin/codex /codex
+
 FROM node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS ui
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json tsconfig.build.json ./
@@ -22,6 +28,7 @@ COPY package.json package-lock.json LICENSE /src/
 COPY src /src/src
 COPY docs /src/docs
 COPY orchestrator/src ./src
+COPY src/verify/output-patterns.json /src/src/verify/
 # The intro and outro cards of the run videos, built into the binary.
 COPY orchestrator/assets ./assets
 # COPY keeps the files' old times; touch them so cargo rebuilds the crate itself.
@@ -38,6 +45,8 @@ RUN sed -i -E 's@https?://deb.debian.org/debian-security@http://snapshot.debian.
     && apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/* \
   && git config --system safe.directory '*'
 COPY --from=docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=codex-login /codex /usr/local/bin/codex
+COPY licenses/codex/ /usr/local/share/doc/codex/
 COPY licenses/docker-cli/ /usr/local/share/doc/docker-cli/
 WORKDIR /app
 COPY --from=ui /app/node_modules ./node_modules

@@ -144,3 +144,23 @@ async fn ci_falls_back_to_legacy_server_only_when_the_new_endpoint_is_missing() 
     assert!(Ui::new(&base, "s").await_checks(9, 4).await.is_err());
     assert_eq!(n.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn the_worker_sends_checkout_credentials_only_to_checkout_routes() {
+    let (base, _, seen) = server(vec![
+        (200, r#"{"refused":null}"#),
+        (200, r#"{"token":"fixture"}"#),
+        (204, ""),
+        (200, r#"{"file":"/source.bundle"}"#),
+    ]).await;
+    let control = "c".repeat(40);
+    let checkout = "x".repeat(40);
+    let ui = Ui::new(&base, "legacy").with_internal_tokens(Some(&(control.clone(), checkout.clone())));
+    assert_eq!(ui.admit(5).await.unwrap(), Admission::Go);
+    assert_eq!(ui.git_token(5).await.unwrap(), "fixture");
+    assert!(ui.revoke_git_token("fixture").await);
+    assert_eq!(ui.bundle(5).await.unwrap(), "/source.bundle");
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].contains(&format!("authorization: Bearer {control}")));
+    assert!(seen[1..].iter().all(|request| request.contains(&format!("authorization: Bearer {checkout}"))));
+}

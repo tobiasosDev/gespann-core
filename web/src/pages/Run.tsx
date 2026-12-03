@@ -612,6 +612,7 @@ export function Run({ id }: { id: number }) {
 
   const proofPane = (
     <Card ref={paneRef} className="min-w-0 scroll-mt-4 xl:sticky xl:top-6">
+      <p className="px-3 pt-3 text-small text-muted-foreground">Screenshots and recordings can show credentials visible on the test screen.</p>
       <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2.5">
         <div role="tablist" aria-label="Proof" className="flex gap-1">
           <Tab on={pane === "shots"} onClick={() => setTab("shots")}>
