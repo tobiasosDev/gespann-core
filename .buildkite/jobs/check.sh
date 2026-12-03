@@ -27,8 +27,17 @@ echo "+++ lint"
 npm run lint
 echo "+++ typecheck"
 npm run typecheck
+echo "+++ CLA replay fixture"
+cla_dir="$(mktemp -d "${TMPDIR:-/tmp}/gespann-cla.XXXXXX")"
+trap 'rm -rf "$cla_dir"' EXIT
+# Match cla.yml. The replay verifies this bundle's SHA-256 before running it.
+curl --fail --silent --show-error --retry 2 --max-time 30 \
+  --output "$cla_dir/index.js" \
+  https://raw.githubusercontent.com/contributor-assistant/github-action/ca4a40a7d1004f18d9960b404b97e5f30a505a08/dist/index.js
 echo "+++ tests"
-npm test
+CLA_SIGNER_BUNDLE="$cla_dir/index.js" npm test
+rm -rf "$cla_dir"
+trap - EXIT
 echo "+++ viewport recording regression (Xvfb)"
 # Buildkite's Node host can lack the X11 tools. Use the same Linux toolchain
 # on that queue and on GitHub's fork runners, and fail if the test would skip.
