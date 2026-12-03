@@ -24,15 +24,6 @@ interface Client {
   redirects: string[];
 }
 
-interface Grant {
-  client: string;
-  name: string;
-  userId: number;
-  redirect: string;
-  challenge: string;
-  expires: number;
-}
-
 const b64 = (s: string | Buffer) => Buffer.from(s).toString("base64url");
 const sha256 = (s: string) => createHash("sha256").update(s).digest();
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -72,7 +63,6 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionD
   const base = config.baseUrl;
   const resource = `${base}/mcp`;
   const sign = (s: string) => createHmac("sha256", config.sessionSecret).update(`oauth:${s}`).digest("base64url").slice(0, 22);
-  const codes = new Map<string, Grant>();
   const fresh = (u: User | null | undefined): u is User => !!u && Date.parse(u.repos_synced ?? "") > Date.now() - d.sessionDays * 86_400_000;
 
   const clientOf = (id: string): Client | null => {
@@ -227,9 +217,8 @@ button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:fle
       u.searchParams.set("error", "access_denied");
       return page(c, 200, html`<h1>Cancelled</h1><p><b>${ask.client.name}</b> did not get access.</p><p><a style="color:#ededed" href="${u.toString()}">Tell ${ask.client.name}</a> so it stops waiting.</p>`);
     }
-    for (const [k, g] of codes) if (g.expires < Date.now()) codes.delete(k);
     const code = randomBytes(32).toString("base64url");
-    codes.set(b64(sha256(code)), { client: ask.client.id, name: ask.client.name, userId: user.id, redirect: ask.redirect, challenge: ask.challenge, expires: Date.now() + CODE_SECONDS * 1000 });
+    db.saveOAuthGrant(code, user.id, ask.client.id, ask.client.name, ask.redirect, ask.challenge, Date.now() + CODE_SECONDS * 1000);
     u.searchParams.set("code", code);
     return c.redirect(u.toString());
   });
@@ -243,13 +232,12 @@ button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:fle
     if (!resourceOk(f("resource") || undefined)) return oauthError(c, 400, "invalid_target", `the resource has to be ${resource}`);
     let issued: { access: string; refresh: string };
     if (f("grant_type") === "authorization_code") {
-      const key = b64(sha256(f("code")));
-      const g = codes.get(key);
-      codes.delete(key);
-      if (!g || g.expires < Date.now() || g.client !== client.id) return oauthError(c, 400, "invalid_grant", "the code is unknown, used or expired");
-      if (f("redirect_uri") && f("redirect_uri") !== g.redirect) return oauthError(c, 400, "invalid_grant", "redirect_uri differs from the authorization request");
-      if (!VERIFIER.test(f("code_verifier")) || b64(sha256(f("code_verifier"))) !== g.challenge) return oauthError(c, 400, "invalid_grant", "code_verifier does not match the code_challenge");
-      issued = db.createOAuthToken(g.userId, client.id, g.name);
+      const verifier = f("code_verifier");
+      const result = db.exchangeOAuthGrant(f("code"), client.id, f("redirect_uri"), VERIFIER.test(verifier) ? b64(sha256(verifier)) : null);
+      if (result === "unknown") return oauthError(c, 400, "invalid_grant", "the code is unknown, used or expired");
+      if (result === "redirect") return oauthError(c, 400, "invalid_grant", "redirect_uri differs from the authorization request");
+      if (result === "verifier") return oauthError(c, 400, "invalid_grant", "code_verifier does not match the code_challenge");
+      issued = result;
     } else if (f("grant_type") === "refresh_token") {
       // Repository access is re-checked with GitHub at sign-in; a stale list sends the user there.
       const r = db.refreshOAuthToken(f("refresh_token"), client.id, fresh);
