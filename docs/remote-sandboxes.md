@@ -9,7 +9,7 @@
 - JSON in and out (`content-type: application/json`), except `download`.
 - An error answers a non-2xx status with `{ "error": "…" }`. The message lands in the job log users read, so keep vendor secrets and internals out of it.
 - 404 means "gone": a sandbox that no longer exists, a file that is not there. The orchestrator then makes a new sandbox, or treats the file as missing.
-- 503 means "not now, nothing ran": the orchestrator sends the same request again with backoff for up to 10 minutes, as it does while the service does not accept connections (a deploy). Answer 503 only when the request started nothing, so a retry never makes a second sandbox or starts a command twice. 429, 502 and 504 are retried the same way for `GET` and `DELETE` only; a `POST` or `PUT` that gets one fails, since a proxy may send them after the service already acted. Any other error ends the call.
+- 503 means "not now, nothing ran": the orchestrator sends the same request again with backoff for up to 10 minutes, as it does while the service does not accept connections (a deploy). Answer 503 only when the request started nothing, so a retry never makes a second sandbox or starts a command twice. 429, 502 and 504 are retried the same way for `GET` and `DELETE` only; a `POST` or `PUT` that gets one fails, since a proxy may send them after the service already acted. A GET also retries if the service disconnects midway through the request or response, including its body. A mutation with an interrupted response fails because it may already have run.
 - Sandbox ids are yours: any string up to 200 characters; the orchestrator stores it and percent-encodes it in paths.
 
 ## Calls
