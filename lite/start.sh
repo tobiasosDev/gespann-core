@@ -2,6 +2,8 @@
 # gespann lite: runs the UI and the orchestrator side by side; when either stops, the container stops
 # (and `--restart unless-stopped` brings both back).
 set -eu
+# Verify this container can reach the same engine that will create its sibling sandboxes.
+docker version --format '{{.Server.Version}}' >/dev/null
 mkdir -p "$DATA_DIR"
 if [ -z "${SESSION_SECRET:-}" ]; then
   # The container binds all interfaces inside Docker. Supply the local volume's secret to both services.
@@ -11,6 +13,7 @@ if [ -z "${SESSION_SECRET:-}" ]; then
   ')"
   export SESSION_SECRET
 fi
+export LITE_STARTED_MS="$(date +%s%3N)"
 node /app/dist/bin.js serve &
 ui=$!
 gespann-orchestrator &

@@ -102,6 +102,10 @@ pub trait Sandboxes: Send + Sync {
     async fn create(&self, opts: CreateOpts) -> Result<String>;
     /// False only when the sandbox is gone for good. Other failures are errors.
     async fn exists(&self, id: &str) -> Result<bool>;
+    /// Lite pins an image ID. A new job only reuses a container with that image.
+    async fn matches_image(&self, _id: &str) -> Result<bool> {
+        Ok(true)
+    }
     fn home(&self, id: &str) -> String;
     /// Starts or resumes the sandbox (SSH: its own Xvfb screen) and waits until it runs commands.
     async fn ensure_running(&self, id: &str) -> Result<()>;
@@ -177,7 +181,7 @@ pub async fn from_spec(cfg: &Config, platform: Platform, spec: &str) -> Result<O
     };
     match spec {
         "docker" if platform == Platform::Linux => {
-            let docker = docker::Docker::new(cfg.docker.clone());
+            let docker = docker::Docker::new(cfg.docker.clone()).with_lite_checks(cfg.lite);
             Ok(Some(Arc::new(if cfg.docker_isolated() { docker } else { docker.trusted_code() })))
         }
         "ssh" => Ok(Some(Arc::new(ssh::Ssh::new(ssh_options(&cfg.data_dir, dir, ssh)?)))),

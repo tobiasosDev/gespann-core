@@ -1,4 +1,10 @@
-# The build context is the repo root; this image needs the sandbox scripts and their license.
+# Keep the runner sources and docs, the sandbox entrypoint and the license.
 *
 !LICENSE
 !lite/sandbox
+!package.json
+!package-lock.json
+!tsconfig.json
+!tsconfig.build.json
+!src
+!docs
