@@ -38,7 +38,8 @@ function agentBadge(d: Settings): ReactNode {
   return d.keyAgents.find((a) => a.id === d.agent)?.connected ? <Badge tone="ok">connected</Badge> : <Badge>not connected</Badge>;
 }
 
-const agentReady = (d: Settings) =>
+/** The owner can run the tester: Codex signed in, an OpenRouter key with a model, or a key agent connected. */
+export const agentReady = (d: Settings) =>
   d.agent === "codex" ? d.codex.state === "connected" : d.agent === "openrouter" ? d.openrouter.connected && !!d.openrouter.model : !!d.keyAgents.find((a) => a.id === d.agent)?.connected;
 
 /** Runs a request with a busy flag and an error line, then reloads; true when it worked. */
@@ -236,6 +237,8 @@ function CodexSettings({ d, reload }: { d: Settings; reload: () => Promise<void>
         </Rows>
         {accountError && <p className="mt-2 text-body text-bad">{accountError}</p>}
       </Block>
+      {/* The model table helps once a plan is connected; before that it is seven rows of numbers between a beginner and the Connect button. */}
+      {(c.endpoint || c.state === "connected") && (
       <Block title="Model" aside="For all projects, unless a project sets its own in Setup">
         <Rows>
           <div role="radiogroup" aria-label="Codex model" className="divide-y divide-border">
@@ -314,6 +317,7 @@ function CodexSettings({ d, reload }: { d: Settings; reload: () => Promise<void>
           </a>
         </p>
       </Block>
+      )}
     </>
   );
 }

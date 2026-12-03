@@ -1,6 +1,7 @@
 import { GitPullRequest, Plus, Search } from "lucide-react";
 import { useState } from "react";
-import { ago, changeLabel, type ProjectRow } from "../api.ts";
+import { ago, changeLabel, type Me, type ProjectRow } from "../api.ts";
+import { FirstRun } from "../components/FirstRun.tsx";
 import { Button, Card, EmptyState, ErrorState, Input, Loading, Mono, PageHeader, Select, Toolbar } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { landing, Link, projectsBusy, ProjectStatus, RunStatus } from "../nav.tsx";
@@ -18,7 +19,9 @@ export function Projects() {
   const [q, setQ] = useState("");
   const [only, setOnly] = useState<Standing | null>(null);
   const [sort, setSort] = useState<Sort>("attention");
+  const lite = !!useResource<Me>("/me").data?.lite;
   const all = data?.projects ?? [];
+  const firstRun = !!data && !lite && !all.some((p) => p.last);
   const search = q.trim().toLowerCase();
   const found = all.filter((p) => !search || p.repo.toLowerCase().includes(search));
   const count = (s: Standing) => found.filter((p) => standing(p) === s).length;
@@ -36,12 +39,15 @@ export function Projects() {
         title="Projects"
         meta="Every pull request is tested in a copy of your app."
         actions={
-          <Button onClick={() => navigate("/projects/new")}>
+          // While the first steps show, their one next action is the primary button, not this one.
+          <Button variant={firstRun ? "outline" : "default"} onClick={() => navigate("/projects/new")}>
             <Plus className="size-4" /> Add project
           </Button>
         }
       />
       {/* A refresh that fails while the list is on screen keeps the list; the banner above the page says so (StaleBanner). */}
+      {/* Until the first run, the way there comes first. Lite has its own: a project appears on the agent's first verify call. */}
+      {firstRun && <FirstRun projects={all} onChange={reload} />}
       {all.length >= TOOLS_FROM && (
         <div className="mb-3 flex flex-col gap-3">
           <Toolbar>
@@ -72,9 +78,10 @@ export function Projects() {
         </div>
       )}
       {!data && error && <ErrorState status={status} detail={error} what="the projects" onRetry={reload} />}
-      <Card className={!data && error ? "hidden" : undefined}>
+      {/* With no project yet, the steps above are the page; an empty card under them would only repeat it. */}
+      <Card className={(!data && error) || (data && !lite && all.length === 0) ? "hidden" : undefined}>
         {!data && !error && <Loading lines={6} label="Loading projects" className="p-4" />}
-        {data && all.length === 0 && <EmptyState title="No projects yet" action={<Button onClick={() => navigate("/projects/new")}>Add project</Button>}>Add a repository, and gespann tests each of its pull requests in a copy of your app.</EmptyState>}
+        {data && all.length === 0 && <EmptyState title="No projects yet">Ask your coding agent to verify a branch, and its repository appears here.</EmptyState>}
         {data && all.length > 0 && shown.length === 0 && (
           <EmptyState
             title={`No ${only ? `project that is “${LABEL[only].toLowerCase()}”` : "repository"}${search ? ` matches “${q.trim()}”` : ""}`}
