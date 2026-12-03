@@ -10,16 +10,18 @@ if (file === "Dockerfile") {
   const target = "/src/orchestrator/target";
   const binary = target + "/release/gespann-orchestrator";
   const savedBinary = "/tmp/gespann-orchestrator";
-  const mounts = [
+  const sourceMounts = [
     "--mount=type=cache,id=gespann-cargo-registry,target=/usr/local/cargo/registry",
     "--mount=type=cache,id=gespann-cargo-git,target=/usr/local/cargo/git",
-    `--mount=type=cache,id=gespann-cargo-target,target=${target},sharing=locked`,
   ].join(" ");
+  const buildMounts = `${sourceMounts} --mount=type=cache,id=gespann-cargo-target,target=${target},sharing=locked`;
   const build = "cargo build --release --locked";
   // Retain the production dependency-first build. Export the executable from the cache mount.
   if (dockerfile.includes(`RUN touch src/main.rs src/lib.rs && ${build}\n`) && dockerfile.includes(binary)) {
     dockerfile = dockerfile
-      .replace(/^RUN (?=mkdir src\b|touch src\/main\.rs\b)/gm, `RUN ${mounts} `)
+      .replace(/^RUN (?=mkdir src\b|touch src\/main\.rs\b)/gm, `RUN ${buildMounts} `)
+      // License collection reads the same Cargo metadata and crate sources as the build.
+      .replace(/^RUN (?=sh collect-licenses\.sh\b)/gm, `RUN ${sourceMounts} `)
       .replace(`&& ${build}\n`, `&& ${build} && install ${binary} ${savedBinary}\n`)
       .replace(`COPY --from=build ${binary} `, `COPY --from=build ${savedBinary} `);
   }

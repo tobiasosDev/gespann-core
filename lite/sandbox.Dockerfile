@@ -26,6 +26,7 @@ RUN usermod -l user -d /home/user -m node && groupmod -n user node && usermod -a
   && mkdir -p -m 1777 /tmp/.X11-unix
 COPY --chown=user:user lite/sandbox/codex-config.toml /home/user/.codex/config.toml
 COPY lite/sandbox/start.sh /usr/local/bin/gespann-sandbox-start
+COPY LICENSE /usr/local/share/doc/gespann-lite-sandbox/LICENSE
 
 # Recipes run `docker compose` against the engine inside; its images outlive a stopped sandbox in this
 # volume, and `docker rm -v` (the provider's remove) deletes them with the sandbox.
