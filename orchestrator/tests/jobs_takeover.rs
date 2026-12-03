@@ -683,6 +683,27 @@ async fn a_check_put_down_to_main_that_passes_there_fails_the_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconfirmed_teardown_leaves_base_claims_as_failures() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.claim = Some(false);
+        s.tester_done = true;
+        s.finish_without_summary = true;
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("FAIL"));
+    assert_eq!(judged["verdict"]["verdict"], "FAIL");
+    let check = &judged["verdict"]["checks"][1];
+    assert!(check.get("pre_existing").is_none(), "{check}");
+    assert!(check["observed"].as_str().unwrap().contains("teardown was not confirmed"), "{check}");
+    assert_eq!(w.sb.started("codex exec"), 1, "the base tester does not run over an unconfirmed copy");
+    let published = w.sb.read_file(SB, &format!("{SB}/gespann/runs/0123456789ab/out/verdict.json")).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&published).unwrap(), judged["verdict"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixed_recipe_is_kept_after_the_report() {
     let w = world("run", None).await;
     w.sb.state(|s| {

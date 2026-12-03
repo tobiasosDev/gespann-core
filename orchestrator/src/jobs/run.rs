@@ -443,7 +443,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         make_videos(cx, b, run, &first_dir, 1, Some(w), true, &cancelled).await;
         cx.note("a1.log.stands", &format!("the first test's result stands: its videos took {} s", t.elapsed().as_secs())).await;
     }
-    if let Some(pr) = pr.as_ref().filter(|_| a.clean && !cancelled()) {
+    if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
         a = on_base(cx, p, run, b, &dir, pr, data.as_deref(), a).await?;
     }
     if cancelled() {
@@ -524,24 +524,27 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let sb = cx.sb();
     let on = format!("{} at {}", run.base_ref, cut(&run.base, 12));
     let on = &on;
-    cx.note(
-        "base.log",
-        &format!("{} failed {} put down to {on}: running {} there, without this PR", claims.len(), if claims.len() == 1 { "check is" } else { "checks are" }, if claims.len() == 1 { "it" } else { "them" }),
-    )
-    .await;
-    check(cx, run, "check.base", "Testing on the base branch", &format!("A failed check looks like it is already on {}. The agent runs it there, without this PR, before it believes that.", run.base_ref)).await;
-    // The checkout holds the PR merged onto the base: back to the base alone. Once: after a takeover it holds the base copy's build.
-    let checkout: Option<String> = cx
-        .jr
-        .step("base.checkout", || async move {
-            let r = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {} 2>&1 && git clean -fdq 2>&1", b.repo, q(&run.base)), 120).await?;
-            Ok(if r.exit_code == Some(0) { None } else { Some(format!("the checkout of {on} failed: {}", tail(&r.stdout, 300))) })
-        })
-        .await?;
+    let unavailable = if a.clean {
+        cx.note(
+            "base.log",
+            &format!("{} failed {} put down to {on}: running {} there, without this PR", claims.len(), if claims.len() == 1 { "check is" } else { "checks are" }, if claims.len() == 1 { "it" } else { "them" }),
+        )
+        .await;
+        check(cx, run, "check.base", "Testing on the base branch", &format!("A failed check looks like it is already on {}. The agent runs it there, without this PR, before it believes that.", run.base_ref)).await;
+        // The checkout holds the PR merged onto the base: back to the base alone. Once: after a takeover it holds the base copy's build.
+        cx.jr
+            .step("base.checkout", || async move {
+                let r = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {} 2>&1 && git clean -fdq 2>&1", b.repo, q(&run.base)), 120).await?;
+                Ok(if r.exit_code == Some(0) { None } else { Some(format!("the checkout of {on} failed: {}", tail(&r.stdout, 300))) })
+            })
+            .await?
+    } else {
+        Some("a clean teardown was not confirmed".into())
+    };
     let (gid, bdir) = (base_id(run), format!("{}/runs/{}", b.gespann, base_id(run)));
     // prepare and finish see the base as head too: nothing in the copy is the PR's.
     let base_run = Run { head: run.base.clone(), ..run.clone() };
-    let tested = match &checkout {
+    let tested = match &unavailable {
         None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some(&claims), None).await?),
         Some(_) => None,
     };
@@ -549,14 +552,17 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
         return Ok(a);
     }
     let base = tested.as_ref().and_then(|t| t.judged.as_ref()).filter(|j| has_verdict(Some(j)));
-    let why = checkout.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
+    let why = unavailable.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
     let (judged, carried) = confirm_on_base(judged, base, on, &why);
     let outcome = judged["outcome"].as_str().unwrap_or("FAIL").to_string();
-    cx.note(
-        "base.verdict",
-        &if outcome == "FAIL" { format!("verdict: FAIL, a failed check did not fail the same way on {on}") } else { format!("every failed check put down to {on} failed the same way there; the verdict stays {outcome}") },
-    )
-    .await;
+    let message = if !a.clean {
+        format!("verdict: FAIL, {why}, so failed checks put down to {on} count against this PR")
+    } else if outcome == "FAIL" {
+        format!("verdict: FAIL, a failed check did not fail the same way on {on}")
+    } else {
+        format!("every failed check put down to {on} failed the same way there; the verdict stays {outcome}")
+    };
+    cx.note("base.verdict", &message).await;
     let (from, to, files, verdict) = (&format!("{bdir}/out"), &format!("{dir}/out"), &carried, &judged);
     cx.jr.step("base.keep", || keep_first(cx, b, from, to, BASE, files, verdict)).await?;
     Ok(Attempt { judged: Some(judged), outcome, clean: a.clean && tested.as_ref().is_none_or(|t| t.clean), error: None, retest: a.retest, videos: None })

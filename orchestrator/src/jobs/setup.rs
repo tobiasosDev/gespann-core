@@ -241,6 +241,20 @@ mod probe_tests {
     }
 
     #[test]
+    fn finish_exit_one_preserves_teardown_errors_for_non_failing_verdicts() {
+        use super::confirm_teardown;
+        let id = "0123456789ab";
+        for outcome in ["PASS", "BLOCKED", "SKIP"] {
+            let summary = serde_json::json!({"run": id, "outcome": outcome, "teardownErrors": ["env.down failed"]});
+            let error = confirm_teardown(&prep(&summary.to_string(), Some(1)), Some(id)).unwrap_err();
+            assert_eq!(error.to_string(), "the copy did not go down cleanly: env.down failed", "{outcome}");
+
+            let clean = serde_json::json!({"run": id, "outcome": outcome, "teardownErrors": []});
+            assert!(confirm_teardown(&prep(&clean.to_string(), Some(1)), Some(id)).unwrap_err().to_string().contains("did not confirm teardown"), "{outcome}");
+        }
+    }
+
+    #[test]
     fn an_ios_app_is_checked_in_the_simulator_a_web_copy_over_http() {
         assert_eq!(probe_command("ios-simulator://com.acme.shop"), "xcrun simctl spawn booted launchctl list 2>/dev/null | grep -qF 'UIKitApplication:com.acme.shop[' && echo running || echo stopped");
         assert_eq!(probe_command("http://127.0.0.1:3000"), "curl -s -o /dev/null -w '%{http_code}' --max-time 30 'http://127.0.0.1:3000'");
@@ -255,8 +269,8 @@ struct Finished {
     teardown_errors: Vec<String>,
 }
 
-/// Finish exits 1 for a FAIL verdict, including a recipe check with no tester. The exit
-/// and the matching CLI summary together distinguish that from a lost teardown process.
+/// Finish exits 1 for a FAIL verdict, including a recipe check with no tester, or for teardown
+/// errors. The exit and the matching CLI summary together distinguish these from a lost process.
 pub(crate) fn confirm_teardown(fin: &LongResult, expected: Option<&str>) -> Result<()> {
     if fin.timed_out {
         bail!("finish timed out and did not confirm teardown");
@@ -265,7 +279,11 @@ pub(crate) fn confirm_teardown(fin: &LongResult, expected: Option<&str>) -> Resu
         s.run.len() == 12
             && s.run.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
             && expected.is_none_or(|run| s.run == run)
-            && matches!((s.outcome.as_str(), fin.exit_code), ("FAIL", Some(1)) | ("PASS" | "BLOCKED" | "SKIP", Some(0)))
+            && match (s.outcome.as_str(), fin.exit_code) {
+                ("FAIL", Some(1)) | ("PASS" | "BLOCKED" | "SKIP", Some(0)) => true,
+                ("PASS" | "BLOCKED" | "SKIP", Some(1)) => !s.teardown_errors.is_empty(),
+                _ => false,
+            }
     });
     let Some(out) = summary else {
         bail!("finish did not confirm teardown (exit {}): {}", super::boxes::js_code(fin.exit_code), tail(&fin.tail, 400));
