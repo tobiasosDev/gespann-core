@@ -76,5 +76,7 @@ export function commentBadges(): Record<string, string> {
     blocked: statusIcon("#bf8700", stroke("M6.5 10h7")),
     skip: statusIcon("#6e7781", stroke("M7 6.5l4 3.5-4 3.5M12.5 6.5v7")),
     same: statusIcon("#6e7781", stroke("M6.5 8h7M6.5 12h7")),
+    // gespann stopped before a verdict: a hollow, broken ring, so it never reads as a failed PR.
+    untested: `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8.5" fill="none" stroke="#8c959f" stroke-width="3" stroke-dasharray="4.45 2.22"/></svg>\n`,
   };
 }

@@ -239,7 +239,7 @@ test("internal API: report completes the check and comments from the run as the 
   assert.deepEqual((await call("POST", `/internal/runs/${run}/report`, { jobId: job, judged, files: ["a.png"] })).body, {});
   assert.equal(gh.checks.length, 1);
   assert.equal(gh.checks[0]?.conclusion, "success");
-  assert.match(gh.checks[0]?.title ?? "", /^PASS: Checkout works\./);
+  assert.equal(gh.checks[0]?.title, "Passed: 1 check", "the check's title says the same as the comment's");
   assert.equal(gh.comments.length, 1);
   assert.equal(db.run_(run)?.comment_id, 77);
 
