@@ -229,8 +229,8 @@ export class Github {
     return r.token;
   }
 
-  async asInstallation<T>(installationId: number, method: string, path: string, body?: unknown): Promise<T> {
-    return request<T>(await this.installationToken(installationId), method, path, body, this.fetchImpl);
+  async asInstallation<T>(installationId: number, method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    return request<T>(await this.installationToken(installationId, false, signal), method, path, body, this.fetchImpl, signal);
   }
 
   authorizeUrl(redirectUri: string, state: string): string {
@@ -316,6 +316,16 @@ export class Github {
       if (r.repositories.length < 100) break;
     }
     return out;
+  }
+
+  /** Resolve the installation for the current name, then verify the stable repository id. */
+  async projectRepository(fullName: string, repoId: number) {
+    const path = fullName.split("/").map(encodeURIComponent).join("/");
+    const signal = AbortSignal.timeout(2_000);
+    const installation = await request<{ id: number; suspended_at: string | null }>(appJwt(this.app.appId, this.app.privateKey), "GET", `/repos/${path}/installation`, undefined, this.fetchImpl, signal);
+    if (installation.suspended_at) return null;
+    const repo = await this.asInstallation<{ id: number; full_name: string; default_branch: string; private: boolean }>(installation.id, "GET", `/repos/${path}`, undefined, signal);
+    return repo.id === repoId ? { repo_id: repo.id, installation_id: installation.id, full_name: repo.full_name, default_branch: repo.default_branch, private: repo.private } : null;
   }
 
   /** Whether the repository is private right now, read by its id (stays right across renames). `signal` ends the token and the lookup together. */
@@ -541,7 +551,7 @@ export function appManifest(baseUrl: string, name: string): Record<string, unkno
     // emails: read, for the address gespann mails when a project's tests keep failing.
     default_permissions: { checks: "write", contents: "write", metadata: "read", pull_requests: "write", issues: "write", statuses: "read", emails: "read" },
     // issue_comment: "/gespann approve" releases a PR the merge gate holds.
-    default_events: ["pull_request", "issue_comment"],
+    default_events: ["pull_request", "issue_comment", "repository"],
   };
 }
 

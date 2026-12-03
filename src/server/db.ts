@@ -775,8 +775,25 @@ export class Db {
         r.private ? 1 : 0,
         r.default_branch,
       );
-      this.run("update projects set private = ? where repo_id = ?", r.private ? 1 : 0, r.repo_id);
+      this.reconcileRepo(r);
     }
+  }
+
+  /** GitHub identified the repository by id. Its old name may already belong to another repo. */
+  reconcileRepo(r: Pick<UserRepo, "repo_id" | "installation_id" | "full_name" | "default_branch" | "private">): void {
+    const displaced = this.one<Project>("select * from projects where source is null and repo = ? and repo_id != ?", r.full_name, r.repo_id);
+    if (displaced) {
+      this.run("delete from user_repos where repo_id = ?", displaced.repo_id);
+      this.updateProject(displaced.id, { repo: `[disconnected ${displaced.repo_id}]`, installation_id: 0, private: 1 });
+    }
+    this.run("delete from user_repos where repo_id = ? and installation_id != ?", r.repo_id, r.installation_id);
+    this.run("update projects set installation_id = ?, repo = ?, default_branch = ?, private = ? where repo_id = ? and source is null",
+      r.installation_id, r.full_name, r.default_branch, r.private ? 1 : 0, r.repo_id);
+  }
+
+  disconnectInstallation(installation: number, repoId: number | null): void {
+    this.run("delete from user_repos where installation_id = ? and (? is null or repo_id = ?)", installation, repoId, repoId);
+    this.run("update projects set installation_id = 0, private = 1 where installation_id = ? and (? is null or repo_id = ?)", installation, repoId, repoId);
   }
 
   /** The repository's visibility as a webhook reported it: a repository can switch between public and private. */
