@@ -366,3 +366,5 @@ The gate is a per-project setting (*Merge gate* on the project page), off for ne
 
 A run starts only after the PR's other checks passed (see the recipe docs). CI that reports through check runs (GitHub Actions) is seen with the app's checks permission. CI that reports commit statuses (Buildkite, Jenkins, CircleCI) needs *Commit statuses: Read-only*; apps created before it was added need it ticked under *Permissions & events*, and the installation needs to accept it. Until then those statuses are not waited for.
 
+
+Subscribe the GitHub App to the Repository event (Metadata: read). Installation changes and repository transfers reconnect the existing project by repository ID, preserving its run history. Signing in also refreshes its installation, name and default branch.

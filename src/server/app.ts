@@ -1,3 +1,4 @@
+import { installationEvent } from "./installations.ts";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
@@ -1113,6 +1114,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     // Every event that names the repository says whether it is private; it can switch either way.
     const repository = payload.repository as { id?: unknown; private?: unknown } | undefined;
     if (typeof repository?.id === "number" && typeof repository.private === "boolean") db.setRepoPrivate(repository.id, repository.private);
+    await installationEvent(db, d.github, event, payload);
     const handler = event === "pull_request" ? onPullRequest : event === "issue_comment" ? onIssueComment : null;
     if (handler) void handler(d, payload).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: `webhook ${event}`, message: err.message })));
     return c.json({ ok: true }, 202);
