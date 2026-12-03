@@ -1337,6 +1337,20 @@ mod tests {
         assert_eq!(merge_settled(&first, &stale)["outcome"], "FAIL");
     }
 
+    #[test]
+    fn a_derived_flag_gap_needs_two_captured_states_to_promote_a_repair() {
+        let gaps = vec![json!({"id":"gespann:untested-flag:cart","flag":"cart","result":"blocked","fix":"switch cart"})];
+        let mut retest = json!({"verdict":{"flags":[{"flag":"cart","tested":true}],"checks":[
+            {"flag":"cart","state":"off","result":"pass","captured":["off.png"],"proof":["off.png"]},
+            {"flag":"cart","state":"on","result":"pass","captured":["on.png"],"proof":["on.png"]}
+        ]}});
+        assert!(gaps_resolved(&gaps, &retest, true));
+        retest["verdict"]["checks"][0]["captured"] = json!([]);
+        assert!(!gaps_resolved(&gaps, &retest, true));
+        retest["verdict"]["flags"][0] = json!({"flag":"cart","tested":false,"why":"removed"});
+        assert!(!gaps_resolved(&gaps, &retest, true));
+    }
+
     fn results(j: &Value) -> Vec<(String, String)> {
         j["verdict"]["checks"].as_array().unwrap().iter().map(|c| (c["expect"].as_str().unwrap().to_string(), c["result"].as_str().unwrap().to_string())).collect()
     }
