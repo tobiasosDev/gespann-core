@@ -74,6 +74,51 @@ test("API: anonymous me, setup requires sign-in, auth needed, CSRF header, webho
   assert.match(spa.headers.get("content-security-policy") ?? "", /script-src 'self'/);
 });
 
+test("a CI webhook invalidates readiness and wakes only completed checks for its repository and head", async () => {
+  const db = new Db(":memory:");
+  const config = loadConfig({});
+  const app = { appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "cid", clientSecret: "cs" };
+  db.setSetting("github_app", JSON.stringify(app));
+  const server = createApp({ config, db, github: () => { throw new Error("unexpected GitHub request"); }, githubReady: () => true });
+  const owner = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
+  const waiting = "2999-01-01T00:00:00.000Z";
+  const a = db.createProject({ owner_id: owner.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
+  const b = db.createProject({ owner_id: owner.id, installation_id: 9, repo: "o/b", repo_id: 2, default_branch: "main" });
+  const job = (project: number, pr: number, head: string, reason: string | null = null) => {
+    const run = db.createRun({ project_id: project, pr, title: "t", head, base: "b", base_ref: "main", token: String(pr).padStart(32, "0") });
+    const id = db.enqueue(project, "run", run);
+    db.sql.prepare("update jobs set not_before = ?, waiting = ? where id = ?").run(waiting, reason, id);
+    return id;
+  };
+  const target = job(a, 1, "head");
+  const otherRepo = job(b, 2, "head");
+  const otherHead = job(a, 3, "other");
+  const moduleWait = job(a, 4, "head", "sandbox wait");
+  const hook = async (event: string, data: object) => {
+    const body = JSON.stringify({ repository: { id: 1 }, ...data });
+    const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
+    assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-hub-signature-256": sig, "x-github-event": event } })).status, 202);
+  };
+  for (const name of ["gespann/verify", "own-check"]) {
+    await hook("check_run", { action: "completed", check_run: { name, head_sha: "head", app: { slug: "gespann-test" } } });
+  }
+  assert.equal(db.ciRevision(1, "head"), 0, "own checks do not invalidate readiness");
+  await hook("status", { context: "build", state: "pending", sha: "head" });
+  assert.equal(db.ciRevision(1, "head"), 1);
+  await hook("check_run", { action: "created", check_run: { name: "build", head_sha: "head", app: { slug: "ci" } } });
+  assert.equal(db.ciRevision(1, "head"), 2);
+  assert.equal(db.job(target)?.not_before, waiting);
+  await hook("check_run", { action: "completed", check_run: { name: "build", head_sha: "head", app: { slug: "ci" } } });
+  assert.equal(db.ciRevision(1, "head"), 3);
+  assert.equal(db.ciRevision(1, "other"), 0);
+  assert.equal(db.ciRevision(2, "head"), 0);
+  assert.ok(Date.parse(db.job(target)?.not_before ?? "") <= Date.now());
+  for (const id of [otherRepo, otherHead, moduleWait]) assert.equal(db.job(id)?.not_before, waiting);
+  const statusTarget = job(a, 5, "head");
+  await hook("status", { context: "build", state: "success", sha: "head" });
+  assert.ok(Date.parse(db.job(statusTarget)?.not_before ?? "") <= Date.now());
+});
+
 test("API: a signed-in user sees own projects through every step, not others'", async () => {
   const config = loadConfig({ DATA_DIR: "/tmp/gespann-test-data" });
   const db = new Db(":memory:");

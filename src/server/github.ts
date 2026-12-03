@@ -447,17 +447,19 @@ export class Github {
   }
 
   /** Repeated jobs for the same commit share CI reads; a failed read never enters the cache. */
-  async otherChecks(installationId: number, repo: string, sha: string, db: Db): Promise<OtherChecks> {
-    const key = `${installationId}:${repo.toLowerCase()}:${sha}`;
+  async otherChecks(installationId: number, repo: string, sha: string, db: Db, preflight?: [base: string, revision: number]): Promise<OtherChecks> {
+    const key = JSON.stringify([installationId, repo.toLowerCase(), sha, preflight]);
     const cached = this.ciCache.get(key);
-    if (cached && cached.expires > Date.now()) return cached.checks;
+    if (!preflight && cached && cached.expires > Date.now()) return cached.checks;
     const active = this.ciReads.get(key);
     if (active) return active;
 
     const read = this.readOtherChecks(installationId, repo, sha, db).then((checks) => {
-      this.ciCache.delete(key);
-      this.ciCache.set(key, { checks, expires: Date.now() + CI_CACHE_MS });
-      if (this.ciCache.size > CI_CACHE_LIMIT) this.ciCache.delete(this.ciCache.keys().next().value!);
+      if (!preflight) {
+        this.ciCache.delete(key);
+        this.ciCache.set(key, { checks, expires: Date.now() + CI_CACHE_MS });
+        if (this.ciCache.size > CI_CACHE_LIMIT) this.ciCache.delete(this.ciCache.keys().next().value!);
+      }
       return checks;
     }).finally(() => this.ciReads.delete(key));
     this.ciReads.set(key, read);
@@ -579,7 +581,7 @@ export function appManifest(baseUrl: string, name: string): Record<string, unkno
     // emails: read, for the address gespann mails when a project's tests keep failing.
     default_permissions: { checks: "write", contents: "write", metadata: "read", pull_requests: "write", issues: "write", statuses: "read", emails: "read" },
     // issue_comment: "/gespann approve" releases a PR the merge gate holds.
-    default_events: ["pull_request", "issue_comment", "repository"],
+    default_events: ["pull_request", "issue_comment", "repository", "check_run", "status"],
   };
 }
 

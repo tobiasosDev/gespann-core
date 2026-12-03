@@ -70,8 +70,15 @@ pub struct Job {
     pub run_id: Option<i64>,
     pub started: Option<String>,
     pub finished: Option<String>,
+    pub not_before: Option<String>,
     pub restarts: i64,
     pub owner: Option<String>,
+}
+
+impl Job {
+    pub(crate) fn is_preflight(&self) -> bool {
+        self.kind == "run" && self.started.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -223,6 +230,8 @@ create table if not exists sandbox_intervals (
   ready_ms integer not null, elapsed_ms integer
 );
 create index if not exists sandbox_intervals_job on sandbox_intervals(job_id);
+create table if not exists ci_check_changes (
+  repo_id integer not null, head text not null, revision integer not null, primary key (repo_id, head));
 create table if not exists job_steps (job_id integer not null, key text not null, result text not null, primary key (job_id, key));
 create table if not exists job_procs (job_id integer not null, key text not null, sandbox_id text not null, pid integer not null, started text not null, acked integer not null default 1, primary key (job_id, key));
 create table if not exists outbox (id integer primary key, kind text not null, payload text not null, created text not null, tries integer not null default 0, next_try text, done text);
@@ -310,6 +319,7 @@ fn job_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
         run_id: r.get("run_id")?,
         started: r.get("started")?,
         finished: r.get("finished")?,
+        not_before: r.get("not_before")?,
         restarts: r.get("restarts")?,
         owner: r.get("owner")?,
     })
@@ -333,6 +343,14 @@ fn update(conn: &rusqlite::Connection, table: &str, id: i64, fields: Fields) -> 
     params.push(&id);
     conn.execute(&format!("update {table} set {set} where id = ?"), params.as_slice())?;
     Ok(())
+}
+
+fn owns_job(conn: &rusqlite::Connection, job: &Job) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "select exists(select 1 from jobs where id = ? and status = 'running' and owner is ? and restarts = ? and started is ?)",
+        rusqlite::params![job.id, job.owner, job.restarts, job.started],
+        |r| r.get(0),
+    )
 }
 
 fn table_exists(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<bool> {
@@ -411,12 +429,20 @@ pub struct Db {
     pub(crate) timings: crate::timing::Writer,
 }
 
-const ELIGIBLE_JOB: &str = "j.status = 'queued'
-         and (j.not_before is null or j.not_before <= ?1)
-         and not exists (select 1 from jobs r where r.project_id = j.project_id and r.status = 'running' and (r.kind = 'setup' or j.kind = 'setup'))
-         and not exists (select 1 from jobs s where s.project_id = j.project_id and s.kind = 'setup' and s.status = 'queued' and s.id < j.id)
-         and (u.max_jobs is null or (select count(*) from jobs o join projects op on op.id = o.project_id where o.status = 'running' and op.owner_id = u.id) < u.max_jobs)
-         and (u.job_cap is null or (select count(*) from jobs o join projects op on op.id = o.project_id where o.status = 'running' and op.owner_id = u.id) < u.job_cap)";
+// A queued run that has never started needs preflight until its head has a fresh CI decision from the
+// current webhook revision. Use SQLite's clock so a claim waiting on a writer still checks expiry.
+const NEEDS_PREFLIGHT: &str = "j.kind = 'run' and j.started is null and not exists (
+    select 1 from job_steps s join runs r on r.id = j.run_id
+    left join ci_check_changes ci on ci.repo_id = p.repo_id and ci.head = r.head
+    where s.job_id = j.id and s.key = 'ci.ready' and r.status = 'queued'
+      and json_extract(s.result, '$[0]') = r.head
+      and json_extract(s.result, '$[1]') = coalesce(ci.revision, 0)
+      and json_extract(s.result, '$[2]') > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+)";
+const QUEUE_ELIGIBLE: &str = "j.status = 'queued'
+    and (j.not_before is null or j.not_before <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    and not exists (select 1 from jobs r where r.project_id = j.project_id and r.status = 'running' and (r.kind = 'setup' or j.kind = 'setup'))
+    and not exists (select 1 from jobs s where s.project_id = j.project_id and s.kind = 'setup' and s.status = 'queued' and s.id < j.id)";
 const STALE_LEASE: &str = "(owner is null or heartbeat is null or heartbeat < ?1) and (owner is null or owner != ?2)";
 
 impl Db {
@@ -649,38 +675,187 @@ impl Db {
     pub fn next_job(&self) -> Result<Option<Job>> {
         Ok(self.next_jobs(0, 1)?.into_iter().next().map(|(j, _)| j))
     }
-    /// Up to `limit` queued jobs that may start now, from place `skip` on, each with its project's owner:
-    /// the worker pages through them for the first whose owner's provider has room. In turn: owners with
-    /// a higher priority from the server module first (`users.job_priority`), then the owner with fewer
-    /// running jobs, so one owner's many jobs do not hold up everyone else's, then the oldest job.
     pub fn next_jobs(&self, skip: u32, limit: u32) -> Result<Vec<(Job, i64)>> {
+        Ok(self.queue_candidates(skip, limit, true, true, None)?.into_iter().map(|(job, owner, _)| (job, owner)).collect())
+    }
+
+    /// Page eligible jobs in owner-priority order. A CI preflight has a lease but no sandbox time
+    /// or owner slot. Counts are shared across the page instead of recalculated for every candidate.
+    pub(crate) fn queue_candidates(&self, skip: u32, limit: u32, preflight: bool, work: bool, routes: Option<&str>) -> Result<Vec<(Job, i64, bool)>> {
         self.with(|c| {
             let mut st = c.prepare(&format!(
-                "select j.*, p.owner_id as gespann_owner from jobs j join projects p on p.id = j.project_id join users u on u.id = p.owner_id where {ELIGIBLE_JOB}
- order by coalesce(u.job_priority, 0) desc,
-         (select count(*) from jobs o join projects op on op.id = o.project_id where o.status = 'running' and op.owner_id = u.id),
-         j.id
-       limit ?2 offset ?3",
+                "with active as (
+                   select p.owner_id, count(*) as n from jobs j join projects p on p.id = j.project_id
+                   where j.status = 'running' and j.started is not null group by p.owner_id
+                 )
+                 select j.*, p.owner_id as gespann_owner,
+                   ({NEEDS_PREFLIGHT}) as preflight,
+                   case when lower(trim(p.platform)) = 'macos' then json_extract(?5, '$.macos')
+                     else coalesce(named.value, json_extract(?5, '$.linux')) end as route
+                 from jobs j join projects p on p.id = j.project_id join users u on u.id = p.owner_id
+                 left join active a on a.owner_id = u.id
+                 left join json_each(?5, '$.named') named on named.key = lower(u.login)
+                 where {QUEUE_ELIGIBLE}
+                   and case when preflight then ?3 and (?5 is null or route is not null)
+                     else ?4 and (?5 is null or route) end
+                   and ((?5 is not null and preflight) or u.max_jobs is null or coalesce(a.n, 0) < u.max_jobs)
+                   and ((?5 is not null and preflight) or u.job_cap is null or coalesce(a.n, 0) < u.job_cap)
+                 order by coalesce(u.job_priority, 0) desc, coalesce(a.n, 0), j.id
+                 limit ?1 offset ?2",
             ))?;
-            let rows = st.query_map(rusqlite::params![now(), limit, skip], |r| Ok((job_row(r)?, r.get::<_, i64>("gespann_owner")?)))?;
+            let rows = st.query_map(rusqlite::params![limit, skip, preflight, work, routes], |r| Ok((job_row(r)?, r.get("gespann_owner")?, r.get("preflight")?)))?;
             rows.collect()
         })
     }
-    /// `endUnstarted`: ends a job that never touched a sandbox (its PR failed CI first); no sandbox time.
-    pub fn end_unstarted(&self, id: i64) -> Result<()> {
-        self.with(|c| c.execute("update jobs set status = 'done', started = null, heartbeat = null, owner = null, finished = ? where id = ?", rusqlite::params![now(), id]))?;
+
+    pub(crate) fn ci_revision(&self, project_id: i64, head: &str) -> Result<i64> {
+        Ok(self.with(|c| c.query_row(
+            "select ci.revision from projects p join ci_check_changes ci on ci.repo_id = p.repo_id where p.id = ? and ci.head = ?",
+            rusqlite::params![project_id, head],
+            |r| r.get(0),
+        ).optional())?.unwrap_or(0))
+    }
+
+    pub fn owns_job(&self, job: &Job) -> Result<bool> {
+        self.with(|c| owns_job(c, job))
+    }
+
+    fn with_job_lease<T>(&self, job: &Job, f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>) -> Result<Option<T>> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !owns_job(&tx, job)? {
+            return Ok(None);
+        }
+        let result = f(&tx)?;
+        tx.commit()?;
+        Ok(Some(result))
+    }
+
+    /// Ends a cancelled job that has not taken a sandbox.
+    pub fn cancel_unstarted(&self, job: &Job) -> Result<()> {
+        self.with_job_lease(job, |tx| tx.execute(
+            "update jobs set status = 'cancelled', started = null, heartbeat = null, owner = null, finished = ? where id = ?",
+            rusqlite::params![now(), job.id],
+        ))?;
         Ok(())
     }
-    /// A job the UI put back into the queue (`deferJob`) starts over when it is taken again: nothing of
-    /// it ran yet, and the next pass must ask everything again.
-    pub fn forget_deferred(&self, id: i64) -> Result<()> {
-        self.with(|c| {
-            c.execute("delete from job_steps where job_id = ?", [id])?;
-            c.execute("delete from job_procs where job_id = ?", [id])?;
-            c.execute("update jobs set owner = null where id = ? and status = 'queued'", [id])
+
+    /// An admitted job keeps its start time and notifies the server module when cancelled.
+    pub(crate) fn cancel_admitted(&self, job: &Job) -> Result<()> {
+        self.with_job_lease(job, |tx| {
+            let at = now();
+            tx.execute(
+                "update jobs set status = 'cancelled', heartbeat = null, owner = null, finished = ? where id = ?",
+                rusqlite::params![at, job.id],
+            )?;
+            tx.execute(
+                "insert into outbox (kind, payload, created, next_try) values ('ended', ?, ?, ?)",
+                rusqlite::params![serde_json::json!({ "jobId": job.id }).to_string(), at, at],
+            )?;
+            Ok(())
         })?;
         Ok(())
     }
+
+    /// Release the preflight lease. Publish readiness only if the run and the upstream
+    /// revision still match the read started under that lease.
+    pub(crate) fn preflight_ready(&self, job: &Job, head: &str, revision: i64, checked_at: chrono::DateTime<chrono::Utc>, note: Option<&str>) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let moved = tx.execute(
+            "update jobs set status = 'queued', heartbeat = null, owner = null, not_before = null, log = substr(log || ?4, -200000)
+             where id = ?1 and status = 'running' and started is null and owner is ?2 and restarts = ?3",
+            rusqlite::params![job.id, job.owner, job.restarts, note.map_or_else(String::new, log_line)],
+        )?;
+        if moved == 1 {
+            let until = ts(checked_at + chrono::Duration::seconds(10));
+            tx.execute(
+                "insert or replace into job_steps (job_id, key, result)
+                 select j.id, 'ci.ready', json_array(r.head, ?3, ?4)
+                 from jobs j join runs r on r.id = j.run_id join projects p on p.id = j.project_id
+                 left join ci_check_changes ci on ci.repo_id = p.repo_id and ci.head = r.head
+                 where j.id = ?1 and r.status = 'queued' and r.head = ?2 and coalesce(ci.revision, 0) = ?3",
+                rusqlite::params![job.id, head, revision, until],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// An older UI released the job but left its journal and owner in place.
+    pub fn finish_legacy_ci_wait(&self, job: &Job) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let released = tx.execute(
+            "update jobs set owner = null where id = ? and status = 'queued' and owner is ? and restarts = ? and not_before is not null",
+            rusqlite::params![job.id, job.owner, job.restarts],
+        )?;
+        if released == 1 {
+            tx.execute("delete from job_steps where job_id = ?", [job.id])?;
+            tx.execute("delete from job_procs where job_id = ?", [job.id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// An older UI saved SKIP. End the job only if we still own it.
+    pub fn finish_legacy_ci_skip(&self, job: &Job) -> Result<()> {
+        self.with_job_lease(job, |tx| tx.execute(
+            "update jobs set status = 'done', started = null, heartbeat = null, owner = null, finished = ? where id = ?
+               and exists (select 1 from runs where id = ? and status = 'done' and outcome in ('SKIP', 'BLOCKED'))",
+            rusqlite::params![now(), job.id, job.run_id],
+        ))?;
+        Ok(())
+    }
+
+    /// Saves CI's green decision with the claim that read it.
+    pub fn ci_go(&self, job: &Job, note: Option<&str>) -> Result<bool> {
+        Ok(self.with_job_lease(job, |tx| {
+            let live = tx.query_row("select exists(select 1 from runs where id = ? and status in ('queued', 'running'))", [job.run_id], |r| r.get::<_, bool>(0))?;
+            if live {
+                tx.execute("update jobs set not_before = null, log = substr(log || ?, -200000) where id = ?", rusqlite::params![note.map_or_else(String::new, log_line), job.id])?;
+                tx.execute("insert or ignore into job_steps (job_id, key, result) values (?, 'checks', ?)", rusqlite::params![job.id, r#""go""#])?;
+            }
+            Ok(live)
+        })?.unwrap_or(false))
+    }
+
+    /// A CI wait releases the lease, records the next check and discards preflight's journal atomically.
+    pub fn defer_ci(&self, job: &Job, wait_ms: i64, line: &str) -> Result<bool> {
+        let until = ts(chrono::Utc::now() + chrono::Duration::milliseconds(wait_ms.clamp(1, 3_600_000)));
+        Ok(self.with_job_lease(job, |tx| {
+            let moved = tx.execute(
+                "update jobs set status = 'queued', started = null, heartbeat = null, owner = null, not_before = ?1, waiting = null,
+                   log = case when substr(log, -(length(?2) + 1)) = ?2 || char(10) then log else substr(log || ?3, -200000) end
+                 where id = ?4 and exists (select 1 from runs where id = ?5 and status = 'queued')",
+                rusqlite::params![until, line, log_line(line), job.id, job.run_id],
+            )?;
+            if moved == 1 {
+                tx.execute("delete from job_steps where job_id = ?", [job.id])?;
+                tx.execute("delete from job_procs where job_id = ?", [job.id])?;
+            }
+            Ok(moved == 1)
+        })?.unwrap_or(false))
+    }
+
+    /// Red CI ends the run and its unstarted job together under the same claim.
+    pub fn skip_ci(&self, job: &Job, reason: &str) -> Result<bool> {
+        Ok(self.with_job_lease(job, |tx| {
+            let at = now();
+            let changed = tx.execute(
+                "update runs set status = 'done', outcome = 'SKIP', finished = ?, error = ? where id = ? and status = 'queued'",
+                rusqlite::params![at, reason, job.run_id],
+            )?;
+            if changed == 1 {
+                tx.execute(
+                    "update jobs set status = 'done', started = null, heartbeat = null, owner = null, finished = ?, log = substr(log || ?, -200000) where id = ?",
+                    rusqlite::params![at, log_line(&format!("skipped: {reason}")), job.id],
+                )?;
+            }
+            Ok(changed == 1)
+        })?.unwrap_or(false))
+    }
+
     /// The server module said wait: the job this `owner` (lease) runs goes back into the queue for
     /// `wait_ms` with its reason (`waiting`) and the owner's priority the module saw, its lease and
     /// journal cleared, in one transaction, so a crash in between cannot leave a queued job with old
@@ -704,25 +879,43 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
-    /// Takes a queued job for `owner`; false when someone else took it first.
+    /// Low-level lease claim for fixtures. The scheduler uses `claim_eligible_job`.
     pub fn claim_job(&self, id: i64, owner: &str) -> Result<bool> {
         let at = now();
         self.with(|c| {
-            c.execute("update jobs set status = 'running', started = coalesce(started, ?), heartbeat = ?, owner = ? where id = ? and status = 'queued'", rusqlite::params![at, at, owner, id])
+            c.execute("update jobs set status = 'running', started = coalesce(started, ?1), heartbeat = ?1, owner = ?2 where id = ?3 and status = 'queued'", rusqlite::params![at, owner, id])
                 .map(|n| n == 1)
         })
     }
-    /// Rechecks eligibility and claims in one SQLite statement, including cap and setup changes
-    /// made by the UI after the worker read its candidate page.
-    pub(crate) fn claim_eligible_job(&self, id: i64, owner: &str) -> Result<Option<Job>> {
+
+    /// Recheck the phase, setup exclusion and owner caps together with the lease write.
+    pub(crate) fn claim_eligible_job(&self, id: i64, owner: &str, preflight: bool) -> Result<Option<Job>> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let at = now();
-        self.with(|c| c.query_row(
-            &format!("update jobs set status = 'running', started = coalesce(started, ?1), heartbeat = ?1, owner = ?2
-                 where id in (select j.id from jobs j join projects p on p.id = j.project_id
-                              join users u on u.id = p.owner_id where j.id = ?3 and {ELIGIBLE_JOB})
-                 returning *"),
-            rusqlite::params![at, owner, id], job_row,
-        ).optional())
+        let start = (!preflight).then_some(&at);
+        let moved = tx.execute(
+            &format!("update jobs set status = 'running', started = coalesce(started, ?1), heartbeat = ?2, owner = ?3
+             where id in (
+                 select j.id from jobs j join projects p on p.id = j.project_id join users u on u.id = p.owner_id
+                 where j.id = ?4 and {QUEUE_ELIGIBLE} and ({NEEDS_PREFLIGHT}) = ?5
+                   and (?5 or (u.max_jobs is null and u.job_cap is null) or (
+                     select count(*) from jobs o join projects op on op.id = o.project_id
+                     where o.status = 'running' and o.started is not null and op.owner_id = u.id
+                   ) < min(coalesce(u.max_jobs, 9223372036854775807), coalesce(u.job_cap, 9223372036854775807)))
+             )"),
+            rusqlite::params![start, at, owner, id, preflight],
+        )?;
+        let job = if moved == 1 {
+            Some(tx.query_row("select * from jobs where id = ?", [id], job_row)?)
+        } else {
+            None
+        };
+        if !preflight && job.as_ref().is_some_and(|j| j.kind == "run") {
+            tx.execute("insert or replace into job_steps (job_id, key, result) values (?, 'checks', ?)", rusqlite::params![id, r#""go""#])?;
+        }
+        tx.commit()?;
+        Ok(job)
     }
 
     pub(crate) fn file_path(&self) -> Result<Option<std::path::PathBuf>> {
@@ -1376,25 +1569,190 @@ mod tests {
         assert_eq!(db.next_job().unwrap().map(|j| j.id), Some(j2));
     }
 
+    fn claim_database() -> (tempfile::TempDir, Db, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.sqlite");
+        rusqlite::Connection::open(&path).unwrap().execute_batch(UI_SCHEMA).unwrap();
+        let path = path.to_str().unwrap();
+        let a = Db::open(path).unwrap();
+        let b = Db::open(path).unwrap();
+        (dir, a, b)
+    }
+
+    fn enqueue_run(db: &Db, project: i64, head: &str) -> i64 {
+        let run = db.with(|c| {
+            c.execute(
+                "insert into runs (project_id, pr, head, base, base_ref, status, token, created) values (?, 7, ?, 'base', 'main', 'queued', 'token', ?)",
+                rusqlite::params![project, head, now()],
+            )?;
+            Ok(c.last_insert_rowid())
+        }).unwrap();
+        db.enqueue(project, "run", Some(run)).unwrap()
+    }
+
+    fn ready_run(db: &Db, project: i64, head: &str) -> i64 {
+        let id = enqueue_run(db, project, head);
+        let claim = db.claim_eligible_job(id, "reader", true).unwrap().unwrap();
+        db.preflight_ready(&claim, head, db.ci_revision(project, head).unwrap(), chrono::Utc::now(), None).unwrap();
+        id
+    }
+
+    fn compete(a: &Db, b: &Db, first: i64, second: i64) -> (bool, bool) {
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let claim = scope.spawn(|| {
+                start.wait();
+                a.claim_eligible_job(first, "first", false).unwrap().is_some()
+            });
+            start.wait();
+            let second = b.claim_eligible_job(second, "second", false).unwrap().is_some();
+            (claim.join().unwrap(), second)
+        })
+    }
+
     #[test]
-    fn a_deferred_job_waits_for_not_before_and_starts_over() {
+    fn concurrent_ready_claims_respect_both_owner_caps() {
+        for cap in ["max_jobs", "job_cap"] {
+            let (_dir, a, b) = claim_database();
+            let (user, one, two) = owner(&a, 1, "tester");
+            set(&a, &format!("update users set {cap} = 1 where id = ?"), [user]);
+            let first = ready_run(&a, one, "head-one");
+            let second = ready_run(&b, two, "head-two");
+            assert_eq!(a.queue_candidates(0, 10, false, true, None).unwrap().len(), 2);
+            let (won_first, won_second) = compete(&a, &b, first, second);
+            assert_ne!(won_first, won_second, "{cap} offers only one slot");
+        }
+    }
+
+    #[test]
+    fn requeued_sandbox_job_waits_for_an_owner_slot() {
+        let db = Db::memory().unwrap();
+        let (user, one, two) = owner(&db, 1, "tester");
+        set(&db, "update users set max_jobs = 1 where id = ?", [user]);
+        let requeued = ready_run(&db, one, "head-one");
+        assert!(db.claim_eligible_job(requeued, "first", false).unwrap().is_some());
+        set(&db, "update runs set status = 'running' where id = (select run_id from jobs where id = ?)", [requeued]);
+        set(&db, "update jobs set status = 'queued', owner = null, heartbeat = null where id = ?", [requeued]);
+
+        let active = ready_run(&db, two, "head-two");
+        assert!(db.claim_eligible_job(active, "second", false).unwrap().is_some());
+        let routes = r#"{"linux":true}"#;
+        for (job, _, preflight) in db.queue_candidates(0, 10, true, true, Some(routes)).unwrap() {
+            db.claim_eligible_job(job.id, "worker", preflight).unwrap();
+        }
+        let running_sandbox_jobs = db.with(|c| c.query_row(
+            "select count(*) from jobs j join projects p on p.id = j.project_id
+             where p.owner_id = ? and j.status = 'running' and j.started is not null",
+            [user],
+            |r| r.get::<_, i64>(0),
+        )).unwrap();
+        assert_eq!(running_sandbox_jobs, 1, "a requeued sandbox job must use an owner slot");
+        for preflight in [true, false] {
+            assert!(db.claim_eligible_job(requeued, "worker", preflight).unwrap().is_none());
+        }
+
+        db.end_job(active, "done", None).unwrap();
+        let candidates = db.queue_candidates(0, 10, true, true, Some(routes)).unwrap();
+        assert_eq!(candidates.iter().map(|(job, _, preflight)| (job.id, *preflight)).collect::<Vec<_>>(), [(requeued, false)]);
+        let resumed = db.claim_eligible_job(requeued, "worker", false).unwrap().unwrap();
+        assert!(!resumed.is_preflight());
+    }
+
+    #[test]
+    fn concurrent_ready_claims_cannot_use_an_invalidated_head() {
+        let (_dir, a, b) = claim_database();
+        let (_, one, two) = owner(&a, 1, "tester");
+        let first = ready_run(&a, one, "head-one");
+        let second = ready_run(&b, two, "head-two");
+        assert_eq!(a.queue_candidates(0, 10, false, true, None).unwrap().len(), 2);
+        set(&b, "insert into ci_check_changes values (11, 'head-one', 1)", []);
+        assert_eq!(compete(&a, &b, first, second), (false, true));
+        let claim = a.claim_eligible_job(first, "reader", true).unwrap().unwrap();
+        // A green HTTP response from before the invalidation cannot publish readiness.
+        a.preflight_ready(&claim, "head-one", 0, chrono::Utc::now(), None).unwrap();
+        assert_eq!(a.step_get(first, "checks").unwrap(), None);
+        assert!(b.claim_eligible_job(first, "sandbox", false).unwrap().is_none());
+        let claim = a.claim_eligible_job(first, "reader", true).unwrap().unwrap();
+        a.preflight_ready(&claim, "head-one", 1, chrono::Utc::now(), None).unwrap();
+        set(&b, "update runs set head = 'new-head' where id = ?", [claim.run_id.unwrap()]);
+        assert!(b.claim_eligible_job(first, "sandbox", false).unwrap().is_none());
+        assert!(b.claim_eligible_job(first, "reader", true).unwrap().is_some());
+    }
+
+    #[test]
+    fn preflight_hands_off_a_ready_job_only_from_its_own_lease() {
+        let db = Db::memory().unwrap();
+        let (_, project, _) = owner(&db, 1, "tester");
+        let job = enqueue_run(&db, project, "head");
+        let first = db.claim_eligible_job(job, "first", true).unwrap().unwrap();
+        assert!(first.is_preflight());
+        let wrong = Job { restarts: first.restarts + 1, ..first.clone() };
+        db.preflight_ready(&wrong, "head", 0, chrono::Utc::now(), None).unwrap();
+        assert!(db.step_get(job, "ci.ready").unwrap().is_none());
+        db.preflight_ready(&first, "head", 0, chrono::Utc::now(), None).unwrap();
+        assert!(db.step_get(job, "ci.ready").unwrap().is_some());
+        let routes = Some(r#"{"linux":true,"macos":null,"named":{}}"#);
+        assert!(db.queue_candidates(0, 10, true, false, routes).unwrap().is_empty());
+        assert_eq!(db.queue_candidates(0, 10, false, true, routes).unwrap()[0].0.id, job);
+        set(&db, "update job_steps set result = json_set(result, '$[2]', '2000-01-01T00:00:00.000Z') where job_id = ? and key = 'ci.ready'", [job]);
+        assert!(db.claim_eligible_job(job, "sandbox", false).unwrap().is_none(), "expiry is checked again at the claim");
+        let refresh = db.claim_eligible_job(job, "reader", true).unwrap().unwrap();
+        db.preflight_ready(&refresh, "head", 0, chrono::Utc::now(), None).unwrap();
+        let saturated = Some(r#"{"linux":true,"macos":null,"named":{"tester":false}}"#);
+        assert!(db.queue_candidates(0, 10, false, true, saturated).unwrap().is_empty());
+        assert!(!db.claim_eligible_job(job, "second", false).unwrap().unwrap().is_preflight());
+    }
+
+    #[test]
+    fn cancelling_after_admission_keeps_started_and_publishes_ended() {
+        let db = Db::memory().unwrap();
+        let (_, project, _) = owner(&db, 1, "tester");
+        let id = enqueue_run(&db, project, "head");
+        assert!(db.claim_job(id, "worker").unwrap());
+        let job = db.job(id).unwrap().unwrap();
+        assert!(job.started.is_some());
+        db.cancel_admitted(&Job { restarts: job.restarts + 1, ..job.clone() }).unwrap();
+        assert_eq!(db.job(id).unwrap().unwrap().status, "running");
+        assert!(db.outbox_batch(10).unwrap().is_empty());
+        db.cancel_admitted(&job).unwrap();
+        db.cancel_admitted(&job).unwrap();
+        let finished = db.job(id).unwrap().unwrap();
+        assert_eq!(finished.status, "cancelled");
+        assert_eq!(finished.started, job.started);
+        assert!(finished.finished.is_some());
+        let outbox = db.outbox_batch(10).unwrap();
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].kind, "ended");
+    }
+
+    #[test]
+    fn ci_decisions_are_applied_only_by_the_current_claim() {
         let db = Db::memory().unwrap();
         let (_, a, _) = owner(&db, 1, "t");
-        let j = db.enqueue(a, "run", None).unwrap();
-        assert!(db.claim_job(j, "me").unwrap());
+        set(&db, "insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) values (1, ?, 7, 'h', 'b', 'main', 'queued', 't', '2026')", [a]);
+        let j = db.enqueue(a, "run", Some(1)).unwrap();
+        assert!(db.claim_job(j, "one").unwrap());
+        let old = db.job(j).unwrap().unwrap();
         db.step_put(j, "pull", "null").unwrap();
-        // What the UI's deferJob does while the PR's other checks run.
-        set(&db, "update jobs set status = 'queued', started = null, heartbeat = null, not_before = '2999-01-01T00:00:00.000Z' where id = ?", [j]);
-        db.forget_deferred(j).unwrap();
-        assert_eq!(db.step_count(j).unwrap(), 0, "the next pass asks everything again");
+        assert!(db.defer_ci(&old, 60_000, "waiting for CI").unwrap());
+        assert_eq!(db.step_count(j).unwrap(), 0, "the next claim asks again");
         assert_eq!(db.job(j).unwrap().unwrap().owner, None);
         assert!(db.next_job().unwrap().is_none(), "not before its time");
+
         set(&db, "update jobs set not_before = '2000-01-01T00:00:00.000Z' where id = ?", [j]);
-        assert_eq!(db.next_job().unwrap().map(|x| x.id), Some(j));
-        assert!(db.claim_job(j, "me").unwrap());
-        db.end_unstarted(j).unwrap();
+        assert!(db.claim_job(j, "two").unwrap());
+        let new = db.job(j).unwrap().unwrap();
+        db.step_put(j, "pull", "null").unwrap();
+        assert!(!db.defer_ci(&old, 60_000, "stale wait").unwrap());
+        assert!(!db.skip_ci(&old, "stale failure").unwrap());
+        assert!(!db.ci_go(&old, None).unwrap());
+        assert_eq!(db.step_count(j).unwrap(), 1, "a late response leaves the new journal alone");
+        assert_eq!(db.run(1).unwrap().unwrap().status, "queued");
+        assert!(db.skip_ci(&new, "real failure").unwrap());
         let ended = db.job(j).unwrap().unwrap();
-        assert_eq!((ended.status.as_str(), ended.started, ended.owner), ("done", None, None));
+        assert_eq!(ended.status, "done");
+        assert!(ended.started.is_none(), "no sandbox time for a CI skip");
+        assert_eq!(db.run(1).unwrap().unwrap().outcome.as_deref(), Some("SKIP"));
     }
 
     #[test]

@@ -18,6 +18,20 @@ pub enum Admission {
     Refused(String),
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CiDecision {
+    Go { note: Option<String> },
+    Wait { ms: i64, line: String },
+    Skip { reason: String },
+    /// The previous UI already deferred the job and left journal cleanup to the worker.
+    #[serde(skip)]
+    LegacyWait,
+    /// The previous UI already saved SKIP and left job completion to the worker.
+    #[serde(skip)]
+    LegacySkip,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pull {
     /// "open" or "closed".
@@ -74,6 +88,7 @@ pub fn internal_token(session_secret: &str) -> String {
 enum Failure {
     Retry(anyhow::Error),
     Fatal(anyhow::Error),
+    NotFound(anyhow::Error),
 }
 
 /// The internal API confirmed that the job or run for this request was deleted.
@@ -120,9 +135,10 @@ impl Ui {
         let err = anyhow!("{path}: the UI answered {}: {}", status.as_u16(), clip(&text));
         if status == reqwest::StatusCode::NOT_FOUND {
             let reply = serde_json::from_str::<Value>(&text).unwrap_or_default();
-            if matches!(reply.get("error").and_then(Value::as_str), Some("job not found" | "run not found")) {
+            if matches!(reply.get("error").and_then(Value::as_str), Some("job not found" | "run not found" | "job for this run not found")) {
                 return Err(Failure::Fatal(MissingTarget(err).into()));
             }
+            return Err(Failure::NotFound(err));
         }
         if status.is_server_error() || status.as_u16() == 429 {
             Err(Failure::Retry(err))
@@ -134,6 +150,11 @@ impl Ui {
     /// Calls the UI, retrying connection errors, 5xx and 429 with backoff (1 s doubling to 30 s) while
     /// `patience` lasts, or at most `tries` times when given.
     async fn call(&self, post: bool, path: &str, body: Value, tries: Option<u32>) -> Result<Value> {
+        self.call_with_fallback(post, path, body, tries, None).await
+    }
+
+    async fn call_with_fallback(&self, post: bool, path: &str, body: Value, tries: Option<u32>, mut fallback: Option<&str>) -> Result<Value> {
+        let mut path = path;
         let start = Instant::now();
         let mut wait = FIRST_BACKOFF;
         let mut n = 0u32;
@@ -142,6 +163,14 @@ impl Ui {
             match self.attempt(post, path, &body).await {
                 Ok(v) => return Ok(v),
                 Err(Failure::Fatal(e)) => return Err(e),
+                Err(Failure::NotFound(e)) => match fallback.take() {
+                    Some(legacy) => {
+                        path = legacy;
+                        n = 0;
+                        wait = FIRST_BACKOFF;
+                    }
+                    None => return Err(e),
+                },
                 Err(Failure::Retry(e)) => {
                     let out_of_tries = tries.is_some_and(|t| n >= t);
                     if out_of_tries || start.elapsed() + wait > self.patience {
@@ -202,13 +231,16 @@ impl Ui {
         let body = json!({ "title": title, "summary": summary });
         let _ = self.call(true, &format!("/internal/runs/{run_id}/check"), body, Some(3)).await;
     }
-    /// The PR's other checks first: "go", "later" (the UI put the job back into the queue until they may
-    /// have finished) or "skipped" (they failed; the UI ended the run as SKIP).
-    pub async fn await_checks(&self, run_id: i64, job_id: i64) -> Result<String> {
-        let v = self.post(&format!("/internal/runs/{run_id}/await-checks"), json!({ "jobId": job_id })).await?;
-        match v.get("step").and_then(Value::as_str) {
-            Some(s @ ("go" | "later" | "skipped")) => Ok(s.to_string()),
-            _ => bail!("/internal/runs/{run_id}/await-checks answered {v}"),
+    /// Read the PR's other checks. Only the job owner can apply the decision.
+    pub async fn await_checks(&self, run_id: i64, job_id: i64) -> Result<CiDecision> {
+        let path = format!("/internal/runs/{run_id}/ci-decision");
+        let legacy = format!("/internal/runs/{run_id}/await-checks");
+        let value = self.call_with_fallback(true, &path, json!({ "jobId": job_id }), None, Some(&legacy)).await?;
+        match value.get("step").and_then(Value::as_str) {
+            Some("go") => Ok(CiDecision::Go { note: None }),
+            Some("later") => Ok(CiDecision::LegacyWait),
+            Some("skipped") => Ok(CiDecision::LegacySkip),
+            _ => Ok(serde_json::from_value(value)?),
         }
     }
     pub async fn git_token(&self, project_id: i64) -> Result<String> {

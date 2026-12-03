@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -330,7 +330,7 @@ impl Sandboxes for FakeSandboxes {
 }
 
 /// The UI's internal API with canned answers; records each path it was asked.
-async fn ui_stub(refuse: Option<&'static str>, bundle: String) -> (String, Arc<Mutex<Vec<String>>>) {
+async fn ui_stub(refuse: Option<&'static str>, bundle: String, slow_ci: bool) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(vec![]));
@@ -376,6 +376,9 @@ async fn ui_stub(refuse: Option<&'static str>, bundle: String) -> (String, Arc<M
                     serde_json::json!({ "refused": refuse }).to_string()
                 } else if path.ends_with("/pull") {
                     r#"{"pull":{"state":"open","merged":false,"head":"h"}}"#.to_string()
+                } else if slow_ci && path == "/internal/runs/1/ci-decision" {
+                    tokio::time::sleep(Duration::from_millis(2200)).await;
+                    r#"{"kind":"wait","ms":30000,"line":"waiting for upstream CI"}"#.to_string()
                 } else if path.ends_with("/await-checks") {
                     r#"{"step":"go"}"#.to_string()
                 } else if path.ends_with("/git-token") {
@@ -387,7 +390,8 @@ async fn ui_stub(refuse: Option<&'static str>, bundle: String) -> (String, Arc<M
                 } else {
                     "{}".to_string()
                 };
-                let res = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let status = if path.ends_with("/ci-decision") && !(slow_ci && path == "/internal/runs/1/ci-decision") { "404 Not Found" } else { "200 OK" };
+                let res = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = sock.write_all(res.as_bytes()).await;
                 let _ = sock.shutdown().await;
             });
@@ -404,11 +408,15 @@ struct World {
 }
 
 async fn world(kind: &str, refuse: Option<&'static str>) -> World {
+    world_with_ci(kind, refuse, false).await
+}
+
+async fn world_with_ci(kind: &str, refuse: Option<&'static str>, slow_ci: bool) -> World {
+    let db = Db::memory().unwrap();
     let data = tempfile::tempdir().unwrap();
     let bundle = data.path().join("source.bundle");
     std::fs::write(&bundle, b"bundle").unwrap();
-    let (url, seen) = ui_stub(refuse, bundle.to_string_lossy().into_owned()).await;
-    let db = Db::memory().unwrap();
+    let (url, seen) = ui_stub(refuse, bundle.to_string_lossy().into_owned(), slow_ci).await;
     // Fresh, with an access token valid for days: a fork run needs no refresh first.
     let access = {
         use base64::Engine;
@@ -495,6 +503,62 @@ async fn takeover_recovers_the_sandbox_when_the_create_reply_is_lost() {
     jobs::process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
     assert_eq!(w.sb.state(|s| s.creates), 1, "takeover attaches to the existing sandbox");
     assert_eq!(w.ctx.db.slots(1).unwrap()[0].sandbox_id, SB);
+}
+
+#[tokio::test]
+async fn ready_work_starts_before_a_slow_ci_preflight_returns() {
+    let w = world_with_ci("run", None, true).await;
+    w.ctx.db.with(|c| {
+        c.execute("update jobs set status = 'queued', started = null where id = 1", [])?;
+        c.execute("insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) select 2, project_id, 5, head, base, base_ref, status, 'ready-token', created from runs where id = 1", [])?;
+        Ok(())
+    }).unwrap();
+    let ready = w.ctx.db.enqueue(1, "run", Some(2)).unwrap();
+    let decision = serde_json::json!(["a".repeat(40), 0, "2999-01-01T00:00:00.000Z"]);
+    w.ctx.db.step_put(ready, "ci.ready", &decision.to_string()).unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let start = Instant::now();
+    let worker = tokio::spawn(gespann_orchestrator::worker::run(w.ctx.clone(), "test-worker".into(), stop.clone()));
+    until("the ready job starts its sandbox", 8, || w.sb.state(|s| s.creates) != 0).await;
+    let seconds = start.elapsed().as_secs_f64();
+    let waiting_job = w.ctx.db.job(1).unwrap().unwrap();
+    stop.cancel();
+    worker.await.unwrap().unwrap();
+    println!("ready job began its sandbox after {seconds:.3} s");
+    assert_eq!(waiting_job.status, "running", "the pending CI should still be in its fake preflight");
+    assert!(waiting_job.started.is_none(), "it has no sandbox time");
+}
+
+#[tokio::test]
+async fn ci_that_turns_pending_is_rechecked_while_the_only_sandbox_lane_is_busy() {
+    let w = world_with_ci("run", None, true).await;
+    w.ctx.db.with(|c| {
+        c.execute("update jobs set status = 'queued', started = null where id = 1", [])?;
+        c.execute("insert into runs (id, project_id, pr, head, base, base_ref, status, token, created)
+                   select 2, project_id, 5, base, base, base_ref, status, '0123456789abcdef01234568', created from runs where id = 1", [])?;
+        c.execute("insert into jobs (id, project_id, kind, status, run_id, created, started)
+                   select 2, project_id, 'run', 'running', 2, created, created from jobs where id = 1", [])?;
+        Ok(())
+    }).unwrap();
+    let decision = serde_json::json!(["a".repeat(40), 0, "2999-01-01T00:00:00.000Z"]);
+    w.ctx.db.step_put(1, "ci.ready", &decision.to_string()).unwrap();
+    w.ctx.db.step_put(2, "checks", r#""go""#).unwrap();
+    // The pending webhook arrived after the first run passed CI, but before admission.
+    w.ctx.db.with(|c| c.execute(
+        "insert into ci_check_changes values (11, ?, 1)",
+        ["a".repeat(40)],
+    )).unwrap();
+
+    let stop = tokio_util::sync::CancellationToken::new();
+    let worker = tokio::spawn(gespann_orchestrator::worker::run(w.ctx.clone(), "test-worker".into(), stop.clone()));
+    until("the invalidated run waits for CI again", 8, || w.ctx.db.job(1).unwrap().unwrap().not_before.is_some()).await;
+    let waiting = w.ctx.db.job(1).unwrap().unwrap();
+    assert_eq!(waiting.status, "queued");
+    assert_eq!(waiting.started, None);
+    assert_eq!(w.ctx.db.job(2).unwrap().unwrap().status, "running", "the other run still holds the only lane");
+    assert!(!w.seen.lock().unwrap().iter().any(|p| p == "/internal/jobs/1/admit"));
+    stop.cancel();
+    worker.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
