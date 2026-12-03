@@ -6,6 +6,7 @@
 //! Reads (result files, progress.json) run again, they change nothing.
 
 mod boxes;
+mod proof;
 mod release;
 mod repair;
 mod run;

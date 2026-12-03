@@ -252,10 +252,10 @@ const CLIPS = new Set<string>([CLIP, ...Object.values(FLAG_CLIP)]);
 export const GIF = "change.gif";
 
 /** The kept cut-outs of `file`, one per screen size of the mirror, smallest size first (src/verify/sizes.ts). */
-export function sizeCuts(file: string, files: string[]): { size: Viewport; file: string }[] {
+export function sizeCuts(file: string, files: string[], mapped?: Judged["cuts"]): { size: Viewport; file: string }[] {
   return VIEWPORTS.flatMap((size) => {
-    const cut = sizeFile(file, size.id);
-    return files.includes(cut) ? [{ size, file: cut }] : [];
+    const cut = mapped ? mapped.find((c) => c.from === file && c.id === size.id)?.file : sizeFile(file, size.id);
+    return cut && files.includes(cut) ? [{ size, file: cut }] : [];
   });
 }
 
@@ -364,6 +364,7 @@ export function headline(c: TitleInput): { status: Status; text: string } {
       return { status, text: "Failed" };
     }
     case "BLOCKED":
+      if (c.judged?.problems.length) return { status, text: `Proof incomplete: ${c.judged.problems[0]}` };
       return { status, text: blocked.length ? `${WORDS.blocked}: ${blocked.length} of ${count(checks.length, "check")}` : "Blocked: not everything could be tested" };
     case "PASS":
       if (onBase.length) return { status, text: `Passed: ${count(passed.length, "check")}, ${onBase.length} already broken on ${c.baseRef}` };
@@ -466,7 +467,7 @@ export function renderComment(c: CommentInput): string {
   // GitHub plays no video from another site, so the leading video is a button under the title.
   // change.mp4 is the part of the recording that shows what the PR changes; it leads when there is one.
   // With a feature flag, each state has a video of its own; the flag on shows the change.
-  const videos = c.files.filter((f) => /\.(mp4|webm)$/i.test(f) && !sizeOfFile(f));
+  const videos = c.files.filter((f) => /\.(mp4|webm)$/i.test(f) && !(c.judged?.cuts ? c.judged.cuts.some((cut) => cut.file === f) : sizeOfFile(f)));
   const clip = videos.find((f) => f === CLIP);
   const whole = videos.find((f) => !CLIPS.has(f));
   const [off, on] = [FLAG_CLIP.off, FLAG_CLIP.on].map((f) => (videos.includes(f) ? f : undefined));
@@ -483,6 +484,9 @@ export function renderComment(c: CommentInput): string {
     top.push("", `${cap(cell(c.error ?? "gespann did not test this head", 300))}.`.replace(/\.\.$/, "."));
   } else if (!v) {
     top.push("", `**This is not a verdict on the PR:** gespann could not finish its test. ${stopCause(c.error ?? "").what}`);
+  } else if (c.outcome === "BLOCKED" && c.judged?.problems.length) {
+    top.push("", `**Proof incomplete:** ${c.judged.problems.map((p) => cell(p, 200)).join(" ")}`);
+    if (v.summary.trim()) top.push("", sentences(v.summary, 260));
   } else if (c.judged?.problems.length) {
     // The tester's own words may say it passed: they come after why the report does not count.
     top.push("", `**Why it counts as failed:** gespann rejected the tester's report: ${c.judged.problems.map((p) => cell(p, 200).replace(/[.!?]+$/, "")).join("; ")}. Use Rerun on the run page for a new report.`);
@@ -524,7 +528,7 @@ export function renderComment(c: CommentInput): string {
   const more = [off && on && lead !== clip ? `flag [off](${c.fileUrl(off)})` : off && on ? `flag [off](${c.fileUrl(off)}) and [on](${c.fileUrl(on)})` : "", lead && whole ? `[whole test](${c.fileUrl(whole)})` : ""].filter(Boolean);
   if (more.length) media.push("", `**More videos:** ${more.join(" · ")}`);
   // With the mirror, the leading video comes cut to each screen size too.
-  const videoCuts = sizeCuts(clip ?? whole ?? "", c.files);
+  const videoCuts = sizeCuts(clip ?? whole ?? "", c.files, c.judged?.cuts);
   if (videoCuts.length && (clip || !(off && on))) media.push("", `**Each screen size on its own:** ${videoCuts.map((x) => `[${x.size.name}](${c.fileUrl(x.file)})`).join(" · ")}`);
   if (c.sizeVideoNotices?.length) media.push("", "**Screen-size videos**", ...c.sizeVideoNotices.map((note) => `- ${note}`));
   parts.push({ lines: media });
@@ -537,12 +541,12 @@ export function renderComment(c: CommentInput): string {
   };
   const onRunPage = (n: number) => ["", `${count(n, "screenshot")}: on the [run page](${c.runUrl}).`];
   // A screenshot of the mirror shows every size at once: its sizes go next to each other, each as wide as its shape needs.
-  const bySize = proofs.filter((f) => sizeCuts(f, c.files).length > 1);
+  const bySize = proofs.filter((f) => sizeCuts(f, c.files, c.judged?.cuts).length > 1);
   if (bySize.length) {
-    const n = sizeCuts(bySize[0] as string, c.files).length;
+    const n = sizeCuts(bySize[0] as string, c.files, c.judged?.cuts).length;
     const lines = ["", `<details><summary>${bySize.length} ${bySize.length === 1 ? "screenshot" : "screenshots"} at ${n} screen sizes, each size on its own</summary>`, "", "<table>"];
     for (const f of bySize) {
-      const cuts = sizeCuts(f, c.files);
+      const cuts = sizeCuts(f, c.files, c.judged?.cuts);
       const total = cuts.reduce((t, x) => t + x.size.width / x.size.height, 0);
       lines.push(`<tr><td colspan="${cuts.length}"><b>${caption(f, 120)}</b> · <a href="${esc(c.fileUrl(f))}">all sizes</a></td></tr>`);
       lines.push(
@@ -561,6 +565,10 @@ export function renderComment(c: CommentInput): string {
     }
     lines.push("</table>", "", "</details>");
     parts.push({ lines, short: onRunPage(shown.length) });
+  }
+  const attachments = c.judged?.attachments?.filter((a) => c.files.includes(a.file)) ?? [];
+  if (attachments.length) {
+    parts.push({ lines: ["", "**Attachments**", ...attachments.map((a) => `- <a href="${esc(c.fileUrl(a.file))}">${esc(a.path)}</a>`)] });
   }
   const tail: string[] = [];
   if (!v && !c.conflict?.length && c.outcome !== "SKIP" && c.error?.trim()) tail.push(...errorDetails(c.error));

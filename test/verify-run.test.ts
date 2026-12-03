@@ -63,7 +63,7 @@ test("prepare brings the copy up, passes values through GESPANN_ENV, finish tear
   assert.deepEqual(p, { ok: true, url: process.env.TEST_COPY_URL });
   assert.equal(readEnvFile(join(c.work, "env")).PR, "7");
   assert.equal(readFileSync(join(c.work, "flags.md"), "utf8").trim(), "flag-a: on");
-  writeFileSync(join(c.out, "home.png"), Buffer.from("89504e470d0a1a0a0000000d", "hex"));
+  writeFileSync(join(c.out, "home.png"), PNG);
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass", proof: ["home.png"] }], proof: ["home.png"] }));
   const f = await finish(c, r, 10_000);
   assert.equal(f.outcome, "PASS");
@@ -88,12 +88,72 @@ test("prepare brings the copy up, passes values through GESPANN_ENV, finish tear
   }
 });
 
+test("finish checks cited files when the proof manifest cannot be written", async (t) => {
+  const c = ctx();
+  t.after(() => rmSync(c.root, { recursive: true, force: true }));
+  const r = parseRecipe(RECIPE);
+  mkdirSync(join(c.out, ".gespann-proof.json"), { recursive: true });
+  writeFileSync(join(c.out, ".gespann-proof.json", "occupied"), "");
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass" }], proof: ["home.png"] }));
+  for (const image of [null, Buffer.from("invalid"), PNG]) {
+    if (image) writeFileSync(join(c.out, "home.png"), image);
+    const result = await finish(c, r, 0, true);
+    assert.equal(result.outcome, image === PNG ? "PASS" : "FAIL");
+    assert.deepEqual(result.judged.problems, image === PNG ? [] : ["proof files missing: home.png"]);
+    assert.equal(result.judged.proofManifest, undefined);
+  }
+  mkdirSync(join(c.out, "shots"));
+  writeFileSync(join(c.out, "shots", "home.png"), PNG);
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass" }], proof: ["shots/home.png"] }));
+  const result = await finish(c, r, 0, true);
+  assert.equal(result.outcome, "FAIL");
+  assert.deepEqual(result.judged.problems, ["proof files missing: shots/home.png"]);
+  assert.equal(result.judged.proofManifest, undefined);
+});
+
+test("without the worker's manifest announcement, finish judges proof for the previous top-level collector", async (t) => {
+  const c = ctx();
+  t.after(() => rmSync(c.root, { recursive: true, force: true }));
+  const r = parseRecipe(RECIPE);
+  mkdirSync(join(c.out, "shots"), { recursive: true });
+  writeFileSync(join(c.out, "shots", "cart.png"), PNG);
+  writeFileSync(join(c.out, "screen shot.png"), PNG);
+  writeFileSync(join(c.out, "home.png"), PNG);
+  const pass = (proof: string[]) => JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass", proof }], proof });
+  for (const [proof, problem] of [
+    [["shots/cart.png"], "proof files missing: shots/cart.png"],
+    [["screen shot.png"], "proof files missing: screen shot.png"],
+    [["gone.png"], "proof files missing: gone.png"],
+    [["home.png"], null],
+  ] as const) {
+    writeFileSync(join(c.out, "verdict.json"), pass([...proof]));
+    const result = await finish(c, r, 0);
+    assert.equal(result.outcome, problem ? "FAIL" : "PASS", proof[0]);
+    assert.deepEqual(result.judged.problems, problem ? [problem] : []);
+    // Only a record for a newer server: it checks what an older worker copied against it.
+    assert.equal(result.judged.proofManifest?.collected, undefined);
+    assert.ok(result.judged.proofManifest?.entries.some((e) => e.path === proof[0] && e.role === "proof"));
+  }
+  const before = process.env.GESPANN_PROOF_MANIFEST;
+  process.env.GESPANN_PROOF_MANIFEST = "1";
+  t.after(() => { if (before === undefined) delete process.env.GESPANN_PROOF_MANIFEST; else process.env.GESPANN_PROOF_MANIFEST = before; });
+  writeFileSync(join(c.out, "verdict.json"), pass(["shots/cart.png"]));
+  const announced = await finish(c, r, 0);
+  assert.equal(announced.outcome, "PASS", "a manifest-collecting worker copies nested proof");
+  assert.ok(announced.judged.proofManifest?.entries.some((e) => e.path === "shots/cart.png" && e.role === "proof" && !e.reason));
+  assert.equal(announced.judged.proofManifest?.collected, undefined, "only a worker marks a manifest as collected");
+  writeFileSync(join(c.out, "verdict.json"), pass(["gone.png"]));
+  const missing = await finish(c, r, 0);
+  assert.equal(missing.outcome, "BLOCKED");
+  assert.deepEqual(missing.judged.problems, ['Missing proof "gone.png": file is missing.']);
+});
+
 test("finish holds the verdict to the feature flags found in the diff", async () => {
   const c = ctx();
   const r = parseRecipe(RECIPE);
   assert.ok((await prepare(c, r)).ok);
   writeFileSync(join(c.work, "flag-changes.json"), JSON.stringify([{ key: "new-cart", kind: "added", files: ["app.ts"] }]));
-  writeFileSync(join(c.out, "home.png"), Buffer.from("89504e470d0a1a0a0000000d", "hex"));
+  writeFileSync(join(c.out, "home.png"), PNG);
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass", proof: ["home.png"] }], proof: ["home.png"] }));
   const f = await finish(c, r, 10_000);
   assert.equal(f.outcome, "FAIL");
@@ -119,20 +179,6 @@ test("a failing setup step tears down and reports, without env.down for a copy n
   assert.equal(p.ok, false);
   assert.match(p.error ?? "", /setup step "port" failed/);
   assert.equal(readFileSync(join(c.work, "order"), "utf8"), "cleanup\n");
-});
-
-test("a fake screenshot does not count as proof", async () => {
-  const { proofOk } = await import("../src/verify/run.ts");
-  const c = ctx();
-  writeFileSync(join(c.root, "empty.png"), "");
-  writeFileSync(join(c.root, "real.png"), Buffer.from("89504e470d0a1a0a", "hex"));
-  assert.equal(proofOk(join(c.root, "empty.png")), false);
-  assert.equal(proofOk(join(c.root, "real.png")), true);
-  writeFileSync(join(c.root, "short.png"), Buffer.from("89504e47", "hex"));
-  writeFileSync(join(c.root, "g.gif"), "GIF");
-  assert.equal(proofOk(join(c.root, "short.png")), false, "truncated PNG signature");
-  assert.equal(proofOk(join(c.root, "g.gif")), false);
-  assert.equal(proofOk(c.root), false, "a directory is no proof");
 });
 
 test("finish after a failed prepare does not tear down twice", async () => {
@@ -528,7 +574,7 @@ test("prepare --data sets up the repair's data on the running copy, and finish n
   writeFileSync(join(dir, "data.json"), JSON.stringify([{ what: "an order placed under last year's tax rule", source: "src/orders/store.ts:40" }]));
   assert.ok((await prepare(c, r, [], undefined, false, join(dir, "data.sh"))).ok);
   assert.equal(readFileSync(join(c.work, "seeded.txt"), "utf8"), "seeded 0123456789ab on 4321\n");
-  writeFileSync(join(c.out, "home.png"), Buffer.from("89504e470d0a1a0a0000000d", "hex"));
+  writeFileSync(join(c.out, "home.png"), PNG);
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass", proof: ["home.png"] }], proof: ["home.png"] }));
   const f = await finish(c, r, 10_000);
   assert.deepEqual(f.judged.data, [{ what: "an order placed under last year's tax rule", source: "src/orders/store.ts:40" }]);
@@ -567,7 +613,7 @@ test("a data script that fails, or lists no state, keeps the copy from coming up
   assert.match(t.error ?? "", /must list every data state/, "what and source must be text, not anything that turns into one");
 });
 
-const PNG = Buffer.from("89504e470d0a1a0a0000000d", "hex");
+const PNG = readFileSync(new URL("fixtures/screenshot.png", import.meta.url));
 
 test("a second test of only the blocked checks keeps the first test's failure and its proof", async () => {
   const c = ctx();

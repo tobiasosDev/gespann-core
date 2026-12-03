@@ -140,9 +140,14 @@ Restarting or redeploying either service never loses a job. Every long step runs
 
 Three parts change version separately: the UI server, the orchestrator, and the runner (the `gespann` CLI inside each sandbox). The orchestrator installs the runner into every new sandbox from `GESPANN_REF`, default `main`. Without a pin, a change merged into `main` reaches your sandboxes at once, while your server and orchestrator keep the version you deployed until your next deploy, possibly for days.
 
-Pin `GESPANN_REF` to the release you deploy (a tag or a commit), and move it with each deploy, after the server and the orchestrator.
+Pin `GESPANN_REF` to the release you deploy (a tag or a commit), and move it with each deploy, after the server and the orchestrator. Lite bundles its runner and needs no pin.
 
-Server and orchestrator can be upgraded in either order for CI decisions: a newer orchestrator falls back to the older server's `/await-checks`. An older orchestrator gets that same answer from a newer server, which applies the wait or the skip itself, so a red CI or a BLOCKED result still ends the run.
+Server and orchestrator can be upgraded in either order:
+
+- **CI decisions.** A newer orchestrator falls back to the older server's `/await-checks`. An older orchestrator gets that same answer from a newer server, which applies the wait or the skip itself, so a red CI or a BLOCKED result still ends the run.
+- **Proof.** The runner checks proof for the orchestrator that started it. A newer orchestrator tells it that it collects proof by the runner's manifest. Without that, the runner uses the previous rules: a cited file must be a top-level file the older orchestrator copies, otherwise the run fails. A newer server checks a PASS from an older orchestrator against the cited files it actually received and saves BLOCKED when one is missing or differs. A newer orchestrator with an older server checks collected proof itself.
+
+With server and orchestrator both older than the runner, nothing newer runs after the runner: a cited file lost after the runner finished can still pass, as before. Pinning `GESPANN_REF` avoids that state.
 
 Keep the shared `DATA_DIR` and session secret across upgrades. Schema changes are applied automatically.
 

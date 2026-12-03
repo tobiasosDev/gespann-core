@@ -1,3 +1,4 @@
+import type { PublishedCuts } from "../sizes.ts";
 import { ExternalLink, Maximize2 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useState } from "react";
 import { aspect, cutsOf, type Size } from "../sizes.ts";
@@ -29,10 +30,10 @@ export interface ProofShot {
  * The screenshots of one check, goal or target. A screenshot of the mirror shows its sizes next to each other at the
  * same height, so every size is large enough to judge; on a narrow screen they wrap. Any image opens the full-screen viewer.
  */
-export function ProofShots({ shots, files, src, label }: { shots: ProofShot[]; files: string[]; src: (f: string) => string; label?: (s: ProofShot) => ReactNode }) {
+export function ProofShots({ shots, files, src, label, mapped }: { mapped?: PublishedCuts; shots: ProofShot[]; files: string[]; src: (f: string) => string; label?: (s: ProofShot) => ReactNode }) {
   const [open, setOpen] = useState<number | null>(null);
   const rows = shots.map((s) => {
-    const cuts = cutsOf(files, s.file);
+    const cuts = cutsOf(files, s.file, mapped);
     return { shot: s, cuts };
   });
   const flat: Shot[] = rows.flatMap(({ shot, cuts }) =>
@@ -114,8 +115,8 @@ function Zoom({ label, onClick, children }: { label: string; onClick: () => void
 }
 
 /** The largest cut of a screenshot of the mirror, or the screenshot itself: what a thumbnail shows. */
-export function thumbOf(files: string[], file: string): string {
-  return cutsOf(files, file).at(-1)?.file ?? file;
+export function thumbOf(files: string[], file: string, mapped?: PublishedCuts): string {
+  return cutsOf(files, file, mapped).at(-1)?.file ?? file;
 }
 
 /** A row of thumbnails under the proof, one per item with a screenshot; the selected one is outlined. */

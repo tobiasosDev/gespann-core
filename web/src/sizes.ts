@@ -18,8 +18,11 @@ export function sizeOfFile(file: string): { from: string; size: Size } | null {
 }
 
 /** The cut-outs of `file` among the run's files, smallest size first. */
-export function cutsOf(files: string[], file: string | null | undefined): { size: Size; file: string }[] {
+export type PublishedCuts = { from: string; id: string; file: string }[];
+
+export function cutsOf(files: string[], file: string | null | undefined, mapped?: PublishedCuts): { size: Size; file: string }[] {
   if (!file) return [];
+  if (mapped) return SIZES.flatMap((size) => mapped.filter((c) => c.from === file && c.id === size.id && files.includes(c.file)).map((c) => ({ size, file: c.file })));
   const own = files.flatMap((f) => {
     const s = sizeOfFile(f);
     return s && s.from === file ? [{ size: s.size, file: f }] : [];

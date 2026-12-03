@@ -1,4 +1,6 @@
 import { writeProgress } from "./verify/timings.ts";
+import { writeProofManifest } from "./verify/proof-files.ts";
+import type { Judged } from "./verify/verdict.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -316,6 +318,12 @@ export async function main(argv: string[]): Promise<void> {
     return (await import("./verify/mirror-video.ts")).trackMirrorVideo(timeline, clock, prefix, Number(from), Number(length), Number(width), Number(height), tiles, Number(args.flags["recording-duration"]));
   }
   if (cmd === "proxy") return cmdProxy(args, false);
+  if (cmd === "verify" && args._[1] === "proof-manifest") {
+    const dir = need(str(args, "dir"), "--dir");
+    const judged = JSON.parse(readFileSync(join(dir, "work", "collection.json"), "utf8")) as Judged;
+    await writeProofManifest(join(dir, "out"), judged.verdict, judged.proofManifest, str(args, "first-out"));
+    return;
+  }
   if (cmd === "verify" && args._[1] === "proxy") return cmdProxy(args, true);
   if (cmd === "verify" && (args._[1] === "recipe" || args._[1] === "prompt")) return cmdVerifyTool(args);
   if (cmd === "agent") {

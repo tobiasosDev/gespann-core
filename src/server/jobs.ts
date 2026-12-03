@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { alertJobEnded } from "./alerts.ts";
 import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
+import { settleProof } from "./judge-proof.ts";
 import { type Db, type Job, MAX_PUBLICATION_ATTEMPTS, type Project, type Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
 import { acceptanceHistory, applyGate, approvedCheck, approvedHead, automaticTestAllowed, ciPageLimitBlocked, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, publishFailedCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
@@ -143,6 +144,7 @@ async function earlierCiFailures(d: ReportDeps, p: Project, run: Run): Promise<s
 
 /** Apply the current run state to GitHub. Each attempt claims only this run's publication. */
 export async function publishRun(d: ReportDeps, id: number, locked = false, log: (message: string) => void = () => undefined): Promise<void> {
+  if (settleProof(d.db, d.config.dataDir, id)) log("proof: the server checked the cited files of an older orchestrator's result");
   const run = d.db.run_(id);
   const p = run && d.db.project(run.project_id);
   if (!run || !p) return;

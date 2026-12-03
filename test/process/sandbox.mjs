@@ -1,4 +1,10 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
+import { parseRecipe } from "../../src/verify/recipe.ts";
+import { finish } from "../../src/verify/run.ts";
 import { listen } from "./child.mjs";
 import { b } from "./github.mjs";
 
@@ -20,7 +26,33 @@ function verdict(outcome) {
 
 // Same script and result protocol as jobs_takeover.rs, over the real remote provider.
 // Commands are matched as data. This fake never runs a shell or launches a model.
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 } = {}) {
+/**
+ * The real runner's finish on the tester's files: proof judging and the manifest come from src/verify, with the
+ * worker's announcement taken from the finish command, as `gespann verify finish` takes it from its environment.
+ */
+async function realFinish(t, files, dir, recipe, announced) {
+  const tmp = mkdtempSync(join(tmpdir(), "gespann-runner-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  for (const [name, bytes] of files) {
+    if (!name.startsWith(`${dir}/out/`)) continue;
+    const file = join(tmp, "out", name.slice(dir.length + "/out/".length));
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, bytes);
+  }
+  mkdirSync(join(tmp, "work"), { recursive: true });
+  writeFileSync(join(tmp, "verify.yml"), recipe);
+  const ctx = { root: tmp, recipeFile: join(tmp, "verify.yml"), pr: "7", head: "a".repeat(40), base: b, run: "0123456789ab", work: join(tmp, "work"), out: join(tmp, "out") };
+  const finished = await finish(ctx, parseRecipe(recipe), 0, announced);
+  for (const entry of readdirSync(join(tmp, "out"), { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = join(entry.parentPath, entry.name);
+    files.set(`${dir}/out/${relative(join(tmp, "out"), file)}`, readFileSync(file));
+  }
+  files.set(`${dir}/work/result.json`, readFileSync(join(tmp, "work", "result.json")));
+  return finished.outcome;
+}
+
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, manifest, runner, recipe } = {}) {
   const processes = new Map();
   const boxes = new Map();
   const latestRun = new Map();
@@ -30,7 +62,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
   const kills = [];
   const removed = [];
   let nextBox = 0;
-  const url = await listen(t, (method, { pathname: path, searchParams }, body, headers) => {
+  const url = await listen(t, async (method, { pathname: path, searchParams }, body, headers) => {
     assert.equal(headers.authorization, `Bearer ${sandboxToken}`);
     const ok = (body = {}) => ({ body });
     const missing = { status: 404, body: {} };
@@ -91,7 +123,8 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
       if (command.includes("diff -rq")) return result();
       if (command.includes("2>/dev/null && {") && command.includes("wc -c")) {
         const dir = command.match(/^cd '?([^' ]+)/)?.[1];
-        return result([...files].filter(([name]) => name.startsWith(`${dir}/`)).map(([name, data]) => `${data.length} ${name.split("/").at(-1)}`).join("\n"));
+        // The shell loop lists the directory's own files, not those of its subdirectories.
+        return result([...files].filter(([name]) => name.startsWith(`${dir}/`) && !name.slice(dir.length + 1).includes("/")).map(([name, data]) => `${data.length} ${name.split("/").at(-1)}`).join("\n"));
       }
       return result();
     }
@@ -138,9 +171,28 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         const outcome = process.outcome;
         const result = verdict(outcome);
         const out = `${process.work.slice(0, -"/work".length)}/out`;
+        const judged = { outcome, problems: [], verdict: result };
+        if (runner) {
+          // The real runner judges at finish. The tester only leaves its files and verdict.
+          const bytes = [png, Buffer.concat([png, Buffer.from("second")])];
+          result.proof = result.checks[0].proof = [...runner.cites];
+          for (const [i, path] of runner.cites.entries()) if (!runner.missing?.includes(path)) files.set(`${out}/${path}`, bytes[i]);
+          files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
+          return exited();
+        }
+        if (manifest) {
+          const first = "nested/cart.png";
+          const second = "file-0.png";
+          result.proof = result.checks[0].proof = [first, second];
+          const other = Buffer.concat([png, Buffer.from("second")]);
+          const entry = (path, bytes, role) => ({ path, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), role });
+          files.set(`${out}/${first}`, png);
+          if (manifest !== "missing") files.set(`${out}/${second}`, other);
+          judged.proofManifest = { version: 1, entries: [entry(first, png, "proof"), entry(second, other, "proof"), entry("verdict.json", Buffer.from(JSON.stringify(result)), "control")] };
+          files.set(`${out}/.gespann-proof.json`, Buffer.from(JSON.stringify(judged.proofManifest)));
+        } else if (outcome !== "BLOCKED") files.set(`${out}/cart.png`, png);
         files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
-        files.set(`${process.work}/result.json`, Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
-        if (outcome !== "BLOCKED") files.set(`${out}/cart.png`, png);
+        files.set(`${process.work}/result.json`, Buffer.from(JSON.stringify({ outcome, judged })));
         return exited();
       }
       if (repairs.includes(process)) {
@@ -149,6 +201,18 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         return exited();
       }
       if (process.prepare) return exited(JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare }));
+      if (process.finish && runner && !process.judged) {
+        const dir = process.command.match(/ --dir '?([^' ]+)'?/)?.[1];
+        if (dir && files.has(`${dir}/out/verdict.json`)) {
+          process.judged = true;
+          const outcome = await realFinish(t, files, dir, recipe, process.command.includes("GESPANN_PROOF_MANIFEST=1 gespann verify finish"));
+          runner.announced ??= [];
+          runner.announced.push(process.command.includes("GESPANN_PROOF_MANIFEST=1"));
+          // Lost after the runner listed it, before the worker copies it.
+          for (const path of runner.lost ?? []) files.delete(`${dir}/out/${path}`);
+          return exited(JSON.stringify({ outcome, teardownErrors: [], run: process.finish }));
+        }
+      }
       if (process.finish) return exited(JSON.stringify({ outcome: "PASS", teardownErrors: [], run: process.finish }));
       return exited();
     }

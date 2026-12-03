@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
@@ -109,7 +110,7 @@ test("finish requires a goal for each issue in issues.json", async () => {
   assert.ok((await prepare(c, r)).ok);
   mkdirSync(c.out, { recursive: true });
   writeFileSync(join(c.work, "issues.json"), JSON.stringify([{ ref: "#12", url: "u" }]));
-  writeFileSync(join(c.out, "a.png"), Buffer.from("89504e470d0a1a0a", "hex"));
+  writeFileSync(join(c.out, "a.png"), readFileSync(new URL("fixtures/screenshot.png", import.meta.url)));
   writeFileSync(join(c.out, "verdict.json"), v("PASS", []));
   const f = await finish(c, r, 1000);
   assert.equal(f.outcome, "FAIL");
