@@ -6,7 +6,9 @@ gespann is two services that share one SQLite database and its files under `DATA
 
 ## Run
 
-Use a dedicated Docker host for the quickstart. You need Docker, Git, curl and OpenSSL. The example uses the sandbox image from this repo with its own Docker engine. It needs privileged containers to run Docker inside the sandbox. Read [the sandbox provider details](#sandboxes) before connecting repositories you do not control. For an existing SSH worker, [prepare the worker and install its key](#prepare-a-debian-or-ubuntu-host) before using the [SSH provider](#ssh).
+Use a dedicated Docker host. You need Docker, Git, curl and OpenSSL. This quickstart runs recipes that start app processes directly, such as a Node web app with a local SQLite database. Choose a repository that can run without Docker or Compose inside its sandbox. For an existing SSH worker, [prepare the worker and install its key](#prepare-a-debian-or-ubuntu-host) before using the [SSH provider](#ssh).
+
+Only the orchestrator mounts the Docker socket. Recipes and PR code run as an unprivileged user in sandbox containers with separate writable filesystems, process namespaces and bridge networks. They share the engine and its host kernel. Host and outbound network access still depend on the host firewall and engine configuration. Keep the Docker API inaccessible from sandbox networks. Standard GitHub fork approval rules apply to this Docker setup.
 
 Clone the source and build the UI, orchestrator and sandbox images on the same engine:
 
@@ -15,7 +17,7 @@ git clone https://github.com/tobiasosDev/gespann-core.git
 cd gespann-core
 docker build -t gespann .
 docker build -f orchestrator/Dockerfile -t gespann-orchestrator .
-docker build -f lite/sandbox.Dockerfile -t gespann-sandbox .
+docker build -f orchestrator/sandbox.Dockerfile -t gespann-sandbox .
 docker volume create gespann-data
 docker network create gespann
 
@@ -48,8 +50,7 @@ docker run -d --name gespann-orchestrator --restart unless-stopped --network ges
   -p 127.0.0.1:3001:3001 -v gespann-data:/data \
   -v /var/run/docker.sock:/var/run/docker.sock --group-add "$SOCKET_GID" \
   -e NODE_ENV -e BASE_URL -e SESSION_SECRET -e UI_URL=http://gespann:3000 \
-  -e SANDBOX_PROVIDER=docker -e SANDBOX_IMAGE=gespann-sandbox \
-  -e SANDBOX_USER=user -e SANDBOX_DOCKER_ARGS=--privileged gespann-orchestrator
+  -e SANDBOX_PROVIDER=docker -e SANDBOX_IMAGE=gespann-sandbox gespann-orchestrator
 ```
 
 Both services run as uid 1000 and write to the shared volume. Check liveness and provider readiness:
@@ -57,10 +58,23 @@ Both services run as uid 1000 and write to the shared volume. Check liveness and
 ```bash
 curl -fsS http://127.0.0.1:3000/healthz
 curl -fsS http://127.0.0.1:3001/healthz
-curl -sS -w '\nHTTP %{http_code}\n' http://127.0.0.1:3001/readyz
+curl -fsS http://127.0.0.1:3001/readyz
+docker exec gespann-orchestrator docker image inspect --format '{{.Id}}' gespann-sandbox
 ```
 
-Readiness should say `linux:docker: reachable` with HTTP 200. If it returns 503, check `docker logs gespann-orchestrator`. Check that both services use the same volume and that the orchestrator can inspect `gespann-sandbox` through the engine's socket. [Health and readiness](orchestrator.md#health-and-readiness) explains what each check covers.
+Readiness should say `ready` with HTTP 200. If it returns 503, check `docker logs gespann-orchestrator`, the shared volume and the orchestrator's access to the engine. The image check separately confirms that the engine has the sandbox image. [Health and readiness](orchestrator.md#health-and-readiness) explains what each check covers.
+
+For a prepared [SSH worker](#ssh), use the following command in place of the Docker orchestrator command. Replace the example GitHub owner, SSH address and key path with your own. Check the same health endpoints and omit the Docker image check.
+
+```bash
+SECRET="$SESSION_SECRET"
+docker run -d --name gespann-orchestrator --restart unless-stopped --network gespann \
+  -p 127.0.0.1:3001:3001 -v gespann-data:/data \
+  -e NODE_ENV -e BASE_URL -e UI_URL=http://gespann:3000 \
+  -e SESSION_SECRET=$SECRET \
+  -e SANDBOX_PROVIDER=ssh -e SSH_HOST=gespann@ci.example.com -e SSH_PRIVATE_KEY="$(cat gespann_ci)" \
+  gespann-orchestrator
+```
 
 For deployment, start the HTTPS proxy on the same Docker network and verify it from a machine that can resolve the public address:
 
@@ -367,9 +381,21 @@ You can configure an existing app through the UI service's environment. Set `GIT
 ### First tested PR
 
 1. Visit your HTTPS address, sign in and select a tester in **Settings**. Complete the sign-in or provide your own API key. Tester time is charged to that account.
-2. Install the GitHub App on a repository you control. On **Projects**, add that repository. Wait for the project's environment setup to finish.
+2. Install the GitHub App on a repository you control with an app that can start directly in the sandbox. On **Projects**, add that repository. Wait for the project's environment setup to finish.
 3. Check the recipe and target branches on the project page, then click **Start** to enable PR testing.
 4. Open a ready-for-review PR from a branch of that repository. Make a small visible change that matches the recipe's triggers and targets an enabled branch. After its CI passes, look for `gespann/verify` on the PR and the run on the project page.
+
+## Operator API
+
+Instance operators can use `Authorization: Bearer <ADMIN_TOKEN>` for these routes. The token has access across all projects. Removing `ADMIN_TOKEN` disables these routes.
+
+| Request | Result |
+|---|---|
+| `GET /ops/projects` | projects, sandboxes and recent runs |
+| `POST /ops/projects/:id/runs` with `{"pr":123}` | queues or joins a run for that PR and returns its run ID |
+| `POST /ops/projects/:id/suggest` | queues a recipe suggestion |
+| `GET /ops/projects/:id/jobs` | recent jobs for the project |
+| `GET /ops/runs/:id` | run state, verdict and job details |
 
 ## How a project works
 
@@ -394,18 +420,6 @@ A fork run never gets the project's keys for outside services: the orchestrator 
 Fork runs start only on sandbox providers that keep projects apart: `docker` and `remote`. An `ssh` provider keeps every project in a folder of one shared user, so code from a fork could read other projects' sandboxes, sign-ins and keys. There a fork PR is not started: its check ends neutral with *this instance does not test pull requests from forks*, and `/gespann test` answers with the same reason. `SSH_ALLOW_FORKS=1` on the orchestrator allows it anyway; set it only when that host runs a single project's sandboxes, or projects whose owners may read each other's keys. The orchestrator tells the UI per provider whether it takes fork PRs (`forks` in `settings.orchestrator`), resolved for each project's owner as `SANDBOX_PROVIDER_BY_USER` assigns it, and refuses a fork run itself if the provider changed since.
 
 The remaining risk is the one GitHub Actions has for outside contributors: an approved fork head runs in the project's sandbox while the agent's sign-in is there, so approve only code you have read.
-
-## Operator API
-
-Instance operators can use `Authorization: Bearer <ADMIN_TOKEN>` for these routes. The token has access across all projects. Removing `ADMIN_TOKEN` disables these routes.
-
-| Request | Result |
-|---|---|
-| `GET /ops/projects` | projects, sandboxes and recent runs |
-| `POST /ops/projects/:id/runs` with `{"pr":123}` | queues or joins a run for that PR and returns its run ID |
-| `POST /ops/projects/:id/suggest` | queues a recipe suggestion |
-| `GET /ops/projects/:id/jobs` | recent jobs for the project |
-| `GET /ops/runs/:id` | run state, verdict and job details |
 
 ## Agent access (MCP)
 

@@ -122,7 +122,8 @@ prepares the environment (`auto_setup` skips projects with a `source`). The UI a
 
 - The UI's `GET /healthz` shows that the UI is serving requests.
 - The orchestrator's `GET /healthz` shows that its HTTP listener is up.
-- The orchestrator's `GET /readyz` answers 200 after it opens the UI's database and the configured providers answer live probes. The Docker probe inspects the configured image, SSH runs a no-op command, and Remote requests `/info`. A 503 tells you which providers to check. Read the orchestrator log for details. Keep this port private. A complete sandbox run additionally checks provisioning, runtime tools and the tester sign-in.
+- The orchestrator's `GET /readyz` answers 200 (`ready`) after a successful queue tick with the scheduler lock held and at least one connected sandbox provider. It answers 503 while waiting for the queue or a provider, and during shutdown. Check the orchestrator log and provider availability in the heartbeat when diagnosing a provider outage. Keep the health port private.
+- With Docker, use `docker image inspect` against the orchestrator's engine to verify the configured sandbox image. A complete sandbox run also checks provisioning, runtime tools and tester sign-in.
 
 The UI uses the heartbeat in the shared database to show whether the orchestrator is present. To inspect it locally or in the UI container, run the following with `DATA_DIR` set to the shared directory:
 
@@ -133,7 +134,7 @@ node --input-type=module -e '
   const row = db.prepare("select value from settings where key = ?").get("orchestrator");
   if (!row) throw Error("No orchestrator heartbeat");
   const { beat, providers } = JSON.parse(row.value);
-  console.log({ beat, providers: providers.map(({ spec, platform }) => ({ spec, platform })) });
+  console.log({ beat, providers: providers.map(({ spec, platform, available }) => ({ spec, platform, available })) });
   const time = typeof beat === "number" ? beat : Date.parse(beat);
   if (!Number.isFinite(time) || Date.now() - time >= 60000) throw Error("Stale orchestrator heartbeat");
 '
@@ -147,15 +148,14 @@ Use Node 22.18 or newer, Rust, and a Docker engine you can access. Run these com
 npm ci
 npm run build
 cargo build --release --manifest-path orchestrator/Cargo.toml
-docker build -f lite/sandbox.Dockerfile -t gespann-sandbox .
+docker build -f orchestrator/sandbox.Dockerfile -t gespann-sandbox .
 export DATA_DIR="$(mktemp -d)"
 export NODE_ENV=development PORT=3000 HEALTH_PORT=3001
 export BASE_URL=http://localhost:3000 UI_URL=http://127.0.0.1:3000
 export SESSION_SECRET=$(openssl rand -hex 32)
 node dist/bin.js serve &
 ui_pid=$!
-SANDBOX_PROVIDER=docker SANDBOX_IMAGE=gespann-sandbox SANDBOX_USER=user \
-  SANDBOX_DOCKER_ARGS=--privileged \
+SANDBOX_PROVIDER=docker SANDBOX_IMAGE=gespann-sandbox \
   "${CARGO_TARGET_DIR:-orchestrator/target}/release/gespann-orchestrator" &
 orchestrator_pid=$!
 ```
@@ -165,8 +165,25 @@ Once both have started, check them from that shell:
 ```bash
 curl -fsS http://127.0.0.1:3000/healthz
 curl -fsS http://127.0.0.1:3001/readyz
+docker image inspect --format '{{.Id}}' gespann-sandbox
 # Stop the smoke test when done.
 kill "$ui_pid" "$orchestrator_pid"
+wait "$ui_pid" "$orchestrator_pid"
+rm -rf "$DATA_DIR"
 ```
 
 See [the Docker quickstart](self-host.md#run) for GitHub setup and an HTTPS deployment. The provider variables are listed under [Sandboxes](self-host.md#sandboxes).
+
+## Running it
+
+```
+cargo build --release --manifest-path orchestrator/Cargo.toml
+DATA_DIR=/data SESSION_SECRET=… BASE_URL=https://gespann.example.com SANDBOX_PROVIDER=ssh SANDBOX_TRUSTED_OWNER=… SSH_HOST=… \
+  orchestrator/target/release/gespann-orchestrator
+```
+
+It reads `DATA_DIR`, `SESSION_SECRET` and `BASE_URL` like `gespann serve`, the sandbox variables
+(`SANDBOX_PROVIDER` docker, ssh or remote, `SANDBOX_PROVIDER_BY_USER`, `SANDBOX_*`, `SSH_*`,
+`SANDBOX_REMOTE_URL`, `SANDBOX_REMOTE_TOKEN`, `MAX_PARALLEL_JOBS`, `GESPANN_REF`, and for macOS projects
+`SANDBOX_PROVIDER_MACOS` with the same variables prefixed `MACOS_`), plus
+`UI_URL` and `HEALTH_PORT` (default 3001, `GET /healthz`). With Docker: [self-host.md](self-host.md#run).

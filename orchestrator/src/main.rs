@@ -1,7 +1,7 @@
 //! `gespann-orchestrator`: reads the config, opens the database, starts the health endpoint and the
 //! queue loop, and drains on SIGTERM or Ctrl-C.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gespann_orchestrator::config::Config;
@@ -48,8 +48,7 @@ async fn run() -> i32 {
             return 1;
         }
     };
-    let ready = Arc::new(OnceLock::new());
-    tokio::spawn(serve_health(health, ready.clone()));
+    tokio::spawn(serve_health(health));
 
     // The UI creates the database; on a fresh instance the orchestrator may come up first.
     let db = loop {
@@ -88,7 +87,6 @@ async fn run() -> i32 {
     }
     let ui = Ui::new(&cfg.ui_url, &cfg.session_secret);
     let ctx = Arc::new(Ctx { db, pool, ui, cfg, locks: Locks::default(), refresh_backoff: Default::default() });
-    let _ = ready.set(ctx.clone());
     log("info", &format!("orchestrator {instance} started"));
     worker::run(ctx, instance, shutdown).await;
     0
@@ -120,14 +118,13 @@ async fn signals(shutdown: CancellationToken) {
     shutdown.cancel();
 }
 
-/// Keep liveness independent of the DB and sandbox providers.
-async fn serve_health(l: TcpListener, ready: Arc<OnceLock<Arc<Ctx>>>) {
+/// `GET /healthz` answers 200 "ok"; everything else 404.
+async fn serve_health(l: TcpListener) {
     loop {
         match l.accept().await {
             Ok((s, _)) => {
-                let ready = ready.clone();
                 tokio::spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(6), answer_health(s, &ready)).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), answer_health(s)).await;
                 });
             }
             Err(e) => {
@@ -138,7 +135,7 @@ async fn serve_health(l: TcpListener, ready: Arc<OnceLock<Arc<Ctx>>>) {
     }
 }
 
-async fn answer_health(mut s: TcpStream, ready: &OnceLock<Arc<Ctx>>) -> std::io::Result<()> {
+async fn answer_health(mut s: TcpStream) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
@@ -149,81 +146,9 @@ async fn answer_health(mut s: TcpStream, ready: &OnceLock<Arc<Ctx>>) -> std::io:
         buf.extend_from_slice(&chunk[..n]);
     }
     let line = String::from_utf8_lossy(&buf);
-    let (status, body) = if line.starts_with("GET /healthz ") || line.starts_with("HEAD /healthz ") {
-        ("200 OK", "ok".to_string())
-    } else if line.starts_with("GET /readyz ") || line.starts_with("HEAD /readyz ") {
-        provider_readiness(ready.get().map(Arc::as_ref)).await
-    } else {
-        ("404 Not Found", "not found".to_string())
-    };
-    let payload = if line.starts_with("HEAD ") { "" } else { &body };
-    let reply = format!("HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}", body.len());
+    let ok = line.starts_with("GET /healthz ") || line.starts_with("HEAD /healthz ");
+    let (status, body) = if ok { ("200 OK", "ok") } else { ("404 Not Found", "not found") };
+    let reply = format!("HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
     s.write_all(reply.as_bytes()).await?;
     s.shutdown().await
-}
-
-/// Read-only probes with a short deadline. Report provider names here and diagnostics in the log.
-async fn provider_readiness(ctx: Option<&Ctx>) -> (&'static str, String) {
-    let Some(ctx) = ctx else {
-        return ("503 Service Unavailable", "Waiting for the database and sandbox providers. Check the orchestrator log.\n".into());
-    };
-    let checks = ctx.pool.providers().iter().map(|p| async move {
-        let key = p.key();
-        match tokio::time::timeout(Duration::from_secs(4), p.sb.probe()).await {
-            Ok(Ok(())) => (true, format!("{key}: reachable")),
-            Ok(Err(e)) => {
-                log("warn", &format!("readiness {key}: {e:#}"));
-                (false, format!("{key}: unreachable. Check the orchestrator log."))
-            }
-            Err(_) => (false, format!("{key}: timed out after 4 seconds")),
-        }
-    });
-    let (mut ok, mut lines) = (true, Vec::new());
-    for (reachable, line) in futures::future::join_all(checks).await {
-        ok &= reachable;
-        lines.push(line);
-    }
-    if !ctx.cfg.macos.provider.is_empty() && !ctx.pool.serves(sandbox::Platform::Macos) {
-        ok = false;
-        lines.push("macOS provider could not start. Check the orchestrator log.".into());
-    }
-    (if ok { "200 OK" } else { "503 Service Unavailable" }, lines.join("\n") + "\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gespann_orchestrator::sandbox::docker::Docker;
-    use gespann_orchestrator::sandbox::pool::Pool;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[tokio::test]
-    async fn readiness_checks_the_docker_image_even_with_a_fixed_job_limit() {
-        assert_eq!(provider_readiness(None).await.0, "503 Service Unavailable");
-
-        let dir = tempfile::tempdir().unwrap();
-        let docker = dir.path().join("docker");
-        let config = Config {
-            max_parallel: Some(1),
-            docker: gespann_orchestrator::config::DockerConfig { image: "gespann-test-sandbox".into(), args: vec![], command: vec![], user: "user".into(), home: "/home/user".into() },
-            ..Config::default()
-        };
-        let fake = Docker::with_bin(config.docker.clone(), docker.to_str().unwrap());
-        let ctx = Ctx {
-            db: Db::memory().unwrap(),
-            pool: Pool::single(Arc::new(fake), worker::Parallel { jobs: 1, why: "test limit".into() }),
-            ui: Ui::new("http://127.0.0.1:0", "test"),
-            cfg: config,
-            locks: Locks::default(),
-            refresh_backoff: Default::default(),
-        };
-        std::fs::write(&docker, "#!/bin/sh\ntest \"$1 $2 $6\" = 'image inspect gespann-test-sandbox'\n").unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(provider_readiness(Some(&ctx)).await, ("200 OK", "linux:docker: reachable\n".into()));
-
-        std::fs::write(&docker, "#!/bin/sh\necho 'No such image' >&2\nexit 1\n").unwrap();
-        let (status, body) = provider_readiness(Some(&ctx)).await;
-        assert_eq!(status, "503 Service Unavailable");
-        assert!(body.contains("linux:docker: unreachable"));
-    }
 }

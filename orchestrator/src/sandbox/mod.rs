@@ -98,10 +98,6 @@ pub struct CreateOpts {
 pub trait Sandboxes: Send + Sync {
     /// "ssh", "docker" or the sandbox service's own name, for logs.
     fn kind(&self) -> &str;
-    /// Check connectivity without creating or changing a sandbox.
-    async fn probe(&self) -> Result<()> {
-        self.capacity().await.map(|_| ())
-    }
     /// The new sandbox's id (SSH: its absolute directory; Docker: the container name).
     async fn create(&self, opts: CreateOpts) -> Result<String>;
     /// False only when the sandbox is gone for good. Other failures are errors.

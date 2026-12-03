@@ -173,14 +173,6 @@ impl Sandboxes for Remote {
         }
     }
 
-    async fn probe(&self) -> Result<()> {
-        let info: Info = serde_json::from_value(self.call(Method::GET, "/info", None).await?).context("sandbox service: /info")?;
-        if !info.home.starts_with('/') {
-            bail!("sandbox service: /info has no absolute home");
-        }
-        Ok(())
-    }
-
     async fn create(&self, opts: CreateOpts) -> Result<String> {
         let labels: serde_json::Map<String, Value> = opts.labels.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
         let purpose = match opts.purpose {

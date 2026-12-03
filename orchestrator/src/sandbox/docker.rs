@@ -108,11 +108,6 @@ impl Sandboxes for Docker {
         "docker"
     }
 
-    async fn probe(&self) -> Result<()> {
-        self.must(&args(&["image", "inspect", "--format", "{{.Id}}", "--", &self.o.image]), "image inspect", Duration::from_secs(4)).await?;
-        Ok(())
-    }
-
     async fn create(&self, opts: CreateOpts) -> Result<String> {
         let name = sandbox_name(&opts.name);
         let mut labels: Vec<(String, String)> = vec![("gespann".into(), "1".into())];
