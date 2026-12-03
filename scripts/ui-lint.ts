@@ -1,11 +1,19 @@
 // Guards the design system (web/DESIGN.md): pages use tokens and the primitives in
 // web/src/components/ui/, not their own colours, font sizes, arbitrary values or controls.
 //
-//   node scripts/ui-lint.ts            fails when a file has more violations than web/ui-lint-allow.json allows
-//   node scripts/ui-lint.ts --update   lowers the allowance to what is left after you fixed some (never raises it)
+//   node scripts/ui-lint.ts            fails when web/src has a violation that web/ui-lint-allow.json does not list
+//   node scripts/ui-lint.ts --update   rewrites the list to the listed violations still there (never adds one)
 //
-// The allowlist holds today's violations per file and rule. It may only shrink: fix a page, run --update,
-// commit the smaller list. A new violation means using a token or a primitive, or adding one to components/ui/.
+// The allowlist holds each violation that existed when the check came in: its file, rule, the
+// offending text and the source line it sits on. A violation is matched by what it is, not only by
+// where it is, so splitting or moving a file keeps its allowance:
+//   1. the same rule, text and line in the same file (moved within it, or untouched);
+//   2. the same rule and text in the same file (a line edited around the violation);
+//   3. the same rule, text and line in another file (a line moved there, as when a page is split);
+//   4. the same rule and text in another file (a line moved and edited).
+// Each entry allows one hit. Everything left over fails. The list may only shrink: fix a page, run
+// --update, commit the smaller list. A new violation means using a token or a primitive, or adding
+// one to components/ui/.
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,8 +40,13 @@ export const RULES: Record<Rule, { patterns: RegExp[]; fix: string }> = {
   arbitrary: {
     // Grid templates and container-query breakpoints are layout, which pages own; every other arbitrary value is not.
     // Arbitrary font sizes and hex colours count under their own rule, not twice.
-    patterns: [/(?<![\w@:/.-])(?![\w:]*(?:grid-cols|grid-rows|@min|@max)-\[|[\w@:/.-]*?(?:text-\[\d|-\[#))[\w@:/.-]*?-\[[^\]\s"'`]+\]/g, /(?<![\w-])[\w@:.-]+\/\[[^\]\s"'`]+\]/g],
-    fix: "an arbitrary size, spacing, radius or colour belongs in a primitive in web/src/components/ui/, not in a page (grid templates are fine)",
+    patterns: [
+      /(?<![\w@:/.-])(?![\w:]*(?:grid-cols|grid-rows|@min|@max)-\[|[\w@:/.-]*?(?:text-\[\d|-\[#))[\w@:/.-]*?-\[[^\]\s"'`]+\]/g,
+      /(?<![\w-])[\w@:.-]+\/\[[^\]\s"'`]+\]/g,
+      // An arbitrary property, with or without a variant: [overflow-wrap:anywhere], sm:[mask-type:luminance].
+      /(?<![\w\]-])\[-{0,2}[a-z][a-z-]*:(?!\/\/)[^\]\s"'`]+\]/g,
+    ],
+    fix: "an arbitrary size, spacing, radius, property or colour belongs in a primitive in web/src/components/ui/, not in a page (grid templates are fine)",
   },
   control: {
     patterns: [/<(?:button|input|select|textarea|dialog)\b/g, /\brole=["'](?:tab|tablist|radio|radiogroup|switch|checkbox|dialog)["']/g],
@@ -52,7 +65,11 @@ export interface Hit {
   line: number;
   rule: Rule;
   text: string;
+  /** The whole source line, trimmed and with runs of spaces collapsed, so re-indenting does not change it. */
+  source: string;
 }
+
+const normalise = (line: string) => line.trim().replace(/\s+/g, " ");
 
 /** Every violation in one file's source. `file` is relative to web/. */
 export function scanSource(file: string, source: string): Hit[] {
@@ -62,7 +79,7 @@ export function scanSource(file: string, source: string): Hit[] {
     // Comments explain, they do not style.
     if (/^\s*(\/\/|\*|\/\*)/.test(text)) return;
     for (const [rule, { patterns }] of Object.entries(RULES) as [Rule, (typeof RULES)[Rule]][]) {
-      for (const re of patterns) for (const m of text.matchAll(re)) hits.push({ file, line: i + 1, rule, text: m[0] });
+      for (const re of patterns) for (const m of text.matchAll(re)) hits.push({ file, line: i + 1, rule, text: m[0], source: normalise(text) });
     }
   });
   return hits;
@@ -76,47 +93,78 @@ function walk(dir: string): string[] {
 export function scan(web: string): Hit[] {
   return walk(join(web, "src"))
     .map((f) => relative(web, f).split(sep).join("/"))
+    .sort()
     .filter((f) => !f.startsWith("src/components/ui/") && !(f in EXEMPT))
     .flatMap((f) => scanSource(f, readFileSync(join(web, f), "utf8")));
 }
 
-export type Allow = Record<string, Partial<Record<Rule, number>>>;
+/** One allowed violation: `[rule, text, source line]`, grouped by file in web/ui-lint-allow.json. */
+export type Entry = [rule: Rule, text: string, source: string];
+export type Allow = Record<string, Entry[]>;
 
-export function count(hits: Hit[]): Allow {
-  const c: Allow = {};
-  for (const h of hits) {
-    const f = (c[h.file] ??= {});
-    f[h.rule] = (f[h.rule] ?? 0) + 1;
-  }
-  return c;
+export interface Matched {
+  /** Hits the list allows, each with the entry it used up. */
+  allowed: { hit: Hit; file: string; entry: Entry }[];
+  /** Hits no entry is left for: new violations. */
+  fresh: Hit[];
+  /** Entries no hit used: violations that were fixed. `--update` drops them. */
+  unused: { file: string; entry: Entry }[];
 }
 
-/** Files and rules over their allowance, and those now under it. */
-export function compare(found: Allow, allow: Allow): { over: { file: string; rule: Rule; found: number; allowed: number }[]; under: { file: string; rule: Rule; found: number; allowed: number }[] } {
-  const over = [];
-  const under = [];
-  const files = new Set([...Object.keys(found), ...Object.keys(allow)]);
-  for (const file of [...files].sort()) {
-    for (const rule of Object.keys(RULES) as Rule[]) {
-      const n = found[file]?.[rule] ?? 0;
-      const a = allow[file]?.[rule] ?? 0;
-      if (n > a) over.push({ file, rule, found: n, allowed: a });
-      else if (n < a) under.push({ file, rule, found: n, allowed: a });
+/** Matches the hits to the allowlist in the four passes described at the top. */
+export function match(hits: Hit[], allow: Allow): Matched {
+  const pool = Object.entries(allow).flatMap(([file, entries]) => entries.map((entry) => ({ file, entry, used: false })));
+  const allowed: Matched["allowed"] = [];
+  let left = hits;
+  // Same file before other files, so a new violation on a common line ("<button") never takes another file's entry.
+  const passes: ((h: Hit, p: (typeof pool)[number]) => boolean)[] = [
+    (h, p) => p.file === h.file && p.entry[2] === h.source,
+    (h, p) => p.file === h.file,
+    (h, p) => p.entry[2] === h.source,
+    () => true,
+  ];
+  for (const same of passes) {
+    const next: Hit[] = [];
+    for (const h of left) {
+      const p = pool.find((c) => !c.used && c.entry[0] === h.rule && c.entry[1] === h.text && same(h, c));
+      if (p) {
+        p.used = true;
+        allowed.push({ hit: h, file: p.file, entry: p.entry });
+      } else next.push(h);
     }
+    left = next;
   }
-  return { over, under };
+  return { allowed, fresh: left, unused: pool.filter((p) => !p.used).map(({ file, entry }) => ({ file, entry })) };
 }
 
-/** The allowance lowered to what was found; never higher than before. */
-export function lowered(found: Allow, allow: Allow): Allow {
+/**
+ * The allowlist after --update: one entry per allowed hit, at the place and on the line where it is now,
+ * so the list follows a split or move. Fresh hits are never added, so no rule and no text ever gets more.
+ */
+export function updated(m: Matched): Allow {
   const next: Allow = {};
-  for (const file of Object.keys(allow).sort()) {
-    for (const rule of Object.keys(RULES) as Rule[]) {
-      const n = Math.min(found[file]?.[rule] ?? 0, allow[file]?.[rule] ?? 0);
-      if (n > 0) (next[file] ??= {})[rule] = n;
-    }
-  }
+  for (const { hit } of [...m.allowed].sort((a, b) => a.hit.file.localeCompare(b.hit.file) || a.hit.line - b.hit.line)) (next[hit.file] ??= []).push([hit.rule, hit.text, hit.source]);
   return next;
+}
+
+/** The list for a fresh start: every hit. Only for bringing the check in, never to get a page through. */
+export function baseline(hits: Hit[]): Allow {
+  return updated({ allowed: hits.map((hit) => ({ hit, file: hit.file, entry: [hit.rule, hit.text, hit.source] })), fresh: [], unused: [] });
+}
+
+/** JSON with one entry per line, so a diff of the list shows exactly which violations went away. */
+export function serialise(allow: Allow): string {
+  const files = Object.keys(allow).sort();
+  if (!files.length) return "{}\n";
+  const body = files.map((f) => `  ${JSON.stringify(f)}: [\n${(allow[f] ?? []).map((e) => `    ${JSON.stringify(e)}`).join(",\n")}\n  ]`).join(",\n");
+  return `{\n${body}\n}\n`;
+}
+
+/** Allowed violations per rule, for the summary and the never-rises check. */
+export function totals(allow: Allow): Record<Rule, number> {
+  const t = { colour: 0, "font-size": 0, arbitrary: 0, control: 0 };
+  for (const entries of Object.values(allow)) for (const [rule] of entries) t[rule]++;
+  return t;
 }
 
 function main(): void {
@@ -124,21 +172,17 @@ function main(): void {
   const listFile = join(web, "ui-lint-allow.json");
   const allow = JSON.parse(readFileSync(listFile, "utf8")) as Allow;
   const hits = scan(web);
-  const found = count(hits);
-  if (process.argv.includes("--update")) {
-    writeFileSync(listFile, `${JSON.stringify(lowered(found, allow), null, 2)}\n`);
-  }
-  const { over, under } = compare(found, process.argv.includes("--update") ? lowered(found, allow) : allow);
-  for (const o of over) {
-    console.error(`web/${o.file}: ${o.found} ${o.rule} violation(s), ${o.allowed} allowed. Fix: ${RULES[o.rule].fix}.`);
-    for (const h of hits.filter((h) => h.file === o.file && h.rule === o.rule)) console.error(`  web/${h.file}:${h.line}  ${h.text}`);
-  }
-  if (under.length) console.log(`ui-lint: ${under.length} allowance(s) in web/ui-lint-allow.json are higher than needed. Run \`npm run ui-lint -- --update\` and commit the smaller list.`);
-  if (over.length) {
-    console.error("\nThe rules: web/DESIGN.md. Do not raise web/ui-lint-allow.json; use a token or a primitive instead.");
+  const m = match(hits, allow);
+  if (process.argv.includes("--update")) writeFileSync(listFile, serialise(updated(m)));
+  for (const h of m.fresh) console.error(`web/${h.file}:${h.line}  ${h.rule}: ${h.text}\n  Fix: ${RULES[h.rule].fix}.`);
+  const moved = m.allowed.filter((a) => a.file !== a.hit.file || a.entry[2] !== a.hit.source).length;
+  if (!process.argv.includes("--update") && (m.unused.length || moved))
+    console.log(`ui-lint: ${m.unused.length} listed violation(s) are gone and ${moved} moved. Run \`npm run ui-lint -- --update\` and commit the list.`);
+  if (m.fresh.length) {
+    console.error(`\n${m.fresh.length} new violation(s). The rules: web/DESIGN.md. Do not add to web/ui-lint-allow.json; use a token or a primitive instead.`);
     process.exit(1);
   }
-  console.log(`ui-lint: ok (${hits.length} known violations left in web/ui-lint-allow.json).`);
+  console.log(`ui-lint: ok (${m.allowed.length} known violations left in web/ui-lint-allow.json).`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

@@ -1,66 +1,168 @@
 {
-  "src/components/EmailDialog.tsx": {
-    "control": 1,
-    "colour": 1,
-    "arbitrary": 1
-  },
-  "src/components/Kits.tsx": {
-    "control": 3,
-    "arbitrary": 2
-  },
-  "src/components/Live.tsx": {
-    "arbitrary": 6
-  },
-  "src/components/PrRuns.tsx": {
-    "arbitrary": 4
-  },
-  "src/components/RunProof.tsx": {
-    "arbitrary": 2,
-    "control": 2,
-    "colour": 3
-  },
-  "src/components/ScreenSizes.tsx": {
-    "control": 1,
-    "arbitrary": 3
-  },
-  "src/components/Shots.tsx": {
-    "control": 5,
-    "colour": 26,
-    "arbitrary": 2
-  },
-  "src/components/Sidebar.tsx": {
-    "arbitrary": 6,
-    "control": 7,
-    "colour": 1
-  },
-  "src/components/TargetBranches.tsx": {
-    "control": 2
-  },
-  "src/components/settings.tsx": {
-    "arbitrary": 1
-  },
-  "src/main.tsx": {
-    "arbitrary": 2
-  },
-  "src/pages/Project.tsx": {
-    "arbitrary": 1
-  },
-  "src/pages/Releases.tsx": {
-    "colour": 4,
-    "control": 1
-  },
-  "src/pages/Run.tsx": {
-    "control": 4,
-    "arbitrary": 15,
-    "colour": 3
-  },
-  "src/pages/Sandboxes.tsx": {
-    "arbitrary": 5,
-    "control": 2,
-    "font-size": 1
-  },
-  "src/pages/Settings.tsx": {
-    "arbitrary": 5,
-    "control": 7
-  }
+  "src/components/EmailDialog.tsx": [
+    ["control","<dialog","<dialog"],
+    ["colour","bg-black/50","className=\"m-auto w-[min(26rem,calc(100vw-2rem))] rounded-lg border border-border bg-card p-0 text-foreground shadow-xl backdrop:bg-black/50\""],
+    ["arbitrary","w-[min(26rem,calc(100vw-2rem))]","className=\"m-auto w-[min(26rem,calc(100vw-2rem))] rounded-lg border border-border bg-card p-0 text-foreground shadow-xl backdrop:bg-black/50\""]
+  ],
+  "src/components/Kits.tsx": [
+    ["control","role=\"radiogroup\"","<div role=\"radiogroup\" aria-label={`What the setup does with ${kit.about}`} className=\"inline-flex shrink-0 rounded-md border border-border bg-background p-0.5\">"],
+    ["control","<button","<button"],
+    ["control","role=\"radio\"","role=\"radio\""],
+    ["arbitrary","rounded-[5px]","\"h-7 cursor-pointer rounded-[5px] px-2.5 text-small whitespace-nowrap transition-colors disabled:cursor-default\","],
+    ["arbitrary","shadow-[inset_0_0_0_1px_var(--color-border)]","on ? \"bg-accent font-medium text-foreground shadow-[inset_0_0_0_1px_var(--color-border)]\" : \"text-muted-foreground hover:text-foreground disabled:hover:text-muted-foreground\","]
+  ],
+  "src/components/Live.tsx": [
+    ["arbitrary","border-[1.5px]","return <span className=\"inline-block size-4 shrink-0 rounded-full border-[1.5px] border-dashed border-muted-foreground/60\" role=\"img\" aria-label={label} />;"],
+    ["arbitrary","bg-info/[0.08]","<div key={s} className={cn(\"px-4 py-3\", state === \"now\" && \"bg-info/[0.08]\")}>"],
+    ["arbitrary","h-[3px]","<div className=\"mt-2.5 ml-6 h-[3px] overflow-hidden rounded-full bg-border\" role=\"progressbar\" aria-valuemin={0} aria-valuemax={checks.length} aria-valuenow={done}>"],
+    ["arbitrary","transition-[width]","<div className=\"h-full rounded-full bg-info transition-[width] duration-500 motion-reduce:transition-none\" style={{ width: `${(done / checks.length) * 100}%` }} />"],
+    ["arbitrary","bg-info/[0.07]","<tr key={i} className={cn(\"border-b border-border align-top last:border-0\", now && \"bg-info/[0.07]\")}>"],
+    ["arbitrary","sm:w-[40%]","<td className={cn(\"px-4 py-3 sm:w-[40%]\", c.result || now ? \"font-medium\" : \"text-muted-foreground\")}>"]
+  ],
+  "src/components/PrRuns.tsx": [
+    ["arbitrary","rounded-[3px]","<Link key={r.id} to={`/runs/${r.id}`} className={cn(\"size-3 shrink-0 rounded-[3px] hover:opacity-70\", SQUARE[res])} title={`${WORD[res]}, ${r.head.slice(0, 7)}, ${ago(r.started ?? r.created)}`} aria-label={`Run ${r.id}: ${WORD[res]}`}>"],
+    ["arbitrary","align-[-2px]","<Clapperboard className=\"inline size-3.5 align-[-2px]\" />"],
+    ["arbitrary","[overflow-wrap:anywhere]","<span className={cn(\"block leading-snug [overflow-wrap:anywhere]\", done && \"text-muted-foreground\")}>{title}</span>"],
+    ["arbitrary","rounded-[2px]","<span key={r.id} className={cn(\"size-2 rounded-[2px]\", DOT[result(r)])} />"],
+    ["arbitrary","w-[380px]","<aside className=\"hidden w-[380px] shrink-0 flex-col gap-5 panel:flex\">"]
+  ],
+  "src/components/RunProof.tsx": [
+    ["arbitrary","sm:flex-[var(--size-aspect)_1_0%]","className: cn(\"min-w-0 sm:flex-[var(--size-aspect)_1_0%]\", wide ? \"max-sm:basis-full\" : \"max-sm:basis-[calc(50%-0.375rem)]\"),"],
+    ["arbitrary","max-sm:basis-[calc(50%-0.375rem)]","className: cn(\"min-w-0 sm:flex-[var(--size-aspect)_1_0%]\", wide ? \"max-sm:basis-full\" : \"max-sm:basis-[calc(50%-0.375rem)]\"),"],
+    ["control","<button","<button"],
+    ["colour","border-white/15","<span className=\"pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100\">"],
+    ["colour","bg-black/60","<span className=\"pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100\">"],
+    ["colour","text-white","<span className=\"pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100\">"],
+    ["control","<button","<button key={it.key} type=\"button\" aria-pressed={on} onClick={() => onSelect(it.key)} className=\"group w-36 shrink-0 cursor-pointer text-left\">"]
+  ],
+  "src/components/ScreenSizes.tsx": [
+    ["control","<button","<button"],
+    ["arbitrary","w-[6.5rem]","\"group flex w-[6.5rem] sm:w-28 cursor-pointer flex-col items-center gap-2 rounded-md border px-2 pt-3 pb-2 text-center transition-colors disabled:cursor-default disabled:opacity-60\","],
+    ["arbitrary","rounded-[3px]","\"relative flex items-center justify-center rounded-[3px] border-[1.5px] transition-colors\","],
+    ["arbitrary","border-[1.5px]","\"relative flex items-center justify-center rounded-[3px] border-[1.5px] transition-colors\","]
+  ],
+  "src/components/Shots.tsx": [
+    ["control","<button","<button"],
+    ["colour","border-white/15","<span className=\"pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100\">"],
+    ["colour","bg-black/60","<span className=\"pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100\">"],
+    ["colour","text-white","<span className=\"pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100\">"],
+    ["arbitrary","[overflow-wrap:anywhere]","<span className=\"min-w-0 text-muted-foreground [overflow-wrap:anywhere]\">{s.caption}</span>"],
+    ["arbitrary","[overflow-wrap:anywhere]","<span className=\"min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]\">{r.caption}</span>"],
+    ["control","<button","<button"],
+    ["colour","border-white/15","<span className=\"pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100\">"],
+    ["colour","bg-black/60","<span className=\"pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100\">"],
+    ["colour","text-white","<span className=\"pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-white/15 bg-black/60 text-white backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100\">"],
+    ["control","<dialog","<dialog"],
+    ["colour","bg-black","className=\"shot-viewer fixed inset-0 m-0 flex h-dvh max-h-none w-screen max-w-none flex-col bg-black p-0 text-white backdrop:bg-transparent\""],
+    ["colour","text-white","className=\"shot-viewer fixed inset-0 m-0 flex h-dvh max-h-none w-screen max-w-none flex-col bg-black p-0 text-white backdrop:bg-transparent\""],
+    ["colour","text-white/60","<span className=\"px-2 font-mono text-small text-white/60 tabular-nums\">"],
+    ["colour","text-white/80","className=\"inline-flex size-9 items-center justify-center rounded-md text-white/80 hover:bg-white/10 hover:text-white\""],
+    ["colour","bg-white/10","className=\"inline-flex size-9 items-center justify-center rounded-md text-white/80 hover:bg-white/10 hover:text-white\""],
+    ["colour","text-white","className=\"inline-flex size-9 items-center justify-center rounded-md text-white/80 hover:bg-white/10 hover:text-white\""],
+    ["arbitrary","[touch-action:pinch-zoom]","className={cn(\"relative min-h-0 flex-1\", actual ? \"overflow-auto\" : \"overflow-hidden [touch-action:pinch-zoom]\")}"],
+    ["colour","rgba(","\"shot-viewer-img select-none rounded-sm shadow-[0_0_0_1px_rgba(255,255,255,0.08)]\","],
+    ["arbitrary","shadow-[0_0_0_1px_rgba(255,255,255,0.08)]","\"shot-viewer-img select-none rounded-sm shadow-[0_0_0_1px_rgba(255,255,255,0.08)]\","],
+    ["colour","border-white/10","<ViewerButton label=\"Previous screenshot\" onClick={() => go(-1)} className=\"absolute top-1/2 left-3 hidden -translate-y-1/2 border border-white/10 bg-black/50 sm:inline-flex\">"],
+    ["colour","bg-black/50","<ViewerButton label=\"Previous screenshot\" onClick={() => go(-1)} className=\"absolute top-1/2 left-3 hidden -translate-y-1/2 border border-white/10 bg-black/50 sm:inline-flex\">"],
+    ["colour","border-white/10","<ViewerButton label=\"Next screenshot\" onClick={() => go(1)} className=\"absolute top-1/2 right-3 hidden -translate-y-1/2 border border-white/10 bg-black/50 sm:inline-flex\">"],
+    ["colour","bg-black/50","<ViewerButton label=\"Next screenshot\" onClick={() => go(1)} className=\"absolute top-1/2 right-3 hidden -translate-y-1/2 border border-white/10 bg-black/50 sm:inline-flex\">"],
+    ["colour","border-white/10","<div className=\"shrink-0 border-t border-white/10 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]\">"],
+    ["arbitrary","pb-[max(0.75rem,env(safe-area-inset-bottom))]","<div className=\"shrink-0 border-t border-white/10 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]\">"],
+    ["colour","text-white/85","<p className=\"mx-auto flex max-w-3xl gap-2 text-body leading-snug text-white/85\">"],
+    ["arbitrary","[overflow-wrap:anywhere]","<span className=\"min-w-0 [overflow-wrap:anywhere]\">{shot.caption}</span>"],
+    ["control","<button","<button"],
+    ["colour","border-white","className={cn(\"relative h-12 w-20 shrink-0 cursor-pointer overflow-hidden rounded-sm border transition-opacity\", i === index ? \"border-white opacity-100\" : \"border-white/10 opacity-50 hover:opacity-90\")}"],
+    ["colour","border-white/10","className={cn(\"relative h-12 w-20 shrink-0 cursor-pointer overflow-hidden rounded-sm border transition-opacity\", i === index ? \"border-white opacity-100\" : \"border-white/10 opacity-50 hover:opacity-90\")}"],
+    ["control","<button","<button"],
+    ["colour","text-white/80","className={cn(\"inline-flex size-9 cursor-pointer items-center justify-center rounded-md text-white/80 hover:bg-white/10 hover:text-white\", pressed && \"bg-white/15 text-white\", className)}"],
+    ["colour","bg-white/10","className={cn(\"inline-flex size-9 cursor-pointer items-center justify-center rounded-md text-white/80 hover:bg-white/10 hover:text-white\", pressed && \"bg-white/15 text-white\", className)}"],
+    ["colour","text-white","className={cn(\"inline-flex size-9 cursor-pointer items-center justify-center rounded-md text-white/80 hover:bg-white/10 hover:text-white\", pressed && \"bg-white/15 text-white\", className)}"],
+    ["colour","bg-white/15","className={cn(\"inline-flex size-9 cursor-pointer items-center justify-center rounded-md text-white/80 hover:bg-white/10 hover:text-white\", pressed && \"bg-white/15 text-white\", className)}"],
+    ["colour","text-white","className={cn(\"inline-flex size-9 cursor-pointer items-center justify-center rounded-md text-white/80 hover:bg-white/10 hover:text-white\", pressed && \"bg-white/15 text-white\", className)}"]
+  ],
+  "src/components/Sidebar.tsx": [
+    ["arbitrary","w-[calc(100%-0.875rem)]","indent && \"ml-3.5 w-[calc(100%-0.875rem)] pl-3\","],
+    ["arbitrary","w-[3px]","{active && <span className={cn(\"absolute top-1.5 bottom-1.5 w-[3px] rounded-full bg-info\", indent ? \"-left-[1px]\" : \"-left-2.5\")} aria-hidden=\"true\" />}"],
+    ["arbitrary","-left-[1px]","{active && <span className={cn(\"absolute top-1.5 bottom-1.5 w-[3px] rounded-full bg-info\", indent ? \"-left-[1px]\" : \"-left-2.5\")} aria-hidden=\"true\" />}"],
+    ["control","<button","<button type=\"button\" className={cn(rowClass(), \"cursor-pointer\")} aria-expanded={open} title={p.repo} aria-label={p.repo} onClick={() => toggle(p.id)}>"],
+    ["arbitrary","before:left-[1.125rem]","<div className=\"relative mt-0.5 mb-1.5 space-y-0.5 before:absolute before:top-0 before:bottom-0 before:left-[1.125rem] before:w-px before:bg-border\">"],
+    ["control","<button","{!me.lite && <button"],
+    ["arbitrary","w-[60px]","<aside className=\"fixed inset-y-0 left-0 z-20 hidden w-[60px] border-r border-border bg-card md:block sidebar:hidden\">"],
+    ["control","<button","<button"],
+    ["control","<button","<button className=\"-ml-1 cursor-pointer rounded p-1 hover:bg-accent\" aria-label=\"Open navigation\" aria-expanded={open} onClick={() => setOpen(true)}>"],
+    ["control","<dialog","<dialog"],
+    ["colour","bg-black/40","<button className=\"absolute inset-0 cursor-default bg-black/40\" aria-label=\"Close navigation\" tabIndex={-1} onClick={() => setOpen(false)} />"],
+    ["control","<button","<button className=\"absolute inset-0 cursor-default bg-black/40\" aria-label=\"Close navigation\" tabIndex={-1} onClick={() => setOpen(false)} />"],
+    ["arbitrary","max-w-[85vw]","<div className=\"absolute inset-y-0 left-0 w-72 max-w-[85vw] border-r border-border bg-card shadow-xl\" onClick={(e) => (e.target as HTMLElement).closest(\"a\") && setOpen(false)}>"],
+    ["control","<button","<button autoFocus className=\"absolute top-3.5 right-3 cursor-pointer rounded p-1 text-muted-foreground hover:bg-accent\" aria-label=\"Close navigation\" onClick={() => setOpen(false)}>"]
+  ],
+  "src/components/TargetBranches.tsx": [
+    ["control","<button","<button"],
+    ["control","<button","<button type=\"button\" className=\"cursor-pointer underline underline-offset-2 hover:text-foreground disabled:cursor-default\" disabled={disabled} onClick={() => onChange(null)}>"]
+  ],
+  "src/components/settings.tsx": [
+    ["arbitrary","border-[1.5px]","<span className={cn(\"grid size-4 shrink-0 place-items-center rounded-full border-[1.5px]\", on ? \"border-foreground\" : \"border-muted-foreground/60\")} aria-hidden=\"true\">"]
+  ],
+  "src/main.tsx": [
+    ["arbitrary","md:ml-[60px]","<main className=\"px-4 py-6 md:ml-[60px] md:px-8 sidebar:ml-72\">"],
+    ["arbitrary","max-w-[1680px]","<div className={wide ? \"mx-auto max-w-[1680px]\" : \"mx-auto max-w-5xl\"}>{children}</div>"]
+  ],
+  "src/pages/Project.tsx": [
+    ["arbitrary","pl-[3.75rem]","{children && <div className=\"px-4 pb-4 pl-[3.75rem]\">{children}</div>}"]
+  ],
+  "src/pages/Releases.tsx": [
+    ["colour","bg-black","<video className=\"w-full rounded-md border border-border bg-black\" src={media(f.video)} controls playsInline preload=\"metadata\" />"],
+    ["colour","bg-black/60","<button type=\"button\" aria-label={label} title={label} disabled={disabled} onClick={onClick} className=\"absolute top-2 right-2 grid size-7 cursor-pointer place-items-center rounded-full bg-black/60 text-white hover:bg-black/80 disabled:opacity-40\">"],
+    ["colour","text-white","<button type=\"button\" aria-label={label} title={label} disabled={disabled} onClick={onClick} className=\"absolute top-2 right-2 grid size-7 cursor-pointer place-items-center rounded-full bg-black/60 text-white hover:bg-black/80 disabled:opacity-40\">"],
+    ["colour","bg-black/80","<button type=\"button\" aria-label={label} title={label} disabled={disabled} onClick={onClick} className=\"absolute top-2 right-2 grid size-7 cursor-pointer place-items-center rounded-full bg-black/60 text-white hover:bg-black/80 disabled:opacity-40\">"],
+    ["control","<button","<button type=\"button\" aria-label={label} title={label} disabled={disabled} onClick={onClick} className=\"absolute top-2 right-2 grid size-7 cursor-pointer place-items-center rounded-full bg-black/60 text-white hover:bg-black/80 disabled:opacity-40\">"]
+  ],
+  "src/pages/Run.tsx": [
+    ["control","<button","<button"],
+    ["arbitrary","w-[calc(100%+1.5rem)]","\"-mx-3 grid w-[calc(100%+1.5rem)] cursor-pointer grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 rounded-md px-3 py-2 text-left text-body transition-colors hover:bg-accent\","],
+    ["control","<button","<button"],
+    ["control","role=\"tab\"","role=\"tab\""],
+    ["colour","bg-black","{playVideo(file, \"aspect-video max-h-[60vh] w-full rounded-md border border-border bg-black object-contain\", still ? src(still) : undefined)}"],
+    ["arbitrary","max-h-[60vh]","{playVideo(file, \"aspect-video max-h-[60vh] w-full rounded-md border border-border bg-black object-contain\", still ? src(still) : undefined)}"],
+    ["colour","bg-black","{playVideo(c.file, \"block h-auto max-h-[70vh] w-full rounded-md border border-border bg-black object-contain\", still ? src(still.file) : undefined)}"],
+    ["arbitrary","max-h-[70vh]","{playVideo(c.file, \"block h-auto max-h-[70vh] w-full rounded-md border border-border bg-black object-contain\", still ? src(still.file) : undefined)}"],
+    ["colour","bg-black","{playVideo(video, \"max-h-[70vh] w-full rounded-md border border-border bg-black object-contain\")}"],
+    ["arbitrary","max-h-[70vh]","{playVideo(video, \"max-h-[70vh] w-full rounded-md border border-border bg-black object-contain\")}"],
+    ["arbitrary","max-w-[80ch]","{head(`From ${!x.from || x.from === \"PR\" ? \"the PR text\" : x.from}`, x.observed && <p className=\"mt-1 max-w-[80ch] text-body text-muted-foreground\">{x.observed}</p>)}"],
+    ["arbitrary","max-h-[50vh]","<img src={src(x.image)} alt={`Target: ${x.why}`} className=\"block max-h-[50vh] max-w-full rounded-md border border-border\" />"],
+    ["arbitrary","max-w-[80ch]","<p className=\"mt-1 max-w-[80ch] text-body text-muted-foreground\">{it.check.observed}</p>"],
+    ["arbitrary","max-w-[80ch]","{it.goal.observed && <p className=\"mt-1 max-w-[80ch] text-body text-muted-foreground\">{it.goal.observed}</p>}"],
+    ["arbitrary","pl-[1.625rem]","<p key={x.image} className=\"py-1.5 pl-[1.625rem] text-small text-muted-foreground\">"],
+    ["arbitrary","pl-[1.625rem]","<p className=\"pb-1 pl-[1.625rem] text-small text-muted-foreground\">"],
+    ["arbitrary","pl-[1.625rem]","<p key={a.name} className=\"pb-1 pl-[1.625rem] text-small text-muted-foreground\">"],
+    ["arbitrary","pl-[1.625rem]","<p key={a.name} className=\"pb-1 pl-[1.625rem] text-small text-muted-foreground\">"],
+    ["arbitrary","pl-[1.625rem]","<p className=\"pb-1 pl-[1.625rem] text-small text-muted-foreground\">"],
+    ["arbitrary","pl-[1.625rem]","<p key={`${d.what}|${d.source}`} className=\"pb-1 pl-[1.625rem] text-small text-muted-foreground\">"],
+    ["control","role=\"tablist\"","<div role=\"tablist\" aria-label=\"Proof\" className=\"flex gap-1\">"],
+    ["arbitrary","max-w-[72ch]","<h1 className=\"max-w-[72ch] min-w-0 text-title font-semibold\">"]
+  ],
+  "src/pages/Sandboxes.tsx": [
+    ["arbitrary","h-[5.5rem]","className={cn(\"flex h-[5.5rem] min-w-0 flex-col justify-between rounded-md border bg-info/10 px-2.5 py-2 hover:bg-info/15\", over ? \"border-dashed border-warn/70\" : \"border-info/50\")}"],
+    ["control","<button","<button"],
+    ["arbitrary","h-[5.5rem]","\"group flex h-[5.5rem] w-full cursor-pointer flex-col justify-end rounded-md border px-2.5 py-2 text-left text-small transition-colors disabled:cursor-default\","],
+    ["arbitrary","bg-[repeating-linear-gradient(135deg,var(--muted)_0_6px,transparent_6px_12px)]","on ? \"border-dashed border-border bg-card text-muted-foreground enabled:hover:border-bad/50\" : \"border-transparent bg-[repeating-linear-gradient(135deg,var(--muted)_0_6px,transparent_6px_12px)] text-muted-foreground/70 hover:border-border\","],
+    ["arbitrary","gap-[2px]","<div className=\"flex h-20 items-end gap-[2px]\" onMouseLeave={() => setHover(null)}>"],
+    ["control","<button","<button"],
+    ["arbitrary","rounded-t-[4px]","className={cn(\"block w-full rounded-t-[4px]\", d.seconds ? (hover === i ? \"bg-foreground\" : \"bg-info\") : future ? \"h-px bg-border/60\" : \"h-px bg-border\", d.day === today && !d.seconds && \"h-0.5 bg-info/60\")}"],
+    ["font-size","text-3xl","<p className=\"text-3xl font-semibold tracking-tight tabular-nums\">{hours(time.monthSeconds + live)}</p>"]
+  ],
+  "src/pages/Settings.tsx": [
+    ["arbitrary","bg-foreground/[0.04]","on ? \"bg-foreground/[0.04]\" : \"hover:bg-muted/50\","],
+    ["control","<input","<input type=\"radio\" name=\"codex-model\" className=\"sr-only\" checked={on} onChange={onPick} />"],
+    ["control","role=\"radiogroup\"","<div role=\"radiogroup\" aria-label=\"Codex model\" className=\"divide-y divide-border\">"],
+    ["arbitrary","bg-foreground/[0.04]","className=\"flex flex-wrap items-center gap-2 bg-foreground/[0.04] px-4 py-3\""],
+    ["control","<button","<button"],
+    ["control","<button","<button"],
+    ["arbitrary","bg-foreground/[0.04]","className={cn(\"grid w-full cursor-pointer grid-cols-[1rem_minmax(0,1fr)] items-start gap-x-3 px-4 py-2.5 text-left transition-colors\", current === m.id ? \"bg-foreground/[0.04]\" : \"hover:bg-muted/50\")}"],
+    ["control","role=\"radiogroup\"","<div role=\"radiogroup\" aria-label=\"Agent provider\" className=\"divide-y divide-border\">"],
+    ["control","<button","<button"],
+    ["control","role=\"radio\"","role=\"radio\""],
+    ["arbitrary","bg-foreground/[0.04]","className={cn(\"grid w-full cursor-pointer grid-cols-[1rem_minmax(0,1fr)_auto] items-start gap-x-3 px-4 py-3 text-left transition-colors disabled:cursor-default\", on ? \"bg-foreground/[0.04]\" : \"hover:bg-muted/50\")}"],
+    ["arbitrary","max-w-[45rem]","<div className=\"max-w-[45rem] min-w-0 md:pt-1\">"]
+  ]
 }
