@@ -1,5 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { checkoutTokens } from "./github-checkout-tokens.mjs";
 import { renderCommentMarkdown } from "/opt/fixture/comment-renderer/comment-markdown.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo } from "./fixture-setup.mjs";
@@ -157,8 +159,8 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     renameSync(temp, stateFile);
   }
 
-  let nextCheckoutToken = 0;
-  const checkoutTokens = new Set();
+  const checkout = checkoutTokens(process.env.ACCEPTANCE_STATE_DIR ?? dirname(stateFile));
+  checkout.publishVisibility(repositories);
   async function api(target, options = {}) {
     const url = new URL(target);
     const path = url.pathname;
@@ -178,15 +180,14 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     if (path === `/app/installations/${installation}/access_tokens` && method === "POST") {
       if (data.repository_ids) {
         const selected = repositories.filter((repo) => data.repository_ids.includes(repo.id));
-        const token = `fixture-checkout-token-${++nextCheckoutToken}`;
-        checkoutTokens.add(`Bearer ${token}`);
-        return json({ token, repositories: selected, permissions: { contents: "read" } });
+        if (!selected.length || selected.length !== data.repository_ids.length) return json({ message: "Repository not found" }, 404);
+        return json(checkout.issue(selected), 201);
       }
       return json({ token: installationToken, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
     }
     const bearer = options.headers?.Authorization;
     if (method === "DELETE" && path === "/installation/token") {
-      return checkoutTokens.delete(bearer) ? new Response(null, { status: 204 }) : json({ message: "Invalid checkout token" }, 401);
+      return bearer?.startsWith("Bearer ") && checkout.revoke(bearer.slice(7)) ? new Response(null, { status: 204 }) : json({ message: "Invalid checkout token" }, 401);
     }
     const account = accounts.find((account) => bearer === `Bearer ${tokenFor(account)}`);
     if (account && method === "GET") {
@@ -432,6 +433,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         if (!repo || !["public", "private"].includes(visibility) || !["change", "webhook"].includes(action)) return new Response("Invalid visibility action", { status: 400 });
         repo.private = visibility === "private";
         save();
+        checkout.publishVisibility(repositories);
         if (action === "webhook") {
           const response = await deliver(webhook("repository", { id: repo.id, repo: repo.full_name }, { action: "edited" }));
           if (!response.ok) return new Response("The app rejected the fixture webhook.", { status: 502 });
