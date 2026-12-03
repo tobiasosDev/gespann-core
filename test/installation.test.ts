@@ -1,3 +1,4 @@
+import { syncRepos } from "../src/server/signin.ts";
 import { installationEvent } from "../src/server/installations.ts";
 import type { Github } from "../src/server/github.ts";
 import assert from "node:assert/strict";
@@ -35,4 +36,35 @@ test("suspension disconnects the installation and an added event restores only t
   assert.equal(db.project(id)?.installation_id, 12);
   assert.equal(db.project(id)?.repo, "after/app");
   assert.deepEqual(db.projects(u.id), []);
+});
+
+test("access events invalidate only the affected grants, even during a repository refresh", async () => {
+  const db = new Db(":memory:");
+  const u = db.upsertUser({ github_id: 7, login: "dev", avatar: null, name: null });
+  const repo = { repo_id: 42, installation_id: 11, account: "org", full_name: "org/app", private: true, default_branch: "main" };
+  const other = { ...repo, repo_id: 43, installation_id: 12, account: "user", full_name: "user/site" };
+  const events: [string, Record<string, unknown>][] = [
+    ["member", { action: "removed", member: { id: 7 }, repository: { id: 42 } }],
+    ["membership", { action: "removed", member: { id: 7 } }],
+    ["organization", { action: "member_removed", membership: { user: { id: 7 } } }],
+    ["repository", { action: "privatized", repository: { id: 42 } }],
+    ["repository", { action: "transferred", repository: { id: 42 } }],
+    ["installation_repositories", { action: "removed", repositories_removed: [{ id: 42 }] }],
+    ["installation", { action: "suspend" }],
+    ["installation", { action: "deleted" }],
+  ];
+  for (const [event, payload] of events) {
+    db.setRepos(u.id, [repo, other]);
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    const gh = {
+      userInstallations: async () => [{ id: 11, account: "org" }],
+      userRepos: async () => { await gate; return [{ ...repo, id: 42 }]; },
+    } as unknown as Github;
+    const pending = syncRepos(db, gh, "test-token", u.id);
+    await installationEvent(db, () => gh, event, { ...payload, installation: { id: 11 } });
+    resume();
+    await assert.rejects(pending, /access changed/);
+    assert.deepEqual(db.repos(u.id).map((r) => r.repo_id), [43], event);
+  }
 });

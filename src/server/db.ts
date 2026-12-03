@@ -60,6 +60,8 @@ export interface AlertStreak {
   mailed: number;
 }
 
+export const REPO_MAX_AGE = 5 * 60_000;
+
 export interface UserRepo {
   repo_id: number;
   installation_id: number;
@@ -674,7 +676,7 @@ export class Db {
     );
   }
 
-  /** The user's GitHub token, sealed; kept only on instances with other sign-ins, to re-read repositories. */
+  /** The user's GitHub token, sealed for repository access checks. */
   githubToken(userId: number): string | null {
     return this.one<{ github_token: string | null }>("select github_token from users where id = ?", userId)?.github_token ?? null;
   }
@@ -688,23 +690,49 @@ export class Db {
     return Number(this.sql.prepare("update users set github_token = ? where id = ? and github_token = ?").run(to, userId, from).changes) > 0;
   }
 
-  /** The repositories this user can access through the app, as GitHub reported at sign-in. */
-  setRepos(userId: number, list: UserRepo[]): void {
-    this.run("delete from user_repos where user_id = ?", userId);
-    this.run("update users set repos_synced = ? where id = ?", now(), userId);
-    for (const r of list) {
-      this.run(
-        "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch) values (?, ?, ?, ?, ?, ?, ?)",
-        userId,
-        r.repo_id,
-        r.installation_id,
-        r.account,
-        r.full_name,
-        r.private ? 1 : 0,
-        r.default_branch,
-      );
-      this.reconcileRepo(r);
+  /** Atomically replace the complete grant list after a successful GitHub read. */
+  setRepos(userId: number, list: UserRepo[], snapshot?: { revision?: string; previous?: string | null; started: number }): void {
+    this.sql.exec("begin immediate");
+    try {
+      if (snapshot && (snapshot.revision !== this.setting("access_revision") || snapshot.previous !== this.user(userId)?.repos_synced || Date.now() - snapshot.started >= REPO_MAX_AGE)) {
+        throw new Error("Repository access changed during the check. Try again.");
+      }
+      this.run("delete from user_repos where user_id = ?", userId);
+      this.run("update users set repos_synced = ? where id = ?", snapshot ? new Date(snapshot.started).toISOString() : now(), userId);
+      for (const r of list) {
+        this.run(
+          "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch) values (?, ?, ?, ?, ?, ?, ?)",
+          userId,
+          r.repo_id,
+          r.installation_id,
+          r.account,
+          r.full_name,
+          r.private ? 1 : 0,
+          r.default_branch,
+        );
+        this.reconcileRepo(r);
+      }
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
     }
+  }
+
+  invalidateAccess(): void {
+    this.setSetting("access_revision", randomBytes(16).toString("hex"));
+  }
+
+  removeMember(githubId: number, repoId: number | null, installation: number | null = null): void {
+    this.invalidateAccess();
+    this.run("delete from user_repos where user_id = (select id from users where github_id = ?) and (? is null or repo_id = ?) and (? is null or installation_id = ?)", githubId, repoId, repoId, installation, installation);
+  }
+
+  revokeUserAccess(githubId: number): void {
+    this.removeMember(githubId, null);
+    this.run("delete from sessions where user_id = (select id from users where github_id = ?)", githubId);
+    this.run("delete from api_tokens where user_id = (select id from users where github_id = ?)", githubId);
+    this.run("update users set github_token = null, repos_synced = null where github_id = ?", githubId);
   }
 
   /** GitHub identified the repository by id. Its old name may already belong to another repo. */
@@ -720,6 +748,7 @@ export class Db {
   }
 
   disconnectInstallation(installation: number, repoId: number | null): void {
+    this.invalidateAccess();
     this.run("delete from user_repos where installation_id = ? and (? is null or repo_id = ?)", installation, repoId, repoId);
     this.run("update projects set installation_id = 0, private = 1 where installation_id = ? and (? is null or repo_id = ?)", installation, repoId, repoId);
   }
@@ -731,7 +760,7 @@ export class Db {
   }
 
   repos(userId: number): UserRepo[] {
-    return this.all<UserRepo>("select repo_id, installation_id, account, full_name, private, default_branch from user_repos where user_id = ? order by account, full_name", userId);
+    return this.all<UserRepo>("select repo_id, installation_id, account, full_name, private, default_branch from user_repos where user_id = ? and exists (select 1 from users where id = user_id and repos_synced > ?) order by account, full_name", userId, new Date(Date.now() - REPO_MAX_AGE).toISOString());
   }
 
   /** The one user of a lite instance (login `local`), created when missing. */
@@ -746,9 +775,10 @@ export class Db {
    */
   projects(userId: number): Project[] {
     return this.all<Project>(
-      "select p.* from projects p where (p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r where r.repo_id = p.repo_id and r.user_id = ?)) order by p.repo",
+      "select p.* from projects p where (p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r join users u on u.id = r.user_id where r.repo_id = p.repo_id and r.user_id = ? and u.repos_synced > ?)) order by p.repo",
       userId,
       userId,
+      new Date(Date.now() - REPO_MAX_AGE).toISOString(),
     );
   }
 
@@ -767,7 +797,7 @@ export class Db {
 
   canSee(userId: number, p: Project): boolean {
     if (p.source !== null) return p.owner_id === userId;
-    return !!this.one("select 1 from user_repos where user_id = ? and repo_id = ?", userId, p.repo_id);
+    return !!this.one("select 1 from user_repos r join users u on u.id = r.user_id where r.user_id = ? and r.repo_id = ? and u.repos_synced > ?", userId, p.repo_id, new Date(Date.now() - REPO_MAX_AGE).toISOString());
   }
 
   /** The lite project of the git repository at this path. */
@@ -825,9 +855,10 @@ export class Db {
 
   /** Queues the one-time setup for projects that never had one: it needs nothing from the user but a ready agent. */
   autoSetup(ownerId: number): void {
-    if (!this.agentReady(ownerId)) return;
+    if (!this.agentReady(ownerId) || !(Date.parse(this.user(ownerId)?.repos_synced ?? "") > Date.now() - REPO_MAX_AGE)) return;
     // Lite projects prepare their environment in their first run (no separate setup job).
-    for (const p of this.all<Project>("select * from projects where owner_id = ? and setup = 'none' and source is null", ownerId)) {
+    for (const p of this.projects(ownerId)) {
+      if (p.owner_id !== ownerId || p.setup !== "none" || p.source) continue;
       this.updateProject(p.id, { setup: "queued", setup_error: null });
       this.enqueue(p.id, "setup");
     }
@@ -869,7 +900,7 @@ export class Db {
     return this.all<RunningBox>(
       `select j.id as job_id, j.kind, j.project_id, p.repo, r.pr, (select s.sandbox_id from slots s where s.job_id = j.id order by s.id limit 1) as sandbox_id, j.started
          from jobs j join projects p on p.id = j.project_id left join runs r on r.id = j.run_id
-        where p.owner_id = ? and j.status = 'running' and j.started is not null order by j.started, j.id`,
+        where p.owner_id = ? and (p.source is not null or exists (select 1 from user_repos r where r.user_id = p.owner_id and r.repo_id = p.repo_id)) and j.status = 'running' and j.started is not null order by j.started, j.id`,
       userId,
     );
   }
@@ -1098,6 +1129,10 @@ export class Db {
     const refresh = refreshToken(id, family);
     this.run("update api_tokens set refresh_hash = ?, family = ? where id = ?", tokenHash(refresh), tokenHash(family), id);
     return { access, refresh };
+  }
+
+  oauthRefreshUser(raw: string, client: string): User | undefined {
+    return this.one<User>("select u.* from users u join api_tokens t on u.id = t.user_id where t.refresh_hash = ? and t.client = ? and t.expires >= ?", tokenHash(raw), client, new Date(Date.now() - REFRESH_DAYS * 86_400_000).toISOString());
   }
 
   /**

@@ -311,7 +311,7 @@ The address comes from the sign-in: GitHub's verified primary address (the app n
 
 ## GitHub App
 
-Open `https://<BASE_URL>/setup?token=<ADMIN_TOKEN>` and click **Create GitHub App**. GitHub creates the app from a manifest (checks write, pull requests write, contents write, commit statuses read, email addresses read, `pull_request` and `issue_comment` events) and sends you back; gespann stores the credentials. Add `&org=<name>` to create it under an organization. Then install the app on the repositories to test.
+Open `https://<BASE_URL>/setup?token=<ADMIN_TOKEN>` and click **Create GitHub App**. GitHub creates the app from a manifest (checks write, pull requests write, contents write, commit statuses read, email addresses read, organization members read, and pull request, issue comment, repository and membership events) and sends you back; gespann stores the credentials. Add `&org=<name>` to create it under an organization. Then install the app on the repositories to test.
 
 ## How a project works
 
@@ -339,7 +339,7 @@ The remaining risk is the one GitHub Actions has for outside contributors: an ap
 
 ## Agent access (MCP)
 
-Coding agents read runs over MCP at `<BASE_URL>/mcp` (Streamable HTTP, JSON responses, no sessions). An agent signs in with OAuth: it opens gespann in the browser, the user signs in with GitHub and allows it once. Agents without OAuth (CI, scripts) send a personal token from **Settings → Agent access** instead. Either way the agent sees the projects its user sees; `ADMIN_TOKEN` sees all of them. Only hashes of tokens are stored, and every sign-in and token can be revoked under **Settings → Agent access**. Which repositories a user can access is what GitHub reported at their last sign-in; access relies on that for 7 days, then the user signs in again (an OAuth agent sends them through the browser on its own). Every tool only reads, except `rerun`; none cancels or approves anything:
+Coding agents read runs over MCP at `<BASE_URL>/mcp` (Streamable HTTP, JSON responses, no sessions). An agent signs in with OAuth: it opens gespann in the browser, the user signs in with GitHub and allows it once. Agents without OAuth (CI, scripts) send a personal token from **Settings → Agent access** instead. Either way the agent sees the projects its user sees; `ADMIN_TOKEN` sees all of them. Only hashes of tokens are stored, and every sign-in and token can be revoked under **Settings → Agent access**. Repository grants are rechecked with the user’s sealed GitHub credential after five minutes and before project writes. GitHub removal events drop the affected grants immediately. A failed recheck blocks access until GitHub answers or the user reconnects. Every tool only reads, except `rerun`; none cancels or approves anything:
 
 | Tool | Returns |
 |---|---|
@@ -367,4 +367,6 @@ The gate is a per-project setting (*Merge gate* on the project page), off for ne
 A run starts only after the PR's other checks passed (see the recipe docs). CI that reports through check runs (GitHub Actions) is seen with the app's checks permission. CI that reports commit statuses (Buildkite, Jenkins, CircleCI) needs *Commit statuses: Read-only*; apps created before it was added need it ticked under *Permissions & events*, and the installation needs to accept it. Until then those statuses are not waited for.
 
 
-Subscribe the GitHub App to the Repository event (Metadata: read). Installation changes and repository transfers reconnect the existing project by repository ID, preserving its run history. Signing in also refreshes its installation, name and default branch.
+Subscribe the GitHub App to Repository (repository Metadata: read), Member, Membership and Organization (organization Members: read). Installation and Installation repositories events are automatic. Existing installations may need owner approval of the new permission. Installation changes and repository transfers reconnect the existing project by repository ID, preserving its run history. Signing in also refreshes its installation, name and default branch.
+
+An operator can immediately revoke a user’s browser sessions, MCP credentials and stored repository access with `POST /ops/users/<numeric-github-user-id>/revoke` using the operator bearer token. A subsequent sign-in starts again with current GitHub permissions.

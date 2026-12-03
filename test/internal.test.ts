@@ -304,6 +304,7 @@ test("host size from settings.orchestrator, Codex sign-in only while the orchest
   const { db, u, server } = setup();
   db.createSession("s".repeat(64), u.id);
   const h = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1" };
+  db.setRepos(u.id, []);
   const boxes = async () => (await (await server.request("/api/boxes", { headers: h })).json()) as { host: number | null };
   const login = () => server.request("/api/settings/codex/login", { method: "POST", headers: h });
   assert.equal((await boxes()).host, null);

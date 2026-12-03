@@ -4,10 +4,21 @@ import { type Github, GithubError } from "./github.ts";
 /** A signed event may arrive late. Removal applies only to that installation; a reconnect reads GitHub. */
 export async function installationEvent(db: Db, github: () => Github, event: string | undefined, payload: Record<string, unknown>): Promise<void> {
   const installation = (payload.installation as { id?: number } | undefined)?.id;
-  if (!installation) return;
+
   const { action } = payload;
   type Repo = { id: number; full_name?: string };
   const repo = payload.repository as Repo | undefined;
+  const member = (payload.member as { id?: number } | undefined)?.id;
+  if ((event === "member" || event === "membership") && action === "removed" && member) db.removeMember(member, repo?.id ?? null, installation);
+  if (event === "organization" && action === "member_removed") {
+    const user = (payload.membership as { user?: { id?: number } } | undefined)?.user;
+    if (user?.id) db.removeMember(user.id, null, installation);
+  }
+  if (event === "repository" && action === "privatized" && repo) {
+    db.invalidateAccess();
+    db.sql.prepare("delete from user_repos where repo_id = ?").run(repo.id);
+  }
+  if (!installation) return;
   if (event === "installation" && (action === "deleted" || action === "suspend")) {
     db.disconnectInstallation(installation, null);
     return;
@@ -26,10 +37,11 @@ export async function installationEvent(db: Db, github: () => Github, event: str
   for (const candidate of candidates) {
     const project = db.projectByRepoId(candidate.id);
     if (!project || !candidate.full_name || (project.installation_id === installation && project.repo === candidate.full_name && event !== "repository")) continue;
+    const revision = db.setting("access_revision");
     const fresh = await github().projectRepository(candidate.full_name, candidate.id).catch((error: unknown) => {
       if (error instanceof GithubError && error.status === 404) return null;
       throw error;
     });
-    if (fresh) db.reconcileRepo(fresh);
+    if (fresh && revision === db.setting("access_revision")) db.reconcileRepo(fresh);
   }
 }

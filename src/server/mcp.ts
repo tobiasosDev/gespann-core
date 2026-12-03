@@ -24,6 +24,7 @@ import { LiteError, liteProject, queueLite, readTarget, rereadTarget } from "./l
 export type Viewer = { userId: number; setup?: boolean } | { operator: true };
 
 export interface McpDeps {
+  beforeWrite?: () => Promise<boolean>;
   db: Db;
   dataDir: string;
   baseUrl: string;
@@ -218,7 +219,7 @@ function mergeGate(d: McpDeps, p: Project, run: Run) {
 const SIGN_IN_TESTERS = ["codex", ...SIGN_IN_AGENTS] as const;
 type SignInTester = (typeof SIGN_IN_TESTERS)[number];
 const TESTER_NAMES: Record<AgentProvider, string> = { codex: "Codex (ChatGPT plan)", openrouter: "Codex on OpenRouter", claude: "Claude Code", copilot: "GitHub Copilot", grok: "Grok" };
-const REPOS_NOTE = "After the app is installed on more repositories, GitHub sends the person back to gespann, whose sign-in reads the repository list again; until then this list is from the last sign-in.";
+const REPOS_NOTE = "After the app is installed on more repositories, GitHub sends the person back to gespann, whose sign-in reads the repository list again; repository access is also checked at least every five minutes while in use.";
 const SETUP_LOG_LINES = 60;
 
 /** The setup tools that change something need a sign-in or token the person allowed to do so. */
@@ -815,6 +816,7 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
       if (!tool) return fail(msg.id, -32602, `unknown tool ${JSON.stringify(msg.params?.name)}`);
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       try {
+        if (tool.writes && d.beforeWrite && !(await d.beforeWrite())) throw new ToolError("Repository access could not be checked. Sign in with GitHub and try again.");
         return reply(msg.id, await tool.call(typeof args === "object" && args !== null ? args : {}, v, d));
       } catch (err) {
         if (err instanceof ToolError) return reply(msg.id, { content: [{ type: "text", text: err.message }], isError: true });

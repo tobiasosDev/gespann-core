@@ -234,11 +234,60 @@ test("a sign-in without its state, a failed provider sign-in or a forged link co
   assert.equal((await server.request("/auth/with/nope")).headers.get("location"), "/");
 });
 
-test("an instance without other sign-ins keeps no GitHub token", async () => {
+test("an instance without other sign-ins seals the token for membership checks", async () => {
   const db = new Db(":memory:");
   const { gh } = github();
   const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true });
   const res = await server.request("/auth/github/callback?state=st&code=c", { headers: { Cookie: "gs_oauth=st" } });
   assert.match(cookies(res).gs ?? "", /^[0-9a-f]{64}$/);
+  assert.ok(db.githubToken(1) && !db.githubToken(1)?.includes("access-1"));
+});
+
+test("an existing session and both agent credentials lose project access after a missed webhook", async () => {
+  const { db, gh, server, viaGithub } = setup();
+  const session = cookies(await viaGithub("", false)).gs;
+  const web = { Cookie: `gs=${session}` };
+  const project = db.createProject({ owner_id: 1, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
+  const personal = db.createToken(1, "editor").token;
+  const oauth = db.createOAuthToken(1, "client", "editor").access;
+  const previousGrants = db.repos(1);
+  gh.userRepos = async () => [];
+  db.sql.prepare("update users set repos_synced = ?").run(new Date(Date.now() - 301_000).toISOString());
+  assert.equal((await server.request(`/api/projects/${project}`, { headers: web })).status, 404);
+  for (const token of [personal, oauth]) {
+    db.setRepos(1, previousGrants);
+    db.sql.prepare("update users set repos_synced = ?").run(new Date(Date.now() - 301_000).toISOString());
+    const res = await server.request("/mcp", { method: "POST", headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_projects" } }) });
+    assert.equal(res.status, 200);
+    assert.doesNotMatch(await res.text(), /acme\/shop/);
+  }
+});
+
+test("a project write rechecks a fresh sign-in and a GitHub outage fails closed", async () => {
+  const { db, gh, server, viaGithub } = setup();
+  const web = { Cookie: `gs=${cookies(await viaGithub("", false)).gs}`, "x-gespann": "1" };
+  const project = db.createProject({ owner_id: 1, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
+  const changeGate = () => server.request(`/api/projects/${project}/gate`, { method: "POST", headers: web, body: '{"gate":true}' });
+  gh.userRepos = async () => { throw new GithubError(503, "unavailable"); };
+  assert.equal((await changeGate()).status, 503);
+  gh.userRepos = async () => [];
+  assert.equal((await changeGate()).status, 404);
+  assert.equal(db.project(project)?.gate, 0);
+});
+
+test("operator revocation ends browser and agent credentials and prevents OAuth renewal", async () => {
+  const { db, viaGithub } = setup();
+  const session = cookies(await viaGithub("", false)).gs!;
+  const token = db.createToken(1, "editor").token;
+  const oauth = db.createOAuthToken(1, "client", "editor");
+  const server = createApp({ db, config: { ...config, adminToken: "operator-test" }, github: () => github().gh as unknown as Github, githubReady: () => true });
+  assert.equal((await server.request("/ops/users/7/revoke", { method: "POST" })).status, 404);
+  assert.equal((await server.request("/ops/users/7/revoke", { method: "POST", headers: { Authorization: "Bearer operator-test" } })).status, 200);
+  assert.equal(db.sessionUser(session), undefined);
+  assert.equal(db.tokenUser(token), undefined);
+  assert.equal(db.tokenUser(oauth.access), undefined);
+  assert.equal(db.refreshOAuthToken(oauth.refresh, "client", () => true), "unknown");
+  assert.deepEqual(db.repos(1), []);
   assert.equal(db.githubToken(1), null);
 });

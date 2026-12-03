@@ -243,8 +243,8 @@ export class Github {
 
   /** Installations of this app the user can access. */
   async userInstallations(userToken: string): Promise<{ id: number; account: string }[]> {
-    const r = await request<{ installations: { id: number; account: { login: string } }[] }>(userToken, "GET", "/user/installations?per_page=100", undefined, this.fetchImpl);
-    return r.installations.map((i) => ({ id: i.id, account: i.account.login }));
+    const r = await request<{ installations: { id: number; suspended_at?: string | null; account: { login: string } }[] }>(userToken, "GET", "/user/installations?per_page=100", undefined, this.fetchImpl);
+    return r.installations.filter((i) => !i.suspended_at).map((i) => ({ id: i.id, account: i.account.login }));
   }
 
   /** Repositories of one installation that this user can access (user token). */
@@ -446,9 +446,9 @@ export function appManifest(baseUrl: string, name: string): Record<string, unkno
     // contents: write only because GitHub requires it to switch a PR to draft and back (the merge
     // gate); the token handed into sandboxes is narrowed to contents: read.
     // emails: read, for the address gespann mails when a project's tests keep failing.
-    default_permissions: { checks: "write", contents: "write", metadata: "read", pull_requests: "write", issues: "write", statuses: "read", emails: "read" },
+    default_permissions: { checks: "write", contents: "write", metadata: "read", pull_requests: "write", issues: "write", statuses: "read", emails: "read", members: "read" },
     // issue_comment: "/gespann approve" releases a PR the merge gate holds.
-    default_events: ["pull_request", "issue_comment", "repository"],
+    default_events: ["pull_request", "issue_comment", "repository", "member", "membership", "organization"],
   };
 }
 
