@@ -46,7 +46,8 @@ export function startWorker(t, dir, { origin = "", sandboxUrl = "", maxJobs = 1 
   assert.ok(workerBinary, "Run through cargo test --test process_integration");
   return start(t, workerBinary, [], {
     DATA_DIR: dir, BASE_URL: baseUrl, UI_URL: origin, HEALTH_PORT: "0",
-    ...(sandboxUrl && { SANDBOX_PROVIDER: "remote", SANDBOX_REMOTE_URL: sandboxUrl, SANDBOX_REMOTE_TOKEN: sandboxToken, MAX_PARALLEL_JOBS: String(maxJobs) }),
+    ...(sandboxUrl && { SANDBOX_PROVIDER: "remote", SANDBOX_REMOTE_URL: sandboxUrl, SANDBOX_REMOTE_TOKEN: sandboxToken }),
+    ...(maxJobs !== null && { MAX_PARALLEL_JOBS: String(maxJobs) }),
   });
 }
 
@@ -90,7 +91,7 @@ export async function world(t, scenario) {
     return child;
   }
   async function worker() {
-    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, maxJobs: scenario.maxJobs });
+    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, maxJobs: scenario.useProviderLimit ? null : scenario.maxJobs });
     children.push(child);
     await child.wait(/orchestrator \w+ started/);
     await until(() => sql.prepare("select value from settings where key = 'orchestrator'").get(), "worker to advertise sandbox capabilities");
@@ -110,5 +111,14 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  return { gh, sb, run, job, sql, server, worker, expirePublication, get origin() { return origin; } };
+  function setOwnerCap(cap) {
+    const writer = new DatabaseSync(data.path);
+    try {
+      writer.exec("pragma busy_timeout = 2000");
+      assert.equal(writer.prepare("update users set max_jobs = ? where id = ?").run(cap, u.id).changes, 1);
+    } finally {
+      writer.close();
+    }
+  }
+  return { gh, sb, run, job, sql, server, worker, expirePublication, setOwnerCap, get origin() { return origin; } };
 }
