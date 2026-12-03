@@ -32,6 +32,7 @@ pub fn has_isolated_args(args: &[String]) -> bool {
 }
 
 const ISOLATED_PREFIX: &str = "gsp-isolated-v1-";
+const RELAY_HOST_MAPPING: &str = "host.docker.internal:host-gateway";
 
 pub struct Docker {
     o: DockerConfig,
@@ -240,6 +241,12 @@ impl Docker {
             };
             a.extend(args(&["--network", &network, "--memory", "8g", "--pids-limit", "1024"]));
         }
+        // How the sandbox reaches the worker's model relay on Linux engines too (`relay_host`). Not with
+        // an operator's own network mode, which may not take host mappings.
+        let own_network = self.o.args.iter().any(|a| a == "--net" || a == "--network" || a.starts_with("--net=") || a.starts_with("--network="));
+        if !self.lite && !own_network {
+            a.extend(args(&["--add-host", RELAY_HOST_MAPPING]));
+        }
         a.extend(self.o.args.iter().cloned());
         a.push(self.o.image.clone());
         a.extend(self.o.command.iter().cloned());
@@ -352,6 +359,24 @@ impl Sandboxes for Docker {
 
     fn home(&self, _id: &str) -> String {
         self.o.home.clone()
+    }
+
+    async fn relay_host(&self, id: &str) -> Result<Option<String>> {
+        if self.lite {
+            // Lite's worker and its sandboxes share Docker's default bridge: the worker's own address there.
+            let sock = std::net::UdpSocket::bind("0.0.0.0:0")?;
+            sock.connect("192.0.2.1:9")?;
+            return Ok(Some(sock.local_addr()?.ip().to_string()));
+        }
+        // host.docker.internal is the worker's host only on an engine on this machine, and only in a
+        // container created with that mapping (older ones get the credential as before).
+        let endpoint = self.must(&args(&["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]), "context inspect", Duration::from_secs(30)).await?;
+        if !(endpoint.starts_with("unix://") || endpoint.starts_with("npipe://")) {
+            return Ok(None);
+        }
+        let Some(c) = self.inspect_allocation("container", id).await? else { return Ok(None) };
+        let mapped = c["HostConfig"]["ExtraHosts"].as_array().is_some_and(|hosts| hosts.iter().any(|h| h == RELAY_HOST_MAPPING));
+        Ok(mapped.then(|| "host.docker.internal".to_owned()))
     }
 
     async fn matches_image(&self, id: &str) -> Result<bool> {

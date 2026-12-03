@@ -5,9 +5,8 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use serde_json::json;
 
-use super::boxes::{agent_for, agent_exec, ensure_sandbox, fetch_branch, js_code, long, stop_sandbox, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_step, ensure_sandbox, fetch_branch, js_code, stop_sandbox, write_prompt, Sbx};
 use super::{cut, never, tail, Cx};
-use crate::codex::with_agent;
 use crate::db::{text, Project};
 use crate::sandbox::scripts::q;
 
@@ -47,8 +46,18 @@ async fn run_suggest(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<()> {
     let agent = agent_for(cx, p).await?;
     let name = agent.provider.agent_name();
     cx.note("suggest.log.codex", &format!("{name} reads the repository and proposes checks")).await;
-    let command = agent_exec(b, &prompt_file, &format!("{}/suggest-last.txt", b.gespann), &format!("{}/suggest.jsonl", b.gespann), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
-    let r = with_agent(cx.ctx, &cx.jr, "suggest.signin", p.owner_id, cx.sb(), &b.id, &agent, || long(cx, b, "suggest.codex", &command, Duration::from_secs(20 * 60), &never)).await?;
+    let r = agent_step(
+        cx,
+        b,
+        p.owner_id,
+        &agent,
+        "suggest.signin",
+        "suggest.codex",
+        [&prompt_file, &format!("{}/suggest-last.txt", b.gespann), &format!("{}/suggest.jsonl", b.gespann)],
+        "medium",
+        crate::journal::Long { timeout: Duration::from_secs(20 * 60), cancelled: &never, on_tick: None, done: None },
+    )
+    .await?;
     let text_of = match sb.read_file(&b.id, &out).await? {
         Some(t) => Some(t),
         None => sb.read_file(&b.id, &format!("{}/suggest-last.txt", b.gespann)).await?,

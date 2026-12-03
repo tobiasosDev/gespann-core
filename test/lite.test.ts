@@ -310,7 +310,7 @@ test("launcher: options and docker arguments; secrets go by name only", () => {
   const env = { CODEX_BASE_URL: "https://llm.example.com/v1", CODEX_API_KEY: "sk-secret", CODEX_MODEL: " ", HOME: "/h" };
   const args = createArgs({ port: 4000, root: "/Users/me" }, SANDBOX_IMAGE, IMAGE, "start-id", env);
   assert.deepEqual(args, [
-    "create", "--name", "gespann-lite-next", "-p", "127.0.0.1:4000:3000",
+    "create", "--name", "gespann-lite-next", "--add-host", "host.docker.internal:host-gateway", "-p", "127.0.0.1:4000:3000",
     "-v", "gespann-lite-data:/data", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", "/Users/me:/Users/me:ro",
     "-e", "BASE_URL=http://localhost:4000", "-e", "LITE_ROOT=/Users/me", "-e", "SANDBOX_IMAGE=gespann-lite-sandbox", "-e", "LITE_START_ID=start-id", "-e", "CODEX_BASE_URL", "-e", "CODEX_API_KEY", "gespann-lite",
   ]);

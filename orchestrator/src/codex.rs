@@ -174,13 +174,14 @@ where
     }
     match agent.provider.key_file() {
         None => with_codex_for(ctx, j, key, owner_id, sb, sandbox_id, step_ms, launch, f).await,
-        Some(key_file) => with_key(ctx, j, key, owner_id, sb, sandbox_id, agent, key_file, f).await,
+        Some(key_file) => with_key(ctx, j, key, owner_id, sb, sandbox_id, agent, key_file, None, f).await,
     }
 }
 
-/// The owner's key (OpenRouter, Anthropic, GitHub or xAI) in the sandbox for the start of the step.
+/// The owner's key (OpenRouter, Anthropic, GitHub or xAI) in the sandbox for the start of the step, or with
+/// `scoped` the step's model relay token in its place (model_relay.rs).
 #[allow(clippy::too_many_arguments)]
-async fn with_key<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, key_file: &str, f: F) -> Result<T>
+pub(crate) async fn with_key<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, key_file: &str, scoped: Option<&str>, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -200,8 +201,10 @@ where
         j.step(&format!("{key}.key"), || async {
             // The key of the provider this job decided on, even when the owner switched since. Read only
             // here: a takeover attaches to the running step even after the owner removed the key.
-            let sealed = ctx.db.agent_key(owner_id, agent.provider)?.ok_or_else(|| anyhow!("{}", agent.provider.missing_key()))?;
-            let api_key = open(&ctx.cfg.session_secret, &sealed)?;
+            let api_key = if let Some(token) = scoped { token.to_owned() } else {
+                let sealed = ctx.db.agent_key(owner_id, agent.provider)?.ok_or_else(|| anyhow!("{}", agent.provider.missing_key()))?;
+                open(&ctx.cfg.session_secret, &sealed)?
+            };
             sb.exec(sandbox_id, &format!("umask 077 && : > {}", q(&file)), 30).await?;
             sb.write_file(sandbox_id, &file, api_key.as_bytes()).await?;
             Ok(true)
@@ -692,7 +695,7 @@ async fn set_key(sb: &dyn Sandboxes, id: &str, key: Option<&str>) -> Result<()> 
 
 /// `with_codex` against the instance's own endpoint (`CODEX_BASE_URL`): no ChatGPT sign-in, no auth.json;
 /// the endpoint's key is in the sandbox while `f` runs, as a sign-in would be.
-async fn with_api_key<T, F, Fut>(j: &Journal, key: &str, sb: &dyn Sandboxes, sandbox_id: &str, api: &CodexApi, f: F) -> Result<T>
+pub(crate) async fn with_api_key<T, F, Fut>(j: &Journal, key: &str, sb: &dyn Sandboxes, sandbox_id: &str, api: &CodexApi, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,

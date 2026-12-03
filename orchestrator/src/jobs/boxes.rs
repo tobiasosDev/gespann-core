@@ -258,29 +258,107 @@ fn pick_agent(row: &AgentRow, project_model: Option<&str>) -> Agent {
 
 /// `-c` flags that point Codex at the instance's own Responses API endpoint instead of the ChatGPT
 /// sign-in. Without a key there is no `env_key`: Codex refuses to start when that variable is missing.
-fn provider_flags(api: &CodexApi) -> String {
+fn provider_flags(api: &CodexApi, relay: Option<&str>) -> String {
     let key = if api.key.is_some() { format!(",env_key=\"{CODEX_KEY_VAR}\"") } else { String::new() };
-    let provider = format!("model_providers.gespann={{name=\"gespann\",base_url=\"{}\"{key},wire_api=\"responses\"}}", api.base_url);
+    let provider = format!("model_providers.gespann={{name=\"gespann\",base_url=\"{}\"{key},wire_api=\"responses\"}}", relay.unwrap_or(&api.base_url));
     format!(" -c model_provider=gespann -c {}", q(&provider))
+}
+
+struct AgentFiles<'a> {
+    prompt: &'a str,
+    last: &'a str,
+    log: &'a str,
+}
+
+/// Runs one agent step (setup, tester, repair, suggestion, release notes) under the journal: `signin` keys
+/// its credential, `launch` its process, `files` are its prompt, last message and log. An API key whose
+/// client takes a base address stays outside the sandbox when the model relay serves it: the sandbox gets
+/// a token for this step only (model_relay.rs). A relay failure is a `RelayFault`, never the agent's result.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, signin: &str, launch: &str, files: [&str; 3], effort: &str, wait: Long<'_>) -> Result<LongResult> {
+    let timeout = wait.timeout;
+    if agent.provider == Provider::Codex {
+        crate::codex::check_fork_endpoint(cx.ctx, cx.jr.fork)?;
+    }
+    let grant = crate::model_relay::grant(cx.ctx, &cx.jr, signin, launch, owner, cx.sb(), &b.id, agent, timeout).await?;
+    let files = AgentFiles { prompt: files[0], last: files[1], log: files[2] };
+    let command = agent_command(b, files, agent, effort, cx.ctx.cfg.codex_api.as_ref(), grant.as_ref().map(|g| g.url.as_str()));
+    let run = || cx.jr.long(cx.sb(), &b.id, launch, &command, wait);
+    let Some(grant) = grant else {
+        return crate::codex::with_agent_for(cx.ctx, &cx.jr, signin, owner, cx.sb(), &b.id, agent, timeout.as_millis() as i64, launch, run).await;
+    };
+    // Checked before the token goes in; once, so a takeover attaches to the running step. Unreachable from
+    // inside the sandbox is no reason to hand it the key instead: code in it could cause that.
+    let reachable = cx
+        .jr
+        .step(&format!("{signin}.relay-ready"), || async {
+            let address = grant.url.rsplit_once("/model/").map_or(grant.url.as_str(), |(a, _)| a);
+            let probe = format!(
+                "node -e {} {}",
+                q("fetch(process.argv[1],{signal:AbortSignal.timeout(3000)}).then(async r=>process.exit(r.ok&&(await r.text())==='ready'?0:1),()=>process.exit(1))"),
+                q(&format!("{address}/model/healthz"))
+            );
+            Ok(cx.sb().exec(&b.id, &with_env(b, &probe), 15).await?.exit_code == Some(0))
+        })
+        .await?;
+    if !reachable {
+        grant.finish()?;
+        let address = cx.ctx.cfg.model_relay_url.as_deref().unwrap_or("the worker's relay port");
+        return Err(crate::model_relay::RelayFault(format!(
+            "the sandbox could not reach the model relay ({address}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry."
+        ))
+        .into());
+    }
+    let result = match agent.provider.key_file() {
+        Some(file) => crate::codex::with_key(cx.ctx, &cx.jr, signin, owner, cx.sb(), &b.id, agent, file, Some(&grant.token), run).await,
+        None => {
+            let api = CodexApi { base_url: grant.url.clone(), key: Some(grant.token.clone()), model: None };
+            crate::codex::with_api_key(&cx.jr, signin, cx.sb(), &b.id, &api, run).await
+        }
+    };
+    // Revoked before the result is used. A relay fault outweighs what the agent made of it.
+    if let Some(fault) = grant.finish()? {
+        return Err(fault.into());
+    }
+    result
+}
+
+#[cfg(test)]
+pub(crate) fn agent_exec(
+    b: &Sbx,
+    prompt_file: &str,
+    last_file: &str,
+    jsonl_file: &str,
+    agent: &Agent,
+    effort: &str,
+    api: Option<&CodexApi>,
+) -> String {
+    agent_command(b, AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file }, agent, effort, api, None)
 }
 
 /// The command of one agent step: Codex (`codex exec`, on the ChatGPT plan or OpenRouter) or another
 /// tester agent through `gespann agent`. Each writes its last message to `last_file` and its output to
 /// `jsonl_file`. `effort` is Codex's reasoning effort; Claude Code and Grok take the same levels.
 /// `api`: the instance's own endpoint (`CODEX_BASE_URL`), which Codex then runs against instead of the
-/// ChatGPT sign-in.
-pub(crate) fn agent_exec(b: &Sbx, prompt_file: &str, last_file: &str, jsonl_file: &str, agent: &Agent, effort: &str, api: Option<&CodexApi>) -> String {
+/// ChatGPT sign-in. `relay`: the model relay's address for this step, which replaces the provider's own.
+fn agent_command(b: &Sbx, files: AgentFiles<'_>, agent: &Agent, effort: &str, api: Option<&CodexApi>, relay: Option<&str>) -> String {
+    let AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file } = files;
     if let Some(cli) = agent.provider.cli() {
         let model = agent.model.as_deref().filter(|m| !m.is_empty()).map(|m| format!(" --model {}", q(m))).unwrap_or_default();
         // Copilot's levels depend on the model, and a level its model lacks fails the run.
         let effort = if agent.provider == Provider::Copilot { String::new() } else { format!(" --effort {effort}") };
         // Grok signed in with xAI reads its own auth.json; every other agent gets its key from the file.
         let key = if agent.auth { String::new() } else { format!(r#" --key-file "$HOME/{}""#, crate::codex::AGENT_KEY_FILE) };
+        let env = match (agent.provider, relay) {
+            (Provider::Grok, Some(url)) => format!("GROK_XAI_API_BASE_URL={} ", q(url)),
+            (Provider::Claude, Some(url)) => format!("ANTHROPIC_BASE_URL={} ", q(url)),
+            _ => String::new(),
+        };
         return with_env(
             b,
             &format!(
                 // What gespann itself says (installing the CLI, a missing key) stays in the step's output.
-                "cd {} && gespann agent {cli} --prompt {} --last {} --log {}{key}{model}{effort} 2>&1",
+                "cd {} && {env}gespann agent {cli} --prompt {} --last {} --log {}{key}{model}{effort} 2>&1",
                 b.repo,
                 q(prompt_file),
                 q(last_file),
@@ -288,8 +366,11 @@ pub(crate) fn agent_exec(b: &Sbx, prompt_file: &str, last_file: &str, jsonl_file
             ),
         );
     }
-    let (env, m) = agent.codex_args();
-    let provider = if agent.provider == Provider::Codex { api.map(provider_flags).unwrap_or_default() } else { String::new() };
+    let (env, mut m) = agent.codex_args();
+    if let (Provider::Openrouter, Some(url)) = (agent.provider, relay) {
+        m.push_str(&format!(" -c {}", q(&format!("model_providers.openrouter.base_url={}", serde_json::json!(url)))));
+    }
+    let provider = if agent.provider == Provider::Codex { api.map(|a| provider_flags(a, relay)).unwrap_or_default() } else { String::new() };
     with_env(
         b,
         &format!(
@@ -1018,3 +1099,7 @@ mod tests {
         assert_eq!(sh(&repo, "git rev-list --parents -n 1 HEAD").split(' ').skip(1).collect::<Vec<_>>(), [tip.as_str(), head.as_str()], "a merge of the head onto the new base tip");
     }
 }
+
+#[cfg(test)]
+#[path = "relay_tests.rs"]
+mod relay_tests;

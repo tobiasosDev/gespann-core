@@ -78,6 +78,32 @@ async fn run() -> i32 {
     if pool.index_for(None, sandbox::Platform::Linux).is_none() {
         log("warn", "no default Linux sandbox provider: jobs from owners without an eligible Linux provider stay queued");
     }
+    // The model relay listens only where sandboxes use it; without it, credentials go into sandboxes as before.
+    let local_docker = cfg.sandbox_provider == "docker" || cfg.sandbox_provider_by_user.iter().any(|(_, provider)| provider == "docker");
+    let mut cfg = cfg;
+    if cfg.model_relay_port != 0 && (local_docker || cfg.model_relay_url.is_some()) {
+        let port = cfg.model_relay_port;
+        match (TcpListener::bind(("0.0.0.0", port)).await, gespann_orchestrator::model_relay::router(db.clone(), cfg.session_secret.clone())) {
+            (Ok(listener), Ok(router)) => {
+                log("info", &format!("model relay on port {port}"));
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(listener, router).await {
+                        log("error", &format!("model relay stopped: {e}"));
+                    }
+                });
+            }
+            (Err(e), _) => {
+                log("error", &format!("could not start the model relay on port {port} ({e}); API keys go into sandboxes"));
+                cfg.model_relay_port = 0;
+            }
+            (_, Err(e)) => {
+                log("error", &format!("could not start the model relay ({e:#}); API keys go into sandboxes"));
+                cfg.model_relay_port = 0;
+            }
+        }
+    } else {
+        cfg.model_relay_port = 0;
+    }
     let ui = Ui::new(&cfg.ui_url, &cfg.session_secret);
     let ctx = Arc::new(Ctx { db, pool, ui, cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     log("info", &format!("orchestrator {instance} started"));

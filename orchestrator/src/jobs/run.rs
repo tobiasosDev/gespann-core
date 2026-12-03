@@ -14,11 +14,10 @@ use rusqlite::types::Value as Sql;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_step, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::repair::{keep_fixed, repair};
 use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
-use crate::codex::with_agent_for;
 use crate::db::{now, opt_text, text, Db, Project, Run};
 use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
@@ -834,8 +833,10 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let k = |s: &str| format!("a{n}.{s}");
     let (mut recording, mut retest) = (false, false);
     let mut error = None;
+    let mut relay_fault = false;
     if let Err(e) = attempt_tester(cx, p, run, b, gid, dir, pr, n, data, claims, settled, &mut recording, &mut retest).await {
         cx.log(&format!("✗ {e:#}"));
+        relay_fault = crate::model_relay::is_fault(&e);
         let e = cut(&cx.public(&format!("{e:#}")), 4000);
         // The test on the base branch only says why it could not confirm a mark; the run's error stays the PR's.
         if claims.is_some() {
@@ -893,6 +894,10 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     // A stopped attempt has no verdict: what finish judged is only the cut-off tester.
     if cx.stopped() {
         return Ok(Attempt::failed(clean));
+    }
+    // The model relay failed under the tester: what it got to is no verdict on the PR.
+    if relay_fault {
+        return Ok(Attempt { error, ..Attempt::failed(clean) });
     }
     if let Err(e) = saved_plan {
         cx.log(&format!("✗ could not preserve the tester's plan for verdict validation: {e:#}"));
@@ -1274,13 +1279,18 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         }
     }.boxed();
     let agent = agent_for(cx, p).await?;
-    let command = agent_exec(b, &format!("{dir}/work/prompt.txt"), &format!("{dir}/work/last.txt"), &format!("{dir}/work/codex.jsonl"), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
-    let tester_key = k("tester");
-    // The tester's limit grows with the screen sizes: in a fork run its access-only sign-in has to outlast it.
     if claims.is_none() { crate::timing::planning(n); }
-    let tester = with_agent_for(cx.ctx, &cx.jr, &k("signin"), p.owner_id, cx.sb(), &b.id, &agent, (minutes * 60_000.0).ceil() as i64, &tester_key, || {
-        cx.jr.long(sb, &b.id, &tester_key, &command, Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: Some(&tick), done: None })
-    })
+    let tester = agent_step(
+        cx,
+        b,
+        p.owner_id,
+        &agent,
+        &k("signin"),
+        &k("tester"),
+        [&format!("{dir}/work/prompt.txt"), &format!("{dir}/work/last.txt"), &format!("{dir}/work/codex.jsonl")],
+        "medium",
+        Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: Some(&tick), done: None },
+    )
     .await;
     tick(String::new()).await;
     if recording {

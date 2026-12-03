@@ -49,9 +49,10 @@ docker run -d --name gespann --restart unless-stopped --network gespann \
   -e NODE_ENV -e BASE_URL -e SESSION_SECRET -e ADMIN_TOKEN -e BIND_HOST=0.0.0.0 gespann
 
 docker run -d --name gespann-orchestrator --restart unless-stopped --network gespann \
+  -p "$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'):3741:3741" \
   -v gespann-data:/data \
   -v /var/run/docker.sock:/var/run/docker.sock --group-add "$SOCKET_GID" \
-  -e NODE_ENV -e BASE_URL -e SESSION_SECRET -e UI_URL=http://gespann:3000 \
+  -e NODE_ENV -e BASE_URL -e SESSION_SECRET -e UI_URL=http://gespann:3000 -e MODEL_RELAY_PORT=3741 \
   -e SANDBOX_PROVIDER=docker -e SANDBOX_IMAGE=gespann-sandbox gespann-orchestrator
 ```
 
@@ -130,6 +131,8 @@ The orchestrator:
 | `MAX_PARALLEL_JOBS` | how many jobs each sandbox provider runs at once ([Parallel jobs](#parallel-jobs)); default: computed from its host, or what a sandbox service allows |
 | `UI_URL` | where the orchestrator reaches the UI (default `BASE_URL`) |
 | `HEALTH_PORT` | port of its `GET /healthz` (default 3001, loopback in development) |
+| `MODEL_RELAY_PORT` | port of the [tester model relay](#tester-model-relay) (default 3741; `0` turns it off). Off by default when the orchestrator itself runs in a container, except in Lite |
+| `MODEL_RELAY_URL` | the HTTPS address under which every sandbox reaches the model relay; needed for SSH, remote and other-host Docker sandboxes ([Tester model relay](#tester-model-relay)) |
 | `SANDBOX_TRUSTED_OWNER` | one GitHub login allowed to use shared SSH and custom Docker sandboxes, including sign-ins. A single explicit by-user route suffices when no shared provider is the default. The orchestrator remembers the login’s GitHub account ID the first time it serves that owner. Lite uses its local user |
 | `SANDBOX_ALLOW_UNSAFE_SHARING` | `1` allows multiple owners and fork PRs on shared providers. Use only on dedicated infrastructure with mutually trusted owners and code |
 | `SSH_ALLOW_FORKS` | operator opt-in: `1` lets an `ssh` provider also test pull requests from forks. Off by default, because the `ssh` host keeps projects apart only by folder ([Pull requests from forks](#pull-requests-from-forks)) |
@@ -216,6 +219,33 @@ With standard arguments, each sandbox has a separate writable filesystem, proces
 With custom arguments, including privileged mode, host mounts, engine sockets or custom namespaces and networking, set `SANDBOX_TRUSTED_OWNER`. Fork PRs are blocked by default. See [the fork testing override](#pull-requests-from-forks). Only use these settings for code you trust with everything it can reach on the Docker host. Use one dedicated engine for that owner. Lite applies this trusted-code mode to its single local user automatically.
 
 On upgrade to standard isolation, gespann creates fresh sandboxes in place of older containers. Remove the retired containers from the engine after draining their jobs. If you manually remove a new sandbox container, also remove its dedicated Docker network of the same name.
+
+### Tester model relay
+
+The tester's model calls can leave the sandbox through the orchestrator instead of carrying an API key. The sandbox then gets only the relay's address and a token for one agent step. The orchestrator adds the real key and forwards the call to the provider's API host. PR code that reads the sandbox finds the token, never the key.
+
+The token works only for its job, its step and its provider's model API (for example `POST /responses` on `openrouter.ai`). It stops working when the step ends, or after the step's time limit plus a minute (never more than 12 hours). It is useless at the provider itself. While the step runs, code in the sandbox can use it to make model calls through the relay, as it could with the key.
+
+| Tester | Relayed |
+|---|---|
+| Codex on OpenRouter (API key) | yes |
+| Codex on the instance's own endpoint with `CODEX_API_KEY` (Lite and self-host) | yes |
+| Claude Code with an Anthropic API key | yes |
+| Grok with an xAI API key | yes |
+| Claude Code with a Claude subscription token (`claude setup-token`) | no: Anthropic documents gateways for API keys only |
+| GitHub Copilot | no: its CLI talks to GitHub's own Copilot API |
+| Codex or Grok signed in with ChatGPT or xAI | no: the sign-in itself goes into the sandbox |
+
+Where the relay is reachable:
+
+- **Docker on the orchestrator's machine:** on by default. New sandbox containers reach it at `host.docker.internal` (mapped to the host gateway). Containers created by an older version get the key as before until they are recreated.
+- **Orchestrator in a container** (the quickstart): set `MODEL_RELAY_PORT=3741` and publish that port on the Docker bridge gateway, as the quickstart does. Without `MODEL_RELAY_PORT`, the relay is off and keys go into sandboxes as before.
+- **Lite:** on. Sandboxes reach Lite's container on Docker's default bridge. Lite's container calls a custom `CODEX_BASE_URL`, so that endpoint must be reachable from there.
+- **SSH, remote sandbox services, Docker on another host:** set `MODEL_RELAY_URL` to an HTTPS address that every sandbox reaches. Forward `/model/` with its path and headers to the orchestrator's `MODEL_RELAY_PORT`. Turn off response buffering and allow a stream to stay open for as long as an agent step runs. Several orchestrators behind one address must share the database and `SESSION_SECRET`.
+
+When no relay is configured, or a configured `MODEL_RELAY_URL` does not answer the orchestrator's health check when a step starts, the step runs as before: the key goes into the sandbox. When the relay answers the orchestrator but the sandbox cannot reach it, the run stops as "could not test" with the reason. Code in the sandbox must not be able to switch the key back in. When the relay fails during a step (the provider is unreachable, a stream breaks off, a redirect), the run also could not test, and it gives no verdict. Errors from the provider itself (a refused key, a quota) reach the tester as before.
+
+The relay listens on all interfaces of the orchestrator's machine. It answers only `GET /model/healthz` and the model routes of a valid token. It does not follow redirects and limits each request to 64 MB, 16 parallel and 600 per minute per step. It ends streams that stay silent for 5 minutes. It never logs a request body, a response body or a key. Firewall the port from networks other than your sandboxes' if you can.
 
 ### SSH
 

@@ -93,6 +93,11 @@ pub struct Config {
     /// Codex's own endpoint; None: every owner's ChatGPT sign-in.
     pub codex_api: Option<CodexApi>,
     pub health_port: u16,
+    /// `MODEL_RELAY_URL`: the HTTPS address under which sandboxes reach the model relay (every sandbox kind).
+    pub model_relay_url: Option<String>,
+    /// The relay's port on this worker (`MODEL_RELAY_PORT`, default 3741); 0: no relay. Set to 0 at start
+    /// when it cannot listen, so local sandboxes get their credential as before.
+    pub model_relay_port: u16,
     pub production: bool,
     /// Shared providers are restricted to this GitHub login unless sharing was explicitly enabled.
     pub sandbox_trusted_owner: Option<String>,
@@ -216,6 +221,25 @@ impl Config {
             Some(p) => p.parse().map_err(|_| anyhow::anyhow!("HEALTH_PORT {p} is not a port"))?,
             None => 3001,
         };
+        let model_relay_url = match nonempty("MODEL_RELAY_URL") {
+            Some(raw) => {
+                let url = reqwest::Url::parse(&raw).map_err(|e| anyhow::anyhow!("MODEL_RELAY_URL {raw} is not an address: {e}"))?;
+                anyhow::ensure!(
+                    url.scheme() == "https" && url.has_host() && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none(),
+                    "MODEL_RELAY_URL must be an HTTPS address without credentials, a query or a fragment"
+                );
+                Some(url.as_str().trim_end_matches('/').to_owned())
+            }
+            None => None,
+        };
+        // A worker in a container reaches its local sandboxes only through a published port (docs/self-host.md),
+        // so there the relay is off until configured. Lite's sandboxes reach its container directly.
+        let containerized = Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
+        let model_relay_port = match nonempty("MODEL_RELAY_PORT") {
+            Some(p) => p.parse().map_err(|_| anyhow::anyhow!("MODEL_RELAY_PORT {p} is not a port"))?,
+            None if model_relay_url.is_some() || lite || !containerized => 3741,
+            None => 0,
+        };
         let db_path = env("DATABASE_PATH").unwrap_or_else(|| format!("{data_dir}/gespann.sqlite"));
         let session_secret = if secret.is_empty() { local_session_secret(Path::new(&db_path))? } else { explicit_secret };
         Ok(Config {
@@ -235,6 +259,8 @@ impl Config {
             lite_bundled_runner: lite && nonempty("GESPANN_REF").is_none(),
             codex_api,
             health_port,
+            model_relay_url,
+            model_relay_port,
             production,
             sandbox_trusted_owner,
             sandbox_allow_unsafe_sharing,
