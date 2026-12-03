@@ -1,3 +1,4 @@
+import { sizeVideoNotices } from "./size-video-notices.ts";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
@@ -890,8 +891,11 @@ export function createApp(d: AppDeps): Hono<Env> {
     const run = db.run_(Number(c.req.param("id")));
     if (!run) throw new HttpError(404, "run not found");
     const p = project(c, String(run.project_id));
-    const job = db.jobs(p.id, 500).find((j) => j.run_id === run.id);
-    return c.json({ ...run, project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), progress: parseProgress(run.progress), log: job?.log ?? "", waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
+    const job = db.jobOfRun(run.id);
+    const files = JSON.parse(run.files) as string[];
+    const log = job?.log ?? "";
+    const notices = (run.status === "done" || run.status === "failed") && !run.media_cleared ? sizeVideoNotices(log, files) : [];
+    return c.json({ ...run, project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {

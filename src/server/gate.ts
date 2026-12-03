@@ -1,3 +1,4 @@
+import { sizeVideoNotices } from "./size-video-notices.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { recipeTrigger, targetBranches, targetsBase } from "./branches.ts";
 import { renderComment } from "./comment.ts";
@@ -151,12 +152,13 @@ export function gateLine(state: GateState, approvedBy?: string | null): string {
 }
 
 /** The result comment for a finished run, with the gate as it is now. */
-export function runComment(baseUrl: string, run: Run, judged: Judged | null, files: string[], gate: string): string {
+export function runComment(baseUrl: string, run: Run, judged: Judged | null, files: string[], gate: string, log = ""): string {
   return renderComment({
     outcome: run.outcome ?? "FAIL",
     judged,
     error: run.error,
     files,
+    sizeVideoNotices: run.media_cleared ? [] : sizeVideoNotices(log, files),
     fileUrl: (f) => `${baseUrl}/proof/${run.token}/${encodeURIComponent(f)}`,
     runUrl: `${baseUrl}/runs/${run.id}`,
     baseUrl,
@@ -202,7 +204,7 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest): 
   const commentId = d.db.prComment(p.id, pr.number);
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
   if (run) {
-    await upsertComment(d, p, pr.number, runComment(d.baseUrl, run, run.verdict ? (JSON.parse(run.verdict) as Judged) : null, JSON.parse(run.files) as string[], line)).catch(() => undefined);
+    await upsertComment(d, p, pr.number, runComment(d.baseUrl, run, run.verdict ? (JSON.parse(run.verdict) as Judged) : null, JSON.parse(run.files) as string[], line, d.db.jobOfRun(run.id)?.log)).catch(() => undefined);
   } else if (commentId || state === "approved") {
     await upsertComment(d, p, pr.number, line).catch(() => undefined);
   }

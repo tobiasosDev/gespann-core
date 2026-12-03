@@ -424,7 +424,7 @@ const TOOLS: Tool[] = [
       const { run, project } = runOf(d, v, a);
       if (run.status === "queued" || run.status === "running") return { content: [{ type: "text", text: `Run ${run.id} is ${run.status}; the review is written when it ends.` }] };
       if (run.status === "cancelled") return { content: [{ type: "text", text: `Run ${run.id} was cancelled (${run.error ?? "superseded"}); it has no review.` }] };
-      const review = runComment(d.baseUrl, run, judgedOf(run), filesOf(run), "");
+      const review = runComment(d.baseUrl, run, judgedOf(run), filesOf(run), "", d.db.jobOfRun(run.id)?.log);
       // gespann comments only when there is something to read (not for an ungated SKIP), and a post can fail.
       const note = run.comment_id || project.source ? "" : `Not posted on the pull request: gespann wrote no comment for run ${run.id} (outcome ${run.outcome ?? "none"}). This is the review as gespann renders it.\n\n`;
       return { content: [{ type: "text", text: note + review }] };

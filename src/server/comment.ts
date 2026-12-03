@@ -9,6 +9,7 @@ export interface CommentInput {
   error?: string | null;
   /** Files of the run that were kept; proof outside this list is not shown. */
   files: string[];
+  sizeVideoNotices?: string[];
   fileUrl: (file: string) => string;
   runUrl: string;
   /** Where gespann serves its web app; the comment's buttons and icons load from `<baseUrl>/badges/` (web/src/brand.ts). */
@@ -285,7 +286,9 @@ export function renderComment(c: CommentInput): string {
   if (more.length) lines.push("", `**More videos:** ${more.join(" · ")}`);
   // With the mirror, the leading video comes cut to each screen size too.
   const videoCuts = sizeCuts(clip ?? whole ?? "", c.files);
-  if (videoCuts.length > 1 && (clip || !(off && on))) lines.push("", `**Each screen size on its own:** ${videoCuts.map((x) => `[${x.size.name}](${c.fileUrl(x.file)})`).join(" · ")}`);
+  if (videoCuts.length && (clip || !(off && on))) lines.push("", `**Each screen size on its own:** ${videoCuts.map((x) => `[${x.size.name}](${c.fileUrl(x.file)})`).join(" · ")}`);
+
+  if (c.sizeVideoNotices?.length) lines.push("", "**Screen-size videos**", ...c.sizeVideoNotices.map((note) => `- ${note}`));
 
   // Screenshots already side by side above are not repeated here.
   const proofs = [...new Set([...checks.flatMap((x) => x.proof ?? []), ...(v?.goals ?? []).flatMap((g) => g.proof ?? []), ...(v?.proof ?? [])])].filter((f) => IMAGE.test(f) && c.files.includes(f) && !sideBySide.shown.has(f) && !compared.shown.has(f));

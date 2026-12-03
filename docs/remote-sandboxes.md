@@ -30,7 +30,7 @@
 | `GET /sandboxes/:id/file?path=P` | – | `{ content }` or 404 | A text file. |
 | `PUT /sandboxes/:id/file` | `{ path, base64 }` | `{}` | Writes a file (parent directories exist), replacing it. |
 | `GET /sandboxes/:id/download?path=P` | – | the raw bytes | A file of any size and type (screenshots, the run's video). |
-| `POST /sandboxes/:id/recording` | `{ file }` | `{}` | Starts recording the sandbox's screen to an mp4 at `file`. An error says why there is no recording; the run goes on without one. Per-size proof reads each tile’s bounds from the recorded frames, so a browser resize can change the layout during a recording. Frames without both corners of a tile are left out of that tile’s cut-out. |
+| `POST /sandboxes/:id/recording` | `{ file }` | `{}` | Starts recording the sandbox's screen to an mp4 at `file`. An error says why there is no recording; the run goes on without one. For per-size proof, write the first frame’s Unix timestamp in seconds (fractional seconds allowed) to `<file>.start`, using the sandbox clock. Gespann aligns that timestamp with the mirror’s layout changes and scales the crop to the recording’s resolution. When a provider has no timestamp or the mirror has no geometry for a stretch, the cut-outs show the full screen for that time. |
 | `DELETE /sandboxes/:id/recording` | – | `{}` | Stops it and finishes the file. |
 
 ## What the sandbox needs

@@ -7,8 +7,8 @@ import { MARKER, type MirrorLayout, parseLayout } from "./mirror.ts";
  * Each screen size cut out of the mirror's screenshots and video, so a reviewer sees every size on
  * its own and large enough. The mirror page writes where its frames sit (`work/mirror-layout.json`);
  * `gespann shot` finds the page on the screen by its marker, saves `<shot>.size-<id>.png` per size
- * and the frames' place on the screen (`work/mirror-crops.json`) for older workers. The current
- * orchestrator reads the video frames directly using mirror-video.ts.
+ * and the frames' place on the screen (`work/mirror-crops.json`) for older workers. Videos
+ * use the display geometry recorded separately by the mirror (mirror-video.ts).
  */
 export const MIRROR_LAYOUT = "mirror-layout.json";
 export const MIRROR_CROPS = "mirror-crops.json";

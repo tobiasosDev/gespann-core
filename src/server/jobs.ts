@@ -126,7 +126,7 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
       }
       log(`merge gate: ${state}`);
     }
-    const body = runComment(d.config.baseUrl, run, judged, files, gateText);
+    const body = runComment(d.config.baseUrl, run, judged, files, gateText, d.db.jobOfRun(run.id)?.log);
     const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
     const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
     const checkId = d.db.run_(run.id)?.check_run_id ?? run.check_run_id;

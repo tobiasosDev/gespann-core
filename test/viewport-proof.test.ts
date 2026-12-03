@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { mirrorCanvas, startMirror } from "../src/verify/mirror.ts";
+import { MIRROR_TIMELINE, mirrorCanvas, startMirror } from "../src/verify/mirror.ts";
 import { MIRROR_CROPS, MIRROR_LAYOUT, sizeFile, type Crops } from "../src/verify/sizes.ts";
 import { viewportsOf } from "../src/verify/viewports.ts";
 
@@ -56,29 +56,53 @@ test("viewport proofs keep all four frames on a 2169×2160 Xvfb display", { time
   const { captureMirror } = await import(fixture.href);
   const shot = join(dir, "out", "screen.png");
   const raw = join(dir, "recording.mp4");
+  const clock = raw + ".start";
   await captureMirror(mirror.url, "/", shot, mirrorCanvas(viewports), viewports.map(({ name, width, height }) => ({
     label: `${name} ${width}x${height}`,
     width,
     height,
   })), true, async (send: (method: string, params: object) => Promise<{ windowId: number }>) => {
     const recorder = spawn("ffmpeg", [
-      "-nostdin", "-v", "error", "-f", "x11grab", "-draw_mouse", "0", "-framerate", "5", "-i", process.env.DISPLAY!,
+      "-nostdin", "-nostats", "-f", "x11grab", "-draw_mouse", "0", "-framerate", "5", "-i", process.env.DISPLAY!,
       "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-preset", "veryfast", "-threads", "2",
       "-crf", "26", "-pix_fmt", "yuv420p", raw,
-    ], { stdio: ["ignore", "ignore", "inherit"] });
+    ], { stdio: ["ignore", "ignore", "pipe"] });
+    let captureLog = "";
+    recorder.stderr.on("data", (chunk: Buffer) => { captureLog += chunk.toString(); });
     const recorded = once(recorder, "exit");
     try {
-      await delay(1600);
+      await delay(1000);
+      // Cover the screenshot marker and the lower-left corner of each pane
+      // where the former video markers used to sit. Keep them covered across the resize.
+      await send("Runtime.evaluate", { expression: `
+        document.querySelectorAll(".marker").forEach((el) => el.style.visibility = "hidden");
+        gespannMirror.frames.forEach(({ wrap, box }) => {
+          const overlay = document.createElement("div");
+          overlay.className = "cover-corner";
+          overlay.style.cssText = "position:absolute;z-index:100;left:0;width:42px;height:14px;background:#202126";
+          box.after(overlay);
+          overlay.style.top = "100%";
+          wrap.style.overflow = "visible";
+        })` });
+      await delay(600);
       const { windowId } = await send("Browser.getWindowForTarget", {});
       await send("Browser.setWindowBounds", { windowId, bounds: { left: 120, top: 80, width: 1500, height: 1200 } });
       await send("Runtime.evaluate", { expression: `gespannMirror.frames.forEach(({ el }) => {
         el.contentDocument.documentElement.style.background = "rgb(206,84,49)";
       })` });
-      await delay(1800);
+      await delay(600);
+      // The window now has browser chrome. A trusted pointer event establishes
+      // the page's exact screen origin. Until then the overview is retained.
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 110 });
+      await send("Runtime.evaluate", { expression: 'document.querySelectorAll(".cover-corner").forEach((el) => el.remove())' });
+      await delay(1600);
     } finally {
       recorder.kill("SIGTERM");
       const [status] = await recorded;
-      assert.equal(status, 255); // ffmpeg finishes the MP4 on SIGTERM.
+      assert.equal(status, 255, captureLog); // ffmpeg finishes the MP4 on SIGTERM.
+      const start = /start: (\d+\.\d+)/.exec(captureLog)?.[1];
+      assert.ok(start, captureLog);
+      writeFileSync(clock, start);
     }
   });
 
@@ -97,24 +121,33 @@ test("viewport proofs keep all four frames on a 2169×2160 Xvfb display", { time
     "-f", "rawvideo", "-",
   ]);
   assert.ok(rightEdge[1]! > 140 && rightEdge.at(-2)! < 50, `the fixed screenshot crop loses the desktop's right edge after resize (first ${[...rightEdge.subarray(0,3)]}, last ${[...rightEdge.subarray(-3)]})`);
-  const prefix = join(dir, "work", "mirror-video");
-  execFileSync("gespann", ["mirror-video-tracks", raw, prefix, "0", "-", "2168", "2160",
-    ...frames.map(({ id, w, h }) => `${id}:${w & ~1}:${h & ~1}`),
-  ]);
-  for (const { id, w, h } of frames) {
-    const filter = readFileSync(`${prefix}-${id}.filter`, "utf8");
-    const pixels = execFileSync("ffmpeg", [
-      "-v", "error", "-i", raw, "-filter_complex", `[0:v]null[${id}-in];${filter};[${id}-out]format=rgb24,crop=1:1:${(w & ~1) - 8}:${h >> 1}[edge]`,
-      "-map", "[edge]", "-fps_mode", "vfr", "-f", "rawvideo", "-",
-    ], { timeout: 20_000 });
-    assert.equal(pixels.length, rightEdge.length, `${id} has a full view on every recorded frame`);
-    let before = 0, after = 0;
-    for (let i = 0; i < pixels.length; i += 3) {
-      const r = pixels[i]!, g = pixels[i + 1]!;
-      if (g > 145 && r < 65) before++;
-      else if (r > 175 && g < 115) after++;
-      else assert.fail(`${id} loses its right edge at frame ${i / 3}: ${[...pixels.subarray(i, i + 3)]}`);
-    }
-    assert.ok(before >= 4 && after >= 4, `${id} shows both page colors across the two layouts (${before}, ${after})`);
+  const half = join(dir, "half.mp4");
+  execFileSync("ffmpeg", ["-v", "error", "-i", raw, "-vf", "scale=1084:1080", "-threads", "2", half]);
+  for (const [input, vw, vh] of [[raw, "2168", "2160"], [half, "1084", "1080"]] as const) {
+    await t.test(input === raw ? "keeps frames when corners are covered" : "keeps every size when the recorder downsamples", () => {
+      const prefix = join(dir, "work", "mirror-video");
+      execFileSync("gespann", ["mirror-video-tracks", join(dir, "work", MIRROR_TIMELINE), clock, prefix, "0", String(rightEdge.length / 15), vw, vh,
+        ...frames.map(({ id, w, h }) => `${id}:${w & ~1}:${h & ~1}`),
+      ]);
+      for (const { id, w, h } of frames) {
+        const filter = readFileSync(`${prefix}-${id}.filter`, "utf8");
+        assert.equal(readFileSync(`${prefix}-${id}.overview`, "utf8"), "", `${id} flags the overview fallback`);
+        const pixels = execFileSync("ffmpeg", [
+          "-v", "error", "-i", input, "-filter_complex", `[0:v]null[${id}-in];${filter};[${id}-out]format=rgb24,crop=1:1:${(w & ~1) - 8}:${h >> 1}[edge]`,
+          "-map", "[edge]", "-fps_mode", "vfr", "-f", "rawvideo", "-",
+        ], { timeout: 20_000 });
+        assert.equal(pixels.length, rightEdge.length, `${id} has a full view on every recorded frame`);
+        let before = 0, after = 0, overview = 0;
+        for (let i = 0; i < pixels.length; i += 3) {
+          const r = pixels[i]!, g = pixels[i + 1]!;
+          if (g > 145 && r < 65) before++;
+          else if (r > 175 && g < 115) after++;
+          else if (r < 65 && g < 65) overview++;
+          else assert.fail(`${id} loses its right edge at frame ${i / 3}: ${[...pixels.subarray(i, i + 3)]} ${filter} ${readFileSync(clock, "utf8")} ${readFileSync(join(dir, "work", MIRROR_TIMELINE), "utf8")}`);
+        }
+        assert.ok(overview >= 1 && overview <= 5, `${id}: ${overview} full frames while geometry is unknown`);
+        assert.ok(before >= 4 && after >= 4, `${id} shows both page colors across the two layouts (${before}, ${after})`);
+      }
+    });
   }
 });

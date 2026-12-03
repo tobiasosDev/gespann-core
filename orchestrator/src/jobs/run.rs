@@ -24,7 +24,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, video_crops, tagged_video_sizes, MIRROR_CROPS, MIRROR_LAYOUT, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -836,16 +836,18 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
                 None => windows(db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref())).as_ref(), poll),
             };
             // With the mirror, each screen size cut out on its own, for the run page and PR comment.
-            let layout = sb.read_file(&b.id, &format!("{dir}/work/{MIRROR_LAYOUT}")).await.ok().flatten();
-            let size_cut = |id: String, w, h, x, y, tagged| SizeCut {
-                change: size_file(CLIP, &id), whole: size_file("recording.mp4", &id),
-                w, h, x, y, track: if tagged { Some(id) } else { None },
-            };
-            let sizes: Vec<SizeCut> = if let Some(sizes) = tagged_video_sizes(layout.as_deref()) {
-                sizes.into_iter().map(|(id, w, h)| size_cut(id, w, h, 0, 0, true)).collect()
+            let viewports: Vec<Viewport> = db.step_get(cx.job.id, &format!("a{n}.screen"))?
+                .map(|stored| serde_json::from_str(&stored)).transpose()?.unwrap_or_default();
+            let sizes: Vec<SizeCut> = if viewports.len() > 1 {
+                viewports.into_iter().map(|v| {
+                    cx.log(&format!("size video {} expected", v.id));
+                    SizeCut {
+                        change: size_file(CLIP, &v.id), whole: size_file("recording.mp4", &v.id),
+                        w: v.width & !1, h: v.height & !1, id: v.id,
+                    }
+                }).collect()
             } else {
-                let crops = sb.read_file(&b.id, &format!("{dir}/work/{MIRROR_CROPS}")).await.ok().flatten();
-                video_crops(crops.as_deref()).into_iter().map(|c| size_cut(c.id, c.w, c.h, c.x, c.y, false)).collect()
+                vec![]
             };
             // The gespann intro and outro, since the videos are linked from public PRs. Without them the
             // videos are still made, plain.
@@ -861,7 +863,10 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
                     if branded > 0 {
                         cx.log(&format!("{branded} videos open and end with the gespann intro and outro"));
                     }
-                    for line in r.tail.lines().filter(|l| l.starts_with("not branded") || l.starts_with("no size video")) {
+                    for line in r.tail.lines().filter(|l| l.starts_with("size video ")) {
+                        cx.log(line);
+                    }
+                    for line in r.tail.lines().filter(|l| l.starts_with("not branded")) {
                         cx.log(&format!("✗ {}", cut(line, 300)));
                     }
                     // The PR comment's GIF of the tester's path. Without one the comment stays as it was.
@@ -1106,6 +1111,11 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 }
                 Err(e) => {
                     cx.log(&format!("✗ no recording of this run: {e:#}"));
+                    if viewports.len() > 1 {
+                        for v in viewports {
+                            cx.log(&format!("size video {} no-recording", v.id));
+                        }
+                    }
                     Ok(false)
                 }
             }
