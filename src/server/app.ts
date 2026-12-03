@@ -1258,20 +1258,28 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
       return;
     }
     const latest = d.db.runsOfPr(p.id, pr.number, 1)[0];
-    const authorDraft = pr.draft && !hold?.held;
-    const retargeted = latest && latest.base_ref !== pr.base.ref;
-    const draftIneligible = authorDraft && latest?.automatic;
-    if (retargeted || draftIneligible) {
+    const previousTarget = hold?.target_branch ?? latest?.base_ref;
+    const retargeted = previousTarget !== undefined && previousTarget !== pr.base.ref;
+    if ((retargeted && latest?.base_ref !== pr.base.ref) || (pr.draft && !hold?.held && latest?.automatic)) {
       const reason = retargeted ? "the pull request changed target branch" : "the pull request became a draft";
-      const obsolete = d.db.supersedeRuns(p.id, pr.number, reason);
-      if (retargeted && latest.head === pr.head.sha && latest.status === "done") obsolete.push(latest);
-      for (const run of obsolete) await neutralizeObsoleteCheck(d, p, run, reason).catch((err: Error) => logError("obsolete-check", err));
-      if (retargeted && d.db.prComment(p.id, pr.number)) await refreshComment(deps, p, pr);
+      for (const run of d.db.supersedeRuns(p.id, pr.number, reason)) {
+        await neutralizeObsoleteCheck(d, p, run, reason).catch((err: Error) => logError("obsolete-check", err));
+      }
     }
-    // The gate no longer applies (the label came off, or the PR now goes into a branch gespann does
-    // not test): release a held PR and say so, before any trigger logic can fail.
-    if (hold?.held && !gated(p, pr)) {
-      await applyGate(deps, p, pr);
+    if (retargeted) {
+      const old = d.db.runForHead(p.id, pr.number, pr.head.sha);
+      d.db.invalidateTestsAgainstOtherBranches(p.id, pr.number, pr.base.ref);
+      if (old?.status === "done" && old.base_ref !== pr.base.ref) {
+        await neutralizeObsoleteCheck(d, p, old, "the pull request changed target branch").catch((err: Error) => logError("obsolete-check", err));
+      }
+    }
+    // Release a draft made by the gate before checking whether to queue a test.
+    const releasing = hold?.held && !gated(p, pr);
+    if (releasing) await applyGate(deps, p, pr);
+    if (retargeted) {
+      await refreshComment(deps, p, pr, { retargeted: true });
+      d.db.recordRetarget(p.id, pr.number, pr.base.ref);
+    } else if (releasing) {
       await refreshComment(deps, p, pr);
     }
     if (action === "unlabeled" && label === GATE_LABEL && !gated(p, pr)) return;
@@ -1298,7 +1306,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     }
     const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
     // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
-    if (retargeted || !known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr, true);
+    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr, true);
     await holdPr();
   });
 }

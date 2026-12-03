@@ -204,20 +204,23 @@ export async function upsertComment(d: GateDeps, p: Project, pr: number, body: s
  * or changed target branches). Without a result yet, the comment is just the gate line; the result
  * replaces it later.
  */
-export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest): Promise<void> {
+export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, { retargeted = false } = {}): Promise<void> {
   const state = gateState(d.db, p, pr);
   const off = !p.gate
     ? "The merge gate was switched off: the PR is no longer held."
     : offTarget(p, pr)
       ? `gespann does not test pull requests into \`${pr.base.ref}\`: the PR is no longer held.`
       : "The `gespann` label was removed: the PR is no longer held.";
-  const line = state === "off" ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by);
+  const line = state === "off" && !retargeted ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by);
   const commentId = d.db.prComment(p.id, pr.number);
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
-  if (run && matchesPull(run, pr)) {
+  if (run && !run.obsolete && matchesPull(run, pr)) {
     await upsertComment(d, p, pr.number, runComment(d.baseUrl, run, run.verdict ? (JSON.parse(run.verdict) as Judged) : null, JSON.parse(run.files) as string[], line)).catch(() => undefined);
+  } else if (retargeted && commentId) {
+    const next = offTarget(p, pr) ? "Automatic testing does not cover this branch." : "Waiting for a test result for this target branch.";
+    await upsertComment(d, p, pr.number, [`The target branch changed to \`${pr.base.ref}\`. The earlier result no longer applies. ${next}`, line].filter(Boolean).join("\n\n")).catch(() => undefined);
   } else if (commentId || state === "approved") {
-    await upsertComment(d, p, pr.number, line || "Waiting for a test result for this head and target branch.").catch(() => undefined);
+    await upsertComment(d, p, pr.number, line).catch(() => undefined);
   }
 }
 

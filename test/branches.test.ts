@@ -247,6 +247,63 @@ test("retargeting out of scope cancels the old test and its late result cannot u
   assert.equal(gh.conclusions.at(-1), "neutral");
 });
 
+async function finishPassingTest(t: ReturnType<typeof setup>) {
+  await t.send({ action: "opened", pull_request: t.gh.current });
+  const run = t.db.runs(t.id)[0]!;
+  t.db.updateRun(run.id, { status: "done", outcome: "PASS" });
+  const judged = judge(JSON.stringify({ verdict: "PASS", summary: "Works.", checks: [{ expect: "Works", observed: "Works", result: "pass", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
+  await report({ db: t.db, config: t.config, github: () => t.gh as unknown as Github }, t.db.project(t.id)!, t.db.run_(run.id)!, judged, ["a.png"], () => {});
+  assert.match(t.gh.comments.at(-1) ?? "", /Works/);
+  return run;
+}
+
+test("retargeting a completed test with the gate off explains what happens on the new target", async () => {
+  for (const [recipe, message] of [["main", /automatic testing does not cover/i], ["main,develop", /waiting for a test result/i]] as const) {
+    const t = setup(RECIPE(recipe));
+    await finishPassingTest(t);
+    t.gh.current = pr("develop");
+    await t.send({ action: "edited", changes: { base: {} }, pull_request: t.gh.current });
+    const comment = t.gh.comments.at(-1) ?? "";
+    assert.match(comment, /target branch changed to `develop`.*earlier result no longer applies/);
+    assert.match(comment, message);
+  }
+});
+
+test("later webhooks on the same excluded target leave the neutral check and retarget note alone", async () => {
+  const t = setup(RECIPE("main"));
+  await finishPassingTest(t);
+  t.gh.current = pr("develop");
+  await t.send({ action: "edited", changes: { base: {} }, pull_request: t.gh.current });
+  assert.equal(t.gh.conclusions.at(-1), "neutral");
+  const checks = t.gh.conclusions.length;
+  const comments = t.gh.comments.length;
+  await t.send({ action: "edited", changes: { base: {} }, pull_request: t.gh.current });
+  await t.send({ action: "labeled", label: { name: "gespann" }, pull_request: t.gh.current });
+  t.gh.current = pr("develop", { head: { ...t.gh.current.head, sha: "c".repeat(40) } });
+  await t.send({ action: "synchronize", pull_request: t.gh.current });
+  assert.equal(t.gh.conclusions.length, checks);
+  assert.equal(t.gh.comments.length, comments);
+  assert.equal(t.runs(), 1);
+});
+
+test("returning to the original target at the same head replaces the neutralized test", async () => {
+  const t = setup(RECIPE("main"));
+  const first = await finishPassingTest(t);
+  t.gh.current = pr("develop");
+  await t.send({ action: "edited", changes: { base: {} }, pull_request: t.gh.current });
+  assert.equal(t.gh.conclusions.at(-1), "neutral");
+  t.gh.current = pr("main");
+  await t.send({ action: "edited", changes: { base: {} }, pull_request: t.gh.current });
+  const [fresh, historical] = t.db.runs(t.id);
+  assert.equal(fresh?.status, "queued");
+  assert.equal(fresh?.base_ref, "main");
+  assert.equal(fresh?.head, first.head);
+  assert.equal(historical?.id, first.id);
+  assert.equal(historical?.outcome, "PASS");
+  assert.deepEqual(t.gh.calls, ["check", "check"]);
+  assert.match(t.gh.comments.at(-1) ?? "", /target branch changed to `main`/);
+});
+
 test("an author draft pauses automatic testing and an explicit test of a draft can still run", async () => {
   const { db, gh, api, send, id } = setup();
   await send({ action: "opened", pull_request: gh.current });

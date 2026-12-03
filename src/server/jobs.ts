@@ -117,7 +117,8 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
     let gateText = "";
     const pull = await gh.pull(p.installation_id, p.repo, run.pr).catch(() => null);
     const latest = d.db.runsOfPr(p.id, run.pr, 1)[0];
-    if (d.db.run_(run.id)?.status === "cancelled") return;
+    const stored = d.db.run_(run.id);
+    if (stored?.status === "cancelled" || stored?.obsolete) return;
     const obsolete = pull?.head.sha === run.head && (!matchesPull(run, pull) || (run.automatic && !automaticTestAllowed(d.db, p, pull)));
     const current = pull?.state === "open" && matchesPull(run, pull) && !obsolete && latest?.id === run.id;
     if (pull && current && gated(p, pull)) {
@@ -133,7 +134,7 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
     const body = runComment(d.config.baseUrl, run, judged, files, gateText);
     const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
     const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
-    const checkId = d.db.run_(run.id)?.check_run_id ?? run.check_run_id;
+    const checkId = stored?.check_run_id ?? run.check_run_id;
     if (checkId && obsolete) {
       const reason = matchesPull(run, pull) ? "the pull request is outside automatic testing" : "the pull request changed target branch";
       await neutralizeObsoleteCheck(gate, p, { ...run, check_run_id: checkId }, reason).catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
