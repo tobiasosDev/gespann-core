@@ -19,12 +19,12 @@ export async function until(read, description, timeout = 6_000) {
   }
 }
 
-export function start(t, command, args, env) {
+export function start(t, command, args, env, { pause = false } = {}) {
   // Pass only the fixture's settings. No inherited deployment config, model keys or proxies.
   const child = spawn(command, args, {
     cwd: root,
     env: { PATH: process.env.PATH, SESSION_SECRET: sessionSecret, TOKIO_WORKER_THREADS: "2", ...env },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [pause ? "pipe" : "ignore", "pipe", "pipe"],
   });
   const lines = [];
   for (const stream of [child.stdout, child.stderr]) {
@@ -44,6 +44,7 @@ export function start(t, command, args, env) {
   const matching = (pattern) => lines.map((line) => line.match(pattern)).find(Boolean);
   return {
     stop, exited,
+    unblock: () => child.stdin.end("\n"),
     async wait(pattern) {
       try {
         return await until(() => {
