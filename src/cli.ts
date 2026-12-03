@@ -280,6 +280,16 @@ export async function main(argv: string[]): Promise<void> {
   }
   if (cmd === "serve") return (await import("./server/main.ts")).serve();
   if (cmd === "mirror") return cmdMirror(args);
+  if (cmd === "mirror-video-tracks") {
+    const [, raw, prefix, from, length, width, height, ...sizes] = args._;
+    if (!raw || !prefix || !from || !length || !width || !height) throw new Error("Missing mirror recording arguments");
+    const tiles = sizes.map((size) => {
+      const [id, w, h] = size.split(":");
+      if (!id || !viewportsOf(id).some((v) => v.id === id) || !w || !h || !/^\d{2,4}$/.test(w) || !/^\d{2,4}$/.test(h)) throw new Error("Invalid mirror recording size");
+      return { id, w: Number(w), h: Number(h) };
+    });
+    return (await import("./verify/mirror-video.ts")).trackMirrorVideo(raw, prefix, from, length, Number(width), Number(height), tiles);
+  }
   if (cmd === "proxy") return cmdProxy(args, false);
   if (cmd === "verify" && args._[1] === "proxy") return cmdProxy(args, true);
   if (cmd === "lite") return liteCommand(args._[1], args.flags, say);

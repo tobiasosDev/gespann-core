@@ -338,6 +338,7 @@ pub fn parse_progress(raw: Option<&str>) -> Option<Progress> {
 
 /// Where `gespann shot` wrote the mirror's frames on the screen (`MIRROR_CROPS` in sizes.ts), in the run's work dir.
 pub const MIRROR_CROPS: &str = "mirror-crops.json";
+pub const MIRROR_LAYOUT: &str = "mirror-layout.json";
 
 /// One size's frame on the screen, in screen pixels.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -376,6 +377,33 @@ pub fn video_crops(raw: Option<&str>) -> Vec<Crop> {
             (w >= 16 && h >= 16).then_some(Crop { id: f.id, x, y, w, h })
         })
         .collect()
+}
+
+/// Output dimensions for tagged recordings. Include every size on the mirror, even
+/// when the tester took no stills or a size was off screen in the last screenshot.
+pub fn tagged_video_sizes(raw: Option<&str>) -> Option<Vec<(String, u32, u32)>> {
+    #[derive(Deserialize)]
+    struct Layout {
+        #[serde(rename = "videoTags")]
+        video_tags: bool,
+        dpr: f64,
+        frames: Vec<Frame>,
+    }
+    #[derive(Deserialize)]
+    struct Frame {
+        id: String,
+        w: f64,
+        h: f64,
+    }
+    let layout: Layout = serde_json::from_str(raw?).ok()?;
+    layout.video_tags.then(|| {
+        layout.frames.into_iter().filter_map(|f| {
+            let w = ((f.w * layout.dpr).round() as u32) & !1;
+            let h = ((f.h * layout.dpr).round() as u32) & !1;
+            let size = viewports_of(&f.id);
+            (size.len() == 1 && size[0].id == f.id && (16..=8192).contains(&w) && (16..=8192).contains(&h)).then_some((f.id, w, h))
+        }).collect()
+    })
 }
 
 /// `change.mp4` cut to the size `phone-s`: `change.size-phone-s.mp4` (`sizeFile` in sizes.ts).

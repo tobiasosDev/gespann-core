@@ -7,8 +7,8 @@ import { MARKER, type MirrorLayout, parseLayout } from "./mirror.ts";
  * Each screen size cut out of the mirror's screenshots and video, so a reviewer sees every size on
  * its own and large enough. The mirror page writes where its frames sit (`work/mirror-layout.json`);
  * `gespann shot` finds the page on the screen by its marker, saves `<shot>.size-<id>.png` per size
- * and the frames' place on the screen (`work/mirror-crops.json`), from which the orchestrator cuts
- * `<video>.size-<id>.mp4` (orchestrator/src/jobs/run.rs).
+ * and the frames' place on the screen (`work/mirror-crops.json`) for older workers. The current
+ * orchestrator reads the video frames directly using mirror-video.ts.
  */
 export const MIRROR_LAYOUT = "mirror-layout.json";
 export const MIRROR_CROPS = "mirror-crops.json";
@@ -110,7 +110,7 @@ export function cutSizes(file: string, display: string): string[] {
     return [];
   }
   renameSync(`${resolve(file)}.tmp.png`, resolve(file));
-  // The video is cut the same way: the window does not move during a run.
+  // Kept for workers that still cut recordings using the screenshot coordinates.
   writeFileSync(join(work, MIRROR_CROPS), `${JSON.stringify({ screen, frames: crops } satisfies Crops)}\n`);
   return names.filter((n) => existsSync(join(out, n)));
 }

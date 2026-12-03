@@ -22,7 +22,7 @@ export function requestedScreens(prompt, mirror) {
   return { viewports, canvas: { width: Number(together.width), height: Number(together.height) } };
 }
 
-export async function captureMirror(mirror, path, file, canvas, viewports, onDisplay = false) {
+export async function captureMirror(mirror, path, file, canvas, viewports, onDisplay = false, afterShot) {
   const url = new URL(mirror);
   if (path !== "/") url.searchParams.set("path", path);
   // The mirror keeps the non-driving iframes inside closed shadow roots.
@@ -31,7 +31,7 @@ export async function captureMirror(mirror, path, file, canvas, viewports, onDis
     width: el.contentWindow.innerWidth,
     height: el.contentWindow.innerHeight,
     heading: el.contentDocument.querySelector('h1')?.textContent,
-  }))`, onDisplay);
+  }))`, onDisplay, afterShot);
   if (frames.length !== viewports.length || viewports.some(({ label, width, height }, index) => {
     const frame = frames[index];
     return frame.label !== label || frame.width !== width || frame.height !== height;
@@ -54,7 +54,7 @@ async function* devtoolsMessages(stream) {
   }
 }
 
-async function capturePage(url, file, { width, height }, expression, onDisplay = false) {
+async function capturePage(url, file, { width, height }, expression, onDisplay = false, afterShot) {
   // Kiosk mode hides Chrome's toolbar on Xvfb but does not size its window.
   // Use the real display and let the mirror fit its frames to the visible viewport.
   const window = onDisplay ? displayWindow() : ["--headless"];
@@ -115,6 +115,7 @@ async function capturePage(url, file, { width, height }, expression, onDisplay =
       await new Promise((resolve) => setTimeout(resolve, 2000));
       execFileSync("gespann", ["shot", file], { timeout: 30000, stdio: "pipe" });
       if (!existsSync(join(dirname(file), "..", "work", "mirror-crops.json"))) throw new Error("Mirror crop metadata was not captured on the display.");
+      await afterShot?.(send);
     } else {
       const { data } = await send("Page.captureScreenshot", { format: "png" });
       writeFileSync(file, Buffer.from(data, "base64"));
@@ -133,7 +134,7 @@ async function capturePage(url, file, { width, height }, expression, onDisplay =
   }
 }
 
-function displayWindow() {
+export function displayWindow() {
   const info = execFileSync("xdpyinfo", [], { encoding: "utf8", timeout: 5000 });
   const dimensions = /dimensions:\s+(\d+)x(\d+) pixels/.exec(info);
   if (!dimensions) throw new Error("Could not read the sandbox display dimensions.");

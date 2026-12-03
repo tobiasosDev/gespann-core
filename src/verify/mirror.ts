@@ -3,7 +3,7 @@ import { createServer, type IncomingHttpHeaders, type IncomingMessage, request a
 import { request as httpsRequest } from "node:https";
 import type { AddressInfo, Socket } from "node:net";
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
-import type { Viewport } from "./viewports.ts";
+import { VIEWPORTS, type Viewport } from "./viewports.ts";
 
 /**
  * The mirror: the copy at every chosen screen size at once, side by side, like Responsively or
@@ -31,9 +31,22 @@ export const MARKER: readonly (readonly [number, number, number])[] = [
   [2, 253, 1],
 ];
 
+/** Lossy video needs larger markers than the screenshot. The two color tags touch opposite
+ * corners of a frame. Colors identify the size independently of its position on the screen. */
+export const VIDEO_TAG = {
+  cell: 14,
+  first: [250, 30, 235],
+  last: [25, 240, 220],
+  colors: [
+    [245, 38, 36], [41, 219, 35], [33, 70, 245],
+    [247, 224, 36], [246, 132, 28], [125, 40, 244],
+  ],
+} as const;
+
 /** Where each size's frame sits in the mirror page, in CSS px from the page's top left; the mirror writes it on every layout. */
 export interface MirrorLayout {
   dpr: number;
+  videoTags?: true;
   frames: { id: string; x: number; y: number; w: number; h: number }[];
 }
 
@@ -266,12 +279,12 @@ export async function startMirror(o: MirrorOptions): Promise<Mirror> {
 /** The layout the page posted, if it is one: numbers only, at most a few dozen frames. */
 export function parseLayout(raw: string): MirrorLayout | null {
   try {
-    const v = JSON.parse(raw) as { dpr?: unknown; frames?: unknown };
+    const v = JSON.parse(raw) as { dpr?: unknown; videoTags?: unknown; frames?: unknown };
     const num = (x: unknown) => typeof x === "number" && Number.isFinite(x);
     if (!num(v.dpr) || (v.dpr as number) <= 0 || !Array.isArray(v.frames) || v.frames.length > 20) return null;
     const frames = (v.frames as Record<string, unknown>[]).filter((f) => typeof f?.id === "string" && /^[a-z0-9-]{1,40}$/.test(f.id) && ["x", "y", "w", "h"].every((k) => num(f[k])));
     if (frames.length !== v.frames.length) return null;
-    return { dpr: v.dpr as number, frames: frames.map((f) => ({ id: f.id as string, x: f.x as number, y: f.y as number, w: f.w as number, h: f.h as number })) };
+    return { dpr: v.dpr as number, ...(v.videoTags === true ? { videoTags: true } : {}), frames: frames.map((f) => ({ id: f.id as string, x: f.x as number, y: f.y as number, w: f.w as number, h: f.h as number })) };
   } catch {
     return null;
   }
@@ -281,7 +294,8 @@ const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt
 
 /** The mirror page: the bar, one frame per size, and the script that repeats steps between them. */
 export function mirrorPage(c: { viewports: Viewport[]; path: string; note: string; report?: string }): string {
-  const config = JSON.stringify({ viewports: c.viewports, path: c.path, note: c.note, report: c.report, layout: LAYOUT }).replace(/</g, "\\u003c");
+  const tags = Object.fromEntries(VIEWPORTS.map((v, i) => [v.id, [VIDEO_TAG.first, VIDEO_TAG.colors[i], VIDEO_TAG.last]]));
+  const config = JSON.stringify({ viewports: c.viewports, path: c.path, note: c.note, report: c.report, layout: LAYOUT, tags }).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -304,6 +318,10 @@ html,body{margin:0;height:100%;background:#1f2023;color:#e8e8ea;font:13px/1.4 sy
 .frame .label .warn{color:#ffb86b}
 .frame .box{position:relative;overflow:hidden;background:#fff;outline:1px solid #45464c}
 .frame.leader .box{outline:2px solid #7ee0a1}
+.video-tag{position:absolute;display:grid;grid-template-columns:repeat(3,${VIDEO_TAG.cell}px);z-index:1;pointer-events:none}
+.video-tag i{width:${VIDEO_TAG.cell}px;height:${VIDEO_TAG.cell}px}
+.video-tag.start{right:0;top:${LAYOUT.label - VIDEO_TAG.cell}px}
+.video-tag.end{left:0;top:100%}
 .marker{position:fixed;top:0;width:1px;height:1px;z-index:2147483647;pointer-events:none}
 </style>
 </head>
@@ -369,7 +387,7 @@ const CLIENT = String.raw`
   // Where each frame sits, for cutting each size out of screenshots and the video (sizes.ts).
   function report() {
     if (!cfg.report) return;
-    var body = JSON.stringify({ dpr: window.devicePixelRatio || 1, frames: frames.map(function (f) {
+    var body = JSON.stringify({ dpr: window.devicePixelRatio || 1, videoTags: true, frames: frames.map(function (f) {
       var r = f.box.getBoundingClientRect();
       return { id: f.v.id, x: r.left, y: r.top, w: r.width, h: r.height };
     }) });
@@ -728,6 +746,21 @@ const CLIENT = String.raw`
     el.title = v.name + " " + v.width + "x" + v.height;
     el.width = v.width; el.height = v.height;
     el.style.cssText = "border:0;display:block;background:#fff;transform-origin:0 0;width:" + v.width + "px;height:" + v.height + "px";
+    var colors = cfg.tags[v.id];
+    if (colors) {
+      ["start", "end"].forEach(function (corner) {
+        var tag = document.createElement("span");
+        tag.className = "video-tag " + corner;
+        tag.setAttribute("aria-hidden", "true");
+        var start = corner === "start";
+        [colors[start ? 0 : 2], colors[1], colors[start ? 2 : 0]].forEach(function (color) {
+          var cell = document.createElement("i");
+          cell.style.background = "rgb(" + color.join(",") + ")";
+          tag.appendChild(cell);
+        });
+        wrap.appendChild(tag);
+      });
+    }
     var shadow = box.attachShadow({ mode: "closed" });
     shadow.appendChild(document.createElement("slot"));
     wrap.appendChild(lab); wrap.appendChild(box); stage.appendChild(wrap);

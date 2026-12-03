@@ -137,8 +137,16 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     let encodes = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -show_entries format_tags=comment -of csv=p=0 {}", q(f))).stdout).trim().to_string();
     let change = Cut { name: "change.mp4".into(), start: 20.0, length: 12.5 };
     let flags = [Cut { name: "change-flag-on.mp4".into(), start: 40.0, length: 5.0 }, Cut { name: "change-flag-off.mp4".into(), start: 70.0, length: 5.0 }];
-    let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, x: 10, y: 20 }];
-    let script = videos_script(&o, &w, &intro, &outro, Some(&change), &flags, &sizes, true);
+    let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, x: 10, y: 20, track: None }];
+    let tagged = [SizeCut { track: Some("phone".into()), ..sizes[0].clone() }];
+    let script = videos_script(&o, &w, &intro, &outro, Some(&change), &flags, &tagged, true);
+    // Stand in for the CLI scanner so this test exercises the worker's real FFmpeg invocation
+    // and cards. The Linux viewport test exercises the scanner with a recorded browser resize.
+    let script = format!(r#"gespann() {{
+  [ "$1" = mirror-video-tracks ] && [ "$4" = 20 ] && [ "$5" = 12.5 ] || return 1
+  printf '%s\n' '[phone-in]fps=5,split=2[a][b];[a]trim=end_frame=30,crop=120:200:10:20,setpts=PTS-STARTPTS[a0];[b]trim=start_frame=30,crop=160:240:128:10,scale=120:200,setsar=1,setpts=PTS-STARTPTS[b0];[a0][b0]concat=n=2:v=1:a=0,setpts=N/(5*TB)[phone-out]' > "$3-phone.filter"
+}}
+{script}"#);
     let said = String::from_utf8_lossy(&sh(&script).stdout).to_string();
     for f in ["recording.mp4", "change.mp4", "change-flag-on.mp4", "change.size-phone.mp4"] {
         assert!(said.contains(&format!("branded {f}\n")), "{f}: {said}");
@@ -149,6 +157,7 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     assert!((secs(&rec) - 56.4).abs() < 0.5, "the black start is trimmed: {}", secs(&rec));
     assert!((secs(&format!("{o}/change.mp4")) - 16.9).abs() < 0.5, "12.5 s from 0:20: {}", secs(&format!("{o}/change.mp4")));
     assert!(probe(&format!("{o}/change.size-phone.mp4")).starts_with("120,200 "), "{}", probe(&format!("{o}/change.size-phone.mp4")));
+    assert!((secs(&format!("{o}/change.size-phone.mp4")) - 16.9).abs() < 0.5, "both tracked segments and the cards are present");
     assert!(probe(&rec).starts_with("640,360 "));
     assert!(!blue_at(&rec, 3.0), "the test itself, not a black screen, follows the intro");
     assert!(!std::path::Path::new(&format!("{o}/change-flag-off.mp4")).exists(), "a window past the end gives no video");
@@ -216,7 +225,7 @@ fn videos_keep_ten_frames_a_second_and_clips_alone_skip_the_rest() {
     // Frames of the recording's part of a video: without the cards (1.6 s + 2.8 s at 25 frames) when branded.
     let frames = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 {}", q(f))).stdout).trim().parse::<u32>().unwrap_or(0);
     let change = Cut { name: "change.mp4".into(), start: 2.0, length: 10.0 };
-    let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, x: 10, y: 20 }];
+    let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, x: 10, y: 20, track: None }];
     fresh();
     let said = String::from_utf8_lossy(&sh(&videos_script(&o, &w, &intro, &outro, Some(&change), &[], &sizes, true)).stdout).to_string();
     for f in ["change.mp4", "change.size-phone.mp4", "recording.mp4"] {

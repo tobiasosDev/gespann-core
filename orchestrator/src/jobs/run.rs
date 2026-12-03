@@ -24,7 +24,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, video_crops, MIRROR_CROPS, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, video_crops, tagged_video_sizes, MIRROR_CROPS, MIRROR_LAYOUT, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -836,8 +836,17 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
                 None => windows(db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref())).as_ref(), poll),
             };
             // With the mirror, each screen size cut out on its own, for the run page and PR comment.
-            let crops = video_crops(sb.read_file(&b.id, &format!("{dir}/work/{MIRROR_CROPS}")).await.ok().flatten().as_deref());
-            let sizes: Vec<SizeCut> = crops.iter().map(|c| SizeCut { change: size_file(CLIP, &c.id), whole: size_file("recording.mp4", &c.id), w: c.w, h: c.h, x: c.x, y: c.y }).collect();
+            let layout = sb.read_file(&b.id, &format!("{dir}/work/{MIRROR_LAYOUT}")).await.ok().flatten();
+            let size_cut = |id: String, w, h, x, y, tagged| SizeCut {
+                change: size_file(CLIP, &id), whole: size_file("recording.mp4", &id),
+                w, h, x, y, track: if tagged { Some(id) } else { None },
+            };
+            let sizes: Vec<SizeCut> = if let Some(sizes) = tagged_video_sizes(layout.as_deref()) {
+                sizes.into_iter().map(|(id, w, h)| size_cut(id, w, h, 0, 0, true)).collect()
+            } else {
+                let crops = sb.read_file(&b.id, &format!("{dir}/work/{MIRROR_CROPS}")).await.ok().flatten();
+                video_crops(crops.as_deref()).into_iter().map(|c| size_cut(c.id, c.w, c.h, c.x, c.y, false)).collect()
+            };
             // The gespann intro and outro, since the videos are linked from public PRs. Without them the
             // videos are still made, plain.
             let (intro, outro) = (format!("{dir}/work/replay-intro.png"), format!("{dir}/work/replay-outro.png"));
@@ -845,14 +854,14 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
             if let Err(e) = put.await {
                 cx.log(&format!("✗ the videos have no gespann intro and outro: {e:#}"));
             }
-            let script = videos_script(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole);
+            let script = with_env(b, &videos_script(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole));
             match long(cx, b, &format!("{key}.run"), &script, Duration::from_secs(20 * 60), cancelled).await {
                 Ok(r) => {
                     let branded = r.tail.lines().filter(|l| l.starts_with("branded ")).count();
                     if branded > 0 {
                         cx.log(&format!("{branded} videos open and end with the gespann intro and outro"));
                     }
-                    for line in r.tail.lines().filter(|l| l.starts_with("not branded")) {
+                    for line in r.tail.lines().filter(|l| l.starts_with("not branded") || l.starts_with("no size video")) {
                         cx.log(&format!("✗ {}", cut(line, 300)));
                     }
                     // The PR comment's GIF of the tester's path. Without one the comment stays as it was.
