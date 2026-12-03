@@ -107,7 +107,7 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
             s
         }
     };
-    sb.ensure_running(&slot.sandbox_id).await?;
+    ensure_running(cx, &slot.sandbox_id).await?;
     let b = sbx(cx, slot);
     if let Err(e) = install_gespann(cx, &b, key).await {
         stop_sandbox(cx, &b).await;
@@ -343,9 +343,47 @@ pub(crate) fn bundle_fetch_script(repo: &str, bundle: &str) -> String {
     format!("{{ [ -d {r}/.git ] || git init --quiet {r}; }} && git -C {r} fetch --quiet --no-tags --prune {f} '+refs/heads/*:refs/remotes/origin/*' 2>&1; s=$?; rm -f {f}; exit $s")
 }
 
-/// Stops the sandbox after its job; the next job that takes it starts it again.
+/// The provider can queue or restart the machine even on a repeated ensure_running.
+pub(crate) async fn ensure_running(cx: &Cx<'_>, id: &str) -> Result<()> {
+    let previous = take_interval(cx);
+    cx.sb().ensure_running(id).await?;
+    if let Some((id, ms)) = previous {
+        record_interval(cx, id, ms);
+    }
+    if cx.stopped() {
+        return Ok(());
+    }
+    let interval = cx.ctx.db.sandbox_ready(cx.job, chrono::Utc::now().timestamp_millis())?;
+    *cx.interval.lock().expect("interval lock") = Some((interval, std::time::Instant::now()));
+    Ok(())
+}
+
+fn take_interval(cx: &Cx<'_>) -> Option<(i64, i64)> {
+    cx.interval.lock().expect("interval lock").take().map(|(id, start)| (id, start.elapsed().as_millis() as i64))
+}
+
+fn record_interval(cx: &Cx<'_>, id: i64, ms: i64) {
+    if let Err(e) = cx.ctx.db.sandbox_stopped(cx.job, id, ms) {
+        crate::log("error", &format!("job {}: could not record sandbox stop: {e:#}", cx.job.id));
+    }
+}
+
+/// Capture the cutoff before teardown. An ambiguous stop leaves this interval unpriced, even
+/// if a cleanup retry succeeds much later.
+pub(crate) async fn stop_id(cx: &Cx<'_>, sandbox: &str) {
+    let interval = take_interval(cx);
+    match cx.sb().stop(sandbox).await {
+        Ok(()) => {
+            if let Some((id, ms)) = interval {
+                record_interval(cx, id, ms);
+            }
+        }
+        Err(e) => cx.log(&format!("could not confirm sandbox stop: {e:#}")),
+    }
+}
+
 pub(crate) async fn stop_sandbox(cx: &Cx<'_>, b: &Sbx) {
-    let _ = cx.sb().stop(&b.id).await;
+    stop_id(cx, &b.id).await;
 }
 
 /// The folder of the project's recipe bundles on the server.

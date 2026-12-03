@@ -177,6 +177,10 @@ impl Ui {
             _ => Admission::Go,
         })
     }
+    pub async fn sandbox_ready(&self, job_id: i64) -> Result<()> {
+        self.post(&format!("/internal/jobs/{job_id}/sandbox-ready"), json!({})).await.map(|_| ())
+    }
+
     pub async fn ended(&self, job_id: i64) -> Result<()> {
         self.post(&format!("/internal/jobs/{job_id}/ended"), json!({})).await.map(|_| ())
     }

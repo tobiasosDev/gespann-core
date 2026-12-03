@@ -52,6 +52,8 @@ struct State {
     missing_saved_recipe: bool,
     /// The provider fails to delete sandboxes.
     fail_remove: bool,
+    fail_start: bool,
+    fail_stop: bool,
     /// The test puts a failed check down to the base branch; on the base it fails the same way (true) or passes (false).
     claim: Option<bool>,
     /// The second test's tester runs until this is unset.
@@ -109,6 +111,7 @@ impl Sandboxes for FakeSandboxes {
         id.into()
     }
     async fn ensure_running(&self, _id: &str) -> Result<()> {
+        anyhow::ensure!(!self.state(|s| s.fail_start), "capacity unavailable");
         Ok(())
     }
     async fn keep_alive(&self, _id: &str) -> Result<()> {
@@ -116,6 +119,7 @@ impl Sandboxes for FakeSandboxes {
     }
     async fn stop(&self, _id: &str) -> Result<()> {
         self.state(|s| s.stops += 1);
+        anyhow::ensure!(!self.state(|s| s.fail_stop), "no stop confirmation");
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
@@ -559,6 +563,23 @@ async fn a_job_the_server_module_refuses_fails_without_a_sandbox() {
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
     assert!(w.sb.state(|s| s.starts.is_empty() && s.execs.is_empty()), "no sandbox work");
     assert_eq!(outbox_ended(&w), 1);
+}
+
+#[tokio::test]
+async fn an_unavailable_start_and_an_ambiguous_stop_leave_no_metered_time() {
+    for fail_start in [true, false] {
+        let w = world("suggest", None).await;
+        w.sb.state(|s| {
+            s.fail_start = fail_start;
+            s.fail_stop = !fail_start;
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        jobs::process(w.ctx.clone(), job).await;
+        let counts = w.ctx.db.with(|c| c.query_row("select count(*), count(elapsed_ms) from sandbox_intervals", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))).unwrap();
+        assert_eq!(counts, (i64::from(!fail_start), 0));
+        assert_eq!(outbox_ended(&w), 1);
+        assert_eq!(w.ctx.db.outbox_due().unwrap().iter().filter(|o| o.kind == "sandbox_ready").count(), usize::from(!fail_start));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

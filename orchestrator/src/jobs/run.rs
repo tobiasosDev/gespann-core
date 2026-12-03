@@ -1023,7 +1023,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 // back to the sandbox's own (a hosted sandbox service sizes its screen from the file too).
                 None => sb.exec(&b.id, &format!("rm -f {}", q(&file)), 30).await.map(|_| ())?,
             }
-            sb.ensure_running(&b.id).await?;
+            super::boxes::ensure_running(cx, &b.id).await?;
             Ok(viewports)
         })
         .await?;

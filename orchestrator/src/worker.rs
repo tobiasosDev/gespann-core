@@ -387,6 +387,7 @@ async fn deliver_one(db: &crate::db::Db, ui: &crate::ui::Ui, item: crate::db::Ou
     let field = |k: &str| payload.get(k).and_then(|j| j.as_i64()).filter(|&id| id > 0);
     let attempt = async {
         match (item.kind.as_str(), field("jobId"), field("runId")) {
+            ("sandbox_ready", Some(job), _) => Some(ui.sandbox_ready(job).await),
             ("ended", Some(job), _) => Some(ui.ended(job).await),
             ("report", Some(job), Some(run)) => Some(ui.report(run, job, None, &[]).await),
             _ => None,

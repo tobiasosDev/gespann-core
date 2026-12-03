@@ -364,8 +364,10 @@ async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project)
   if (!j?.started || !j.finished || j.ended_noted) return;
   if (d.module?.jobEnded) {
     const seconds = Math.max(0, (Date.parse(j.finished) - Date.parse(j.started)) / 1000);
+    const sandboxIntervals = d.db.sql.prepare("select ready_ms as readyMs, elapsed_ms as elapsedMs from sandbox_intervals where job_id = ? order by id")
+      .all(job.id) as { readyMs: number; elapsedMs: number | null }[];
     try {
-      await d.module.jobEnded({ ...moduleJob(d, job, p), status: j.status, started: j.started, finished: j.finished, seconds });
+      await d.module.jobEnded({ ...moduleJob(d, job, p), status: j.status, started: j.started, finished: j.finished, seconds, sandboxIntervals });
     } catch (err) {
       console.error(JSON.stringify({ level: "error", at: `${d.module.name} jobEnded`, job: job.id, message: errText(err) }));
       // The orchestrator asks again.
