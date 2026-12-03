@@ -136,4 +136,4 @@ The web service commits a queued run and its worker job together. After a restar
 
 Webhook deliveries for connected projects are stored before acknowledgement. Ordinary PR comments are ignored. Failed deliveries are retried after a restart. The server discards payloads when a delivery succeeds or runs out of retries, and keeps IDs for up to seven days to recognize redeliveries.
 
-A saved verdict queues publication to GitHub in the same SQLite transaction. The web service retries a failed check or PR update without holding a sandbox. The web service stops after 12 attempts or when GitHub permanently rejects the update. The run page shows the error so an operator can resolve it and rerun the test.
+A saved verdict queues publication to GitHub in the same SQLite transaction. The web service retries a failed check or PR update without holding a sandbox. The web service stops after 12 attempts or when GitHub permanently rejects the update. If publication stopped while the run was queued, finishing the run starts a fresh set of attempts for its verdict. The run page shows the error so an operator can resolve it and rerun the test.
