@@ -385,6 +385,10 @@ if (external) {
   const internal = getRequestListener((request) => {
     const { pathname } = new URL(request.url);
     if (pathname === "/fixture/xai/token" && request.method === "POST") return xaiRefresh(request);
+    if (pathname.startsWith("/fixture/codex-endpoint/")) {
+      console.error("A job reached the fixture Codex endpoint.");
+      return Response.json({ error: "The fixture only exercises refusal before Codex starts." }, { status: 503 });
+    }
     return pathname.startsWith("/internal/") ? app.fetch(request) : new Response(null, { status: 404 });
   });
   listeners.push(once(createServer(internal).listen(config.port, "127.0.0.1"), "listening"));

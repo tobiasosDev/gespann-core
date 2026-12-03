@@ -155,6 +155,12 @@ echo "+++ the acceptance copy can fail repair restore and SQLite writes"
 docker run --rm --network none -v "$PWD/.gespann:/acceptance:ro" \
   "$image" node /acceptance/probe-repair-failures.mjs
 
+echo "+++ the acceptance copy can pair a trusted fork with a synthetic endpoint key"
+docker run --rm --network none -e DATA_DIR=/tmp \
+  -v "$PWD/.gespann:/acceptance:ro" \
+  -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
+  "$image" node /acceptance/probe-fork-endpoint.mjs
+
 echo "+++ the acceptance copy can read the image's capabilities"
 (
   export GESPANN_RUN=ci

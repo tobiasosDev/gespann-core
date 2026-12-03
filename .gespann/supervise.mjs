@@ -8,6 +8,7 @@ import { text } from "node:stream/consumers";
 import { setTimeout } from "node:timers/promises";
 import { startOpenRouterFixture } from "./openrouter-fixture.mjs";
 import { quoteProxySupported, startQuoteProvider } from "./fixture-quote.mjs";
+import { forkEndpointAvailable, forkEndpointEnv } from "./fixture-fork-endpoint.mjs";
 import { startSandboxFixture } from "./sandbox-fixture.mjs";
 import { isMixedRetry, mixedRetryPrefix, mixedRetrySupported, retryArmed, retryHold, retryPaused } from "./fixture-retry.mjs";
 import { armWriteFailure, clearWriteFailure, initializeWriteFailure, isWriteFailure } from "./fixture-write-failure.mjs";
@@ -26,6 +27,8 @@ const captureProfile = process.env.ACCEPTANCE_CAPTURE_PROFILE;
 const external = process.env.WORKER === "external";
 const sshForksSupported = external && process.env.SANDBOX_PROVIDER === "ssh" && process.env.ACCEPTANCE_SSH_FORKS === "1";
 let sshAllowForks = false;
+let sharedEndpoint = null;
+const forkEndpointSupported = forkEndpointAvailable(process.env);
 const silentPrepareFile = join(process.env.ACCEPTANCE_STATE_DIR ?? process.env.DATA_DIR, "fixture-prepare-failure");
 const silentPrepareSupported = process.env.ACCEPTANCE_SILENT_PREPARE === "1" && external;
 const sessionSecret = "gespann-acceptance-fixture-session-secret";
@@ -127,6 +130,7 @@ function startOrchestrator() {
     BASE_URL: origin.replace("http:", "https:"),
     UI_URL: `http://127.0.0.1:${process.env.PORT ?? 3000}`,
     SSH_ALLOW_FORKS: sshAllowForks ? "1" : "0",
+    ...sharedEndpoint,
     // Grok sign-ins refresh at the app's fake xAI token endpoint (serve.mjs), never at xAI.
     XAI_TOKEN_URL: `http://127.0.0.1:${process.env.PORT ?? 3000}/fixture/xai/token`,
   };
@@ -211,6 +215,9 @@ function controls(response) {
       ${form(hold ? "continue" : "hold", hold ? "Continue jobs" : "Hold jobs")}
       ${ready ? form("restart", "Restart app server") : ""}
       ${orchestratorReady || orchestratorFailure ? form("restart-orchestrator", "Restart orchestrator") : ""}
+      ${forkEndpointSupported ? `<p>Shared Codex endpoint key is ${sharedEndpoint ? "on" : "off"}.</p>
+      ${orchestratorReady || orchestratorFailure ? form(sharedEndpoint ? "fork-endpoint-off" : "fork-endpoint-on",
+        sharedEndpoint ? "Restart worker without the fixture endpoint key" : "Restart worker with a fixture endpoint key") : ""}` : ""}
       ${sshForksSupported ? `<p>SSH_ALLOW_FORKS is ${sshAllowForks ? "on" : "off"}.</p>
       ${orchestratorReady || orchestratorFailure ? form(sshAllowForks ? "ssh-forks-off" : "ssh-forks-on", sshAllowForks ? "Restart orchestrator with SSH_ALLOW_FORKS off" : "Restart orchestrator with SSH_ALLOW_FORKS=1") : ""}` : ""}
       </section>` : ready && recovery ? `<p>Hold jobs before starting setup or PR #42 in another tab. Restart the app once the job pauses.
@@ -367,12 +374,15 @@ createServer(async (request, response) => {
     if (action === "ssh-shared-display") writeFileSync(sharedDisplayOnlyFile, "1");
     else rmSync(sharedDisplayOnlyFile, { force: true });
     response.writeHead(303, { Location: controlPath }).end();
-  } else if (["restart-orchestrator", "ssh-forks-on", "ssh-forks-off"].includes(action)) {
-    if (!external || (!orchestratorReady && !orchestratorFailure) || (action !== "restart-orchestrator" && !sshForksSupported)) {
+  } else if (["restart-orchestrator", "ssh-forks-on", "ssh-forks-off", "fork-endpoint-on", "fork-endpoint-off"].includes(action)) {
+    const sshAction = action.startsWith("ssh-forks-");
+    const endpointAction = action.startsWith("fork-endpoint-");
+    if (!external || (!orchestratorReady && !orchestratorFailure) || (sshAction && !sshForksSupported) || (endpointAction && !forkEndpointSupported)) {
       response.writeHead(409).end("The orchestrator restart control is unavailable.");
       return;
     }
-    if (action !== "restart-orchestrator") sshAllowForks = action === "ssh-forks-on";
+    if (sshAction) sshAllowForks = action === "ssh-forks-on";
+    if (endpointAction) sharedEndpoint = action === "fork-endpoint-on" ? forkEndpointEnv(process.env) : null;
     if (orchestrator) {
       orchestratorReady = false;
       orchestratorRestarting = true;
