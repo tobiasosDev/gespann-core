@@ -92,6 +92,45 @@ test("runs that cannot test mail the owner once at the third in a row, and again
   assert.equal(mailer.sent.length, 3);
 });
 
+test("an SMTP failure leaves the same streak eligible for the next job, with one send in flight", async () => {
+  const { db, u, mailer, end } = world();
+  db.offerEmail(u.id, "tobi@example.com", "github");
+  const send = mailer.send;
+  let rejectSend!: (err: Error) => void;
+  const unresponsive = new Promise<void>((_resolve, reject) => { rejectSend = reject; });
+  let attempts = 0;
+  mailer.send = async (mail) => {
+    if (++attempts === 1) return unresponsive;
+    return send(mail);
+  };
+  const threshold = end("setup", "failed");
+  await end("setup", "failed");
+  assert.equal(attempts, 1, "the first attempt still holds the claim");
+  rejectSend(new Error("SMTP timed out"));
+  await threshold;
+  await end("setup", "failed");
+  await end("setup", "failed");
+  assert.equal(attempts, 2);
+  assert.equal(mailer.sent.length, 1);
+  assert.match(mailer.sent[0]!.subject, /3 times in a row/);
+});
+
+test("a late SMTP failure does not clear a newer streak's successful delivery", async () => {
+  const { db, u, mailer, end } = world();
+  db.offerEmail(u.id, "tobi@example.com", "github");
+  const send = mailer.send;
+  let rejectSend!: (err: Error) => void;
+  mailer.send = () => new Promise((_resolve, reject) => { rejectSend = reject; });
+  const first = end("setup", "failed");
+  await end("setup", "done");
+  mailer.send = send;
+  await end("setup", "failed");
+  rejectSend(new Error("SMTP timed out"));
+  await first;
+  await end("setup", "failed");
+  assert.equal(mailer.sent.length, 1);
+});
+
 test("the owner's own rules: FAIL mails only when switched on, at their number; off sends nothing; no address sends nothing", async () => {
   const { db, u, mailer, end } = world();
   await end("setup", "failed");

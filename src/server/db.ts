@@ -612,8 +612,10 @@ export class Db {
 
   /** One more job of the project in this category; the streak as it is now. */
   bumpStreak(projectId: number, category: string): AlertStreak {
-    this.run("insert into alert_streaks (project_id, category, count) values (?, ?, 1) on conflict(project_id, category) do update set count = count + 1", projectId, category);
-    return this.one<AlertStreak>("select count, mailed from alert_streaks where project_id = ? and category = ?", projectId, category) as AlertStreak;
+    return this.one<AlertStreak>(
+      "insert into alert_streaks (project_id, category, count) values (?, ?, 1) on conflict(project_id, category) do update set count = count + 1 returning count, mailed",
+      projectId, category,
+    )!;
   }
 
   /** A job of the project ended outside these categories: their streaks start over. */
@@ -636,9 +638,14 @@ export class Db {
     return this.run("delete from project_access where project_id = ? and name = ?", projectId, name) > 0;
   }
 
-  /** Marks the streak mailed; false when another call already did. */
-  markStreakMailed(projectId: number, category: string): boolean {
-    return Number(this.sql.prepare("update alert_streaks set mailed = 1 where project_id = ? and category = ? and mailed = 0").run(projectId, category).changes) > 0;
+  /** Claims the mail with the negated job id, distinct from the old mailed flag (1). */
+  claimStreakMail(projectId: number, category: string, jobId: number, threshold: number): boolean {
+    const claim = this.sql.prepare("update alert_streaks set mailed = ? where project_id = ? and category = ? and mailed = 0 and count >= ?");
+    return Number(claim.run(-jobId, projectId, category, threshold).changes) > 0;
+  }
+
+  releaseStreakMail(projectId: number, category: string, jobId: number): void {
+    this.run("update alert_streaks set mailed = 0 where project_id = ? and category = ? and mailed = ?", projectId, category, -jobId);
   }
 
   createSession(id: string, userId: number, days = 7): void {
