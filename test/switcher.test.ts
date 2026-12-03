@@ -37,11 +37,17 @@ test("2000 projects: a keystroke's listing takes a few milliseconds", () => {
   assert.ok(each < 25, `${each.toFixed(1)} ms per keystroke`);
 });
 
-test("the shortcut is ⌘K or Ctrl+K and nothing else", () => {
-  const k = (o: Partial<KeyboardEvent>) => isShortcut({ key: "k", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...o });
-  assert.ok(k({ metaKey: true }));
-  assert.ok(k({ ctrlKey: true, key: "K" }));
-  assert.ok(!k({}));
-  assert.ok(!k({ ctrlKey: true, shiftKey: true }));
-  assert.ok(!k({ metaKey: true, key: "j" }));
+test("the shortcut is ⌘K on Apple devices and Ctrl+K elsewhere, and nothing else", () => {
+  const k = (o: Partial<KeyboardEvent>, apple: boolean) => isShortcut({ key: "k", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...o }, apple);
+  assert.ok(k({ metaKey: true }, true));
+  // On a Mac, Ctrl+K deletes to the end of the line in a text field: it stays the field's.
+  assert.ok(!k({ ctrlKey: true }, true));
+  assert.ok(k({ ctrlKey: true, key: "K" }, false));
+  assert.ok(!k({ metaKey: true }, false), "the Windows key is not Ctrl");
+  for (const apple of [true, false]) {
+    assert.ok(!k({}, apple));
+    assert.ok(!k({ ctrlKey: true, metaKey: true }, apple));
+    assert.ok(!k({ ctrlKey: true, shiftKey: true }, apple));
+    assert.ok(!k({ metaKey: true, key: "j" }, apple));
+  }
 });

@@ -1,4 +1,4 @@
-import { Search } from "lucide-react";
+import { Search, X } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useId, useState } from "react";
 import { cn } from "../../cn.ts";
 import { Button } from "./button.tsx";
@@ -38,6 +38,7 @@ export function Picker({
   status,
   empty,
   footer,
+  keys,
   onPick,
   onClose,
   className,
@@ -53,6 +54,8 @@ export function Picker({
   /** Shown instead of the list when nothing matches. */
   empty: ReactNode;
   footer?: ReactNode;
+  /** Keyboard help in the footer's place, shown from `lg` only: touch screens have no arrow keys. */
+  keys?: ReactNode;
   onPick: (id: string) => void;
   onClose: () => void;
   className?: string;
@@ -127,8 +130,11 @@ export function Picker({
           onKeyDown={onKeyDown}
           className="ui-picker-field h-12 min-w-0 flex-1 bg-transparent text-body placeholder:text-muted-foreground"
         />
-        <Button variant="ghost" size="sm" className="text-small text-muted-foreground" onClick={onClose} aria-label="Close">
-          Esc
+        {/* Touch screens have no Escape key: an X with its word, 44 px; "Esc" from `lg`, where a keyboard is usual. */}
+        <Button variant="ghost" size="touch" className="-mr-1.5 px-2.5 text-small text-muted-foreground lg:h-8" onClick={onClose} aria-label="Close">
+          <X className="size-4 lg:hidden" aria-hidden="true" />
+          <span className="lg:hidden">Close</span>
+          <span className="hidden lg:inline">Esc</span>
         </Button>
       </div>
       <p id={`${uid}-status`} role="status" className="px-3 pt-2 pb-1 text-small text-muted-foreground">
@@ -156,7 +162,7 @@ export function Picker({
                   data-current={item.current ? "" : undefined}
                   onMouseMove={() => i !== at && setActive(i)}
                   onClick={() => onPick(item.id)}
-                  className={cn("flex min-h-11 cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-body sm:min-h-9", on && "bg-accent", item.current && "ui-selected")}
+                  className={cn("flex min-h-11 cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-body lg:min-h-9", on && "bg-accent", item.current && "ui-selected")}
                 >
                   <span className="min-w-0 flex-1">{item.label}</span>
                   {item.end}
@@ -166,7 +172,7 @@ export function Picker({
           </div>
         ))}
       </div>
-      {footer && <div className="border-t border-border px-3 py-2 text-small text-muted-foreground">{footer}</div>}
+      {footer ? <div className="border-t border-border px-3 py-2 text-small text-muted-foreground">{footer}</div> : keys && <div className="hidden border-t border-border px-3 py-2 text-small text-muted-foreground lg:block">{keys}</div>}
     </dialog>
   );
 }

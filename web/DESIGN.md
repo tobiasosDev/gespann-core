@@ -34,10 +34,10 @@ Light and dark use the same token names (`:root` and `.dark`), so a component ne
 
 A state never rests on colour alone, and the cue that carries it measures 3:1 or more against what it sits on, in both themes:
 
-- The open page (sidebar row, rail icon) is filled with `primary` and carries the `ui-current` bar in `info` on its left edge (`components/ui/ui.css`): 4.5:1 against the fill by day, 5.5:1 by night, 7.5:1 or more against the night sidebar.
-- The current project is in semibold in the sidebar, and its chip in the rail has a 2 px `info` ring (7.5:1 or more).
+- The open page (a sidebar row) is filled with `primary` and carries the `ui-current` bar in `info` on its left edge (`components/ui/ui.css`): 4.5:1 against the fill by day, 5.5:1 by night. The open run in "Needs a look" and the "Projects" heading while the project list is open carry the same bar on `accent` (6.2:1 by day, 6.8:1 by night).
+- The current project's row is in semibold, named "open now" for screen readers, and has the `ui-selected` ring (7.9:1 against the night sidebar by day, 7.8:1 by night). In the switcher the open project has the ring (7.5:1 / 6.8:1 on `card`, 6.2:1 / 5.9:1 on the highlighted row), a check and semibold.
 - The selected option of a `Segmented` (and of the building-block choice) has the 1.5 px `info` ring of `ui-selected` inside its fill (5.9:1 or more in every theme and in the sidebar).
-- Status marks have a shape as well as a colour: the badges' glyphs (✓ ✕ –) also sit inside a PR's run squares, and a project's mark is a dot (active), a ring around a dot (preparing), a cross (setup failed), a bar (paused) or an empty ring (setup not done).
+- Status marks have a shape as well as a colour: the badges' glyphs (✓ ✕ –) also sit inside a PR's run squares, and a project's mark in the sidebar is a cross (failed, setup failed), a bar (blocked), a ring around a dot (waiting for approval, preparing, running) or an empty ring (could not test, paused, not set up); its word joins the row's accessible name. "Needs a look" rows say their state in words too.
 - One filled `primary` button per view: the step that moves the user on. A selection is never a filled button; use `Segmented`, `Chip` or `RadioList`.
 
 Customer media (screenshots, videos, thumbnails) are never dimmed, tinted or filtered to show a state, in either theme: mark the selected one with a ring and a stronger caption.
@@ -62,16 +62,16 @@ Pages never set colours: no hex, no `rgb()`, no palette colours (`bg-black`, `te
 
 ## Sidebar
 
-From 1024 px (`lg`) the sidebar is always there, 248 px wide, with names. Below that a top bar holds the menu (the same sidebar as a `Drawer`), the project switcher and "Needs a look" with its count, each one tap away. What the project area shows grows with the user:
+From 1024 px (`lg`) the sidebar is always there, 248 px wide, with names. Below that a top bar holds the menu (the same sidebar as a `Drawer`), the project switcher and "Needs a look" with its count, each one tap away. Below `lg` everything in the top bar, the drawer and the switcher is 44 px or more (`Button` sizes `touch`, `icon-touch`; tablets are touch screens too), and the browser's Back closes the drawer or the switcher and stays on the page (`pushLayer` in `live.ts`); Forward does not reopen them. What the project area shows grows with the user:
 
 | Projects | Project area |
 |---|---|
 | none | "Add your first repository" |
 | 1 | the project's name and its four pages, no switcher |
 | 2 to 12 | every project, folding its pages in and out; a block per GitHub owner when there is more than one |
-| 13 and more | the switcher (search, recent projects first, `⌘K` or `Ctrl K`), the open project's pages, "All N projects" |
+| 13 and more | the switcher (search, recent projects first, `⌘K` on Apple devices, `Ctrl K` elsewhere), the open project's pages, "All N projects" |
 
-"Needs a look" lists what wants a person now across projects, newest first, from `GET /api/attention` (`src/server/attention.ts`): pull requests whose latest run failed, was blocked or could not test, fork PRs that wait for a maintainer, failed setups. Paused projects and closed PRs are left out. Its heading sticks to the sidebar's edge while the list is out of view. A project shows a dot only when something is not as usual. The theme switch and the account stay at the foot.
+"Needs a look" lists what wants a person now across projects, newest first, from `GET /api/attention` (`src/server/attention.ts`): pull requests whose latest run failed, was blocked or could not test, fork PRs that wait for a maintainer, failed setups. Paused projects and closed PRs are left out. Its heading sticks to the sidebar's edge while the list is out of view; at the bottom edge it shows a line on top and an arrow by the count, and the rows behind it fade out, so it reads as the way down to the list. A project shows a mark only when something is not as usual. The list is not polled while the tab is hidden; it loads once when the tab shows again. The theme switch and the account stay at the foot.
 
 ## Primitives
 
@@ -79,7 +79,7 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 
 | Primitive | Use it for |
 |---|---|
-| `Button`, `LinkButton` | Actions. `default` for the one main action of a view, `outline` for a second, `ghost` in rows and toolbars, `danger` to delete or stop. `size`: `md`, `sm`, `icon`, `icon-sm` (give icon buttons an `aria-label`). `md` and `icon` are 44 px high on phones. |
+| `Button`, `LinkButton` | Actions. `default` for the one main action of a view, `outline` for a second, `ghost` in rows and toolbars, `danger` to delete or stop. `size`: `md`, `sm`, `icon`, `icon-sm` (give icon buttons an `aria-label`). `md` and `icon` are 44 px high on phones; `touch` and `icon-touch` up to 1023 px, for the top bar and the drawer. `size={null}` sets no height, for a button whose content sets it (two lines). |
 | `Badge` | A short state next to a name ("in the recipe"). Not for run or PR states. |
 | `OutcomeBadge` | How a run, PR or job stands, in the words of `outcome.ts`, with its glyph. `verdict` makes it the large one beside a run's title, the word in Geist Pixel. |
 | `VerdictMark` | The verdict itself, the first thing to read on a run. The only place capitals are used. |
@@ -99,7 +99,7 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `Checkbox` | A box saved with its form. Takes every native input attribute (`name`, `value`, `defaultChecked`, `required`, `form`). |
 | `Tabs` | Switches what one area shows (screenshots, video, log). For moving between pages use links. |
 | `Picker` | Find one of many by typing and jump to it: a search field over a list of options in a modal (the project switcher). The caller filters and says how many match in `status`. |
-| `Drawer` | Navigation over the page below 1024 px, from the left. Every link inside closes it; `focus` names what takes focus first. |
+| `Drawer` | Navigation over the page below 1024 px, from the left. Every link inside closes it; `focus` names what takes focus first, scrolled so no row is cut at the top. |
 | `Dialog` | A modal question. Render it only while open; `required` stops Escape from closing it. On close, focus goes back to the element that opened it. |
 | `Notice` | One sentence about what happened or what is in the way, inline: replaces `<p className="text-bad">`. |
 | `EmptyState` | Nothing here yet, and the one action that fills it. |

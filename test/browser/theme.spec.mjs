@@ -10,6 +10,15 @@ const test = base.extend({
       await demo.close();
     }
   }, { scope: "worker" }],
+  // A few projects more, so the sidebar lists them and marks the current one.
+  team: [async ({}, use) => {
+    const demo = await startDemoServer({ extraProjects: 4 });
+    try {
+      await use(demo);
+    } finally {
+      await demo.close();
+    }
+  }, { scope: "worker" }],
 });
 
 // The class <html> has when <body> starts: what the first paint shows, before React runs.
@@ -100,7 +109,7 @@ test("text does not move when the fonts arrive", async ({ page, demo }) => {
 });
 
 // Where you are must read at a glance and not by colour alone: the open page carries a bar, the current
-// project in the rail a ring, the selected theme a ring, each at 3:1 or more against what it sits on.
+// project's row a ring, the selected theme a ring, each at 3:1 or more against what it sits on.
 async function cues(page) {
   return page.evaluate(() => {
     const rgba = (c) => { const [r, g, b, a = 1] = c.match(/[\d.]+/g).map(Number); return [r, g, b, a]; };
@@ -117,8 +126,8 @@ async function cues(page) {
     const page = [...night.querySelectorAll('[aria-current="page"]')].find(visible);
     const bar = getComputedStyle(page, "::before");
     const out = { barOnFill: ratio(bar.backgroundColor, fill(page)), barOnNight: ratio(bar.backgroundColor, ground), barWidth: bar.width };
-    const chip = night.querySelector("a.ring-info");
-    if (visible(chip)) out.ringOnNight = ratio(shadow(chip), ground);
+    const project = night.querySelector('button.ui-selected[aria-expanded]');
+    if (visible(project)) out.ringOnNight = ratio(shadow(project), ground);
     const radio = night.querySelector('[role="radio"][aria-checked="true"]');
     if (visible(radio)) out.selectedRing = ratio(shadow(radio), fill(radio));
     return out;
@@ -126,18 +135,19 @@ async function cues(page) {
 }
 
 for (const scheme of ["light", "dark"]) {
-  test(`the open page, project and theme read at 3:1 or more in a ${scheme} theme`, async ({ page, demo }) => {
+  test(`the open page, project and theme read at 3:1 or more in a ${scheme} theme`, async ({ page, context, team }) => {
+    await context.addCookies([{ name: "gs", value: team.session, url: team.baseURL }]);
     await page.emulateMedia({ colorScheme: scheme });
-    for (const width of [1600, 1280]) {
+    for (const width of [1600, 1280, 1024]) {
       await page.setViewportSize({ width, height: 900 });
-      await page.goto(`${demo.baseURL}/projects/${demo.projectId}/runs`);
+      await page.goto(`${team.baseURL}/projects/${team.projectId}/runs`);
       await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
       const c = await cues(page);
       expect(c.barWidth, `${width} bar`).toBe("3px");
       expect(c.barOnFill, `${width} bar on the row`).toBeGreaterThanOrEqual(3);
       expect(c.barOnNight, `${width} bar on the night`).toBeGreaterThanOrEqual(3);
-      if (width === 1600) expect(c.selectedRing, "selected theme").toBeGreaterThanOrEqual(3);
-      else expect(c.ringOnNight, "current project in the rail").toBeGreaterThanOrEqual(3);
+      expect(c.selectedRing, `${width} selected theme`).toBeGreaterThanOrEqual(3);
+      expect(c.ringOnNight, `${width} current project`).toBeGreaterThanOrEqual(3);
       test.info().annotations.push({ type: `${scheme} ${width}`, description: JSON.stringify(c) });
     }
   });

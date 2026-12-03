@@ -26,6 +26,8 @@ export interface Snapshot<T> {
 interface Subscriber {
   live?: (d: unknown) => boolean;
   pollMs: number;
+  /** Stop polling while the tab is hidden; one load when it shows again. */
+  pauseHidden?: boolean;
 }
 
 interface Entry {
@@ -39,6 +41,8 @@ interface Entry {
   ctl: AbortController | undefined;
   /** Failed loads in a row that are worth retrying (offline, 5xx): spaces the retries out. */
   failures: number;
+  /** A poll or retry was skipped because the tab is hidden: load once it shows again. */
+  paused: boolean;
 }
 
 const EMPTY: Snapshot<never> = { data: null, error: null, status: null, at: 0, okAt: 0, okSent: 0 };
@@ -50,18 +54,24 @@ const retryable = (status: number | null) => status === 0 || (status !== null &&
 /** 2, 4, 8, 16, then every 30 seconds. */
 export const retryDelay = (failures: number) => Math.min(30_000, 2000 * 2 ** Math.max(0, failures - 1));
 
+/** The tab is hidden and every component that shows `e` asked not to poll then. */
+const hiddenPause = (e: Entry) => e.subs.size > 0 && [...e.subs.values()].every((s) => s.pauseHidden) && typeof document !== "undefined" && document.visibilityState === "hidden";
+
 function schedule(e: Entry): void {
   const data = e.snap.data;
   const waits = data === null ? [] : [...e.subs.values()].filter((s) => s.live?.(data)).map((s) => s.pollMs);
   if (e.subs.size && e.snap.error !== null && retryable(e.snap.status)) waits.push(retryDelay(e.failures));
-  if (!waits.length) {
+  if (waits.length && hiddenPause(e)) e.paused = true;
+  if (!waits.length || e.paused) {
     clearTimeout(e.timer);
     e.timer = undefined;
     return;
   }
   e.timer ??= setTimeout(() => {
     e.timer = undefined;
-    void load(e);
+    // The tab was hidden after this poll was planned.
+    if (hiddenPause(e)) e.paused = true;
+    else void load(e);
   }, Math.min(...waits));
 }
 
@@ -95,7 +105,7 @@ function subscribe(path: string, sub: Subscriber, notify: () => void): () => voi
   let e = entries.get(path);
   const fresh = !e;
   if (!e) {
-    e = { path, snap: EMPTY, subs: new Map(), gen: 0, pending: false, timer: undefined, ctl: undefined, failures: 0 };
+    e = { path, snap: EMPTY, subs: new Map(), gen: 0, pending: false, timer: undefined, ctl: undefined, failures: 0, paused: false };
     entries.set(path, e);
   }
   e.subs.set(notify, sub);
@@ -118,8 +128,8 @@ function subscribe(path: string, sub: Subscriber, notify: () => void): () => voi
 }
 
 /** The store without React (tests): `notify` runs on every answer for `path`; returns the unsubscribe. */
-export function watch(path: string, notify: () => void, live?: (d: unknown) => boolean, pollMs = 4000): () => void {
-  return subscribe(path, { live, pollMs }, notify);
+export function watch(path: string, notify: () => void, live?: (d: unknown) => boolean, pollMs = 4000, pauseHidden = false): () => void {
+  return subscribe(path, { live, pollMs, pauseHidden }, notify);
 }
 
 /** What the store holds for `path` right now. */
@@ -182,19 +192,28 @@ export const staleNow = (): Stale | null => stale;
 
 if (typeof window !== "undefined") {
   window.addEventListener("online", () => void retryFailed());
-  // A tab in the background for a while (laptop asleep) comes back with fresh data.
+  // A tab in the background for a while (laptop asleep) comes back with fresh data: what failed, and what
+  // stopped polling while hidden, loads once now and then polls as before.
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") void retryFailed();
+    if (document.visibilityState !== "visible") return;
+    for (const e of entries.values()) {
+      if (!e.subs.size || !(e.paused || e.snap.error !== null)) continue;
+      e.paused = false;
+      clearTimeout(e.timer);
+      e.timer = undefined;
+      void load(e);
+    }
   });
 }
 
 /**
  * Loads `/api${path}` and reloads it every `pollMs` while `live(data)` says work is running.
  * Components that ask for the same path share one request. Pass `live` as a module-level function:
- * a new function on every render subscribes again on every render.
+ * a new function on every render subscribes again on every render. `pauseHidden`: no polling while the tab
+ * is hidden, one load as it shows again (for lists every tab shows, such as the sidebar's).
  */
-export function useResource<T>(path: string | null, live?: (d: T) => boolean, pollMs = 4000) {
-  const sub = useCallback((notify: () => void) => (path === null ? () => undefined : subscribe(path, { live: live as Subscriber["live"], pollMs }, notify)), [path, live, pollMs]);
+export function useResource<T>(path: string | null, live?: (d: T) => boolean, pollMs = 4000, pauseHidden = false) {
+  const sub = useCallback((notify: () => void) => (path === null ? () => undefined : subscribe(path, { live: live as Subscriber["live"], pollMs, pauseHidden }, notify)), [path, live, pollMs, pauseHidden]);
   const read = () => (path === null ? EMPTY : (entries.get(path)?.snap ?? EMPTY));
   // The same read on the server, so a test can render a page from what the store holds.
   const snap = useSyncExternalStore(sub, read, read) as Snapshot<T>;
@@ -303,10 +322,88 @@ if (typeof window !== "undefined")
   });
 
 export function navigate(to: string, replace = false): void {
+  // Leaving from an overlay (a link in the drawer, a pick in the switcher): the page takes the overlay's
+  // history entry, so Back goes to the page before, not to the same page with the overlay closed.
+  if (stateLayers().length) replace = true;
+  layersOpen.clear();
+  emitLayers();
   if (replace) history.replaceState(null, "", to);
   else history.pushState(null, "", to);
   window.dispatchEvent(new PopStateEvent("popstate"));
   if (!replace) window.scrollTo(0, 0);
+}
+
+/*
+ * Overlays the browser's Back closes on touch-size screens (below `lg`): the navigation drawer and the project
+ * switcher. Opening one there adds a history entry of the same address that names it; Back (popstate) leaves
+ * that entry and the overlay closes, the page stays. Closing it by its own button, Escape or a tap beside it
+ * goes back over the entry, so no dead entry is left. Forward onto such an entry does not reopen it: the
+ * browser is sent back over it. On wider screens overlays add no history.
+ */
+const LAYERS = "gespannLayers";
+const layersOpen = new Set<string>();
+const layerSubs = new Set<() => void>();
+
+function stateLayers(): string[] {
+  const v = (history.state as Record<string, unknown> | null)?.[LAYERS];
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+}
+
+function emitLayers(): void {
+  for (const n of layerSubs) n();
+}
+
+/** Touch-size screens, where the top bar and the drawer replace the sidebar. */
+const narrow = () => typeof matchMedia === "function" && !matchMedia("(min-width: 64rem)").matches;
+
+/** Opens overlay `name`: below `lg` with a history entry that Back leaves. True when it has one. */
+export function pushLayer(name: string): boolean {
+  if (!narrow() || layersOpen.has(name)) return layersOpen.has(name);
+  layersOpen.add(name);
+  history.pushState({ ...(history.state as object | null), [LAYERS]: [...stateLayers().filter((n) => n !== name), name] }, "");
+  emitLayers();
+  return true;
+}
+
+/**
+ * Overlay `name` closed by its own button, Escape or a tap beside it: its history entry goes too.
+ * `leaving`: a move to another page follows at once, which takes the entry over (navigate).
+ */
+export function popLayer(name: string, leaving = false): void {
+  if (!layersOpen.delete(name)) return;
+  emitLayers();
+  if (!leaving && stateLayers().at(-1) === name) history.back();
+}
+
+/** Overlay `name` is open with a history entry (pushLayer), and Back has not closed it. */
+export function layerOpen(name: string): boolean {
+  return layersOpen.has(name);
+}
+
+export function subscribeLayers(notify: () => void): () => void {
+  layerSubs.add(notify);
+  return () => layerSubs.delete(notify);
+}
+
+export function useLayerOpen(name: string): boolean {
+  return useSyncExternalStore(subscribeLayers, () => layersOpen.has(name), () => false);
+}
+
+if (typeof window !== "undefined") {
+  // A reload keeps the entry's state, but no overlay is open any more.
+  if (stateLayers().length) history.replaceState({ ...(history.state as object), [LAYERS]: undefined }, "");
+  window.addEventListener("popstate", () => {
+    const want = stateLayers();
+    let closed = false;
+    for (const n of [...layersOpen])
+      if (!want.includes(n)) {
+        layersOpen.delete(n);
+        closed = true;
+      }
+    if (closed) emitLayers();
+    // Forward onto an overlay's entry: nothing reopens; skip back over it.
+    if (want.some((n) => !layersOpen.has(n))) history.back();
+  });
 }
 
 let tick = 0;

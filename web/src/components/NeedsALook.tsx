@@ -1,22 +1,28 @@
-import { ArrowUpRight, Check, ShieldQuestion, Wrench } from "lucide-react";
-import { useState } from "react";
+import { ArrowUpRight, Check, ChevronDown, ShieldQuestion, Wrench } from "lucide-react";
+import { useCallback, useState } from "react";
 import { ago, type Attention, type AttentionItem, type AttentionKind } from "../api.ts";
 import { usePath, useResource } from "../live.ts";
 import { Link } from "../nav.tsx";
 import { Button, cn, Loading, OutcomeIcon } from "./ui.tsx";
 
-/** Polls every 30 seconds, and every 4 while a run or setup is under way, so the list follows runs as they finish. */
+/**
+ * Polls every 30 seconds, and every 4 while a run or setup is under way, so the list follows runs as they finish.
+ * Not while the tab is hidden: every open tab shows the sidebar, and for a lead something is nearly always busy.
+ */
 const always = () => true;
 const busy = (d: Attention) => d.busy;
 
 export function useAttention(on: boolean) {
-  useResource<Attention>(on ? "/attention" : null, always, 30_000);
-  return useResource<Attention>(on ? "/attention" : null, busy, 4000);
+  useResource<Attention>(on ? "/attention" : null, always, 30_000, true);
+  return useResource<Attention>(on ? "/attention" : null, busy, 4000, true);
 }
 
 export const KIND_WORD: Record<AttentionKind, string> = { fail: "Failed", blocked: "Blocked", error: "Could not test", approval: "Waiting for approval", setup: "Setup failed" };
 /** Each kind's colour as a status dot in the project list. */
 export const KIND_TONE: Record<AttentionKind, "bad" | "warn" | "info" | "muted"> = { fail: "bad", setup: "bad", blocked: "warn", approval: "info", error: "muted" };
+const TONE_TEXT = { bad: "text-bad", warn: "text-warn", info: "text-info", muted: "text-muted-foreground" } as const;
+/** The state's word in a row, short so the repository's name still fits in the 248 px sidebar; the full word is in the row's name. */
+const ROW_WORD: Record<AttentionKind, string> = { fail: "Failed", blocked: "Blocked", error: "Not tested", approval: "Approve", setup: "Setup failed" };
 
 export function KindIcon({ kind, className }: { kind: AttentionKind; className?: string }) {
   if (kind === "approval") return <ShieldQuestion className={cn("size-4 shrink-0 text-info", className)} role="img" aria-label={KIND_WORD.approval} />;
@@ -43,16 +49,20 @@ function Row({ item, here }: { item: AttentionItem; here: boolean }) {
   const name = `${KIND_WORD[item.kind]}: ${title}, ${item.repo}${change ? ` ${change}` : ""}, ${ago(item.at)}${external ? ", opens GitHub" : ""}`;
   // The open run carries the bar of `ui-current` on its fill, like the open page in the sidebar.
   const cls = cn("relative flex gap-2.5 rounded-md px-2 py-2 transition-colors hover:bg-accent", here && "ui-current bg-accent");
+  // The state as a word in the second line, not only as the icon's shape and colour; a failed setup says it in its title.
   const body = (
     <>
       <KindIcon kind={item.kind} className="mt-1" />
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-small font-medium text-foreground">{title}</span>
+        <span className="flex items-baseline gap-2 text-small">
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground">{title}</span>
+          <span className="shrink-0 text-muted-foreground tabular-nums">{short(item.at)}</span>
+        </span>
         <span className="flex items-center gap-1.5 text-small text-muted-foreground">
+          {item.kind !== "setup" && <span className={cn("shrink-0 font-medium", TONE_TEXT[KIND_TONE[item.kind]])}>{ROW_WORD[item.kind]}</span>}
           <span className="min-w-0 truncate">{repoName(item.repo)}</span>
           {change && item.kind !== "setup" && <span className="shrink-0">{change}</span>}
           {external && <ArrowUpRight className="size-3.5 shrink-0" aria-hidden="true" />}
-          <span className="ml-auto shrink-0 pl-1 tabular-nums">{short(item.at)}</span>
         </span>
       </span>
     </>
@@ -84,23 +94,48 @@ export function NeedsALook({ data, error, retry, headingId }: { data: Attention 
   const total = data?.total ?? 0;
   const items = data ? (all ? data.items : data.items.slice(0, FIRST)) : [];
   const hidden = (data?.items.length ?? 0) - items.length;
+  // Whether the list starts below the sidebar's bottom edge, so the heading waits there as a way down to it.
+  const [below, setBelow] = useState(false);
+  const watchBelow = useCallback((start: HTMLElement | null) => {
+    if (!start || typeof IntersectionObserver === "undefined") return;
+    let root = start.parentElement;
+    while (root && !/auto|scroll/.test(getComputedStyle(root).overflowY)) root = root.parentElement;
+    const io = new IntersectionObserver(([e]) => setBelow(!!e?.rootBounds && !e.isIntersecting && e.boundingClientRect.top >= e.rootBounds.bottom), { root });
+    io.observe(start);
+    return () => io.disconnect();
+  }, []);
   // The heading sits beside the section, not in it: a sticky element only moves inside its parent, and it has
   // to reach the sidebar's edge while the whole list is out of view.
   return (
     <>
-      <h2 id={headingId} className="sticky top-0 bottom-0 z-10 -mx-3 bg-background px-3 text-small font-medium text-muted-foreground">
-        {/* While the list is out of view the heading waits at the sidebar's edge; a click brings the list up. */}
+      {/*
+        While the list is below the fold the heading waits at the sidebar's bottom edge as a way down: a line on top,
+        the rows behind it fade out, and an arrow by the count. A click brings the list up.
+      */}
+      <h2
+        id={headingId}
+        className={cn(
+          "sticky top-0 bottom-0 z-10 -mx-3 border-t bg-background px-3 text-small font-medium text-foreground",
+          below ? "border-border before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:h-6 before:bg-linear-to-t before:from-background" : "border-transparent",
+        )}
+      >
         <Button
           id={`${headingId}-jump`}
           variant="ghost"
-          className="h-9 w-full justify-between px-2 text-small font-medium text-muted-foreground hover:text-foreground sm:h-9"
+          size={null}
+          className="h-11 w-full justify-between px-2 text-small font-medium lg:h-9"
+          title={below ? "Show the list" : undefined}
           onClick={() => document.getElementById(`${headingId}-list`)?.scrollIntoView({ block: "nearest" })}
         >
           Needs a look
-          {total > 0 && <span className="text-foreground tabular-nums">{total}</span>}
+          <span className="flex items-center gap-1">
+            {total > 0 && <span className="tabular-nums">{total}</span>}
+            {below && <ChevronDown className="size-4 text-muted-foreground" aria-hidden="true" />}
+          </span>
         </Button>
       </h2>
-      <section id={`${headingId}-list`} aria-labelledby={headingId} className="scroll-mt-10">
+      <div ref={watchBelow} aria-hidden="true" />
+      <section id={`${headingId}-list`} aria-labelledby={headingId} className="scroll-mt-12">
       {!data && error !== null && (
         <div className="space-y-1 px-2 text-small text-muted-foreground">
           <p>Could not check what needs a look.</p>

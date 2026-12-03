@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { attention } from "../src/server/attention.ts";
 import { loadConfig } from "../src/server/config.ts";
-import { Db } from "../src/server/db.ts";
+import { ANY_RUN_ACTIVE, ATTENTION_RUNS, Db } from "../src/server/db.ts";
 
 const repo = (id: number, full_name: string) => ({ repo_id: id, installation_id: 9, account: full_name.split("/")[0]!, full_name, private: true, default_branch: "main" });
 const iso = (minAgo: number) => new Date(Date.UTC(2026, 11, 3, 12) - minAgo * 60_000).toISOString();
@@ -122,4 +122,24 @@ test("API: only the signed-in user's projects, and only signed in", async () => 
   // Access ends at the next sign-in: the project and its runs leave the list with it.
   db.setRepos(u.id, []);
   assert.deepEqual(((await (await get("s".repeat(64))).json()) as { items: unknown[] }).items, []);
+});
+
+test("the endpoint's queries read the partial indexes, not every run of every project", () => {
+  const { db, project, run } = world();
+  const web = project(1, "acme/web");
+  for (let i = 0; i < 40; i++) run(web, i % 7, { outcome: i % 3 ? "PASS" : "FAIL", status: i % 5 ? "done" : "cancelled", minAgo: 100 - i });
+  db.sql.exec("analyze");
+  const plan = (sql: string) => (db.sql.prepare(`explain query plan ${sql}`).all(JSON.stringify([web])) as { detail: string }[]).map((r) => r.detail).join("\n");
+  assert.match(plan(ATTENTION_RUNS), /USING (COVERING )?INDEX runs_open\b/);
+  assert.match(plan(ANY_RUN_ACTIVE), /USING (COVERING )?INDEX runs_active\b/);
+  // An instance from before the indexes gets them on its next start.
+  const dir = mkdtempSync(join(tmpdir(), "gespann-attention-"));
+  const old = new Db(join(dir, "db.sqlite"));
+  old.sql.exec("drop index runs_open; drop index runs_active");
+  old.sql.close();
+  const again = new Db(join(dir, "db.sqlite"));
+  const names = (again.sql.prepare("select name from sqlite_master where type = 'index' and tbl_name = 'runs'").all() as { name: string }[]).map((r) => r.name);
+  assert.ok(names.includes("runs_open") && names.includes("runs_active"), names.join(", "));
+  again.sql.close();
+  rmSync(dir, { recursive: true, force: true });
 });

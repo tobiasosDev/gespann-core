@@ -58,13 +58,15 @@ export function ProjectSwitcher({ projects, current, attention }: { projects: Pr
           };
         }),
       }))}
-      footer={l.shown < l.matches ? `Showing ${l.shown} of ${l.matches}. Type to narrow it down.` : "↑ ↓ to move, Enter to open, Esc to close."}
+      footer={l.shown < l.matches ? `Showing ${l.shown} of ${l.matches}. Type to narrow it down.` : undefined}
+      keys="↑ ↓ to move, Enter to open, Esc to close."
       onPick={(id) => {
         const p = byId.get(id);
-        closeSwitcher();
+        // The project's page takes the switcher's history entry over (live.ts navigate), so Back does not reopen it.
+        closeSwitcher(!!p);
         if (p) navigate(`/projects/${p.id}/${landing(p)}`);
       }}
-      onClose={closeSwitcher}
+      onClose={() => closeSwitcher()}
       className="lg:top-12 lg:left-64 lg:mx-0"
     />
   );

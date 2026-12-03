@@ -58,7 +58,7 @@ test("the switcher by keyboard: shortcut, type-ahead, arrows, Enter; Escape retu
   await open(page, context, lead, `/projects/${lead.projectId}/runs`);
   const settings = sidebar(page).getByRole("link", { name: "Settings" });
   await settings.focus();
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   const dialog = page.getByRole("dialog", { name: "Switch project" });
   const field = dialog.getByRole("combobox", { name: "Find a project" });
   await expect(field).toBeFocused();
@@ -66,7 +66,7 @@ test("the switcher by keyboard: shortcut, type-ahead, arrows, Enter; Escape retu
   await expect(dialog).toBeHidden();
   await expect(settings).toBeFocused();
 
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await page.keyboard.type("service-1");
   await expect(dialog.getByRole("status")).toHaveText(`${names.filter((n) => n.includes("service-1")).length} projects match`);
   await expect(dialog.getByRole("option").first()).toHaveAttribute("aria-selected", "true");
@@ -81,7 +81,7 @@ test("the switcher by keyboard: shortcut, type-ahead, arrows, Enter; Escape retu
   expect(new URL(page.url()).pathname).toMatch(/^\/projects\/\d+\/runs$/);
 
   // Two keystrokes back: the project visited last is the first row without a search.
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await expect(dialog.getByRole("group", { name: "Recent" }).getByRole("option").first()).toContainText("gespann-demo");
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(new RegExp(`/projects/${lead.projectId}/`));
@@ -133,17 +133,156 @@ test("one project: its pages and no switcher; nothing to switch to on the shortc
   await open(page, context, solo, `/projects/${solo.projectId}/runs`);
   await expect(sidebar(page).getByRole("link", { name: "Runs", exact: true })).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("button", { name: /Switch project|Find a project/ })).toHaveCount(0);
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
 test("the switcher lists 121 projects at once without waiting, and every keystroke narrows them", async ({ page, context, lead }) => {
   await open(page, context, lead, `/projects/${lead.projectId}/runs`);
   await expect(sidebar(page).getByRole("link", { name: `All ${EXTRA + 1} projects` })).toBeVisible();
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   const dialog = page.getByRole("dialog", { name: "Switch project" });
   await expect(dialog.getByRole("option")).toHaveCount(50);
   await expect(dialog).toContainText(`Showing 50 of ${EXTRA + 1}`);
   await page.keyboard.type("labs");
   await expect(dialog.getByRole("option")).toHaveCount(EXTRA / 3);
+});
+
+test("on a phone, Back closes the drawer and the switcher and stays on the page; Forward reopens nothing", async ({ page, context, lead }) => {
+  await open(page, context, lead, "/projects", 390);
+  const runs = `/projects/${lead.projectId}/runs`;
+  await page.goto(lead.baseURL + runs);
+  const drawer = page.getByRole("dialog", { name: "Navigation" });
+  const switcher = page.getByRole("dialog", { name: "Switch project" });
+
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await expect(drawer).toBeVisible();
+  await page.goBack();
+  await expect(drawer).toBeHidden();
+  expect(new URL(page.url()).pathname).toBe(runs);
+  await page.goForward();
+  await expect(drawer).toBeHidden();
+  expect(new URL(page.url()).pathname).toBe(runs);
+
+  await page.getByRole("button", { name: /^Switch project/ }).click();
+  await expect(switcher).toBeVisible();
+  await page.goBack();
+  await expect(switcher).toBeHidden();
+  expect(new URL(page.url()).pathname).toBe(runs);
+
+  // The switcher over the drawer: Back closes one layer at a time.
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await drawer.getByRole("button", { name: /^Switch project/ }).click();
+  await expect(switcher).toBeVisible();
+  await page.goBack();
+  await expect(switcher).toBeHidden();
+  await expect(drawer).toBeVisible();
+  await page.goBack();
+  await expect(drawer).toBeHidden();
+  expect(new URL(page.url()).pathname).toBe(runs);
+
+  // Closing by its own button leaves no entry behind: the next Back leaves the page.
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await drawer.getByRole("button", { name: "Close navigation" }).last().click();
+  await expect(drawer).toBeHidden();
+  await page.goBack();
+  await expect(page).toHaveURL(`${lead.baseURL}/projects`);
+
+  // A link in the drawer takes the drawer's entry over: Back goes to the page before, not to the drawer.
+  await page.goto(lead.baseURL + runs);
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await drawer.getByRole("link", { name: "Weekly report" }).click();
+  await expect(page).toHaveURL(/\/report/);
+  await page.goBack();
+  await expect(page).toHaveURL(lead.baseURL + runs);
+  await expect(drawer).toBeHidden();
+
+  // Deep links open as they are; a reload with an overlay open opens the page without it.
+  await page.goto(`${lead.baseURL}/settings#mail`);
+  await expect(page).toHaveURL(/\/settings#mail$/);
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await page.reload();
+  await expect(drawer).toBeHidden();
+  await expect(page).toHaveURL(/\/settings#mail$/);
+});
+
+test("from 1024 px the switcher and drawer add no history: Back leaves the page", async ({ page, context, lead }) => {
+  await open(page, context, lead, "/projects");
+  await page.goto(`${lead.baseURL}/projects/${lead.projectId}/runs`);
+  await expect(aside(page).getByRole("button", { name: /^Switch project/ })).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(page.getByRole("dialog", { name: "Switch project" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.goBack();
+  await expect(page).toHaveURL(`${lead.baseURL}/projects`);
+});
+
+test("the switcher button grows with its two lines and is never cut off", async ({ page, context, lead }) => {
+  for (const width of [768, 1024, 1280, 1920]) {
+    await open(page, context, lead, `/projects/${lead.projectId}/runs`, width);
+    if (width < 1024) await page.getByRole("button", { name: "Open navigation" }).click();
+    const scope = width < 1024 ? page.getByRole("dialog", { name: "Navigation" }) : aside(page);
+    const box = await scope.getByRole("button", { name: /^Switch project/ }).evaluate((b) => {
+      const r = b.getBoundingClientRect();
+      const lines = [...b.querySelectorAll("span span")].map((s) => s.getBoundingClientRect());
+      return { height: r.height, clipped: b.scrollHeight > b.clientHeight, top: Math.min(...lines.map((l) => l.top)) - r.top, bottom: r.bottom - Math.max(...lines.map((l) => l.bottom)) };
+    });
+    expect(box.clipped, `${width}`).toBe(false);
+    expect(box.height, `${width}`).toBeGreaterThanOrEqual(44);
+    expect(box.top, `${width}: room above the first line`).toBeGreaterThanOrEqual(8);
+    expect(box.bottom, `${width}: room below the second line`).toBeGreaterThanOrEqual(8);
+  }
+});
+
+/** Visible controls in `scope` smaller than 44 × 44 px, counting the invisible hit area of `ui-hit`. */
+const small = (scope) =>
+  scope.evaluate((root) =>
+    [...root.querySelectorAll("a[href], button, input, [role=option], [role=radio]")]
+      .filter((el) => el.checkVisibility() && el.getBoundingClientRect().width)
+      .map((el) => {
+        const r = el.getBoundingClientRect();
+        const hit = el.classList.contains("ui-hit") ? 44 : 0;
+        return { name: (el.getAttribute("aria-label") || el.textContent || "").trim().slice(0, 30), w: Math.max(r.width, hit), h: Math.max(r.height, hit) };
+      })
+      .filter((t) => t.w < 44 || t.h < 44),
+  );
+
+test("below 1024 px every control in the top bar, the drawer and the switcher is 44 px or more", async ({ page, context, lead }) => {
+  for (const width of [390, 768, 1023]) {
+    await open(page, context, lead, `/projects/${lead.projectId}/runs`, width);
+    expect(await small(page.locator("header").first()), `top bar at ${width}`).toEqual([]);
+    await page.getByRole("button", { name: /^Needs a look/ }).click();
+    const drawer = page.getByRole("dialog", { name: "Navigation" });
+    await expect(drawer).toBeVisible();
+    expect(await small(drawer), `drawer at ${width}`).toEqual([]);
+    await drawer.getByRole("button", { name: /^Switch project/ }).click();
+    const switcher = page.getByRole("dialog", { name: "Switch project" });
+    await expect(switcher.getByRole("button", { name: "Close" })).toContainText("Close");
+    expect(await small(switcher), `switcher at ${width}`).toEqual([]);
+  }
+});
+
+test("a hidden tab does not poll what needs a look; showing it loads once at once", async ({ page, context, lead }) => {
+  await page.clock.install();
+  let calls = 0;
+  page.on("request", (r) => new URL(r.url()).pathname === "/api/attention" && calls++);
+  await open(page, context, lead, "/projects");
+  await expect(sidebar(page).getByRole("heading", { name: /Needs a look/ })).toBeVisible();
+  await page.clock.runFor(31_000);
+  expect(calls, "it polls while visible").toBeGreaterThanOrEqual(2);
+  const setVisible = (on) =>
+    page.evaluate((on) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (on ? "visible" : "hidden") });
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => !on });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, on);
+  await setVisible(false);
+  await page.clock.runFor(1000);
+  const before = calls;
+  await page.clock.runFor(5 * 60_000);
+  expect(calls, "no request in five hidden minutes").toBe(before);
+  await setVisible(true);
+  await expect.poll(() => calls).toBe(before + 1);
+  await page.clock.runFor(31_000);
+  expect(calls, "and polls again").toBeGreaterThan(before + 1);
 });

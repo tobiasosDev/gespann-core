@@ -356,6 +356,10 @@ create table if not exists runs (
   token text not null, files text not null default '[]',
   created text not null, started text, finished text, error text, conflict text, fork integer not null default 0);
 create index if not exists runs_project on runs(project_id, id);
+-- "Needs a look" (attention.ts): each PR's latest run that was not cancelled, and whether anything runs.
+-- Partial, so they stay small, and the sidebar's poll does not scan every run of every project.
+create index if not exists runs_open on runs(project_id, pr, id) where status != 'cancelled';
+create index if not exists runs_active on runs(status) where status in ('queued', 'running');
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
   status text not null, run_id integer references runs(id),
@@ -2338,16 +2342,7 @@ export class Db {
    */
   attentionRuns(projectIds: number[]): Pick<Run, "id" | "project_id" | "pr" | "title" | "branch" | "status" | "outcome" | "conflict" | "created" | "finished">[] {
     if (!projectIds.length) return [];
-    return this.all(
-      `select r.id, r.project_id, r.pr, r.title, r.branch, r.status, r.outcome, r.conflict, r.created, r.finished
-       from runs r
-       join (select max(id) as id from runs where project_id in (select value from json_each(?)) and status != 'cancelled' group by project_id, pr) l on l.id = r.id
-       where ${RUN_RESULT} in ('fail', 'blocked', 'error')
-         and not exists (select 1 from pulls u where u.project_id = r.project_id and u.pr = r.pr)
-         and not exists (select 1 from holds h where h.project_id = r.project_id and h.pr = r.pr and ${WAITING})
-       order by coalesce(r.finished, r.created) desc, r.id desc`,
-      JSON.stringify(projectIds),
-    );
+    return this.all(ATTENTION_RUNS, JSON.stringify(projectIds));
   }
 
   /**
@@ -2370,7 +2365,7 @@ export class Db {
   /** A run of these projects is queued or running. */
   anyRunActive(projectIds: number[]): boolean {
     if (!projectIds.length) return false;
-    return !!this.one("select 1 from runs where project_id in (select value from json_each(?)) and status in ('queued', 'running') limit 1", JSON.stringify(projectIds));
+    return !!this.one(ANY_RUN_ACTIVE, JSON.stringify(projectIds));
   }
 
   /** When the project's newest setup job ended (or was queued, if it has not ended). */
@@ -2394,6 +2389,23 @@ const WAITING = "h.wait_head is not null and not exists (select 1 from runs w wh
 
 /** What a run ended as, in SQL: the same order of rules as web/src/runs.ts `result`. */
 const RUN_RESULT = "(case when status in ('running', 'queued', 'cancelled') then status when coalesce(conflict, '') != '' then 'conflict' when status = 'failed' then 'error' when outcome = 'PASS' then 'pass' when outcome = 'BLOCKED' then 'blocked' when outcome = 'SKIP' then 'skip' else 'fail' end)";
+
+/**
+ * Db.attentionRuns. The latest run per PR comes from the partial index `runs_open` (its `where` must match
+ * `status != 'cancelled'` word for word); merged and closed PRs drop out before the grouping, which keeps it small.
+ */
+export const ATTENTION_RUNS = `select r.id, r.project_id, r.pr, r.title, r.branch, r.status, r.outcome, r.conflict, r.created, r.finished
+  from runs r
+  join (select g.project_id, g.pr, max(g.id) as id from runs g
+        where g.project_id in (select value from json_each(?)) and g.status != 'cancelled'
+          and not exists (select 1 from pulls u where u.project_id = g.project_id and u.pr = g.pr)
+        group by g.project_id, g.pr) l on l.id = r.id
+  where ${RUN_RESULT} in ('fail', 'blocked', 'error')
+    and not exists (select 1 from holds h where h.project_id = r.project_id and h.pr = r.pr and ${WAITING})
+  order by coalesce(r.finished, r.created) desc, r.id desc`;
+
+/** Db.anyRunActive: only queued and running runs, from the partial index `runs_active`. */
+export const ANY_RUN_ACTIVE = "select 1 from runs where status in ('queued', 'running') and project_id in (select value from json_each(?)) limit 1";
 
 /** A runs filter: `#412` or `412` also finds the PR by number; any text finds words of the title or the lite branch. */
 function runMatch(q: string, args: (string | number)[]): string {

@@ -1,10 +1,10 @@
 import { BookOpen, ChartColumn, Check, ChevronRight, ChevronsUpDown, Eye, History, LayoutList, Link2, LogOut, Megaphone, Menu, Minus, Plus, Search, Settings, Wrench, X } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { api, type Attention, type Me, type ProjectRow } from "../api.ts";
-import { usePath } from "../live.ts";
+import { popLayer, pushLayer, useLayerOpen, usePath } from "../live.ts";
 import { landing, Link, Lockup, Logo } from "../nav.tsx";
 import { owner } from "../projects.ts";
-import { openSwitcher, setSwitcherEnabled, SHORTCUT, SWITCHER_FROM, useSwitcherOpen, visitProject } from "../switcher.ts";
+import { openSwitcher, setSwitcherEnabled, SHORTCUT, SHORTCUT_ARIA, SWITCHER_FROM, useSwitcherOpen, visitProject } from "../switcher.ts";
 import { KIND_TONE, KIND_WORD, NeedsALook, useAttention } from "./NeedsALook.tsx";
 import { ProjectSwitcher } from "./ProjectSwitcher.tsx";
 import { ThemeSwitch } from "./ThemeSwitch.tsx";
@@ -206,11 +206,13 @@ function ProjectsArea({ section, projects, failed, retry, attention }: Props & {
     const p = projects.find((x) => x.id === current);
     return (
       <div className="space-y-2">
+        {/* No fixed height: two lines set it (about 58 px), and never less than 44 px. */}
         <Button
           variant="ghost"
-          className="h-auto w-full justify-start gap-2.5 border border-border bg-muted px-2.5 py-2.5 text-left leading-snug font-normal hover:bg-accent"
+          size={null}
+          className="min-h-11 w-full justify-start gap-2.5 border border-border bg-muted px-2.5 py-2.5 text-left leading-snug font-normal hover:bg-accent"
           aria-haspopup="dialog"
-          aria-keyshortcuts="Meta+K Control+K"
+          aria-keyshortcuts={SHORTCUT_ARIA}
           aria-label={p ? `Switch project. Open now: ${p.repo}` : "Find a project"}
           title={`Switch project (${SHORTCUT})`}
           onClick={openSwitcher}
@@ -247,14 +249,18 @@ function ProjectsArea({ section, projects, failed, retry, attention }: Props & {
   return (
     <div>
       <Heading action={<AddProject active={section.kind === "new"} />}>
-        <Link to="/projects" className={cn("text-small font-medium hover:text-foreground", section.kind === "projects" ? "text-foreground" : "text-muted-foreground")} aria-current={section.kind === "projects" ? "page" : undefined}>
+        <Link
+          to="/projects"
+          className={cn("relative -ml-2 flex h-11 items-center rounded-md px-2 text-small font-medium text-foreground hover:bg-accent lg:h-7", section.kind === "projects" && "ui-current bg-accent")}
+          aria-current={section.kind === "projects" ? "page" : undefined}
+        >
           Projects
         </Link>
       </Heading>
       {blocks.map((b) => (
         <div key={b.owner ?? "all"} className={cn(b.owner !== null && "mt-2 first:mt-0")} role={b.owner !== null ? "group" : undefined} aria-label={b.owner ?? undefined}>
           {b.owner !== null && (
-            <p className="truncate px-2 pt-1 pb-0.5 text-small text-muted-foreground" title={b.owner} aria-hidden="true">
+            <p className="truncate pt-1.5 pr-2 pb-0.5 pl-8 text-small text-muted-foreground" title={b.owner} aria-hidden="true">
               {b.owner || "Local"}
             </p>
           )}
@@ -265,7 +271,16 @@ function ProjectsArea({ section, projects, failed, retry, attention }: Props & {
               const name = p.repo.slice(p.repo.indexOf("/") + 1);
               return (
                 <li key={p.id}>
-                  <Button variant="ghost" className={cn(ROW, "justify-start px-2 font-normal", here && "ui-selected")} aria-expanded={open} title={p.repo} aria-label={here ? `${p.repo}, open now` : p.repo} onClick={() => toggle(p.id)}>
+                  <Button
+                    variant="ghost"
+                    size={null}
+                    className={cn(ROW, "justify-start px-2 font-normal", here && "ui-selected")}
+                    aria-expanded={open}
+                    title={p.repo}
+                    // The mark inside a button is not read out on its own: its word joins the button's name.
+                    aria-label={[p.repo, here && "open now", projectDot(p, attention)?.label].filter(Boolean).join(", ")}
+                    onClick={() => toggle(p.id)}
+                  >
                     <ChevronRight className={cn("size-3.5 shrink-0 opacity-60 transition-transform motion-reduce:transition-none", open && "rotate-90")} aria-hidden="true" />
                     <span className={cn("min-w-0 flex-1 truncate", here && "font-semibold")}>{name}</span>
                     <Dot p={p} attention={attention} />
@@ -331,18 +346,26 @@ export function Sidebar(props: Props) {
   const switcher = useSwitcherOpen();
   const { data: attention, error, reload } = useAttention(count > 0);
   const id = useId();
-  const [drawer, setDrawer] = useState<null | "nav" | "attention">(null);
+  // `backed`: opened with a history entry (below lg), so the browser's Back closes it and the page stays.
+  const [opened, setOpened] = useState<null | { which: "nav" | "attention"; backed: boolean }>(null);
+  const backedOpen = useLayerOpen("drawer");
+  const drawer = opened && (!opened.backed || backedOpen) ? opened.which : null;
+  const openDrawer = (which: "nav" | "attention") => setOpened({ which, backed: pushLayer("drawer") });
+  const closeDrawer = () => {
+    setOpened(null);
+    popLayer("drawer");
+  };
   // The drawer closes on every move to another page, not when a project folds open.
   const key = JSON.stringify(section);
   const [shown, setShown] = useState(key);
   if (shown !== key) {
     setShown(key);
-    setDrawer(null);
+    setOpened(null);
   }
 
   const nav = (place: "side" | "drawer") => (
     <nav className="flex h-full flex-col gap-4 py-4" aria-label="Main">
-      <Link to="/projects" className="mx-3 flex h-8 items-center self-start px-2" aria-label="gespann, all projects">
+      <Link to="/projects" className="mx-3 flex h-11 items-center self-start px-2 lg:h-8" aria-label="gespann, all projects">
         <Lockup />
       </Link>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3">
@@ -363,7 +386,7 @@ export function Sidebar(props: Props) {
     <>
       <aside aria-label="Sidebar" className="night fixed inset-y-0 left-0 z-20 hidden w-62 border-r border-border lg:block">{nav("side")}</aside>
       <header className="sticky top-0 z-20 flex h-14 items-center gap-1 border-b border-border bg-background/85 px-2 backdrop-blur lg:hidden">
-        <Button variant="ghost" size="icon" aria-label="Open navigation" aria-expanded={drawer !== null} onClick={() => setDrawer("nav")}>
+        <Button variant="ghost" size="icon-touch" aria-label="Open navigation" aria-expanded={drawer !== null} onClick={() => openDrawer("nav")}>
           <Menu className="size-5" />
         </Button>
         {count >= 2 ? (
@@ -371,7 +394,7 @@ export function Sidebar(props: Props) {
             <Link to="/projects" className="flex size-11 shrink-0 items-center justify-center" aria-label="gespann, all projects">
               <Logo />
             </Link>
-            <Button variant="ghost" className="min-w-0 flex-1 justify-start gap-1.5 px-2" aria-haspopup="dialog" aria-label={p ? `Switch project. Open now: ${p.repo}` : "Find a project"} onClick={openSwitcher}>
+            <Button variant="ghost" size="touch" className="min-w-0 flex-1 justify-start gap-1.5 px-2" aria-haspopup="dialog" aria-label={p ? `Switch project. Open now: ${p.repo}` : "Find a project"} onClick={openSwitcher}>
               <span className="min-w-0 truncate">{p ? p.repo.slice(p.repo.indexOf("/") + 1) : "Find a project"}</span>
               <ChevronsUpDown className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
             </Button>
@@ -382,7 +405,7 @@ export function Sidebar(props: Props) {
           </Link>
         )}
         {count > 0 && (
-          <Button variant="ghost" className="shrink-0 gap-1.5 px-3" aria-label={total ? `Needs a look: ${total}` : "Needs a look: nothing right now"} onClick={() => setDrawer("attention")}>
+          <Button variant="ghost" size="touch" className="shrink-0 gap-1.5 px-3" aria-label={total ? `Needs a look: ${total}` : "Needs a look: nothing right now"} onClick={() => openDrawer("attention")}>
             <Eye className="size-5" aria-hidden="true" />
             <span className="hidden text-small text-muted-foreground sm:inline">Needs a look</span>
             {total > 0 && <span className="tabular-nums">{total}</span>}
@@ -390,7 +413,7 @@ export function Sidebar(props: Props) {
         )}
       </header>
       {drawer && (
-        <Drawer label="Navigation" className="night" focus={drawer === "attention" ? `${id}-drawer-look-jump` : undefined} onClose={() => setDrawer(null)}>
+        <Drawer label="Navigation" className="night" focus={drawer === "attention" ? `${id}-drawer-look-jump` : undefined} onClose={closeDrawer}>
           {nav("drawer")}
         </Drawer>
       )}

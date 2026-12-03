@@ -1,6 +1,7 @@
 // The project switcher: whether it is open, its keyboard shortcut, the projects visited lately, and the
 // order it lists projects in. No React components here, so the tests import it.
 import { useSyncExternalStore } from "react";
+import { layerOpen, popLayer, pushLayer, subscribeLayers } from "./live.ts";
 
 /** From this many projects on the sidebar shows the switcher instead of the full list. */
 export const SWITCHER_FROM = 13;
@@ -10,6 +11,8 @@ export const SHOWN = 50;
 
 const listeners = new Set<() => void>();
 let open = false;
+/** Opened below `lg`, with a history entry that Back leaves (live.ts pushLayer). */
+let backed = false;
 /** The sidebar turns the shortcut on while the user has two projects or more. */
 let enabled = false;
 
@@ -25,14 +28,27 @@ export function setSwitcherEnabled(on: boolean): void {
 export function openSwitcher(): void {
   if (open || !enabled) return;
   open = true;
+  backed = pushLayer("switcher");
   emit();
 }
 
-export function closeSwitcher(): void {
+/** `leaving`: a project was picked and its page opens next, taking over the switcher's history entry. */
+export function closeSwitcher(leaving = false): void {
   if (!open) return;
   open = false;
+  if (backed) popLayer("switcher", leaving);
+  backed = false;
   emit();
 }
+
+// Back on a phone closes the switcher and stays on the page.
+if (typeof window !== "undefined")
+  subscribeLayers(() => {
+    if (!open || !backed || layerOpen("switcher")) return;
+    open = false;
+    backed = false;
+    emit();
+  });
 
 function subscribe(l: () => void): () => void {
   listeners.add(l);
@@ -43,12 +59,17 @@ export function useSwitcherOpen(): boolean {
   return useSyncExternalStore(subscribe, () => open, () => false);
 }
 
-/** "⌘K" on Apple devices, "Ctrl K" elsewhere. */
-export const SHORTCUT = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "⌘K" : "Ctrl K";
+/** Apple devices, where ⌘ is the shortcut key and Ctrl+K deletes to the end of the line in a text field. */
+const APPLE = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
-/** ⌘K or Ctrl+K, without other modifiers. */
-export const isShortcut = (e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">) =>
-  (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k";
+/** "⌘K" on Apple devices, "Ctrl K" elsewhere. */
+export const SHORTCUT = APPLE ? "⌘K" : "Ctrl K";
+/** For aria-keyshortcuts. */
+export const SHORTCUT_ARIA = APPLE ? "Meta+K" : "Control+K";
+
+/** ⌘K on Apple devices, Ctrl+K elsewhere, without other modifiers. */
+export const isShortcut = (e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">, apple = APPLE) =>
+  (apple ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k";
 
 if (typeof window !== "undefined")
   window.addEventListener("keydown", (e) => {
