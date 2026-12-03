@@ -59,6 +59,15 @@ test("the browser tools of Codex's config reach Claude Code, Copilot and Grok", 
   assert.equal(JSON.stringify(parse(grokConfig("not = [toml", []))), JSON.stringify({ cli: { auto_update: false }, mcp_servers: {} }), "a broken config starts over");
 });
 
+test("invalid optional MCP entries warn while required entries must have a transport", () => {
+  const warnings: string[] = [];
+  const config = '[mcp_servers.docs]\nenv_vars = ["TOKEN"]\n[mcp_servers.playwright]\ncommand = "playwright-mcp"\nrequired = true\n';
+  const servers = mcpServersFromCodex(config, {}, (warning) => warnings.push(warning));
+  assert.deepEqual(servers.map(({ name, required }) => ({ name, required })), [{ name: "playwright", required: true }]);
+  assert.match(warnings.join("\n"), /Optional MCP server "docs" needs a command or URL/);
+  assert.throws(() => mcpServersFromCodex(config.replace('command = "playwright-mcp"', ''), {}, () => {}), /Required MCP server/);
+});
+
 test("each CLI runs headless with every tool allowed, the PR's own agent settings left out", () => {
   const base = { prompt: "test the PR", promptFile: "/w/prompt.txt", mcpFile: "/w/mcp.json" };
   const claude = launch("claude", { ...base, model: "claude-sonnet-5-5", effort: "medium" });
@@ -146,6 +155,25 @@ test("Grok reads a large pretty-printed JSON document and ignores the warning th
   assert.equal(last.error(0), undefined);
 });
 
+test("Grok reports when an unfinished JSON document exceeds the output limit", () => {
+  const last = new LastMessage("grok");
+  last.line("{");
+  const line = `"part": "${"ä".repeat(3 * 1024 * 1024)}",`;
+  for (let i = 0; i < 3; i++) last.line(line);
+  last.line('{"text":"partial output"}');
+  assert.equal(last.text, "");
+  const error = last.error(0);
+  assert.ok(error instanceof TesterError);
+  assert.equal(error.code, "output-limit");
+  assert.match(error.message, /output exceeded 16 MiB/);
+});
+
+test("Grok's headless no-credentials error tells the user to reconnect", () => {
+  const last = new LastMessage("grok");
+  last.line('{"type":"error","message":"Not signed in. To authenticate without a browser, run:\\n  grok login --device-code\\n\\nAlternatively, set the XAI_API_KEY environment variable or run `grok login` on a machine with a browser."}');
+  assert.equal(last.error(1)?.code, "sign-in");
+});
+
 test("Copilot can finish with assistant deltas and ignores subagent messages", () => {
   const last = new LastMessage("copilot");
   for (const event of [
@@ -215,7 +243,7 @@ test("provider error events and startup diagnostics explain what to fix", () => 
     },
   ];
   for (const scenario of scenarios) {
-    const last = new LastMessage(scenario.agent, ["browser"]);
+    const last = new LastMessage(scenario.agent, [{ name: "browser", required: true }]);
     for (const event of scenario.events ?? []) last.line(JSON.stringify(event));
     if (scenario.stderr) last.note(scenario.stderr);
     const error = last.error(scenario.exit ?? 0);
@@ -223,12 +251,29 @@ test("provider error events and startup diagnostics explain what to fix", () => 
     assert.equal(error.code, scenario.code);
     assert.match(error.message, scenario.message);
   }
-  const success = new LastMessage("claude", ["browser"]);
+  const success = new LastMessage("claude", [{ name: "browser", required: true }]);
   success.line(JSON.stringify({ type: "system", subtype: "init", mcp_servers: [{ name: "browser", status: "connected" }, { name: "other", status: "failed" }] }));
   success.line(JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", resetsAt: 1796292000 } }));
   success.line(JSON.stringify({ type: "result", subtype: "success", result: "Done" }));
   assert.equal(success.error(0), undefined);
   assert.equal(success.text, "Done");
+});
+
+test("a required MCP server can recover from a startup failure", () => {
+  const last = new LastMessage("copilot", [{ name: "playwright", required: true }, { name: "docs", required: false }]);
+  const status = (serverName: string, status: string) => last.line(JSON.stringify({ type: "session.mcp_server_status_changed", data: { serverName, status } }));
+  last.note('Warning: failed to connect to MCP server "playwright"');
+  assert.equal(last.error(0)?.code, "mcp");
+  status("playwright", "connected");
+  last.note('Warning: failed to connect to MCP server "playwright"');
+  last.note('Warning: failed to connect to MCP server "docs" (401)');
+  last.line('{"type":"assistant.message","data":{"content":"Done","phase":"final_answer"}}');
+  assert.equal(last.text, "Done");
+  assert.equal(last.error(0), undefined);
+  assert.equal(last.error(1)?.code, "unknown", "an optional server's 401 is not a tester sign-in error");
+  status("playwright", "failed");
+  assert.equal(last.error(0)?.code, "mcp");
+  assert.equal(last.text, "");
 });
 
 test("first installs pass a pinned version and reuse the installed binary on the next step", (t) => {
@@ -305,6 +350,14 @@ exit \${FAKE_EXIT:-0}
     writeFileSync(keyFile, "sk-ant-oat01-secret-token-0123456789abcdef\n");
     await runAgent({ agent: "claude", model: "claude-sonnet-5-5", effort: "medium", promptFile, lastFile: join(dir, "last.txt"), logFile: join(dir, "claude.jsonl"), keyFile });
     const base = { agent: "claude" as const, promptFile, lastFile: join(dir, "last.txt"), logFile: join(dir, "errors.jsonl") };
+    writeFileSync(join(bin, "claude"), `#!/bin/sh
+echo 'Warning: failed to connect to MCP server docs' >&2
+echo '{"type":"system","subtype":"init","mcp_servers":[{"name":"browser","status":"connected"},{"name":"docs","status":"failed"}]}'
+echo '{"type":"result","subtype":"success","result":"tested"}'
+`);
+    assert.equal(await runAgent(base), 0);
+    assert.equal(readFileSync(base.lastFile, "utf8"), "tested");
+    assert.match(readFileSync(base.logFile, "utf8"), /Optional MCP server "docs" could not load/);
     // Provider startup can fail while the CLI still returns 0 and prints a successful result.
     writeFileSync(join(bin, "claude"), `#!/bin/sh
 echo '{"type":"system","subtype":"init","mcp_servers":[{"name":"browser","status":"failed"}]}'

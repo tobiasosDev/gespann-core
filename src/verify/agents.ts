@@ -22,6 +22,7 @@ export function isTesterAgent(s: string): s is TesterAgent {
 /** An MCP server from Codex's config, with `env_vars` and header variables read from the environment. */
 export interface McpServer {
   name: string;
+  required: boolean;
   command?: string;
   args: string[];
   env: Record<string, string>;
@@ -38,7 +39,7 @@ const strMap = (v: unknown): Record<string, string> =>
 const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined);
 
 /** The enabled `[mcp_servers.*]` of a Codex config.toml. `env` is the environment they would get from Codex. */
-export function mcpServersFromCodex(toml: string, env: NodeJS.ProcessEnv): McpServer[] {
+export function mcpServersFromCodex(toml: string, env: NodeJS.ProcessEnv, warn = say): McpServer[] {
   const servers = parse(toml).mcp_servers;
   if (servers === undefined) return [];
   if (!servers || typeof servers !== "object" || Array.isArray(servers)) throw new Error("invalid MCP servers table");
@@ -46,9 +47,14 @@ export function mcpServersFromCodex(toml: string, env: NodeJS.ProcessEnv): McpSe
   for (const [name, value] of Object.entries(servers)) {
     const s = record(value);
     if (s.enabled === false) continue;
-    const command = typeof s.command === "string" ? s.command : undefined;
-    const url = typeof s.url === "string" ? s.url : undefined;
-    if (!command && !url) throw new Error("MCP server needs a command or URL");
+    const required = name === "browser" || s.required === true;
+    const command = string(s.command) || undefined;
+    const url = string(s.url) || undefined;
+    if (!command && !url) {
+      if (required) throw new Error("Required MCP server needs a command or URL");
+      warn(`Optional MCP server ${JSON.stringify(name)} needs a command or URL. Check the sandbox's MCP configuration.`);
+      continue;
+    }
     const vars: Record<string, string> = {};
     for (const k of strs(s.env_vars)) if (env[k] !== undefined) vars[k] = env[k] as string;
     const headers = strMap(s.http_headers);
@@ -56,6 +62,7 @@ export function mcpServersFromCodex(toml: string, env: NodeJS.ProcessEnv): McpSe
     if (typeof s.bearer_token_env_var === "string" && env[s.bearer_token_env_var]) headers.Authorization = `Bearer ${env[s.bearer_token_env_var]}`;
     out.push({
       name,
+      required,
       command,
       args: strs(s.args),
       env: { ...vars, ...strMap(s.env) },
@@ -192,7 +199,10 @@ export function launch(agent: TesterAgent, o: LaunchOpts): Launch {
   };
 }
 
-export type TesterErrorCode = "sign-in" | "quota" | "model" | "capabilities" | "mcp" | "outage" | "unknown";
+export type TesterErrorCode = "sign-in" | "quota" | "model" | "capabilities" | "mcp" | "outage" | "output-limit" | "unknown";
+
+const GROK_OUTPUT_LIMIT_MIB = 16;
+const GROK_OUTPUT_LIMIT = GROK_OUTPUT_LIMIT_MIB * 1024 * 1024;
 
 const CLI_NAMES = { claude: "Claude Code", copilot: "GitHub Copilot", grok: "Grok" };
 
@@ -209,6 +219,7 @@ export class TesterError extends Error {
       capabilities: "cannot use tools or read screenshots with the selected model. Choose a model with both capabilities in Settings.",
       mcp: "could not load the browser tools. Check the sandbox's MCP configuration and browser service, then retry.",
       outage: "is temporarily unavailable. Retry once the provider is back.",
+      "output-limit": `could not finish the tester step because its JSON output exceeded ${GROK_OUTPUT_LIMIT_MIB} MiB. Retry with a shorter tester step.`,
       unknown: "could not finish the tester step. Check the tester log for details, then retry.",
     };
     super(`${CLI_NAMES[agent]} ${messages[code]}`);
@@ -223,12 +234,15 @@ const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 const string = (value: unknown): string => (typeof value === "string" ? value : "");
 
+function isMcpFailure(message: string): boolean {
+  return /\b(?:mcp|browser tools?)\b[^\n]*(?:failed to (?:connect|initialize|load|start)|not connected|connection (?:failed|closed|refused|timed out)|initialization (?:failed|timed out)|startup (?:failed|timed out))|\bmcp server\b[^\n]{0,100}\bfailed:|\b(?:failed|unable|could not) to (?:connect|initialize|load|start|read|configure)[^\n]*\b(?:mcp|browser tools?)\b/i.test(message);
+}
+
 function classify(message: string): TesterErrorCode {
-  if (/\b(?:mcp|browser tools?)\b[^\n]*(?:failed to (?:connect|initialize|load|start)|not connected|connection (?:failed|closed|refused|timed out)|initialization (?:failed|timed out)|startup (?:failed|timed out))|\bmcp server\b[^\n]{0,100}\bfailed:|\b(?:failed|unable|could not) to (?:connect|initialize|load|start|read|configure)[^\n]*\b(?:mcp|browser tools?)\b/i.test(message)) return "mcp";
   if (/(?:does not|doesn't|do not|cannot|can't) support (?:[^\n]{0,35} )?(?:tools?|function call|images?|vision)|(?:tools?|tool calling|tool use|function calling|images?|image input|vision) (?:is |are )?not supported|unsupported (?:modality|image input|tool use|function calling)|\b(?:unsupported_tools|unsupported_image|unsupported_vision|unsupported_modality)\b|only supports? text/i.test(message)) return "capabilities";
   if (/\b(?:model_not_found|model_not_available|model_not_supported|model_not_entitled)\b|\b(?:unknown|invalid|unsupported|unrecognized) model\b|\b(?:no access|not entitled|do not have access|don't have access) to (?:this |the )?model\b|\bmodel\b[^\n]{0,120}(?:not found|does not exist|not available|not supported|not enabled|not accessible)/i.test(message)) return "model";
   if (/\b(?:rate_limit\w*|\w+_rate_limited|quota\w*|billing_error|account_on_hold|credits_required|ai_credit_soft_cap_exhausted|insufficient_quota|session_limits)\b|(?:rate|usage|plan|credit|spending|request|monthly) limit|credit balance|out of credits|payment required|too many requests|you.ve hit your (?:\d+-hour |session |weekly |monthly )?limit|\b(?:402|429)\b/i.test(message)) return "quota";
-  if (/\b(?:authentication(?:_failed|_error)?|unauthorized|invalid_token|invalid_grant|oauth_org_not_allowed|no_account)\b|not authenticated|not logged in|invalid (?:api[- ]?key|x-api-key|credentials|(?:access )?token)|(?:token|sign-in|credentials)[^\n]{0,35}(?:expired|revoked|invalid)|please (?:run \/login|log ?in|sign in)|\b401\b/i.test(message)) return "sign-in";
+  if (/\b(?:authentication(?:_failed|_error)?|unauthorized|invalid_token|invalid_grant|oauth_org_not_allowed|no_account)\b|not authenticated|not logged in|not signed in|invalid (?:api[- ]?key|x-api-key|credentials|(?:access )?token)|(?:token|sign-in|credentials)[^\n]{0,35}(?:expired|revoked|invalid)|please (?:run \/login|log ?in|sign in)|\b401\b/i.test(message)) return "sign-in";
   if (/\b(?:service_unavailable|server_error|api_error|overloaded(?:_error)?)\b|service unavailable|internal server error|bad gateway|gateway timeout|provider outage|\b(?:500|502|503|504|529)\b/i.test(message)) return "outage";
   return "unknown";
 }
@@ -255,23 +269,30 @@ export class LastMessage {
   private messageId = "";
   private plain: string[] = [];
   private doc: string[] = [];
+  private docBytes = 0;
+  private outputLimitExceeded = false;
   private depth = 0;
   private reported?: { message: string; code: TesterErrorCode; reset?: string };
   private quotaReset?: string;
   private readonly failedServers = new Set<string>();
-  private mcpStartupError = false;
-
+  private readonly connectedServers = new Set<string>();
   private readonly agent: TesterAgent;
-  private readonly servers: readonly string[];
+  private readonly servers: ReadonlyMap<string, boolean>;
 
-  constructor(agent: TesterAgent, servers: readonly string[] = []) {
+  constructor(agent: TesterAgent, servers: readonly Pick<McpServer, "name" | "required">[] = []) {
     this.agent = agent;
-    this.servers = servers;
+    this.servers = new Map(servers.map((server) => [server.name, server.required]));
   }
 
   /** Grok pretty-prints one object. Find its closing brace before reading any following warnings. */
   private grokEvent(line: string): Record<string, unknown> | undefined {
     if (!this.doc.length && !line.startsWith("{")) return;
+    this.docBytes += Buffer.byteLength(line, "utf8") + (this.doc.length ? 1 : 0);
+    if (this.docBytes > GROK_OUTPUT_LIMIT) {
+      this.doc = [];
+      this.outputLimitExceeded = true;
+      return;
+    }
     this.doc.push(line);
     // An unescaped line break is invalid inside a JSON string, so quote state is local to this line.
     let quoted = false;
@@ -286,6 +307,7 @@ export class LastMessage {
         this.doc[this.doc.length - 1] = line.slice(0, i + 1);
         const json = this.doc.join("\n");
         this.doc = [];
+        this.docBytes = 0;
         this.note(line.slice(i + 1));
         try {
           return record(JSON.parse(json));
@@ -298,6 +320,7 @@ export class LastMessage {
   }
 
   line(l: string): void {
+    if (this.outputLimitExceeded) return;
     const line = l.trim();
     if (!line) return;
     if (this.agent === "grok") {
@@ -305,7 +328,7 @@ export class LastMessage {
       if (ev) {
         if (ev.type === "error" || ev.is_error === true || ev.error || string(ev.subtype).startsWith("error")) this.report(ev);
         else if (typeof ev.text === "string") this.last = ev.text;
-      } else if (!this.doc.length) {
+      } else if (!this.doc.length && !this.outputLimitExceeded) {
         this.note(line);
       }
       return;
@@ -324,10 +347,13 @@ export class LastMessage {
 
   private report(ev: Record<string, unknown>): void {
     const error = record(ev.error);
-    const message = [ev.message, ev.result, ...strs(ev.errors), error.message].map(string).filter(Boolean).join("\n");
+    const messages = [ev.message, ev.result, ...strs(ev.errors), error.message, ev.error].map(string).filter(Boolean);
+    const remaining = messages.filter((message) => !this.mcpDiagnostic(message));
+    if (messages.length && !remaining.length) return;
+    const message = remaining.join("\n");
     const detail = [
       message, ev.errorType, ev.errorCode, ev.providerErrorCode, ev.providerErrorType,
-      ev.status, ev.statusCode, ev.code, ev.error, error.type, error.code, error.status,
+      ev.status, ev.statusCode, ev.code, error.type, error.code, error.status,
     ].map((value) => typeof value === "number" ? String(value) : string(value)).join("\n");
     const code = classify(detail);
     // A final envelope may only say "error_during_execution" after an earlier specific error.
@@ -338,9 +364,28 @@ export class LastMessage {
 
   private mcpStatus(name: unknown, status: unknown): void {
     const server = string(name);
-    if (!this.servers.includes(server)) return;
-    if (status === "connected") this.failedServers.delete(server);
-    if (/^(?:failed|error|needs-auth|disabled|not_configured)$/.test(string(status))) this.failedServers.add(server);
+    if (!this.servers.has(server)) return;
+    if (status === "connected") {
+      this.failedServers.delete(server);
+      this.connectedServers.add(server);
+    } else if (/^(?:failed|error|needs-auth|disabled|not_configured)$/.test(string(status))) {
+      this.connectedServers.delete(server);
+      this.failedServers.add(server);
+    }
+  }
+
+  private mcpDiagnostic(line: string): boolean {
+    const match = line.match(/\bMCP (?:server|client)\s+(?:"([^"]+)"|'([^']+)'|`([^`]+)`|([\w-]+))(?=[:\s]|$)([^\n]*)/i);
+    const name = match?.[1] ?? match?.[2] ?? match?.[3] ?? match?.[4] ?? (/\bbrowser tools?\b/i.test(line) ? "browser" : "");
+    if (!name || !this.servers.has(name)) return false;
+    if (/^\s*:?[ \t]*(?:successfully )?(?:connected|reconnected)\b/i.test(match?.[5] ?? "")) {
+      this.mcpStatus(name, "connected");
+      return true;
+    }
+    if (!isMcpFailure(line)) return false;
+    // A startup warning on stderr can arrive after the connection status on stdout.
+    if (!this.connectedServers.has(name)) this.mcpStatus(name, "failed");
+    return true;
   }
 
   private claudeEvent(ev: Record<string, unknown>): void {
@@ -396,16 +441,24 @@ export class LastMessage {
   }
 
   get text(): string {
-    if (this.reported || this.mcpStartupError || this.failedServers.size) return "";
+    if (this.outputLimitExceeded || this.reported || this.requiredMcpFailed()) return "";
     return this.delta.trim() ? this.delta : this.last;
   }
 
   /** Stderr and non-JSON stdout carry startup failures. They never become the answer. */
   note(line: string): void {
     if (!line.trim()) return;
+    this.mcpDiagnostic(line);
     this.plain.push(line.slice(0, 2_000));
     if (this.plain.length > 20) this.plain.shift();
-    if (classify(line) === "mcp") this.mcpStartupError = true;
+  }
+
+  private requiredMcpFailed(): boolean {
+    return [...this.failedServers].some((server) => this.servers.get(server) === true);
+  }
+
+  get failedOptionalServers(): string[] {
+    return [...this.failedServers].filter((server) => this.servers.get(server) === false);
   }
 
   get failure(): string {
@@ -417,10 +470,11 @@ export class LastMessage {
   }
 
   error(exitCode: number): TesterError | undefined {
-    if (this.mcpStartupError || this.failedServers.size) return new TesterError(this.agent, "mcp");
+    if (this.outputLimitExceeded) return new TesterError(this.agent, "output-limit");
+    if (this.requiredMcpFailed()) return new TesterError(this.agent, "mcp");
     if (exitCode === 0 && !this.reported) return;
     const reportedCode = this.reported?.code;
-    const code = reportedCode && reportedCode !== "unknown" ? reportedCode : classify(this.printed);
+    const code = reportedCode && reportedCode !== "unknown" ? reportedCode : classify(this.plain.filter((line) => !isMcpFailure(line)).join("\n"));
     const reset = code === "quota"
       ? this.reported?.reset ?? this.quotaReset ?? resetTime(`${this.failure}\n${this.printed}`.match(/\b(?:resets?(?: at)?|try (?:again|back) at)\s*[:=-]?\s*([^\n·]+)/i)?.[1])
       : undefined;
@@ -504,7 +558,7 @@ export async function runAgent(r: AgentRun): Promise<number> {
   const prompt = readFileSync(r.promptFile, "utf8");
   const l = launch(r.agent, { model: r.model, effort: r.effort, prompt, promptFile: r.promptFile, mcpFile });
   const log = createWriteStream(r.logFile);
-  const last = new LastMessage(r.agent, servers.map((s) => s.name));
+  const last = new LastMessage(r.agent, servers);
   const child = spawn(l.bin, l.args, { env: { ...env, ...l.env, ...(key ? { [keyVariable(r.agent, key)]: key } : {}) }, stdio: ["pipe", "pipe", "pipe"] });
   key = "";
   const forward = (sig: NodeJS.Signals) => () => child.kill(sig);
@@ -533,6 +587,9 @@ export async function runAgent(r: AgentRun): Promise<number> {
   });
   process.off("SIGTERM", onTerm);
   process.off("SIGINT", onInt);
+  for (const server of last.failedOptionalServers) {
+    log.write(`gespann: Optional MCP server ${JSON.stringify(server)} could not load. Check the sandbox's MCP configuration.\n`);
+  }
   await new Promise<void>((resolve) => log.end(resolve));
   const error = last.error(code);
   if (error) throw error;
