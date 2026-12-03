@@ -128,6 +128,9 @@ Found a security problem? Do not open an issue: see [SECURITY.md](SECURITY.md).
 Run `node scripts/refresh-build-pins.mjs` from the repo root. It resolves the
 existing Docker image tags to multi-platform digests, updates sandbox CLI
 versions and their npm integrity lock, and refreshes the Docker archive key
-and Grok installer checksums. Review the changes before committing. Build arguments for images
-built from the checkout still select those local images. Apt uses signed
-package repositories, and the locked Playwright version selects Chromium.
+checksum. The Grok manifest hashes decompressed executables on Linux and macOS.
+Update those four hashes when changing Grok. Review the dated signed Debian
+snapshot, Docker package revisions and both Linux browser archive manifests.
+The browser installer checks each archive against both the npm-locked browser
+revision and its SHA-256. Fixture and Lite builders select the local images
+produced from their checkout. External image inputs should use a digest.
