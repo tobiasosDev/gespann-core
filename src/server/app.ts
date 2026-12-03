@@ -259,7 +259,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       dataDir: config.dataDir,
       baseUrl: config.baseUrl,
       orchestratorUp: () => orchestratorPresent(db),
-      ...(d.githubReady() ? { pull: (p: Project, pr: number) => d.github().pull(p.installation_id, p.repo, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr), installUrl: () => d.github().installUrl() } : {}),
+      ...(d.githubReady() ? { pull: (p: Project, pr: number) => d.github().pull(p.installation_id, p.repo, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr, true), installUrl: () => d.github().installUrl() } : {}),
       ...(liteUser ? { lite: { root: config.liteRoot, ownerId: liteUser.id, codexReady: agentReady } } : {}),
     };
     const out = await mcpRespond(body, viewer, deps);
@@ -1114,8 +1114,8 @@ export function createApp(d: AppDeps): Hono<Env> {
     // Every event that names the repository says whether it is private; it can switch either way.
     const repository = payload.repository as { id?: unknown; private?: unknown } | undefined;
     if (typeof repository?.id === "number" && typeof repository.private === "boolean") db.setRepoPrivate(repository.id, repository.private);
-    const handler = event === "pull_request" ? onPullRequest : event === "issue_comment" ? onIssueComment : null;
-    if (handler && event) {
+    if (typeof repository?.id === "number" && db.projectByRepoId(repository.id)
+      && (event === "pull_request" || (event === "issue_comment" && issueCommentCommand(payload)))) {
       const id = c.req.header("x-github-delivery") ?? randomBytes(16).toString("hex");
       db.storeWebhook(id, event, body);
       void processWebhook(d, id).catch((err: Error) => logError("webhook delivery", err));
@@ -1162,22 +1162,24 @@ async function processWebhook(d: AppDeps, id: string): Promise<void> {
     }
     d.db.finishWebhook(id, delivery.tries);
   } catch (err) {
-    d.db.retryWebhook(id, delivery.tries, (err as Error).message);
-    logError(`webhook ${delivery.event}`, err as Error);
+    if (d.db.retryWebhook(id, delivery.tries, (err as Error).message)) {
+      console.error(JSON.stringify({ level: "error", at: "webhook retries exhausted", id, event: delivery.event }));
+    } else {
+      logError(`webhook ${delivery.event}`, err as Error);
+    }
   }
 }
 
 export async function drainWebhooks(d: AppDeps): Promise<void> {
+  d.db.pruneWebhooks();
   await Promise.all(d.db.dueWebhooks().map((id) => processWebhook(d, id)));
 }
 
-const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
-  for (const old of runs) {
-    if (old.check_run_id) await d.github().updateCheck(p.installation_id, p.repo, old.check_run_id, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." }).catch((err: Error) => logError("cancel-check", err));
-  }
+const cancelChecks = async (d: AppDeps, runs: Run[], locked: boolean) => {
+  for (const old of runs) await publishRun(d, old.id, locked);
 };
 
-async function queueRun(d: AppDeps, p: Project, pr: PullRequest, delivery?: string): Promise<number> {
+async function queueRun(d: AppDeps, p: Project, pr: PullRequest, locked = false, delivery?: string): Promise<number> {
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
   if (!sameRepository(p, pr)) throw new HttpError(409, `${p.repo}#${pr.number} is not in the project's repository: it was renamed or replaced since gespann connected it`);
@@ -1190,8 +1192,8 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest, delivery?: stri
     base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork,
   }, delivery);
   if (!joined) {
-    await cancelChecks(d, p, superseded);
-    await publishRun(d, run.id, true);
+    await cancelChecks(d, superseded, locked);
+    await publishRun(d, run.id, locked);
   }
   return run.id;
 }
@@ -1277,7 +1279,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
     }
     const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
     // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
-    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr, delivery);
+    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr, true, delivery);
     await holdPr();
   });
 }
@@ -1290,7 +1292,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
 async function waitForMaintainer(d: AppDeps, p: Project, pr: PullRequest, fork: ForkGate, force: boolean): Promise<void> {
   const hold = d.db.hold(p.id, pr.number);
   if (!force && hold?.wait_head === pr.head.sha && hold.wait_check) return;
-  await cancelChecks(d, p, d.db.supersedeRuns(p.id, pr.number));
+  await cancelChecks(d, d.db.supersedeRuns(p.id, pr.number), true);
   const again = !!hold?.test_head && hold.test_head !== pr.head.sha;
   const gh = d.github();
   const existing = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
@@ -1327,6 +1329,12 @@ async function scanFork(d: AppDeps, p: Project, pr: PullRequest): Promise<ScanNo
   }
 }
 
+function issueCommentCommand(payload: Record<string, unknown>): "approve" | "test" | null {
+  const comment = payload.comment as { body?: unknown } | undefined;
+  const body = comment?.body;
+  return typeof body !== "string" ? null : APPROVE.test(body) ? "approve" : TEST.test(body) ? "test" : null;
+}
+
 async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, delivery: string): Promise<void> {
   const issue = payload.issue as { number: number; pull_request?: unknown } | undefined;
   const comment = payload.comment as { body?: string; author_association?: string } | undefined;
@@ -1334,7 +1342,7 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, deli
   const repo = payload.repository as { id: number };
   if (payload.action !== "created" || !issue?.pull_request || !comment || !sender || sender.type === "Bot") return;
   const body = comment.body ?? "";
-  const command = APPROVE.test(body) ? "approve" : TEST.test(body) ? "test" : null;
+  const command = issueCommentCommand(payload);
   if (!command || !MAY_APPROVE.has(comment.author_association ?? "")) return;
   const p = d.db.projectByRepoId(repo.id);
   if (!p) return;
@@ -1389,7 +1397,7 @@ async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: str
       d.db.setHold(p.id, pr.number, { test_head: sha, test_by: login });
     }
   }
-  await queueRun(d, p, pr, delivery);
+  await queueRun(d, p, pr, true, delivery);
 }
 
 /** The team's choices of building blocks, from the project's `kits` column; anything unreadable counts as none. */

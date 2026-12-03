@@ -244,12 +244,17 @@ create table if not exists jobs (
   created text not null, started text, finished text, error text, log text not null default '');
 create index if not exists jobs_status on jobs(status, id);
 create index if not exists jobs_run on jobs(run_id);
+-- Legacy servers can still enqueue after startup has repaired their run.
+create trigger if not exists ignore_duplicate_run_job before insert on jobs
+  when new.kind = 'run' and new.run_id is not null
+    and exists (select 1 from jobs where run_id = new.run_id and kind = 'run')
+  begin select raise(ignore); end;
 create table if not exists run_publications (
   run_id integer primary key references runs(id) on delete cascade,
   tries integer not null default 0, due text not null default '', error text);
 create table if not exists webhook_deliveries (
   id text primary key, event text not null, body text, run_id integer references runs(id),
-  tries integer not null default 0, due text default '', error text);
+  tries integer not null default 0, due text default '', error text, created text not null default '');
 create index if not exists webhook_due on webhook_deliveries(due) where due is not null;
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
@@ -373,6 +378,20 @@ export class Db {
     this.sql = new DatabaseSync(path);
     this.sql.exec("pragma journal_mode = wal; pragma foreign_keys = on; pragma busy_timeout = 5000;");
     this.sql.exec(SCHEMA);
+    this.write(() => {
+      const columns = this.all<{ name: string }>("pragma table_info(webhook_deliveries)");
+      if (!columns.some((column) => column.name === "created")) {
+        this.sql.exec("alter table webhook_deliveries add column created text not null default ''");
+        // Give existing delivery IDs a full dedupe window after upgrading.
+        this.run("update webhook_deliveries set created = ?, body = case when due is null then null else body end", now());
+      }
+      this.sql.exec(`create trigger if not exists stamp_webhook_created after insert on webhook_deliveries
+        when new.created = ''
+        begin
+          update webhook_deliveries set created = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') where id = new.id;
+        end;
+        create index if not exists webhook_retention on webhook_deliveries(created) where due is null`);
+    });
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
@@ -836,7 +855,9 @@ export class Db {
   }
 
   enqueue(projectId: number, kind: JobKind, runId: number | null = null): number {
-    return this.run("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", projectId, kind, runId, now());
+    const id = this.run("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", projectId, kind, runId, now());
+    if (kind === "run" && runId !== null) return this.one<{ id: number }>("select id from jobs where run_id = ? and kind = 'run' order by id limit 1", runId)?.id ?? id;
+    return id;
   }
 
   /** How many jobs of the user's projects may run at once; null leaves it to the sandbox host. */
@@ -992,14 +1013,24 @@ export class Db {
     this.run("update webhook_deliveries set body = null, due = null, error = null where id = ? and tries = ?", id, tries);
   }
 
-  retryWebhook(id: string, tries: number, error: string): void {
+  retryWebhook(id: string, tries: number, error: string): boolean {
     const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
-    this.run("update webhook_deliveries set due = ?, error = ? where id = ? and tries = ?", tries >= 12 ? null : new Date(Date.now() + delay).toISOString(), error.slice(0, 400), id, tries);
+    const retry = tries < 12;
+    const row = this.one(`update webhook_deliveries set due = ?, error = ?, body = case when ? then body else null end
+      where id = ? and tries = ? and due is not null returning id`,
+    retry ? new Date(Date.now() + delay).toISOString() : null, error.slice(0, 400), Number(retry), id, tries);
+    return !retry && !!row;
+  }
+
+  pruneWebhooks(): void {
+    const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString();
+    this.run("delete from webhook_deliveries where due is null and created < ?", cutoff);
   }
 
   /** The run, worker job, supersession and check intent commit together. */
-  queueRun(r: Parameters<Db["createRun"]>[0], delivery?: string): { run: Run; joined: boolean; superseded: Run[] } {
+  queueRun(input: Omit<Parameters<Db["createRun"]>[0], "pr" | "branch"> & ({ pr: number; branch?: string | null } | { branch: string }), delivery?: string): { run: Run; joined: boolean; superseded: Run[] } {
     return this.write(() => {
+      const r = { ...input, pr: "pr" in input ? input.pr : this.prForBranch(input.project_id, input.branch) };
       const delivered = delivery ? this.one<Run>("select r.* from webhook_deliveries w join runs r on r.id = w.run_id where w.id = ?", delivery) : undefined;
       if (delivered) return { run: delivered, joined: true, superseded: [] };
       const live = this.liveRunForHead(r.project_id, r.pr, r.head);
@@ -1026,8 +1057,10 @@ export class Db {
   /** Restore queued rows left by versions that stored the run and job separately. */
   recoverRunQueue(): void {
     this.write(() => {
-      this.sql.exec(`insert into run_publications (run_id, tries)
-        select r.id, 1 from runs r join projects p on p.id = r.project_id
+      // The old server may still be finishing its check POST during a rolling upgrade.
+      this.sql.exec(`insert into run_publications (run_id, tries, due)
+        select r.id, 1, strftime('%Y-%m-%dT%H:%M:%fZ', r.created, '+120 seconds')
+        from runs r join projects p on p.id = r.project_id
         where r.status = 'queued' and p.source is null and r.check_run_id is null
           and not exists (select 1 from jobs where run_id = r.id)
         on conflict do nothing`);
@@ -1043,6 +1076,22 @@ export class Db {
 
   takeRunPublication(id: number): { tries: number; revision: number } | undefined {
     return this.one("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? returning tries, revision", new Date(Date.now() + 120_000).toISOString(), id, now());
+  }
+
+  ownsRunPublication(id: number, tries: number): boolean {
+    return !!this.one("select 1 from run_publications where run_id = ? and tries = ? and due > ?", id, tries, now());
+  }
+
+  setPublicationCheck(id: number, tries: number, previous: number | null, checkId: number | null): void {
+    this.run(`update runs set check_run_id = ? where id = ? and check_run_id is ?
+      and exists (select 1 from run_publications where run_id = ? and tries = ? and due > ?)`,
+    checkId, id, previous, id, tries, now());
+  }
+
+  canCreateRunCheck(run: Run): boolean {
+    return !!this.one(`select 1 from runs where id = ? and status != 'cancelled'
+      and not exists (select 1 from runs newer where newer.project_id = ? and newer.pr = ? and newer.head = ? and newer.id > ?)`,
+    run.id, run.project_id, run.pr, run.head, run.id);
   }
 
   finishRunPublication(id: number, attempt: { tries: number; revision: number }): void {
@@ -1087,7 +1136,12 @@ export class Db {
          and (? is null or id = ?) returning *`,
       at, reason, projectId, pr, Number(running), only ?? null, only ?? null,
     );
-    for (const r of runs) this.run("update jobs set status = 'cancelled', finished = ? where run_id = ? and status = 'queued'", at, r.id);
+    for (const r of runs) {
+      this.run("update jobs set status = 'cancelled', finished = ? where run_id = ? and status = 'queued'", at, r.id);
+      if (running && !r.branch && r.check_run_id) {
+        this.run("insert into run_publications (run_id) values (?) on conflict do nothing", r.id);
+      }
+    }
     return runs;
   }
 
