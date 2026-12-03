@@ -265,6 +265,11 @@ create table if not exists slot_cleanup (
   teardown text, next_try text not null, attempts integer not null default 0, project_id integer,
   primary key (slot_id, sandbox_id));
 create index if not exists slot_cleanup_due on slot_cleanup(next_try);
+create table if not exists model_grants (
+    job integer not null references jobs(id) on delete cascade, step text not null, launch text not null, provider text not null,
+    upstream text not null, credential text not null, token_hash text not null, sealed_token text not null,
+    expires integer not null, fault text, reached integer not null default 0, primary key (job, step)
+);
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
 

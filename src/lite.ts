@@ -69,6 +69,8 @@ export function createArgs(o: Pick<LiteOptions, "port" | "root">, sandboxImage: 
     "create",
     "--name",
     NEXT,
+    "--add-host",
+    "host.docker.internal:host-gateway",
     "-p",
     `127.0.0.1:${o.port}:3000`,
     "-v",

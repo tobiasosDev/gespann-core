@@ -15,3 +15,6 @@ echo "+++ npm ci (real server for process tests)"
 npm ci --omit=dev --no-audit --no-fund --ignore-scripts
 echo "+++ tests"
 cargo test --manifest-path orchestrator/Cargo.toml --locked
+echo "+++ model relay: API keys stay out of a Docker sandbox"
+# Needs the agent's Docker engine; fails rather than skips without one.
+cargo test --manifest-path orchestrator/Cargo.toml --locked --lib -- --ignored --exact jobs::boxes::relay_tests::docker_api_keys_stay_out_of_the_sandbox_on_the_relay

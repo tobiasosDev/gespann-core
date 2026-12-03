@@ -157,6 +157,11 @@ pub trait Sandboxes: Send + Sync {
     async fn check_connection(&self) -> Result<()> {
         Ok(())
     }
+    /// The host name or address under which this sandbox reaches the worker's model relay, as the worker
+    /// knows it (never asked inside the sandbox); None: the relay needs `MODEL_RELAY_URL`.
+    async fn relay_host(&self, _id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     /// CPUs and memory in GB of the machine sandboxes run on, when the provider can tell.
     async fn capacity(&self) -> Result<Option<(u32, f64)>>;
     /// Records the sandbox's screen to an mp4 at `file`; an error says why there is no recording.

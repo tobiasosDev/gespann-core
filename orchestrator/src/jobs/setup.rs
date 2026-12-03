@@ -7,10 +7,9 @@ use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::boxes::{agent_for, agent_exec, ensure_sandbox, fetch_branch, last_json, long, long_prepare, quarantine_teardown, recipe_check, save_bundle, stop_sandbox, with_env, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_step, ensure_sandbox, fetch_branch, last_json, long, long_prepare, quarantine_teardown, recipe_check, save_bundle, stop_sandbox, with_env, write_prompt, Sbx};
 use super::run::repo_recipe;
 use super::{cut, tail, Cx};
-use crate::codex::with_agent;
 use crate::db::{opt_text, text, Project};
 use rusqlite::types::Value;
 use crate::sandbox::scripts::q;
@@ -101,9 +100,18 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
     let name = agent.provider.agent_name();
     cx.note(&k("log.codex"), &format!("{name} prepares the environment (this can take a while on the first build)")).await;
     let cancelled = || cx.stopped();
-    let command = agent_exec(b, &prompt_file, &format!("{}/setup-last.txt", b.gespann), &format!("{}/setup.jsonl", b.gespann), &agent, "high", cx.ctx.cfg.codex_api.as_ref());
-    let codex_key = k("codex");
-    let r = with_agent(cx.ctx, &cx.jr, &k("signin"), p.owner_id, cx.sb(), &b.id, &agent, || long(cx, b, &codex_key, &command, Duration::from_secs(120 * 60), &cancelled)).await?;
+    let r = agent_step(
+        cx,
+        b,
+        p.owner_id,
+        &agent,
+        &k("signin"),
+        &k("codex"),
+        [&prompt_file, &format!("{}/setup-last.txt", b.gespann), &format!("{}/setup.jsonl", b.gespann)],
+        "high",
+        crate::journal::Long { timeout: Duration::from_secs(120 * 60), cancelled: &cancelled, on_tick: None, done: None },
+    )
+    .await?;
     let last = sb.read_file(&b.id, &format!("{}/setup-last.txt", b.gespann)).await?.unwrap_or_default();
     if !last.is_empty() {
         cx.log(&format!("{name}: {}", cut(&last, 4000)));
