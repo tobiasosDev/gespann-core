@@ -30,7 +30,7 @@ CI runs exactly these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/chec
 Every PR gets two checks:
 
 - `ci/core`: the build, lint, typecheck and tests above.
-- `gespann/verify`: gespann's own acceptance test. It starts a copy of gespann in a sandbox, and an agent clicks through your change and posts its verdict with screenshots on the PR.
+- `gespann/verify`: gespann's own acceptance test. It starts a copy of gespann in a sandbox, and an agent clicks through your change and posts its verdict with screenshots on the PR. The copy is defined in [.gespann/](.gespann/) (recipe, fakes, demo projects, [NOTES.md](.gespann/NOTES.md)). When your change needs something the copy does not have, change `.gespann/` in the same PR: the test runs with the `.gespann/` of your PR.
 
 ## Pull requests from forks
 

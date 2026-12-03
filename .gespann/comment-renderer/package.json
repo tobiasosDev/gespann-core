@@ -1,0 +1,8 @@
+{
+  "name": "gespann-fixture-comment-renderer",
+  "private": true,
+  "dependencies": {
+    "marked": "18.4.0",
+    "sanitize-html": "2.18.2"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/quotes/standard",
+    "body": ""
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "text": "{\"quote\":\"Delivery tomorrow\",\"mode\":\"recorded\"}"
+    }
+  ]
+}

@@ -1,0 +1,484 @@
+version: 1
+mode: gate
+timeout: 25
+trigger:
+  paths: ["**"]
+access:
+  - name: CODEX_AUTH_JSON
+    about: Codex ChatGPT account and token refresh
+    paths: ["orchestrator/src/codex.rs", "orchestrator/src/jobs/**", "src/server/codex.ts", "src/server/worker.ts", "src/server/local.ts", "src/server/mcp.ts", "lite/**"]
+  - name: GITHUB_COMPARE_TOKEN
+    about: GitHub repository lookup and compare API
+    paths: ["src/server/github.ts", "src/server/scan.ts", "src/server/app.ts", "src/server/jobs.ts", "src/server/references.ts", "src/server/internal.ts"]
+  - name: COPILOT_GITHUB_TOKEN
+    about: GitHub Copilot account and device sign-in
+    paths: ["orchestrator/src/agent_auth.rs", "orchestrator/src/codex.rs", "src/server/agentkeys.ts", "src/server/mcp.ts", "src/verify/agents.ts"]
+  - name: LINEAR_API_KEY
+    about: Linear workspace
+    paths: ["src/server/linear.ts", "src/server/jobs.ts", "src/server/app.ts", "src/server/internal.ts"]
+  - name: JIRA_API_TOKEN
+    about: Jira and Confluence Cloud account
+    paths: ["src/server/jira.ts", "src/server/jobs.ts", "src/server/app.ts", "src/server/internal.ts", "src/server/references.ts"]
+setup:
+  - name: Restore the original Projects header reference when present
+    run: 'node "$GESPANN_PROJECT/restore-projects-reference.mjs"'
+  - name: Stage the checked-out core revision for local Git and npm
+    run: '"$GESPANN_PROJECT/copy.sh" stage-core'
+  - name: Detect built-in screen recording
+    run: |
+      profiles=0
+      if grep -Fq 'async startRecording(' src/server/sandbox.ts 2>/dev/null; then profiles=1; fi
+      printf 'ACCEPTANCE_CAPTURE_PROFILES=%s\n' "$profiles" >> "$GESPANN_ENV"
+  - name: Detect the external worker
+    run: |
+      external=0
+      if [ -f orchestrator/Dockerfile ] && [ -f orchestrator/Cargo.toml ] &&
+         [ -f src/server/internal.ts ] && grep -Fq 'env.WORKER' src/server/config.ts; then external=1; fi
+      rust_only=0
+      if [ -f orchestrator/Dockerfile ] && [ -f orchestrator/Cargo.toml ] &&
+         [ -f src/server/internal.ts ] && [ ! -f src/server/worker.ts ]; then rust_only=1; fi
+      printf 'ACCEPTANCE_EXTERNAL_WORKER=%s\nACCEPTANCE_RUST_ONLY=%s\n' "$external" "$rust_only" >> "$GESPANN_ENV"
+  - name: Detect SSH fork opt-in
+    run: |
+      ssh_forks=0
+      if grep -Fq 'SSH_ALLOW_FORKS' orchestrator/src/config.rs 2>/dev/null && [ -f src/server/fork.ts ]; then ssh_forks=1; fi
+      printf 'ACCEPTANCE_SSH_FORKS=%s\n' "$ssh_forks" >> "$GESPANN_ENV"
+  - name: Detect per-user and HTTP sandbox providers
+    run: |
+      routing=0
+      remote=0
+      if [ "$ACCEPTANCE_RUST_ONLY" = 1 ] &&
+         [ -f orchestrator/src/sandbox/remote.rs ] &&
+         grep -Fq 'SANDBOX_REMOTE_URL' orchestrator/src/config.rs; then remote=1; fi
+      if grep -Fq 'SANDBOX_PROVIDER_BY_USER' src/server/config.ts 2>/dev/null &&
+         grep -Fq 'export async function createPool(' src/server/provider.ts 2>/dev/null; then
+        routing=1
+      elif [ "$remote" = 1 ] && [ -f orchestrator/src/sandbox/pool.rs ] &&
+           grep -Fq 'let sandbox_provider_by_user = by_user(' orchestrator/src/config.rs; then
+        routing=1
+      fi
+      printf 'ACCEPTANCE_ROUTING_PROFILES=%s\nACCEPTANCE_REMOTE_PROFILE=%s\n' "$routing" "$remote" >> "$GESPANN_ENV"
+  - name: Detect Codex model selection in Settings
+    run: |
+      models=0
+      if grep -Fq '"/api/settings/codex/model"' src/server/app.ts 2>/dev/null; then models=1; fi
+      printf 'ACCEPTANCE_CODEX_MODEL=%s\n' "$models" >> "$GESPANN_ENV"
+  - name: Detect OpenRouter settings and sandbox support
+    run: |
+      openrouter=0
+      if grep -Fq '"/api/settings/openrouter/models"' src/server/app.ts 2>/dev/null &&
+         grep -Fq 'wire_api="responses"' orchestrator/src/codex.rs 2>/dev/null; then openrouter=1; fi
+      printf 'ACCEPTANCE_OPENROUTER=%s\n' "$openrouter" >> "$GESPANN_ENV"
+  - name: Detect Claude agent support
+    run: |
+      claude=0
+      if [ -f src/verify/agents.ts ] && [ -f src/server/agentkeys.ts ] &&
+         grep -Fq 'sk-ant-oat' src/server/agentkeys.ts; then claude=1; fi
+      printf 'ACCEPTANCE_CLAUDE=%s\n' "$claude" >> "$GESPANN_ENV"
+  - name: Detect Copilot and Grok agent support
+    run: |
+      agents=0
+      if grep -Fq '"copilot", "grok"' src/verify/agents.ts 2>/dev/null &&
+         grep -Fq 'https://api.x.ai/v1/api-key' src/server/agentkeys.ts 2>/dev/null; then agents=1; fi
+      printf 'ACCEPTANCE_KEY_AGENTS=%s\n' "$agents" >> "$GESPANN_ENV"
+  - name: Detect device sign-in support
+    run: |
+      device=0
+      if [ -f orchestrator/src/agent_auth.rs ] && grep -Fq 'run_agent_login' orchestrator/src/agent_auth.rs; then device=1; fi
+      printf 'ACCEPTANCE_DEVICE_LOGIN=%s\n' "$device" >> "$GESPANN_ENV"
+  - name: Detect Lite and its local branch runner
+    run: |
+      lite=0
+      if [ -f lite/Dockerfile ] && [ -f src/server/local.ts ] && [ -f src/server/mcp.ts ] &&
+         [ -f orchestrator/Dockerfile ] && [ -f orchestrator/src/sandbox/docker.rs ]; then lite=1; fi
+      printf 'ACCEPTANCE_LITE=%s\n' "$lite" >> "$GESPANN_ENV"
+  - name: Build the production image and fixture runtime
+    run: '"$GESPANN_PROJECT/copy.sh" build'
+  - name: Configure the fixture module on supported revisions
+    run: '"$GESPANN_PROJECT/copy.sh" provider'
+  - name: Detect rich module Settings rows
+    run: |
+      rich=0
+      if grep -Fq 'kind: "summary"' src/server/extension.ts 2>/dev/null &&
+         [ -f web/src/components/ModuleSection.tsx ]; then rich=1; fi
+      printf 'ACCEPTANCE_RICH_SETTINGS=%s\n' "$rich" >> "$GESPANN_ENV"
+  - name: Configure the server module on supported revisions
+    run: '"$GESPANN_PROJECT/copy.sh" server-module'
+  - name: Detect module sign-in support
+    run: |
+      signin=0
+      if [ -f src/server/signin.ts ] && grep -Fq "signIn?: SignInMethod[]" src/server/extension.ts 2>/dev/null; then signin=1; fi
+      printf 'ACCEPTANCE_MODULE_SIGNIN=%s\n' "$signin" >> "$GESPANN_ENV"
+  - name: Detect GitHub allowlist support
+    run: '"$GESPANN_PROJECT/copy.sh" allowlist'
+  - name: Set the fixture host capacity on supported revisions
+    run: |
+      parallel=
+      if [ -f src/server/capacity.ts ] || [ "$ACCEPTANCE_RUST_ONLY" = 1 ]; then parallel=2; fi
+      printf 'MAX_PARALLEL_JOBS=%s\n' "$parallel" >> "$GESPANN_ENV"
+  - name: Enable fixture recordings on revisions with MCP
+    run: |
+      recording=0
+      if [ -f src/server/mcp.ts ]; then recording=1; fi
+      printf 'ACCEPTANCE_RECORDING=%s\n' "$recording" >> "$GESPANN_ENV"
+  - name: Enable mixed screenshot proof on revisions with the full-screen viewer
+    run: |
+      gallery=0
+      if [ -f web/src/components/Shots.tsx ]; then gallery=1; fi
+      printf 'ACCEPTANCE_SCREENSHOT_GALLERY=%s\n' "$gallery" >> "$GESPANN_ENV"
+  - name: Detect linked issue goal support
+    run: |
+      goals=0
+      if grep -Fq 'async linkedIssues(' src/server/github.ts 2>/dev/null; then goals=1; fi
+      printf 'ACCEPTANCE_ISSUE_GOALS=%s\n' "$goals" >> "$GESPANN_ENV"
+  - name: Detect Linear issue support
+    run: |
+      linear=0
+      if [ -f src/server/linear.ts ] && grep -Fq '"/api/settings/linear"' src/server/app.ts 2>/dev/null; then linear=1; fi
+      printf 'ACCEPTANCE_LINEAR=%s\n' "$linear" >> "$GESPANN_ENV"
+  - name: Detect Jira and linked Confluence support
+    run: |
+      jira=0
+      cloud=0
+      if [ -f src/server/jira.ts ] && grep -Fq '"/api/settings/jira"' src/server/app.ts 2>/dev/null; then jira=1; fi
+      if [ "$jira" = 1 ] && grep -Fq 'export function confluenceRefs(' src/server/jira.ts; then cloud=1; fi
+      printf 'ACCEPTANCE_JIRA=%s\nACCEPTANCE_JIRA_CLOUD=%s\n' "$jira" "$cloud" >> "$GESPANN_ENV"
+  - name: Detect upstream CI gating
+    run: |
+      upstream_ci=0
+      if grep -Fq 'async otherChecks(' src/server/github.ts 2>/dev/null &&
+         { grep -Fq 'await awaitChecks(' src/server/worker.ts 2>/dev/null ||
+           grep -Fq 'await awaitChecks(' src/server/internal.ts 2>/dev/null; }; then upstream_ci=1; fi
+      printf 'ACCEPTANCE_UPSTREAM_CI=%s\n' "$upstream_ci" >> "$GESPANN_ENV"
+  - name: Detect CI instructions for acceptance checks
+    run: |
+      ci_scope=0
+      if grep -Fq 'const CI_RULE' src/verify/prompt.ts 2>/dev/null; then ci_scope=1; fi
+      printf 'ACCEPTANCE_CI_SCOPE=%s\n' "$ci_scope" >> "$GESPANN_ENV"
+  - name: Detect commit approval checks
+    run: |
+      approvals=0
+      if grep -Fq 'approvedCheck' src/server/gate.ts 2>/dev/null &&
+         grep -Fq 'onIssueComment' src/server/app.ts 2>/dev/null; then approvals=1; fi
+      printf 'ACCEPTANCE_COMMIT_APPROVAL=%s\n' "$approvals" >> "$GESPANN_ENV"
+  - name: Detect pre-existing check support
+    run: |
+      pre_existing=0
+      base_retest=0
+      if grep -Fq 'export const preExisting' src/verify/verdict.ts 2>/dev/null; then pre_existing=1; fi
+      if [ "$pre_existing" = 1 ] &&
+         grep -Fq 'export function basePrompt(' src/verify/prompt.ts 2>/dev/null &&
+         grep -Fq 'async fn on_base(' orchestrator/src/jobs/run.rs 2>/dev/null; then base_retest=1; fi
+      printf 'ACCEPTANCE_PRE_EXISTING=%s\nACCEPTANCE_BASE_RETEST=%s\n' "$pre_existing" "$base_retest" >> "$GESPANN_ENV"
+  - name: Detect the timed second-try stage
+    run: |
+      retry=0
+      if grep -Fq 'The first test took' web/src/components/Live.tsx 2>/dev/null &&
+         grep -Fq 'copyGaps(' src/server/worker.ts 2>/dev/null; then retry=1; fi
+      printf 'ACCEPTANCE_SECOND_TRY=%s\n' "$retry" >> "$GESPANN_ENV"
+  - name: Detect retention of failures after a copy repair
+    run: |
+      mixed_retry=0
+      if [ "$ACCEPTANCE_SECOND_TRY" = 1 ] &&
+         grep -Fq 'export function combine(' src/verify/verdict.ts 2>/dev/null &&
+         grep -Fq 'const { judged, carried } = combine(' src/server/worker.ts 2>/dev/null; then mixed_retry=1; fi
+      printf 'ACCEPTANCE_MIXED_RETRY=%s\n' "$mixed_retry" >> "$GESPANN_ENV"
+  - name: Detect run-only data repair support
+    run: |
+      data_repair=0
+      if [ -f orchestrator/src/jobs/repair.rs ] && grep -Fq 'fn data_dir(' orchestrator/src/jobs/repair.rs && grep -Fq 'function loadData(' src/verify/run.ts; then data_repair=1; fi
+      printf 'ACCEPTANCE_DATA_REPAIR=%s\n' "$data_repair" >> "$GESPANN_ENV"
+  - name: Detect blocked-only retests and deferred recipe validation
+    run: |
+      repair_retest=0
+      deferred_repair=0
+      if [ "$ACCEPTANCE_DATA_REPAIR" = 1 ] &&
+         grep -Fq 'fn carry_settled(' orchestrator/src/jobs/run.rs 2>/dev/null &&
+         grep -Fq 'function retestRules(' src/verify/prompt.ts 2>/dev/null; then repair_retest=1; fi
+      if grep -Fq 'fn keep_fixed(' orchestrator/src/jobs/repair.rs 2>/dev/null &&
+         grep -Fq 'keep_fixed(cx, p, run, b, base).await' orchestrator/src/jobs/run.rs 2>/dev/null; then deferred_repair=1; fi
+      printf 'ACCEPTANCE_REPAIR_RETEST=%s\nACCEPTANCE_DEFERRED_REPAIR=%s\n' "$repair_retest" "$deferred_repair" >> "$GESPANN_ENV"
+  - name: Detect silent recipe check failure explanations
+    run: |
+      silent_prepare=0
+      if grep -Fq "prepare printed nothing and its process was lost" orchestrator/src/jobs/setup.rs 2>/dev/null; then silent_prepare=1; fi
+      printf 'ACCEPTANCE_SILENT_PREPARE=%s\n' "$silent_prepare" >> "$GESPANN_ENV"
+  - name: Detect post-fetch base lookup
+    run: |
+      base_tip=0
+      if grep -Fq 'could not read ${run.base_ref} after fetching it' src/server/worker.ts 2>/dev/null; then base_tip=1; fi
+      printf 'ACCEPTANCE_BASE_TIP=%s\n' "$base_tip" >> "$GESPANN_ENV"
+  - name: Detect goal-first tester summaries
+    run: |
+      goal_summary=0
+      if grep -Fq "Start with the PR's goal" src/verify/prompt.ts 2>/dev/null; then goal_summary=1; fi
+      printf 'ACCEPTANCE_PR_GOAL=%s\n' "$goal_summary" >> "$GESPANN_ENV"
+services:
+  - name: Local ingress for the app and restart controls
+    run: 'exec node "$GESPANN_PROJECT/ingress.mjs"'
+    ready: 'test -s "$GESPANN_WORK/transport/ready"'
+flags:
+  run: |
+    if [ "$ACCEPTANCE_LITE" = 1 ]; then
+      printf '%s\n' 'Choose Lite at /fixture/profiles or /fixture/restart. The profile page lists the token-free MCP URL and the demo path and branches. See NOTES.md.'
+    fi
+    if [ "$ACCEPTANCE_CI_SCOPE" = 1 ]; then
+      printf '%s\n' 'Test demo PR #42 and inspect the smoke omissions and CI prompt in the run log. Add extra-demo and compare Setup and Suggest checks against its CI coverage. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the CI smoke scope fixture on this revision.'
+    fi
+    if [ "$ACCEPTANCE_PR_GOAL" = 1 ]; then
+      printf '%s\n' 'Test demo PR #42 for an observable goal and PR #53 for a production speed goal. Compare each verdict with its local PR comment. See NOTES.md.'
+    fi
+    if grep -Fq 'An operator setting is no feature flag' src/verify/prompt.ts 2>/dev/null; then
+      printf '%s\n' 'Test demo PR #46 for the operator setting default and inspect its run log and verdict. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the operator setting prompt check on this revision.'
+    fi
+    if [ -f src/verify/flags.ts ] && grep -q 'flag.*state' src/verify/verdict.ts 2>/dev/null; then
+      printf '%s\n' 'Run demo PR #42 and confirm the new-welcome flag has separate off and on checks and screenshots. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the feature flag verdict scenario on this revision.'
+    fi
+    if grep -Fq 'prefers-color-scheme: dark' src/server/comment.ts 2>/dev/null; then
+      printf '%s\n' 'Test demo PR #42 and open its local GitHub comment in light and dark mode. Check the branded heading, buttons, status icons and folded proof. Use the failing test and closing issue to check the open sections. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the branded PR comment checks on this revision.'
+    fi
+    if [ -f src/server/mail.ts ] && [ -f src/server/alerts.ts ]; then
+      printf '%s\n' 'SMTP is enabled with a local fixture. Open /fixture/mail for messages and /fixture/restart to stall SMTP; see NOTES.md for the timeout and alert checks.'
+      if [ -f web/src/components/EmailDialog.tsx ]; then
+        printf '%s\n' 'Use the fresh acceptance-mail account to exercise the email dialog and SMTP timeout; see NOTES.md.'
+      fi
+    else
+      printf '%s\n' 'Skip mail checks on this revision.'
+    fi
+    if [ "$ACCEPTANCE_DEVICE_LOGIN" = 1 ]; then
+      printf '%s\n' 'In Settings sign in with Copilot and Grok. Enter each displayed code at /fixture/device on this acceptance URL, then confirm Settings shows the account connected. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip Copilot and Grok device sign-in on this revision.'
+    fi
+    if [ "$ACCEPTANCE_KEY_AGENTS" = 1 ]; then
+      printf '%s\n' 'In Settings connect GitHub Copilot with github_pat_gespann_fixture_token_0123456789 and Grok with xai-gespann_fixture_key_0123456789. Run demo PR #42 with each and inspect its verdict. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the Copilot and Grok agent checks on this revision.'
+    fi
+    if [ "$ACCEPTANCE_CLAUDE" = 1 ]; then
+      printf '%s\n' 'In Settings select Claude Code and connect sk-ant-oat01-gespann_fixture_token_0123456789. Run demo PR #42 and inspect the Claude fixture verdict. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the Claude Code check on this revision.'
+    fi
+    if [ -f src/server/retention.ts ] && grep -Fq 'mediaRetentionMergedDays' src/server/config.ts 2>/dev/null; then
+      printf '%s\n' 'After the scheduled media sweep (about one minute), compare demo runs for merged PRs #43 and #44 and closed PR #45. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the separate merged media retention scenario on this revision.'
+    fi
+    if grep -Fq "access: Access[]" src/verify/recipe.ts 2>/dev/null; then
+      printf '%s\n' 'Demo Setup lists a local quote provider. See NOTES.md for fake and keyed PR runs.'
+    fi
+    if [ -f src/verify/proxy.ts ]; then
+      printf '%s\n' 'Test demo PRs #48, #49 and #50 from Runs for recording replay, an unanswered call with live calls disabled, and keyed fallback. See NOTES.md for the two fixture key rows.'
+    else
+      printf '%s\n' 'Skip the demo recording proxy checks on this revision.'
+    fi
+    if [ -f src/server/branches.ts ]; then
+      printf '%s\n' 'Use the target branch controls on local PR #42 to send opened and edited webhooks for main and release. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the target branch settings checks on this revision.'
+    fi
+    printf '%s\n' 'Merge gate starts off. Toggle it in the demo project Setup and reload after each change.'
+    if [ -n "$SANDBOX_PROVIDER" ]; then
+      printf '%s\n' 'Add extra-demo and check its Setup log for created sandbox … (fixture-module).'
+    else
+      printf '%s\n' 'The module sandbox provider is unavailable on this revision.'
+    fi
+    if [ -n "$SERVER_MODULE" ]; then
+      printf '%s\n' 'Open Server module in the signed-in sidebar to inspect admit payloads and jobEnded records. Change fixture repository visibility and send signed webhooks at /fixture/github/visibility; see NOTES.md.'
+    else
+      printf '%s\n' 'Skip the server module checks on this revision.'
+    fi
+    if [ -n "$SERVER_MODULE" ] && grep -Fq '"/api/settings/sections"' src/server/app.ts 2>/dev/null; then
+      printf '%s\n' 'Open /settings#fixture-plan and check the Fixture plan account section and its content.'
+    else
+      printf '%s\n' 'Skip the server module Settings section check on this revision.'
+    fi
+    if [ "$ACCEPTANCE_CAPTURE_PROFILES" = 1 ]; then
+      printf '%s\n' 'Open /fixture/profiles to switch to Built-in SSH or Built-in Docker at this acceptance URL. Run demo PR #42 in each and play the recording. Use the SSH isolation control to test a sandbox with only the shared display available.'
+    else
+      printf '%s\n' 'Skip the built-in screen recording profiles on this revision.'
+    fi
+    if [ "$ACCEPTANCE_ROUTING_PROFILES" = 1 ]; then
+      printf '%s\n' 'Open /fixture/profiles for Module default + SSH override or SSH override only. Both accounts have seeded PR #42 projects. See NOTES.md for the provider, queue, and Codex sign-in checks.'
+    else
+      printf '%s\n' 'Skip the per-user sandbox provider checks on this revision.'
+    fi
+    if [ "$ACCEPTANCE_REMOTE_PROFILE" = 1 ]; then
+      printf '%s\n' 'Choose HTTP sandbox service at /fixture/profiles. Test demo PR #42 and open Settings → Sandboxes to see the service-reported capacity. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the HTTP sandbox service check on this revision.'
+    fi
+    if [ "$ACCEPTANCE_RUST_ONLY" = 1 ]; then
+      printf '%s\n' 'The default copy runs the Rust orchestrator. Use /fixture/restart to restart the app or orchestrator independently.'
+    elif [ "$ACCEPTANCE_EXTERNAL_WORKER" = 1 ]; then
+      printf '%s\n' 'Choose External worker at /fixture/profiles. Hold demo PR #42 at /fixture/restart, restart the app server, then restart the orchestrator and continue jobs. See NOTES.md for the run and check to verify.'
+    else
+      printf '%s\n' 'Skip the external worker restart check on this revision.'
+    fi
+    if [ "$ACCEPTANCE_CODEX_MODEL" = 1 ]; then
+      printf '%s\n' 'Test demo PR #42 with a Settings model and with a project override. Look for Fixture Codex received in the run Log in Default and, when available, External worker. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the Settings model and project override check on this revision.'
+    fi
+    if [ -f docs/models.md ]; then
+      printf '%s\n' 'In Settings, open How we compared the models. The new tab serves docs/models.md from this revision through the local GitHub fixture.'
+    else
+      printf '%s\n' 'Skip the Codex model benchmark document check on this revision.'
+    fi
+    if [ "$ACCEPTANCE_OPENROUTER" = 1 ]; then
+      printf '%s\n' 'In Default fixture Settings, choose OpenRouter and use sk-or-v1-gespann-acceptance-fixture. Check the model catalog and run demo PR #42 with a project override. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the OpenRouter checks on this revision.'
+    fi
+    if [ -f src/verify/sizes.ts ] && [ -f src/verify/mirror.ts ]; then
+      printf '%s\n' 'For per-size screenshots and recordings, use the Built-in SSH profile (or External worker on Rust-only revisions), select Small phone and Large desktop, and choose Use PR without flag changes on the local PR #42 page. Run PR #42 and inspect its media and PR comment. See NOTES.md.'
+    elif [ -f src/verify/mirror.ts ]; then
+      printf '%s\n' 'In demo Setup, select Small phone and Large desktop under Screen sizes, then test PR #42. Confirm the mirror starts and one passing heading check has one screenshot showing both sizes side by side. See NOTES.md.'
+    elif [ -f src/verify/viewports.ts ]; then
+      printf '%s\n' 'In demo Setup, select Small phone and Large desktop under Screen sizes, then test PR #42. Check the separate screenshot for each size. See NOTES.md for the Built-in SSH display check.'
+    else
+      printf '%s\n' 'Skip the screen-size checks on this revision.'
+    fi
+    if [ "$ACCEPTANCE_RECORDING" = 1 ]; then
+      printf '%s\n' 'Run demo PR #42 and use the MCP get_run_file tool to retrieve recording.mp4 as a resource link.'
+    else
+      printf '%s\n' 'Skip the MCP recording check on this revision.'
+    fi
+    if [ "$ACCEPTANCE_SCREENSHOT_GALLERY" = 1 ]; then
+      printf '%s\n' 'For a PR #42 run with three screenshots and mixed check results, follow the screenshot viewer steps in NOTES.md.'
+    else
+      printf '%s\n' 'Skip the full-screen screenshot viewer check on this revision.'
+    fi
+    if [ -f src/server/references.ts ] && grep -Fq 'references?: Reference[]' src/verify/verdict.ts 2>/dev/null; then
+      printf '%s\n' 'Enable reference images on local PR #42, test it, and inspect the target comparison and non-target classification on the run and PR. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the reference image scenario on this revision.'
+    fi
+    if [ "$ACCEPTANCE_ISSUE_GOALS" = 1 ]; then
+      printf '%s\n' 'Enable the closing issue on the local PR #42 page, then Test PR #42. See NOTES.md for the run, PR comment, and MCP checks.'
+    else
+      printf '%s\n' 'Skip the linked issue goal check on this revision.'
+    fi
+    if [ -f src/server/releases.ts ]; then
+      printf '%s\n' 'Create release notes for 2026-11-20 through 2026-11-20 to review the seeded merged PR #41, its media and agent rewrite. See NOTES.md.'
+    fi
+    if [ "$ACCEPTANCE_LINEAR" = 1 ]; then
+      printf '%s\n' 'Connect Linear in Settings with lin_api_ followed by 40 lowercase a, then use the Linear controls on local PR #42 and test it. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip Linear checks on this revision.'
+    fi
+    if [ "$ACCEPTANCE_JIRA" = 1 ]; then
+      printf '%s\n' 'Connect Jira in Settings using the fixture address and token in NOTES.md, name FIX-42 on local PR #42, and test it.'
+    else
+      printf '%s\n' 'Skip Jira checks on this revision.'
+    fi
+    if [ "$ACCEPTANCE_JIRA_CLOUD" = 1 ] && [ -z "${JIRA_API_TOKEN:-}" ]; then
+      printf '%s\n' 'Connect Acceptance Jira Cloud using NOTES.md and test demo PR #42, which already closes CLOUD-42. The tester should use the readable Confluence spec and report the second page’s 403.'
+    fi
+    if [ "$ACCEPTANCE_UPSTREAM_CI" = 1 ]; then
+      if [ "$ACCEPTANCE_EXTERNAL_WORKER" = 1 ]; then
+        printf '%s\n' 'Choose External worker at /fixture/profiles for the upstream CI wait and SKIP check.'
+      fi
+      printf '%s\n' 'Open /fixture/github/acceptance-fixture/gespann-demo/pull/42 and report pending upstream CI for the displayed head. Test demo PR #42 and wait for Waiting for CI.'
+      printf '%s\n' 'Choose Mark upstream CI failed on the local PR page. Confirm the same run ends SKIP before sandbox work and that its gespann/verify entry names fixture/ci. Use Reset upstream CI afterward. See NOTES.md for the passing and restart checks.'
+    else
+      printf '%s\n' 'Skip the upstream CI check on this revision.'
+    fi
+    if [ -f src/server/scan.ts ]; then
+      printf '%s\n' 'On the local PR #42 page, push clean, suspicious, or malicious fork diffs and review the scan and maintainer approval behavior; see NOTES.md.'
+    fi
+    if [ -f src/server/fork.ts ]; then
+      printf '%s\n' 'Use the isolated HTTP sandbox service and shared SSH profiles at /fixture/profiles and the fork controls on local PR #42 to exercise trusted and untrusted authors, approvals, pushes, provider refusal and fake-only access. See NOTES.md.'
+    fi
+    if [ "$ACCEPTANCE_SSH_FORKS" = 1 ]; then
+      printf '%s\n' 'In the SSH orchestrator profile, use /fixture/restart to turn SSH_ALLOW_FORKS on or off and test fork runs. See NOTES.md.'
+    fi
+    if [ "$ACCEPTANCE_COMMIT_APPROVAL" = 1 ]; then
+      printf '%s\n' 'In the Default fixture, open /fixture/github/acceptance-fixture/gespann-demo/pull/42 to post approval comments, manage the gespann label and draft state, select a failing test, or push a new head. See NOTES.md for the approval scenarios.'
+      printf '%s\n' 'If demo Setup shows mode: gate in verify.yml, reload with Merge gate Off and use the failing test for PR #42. Check for FAIL in Runs and a neutral gespann/verify conclusion on the local PR. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the commit approval checks on this revision.'
+    fi
+    if [ "$ACCEPTANCE_PRE_EXISTING" = 1 ]; then
+      printf '%s\n' 'In the Default fixture, turn Merge gate On and select Use pre-existing checkout failure on local PR #42. Test it from Runs, then check the reason, screenshot, PR comment, successful GitHub check, and MCP get_run. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the pre-existing checkout failure check on this revision.'
+    fi
+    if [ "$ACCEPTANCE_BASE_RETEST" = 1 ]; then
+      printf '%s\n' 'For the matching checkout failure, confirm the base retest and both screenshots. Then try Use checkout failure that passes on main and Use focused checkout failure. Both runs fail, and only the former runs on main. See NOTES.md.'
+    fi
+    if [ "$ACCEPTANCE_SILENT_PREPARE" = 1 ]; then
+      printf '%s\n' 'Use /fixture/restart to arm a silent exit or lost process, then rerun extra-demo Setup and inspect its recipe check error. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip silent recipe check failure controls on this revision.'
+    fi
+    if [ "$ACCEPTANCE_DATA_REPAIR" = 1 ]; then
+      printf '%s\n' 'Test demo PR #47 from Runs for run-only data repair, then inspect its run, local PR comment and MCP get_run data_set_up. Choose success, failing script, or empty listing at /fixture/restart; see NOTES.md.'
+    else
+      printf '%s\n' 'Skip run-only data repair checks on this revision.'
+    fi
+    if [ "$ACCEPTANCE_REPAIR_RETEST" = 1 ]; then
+      printf '%s\n' 'Test demo PR #51 for a blocked-only retest with passing and failing first-attempt screenshots. Inspect the run and its local PR comment. See NOTES.md.'
+    fi
+    if [ "$ACCEPTANCE_DEFERRED_REPAIR" = 1 ]; then
+      printf '%s\n' 'Test demo PR #52 and use /fixture/restart to pass or fail the deferred base validation after the PR verdict is published. See NOTES.md.'
+    fi
+    if [ "$ACCEPTANCE_SECOND_TRY" = 1 ]; then
+      printf '%s\n' 'In the Default fixture, arm the PR #42 second try at /fixture/restart and test demo PR #42. See NOTES.md for the paused Copy up check.'
+    else
+      printf '%s\n' 'Skip the timed second-try stage check on this revision.'
+    fi
+    if [ "$ACCEPTANCE_MIXED_RETRY" = 1 ]; then
+      printf '%s\n' 'In the Default fixture, select Arm PR #42 mixed FAIL and retest at /fixture/restart, then test demo PR #42. See NOTES.md for the main validation, passing retest, and retained failure proof.'
+    else
+      printf '%s\n' 'Skip the mixed FAIL and retest check on this revision.'
+    fi
+    if [ "$ACCEPTANCE_BASE_TIP" = 1 ]; then
+      printf '%s\n' 'In the Default fixture, open /fixture/github/acceptance-fixture/gespann-demo/pull/42 to advance remote main or make the next PR #42 base lookup fail. See NOTES.md for the rerun checks.'
+    else
+      printf '%s\n' 'Skip the post-fetch base lookup checks on this revision.'
+    fi
+    if [ -f web/src/pages/Sandboxes.tsx ]; then
+      printf '%s\n' "The default fixture host has room for $MAX_PARALLEL_JOBS jobs. See NOTES.md for the Settings limit and queue check."
+    else
+      printf '%s\n' 'Skip the Settings sandbox limit and queue check on this revision.'
+    fi
+    if [ "$ACCEPTANCE_MODULE_QUEUE" = 1 ]; then
+      printf '%s\n' 'Use Server module queue controls to defer runs and set owner priorities; see NOTES.md for the two-owner queue scenarios.'
+    else
+      printf '%s\n' 'Skip module wait and priority checks on this revision.'
+    fi
+    if [ "$ACCEPTANCE_JOB_CAP" = 1 ]; then
+      printf '%s\n' 'The Default fixture caps acceptance-tester at one job. See NOTES.md for the Settings reason and held extra-demo setup check.'
+    else
+      printf '%s\n' 'Skip the server module job cap checks on this revision.'
+    fi
+    if [ "$ACCEPTANCE_MODULE_SIGNIN" = 1 ] && [ -n "$SERVER_MODULE" ]; then
+      printf '%s\n' 'Sign out, choose Continue with Fixture ID and fixture-tester, then connect GitHub as acceptance-tester. Sign out and repeat to verify direct sign-in. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip the module sign-in check on this revision.'
+    fi
+    if [ "$ACCEPTANCE_ALLOWLIST" = 1 ]; then
+      printf '%s\n' 'Use acceptance-tester and acceptance-guest with the same fixture password. Open /fixture/restart to set or unset ALLOWED_USERS and see the startup result. See NOTES.md for the sign-in and revocation checks.'
+    else
+      printf '%s\n' 'Skip the GitHub allowlist checks on this revision.'
+    fi
+  admin: /projects/1/setup
+env:
+  up: '"$GESPANN_PROJECT/copy.sh" up'
+  down: '"$GESPANN_PROJECT/copy.sh" down'
+  url: $WEB_URL
+login:
+  path: /
+  user: acceptance-tester
+  password: gespann-fixture-password
+  note: Click Continue with GitHub, then enter the fixture account on the local sign-in page. Follow CHECKS.md for the default checks.

@@ -283,6 +283,22 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     let current = Run { base, ..run.clone() };
     let run = &current;
     let (first, again) = gespann_ids(run);
+    // A repository that keeps its recipe in `.gespann/verify.yml` tests each PR with the recipe as that PR
+    // has it, so a PR that changes the copy tests itself on the changed copy. Copied once, before anything
+    // else changes the checkout: the base test checks the base out later.
+    let from_repo = match pr.as_ref() {
+        Some(_) => cx.jr.step("recipe.repo", || repo_recipe(cx, b)).await?,
+        None => None,
+    };
+    let own;
+    let b: &Sbx = match &from_repo {
+        Some(dir) => {
+            cx.note("recipe.repo.log", "recipe: .gespann/verify.yml of this PR").await;
+            own = Sbx { project: dir.clone(), recipe: format!("{dir}/verify.yml"), ..b.clone() };
+            &own
+        }
+        None => b,
+    };
     let mut dir = format!("{}/runs/{first}", b.gespann);
     let mut a = Attempt::failed(true);
     // The data the repair set up for the attempt whose result stands; the base test gets it too.
@@ -293,7 +309,11 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
         a = attempt(cx, p, run, b, &first, &dir, pr, 1, None, None, None).await?;
         let gaps = copy_gaps(a.judged.as_ref());
-        if !gaps.is_empty() && a.clean && !cancelled() {
+        // The repository's own recipe changes through PRs only: the repair never writes it.
+        if !gaps.is_empty() && from_repo.is_some() {
+            cx.log("blocked by the copy, not the change: the recipe comes from .gespann/ in the repository, so a PR fixes the copy there");
+        }
+        if !gaps.is_empty() && a.clean && !cancelled() && from_repo.is_none() {
             for g in &gaps {
                 cx.log(&format!("blocked by the copy, not the change: {} → {}", g["expect"].as_str().unwrap_or(""), g["fix"].as_str().unwrap_or("")));
             }
@@ -564,6 +584,24 @@ fn run_keys(fork: bool, stored: Vec<(String, String)>, open: impl Fn(&str) -> Re
         }
     }
     (keys, unopened)
+}
+
+/// The repository's own recipe (`.gespann/` with `verify.yml`), copied from the checkout next to the runs
+/// (each attempt empties its own run dir); None when the repository has none and the project's saved
+/// recipe applies. One sandbox runs one job at a time, so one copy per sandbox is enough.
+async fn repo_recipe(cx: &Cx<'_>, b: &Sbx) -> Result<Option<String>> {
+    let dir = format!("{}/repo-recipe", b.gespann);
+    let r = cx.sb().exec(&b.id, &repo_recipe_script(&b.repo, &dir), 120).await?;
+    match r.exit_code {
+        Some(0) => Ok(Some(dir)),
+        Some(3) => Ok(None),
+        _ => bail!("could not copy the repository's recipe: {}", tail(&r.stdout, 300)),
+    }
+}
+
+/// Exits 3 when the checkout has no `.gespann/verify.yml`, else copies `.gespann/` to `dir`.
+pub(crate) fn repo_recipe_script(repo: &str, dir: &str) -> String {
+    format!("cd {} && {{ test -f .gespann/verify.yml || exit 3; }} && rm -rf {d} && mkdir -p {d} && cp -a .gespann/. {d}/ 2>&1", q(repo), d = q(dir))
 }
 
 /// The PR merged onto its base in the checkout, and its text and issues in parallel. Both once:
@@ -1234,5 +1272,41 @@ mod tests {
         assert!(id.len() == 12 && id.chars().all(|c| c.is_ascii_hexdigit()));
         let (first, again) = gespann_ids(&run);
         assert!(id != first && id != again);
+    }
+}
+
+#[cfg(test)]
+mod repo_recipe_tests {
+    use super::repo_recipe_script;
+    use std::process::Command;
+
+    fn run(repo: &std::path::Path, dir: &std::path::Path) -> i32 {
+        Command::new("sh").arg("-c").arg(repo_recipe_script(repo.to_str().unwrap(), dir.to_str().unwrap())).status().unwrap().code().unwrap()
+    }
+
+    #[test]
+    fn a_repository_without_a_recipe_keeps_the_saved_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".gespann")).unwrap();
+        std::fs::write(repo.join(".gespann/config.json"), "{}").unwrap();
+        assert_eq!(run(&repo, &tmp.path().join("repo-recipe")), 3);
+        assert!(!tmp.path().join("repo-recipe").exists());
+    }
+
+    #[test]
+    fn the_repository_recipe_and_its_scripts_replace_an_older_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".gespann/sub")).unwrap();
+        std::fs::write(repo.join(".gespann/verify.yml"), "version: 1\n").unwrap();
+        std::fs::write(repo.join(".gespann/sub/up.sh"), "echo up\n").unwrap();
+        let dir = tmp.path().join("repo-recipe");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stale.sh"), "old").unwrap();
+        assert_eq!(run(&repo, &dir), 0);
+        assert_eq!(std::fs::read_to_string(dir.join("verify.yml")).unwrap(), "version: 1\n");
+        assert_eq!(std::fs::read_to_string(dir.join("sub/up.sh")).unwrap(), "echo up\n");
+        assert!(!dir.join("stale.sh").exists(), "nothing of an earlier copy stays");
     }
 }

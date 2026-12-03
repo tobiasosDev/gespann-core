@@ -1,0 +1,17 @@
+version: 1
+trigger:
+  paths: ["**"]
+setup:
+  - name: Apply the optional recipe check failure fixture
+    run: 'if [ -f /acceptance/fixture-prepare-failure.mjs ]; then node /acceptance/fixture-prepare-failure.mjs; fi'
+services:
+  - name: Demo site
+    run: 'exec node /acceptance/demo-site.mjs'
+    ready: 'test -f "$GESPANN_ENV" && grep -q "^DEMO_URL=" "$GESPANN_ENV"'
+flags:
+  run: 'printf "%s\n" "new-welcome starts off; use /flags to change it."'
+  admin: /flags
+env:
+  up: 'node /acceptance/demo-site.mjs check'
+  down: ':'
+  url: $DEMO_URL
