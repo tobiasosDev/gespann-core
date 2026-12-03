@@ -31,6 +31,19 @@ export const offTarget = (p: Pick<Project, "branches" | "recipe">, pr: Pick<Pull
 /** The gate applies: switched on for the project, the PR carries the label and goes into a target branch. */
 export const gated = (p: Pick<Project, "gate" | "branches" | "recipe">, pr: Pick<PullRequest, "labels" | "base">) => p.gate === 1 && pr.labels.some((l) => l.name === GATE_LABEL) && !offTarget(p, pr);
 
+/** Test results belong to one head and target branch, even when GitHub keeps the SHA on a retarget. */
+export const matchesPull = (run: Pick<Run, "head" | "base_ref">, pr: Pick<PullRequest, "head" | "base">) => run.head === pr.head.sha && run.base_ref === pr.base.ref;
+
+/** A human can request an explicit test even while the PR is a draft or out of scope. */
+export const automaticTestAllowed = (db: Db, p: Project, pr: PullRequest) => !offTarget(p, pr) && (!pr.draft || db.hold(p.id, pr.number)?.held === 1);
+
+export async function neutralizeObsoleteCheck(d: Pick<GateDeps, "db" | "github">, p: Project, run: Run, reason: string): Promise<void> {
+  if (!run.check_run_id || approvedHead(d.db, p, run.pr, run.head)) return;
+  await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, {
+    status: "completed", conclusion: "neutral", title: "Test no longer applies", summary: `This test no longer applies because ${reason}.`,
+  });
+}
+
 export function gateState(db: Db, p: Project, pr: Pick<PullRequest, "number" | "labels" | "head" | "base">): GateState {
   if (!gated(p, pr)) return "off";
   if (db.hold(p.id, pr.number)?.approved_head === pr.head.sha) return "approved";
@@ -191,18 +204,21 @@ export async function upsertComment(d: GateDeps, p: Project, pr: number, body: s
  * or changed target branches). Without a result yet, the comment is just the gate line; the result
  * replaces it later.
  */
-export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest): Promise<void> {
+export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, { retargeted = false } = {}): Promise<void> {
   const state = gateState(d.db, p, pr);
   const off = !p.gate
     ? "The merge gate was switched off: the PR is no longer held."
     : offTarget(p, pr)
       ? `gespann does not test pull requests into \`${pr.base.ref}\`: the PR is no longer held.`
       : "The `gespann` label was removed: the PR is no longer held.";
-  const line = state === "off" ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by);
+  const line = state === "off" && !retargeted ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by);
   const commentId = d.db.prComment(p.id, pr.number);
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
-  if (run) {
+  if (run && !run.obsolete && matchesPull(run, pr)) {
     await upsertComment(d, p, pr.number, runComment(d.baseUrl, run, run.verdict ? (JSON.parse(run.verdict) as Judged) : null, JSON.parse(run.files) as string[], line)).catch(() => undefined);
+  } else if (retargeted && commentId) {
+    const next = offTarget(p, pr) ? "Automatic testing does not cover this branch." : "Waiting for a test result for this target branch.";
+    await upsertComment(d, p, pr.number, [`The target branch changed to \`${pr.base.ref}\`. The earlier result no longer applies. ${next}`, line].filter(Boolean).join("\n\n")).catch(() => undefined);
   } else if (commentId || state === "approved") {
     await upsertComment(d, p, pr.number, line).catch(() => undefined);
   }

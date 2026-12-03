@@ -159,6 +159,10 @@ export interface Run {
   head: string;
   base: string;
   base_ref: string;
+  /** 1 when a PR webhook started the test. Existing and explicit tests may run on drafts. */
+  automatic: number;
+  /** A retarget invalidated this test. Keep the result in run history. */
+  obsolete: number;
   status: "queued" | "running" | "done" | "failed" | "cancelled";
   outcome: "PASS" | "FAIL" | "BLOCKED" | "SKIP" | null;
   /** JSON check names when CI failed before a test could start. */
@@ -245,6 +249,16 @@ create table if not exists jobs (
   status text not null, run_id integer references runs(id),
   created text not null, started text, finished text, error text, log text not null default '');
 create index if not exists jobs_status on jobs(status, id);
+create table if not exists pr_run_generations (
+  project_id integer not null references projects(id) on delete cascade,
+  pr integer not null, generation integer not null,
+  primary key (project_id, pr)
+);
+create table if not exists pr_observed_times (project_id integer not null references projects(id) on delete cascade, pr integer not null, updated_at text not null, primary key (project_id, pr));
+create trigger if not exists advance_pr_run_generation after insert on runs begin
+  insert into pr_run_generations (project_id, pr, generation) values (new.project_id, new.pr, 1)
+  on conflict (project_id, pr) do update set generation = generation + 1;
+end;
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
@@ -333,6 +347,8 @@ export interface Hold {
   /** The fork head gespann scanned before a maintainer's `/gespann test`, and the scan as JSON (scan.ts). */
   scan_head: string | null;
   scan: string | null;
+  /** The target branch of the last retarget handled by the webhook. */
+  target_branch: string | null;
 }
 
 type HoldFields = "held" | "approved_by" | "approved_head" | "comment_id" | "test_head" | "test_by" | "wait_head" | "wait_check" | "scan_head" | "scan";
@@ -439,6 +455,8 @@ export class Db {
     if (!rcols.has("progress")) this.sql.exec("alter table runs add column progress text");
     if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
     if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
+    if (!rcols.has("automatic")) this.sql.exec("alter table runs add column automatic integer not null default 0");
+    if (!rcols.has("obsolete")) this.sql.exec("alter table runs add column obsolete integer not null default 0");
     if (!rcols.has("fork")) this.sql.exec("alter table runs add column fork integer not null default 0");
     const scols = new Set((this.sql.prepare("pragma table_info(slots)").all() as { name: string }[]).map((c) => c.name));
     try {
@@ -452,6 +470,7 @@ export class Db {
     if (!rcols.has("branch")) this.sql.exec("alter table runs add column branch text");
     if (!rcols.has("summary")) this.sql.exec("alter table runs add column summary text");
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
+    if (!hcols.has("target_branch")) this.sql.exec("alter table holds add column target_branch text");
     if (!hcols.has("comment_id")) this.sql.exec("alter table holds add column comment_id integer");
     for (const [name, def] of [
       ["test_head", "text"],
@@ -948,9 +967,9 @@ export class Db {
     this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${line}\n`, id);
   }
 
-  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; branch?: string | null; summary?: string | null }): number {
+  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null }): number {
     return this.run(
-      "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork, branch, summary) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
+      "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork, automatic, branch, summary) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
       r.project_id,
       r.pr,
       r.title,
@@ -960,6 +979,7 @@ export class Db {
       r.token,
       now(),
       r.fork ? 1 : 0,
+      r.automatic ? 1 : 0,
       r.branch ?? null,
       r.summary ?? null,
     );
@@ -979,8 +999,7 @@ export class Db {
    * A newer push supersedes the PR's queued and running runs: one test per PR at a time, the newest.
    * A running run's job keeps its sandbox until the worker sees the cancel and has torn the copy down.
    */
-  supersedeRuns(projectId: number, pr: number): Run[] {
-    const reason = "superseded by a newer push";
+  supersedeRuns(projectId: number, pr: number, reason = "superseded by a newer push"): Run[] {
     const running = this.all<Run>("select * from runs where project_id = ? and pr = ? and status = 'running'", projectId, pr);
     for (const r of running) this.run("update runs set status = 'cancelled', finished = ?, error = ? where id = ?", now(), reason, r.id);
     return [...this.cancelQueuedRuns(projectId, pr, reason), ...running];
@@ -1033,9 +1052,14 @@ export class Db {
     return this.one<{ n: number }>("select count(*) n from runs where project_id = ? and pr = ? and head = ? and status != 'cancelled'", projectId, pr, head)?.n ?? 0;
   }
 
-  /** The newest run of this PR head that was not superseded. */
+  /** Keep the old results in history but stop using them to deduplicate tests or release the gate. */
+  invalidateTestsAgainstOtherBranches(projectId: number, pr: number, base: string): void {
+    this.run("update runs set obsolete = 1 where project_id = ? and pr = ? and base_ref != ? and status in ('done', 'failed') and obsolete = 0", projectId, pr, base);
+  }
+
+  /** The newest run of this PR head that still applies. */
   runForHead(projectId: number, pr: number, head: string): Run | undefined {
-    return this.one<Run>("select * from runs where project_id = ? and pr = ? and head = ? and status != 'cancelled' order by id desc limit 1", projectId, pr, head);
+    return this.one<Run>("select * from runs where project_id = ? and pr = ? and head = ? and status != 'cancelled' and obsolete = 0 order by id desc limit 1", projectId, pr, head);
   }
 
   /** The queued or running run of this PR head, if one is. */
@@ -1064,6 +1088,10 @@ export class Db {
 
   hold(projectId: number, pr: number): Hold | undefined {
     return this.one<Hold>("select * from holds where project_id = ? and pr = ?", projectId, pr);
+  }
+
+  recordRetarget(projectId: number, pr: number, branch: string): void {
+    this.run("insert into holds (project_id, pr, target_branch, updated) values (?, ?, ?, ?) on conflict (project_id, pr) do update set target_branch = excluded.target_branch", projectId, pr, branch, now());
   }
 
   setHold(projectId: number, pr: number, fields: Partial<Pick<Hold, HoldFields>>): void {
@@ -1305,6 +1333,54 @@ export class Db {
     if (!keys.length) return;
     const values = keys.map((k) => (fields as Record<string, string | number | null>)[k] ?? null);
     this.run(`update releases set ${keys.map((k) => `${k} = ?`).join(", ")}, updated = ? where id = ?`, ...values, now(), id);
+  }
+
+  runGeneration(projectId: number, pr: number): number {
+    return this.one<{ generation: number }>("select generation from pr_run_generations where project_id = ? and pr = ?", projectId, pr)?.generation ?? 0;
+  }
+
+  advanceRunGeneration(projectId: number, pr: number): void {
+    this.run("insert into pr_run_generations (project_id, pr, generation) values (?, ?, 1) on conflict (project_id, pr) do update set generation = generation + 1", projectId, pr);
+  }
+
+  observePull(projectId: number, pr: number, updatedAt?: string): boolean {
+    if (updatedAt) {
+      const wrote = this.sql.prepare(`insert into pr_observed_times values (?, ?, ?)
+        on conflict(project_id, pr) do update set updated_at = excluded.updated_at
+        where excluded.updated_at >= updated_at`).run(projectId, pr, updatedAt);
+      if (!wrote.changes) return false;
+    }
+    this.advanceRunGeneration(projectId, pr);
+    return true;
+  }
+
+  beginRunChange(validate: () => void): { commit: () => void; commitOnDispose: () => void; [Symbol.dispose]: () => void } {
+    this.sql.exec("begin immediate");
+    let committed = false;
+    let joining = false;
+    try {
+      validate();
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+    return {
+      commit: () => {
+        this.sql.exec("commit");
+        committed = true;
+      },
+      commitOnDispose: () => { joining = true; },
+      [Symbol.dispose]: () => {
+        if (!committed) this.sql.exec(joining ? "commit" : "rollback");
+      },
+    };
+  }
+
+  writeRunChange<T>(fn: () => T): T {
+    using change = this.beginRunChange(() => undefined);
+    const result = fn();
+    change.commit();
+    return result;
   }
 
   /** Queues the agent that writes the notes and links it to them in one step, so the orchestrator never takes a job without its notes. */

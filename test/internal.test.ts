@@ -30,7 +30,7 @@ function pull(over: Partial<PullRequest> = {}): PullRequest {
     state: "open",
     merged: false,
     head: { sha: "a".repeat(40), ref: "f", repo: { full_name: "acme/shop" } },
-    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "acme/shop" } },
+    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "acme/shop", id: 1 } },
     labels: [],
     html_url: "",
     ...over,
@@ -179,7 +179,7 @@ test("internal API: report completes the check and comments from the run as the 
   gh.current = pull({ head: { sha: "c".repeat(40), ref: "f", repo: { full_name: "acme/shop" } } });
   await call("POST", `/internal/runs/${run}/report`, { jobId: job, judged, files: ["a.png"] });
   assert.equal(gh.comments.length, 1);
-  assert.match(db.job(job)?.log ?? "", /the PR has a newer push: its comment stays with the newer run/);
+  assert.match(db.job(job)?.log ?? "", /this result is no longer current/);
 });
 
 test("internal API: a module's wait goes to the orchestrator; a job waiting for the module counts as waiting for a sandbox, not for CI", async () => {
@@ -375,4 +375,20 @@ test("CLI: verify recipe and verify prompt print exactly what the functions retu
     assert.equal(r.stdout, want, kind);
   }
   assert.notEqual(gespann(["verify", "prompt", "other", "--input", "x.json"], dir).status, 0);
+});
+
+test("internal API: dispatch skips a retarget or an automatic run on an author draft even if its webhook was missed", async () => {
+  for (const [draft, target, automatic, step] of [
+    [false, "develop", 0, "skipped"],
+    [true, "main", 1, "skipped"],
+    [true, "main", 0, "go"],
+  ] as const) {
+    const { db, p, run, gh, call } = setup();
+    db.updateRun(run, { check_run_id: 31, automatic });
+    const jobId = db.enqueue(p, "run", run);
+    startJob(db, jobId);
+    gh.current = { ...pull(), draft, base: { ...pull().base, ref: target } };
+    assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId })).body, { step });
+    assert.equal(db.run_(run)?.status, step === "go" ? "queued" : "cancelled");
+  }
 });
