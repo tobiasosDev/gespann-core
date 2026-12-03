@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::repair::{keep_fixed, repair};
-use super::setup::{setup, Finished};
+use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
 use crate::codex::with_agent_for;
 use crate::db::{now, opt_text, text, Db, Project, Run};
@@ -426,6 +426,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     dir = again_dir;
                     data = fixed.as_ref().and_then(|f| f.data.clone());
                 } else {
+                    a.clean &= second.clean;
                     cx.log("the second test produced no verdict; the result of the first test stands");
                     if !cancelled() {
                         db.update_run(run.id, &[("error", opt_text(before))])?;
@@ -445,6 +446,9 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     }
     if cancelled() {
         return stop(cx, b, run).await;
+    }
+    if !a.clean {
+        keep = None;
     }
     // A run with merge conflicts tested nothing, so it has no outcome rather than a FAIL.
     let conflict = db.run(run.id)?.and_then(|r| r.conflict);
@@ -518,24 +522,27 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let sb = cx.sb();
     let on = format!("{} at {}", run.base_ref, cut(&run.base, 12));
     let on = &on;
-    cx.note(
-        "base.log",
-        &format!("{} failed {} put down to {on}: running {} there, without this PR", claims.len(), if claims.len() == 1 { "check is" } else { "checks are" }, if claims.len() == 1 { "it" } else { "them" }),
-    )
-    .await;
-    check(cx, run, "check.base", "Testing on the base branch", &format!("A failed check looks like it is already on {}. The agent runs it there, without this PR, before it believes that.", run.base_ref)).await;
-    // The checkout holds the PR merged onto the base: back to the base alone. Once: after a takeover it holds the base copy's build.
-    let checkout: Option<String> = cx
-        .jr
-        .step("base.checkout", || async move {
-            let r = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {} 2>&1 && git clean -fdq 2>&1", b.repo, q(&run.base)), 120).await?;
-            Ok(if r.exit_code == Some(0) { None } else { Some(format!("the checkout of {on} failed: {}", tail(&r.stdout, 300))) })
-        })
-        .await?;
+    let unavailable = if a.clean {
+        cx.note(
+            "base.log",
+            &format!("{} failed {} put down to {on}: running {} there, without this PR", claims.len(), if claims.len() == 1 { "check is" } else { "checks are" }, if claims.len() == 1 { "it" } else { "them" }),
+        )
+        .await;
+        check(cx, run, "check.base", "Testing on the base branch", &format!("A failed check looks like it is already on {}. The agent runs it there, without this PR, before it believes that.", run.base_ref)).await;
+        // The checkout holds the PR merged onto the base: back to the base alone. Once: after a takeover it holds the base copy's build.
+        cx.jr
+            .step("base.checkout", || async move {
+                let r = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {} 2>&1 && git clean -fdq 2>&1", b.repo, q(&run.base)), 120).await?;
+                Ok(if r.exit_code == Some(0) { None } else { Some(format!("the checkout of {on} failed: {}", tail(&r.stdout, 300))) })
+            })
+            .await?
+    } else {
+        Some("a clean teardown was not confirmed".into())
+    };
     let (gid, bdir) = (base_id(run), format!("{}/runs/{}", b.gespann, base_id(run)));
     // prepare and finish see the base as head too: nothing in the copy is the PR's.
     let base_run = Run { head: run.base.clone(), ..run.clone() };
-    let tested = match &checkout {
+    let tested = match &unavailable {
         None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some(&claims), None).await?),
         Some(_) => None,
     };
@@ -543,17 +550,20 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
         return Ok(a);
     }
     let base = tested.as_ref().and_then(|t| t.judged.as_ref()).filter(|j| has_verdict(Some(j)));
-    let why = checkout.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
+    let why = unavailable.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
     let (judged, carried) = confirm_on_base(judged, base, on, &why);
     let outcome = judged["outcome"].as_str().unwrap_or("FAIL").to_string();
-    cx.note(
-        "base.verdict",
-        &if outcome == "FAIL" { format!("verdict: FAIL, a failed check did not fail the same way on {on}") } else { format!("every failed check put down to {on} failed the same way there; the verdict stays {outcome}") },
-    )
-    .await;
+    let message = if !a.clean {
+        format!("verdict: FAIL, {why}, so failed checks put down to {on} count against this PR")
+    } else if outcome == "FAIL" {
+        format!("verdict: FAIL, a failed check did not fail the same way on {on}")
+    } else {
+        format!("every failed check put down to {on} failed the same way there; the verdict stays {outcome}")
+    };
+    cx.note("base.verdict", &message).await;
     let (from, to, files, verdict) = (&format!("{bdir}/out"), &format!("{dir}/out"), &carried, &judged);
     cx.jr.step("base.keep", || keep_first(cx, b, from, to, BASE, files, verdict)).await?;
-    Ok(Attempt { judged: Some(judged), outcome, clean: a.clean, error: None, retest: a.retest, videos: None })
+    Ok(Attempt { judged: Some(judged), outcome, clean: a.clean && tested.as_ref().is_none_or(|t| t.clean), error: None, retest: a.retest, videos: None })
 }
 
 /// The newer push's run reports; this one only frees its sandbox. A run superseded while no
@@ -819,11 +829,13 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         cx.log(&format!("verdict judged and copy down after {verdict_secs} s; the videos took {videos_secs} s alongside"));
     }
     let result = sb.read_file(&b.id, &format!("{dir}/work/result.json")).await.ok().flatten();
-    let teardown = last_json::<Finished>(&fin.tail).unwrap_or_default().teardown_errors;
-    if !teardown.is_empty() {
-        cx.log(&format!("✗ the copy did not go down cleanly: {}", cut(&teardown.join("; "), 800)));
-    }
-    let clean = teardown.is_empty();
+    let clean = match confirm_teardown(&fin, Some(gid)) {
+        Ok(()) => true,
+        Err(e) => {
+            cx.log(&format!("✗ {e:#}"));
+            false
+        }
+    };
     // A stopped attempt has no verdict: what finish judged is only the cut-off tester.
     if cx.stopped() {
         return Ok(Attempt::failed(clean));
