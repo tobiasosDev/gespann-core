@@ -266,7 +266,7 @@ create table if not exists api_tokens (
   hash text not null unique, hint text not null, created text not null, last_used text);
 create table if not exists oauth_grants (
   hash text primary key, user_id integer not null references users(id) on delete cascade,
-  client text not null, name text not null, redirect text not null, challenge text not null, expires integer not null);
+  client text not null, name text not null, redirect text not null, challenge text not null, expires integer not null, scope text not null default 'read write');
 create index if not exists oauth_grants_expires on oauth_grants(expires);
 create table if not exists alert_rules (
   user_id integer not null references users(id), category text not null, "on" integer not null, after integer not null,
@@ -310,6 +310,10 @@ export interface ApiToken {
   /** The OAuth client id, or null for a personal token. */
   client: string | null;
 }
+
+/** A write grant also grants read access. */
+export type OAuthScope = "read" | "read write";
+type OAuthTokens = { access: string; refresh: string; scope: OAuthScope };
 
 /** An OAuth access token lives this long; the agent renews it with its refresh token. */
 export const ACCESS_SECONDS = 3600;
@@ -390,6 +394,9 @@ export class Db {
 
   private migrate(): void {
     this.sql.exec(SCHEMA);
+    if (!this.sql.prepare("select 1 from pragma_table_info('oauth_grants') where name = 'scope'").get()) {
+      this.sql.exec("alter table oauth_grants add column scope text not null default 'read write'");
+    }
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
@@ -448,6 +455,8 @@ export class Db {
       ["family", "text"],
       // 1: made after agents could set gespann up, so its person agreed to that; older sign-ins and tokens only read and rerun.
       ["setup", "integer not null default 0"],
+      // A null scope keeps the permissions of personal tokens and OAuth grants issued before scopes.
+      ["oauth_scope", "text"],
     ] as const) {
       if (!tcols.has(name)) this.sql.exec(`alter table api_tokens add column ${name} ${def}`);
     }
@@ -1135,25 +1144,26 @@ export class Db {
   }
 
   /** Stores only a hash of the short-lived code returned to the client. */
-  saveOAuthGrant(code: string, userId: number, client: string, name: string, redirect: string, challenge: string, expires: number): void {
+  saveOAuthGrant(code: string, userId: number, client: string, name: string, redirect: string, challenge: string, expires: number, scope: OAuthScope): void {
     this.run("delete from oauth_grants where expires <= ?", Date.now());
     this.run(
-      "insert into oauth_grants (hash, user_id, client, name, redirect, challenge, expires) values (?, ?, ?, ?, ?, ?, ?)",
-      tokenHash(code), userId, client, name, redirect, challenge, expires,
+      "insert into oauth_grants (hash, user_id, client, name, redirect, challenge, expires, scope) values (?, ?, ?, ?, ?, ?, ?, ?)",
+      tokenHash(code), userId, client, name, redirect, challenge, expires, scope,
     );
   }
 
   /** Consumes the grant and issues tokens together under the SQLite write lock. */
-  exchangeOAuthGrant(code: string, client: string, redirect: string, challenge: string | null): { access: string; refresh: string } | "unknown" | "redirect" | "verifier" {
+  exchangeOAuthGrant(code: string, client: string, redirect: string, challenge: string | null, requested?: OAuthScope): OAuthTokens | "unknown" | "redirect" | "verifier" | "scope" {
     return this.oauthWrite(() => {
-      const grant = this.one<{ user_id: number; client: string; name: string; redirect: string; challenge: string; expires: number }>(
-        "delete from oauth_grants where hash = ? returning user_id, client, name, redirect, challenge, expires",
+      const grant = this.one<{ user_id: number; client: string; name: string; redirect: string; challenge: string; expires: number; scope: OAuthScope }>(
+        "delete from oauth_grants where hash = ? returning user_id, client, name, redirect, challenge, expires, scope",
         tokenHash(code),
       );
       if (!grant || grant.expires <= Date.now() || grant.client !== client) return "unknown";
       if (redirect && redirect !== grant.redirect) return "redirect";
       if (challenge !== grant.challenge) return "verifier";
-      return this.createOAuthToken(grant.user_id, client, grant.name);
+      if (requested && requested !== grant.scope) return "scope";
+      return this.createOAuthToken(grant.user_id, client, grant.name, grant.scope);
     });
   }
 
@@ -1170,12 +1180,12 @@ export class Db {
   }
 
   /** Starts an agent's OAuth sign-in: an access token and a refresh token, returned once. */
-  private createOAuthToken(userId: number, client: string, name: string): { access: string; refresh: string } {
+  private createOAuthToken(userId: number, client: string, name: string, scope: OAuthScope): OAuthTokens {
     // Sign-ins nobody renewed for a month cannot be renewed any more: drop them.
     this.run("delete from api_tokens where user_id = ? and client is not null and expires < ?", userId, new Date(Date.now() - REFRESH_DAYS * 86_400_000).toISOString());
     const access = `gsp_${randomBytes(24).toString("hex")}`;
     const id = this.run(
-      "insert into api_tokens (user_id, name, hash, hint, created, client, expires, setup) values (?, ?, ?, ?, ?, ?, ?, 1)",
+      "insert into api_tokens (user_id, name, hash, hint, created, client, expires, setup, oauth_scope) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       userId,
       name,
       tokenHash(access),
@@ -1183,11 +1193,13 @@ export class Db {
       now(),
       client,
       new Date(Date.now() + ACCESS_SECONDS * 1000).toISOString(),
+      scope === "read write" ? 1 : 0,
+      scope,
     );
     const family = randomBytes(16).toString("hex");
     const refresh = refreshToken(id, family);
     this.run("update api_tokens set refresh_hash = ?, family = ? where id = ?", tokenHash(refresh), tokenHash(family), id);
-    return { access, refresh };
+    return { access, refresh, scope };
   }
 
   /**
@@ -1195,12 +1207,12 @@ export class Db {
    * `allowed` rejects the user, nothing changes and the result says so. A refresh token that was
    * already used ends the sign-in: either the agent or a thief holds a copy (RFC 9700 4.14.2).
    */
-  refreshOAuthToken(refresh: string, client: string, allowed: (u: User) => boolean): { access: string; refresh: string } | "unknown" | "denied" {
+  refreshOAuthToken(refresh: string, client: string, allowed: (u: User) => boolean, requested?: OAuthScope): OAuthTokens | "unknown" | "denied" | "scope" {
     // A refresh token names its sign-in, so an old one is recognised however many renewals ago it was spent.
     const [, id, family] = /^gsr_(\d+)_([0-9a-f]{32})_[0-9a-f]{48}$/.exec(refresh) ?? [];
     if (!id || !family) return "unknown";
     return this.oauthWrite(() => {
-      const row = this.one<{ id: number; user_id: number; expires: string; refresh_hash: string; family: string }>("select id, user_id, expires, refresh_hash, family from api_tokens where id = ? and client = ?", Number(id), client);
+      const row = this.one<{ id: number; user_id: number; expires: string; refresh_hash: string; family: string; oauth_scope: OAuthScope | null }>("select id, user_id, expires, refresh_hash, family, oauth_scope from api_tokens where id = ? and client = ?", Number(id), client);
       if (!row || row.family !== tokenHash(family)) return "unknown";
       if (row.refresh_hash !== tokenHash(refresh)) {
         this.run("delete from api_tokens where id = ?", row.id);
@@ -1212,17 +1224,22 @@ export class Db {
       }
       const user = this.user(row.user_id);
       if (!user || !allowed(user)) return "denied";
+      const previous = row.oauth_scope ?? "read write";
+      if (previous === "read" && requested === "read write") return "scope";
+      const scope = requested ?? previous;
       const access = `gsp_${randomBytes(24).toString("hex")}`;
       const next = refreshToken(row.id, family);
       this.run(
-        "update api_tokens set hash = ?, hint = ?, refresh_hash = ?, expires = ? where id = ?",
+        "update api_tokens set hash = ?, hint = ?, refresh_hash = ?, expires = ?, oauth_scope = ?, setup = case when ? then 0 else setup end where id = ?",
         tokenHash(access),
         access.slice(-4),
         tokenHash(next),
         new Date(Date.now() + ACCESS_SECONDS * 1000).toISOString(),
+        row.oauth_scope === null && !requested ? null : scope,
+        scope === "read" ? 1 : 0,
         row.id,
       );
-      return { access, refresh: next };
+      return { access, refresh: next, scope };
     });
   }
 
@@ -1230,12 +1247,11 @@ export class Db {
     this.run("delete from api_tokens where user_id = ? and id = ?", userId, id);
   }
 
-  /** The user a token belongs to; notes when it was used. */
-  /** The token's person, and whether the token may set gespann up (`token_setup`). */
-  tokenUser(raw: string): (User & { token_setup: number }) | undefined {
+  /** The token's person and permissions. Notes when the token was used. */
+  tokenUser(raw: string): (User & { token_setup: number; token_scope: OAuthScope | null }) | undefined {
     if (!raw.startsWith("gsp_")) return undefined;
     const hash = tokenHash(raw);
-    const user = this.one<User & { token_setup: number }>("select u.*, t.setup as token_setup from api_tokens t join users u on u.id = t.user_id where t.hash = ? and (t.expires is null or t.expires > ?)", hash, now());
+    const user = this.one<User & { token_setup: number; token_scope: OAuthScope | null }>("select u.*, t.setup as token_setup, t.oauth_scope as token_scope from api_tokens t join users u on u.id = t.user_id where t.hash = ? and (t.expires is null or t.expires > ?)", hash, now());
     if (user) this.run("update api_tokens set last_used = ? where hash = ?", now(), hash);
     return user;
   }
