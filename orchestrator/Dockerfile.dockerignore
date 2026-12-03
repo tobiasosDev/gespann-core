@@ -1,6 +1,9 @@
 # The build context is the repo root; this image needs only the crate (not target/, node_modules, …).
 *
+!LICENSE
+!licenses/docker-cli
 !orchestrator/Cargo.toml
 !orchestrator/Cargo.lock
+!orchestrator/collect-licenses.sh
 !orchestrator/src
 !orchestrator/assets/replay/*.png
