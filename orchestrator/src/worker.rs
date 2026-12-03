@@ -259,18 +259,25 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
         Ok(p)
     };
     let before = ago(STALE_SECS);
-    let mut reserved = HashSet::new();
+    let mut reserved = HashMap::new();
+    let mut recoverable = Vec::new();
+    // Account for fresh leases before assigning slots to recoveries, regardless of job order.
     for (job, stale) in ctx.db.running_jobs(instance, &before)? {
         if running.has(job.id) {
             continue;
         }
         let provider = provider_of(job.project_id)?;
-        if !stale || provider.is_some_and(|p| running.on(p) >= ctx.pool.get(p).parallel.jobs) {
-            // Its sandbox may still be busy, so do not use that capacity for fresh work.
-            reserved.extend(provider);
+        if stale {
+            recoverable.push((job.id, provider));
+        } else if let Some(p) = provider {
+            *reserved.entry(p).or_insert(0) += 1;
+        }
+    }
+    for (id, provider) in recoverable {
+        if provider.is_some_and(|p| running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= ctx.pool.get(p).parallel.jobs) {
             continue;
         }
-        if let Some(job) = ctx.db.adopt_job(job.id, instance, &before)? {
+        if let Some(job) = ctx.db.adopt_job(id, instance, &before)? {
             crate::log("info", &format!("picking up running job {} where it was", job.id));
             running.spawn(ctx, job, provider);
         }
@@ -291,7 +298,7 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
                 }
                 // No provider serves the owner: the job waits. A full provider holds up only its own users.
                 let Some(p) = provider_of(job.project_id)? else { continue };
-                if reserved.contains(&p) || running.on(p) >= ctx.pool.get(p).parallel.jobs {
+                if running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= ctx.pool.get(p).parallel.jobs {
                     continue;
                 }
                 let Some(job) = ctx.db.claim_eligible_job(job.id, instance)? else { continue };

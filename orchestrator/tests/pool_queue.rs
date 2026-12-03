@@ -205,6 +205,27 @@ async fn recovering_jobs_obey_the_provider_cap() {
     assert_eq!(db.job(3).unwrap().unwrap().status, "queued");
 }
 
+#[tokio::test]
+async fn a_recent_orphan_reserves_only_one_provider_slot() {
+    let ui = silent_ui().await;
+    let db = Db::memory().unwrap();
+    user_with_setups(&db, 1, "previous", 1);
+    user_with_setups(&db, 2, "waiting", 3);
+    db.claim_job(1, "old").unwrap();
+    let pool = Pool::single(Arc::new(Fake::default()), worker::Parallel { jobs: 3, why: "test".into() });
+    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::run(ctx, "replacement".into(), stop.clone()));
+
+    // Before the old lease expires, both free slots fill and the third new job waits.
+    settle(&db, &[(1, 1), (2, 2)]).await;
+    assert_eq!(db.job(1).unwrap().unwrap().owner.as_deref(), Some("old"));
+
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
 fn running_on(db: &Db, platform: &str) -> i64 {
     db.with(|c| c.query_row("select count(*) from jobs j join projects p on p.id = j.project_id where j.status = 'running' and p.platform = ?", [platform], |r| r.get(0))).unwrap()
 }
