@@ -26,6 +26,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
   const testers = [];
   const repairs = [];
   const kills = [];
+  const prepares = [];
   const removed = [];
   let nextBox = 0;
   const url = await listen(t, (method, { pathname: path, searchParams }, body, headers) => {
@@ -105,6 +106,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         testers.push(process);
       }
       if (command.includes("codex exec") && command.includes("/repair-prompt.txt")) repairs.push(process);
+      if (command.includes("verify prepare")) prepares.push(process);
       processes.set(process.pid, process);
       return ok({ pid: process.pid });
     }
@@ -125,11 +127,16 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         if (process.outcome !== "BLOCKED") files.set(`${process.work.slice(0, -"/work".length)}/out/cart.png`, png);
         return exited();
       }
+      if (repairs.includes(process)) {
+        files.set("/home/user/gespann/run-data/data.sh", Buffer.from("echo seeded"));
+        files.set("/home/user/gespann/run-data/data.json", Buffer.from('{"states":[]}'));
+        return exited();
+      }
       if (process.command.includes("verify prepare")) return exited('{"ok":true,"url":"http://127.0.0.1:4000/","run":"fixture"}\n');
       if (process.command.includes("verify finish")) return exited('{"outcome":"PASS","teardownErrors":[]}\n');
       return exited();
     }
     assert.fail(`Unexpected sandbox request ${method} ${path}`);
   });
-  return { url, testers, repairs, kills, removed, boxes };
+  return { url, testers, repairs, prepares, kills, removed };
 }
