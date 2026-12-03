@@ -73,9 +73,15 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
     // A sandbox deleted by hand, or made by the provider the instance used before, is replaced.
     while let Some(s) = slot.clone() {
         if sb.exists(&s.sandbox_id).await? {
-            break;
+            // A resumed job may still have commands in this sandbox. Switch images on a new job.
+            if cx.job.restarts != 0 || sb.matches_image(&s.sandbox_id).await? {
+                break;
+            }
+            cx.log(&format!("sandbox {} is from an earlier Lite build; replacing it", s.sandbox_id));
+            sb.remove(&s.sandbox_id).await?;
+        } else {
+            cx.log(&format!("sandbox {} no longer exists on {}; creating a new one", s.sandbox_id, sb.kind()));
         }
-        cx.log(&format!("sandbox {} no longer exists on {}; creating a new one", s.sandbox_id, sb.kind()));
         db.drop_slot_if(s.id, &s.sandbox_id)?;
         slot = take()?;
     }
@@ -132,10 +138,31 @@ fn replace_runs(s: &str) -> String {
     out
 }
 
-/// The sandbox runs gespann at `GESPANN_REF`; then the provider's own job script, if it has one.
+/// Lite prefers the runner bundled in the actual sandbox, including after a takeover.
+fn runner_install(prefer_bundled: bool, bundled: &str, dir: &str, git_install: &str) -> String {
+    // Switching to Git must not write through the link to the image runner.
+    let unlink = r#"[ ! -L "$NPM_CONFIG_PREFIX/bin/gespann" ] || rm "$NPM_CONFIG_PREFIX/bin/gespann""#;
+    if prefer_bundled {
+        let bundled = q(bundled);
+        let dir = q(dir);
+        format!(r#"set -e
+if [ -x {bundled} ]; then
+    mkdir -p {dir} "$NPM_CONFIG_PREFIX/bin"
+    rm -f "$NPM_CONFIG_PREFIX/bin/gespann"
+    ln -s {bundled} "$NPM_CONFIG_PREFIX/bin/gespann"
+else
+    {unlink}
+    {git_install}
+fi"#)
+    } else {
+        format!("{unlink}\n{git_install}")
+    }
+}
+
 async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     let home = cx.sb().home(&b.id);
-    let mut script = vec![install_script(&cx.ctx.cfg.gespann_ref, &b.core, "https://github.com/tobiasosDev/gespann-core.git", "\"$(npm prefix -g)/bin/gespann\"")];
+    let git_install = install_script(&cx.ctx.cfg.gespann_ref, &b.core, "https://github.com/tobiasosDev/gespann-core.git", "\"$(npm prefix -g)/bin/gespann\"");
+    let mut script = vec![runner_install(cx.ctx.cfg.lite_bundled_runner, "/usr/local/bin/gespann-lite-runner", &b.gespann, &git_install)];
     // env.sh is the provider's to fill; emptied first, so a job never sources what an older script left.
     script.push(format!(": > {}/env.sh", b.gespann));
     if let Some(extra) = cx.sb().job_script(&home) {
@@ -638,6 +665,34 @@ pub(crate) fn js_code(c: Option<i32>) -> String {
 mod tests {
     use super::*;
     use crate::jobs::run::merge_script;
+
+    #[cfg(unix)]
+    #[test]
+    fn lite_uses_the_bundled_runner_when_present_and_git_when_absent_or_overridden() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().unwrap();
+        let bundled = temp.path().join("bundled");
+        let prefix = temp.path().join("npm");
+        let runner = prefix.join("bin/gespann");
+        let run = |prefer_bundled| {
+            let git_install = r#"mkdir -p "$NPM_CONFIG_PREFIX/bin"; echo git > "$NPM_CONFIG_PREFIX/bin/gespann""#;
+            assert!(Command::new("sh")
+                .args(["-c", &runner_install(prefer_bundled, bundled.to_str().unwrap(), temp.path().to_str().unwrap(), git_install)])
+                .env("NPM_CONFIG_PREFIX", &prefix)
+                .status().unwrap().success());
+        };
+        run(true);
+        assert_eq!(std::fs::read_to_string(&runner).unwrap(), "git\n");
+        std::fs::write(&bundled, "bundled").unwrap();
+        std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run(true);
+        assert_eq!(std::fs::read_link(&runner).unwrap(), bundled);
+        run(false);
+        assert_eq!(std::fs::read_to_string(&runner).unwrap(), "git\n");
+        assert_eq!(std::fs::read_to_string(&bundled).unwrap(), "bundled");
+    }
 
     #[test]
     fn a_crash_around_the_version_bump_never_serves_the_old_archive_as_the_new_version() {

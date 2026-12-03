@@ -237,6 +237,17 @@ export function createApp(d: AppDeps): Hono<Env> {
   };
 
   app.get("/healthz", (c) => c.json({ ok: true }));
+  if (liteUser) {
+    // The volume can have a recent heartbeat from the instance that just stopped.
+    // Only accept a beat from after this server and its orchestrator started.
+    const started = Number(process.env.LITE_STARTED_MS ?? Date.now());
+    const startId = process.env.LITE_START_ID;
+    app.get("/readyz", (c) => {
+      const ready = orchestratorPresent(db, Date.now(), started) && hostSizeFor(orchestratorState(db), liteUser.login) !== null;
+      return c.json({ ok: ready, startId }, ready ? 200 : 503);
+    });
+  }
+
 
   // MCP endpoint for coding agents (Streamable HTTP, stateless): reads runs, reruns a PR and sets a project up. An agent's OAuth sign-in or
   // a personal token from Settings sees the projects its user sees; the ADMIN_TOKEN sees every project.
