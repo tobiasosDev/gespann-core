@@ -465,6 +465,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     const retryToken = armed && seed?.status === 503 && claimRetry(join(work, "..", "..", ".."));
     if (retryToken) {
       const missing = "The demo copy has no seeded release data.";
+      /** @type {{expect: string, observed: string, result: string, fix?: string, proof?: string[]}[]} */
       const checks = [{ expect: releaseSeedCheck, observed: missing, result: "blocked", fix: retryFix }];
       const goals = issue ? [{ issue: issue[1], goal: issue[2], observed: missing, result: "blocked" }] : [];
       const proof = [];
@@ -622,6 +623,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     // Older revisions do not understand focus checks or make change clips.
     const focused = demoPr && ownedDisplay && headings[0].result === "pass" &&
       prompt.includes('Add "focus": true to the checks');
+    /** @type {{expect: string, result: string | null, observed?: string}[]} */
     const smokeProgress = smokePlan?.planned.map(({ check }) => ({ expect: check, result: null })) ?? [];
     const progressChecks = [{ expect: headings[0].expect, result: null, focus: true }, ...smokeProgress];
     const writeProgress = (now) => {

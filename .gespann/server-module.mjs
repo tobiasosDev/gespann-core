@@ -48,6 +48,7 @@ export default function acceptanceServerModule(env) {
       const plan = account.plan ?? "Starter";
       const limit = account.limit ?? 20;
       const used = account.used ?? 6;
+      /** @type {import("/app/dist/server/extension.js").SettingsRow[]} */
       const rows = [
         { kind: "text", text: `Fixture account: ${user.login}` },
         { kind: "meter", label: `Legacy usage: ${used} of ${limit}`, value: used, max: limit },

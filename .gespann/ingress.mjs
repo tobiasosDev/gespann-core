@@ -158,12 +158,16 @@ function route(incoming, outgoing, fixedProfile) {
 const server = createServer((incoming, outgoing) => route(incoming, outgoing));
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
-copyUrl = `http://127.0.0.1:${server.address().port}`;
+const address = server.address();
+if (!address || typeof address === "string") throw new Error("The ingress has no TCP port.");
+copyUrl = `http://127.0.0.1:${address.port}`;
 if (liteSupported) {
   const direct = createServer((incoming, outgoing) => route(incoming, outgoing, lite));
   direct.listen(0, "127.0.0.1");
   await once(direct, "listening");
-  liteUrl = `http://127.0.0.1:${direct.address().port}`;
+  const address = direct.address();
+  if (!address || typeof address === "string") throw new Error("Lite ingress has no TCP port.");
+  liteUrl = `http://127.0.0.1:${address.port}`;
   writeFileSync("lite-url", liteUrl + "\n");
 }
 writeFileSync("url.tmp", copyUrl + "\n");
