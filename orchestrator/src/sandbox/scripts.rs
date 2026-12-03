@@ -6,6 +6,11 @@ pub fn q(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Read with a pinned working directory at each level and never follow the final link.
+pub fn proof_command(home: &str, root: &str, path: &str) -> String {
+    format!("exec node -e {} -- {} {} {}", q(include_str!("read-proof.cjs")), q(home), q(root), q(path))
+}
+
 /// Sandbox homes end up unquoted in shell commands, so they are limited to these characters.
 pub fn safe_path(p: &str) -> bool {
     p.starts_with('/') && p.len() > 1 && p.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))

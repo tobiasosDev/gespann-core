@@ -60,6 +60,11 @@ const cases = [
   },
   { name: "manifest PASS with a nested and a reserved name", outcomes: ["PASS"], manifest: "present", conclusion: "success" },
   { name: "manifest missing cited screenshot", outcomes: ["PASS"], manifest: "missing", conclusion: "neutral" },
+  { name: "manifest PASS on a path-only adapter", outcomes: ["PASS"], manifest: "present", oldAdapter: true, conclusion: "success",
+    assertPublished(w) {
+      for (const files of w.sb.boxes.values()) assert.ok([...files.keys()].every(path => !path.startsWith("/tmp/gespann-proof-")));
+    },
+  },
   { name: "manifest FAIL", outcomes: ["FAIL"], manifest: "present", conclusion: "neutral" },
   { name: "FAIL with the gate off", outcomes: ["FAIL"], conclusion: "neutral" },
   { name: "tester crash without a verdict", outcomes: ["crash"], conclusion: "neutral" },
