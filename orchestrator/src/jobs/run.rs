@@ -722,10 +722,36 @@ struct Prepared {
     error: Option<String>,
 }
 
-/// What the tester wrote to progress.json, read while it works and once more when it is done.
-async fn read_tester(cx: &Cx<'_>, b: &Sbx, run_id: i64, file: &str) {
+/// Keep the check fields used to reconcile a verdict. Ignore partial writes and progress notes.
+fn plan_snapshot(raw: &str) -> Option<Value> {
+    let mut plan: Value = serde_json::from_str(raw).ok()?;
+    let checks = plan.get_mut("checks")?.as_array_mut()?;
+    if checks.is_empty() {
+        return None;
+    }
+    for check in checks.iter_mut() {
+        if let Some(row) = check.as_object_mut() {
+            row.retain(|key, _| ["id", "expect", "flag", "state", "result", "focus"].contains(&key.as_str()));
+        }
+    }
+    Some(json!({ "checks": checks }))
+}
+
+/// Keep observed plans in the job journal so a takeover or a missing final file cannot erase them.
+async fn read_tester(cx: &Cx<'_>, b: &Sbx, live_run: Option<i64>, file: &str, key: &str) -> Result<()> {
     let raw = cx.sb().read_file(&b.id, file).await.ok().flatten();
-    set_progress(&cx.ctx.db, run_id, |x| merge_tester(&x, raw.as_deref(), &now()));
+    if let Some(plan) = raw.as_deref().and_then(plan_snapshot) {
+        let (db, job_id) = (&cx.ctx.db, cx.jr.job_id);
+        let mut observed: Vec<Value> = db.step_get(job_id, key)?.map(|raw| serde_json::from_str(&raw)).transpose()?.unwrap_or_default();
+        if observed.last() != Some(&plan) {
+            observed.push(plan);
+            db.step_put(job_id, key, &serde_json::to_string(&observed)?)?;
+        }
+    }
+    if let Some(run_id) = live_run {
+        set_progress(&cx.ctx.db, run_id, |x| merge_tester(&x, raw.as_deref(), &now()));
+    }
+    Ok(())
 }
 
 /// Copy up, tester, then always finish: verdict and teardown, even when the copy or the tester failed.
@@ -752,12 +778,20 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     if claims.is_none() {
         stage(cx, run.id, n, Stage::Verdict).await;
     }
+    let saved_plan = cx.jr.step(&k("finish.plan"), || async {
+        if let Some(plan) = cx.ctx.db.step_get(cx.jr.job_id, &k("tester.plans"))? {
+            sb.write_file(&b.id, &format!("{dir}/work/progress-observed.json"), plan.as_bytes()).await?;
+        }
+        Ok(())
+    }).await;
     let wait = if cx.stopped() { 0 } else { 600 };
     let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}", b.repo, b.recipe, run.pr, run.head, run.base));
     let cancelled = || cx.stopped();
+    // Always tear down the copy. A takeover must rejudge if it can now deliver the saved plan.
+    let finish_key = k(if saved_plan.is_ok() { "finish" } else { "finish.without-plan" });
     let finish = async {
         let t = std::time::Instant::now();
-        let fin = long(cx, b, &k("finish"), &command, Duration::from_secs(30 * 60), &never).await.unwrap_or_else(|e| LongResult { exit_code: None, tail: format!("{e:#}"), timed_out: false });
+        let fin = long(cx, b, &finish_key, &command, Duration::from_secs(30 * 60), &never).await.unwrap_or_else(|e| LongResult { exit_code: None, tail: format!("{e:#}"), timed_out: false });
         (fin, t.elapsed().as_secs())
     };
     // The recording is already closed: its videos are made while the copy goes down and the verdict is
@@ -787,6 +821,14 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     // A stopped attempt has no verdict: what finish judged is only the cut-off tester.
     if cx.stopped() {
         return Ok(Attempt::failed(clean));
+    }
+    if let Err(e) = saved_plan {
+        cx.log(&format!("✗ could not preserve the tester's plan for verdict validation: {e:#}"));
+        let error = "Could not preserve the tester's plan for verdict validation.";
+        if claims.is_none() {
+            cx.ctx.db.update_run(run.id, &[("error", text(error))])?;
+        }
+        return Ok(Attempt { error: Some(error.into()), ..Attempt::failed(clean) });
     }
     let parsed: Option<Result<Value>> = result.map(|r| Ok(serde_json::from_str(&r)?));
     let judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
@@ -1106,18 +1148,23 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     cx.note(&k("log.tester"), if claims.is_some() { "the tester runs those checks on the base branch" } else { "the tester is working" }).await;
     let progress_file = format!("{dir}/work/progress.json");
     let progress_file = &progress_file;
-    let tick = |_tail: String| read_tester(cx, b, run.id, progress_file).boxed();
+    let plan_key = k("tester.plans");
+    let plan_key = &plan_key;
+    let live_run = claims.is_none().then_some(run.id);
+    let tick = |_tail: String| async move {
+        if let Err(e) = read_tester(cx, b, live_run, progress_file, plan_key).await {
+            cx.log(&format!("✗ could not record the tester's plan: {e:#}"));
+        }
+    }.boxed();
     let agent = agent_for(cx, p).await?;
     let command = agent_exec(b, &format!("{dir}/work/prompt.txt"), &format!("{dir}/work/last.txt"), &format!("{dir}/work/codex.jsonl"), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
     let tester_key = k("tester");
     // The tester's limit grows with the screen sizes: in a fork run its access-only sign-in has to outlast it.
     let tester = with_agent_for(cx.ctx, &cx.jr, &k("signin"), p.owner_id, cx.sb(), &b.id, &agent, (minutes * 60_000.0).ceil() as i64, &tester_key, || {
-        cx.jr.long(sb, &b.id, &tester_key, &command, Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: if claims.is_some() { None } else { Some(&tick) }, done: None })
+        cx.jr.long(sb, &b.id, &tester_key, &command, Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: Some(&tick), done: None })
     })
     .await;
-    if tester.is_ok() && claims.is_none() {
-        read_tester(cx, b, run.id, progress_file).await;
-    }
+    tick(String::new()).await;
     if recording {
         cx.jr
             .step(&k("record.stop"), || async move {

@@ -651,7 +651,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
       flagKeys(ctx),
       images.map((i) => i.file),
       focusChecks(progress),
-      { progress, settled: settledVerdict(ctx.work) },
+      { progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work) },
     );
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {
@@ -681,7 +681,13 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   return result;
 }
 
-const readIfPresent = (file: string) => existsSync(file) ? readFileSync(file, "utf8") : undefined;
+function readIfPresent(file: string): string | undefined {
+  try {
+    return readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+}
 
 /** What the orchestrator kept from the first test when the second only reruns blocked checks. */
 function settledVerdict(work: string): Record<string, unknown> | undefined {

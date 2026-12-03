@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -223,6 +223,86 @@ test("earlier plans without IDs match each check once, with the viewport in its 
   const judged = judge(JSON.stringify({ verdict: "PASS", summary: "Menu opens", checks: [check], proof: ["a.png"] }), () => true, [], [], [], [], { progress });
   assert.equal(judged.outcome, "FAIL");
   assert.match(judged.problems.join("\n"), /planned check \[Phone\] Open menu has no final result/);
+});
+
+test("a planned ID cannot answer for another check, viewport, flag, or terminal result", () => {
+  const save = { id: "save", expect: "[Phone] Save invoice", result: "fail" };
+  const verdict = { verdict: "PASS", summary: "Saved", proof: ["a.png"] };
+  const result = { ...save, observed: "Saved", result: "pass" };
+  for (const [planned, answer] of [
+    [save, { ...result, expect: "[Phone] Open home" }],
+    [save, { ...result, expect: "[Desktop] Save invoice" }],
+    [save, result],
+    [{ ...save, result: "blocked" }, result],
+    [{ ...save, result: "not_applicable" }, result],
+  ]) {
+    const progress = JSON.stringify({ checks: [planned] });
+    const judged = judge(JSON.stringify({ ...verdict, checks: [answer] }), () => true, [], [], [], [], { progress });
+    assert.equal(judged.outcome, "FAIL", JSON.stringify({ planned, answer }));
+    assert.match(judged.problems.join("\n"), /planned check save/);
+  }
+  const flagChecks = [
+    { ...result, flag: "new-cart", state: "on", proof: ["on.png"] },
+    { ...result, id: "save-off", flag: "new-cart", state: "off", proof: ["off.png"] },
+  ];
+  const raw = JSON.stringify({ ...verdict, checks: flagChecks, flags: [{ flag: "new-cart", tested: true }] });
+  for (const update of [{ flag: "old-cart" }, { state: "off" }]) {
+    const progress = JSON.stringify({ checks: [{ ...flagChecks[0], ...update }] });
+    assert.match(judge(raw, () => true, [], [], [], [], { progress }).problems.join("\n"), /planned check save/);
+  }
+  const legacyFlagPlan = JSON.stringify({ checks: flagChecks.map(({ expect, state, result }) => ({ expect, state, result })) });
+  assert.equal(judge(raw, () => true, [], [], [], [], { progress: legacyFlagPlan }).outcome, "PASS");
+  const progress = JSON.stringify({ checks: [{ ...save, result: "pass" }] });
+  assert.equal(judge(JSON.stringify({ ...verdict, checks: [result] }), () => true, [], [], [], [], { progress }).outcome, "PASS");
+});
+
+test("finish reconciles the observed plan after deletion or replacement of progress.json", async (t) => {
+  const c = ctx();
+  t.after(() => rmSync(c.root, { recursive: true, force: true }));
+  const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv: { up: "true", down: "true", url: "http://localhost:3000" }');
+  assert.ok((await prepare(c, r)).ok);
+  const progressFile = join(c.work, "progress.json");
+  const home = { id: "home", expect: "Open home", result: "pass", observed: "Home opened" };
+  const save = { id: "save", expect: "Save invoice" };
+  writeFileSync(join(c.work, "progress-observed.json"), JSON.stringify([
+    { checks: [home, { ...save, result: null }] },
+    { checks: [home, { ...save, result: "fail" }] },
+  ]));
+  writeFileSync(join(c.out, "home.png"), PNG);
+  const verdictFile = join(c.out, "verdict.json");
+  const pass = { verdict: "PASS", summary: "Home opened", checks: [home], proof: ["home.png"] };
+  writeFileSync(verdictFile, JSON.stringify(pass));
+  writeFileSync(progressFile, JSON.stringify({ checks: [home] }));
+  for (const deleted of [false, true]) {
+    if (deleted) unlinkSync(progressFile);
+    const f = await finish(c, r, 0);
+    assert.equal(f.outcome, "FAIL");
+    assert.match(f.judged.problems.join("\n"), /planned check save .* has no final result/);
+  }
+  writeFileSync(progressFile, JSON.stringify({ checks: [home, { ...save, result: "running" }] }));
+  writeFileSync(verdictFile, JSON.stringify({ ...pass, checks: [home, { ...save, observed: "Saved", result: "pass" }] }));
+  assert.match((await finish(c, r, 0)).judged.problems.join("\n"), /planned check save .*fail/);
+  writeFileSync(verdictFile, JSON.stringify({ ...pass, verdict: "FAIL", checks: [home, { ...save, observed: "Error 500", result: "fail" }] }));
+  const reproduced = await finish(c, r, 0);
+  assert.equal(reproduced.outcome, "FAIL");
+  assert.deepEqual(reproduced.judged.problems, []);
+});
+
+test("finish accepts legacy demo verdict files with omitted or null unflagged state", async (t) => {
+  const c = ctx();
+  t.after(() => rmSync(c.root, { recursive: true, force: true }));
+  const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv: { up: "true", down: "true", url: "http://localhost:3000" }');
+  assert.ok((await prepare(c, r)).ok);
+  const expect = "The demo home page displays a Release notes link.";
+  const check = { expect, observed: "The demo page links to /release-notes.", result: "pass", proof: ["home.png"] };
+  writeFileSync(join(c.out, "home.png"), PNG);
+  for (const [planState, finalState] of [[null, undefined], [undefined, null]]) {
+    writeFileSync(join(c.work, "progress.json"), JSON.stringify({ checks: [{ expect, result: "pass", state: planState }] }));
+    writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "Release notes are linked", checks: [{ ...check, flag: finalState, state: finalState }], proof: ["home.png"] }));
+    const f = await finish(c, r, 0);
+    assert.deepEqual(f.judged.problems, []);
+    assert.equal(f.outcome, "PASS");
+  }
 });
 
 test("expand reads $VAR and ${VAR}", () => {
