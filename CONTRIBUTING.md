@@ -52,4 +52,6 @@ When the checks are green, a maintainer reads the change and merges it or asks f
 
 Issues, PRs, commits, logs and screenshots in this repository are public. Do not put API keys, tokens, passwords, customer names, customer data or anything from a private repository in them. Replace such values with placeholders before you paste a log. If you posted a secret by mistake, revoke it first, then tell us.
 
+For synthetic values in test code, use an unmistakable placeholder. If a test needs a key-like value, prefix it with `GESPANN_FIXTURE_` and use only letters, digits, underscores or hyphens after the prefix. The scan allows this marker for generic API-key findings under `test/`, `tests/`, `orchestrator/tests/`, `.gespann/fakes/` and `.gespann/fixtures/`. Provider-specific secret formats are still scanned there. If a fixture must match a provider's exact format, generate it at test runtime.
+
 Found a security problem? Do not open an issue: see [SECURITY.md](SECURITY.md).
