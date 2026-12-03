@@ -156,7 +156,7 @@ jobs:
             Thank you for your contribution. Before we can merge it, please read our
             [Contributor License Agreement](https://github.com/tobiasosDev/gespann-core/blob/main/CLA.md)
             and sign it: post exactly the sentence below as a comment of its own. You sign once, for all your PRs.
-          custom-allsigned-prcomment: All contributors have signed the CLA.
+          custom-allsigned-prcomment: The CLA Assistant found signatures for every contributor it checked.
 
       - name: Publish CLA success on the PR
         env:
@@ -166,8 +166,11 @@ jobs:
           HEAD_SHA: ${{ steps.prompt.outputs.head }}
         run: |
           set -euo pipefail
-          current_head=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
-          if [[ -z "$HEAD_SHA" || "$current_head" != "$HEAD_SHA" ]]; then exit 0; fi
+          # Only publish success when the signer could inspect every commit.
+          pull=$(gh api "repos/$REPO/pulls/$PR")
+          if [[ -z "$HEAD_SHA" ]] || ! jq -e --arg head "$HEAD_SHA" '
+            .head.sha == $head and (.commits | type == "number" and . <= 100)
+          ' <<< "$pull" >/dev/null; then exit 0; fi
           gh api "repos/$REPO/statuses/$HEAD_SHA" -f state=success -f context=cla \
             -f description="All contributors have signed the CLA" \
             -f target_url="$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID" --silent

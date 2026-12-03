@@ -16,6 +16,14 @@ cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets -- -D warning
 
 CI runs exactly these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/check.sh) and [.buildkite/jobs/orchestrator.sh](.buildkite/jobs/orchestrator.sh), plus `npm audit` for runtime dependencies. Run them before you push. [README.md](README.md#develop) shows how to start the UI and the orchestrator locally.
 
+To replay CLA signing locally, download `dist/index.js` from the commit pinned in [.github/workflows/cla.yml](.github/workflows/cla.yml), then run:
+
+```bash
+CLA_SIGNER_BUNDLE=/path/to/index.js node --test test/cla-workflow.test.ts
+```
+
+The test verifies the bundle checksum and uses a local mock GitHub API. You need Bash and jq.
+
 ## Commits and pull requests
 
 - One topic per PR. Add or change tests with the code.
@@ -44,7 +52,7 @@ You do not need write access. Fork the repository, push a branch to your fork an
    I have read the gespann CLA and I hereby sign it.
    ```
 
-   You can sign as soon as you open the PR, even before the bot asks. Once all contributors have signed, the bot posts a green `cla` status on the PR. If the bot does not record your signature, ask a maintainer on the PR to comment `recheck`.
+   You can sign as soon as you open the PR, even before the bot asks. For PRs with up to 100 commits, the bot posts a green `cla` status once all contributors have signed. If the bot does not record your signature, ask a maintainer on the PR to comment `recheck`.
 
    The CLA lets TecMinds GmbH distribute your contribution under the project's licenses and in the hosted service at gespann.app. You keep the copyright to your work.
 
