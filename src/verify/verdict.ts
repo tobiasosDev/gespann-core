@@ -45,7 +45,9 @@ export interface FlagVerdict {
   tested: boolean;
   /** How the tester switched it (admin page, recipe command). */
   how?: string;
-  /** Why it was not tested: not a feature flag, removed by the PR, never reaches a user. */
+  /** Applicable reason a candidate does not require an off/on comparison. */
+  exception?: "operator_setting" | "removed" | "no_user_impact";
+  /** What in the change makes the exception applicable. */
   why?: string;
 }
 
@@ -367,7 +369,8 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   for (const f of entriesOf(entries, "flags")) {
     const how = typeof f.how === "string" && f.how.trim() ? f.how.trim() : undefined;
     const why = typeof f.why === "string" && f.why.trim() ? f.why.trim() : undefined;
-    flagged.push({ flag: string(f.flag).trim(), tested: f.tested === true, ...(how ? { how } : {}), ...(why ? { why } : {}) });
+    const exception = f.tested === false && (f.exception === "operator_setting" || f.exception === "removed" || f.exception === "no_user_impact") ? f.exception : undefined;
+    flagged.push({ flag: string(f.flag).trim(), tested: f.tested === true, ...(how ? { how } : {}), ...(why ? { why } : {}), ...(exception ? { exception } : {}) });
   }
   for (const key of flags) {
     const n = flagged.filter((f) => f.flag === key).length;

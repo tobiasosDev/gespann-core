@@ -240,7 +240,7 @@ function flagLines(base: string, v: Verdict): string[] {
   return (v.flags ?? []).map((f) =>
     f.tested
       ? `- Feature flag \`${cell(f.flag, 60)}\`: off ${icon(base, stateMark(v.checks, f.flag, "off"))} behaves as before the PR · on ${icon(base, stateMark(v.checks, f.flag, "on"))} the change works`
-      : `- Feature flag \`${cell(f.flag, 60)}\`: not tested, ${cell(f.why ?? "", 160)}`,
+      : `- Feature flag \`${cell(f.flag, 60)}\`: ${f.exception ? "not tested" : "coverage unverified"}, ${cell(f.why ?? "", 160)}`,
   );
 }
 

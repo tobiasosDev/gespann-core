@@ -1112,10 +1112,12 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   // The copy came up real; the result says once that what follows a switch may not have been.
   const NOTE = "; a feature-flag switch ran without the key, so checks after it may have used the fake";
   // A proxied service keeps its key in the proxy, which a restart of the app does not touch.
-  const lost = (u: AccessUse) => u.real && !keyEnv[u.name] && !u.why.endsWith(NOTE) && !r.access.some((a) => a.name === u.name && a.proxy);
+  const lost = (u: AccessUse) => u.real && !keyEnv[u.name] && !r.access.some((a) => a.name === u.name && a.proxy);
   const uses = readAccess(ctx.work);
-  if (uses.some(lost)) {
-    const noted = uses.map((u) => (lost(u) ? { ...u, why: `${u.why}${NOTE}` } : u));
+  const missing = uses.filter(lost);
+  const note = (u: AccessUse) => lost(u) && !u.why.endsWith(NOTE);
+  if (uses.some(note)) {
+    const noted = uses.map((u) => (note(u) ? { ...u, why: `${u.why}${NOTE}` } : u));
     writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(noted, null, 2)}\n`);
   }
   log(ctx, `▶ flag ${key} ${state}`);
@@ -1125,7 +1127,10 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   if (output) appendFileSync(logFile(ctx), output);
   const ok = !res.error && res.status === 0;
   log(ctx, `${ok ? "✓" : "✗"} flag ${key} ${state}${ok ? "" : ` (exit ${res.status ?? res.signal ?? res.error?.message})`}`);
-  return { ok, output };
+  const warning = missing.length
+    ? `Dependency comparison unverified for ${key} ${state}: the flag command had no key for ${missing.map((u) => u.name).join(", ")}. If it restarted a service, that service may be using a fake. Confirm the mode before comparing affected checks.\n`
+    : "";
+  return { ok, output: warning ? `${output.trimEnd()}\n${warning}` : output };
 }
 
 /** The feature flags found in the PR's diff (`flag-changes.json` in the work dir, written with the tester's prompt). */

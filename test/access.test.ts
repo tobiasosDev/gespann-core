@@ -100,7 +100,10 @@ test("a PR that changes the service's code runs against the real service; the ke
   assert.equal(readFileSync(join(c.work, "flags.md"), "utf8"), "flags with [key]\n", "the flag sheet the tester reads has no key");
   // A later process (a flag switch, finish) has no key file: there the key is gone, and the result says
   // that checks after the switch may have used the fake.
-  assert.match((await switchFlag(c, r, "x", "on")).output, /switch saw nothing/);
+  const switched = await switchFlag(c, r, "x", "on");
+  assert.ok(switched.ok);
+  assert.match(switched.output, /switch saw nothing/);
+  assert.match(switched.output, /comparison.*unverified.*MAC_PROVIDER_TOKEN/i);
   await switchFlag(c, r, "x", "off");
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
   const f = await finish(c, r, 1000);

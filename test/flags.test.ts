@@ -183,6 +183,9 @@ test("the prompt tool reads the flags from the merged checkout and leaves them f
   const p = promptFor("tester", { ...input, recipe: undefined, recipeFile, repoDir: repo, base, head, work });
   assert.match(p, /- new-cart: on new lines, in app\.ts/);
   assert.deepEqual(JSON.parse(readFileSync(join(work, "flag-changes.json"), "utf8")), [{ key: "new-cart", kind: "added", files: ["app.ts"] }]);
+  const unavailable = promptFor("tester", { ...input, recipeFile, repoDir: repo, base: "missing-base", head, work });
+  assert.match(unavailable, /could not scan the PR diff for feature flags/i);
+  assert.doesNotMatch(unavailable, /found none in the diff/);
 });
 
 const offCheck = { expect: "[new-cart off] the cart looks as on main", observed: "same cart", result: "pass", proof: ["off.png"], flag: "new-cart", state: "off" };
@@ -201,7 +204,7 @@ test("a found flag passes only when it was tested off and on, or the tester says
   assert.match(judged("PASS", [offCheck, onCheck]).problems.join(), /no entry for the feature flag new-cart found in the diff/);
   assert.match(judged("PASS", [onCheck], tested).problems.join(), /flag new-cart tested without a check with it off/);
   assert.match(judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false }]).problems.join(), /not tested without saying why/);
-  assert.equal(judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false, why: "the PR removes it" }]).outcome, "PASS");
+  assert.equal(judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false, exception: "removed", why: "the PR removes it" }]).outcome, "PASS");
   assert.match(judged("PASS", [offCheck, { ...onCheck, state: "half" }], tested).problems.join(), /check state "half" is not off or on/);
   assert.match(judged("PASS", [offCheck, onCheck], [], []).problems.join(), /checks for the flag new-cart, which the verdict does not list as tested/);
   // A flag the tester found on its own is judged the same way.
@@ -215,7 +218,9 @@ test("a difference with the flag off fails the PR, and the comment shows both st
   assert.equal(j.outcome, "FAIL");
   const body = renderComment({ outcome: j.outcome, judged: j, files: ["off.png", "on.png"], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
   assert.match(body, /- Feature flag `new-cart`: off <img [^>]*alt="Failed"> behaves as before the PR · on <img [^>]*alt="Passed"> the change works/);
-  const skipped = judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false, why: "the PR removes it" }]);
+  const unverified = judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false, why: "no time" }]);
+  assert.match(renderComment({ outcome: unverified.outcome, judged: unverified, files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" }), /Feature flag `new-cart`: coverage unverified, no time/);
+  const skipped = judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false, exception: "removed", why: "the PR removes it" }]);
   assert.match(renderComment({ outcome: skipped.outcome, judged: skipped, files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" }), /Feature flag `new-cart`: not tested, the PR removes it/);
 });
 
@@ -284,4 +289,21 @@ test("a PR with an operator setting passes when its default works as intended, w
   const listed = judged("PASS", [changed], [{ flag: "new-cart", tested: false, why: "an operator setting, not a feature flag" }]);
   assert.deepEqual(listed.problems, []);
   assert.equal(listed.outcome, "PASS");
+});
+
+test("a change to the literal inside a multiline SDK call is detected without taking unrelated context", () => {
+  const diff = `diff --git a/app.ts b/app.ts
+--- a/app.ts
++++ b/app.ts
+@@ -1,5 +1,5 @@
+ const unrelated = useFlag("other-feature");
+ const checkout = posthog.isFeatureEnabled(
+-  "old-checkout"
++  "new-checkout"
+ );
+ init();
+`;
+  assert.deepEqual(flagChanges(diff).map(({ key, kind }) => [key, kind]), [
+    ["old-checkout", "removed"], ["new-checkout", "added"],
+  ]);
 });

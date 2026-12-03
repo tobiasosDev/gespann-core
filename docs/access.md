@@ -28,6 +28,8 @@ The scripts use the real service when `$MAC_PROVIDER_TOKEN` is set and the fake 
 
 Otherwise the variable is unset for every recipe command, even when the sandbox's own environment has it, so the fake runs.
 
+A recipe's flag command runs after prepare, so it may no longer have a directly injected key. The command identifies affected services and reports that the dependency comparison needs verification. If a flag switch restarts the app and an affected check depends on that service, confirm that both flag states use the same service mode before comparing them. A running recording proxy keeps its connection across an app restart.
+
 ## Recorded answers: gespann's proxy for HTTP APIs
 
 A fake is easy for a payment or mail provider: the app needs an answer of the right shape. It is not for an API whose answer the app's behaviour depends on, such as an LLM, OCR or a search API. For those, give the `access` entry a `proxy`. gespann then starts a recording proxy for the service, and the app sends its calls there instead of to the provider:
