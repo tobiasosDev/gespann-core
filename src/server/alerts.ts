@@ -81,11 +81,12 @@ export async function alertJobEnded(d: AlertDeps, jobId: number): Promise<void> 
   const owner = d.db.user(p.owner_id);
   const rule = alertRules(d.db, p.owner_id).find((r) => r.id === c.hit);
   if (!owner?.email || !rule?.on || streak.mailed || streak.count < rule.after) return;
-  if (!d.db.markStreakMailed(p.id, c.hit)) return;
+  if (!d.db.claimStreakMail(p.id, c.hit, job.id, rule.after)) return;
   const mail = alertMail(d.config.baseUrl, c.hit, streak.count, p, job, run, owner);
   try {
     await d.mailer.send(mail);
   } catch (err) {
+    d.db.releaseStreakMail(p.id, c.hit, job.id);
     console.error(JSON.stringify({ level: "error", at: "alert mail", job: job.id, category: c.hit, message: err instanceof Error ? err.message : String(err) }));
   }
 }
