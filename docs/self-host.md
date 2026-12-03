@@ -254,7 +254,7 @@ The relay is off until you turn it on, and then only your configuration decides 
 - **Lite:** on. Sandboxes reach Lite's container on Docker's default bridge. Lite's container calls a custom `CODEX_BASE_URL`, so that endpoint must be reachable from Lite's container (the orchestrator says at start when it is not). Start Lite with `MODEL_RELAY_PORT=0` to turn the relay off.
 - **SSH, remote sandbox services, Docker on another host, or an orchestrator in a container:** set `MODEL_RELAY_URL` to an HTTPS address that every sandbox reaches, and forward `/model/` with its path and headers to the orchestrator's `MODEL_RELAY_PORT`. The orchestrator listens on loopback, or inside its container on the container's own network; `MODEL_RELAY_BIND` picks another address. Turn off response buffering, caching and short request deadlines; allow a stream to stay open as long as an agent step runs. Several orchestrators behind one address must share the database and `SESSION_SECRET`.
 
-On a Linux host with a firewall (ufw, nftables), allow the sandboxes' networks to reach the relay's port on the gateway address, and nothing else, for example `sudo ufw allow from 172.16.0.0/12 to 172.17.0.1 port 3741 proto tcp`.
+On a Linux host with a firewall (ufw, nftables), allow exactly the sandboxes' bridge to reach the relay's port on its gateway address, and nothing else: the bridge interface, the bridge's subnet, the gateway, TCP 3741. For Docker's default bridge (`docker network inspect bridge` shows its subnet and gateway), for example `sudo iptables -I INPUT -i docker0 -s 172.17.0.0/16 -d 172.17.0.1 -p tcp --dport 3741 -j ACCEPT`, or with ufw `sudo ufw allow in on docker0 from 172.17.0.0/16 to 172.17.0.1 port 3741 proto tcp`. Do not open the port to every private range or to other bridges; a timeout alone does not prove a firewall is the cause.
 
 #### When it fails
 
@@ -262,10 +262,12 @@ Once the relay is on, an API key never goes into a sandbox instead:
 
 - A relay that cannot run (its port taken, no route from the sandboxes, a remote engine) stops the orchestrator at start with the reason.
 - A sandbox that cannot reach the relay when a step starts: the run could not test, with the address it tried and the connection error.
-- A relay that fails during a step (the provider unreachable, a stream that breaks off, a redirect, a listener that stopped, a sandbox that lost it): the run could not test, and it gives no verdict. If the relay's listener itself stops, the orchestrator stops, and a restarted one takes its jobs over.
+- A relay that fails during a step (the provider unreachable, a stream that breaks off, a redirect, a listener that stopped, a sandbox that lost it): the run could not test, and it gives no verdict. That holds however the tester ended, also when it then ran out of time; a tester that failed while one of its model answers broke off on the way could not test either. If the relay's listener itself stops, the orchestrator stops, and a restarted one takes its jobs over.
 - Errors from the provider itself (a refused key, a quota) reach the tester as before.
 
-The only way back to keys in sandboxes is your configuration: unset `MODEL_RELAY_URL` and `MODEL_RELAY_PORT`, or set `MODEL_RELAY_PORT=0`.
+The only way back to keys in sandboxes is your configuration: unset `MODEL_RELAY_URL` and `MODEL_RELAY_PORT`, or set `MODEL_RELAY_PORT=0`. The orchestrator reads the key once when a step starts and decides on that key: a key replaced in Settings meanwhile counts from the next step. A step whose key went in before the relay was turned on (a run taken over from an older orchestrator) keeps only that earlier write; nothing more goes in.
+
+A sandbox that loses the relay for a while and reaches it again by the end, without any of the tester's calls reaching the relay in between, cannot be told apart from a tester that failed on its own: that step keeps the tester's own failed result.
 
 #### Limits
 
