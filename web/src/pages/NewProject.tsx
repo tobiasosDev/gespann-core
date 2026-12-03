@@ -1,12 +1,14 @@
 import { ExternalLink, Lock } from "lucide-react";
 import { useState } from "react";
-import { api, type RepoGroup } from "../api.ts";
+import { api, type RepoGroup, type Settings } from "../api.ts";
 import { PageState } from "../components/states.tsx";
-import { Button, Card, CardHeader, Empty, Input, LinkButton, Log } from "../components/ui.tsx";
+import { Button, Card, CardHeader, Input, LinkButton, Log } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
+import { agentReady } from "./Settings.tsx";
 
 export function NewProject({ installUrl }: { installUrl: string | null }) {
   const { data } = useResource<{ groups: RepoGroup[] }>("/repos");
+  const settings = useResource<Settings>("/settings").data;
   const [filter, setFilter] = useState("");
   const [busy, setBusy] = useState<number | null>(null);
   const add = async (installation: number, repo: number) => {
@@ -21,20 +23,45 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
   return (
     <>
       <h1 className="mb-1 text-title font-semibold">Add project</h1>
-      <p className="mb-4 text-body text-muted-foreground">Repositories where the gespann GitHub App is installed.</p>
-      <div className="mb-3 flex gap-2">
-        <Input placeholder="Filter repositories" value={filter} onChange={(e) => setFilter(e.target.value)} className="max-w-xs" />
-        {installUrl && (
-          <LinkButton href={installUrl} variant="outline">
-            Install on more repos <ExternalLink className="size-3.5" />
-          </LinkButton>
-        )}
-      </div>
-      {!data && <PageState path="/repos" what="your repositories" inline />}
-      {data?.groups.length === 0 && (
-        <Card>
-          <Empty>The app is not installed on any account you can access.</Empty>
+      <p className="mb-4 text-body text-muted-foreground">Repositories where the gespann GitHub App is installed. Adding one starts its setup.</p>
+      {settings && !agentReady(settings) && (
+        // Adding works without a tester, but its setup waits for one: say so before the click, not after.
+        <Card className="mb-4 border-info/40">
+          <div className="flex flex-wrap items-center gap-3 px-4 py-3">
+            <span className="min-w-0 grow basis-64 text-body">Connect a tester first. A repository you add now waits for it before its setup starts.</span>
+            <Button size="sm" variant="outline" onClick={() => navigate("/settings")}>
+              Connect in Settings
+            </Button>
+          </div>
         </Card>
+      )}
+      {!data && <PageState path="/repos" what="your repositories" inline />}
+      {data?.groups.length === 0 ? (
+        // Nothing to pick from yet: the one thing to do is install the app, so it is the only button.
+        <Card className="px-4 py-8 text-center sm:px-8">
+          <h2 className="text-body font-semibold">Install the GitHub App first</h2>
+          <p className="mx-auto mt-1 max-w-prose text-body text-muted-foreground">
+            gespann sees only the repositories you install its GitHub App on. It reads the code and pull requests there and posts each verdict as a check and a comment. Pick one repository or more on GitHub; you come back here after.
+          </p>
+          {installUrl ? (
+            <LinkButton href={installUrl} className="mt-4">
+              Install the GitHub App <ExternalLink className="size-3.5" />
+            </LinkButton>
+          ) : (
+            <p className="mt-3 text-body">This gespann has no GitHub App yet. Ask its owner to set one up.</p>
+          )}
+        </Card>
+      ) : (
+        data && (
+          <div className="mb-3 flex flex-wrap gap-2">
+            <Input placeholder="Filter repositories" aria-label="Filter repositories" value={filter} onChange={(e) => setFilter(e.target.value)} className="grow basis-48 sm:max-w-xs" />
+            {installUrl && (
+              <LinkButton href={installUrl} variant="outline">
+                Install on more repos <ExternalLink className="size-3.5" />
+              </LinkButton>
+            )}
+          </div>
+        )
       )}
       <div className="space-y-4">
         {data?.groups.map((g) => (

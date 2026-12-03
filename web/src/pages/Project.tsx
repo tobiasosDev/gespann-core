@@ -8,7 +8,7 @@ import { ScreenSizes } from "../components/ScreenSizes.tsx";
 import { ShotList } from "../components/Shots.tsx";
 import { branchesSummary, TargetBranches } from "../components/TargetBranches.tsx";
 import { PageState } from "../components/states.tsx";
-import { Button, Card, CardHeader, Checkbox, Input, Log, Mono, Textarea } from "../components/ui.tsx";
+import { Button, Card, CardHeader, Checkbox, Input, LinkButton, Log, Mono, Textarea } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { JobStatus, ProjectStatus } from "../nav.tsx";
 
@@ -21,9 +21,9 @@ function StepIcon({ state }: { state: StepState }) {
   return <Circle className="size-4 text-muted-foreground" />;
 }
 
-function Step({ n, title, state, summary, action, children }: { n: number; title: string; state: StepState; summary: ReactNode; action?: ReactNode; children?: ReactNode }) {
+function Step({ n, title, state, summary, action, children, id }: { n: number; title: string; state: StepState; summary: ReactNode; action?: ReactNode; children?: ReactNode; id?: string }) {
   return (
-    <div className="border-b border-border last:border-0">
+    <div id={id} className="scroll-mt-4 border-b border-border last:border-0">
       <div className="flex flex-wrap items-center gap-3 px-4 py-3">
         <StepIcon state={state} />
         <span className="w-4 font-mono text-small text-muted-foreground">{n}</span>
@@ -36,6 +36,73 @@ function Step({ n, title, state, summary, action, children }: { n: number; title
     </div>
   );
 }
+
+/**
+ * The setup page is long: this says at the top where the project stands and what comes next, from "connect a
+ * tester" to the first pull request. It reads `active` as it is, so it fits whether testing starts on its own
+ * after the setup or waits for Start.
+ */
+function NextStep({ setup, agent, own, active, tested, busy, onStart, onRuns }: { setup: StepState; agent: boolean; own: boolean; active: boolean; tested: boolean; busy: boolean; onStart: () => void; onRuns: () => void }) {
+  let tone = "border-info/40";
+  let text: string;
+  let action: ReactNode = null;
+  if (!agent) {
+    text = own ? "Next: connect a tester in Settings. The environment is set up as soon as one is connected." : "Waiting for the project owner to connect a tester.";
+    if (own)
+      action = (
+        <Button size="sm" onClick={() => navigate("/settings")}>
+          Connect in Settings
+        </Button>
+      );
+  } else if (setup === "running") {
+    text = "The tester is building a copy of your app. This can take up to an hour; you can leave this page.";
+    action = (
+      <LinkButton size="sm" variant="outline" href="#environment">
+        Show the setup log
+      </LinkButton>
+    );
+  } else if (setup === "failed") {
+    tone = "border-bad/40";
+    text = "The setup failed: the copy of your app did not come up. Environment shows what broke and what to change.";
+    action = (
+      <LinkButton size="sm" href="#environment">
+        See what broke
+      </LinkButton>
+    );
+  } else if (setup === "todo") {
+    text = "Next: Prepare the environment below.";
+  } else if (!active) {
+    tone = "border-ok/40";
+    text = "The environment is ready. Start testing, and every new pull request gets a verdict.";
+    action = (
+      <Button size="sm" disabled={busy} onClick={onStart}>
+        Start testing pull requests
+      </Button>
+    );
+  } else if (!tested) {
+    tone = "border-ok/40";
+    text = "Ready. Open or update a pull request; its verdict lands on the pull request and under Runs, usually within a few minutes.";
+    action = (
+      <Button size="sm" variant="outline" onClick={onRuns}>
+        Test an open pull request
+      </Button>
+    );
+  } else return null;
+  return (
+    <Card className={`mb-4 ${tone}`} role="status">
+      <div className="flex flex-wrap items-center gap-3 px-4 py-3">
+        {setup === "running" && agent ? <Loader2 className="size-4 shrink-0 animate-spin text-info motion-reduce:animate-none" /> : null}
+        <span className="min-w-0 grow basis-64 text-body">{text}</span>
+        {action}
+      </div>
+    </Card>
+  );
+}
+
+const checkCount = (criteria: string) => {
+  const n = criteria.trim().split("\n").length;
+  return n === 1 ? "1 check" : `${n} checks`;
+};
 
 const jobsBusy = (d: ProjectDetail) => d.jobs.some((j) => j.status === "queued" || j.status === "running");
 
@@ -112,8 +179,9 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
 
       {tab === "setup" ? (
         <>
+      {!local && <NextStep setup={setup} agent={codex === "done"} own={p.own} active={!!p.active} tested={p.runs.length > 0} busy={busy} onStart={() => post("/active", { active: true })} onRuns={() => navigate(`/projects/${p.id}/runs`)} />}
       <Card className="mb-6">
-        <CardHeader title="Setup" description={local ? "Once per repository. The first verify call of your coding agent prepares it if you have not." : "Once per repository. After that every pull request is tested automatically."} />
+        <CardHeader title="Setup" description={local ? "Once per repository. The first verify call of your coding agent prepares it if you have not." : "Once per repository. When the environment is ready and testing is on, every pull request is tested."} />
 
         <Step
           n={1}
@@ -153,7 +221,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                 ? "Suggestion queued: Codex starts when the sandbox is free."
                 : "Codex reads the repository and proposes checks…"
               : p.criteria.trim()
-                ? `${p.criteria.trim().split("\n").length} check(s)${p.model ? ` · model ${p.model}` : ""}`
+                ? `${checkCount(p.criteria)}${p.model ? ` · model ${p.model}` : ""}`
                 : "Default checks. Let Codex suggest concrete ones for this repo, or write your own."
           }
           action={
@@ -292,6 +360,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
 
         <Step
           n={local ? step + 1 : step + 2}
+          id="environment"
           title="Environment"
           state={setup}
           summary={
@@ -314,6 +383,11 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           {(setup !== "todo" || setupJob) && (
             <div className="space-y-2">
               {p.setup_error && <Log text={p.setup_error} className="border-bad/40 text-bad" />}
+              {setup === "failed" && (
+                <p className="text-body">
+                  What to do: the error above is the step that broke in the copy. If your repository's own install or build fails there, fix it in the repository. If the copy needs something it cannot guess, such as a service, a seed command or an environment variable, write it under What to check. Then Prepare again.
+                </p>
+              )}
               {setupJob?.log && (
                 <details open={setup === "running"}>
                   <summary className="cursor-pointer text-body text-muted-foreground">Setup log</summary>
@@ -348,7 +422,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               n={step + 3}
               title="Test pull requests"
               state={start}
-              summary={p.active ? "On: every matching PR gets the check gespann/verify and a comment." : "Off."}
+              summary={p.active ? "On: every matching PR gets the check gespann/verify and a comment." : setup === "done" ? "Off: new pull requests are not tested. Start to test them." : "Off. You can start once the environment is ready."}
               action={
                 <Button size="sm" variant={p.active ? "outline" : "default"} disabled={busy || setup !== "done"} onClick={() => void post("/active", { active: !p.active }).catch(reportError)}>
                   {p.active ? "Pause" : "Start"}
@@ -451,12 +525,18 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
       ) : (
         <>
           {local ? null : setup !== "done" ? (
-            <Card className="mb-6 border-info/40">
+            <Card className={setup === "failed" ? "mb-6 border-bad/40" : "mb-6 border-info/40"}>
               <div className="flex flex-wrap items-center gap-3 px-4 py-3">
                 <Wrench className="size-4 text-info" />
-                <span className="min-w-0 flex-1 text-body">Pull requests can be tested once the setup is done. It runs once per repository.</span>
+                <span className="min-w-0 flex-1 text-body">
+                  {setup === "failed"
+                    ? "The setup failed, so pull requests cannot be tested yet. The Setup page shows what broke and what to change."
+                    : setup === "running"
+                      ? "The setup is building a copy of your app; this can take up to an hour. Pull requests are tested once it is done."
+                      : "Pull requests can be tested once the setup is done. It runs once per repository."}
+                </span>
                 <Button size="sm" onClick={() => navigate(`/projects/${p.id}/setup`)}>
-                  Go to setup
+                  {setup === "failed" ? "See why" : "Go to setup"}
                 </Button>
               </div>
             </Card>
