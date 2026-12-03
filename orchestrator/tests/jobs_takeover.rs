@@ -294,6 +294,19 @@ impl Sandboxes for FakeSandboxes {
         }
         Ok(b"tgz".to_vec())
     }
+    async fn download_to(&self, id: &str, path: &str, dest: &mut tokio::fs::File, limit: u64) -> Result<u64> {
+        let bytes = match self.download(id, path).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                dest.write_all(b"t").await?;
+                dest.flush().await?;
+                return Err(e);
+            }
+        };
+        anyhow::ensure!(bytes.len() as u64 <= limit, "the fake proof exceeds its limit");
+        dest.write_all(&bytes).await?;
+        Ok(bytes.len() as u64)
+    }
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
         Ok(None)
     }
@@ -1124,6 +1137,9 @@ async fn a_passing_verdict_requires_its_proof_even_when_many_videos_are_listed()
         let dir = w._data.path().join("runs/1");
         assert_eq!(outcome.as_deref(), Some(if fail { "BLOCKED" } else { "PASS" }));
         assert_eq!(dir.join("a.png").is_file(), !fail);
+        assert!(std::fs::read_dir(&dir).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().starts_with(".collect-")
+        }), "partial transfers leave no temporary proof");
         assert_eq!(w.sb.state(|s| s.screenshot_downloads), if fail { 3 } else { 1 });
         let published: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("verdict.json")).unwrap()).unwrap();
         assert_eq!(published, judged["verdict"], "downloadable and reported verdicts agree");

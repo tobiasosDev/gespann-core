@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use gespann_orchestrator::sandbox::scripts::prelude;
-use gespann_orchestrator::sandbox::shell::{spawn_collect, Ran, ShellSandboxes};
+use gespann_orchestrator::sandbox::shell::{spawn_collect, spawn_download, Ran, ShellSandboxes};
 use gespann_orchestrator::sandbox::ProcState;
 
 struct Local {
@@ -56,4 +56,14 @@ async fn a_background_command_runs_reports_and_is_killed_with_everything_it_star
     assert!(!alive(&format!("sleep {marker}.2")), "the child is gone");
     let s = ShellSandboxes::status(&sb, &home, pid, 1000).await.unwrap();
     assert_ne!(s.state, ProcState::Running);
+}
+
+#[tokio::test]
+async fn a_shell_proof_download_stops_before_writing_past_its_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("proof");
+    let mut dest = tokio::fs::File::create(&file).await.unwrap();
+    let result = spawn_download("head", &["-c".into(), "2097152".into(), "/dev/zero".into()], &mut dest, 65_536).await;
+    assert!(result.unwrap_err().to_string().contains("exceeds the listed size"));
+    assert!(tokio::fs::metadata(file).await.unwrap().len() <= 65_536);
 }

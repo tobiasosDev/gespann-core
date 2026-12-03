@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::future::Future;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -14,6 +15,8 @@ use rusqlite::types::Value as Sql;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
 
 use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::repair::{keep_fixed, repair};
@@ -23,7 +26,7 @@ use crate::codex::with_agent_for;
 use crate::db::{now, opt_text, text, Db, Project, Run};
 use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
-use crate::sandbox::LongResult;
+use crate::sandbox::{LongResult, Sandboxes};
 use crate::ui::Context;
 use crate::verify::{base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, video_crops, MIRROR_CROPS, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
@@ -1456,6 +1459,35 @@ async fn store_proof(dir: &str, name: &str, data: &[u8]) -> Result<()> {
     Ok(result?)
 }
 
+// Bound disk usage per run and open files / HTTP bodies across the whole orchestrator.
+const MAX_RUN_PROOF_BYTES: u64 = 1024 * 1024 * 1024;
+const PROOF_CONCURRENCY: usize = 8;
+static PROOF_TRANSFERS: Semaphore = Semaphore::const_new(PROOF_CONCURRENCY);
+const PROOF_TIMEOUT: Duration = Duration::from_secs(120);
+
+async fn bounded_proof_transfer<T>(transfer: impl Future<Output = Result<T>>) -> Result<T> {
+    let _permit = PROOF_TRANSFERS.acquire().await?;
+    tokio::time::timeout(PROOF_TIMEOUT, transfer).await.context("proof download timed out")?
+}
+
+async fn transfer_proof(sb: &dyn Sandboxes, sandbox_id: &str, path: &str, dir: &str, name: &str, size: u64) -> Result<()> {
+    let tmp = format!("{dir}/.collect-{:016x}.tmp", rand::random::<u64>());
+    let result = bounded_proof_transfer(async {
+        let mut dest = tokio::fs::File::create(&tmp).await?;
+        if sb.download_to(sandbox_id, path, &mut dest, size).await? != size {
+            bail!("file size changed during transfer");
+        }
+        dest.flush().await?;
+        drop(dest);
+        tokio::fs::rename(&tmp, format!("{dir}/{name}")).await?;
+        Ok(())
+    }).await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
+}
+
 /// Copies required proof ahead of optional media and publishes the verdict with the files that arrived.
 #[allow(clippy::too_many_arguments)]
 async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, dedupe: bool, judged: Option<&Value>, outcome: Option<&str>, previous: Option<&Collected>) -> Result<Collected> {
@@ -1512,7 +1544,14 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     let dir = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
     tokio::fs::create_dir_all(&dir).await?;
     let dir = dir.as_str();
-    let selected: Vec<_> = names.iter().take(max).cloned().collect();
+    let mut remaining = MAX_RUN_PROOF_BYTES;
+    let selected: Vec<_> = names.iter().filter(|(_, size)| {
+        if *size > remaining {
+            return false;
+        }
+        remaining -= *size;
+        true
+    }).take(max).cloned().collect();
     let sandbox_id = b.id.as_str();
     let mut downloads = stream::iter(selected)
         .map(|(f, size)| {
@@ -1528,14 +1567,7 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
                 }
                 let mut attempt = 1;
                 loop {
-                    let result = async {
-                        let data = sb.download(sandbox_id, &path).await?;
-                        if data.len() as u64 != size {
-                            bail!("file size changed during transfer");
-                        }
-                        store_proof(dir, file, &data).await
-                    }
-                    .await;
+                    let result = transfer_proof(sb, sandbox_id, &path, dir, file, size).await;
                     if result.is_ok() || attempt == tries {
                         return (f, file.clone(), result);
                     }
@@ -1637,6 +1669,22 @@ mod listing_tests {
                 assert_eq!(proof_name(name), allowed, "{name:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_hundred_jobs_share_the_same_transfer_limit() {
+        use super::{bounded_proof_transfer, PROOF_CONCURRENCY};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let active = AtomicUsize::new(0);
+        let high_water = AtomicUsize::new(0);
+        futures::future::join_all((0..100).map(|_| bounded_proof_transfer(async {
+            let n = active.fetch_add(1, SeqCst) + 1;
+            high_water.fetch_max(n, SeqCst);
+            tokio::task::yield_now().await;
+            active.fetch_sub(1, SeqCst);
+            Ok(())
+        }))).await.into_iter().for_each(|r| r.unwrap());
+        assert_eq!(high_water.load(SeqCst), PROOF_CONCURRENCY);
     }
 
     #[test]

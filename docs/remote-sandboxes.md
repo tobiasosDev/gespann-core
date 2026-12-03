@@ -40,3 +40,6 @@ The same as any provider ([self-host.md](self-host.md#sandboxes)): `bash`, `git`
 ## Scale
 
 Each running job polls one process about every `pollSeconds` and makes a few other calls per minute. At 200 jobs and `pollSeconds: 5` that is about 40 status calls a second; answer them from your own state where you can instead of asking the vendor each time.
+
+Proof downloads stream to disk, with up to eight active transfers across the orchestrator, a two-minute limit per transfer attempt, 100 MiB per file, and 1 GiB of sandbox downloads per run. The streamed byte count must match the sandbox listing before a file is published.
+The streaming request retries transient failures before it accepts a response. If the body is interrupted, the collector discards the partial file and retries required proof into a fresh temporary file.

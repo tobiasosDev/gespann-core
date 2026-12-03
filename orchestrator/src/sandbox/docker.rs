@@ -8,7 +8,7 @@ use anyhow::{bail, Result};
 use async_trait::async_trait;
 
 use super::scripts::{prelude, q};
-use super::shell::{head, sandbox_name, spawn_collect, Ran, ShellSandboxes};
+use super::shell::{head, sandbox_name, spawn_collect, spawn_download, Ran, ShellSandboxes};
 use super::{CommandResult, CreateOpts, ProcessStatus, Sandboxes};
 use crate::config::DockerConfig;
 
@@ -88,6 +88,13 @@ impl Docker {
         }
     }
 
+    fn shell_args(&self, id: &str, script: &str) -> Vec<String> {
+        let mut a = args(&["exec", "-i"]);
+        a.extend(self.user());
+        a.extend(args(&["-w", &self.o.home, id, "bash", "-c", &format!("{}\n{script}", prelude(&self.o.home))]));
+        a
+    }
+
     async fn state(&self, id: &str) -> Result<Option<String>> {
         let r = self.docker(&args(&["inspect", "--type", "container", "-f", "{{.State.Status}}", id]), None, Duration::from_secs(120)).await?;
         if r.code == Some(0) {
@@ -126,10 +133,7 @@ impl ShellSandboxes for Docker {
         if !self.accepts(id) {
             bail!("this container predates the Docker isolation policy; create a new sandbox");
         }
-        let mut a = vec!["exec".to_string(), "-i".into()];
-        a.extend(self.user());
-        a.extend(args(&["-w", &self.o.home, id, "bash", "-c", &format!("{}\n{script}", prelude(&self.o.home))]));
-        let r = self.docker(&a, input, timeout).await?;
+        let r = self.docker(&self.shell_args(id, script), input, timeout).await?;
         // The engine's own failures (container gone or stopped, daemon unreachable) are errors, not exit codes.
         let err = r.err();
         let engine = err.lines().any(|l| ["Error response from daemon", "Cannot connect to the Docker daemon", "error during connect"].iter().any(|p| l.starts_with(p)));
@@ -277,6 +281,15 @@ impl Sandboxes for Docker {
 
     async fn download(&self, id: &str, path: &str) -> Result<Vec<u8>> {
         ShellSandboxes::download(self, id, path).await
+    }
+
+    async fn download_to(&self, id: &str, path: &str, dest: &mut tokio::fs::File, limit: u64) -> Result<u64> {
+        if !self.accepts(id) {
+            bail!("this container predates the Docker isolation policy; create a new sandbox");
+        }
+        let path = q(path);
+        let args = self.shell_args(id, &format!("[ -f {path} ] && [ ! -L {path} ] && exec cat {path}"));
+        spawn_download(&self.bin, &args, dest, limit).await
     }
 
     /// The engine's machine, which a remote `DOCKER_HOST` makes the CI server.

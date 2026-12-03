@@ -8,7 +8,7 @@ use anyhow::{bail, Result};
 use async_trait::async_trait;
 
 use super::scripts::{prelude, q, safe_path, screen_script, stop_screen_script};
-use super::shell::{head, sandbox_name, spawn_collect, Ran, ShellSandboxes};
+use super::shell::{head, sandbox_name, spawn_collect, spawn_download, Ran, ShellSandboxes};
 use super::{CommandResult, CreateOpts, ProcessStatus, Sandboxes};
 
 #[derive(Debug, Clone, Default)]
@@ -64,10 +64,14 @@ impl Ssh {
         a
     }
 
+    fn script_args(&self, script: &str) -> Vec<String> {
+        let mut args = self.args();
+        args.push(format!("bash -c {}", q(script)));
+        args
+    }
+
     async fn raw(&self, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
-        let mut a = self.args();
-        a.push(format!("bash -c {}", q(script)));
-        let r = spawn_collect("ssh", &a, input, timeout).await?;
+        let r = spawn_collect("ssh", &self.script_args(script), input, timeout).await?;
         // 255 is ssh's own failure (connection, key, host key); the command never ran.
         if r.code == Some(255) {
             bail!("ssh {}: {}", self.o.host, head(r.err().trim(), 300));
@@ -223,6 +227,12 @@ impl Sandboxes for Ssh {
 
     async fn download(&self, id: &str, path: &str) -> Result<Vec<u8>> {
         ShellSandboxes::download(self, id, path).await
+    }
+
+    async fn download_to(&self, id: &str, path: &str, dest: &mut tokio::fs::File, limit: u64) -> Result<u64> {
+        let path = q(path);
+        let args = self.script_args(&format!("{}\n[ -f {path} ] && [ ! -L {path} ] && exec cat {path}", prelude(id)));
+        spawn_download("ssh", &args, dest, limit).await
     }
 
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {

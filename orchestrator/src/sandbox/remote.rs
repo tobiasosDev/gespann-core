@@ -10,6 +10,7 @@ use base64::Engine;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt;
 
 use super::{CommandResult, CreateOpts, ProcState, ProcessStatus, Purpose, Sandboxes};
 
@@ -139,6 +140,32 @@ impl Remote {
         Ok(Some(serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
     }
 
+    /// Retry a streaming GET until the headers arrive. The caller owns the body and its deadline.
+    async fn open(&self, path: &str) -> Result<reqwest::Response> {
+        let started = Instant::now();
+        let mut wait = Duration::from_millis(500);
+        loop {
+            let req = self.http.get(self.url(path)).bearer_auth(&self.token);
+            let attempt = self.patience.saturating_sub(started.elapsed()).min(Duration::from_secs(90));
+            let retry_why = match tokio::time::timeout(attempt, req.send()).await {
+                Ok(Ok(res)) if matches!(
+                    res.status(),
+                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+                ) => res.status().to_string(),
+                Ok(Ok(res)) => return Ok(res),
+                Ok(Err(e)) if e.is_connect() || e.is_request() || e.is_timeout() => e.to_string(),
+                Ok(Err(e)) => return Err(anyhow!("sandbox service GET {path}: {e}")),
+                Err(_) => "timed out waiting for response headers".to_string(),
+            };
+            if started.elapsed() + wait > self.patience {
+                bail!("sandbox service GET {path}: no answer for {} s ({retry_why})", started.elapsed().as_secs());
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(Duration::from_secs(15));
+        }
+    }
+
     fn sandbox(id: &str) -> String {
         format!("/sandboxes/{}", enc(id))
     }
@@ -265,6 +292,33 @@ impl Sandboxes for Remote {
         let (status, bytes) = self.send(Method::GET, &p, None).await?;
         if !status.is_success() {
             bail!("sandbox service GET {p}: {status} {}", error_text(&String::from_utf8_lossy(&bytes)));
+        }
+        Ok(bytes)
+    }
+
+    async fn download_to(&self, id: &str, path: &str, dest: &mut tokio::fs::File, limit: u64) -> Result<u64> {
+        let p = format!("{}/download?path={}", Self::sandbox(id), enc(path));
+        let mut res = self.open(&p).await?;
+        let status = res.status();
+        if !status.is_success() {
+            const ERROR_BYTES: usize = 4096;
+            let mut detail = Vec::new();
+            while detail.len() < ERROR_BYTES {
+                let Ok(Some(chunk)) = res.chunk().await else { break };
+                detail.extend_from_slice(&chunk[..chunk.len().min(ERROR_BYTES - detail.len())]);
+            }
+            bail!("sandbox service GET {p}: {status} {}", error_text(&String::from_utf8_lossy(&detail)));
+        }
+        if res.content_length().is_some_and(|n| n > limit) {
+            bail!("proof exceeds the listed size of {limit} bytes");
+        }
+        let mut bytes = 0;
+        while let Some(chunk) = res.chunk().await? {
+            bytes += chunk.len() as u64;
+            if bytes > limit {
+                bail!("proof exceeds the listed size of {limit} bytes");
+            }
+            dest.write_all(&chunk).await?;
         }
         Ok(bytes)
     }

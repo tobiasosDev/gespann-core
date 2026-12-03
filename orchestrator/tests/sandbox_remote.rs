@@ -58,6 +58,11 @@ async fn service(busy: usize) -> (String, Arc<Mutex<Seen>>) {
                 };
                 let line = head.lines().next().unwrap_or("").rsplit_once(' ').map(|(a, _)| a.to_string()).unwrap_or_default();
                 let auth_ok = head.lines().any(|l| l.eq_ignore_ascii_case(&format!("authorization: Bearer {TOKEN}")));
+                let streamed = streamed_proof_reply(&line, &mut seen.lock().unwrap(), auth_ok);
+                if let Some(reply) = streamed {
+                    let _ = s.write_all(reply).await;
+                    return;
+                }
                 let line = line.replacen("/sandboxes-api", "", 1);
                 let (status, reply, truncate): (u16, Vec<u8>, bool) = {
                     let mut st = seen.lock().unwrap();
@@ -84,6 +89,27 @@ async fn service(busy: usize) -> (String, Arc<Mutex<Seen>>) {
         }
     });
     (base, seen)
+}
+
+fn streamed_proof_reply(line: &str, seen: &mut Seen, auth_ok: bool) -> Option<&'static [u8]> {
+    let path = line.strip_prefix("GET /sandboxes-api/sandboxes/sbx-1/download?path=%2F")?;
+    if !matches!(path, "chunked.mp4" | "disconnect.mp4" | "cut.mp4") {
+        return None;
+    }
+    let line = line.replacen("/sandboxes-api", "", 1);
+    let first = !seen.lines.contains(&line);
+    seen.lines.push(line);
+    seen.bodies.push(Value::Null);
+    seen.auth_ok.push(auth_ok);
+    if seen.busy > 0 {
+        seen.busy -= 1;
+        return Some(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+    Some(match path {
+        "disconnect.mp4" if first => b"",
+        "cut.mp4" if first => b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n",
+        _ => b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+    })
 }
 
 fn answer(line: &str) -> (u16, Vec<u8>) {
@@ -141,6 +167,53 @@ async fn every_call_is_one_request_of_the_protocol() {
     assert_eq!(st.bodies[at("POST /sandboxes/sbx-1/recording")], json!({ "file": "/home/user/out/rec.mp4" }));
     for l in ["POST /sandboxes/sbx-1/running", "DELETE /sandboxes/sbx-1/processes/42", "DELETE /sandboxes/sbx-1/recording", "DELETE /sandboxes/sbx-1"] {
         at(l);
+    }
+}
+
+#[tokio::test]
+async fn proof_download_retries_before_headers_or_on_a_busy_service() {
+    let (base, seen) = service(0).await;
+    let remote = Remote::connect(&base, TOKEN).await.unwrap().with_patience(Duration::from_secs(5));
+    let dir = tempfile::tempdir().unwrap();
+    seen.lock().unwrap().busy = 1;
+    for path in ["/chunked.mp4", "/disconnect.mp4"] {
+        let file = dir.path().join("proof");
+        let mut dest = tokio::fs::File::create(&file).await.unwrap();
+        assert_eq!(remote.download_to("sbx-1", path, &mut dest, 6).await.unwrap(), 6);
+        dest.flush().await.unwrap();
+        assert_eq!(tokio::fs::read(file).await.unwrap(), b"abcdef");
+        assert_eq!(seen.lock().unwrap().lines.iter().filter(|line| line.ends_with(&path[1..])).count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn proof_download_does_not_retry_after_a_partial_body() {
+    let (base, seen) = service(0).await;
+    let remote = Remote::connect(&base, TOKEN).await.unwrap().with_patience(Duration::from_secs(5));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("partial");
+    let mut dest = tokio::fs::File::create(&file).await.unwrap();
+    assert!(remote.download_to("sbx-1", "/cut.mp4", &mut dest, 6).await.is_err());
+    dest.flush().await.unwrap();
+    assert_eq!(tokio::fs::read(file).await.unwrap(), b"abc");
+    assert_eq!(seen.lock().unwrap().lines.iter().filter(|line| line.ends_with("cut.mp4")).count(), 1);
+}
+
+#[tokio::test]
+async fn proof_download_limits_apply_with_or_without_content_length() {
+    let (base, _) = service(0).await;
+    let remote = Remote::connect(&base, TOKEN).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (path, limit, success, max_written) in [
+        ("/v.mp4", 4, true, 4),
+        ("/v.mp4", 3, false, 0),
+        ("/chunked.mp4", 4, false, 4),
+    ] {
+        let mut dest = tokio::fs::File::create(dir.path().join("proof")).await.unwrap();
+        let result = remote.download_to("sbx-1", path, &mut dest, limit).await;
+        assert_eq!(result.is_ok(), success, "{result:?}");
+        dest.flush().await.unwrap();
+        assert!(dest.metadata().await.unwrap().len() <= max_written);
     }
 }
 
