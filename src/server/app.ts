@@ -22,12 +22,13 @@ import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
-import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, matchesPull, neutralizeObsoleteCheck, offTarget, refreshComment, releaseAll, skipClosedRuns, trackerTitles, withPrLock } from "./gate.ts";
+import { APPROVE, applyGate, approve, GATE_LABEL, gated, MAY_APPROVE, matchesPull, neutralizeObsoleteCheck, offTarget, refreshComment, releaseAll, skipClosedRuns, trackerTitles, withPrLock } from "./gate.ts";
 import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tracker-policy.ts";
 import { appManifest, CHECK_NAME, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
+import { publishRun } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
 import { mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
@@ -283,7 +284,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       dataDir: config.dataDir,
       baseUrl: config.baseUrl,
       orchestratorUp: () => orchestratorPresent(db),
-      ...(d.githubReady() ? { pull: (p: Project, pr: number) => d.github().pull(p.installation_id, p.repo, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr), installUrl: () => d.github().installUrl() } : {}),
+      ...(d.githubReady() ? { pull: (p: Project, pr: number) => d.github().pull(p.installation_id, p.repo, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr, false, true), installUrl: () => d.github().installUrl() } : {}),
       ...(liteUser ? { lite: { root: config.liteRoot, ownerId: liteUser.id, codexReady: agentReady } } : {}),
     };
     const out = await mcpRespond(body, viewer, deps);
@@ -1334,15 +1335,14 @@ export function createApp(d: AppDeps): Hono<Env> {
 
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
 
-const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
+const cancelChecks = async (d: AppDeps, runs: Run[], locked: boolean) => {
   for (const old of runs) {
-    const check = old.check_run_id;
-    if (check) await publishPhase(d.db, old.id, "Publish check", () => d.github().updateCheck(p.installation_id, p.repo, check, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." })).catch((err: Error) => logError("cancel-check", err));
-    if (old.status === "queued") logTimings(d.db, old.id);
+    await publishRun(d, old.id, locked);
+    if (!old.started) logTimings(d.db, old.id);
   }
 };
 
-async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = false): Promise<number> {
+async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = false, locked = false): Promise<number> {
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
   if (!sameRepository(p, pr)) throw new HttpError(409, `${p.repo}#${pr.number} is not in the project's repository: it was renamed or replaced since gespann connected it`);
@@ -1350,52 +1350,16 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = fal
   // has access to the repository or a maintainer approved exactly this head (fork.ts).
   const fork = forkGate(d.db, p, pr);
   if (fork.refused) throw new HttpError(409, fork.refused);
-  // All database changes happen before the first await, so a newer push cannot interleave.
-  // A start for the head that is already queued or running joins that run: one test per head. A PR
-  // retargeted since keeps its head, but a test against the old branch is replaced.
-  const live = d.db.liveRunForHead(p.id, pr.number, pr.head.sha);
-  if (live && matchesPull(live, pr)) {
-    if (!automatic && live.automatic) d.db.updateRun(live.id, { automatic: 0 });
-    return live.id;
+  const { run, joined, superseded } = d.db.queueRun({
+    project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha,
+    base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork, automatic,
+  });
+  if (!joined) {
+    void recordPush(d.db, d.github(), p.installation_id, pr, run.id).catch(() => {});
+    await cancelChecks(d, superseded, locked);
+    await publishRun(d, run.id, locked);
   }
-  const superseded = d.db.supersedeRuns(p.id, pr.number);
-  const token = randomBytes(16).toString("hex");
-  const runId = d.db.createRun({ project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token, fork: fork.fork, automatic });
-  void recordPush(d.db, d.github(), p.installation_id, pr, runId).catch(() => {});
-  // The check that said this head waits for a maintainer becomes the run's check.
-  const hold = d.db.hold(p.id, pr.number);
-  const waiting = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
-  if (waiting) d.db.setHold(p.id, pr.number, { wait_head: null, wait_check: null });
-  await cancelChecks(d, p, superseded);
-  const details = `${d.config.baseUrl}/runs/${runId}`;
-  const check = waiting
-    ? await d
-        .github()
-        .updateCheck(p.installation_id, p.repo, waiting, { status: "queued", detailsUrl: details, title: "Queued", summary: `A maintainer let gespann test this head. Follow it at ${details}.` })
-        .then(() => waiting)
-        .catch((err: Error) => {
-          logError("reuse-check", err);
-          return d.github().createCheck(p.installation_id, p.repo, pr.head.sha, details);
-        })
-        .catch((err: Error) => {
-          logError("create-check", err);
-          return null;
-        })
-    : await d.github().createCheck(p.installation_id, p.repo, pr.head.sha, details).catch((err: Error) => {
-        logError("create-check", err);
-        return null;
-      });
-  if (check) d.db.updateRun(runId, { check_run_id: check });
-  // A head a person already approved keeps a neutral check; the test still runs and may turn it green.
-  const approvedBy = d.db.hold(p.id, pr.number)?.approved_head === pr.head.sha ? d.db.hold(p.id, pr.number)?.approved_by : null;
-  if (check && approvedBy) await d.github().updateCheck(p.installation_id, p.repo, check, approvedCheck(approvedBy)).catch((err: Error) => logError("approved-check", err));
-  if (d.db.run_(runId)?.status === "cancelled") {
-    // A newer push arrived while the check was created.
-    if (check) await d.github().updateCheck(p.installation_id, p.repo, check, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." }).catch((err: Error) => logError("cancel-check", err));
-    return runId;
-  }
-  d.db.enqueue(p.id, "run", runId);
-  return runId;
+  return run.id;
 }
 
 const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled", "edited", "converted_to_draft"]);
@@ -1503,7 +1467,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
     // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
     if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) {
-      const runId = await queueRun(d, p, pr, true);
+      const runId = await queueRun(d, p, pr, true, true);
       if (incompleteFiles) {
         const job = d.db.jobOfRun(runId);
         if (job) d.db.appendLog(job.id, "GitHub did not list all changed files. Testing because an unlisted file may match trigger.paths.");
@@ -1521,7 +1485,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
 async function waitForMaintainer(d: AppDeps, p: Project, pr: PullRequest, fork: ForkGate, force: boolean): Promise<void> {
   const hold = d.db.hold(p.id, pr.number);
   if (!force && hold?.wait_head === pr.head.sha && hold.wait_check) return;
-  await cancelChecks(d, p, d.db.supersedeRuns(p.id, pr.number));
+  await cancelChecks(d, d.db.supersedeRuns(p.id, pr.number), true);
   const again = !!hold?.test_head && hold.test_head !== pr.head.sha;
   const gh = d.github();
   const existing = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
@@ -1620,7 +1584,7 @@ async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: str
       d.db.setHold(p.id, pr.number, { test_head: sha, test_by: login });
     }
   }
-  await queueRun(d, p, pr).catch((err: Error) => logError("test", err));
+  await queueRun(d, p, pr, false, true).catch((err: Error) => logError("test", err));
 }
 
 /** The team's choices of building blocks, from the project's `kits` column; anything unreadable counts as none. */

@@ -102,5 +102,13 @@ export async function world(t, scenario) {
   function job(head = gh.pr.head.sha) {
     return sql.prepare("select jobs.* from jobs join runs on runs.id = jobs.run_id where runs.pr = 7 and runs.head = ?").get(head);
   }
-  return { gh, sb, run, job, sql, server, worker, get origin() { return origin; } };
+  function expirePublication() {
+    const writer = new DatabaseSync(data.path);
+    try {
+      assert.equal(writer.prepare("update run_publications set due = '' where run_id = ? and tries > 0").run(run().id).changes, 1);
+    } finally {
+      writer.close();
+    }
+  }
+  return { gh, sb, run, job, sql, server, worker, expirePublication, get origin() { return origin; } };
 }

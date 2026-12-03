@@ -227,3 +227,5 @@ It reads `DATA_DIR`, `SESSION_SECRET` and `BASE_URL` like `gespann serve`, the s
 `UI_URL` and `HEALTH_PORT` (default 3001). `GET /healthz` reports process liveness. `GET /readyz` returns
 200 when the queue has a working database, holds the scheduler lock and has at least one connected provider.
 It returns 503 while the queue is waiting or draining. With Docker: [self-host.md](self-host.md#run).
+
+The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions. For fresh legacy runs, GitHub check recovery gives the previous server two minutes to finish its request. Recovery finds checks by the run URL, then publishes any verdict or cancellation already saved.
