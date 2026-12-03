@@ -120,7 +120,7 @@ pub async fn refresh_grok(endpoint: &str, auth: &str, now_ms: i64) -> Result<Str
     let (_, e) = grok_entry(auth).ok_or_else(|| anyhow!("not a Grok sign-in"))?;
     let refresh = e.get("refresh_token").and_then(|t| t.as_str()).unwrap_or("");
     let client = e.get("oidc_client_id").and_then(|t| t.as_str()).unwrap_or("");
-    let res = reqwest::Client::builder()
+    let res = crate::http()
         .timeout(Duration::from_secs(30))
         .build()?
         .post(endpoint)
@@ -157,7 +157,8 @@ pub async fn fresh_grok_auth(ctx: &Ctx, owner_id: i64, within_ms: i64) -> Result
     if grok_expires_at(&auth) - now > within_ms {
         return Ok(auth);
     }
-    let fresh = refresh_grok(XAI_TOKEN_ENDPOINT, &auth, now).await?;
+    let endpoint = if ctx.cfg.xai_token_url.is_empty() { XAI_TOKEN_ENDPOINT } else { &ctx.cfg.xai_token_url };
+    let fresh = refresh_grok(endpoint, &auth, now).await?;
     // Stored only over the sign-in it came from: a sign-out or a new sign-in meanwhile wins.
     if ctx.db.update_user_if(owner_id, &[("grok_auth", text(seal(&ctx.cfg.session_secret, &fresh)))], "grok_auth", Some(&sealed))? {
         return Ok(fresh);
@@ -366,6 +367,34 @@ mod tests {
         assert_eq!((gh["url"].as_str(), gh["code"].as_str()), (Some("https://github.com/login/device"), Some("3E79-76B6")));
         let x = login_progress("To sign in, open this URL in your browser:\n\n  https://accounts.x.ai/oauth2/device?user_code=MVHA-KJGG\n\nConfirm this code in your browser:\n\n  MVHA-KJGG\n");
         assert_eq!((x["url"].as_str(), x["code"].as_str()), (Some("https://accounts.x.ai/oauth2/device?user_code=MVHA-KJGG"), Some("MVHA-KJGG")));
+    }
+
+    /// The refresh goes out through `crate::http()` to the endpoint it is given (`XAI_TOKEN_URL` in test copies).
+    #[tokio::test]
+    async fn refresh_grok_posts_to_the_given_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            // Read until the whole form body is in: headers and body may arrive in separate reads.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !String::from_utf8_lossy(&buf).contains("client_id=") {
+                let n = s.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "connection closed before the body");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body = r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":21600}"#;
+            s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let auth = r#"{"https://auth.x.ai::c":{"key":"old","refresh_token":"old-refresh","oidc_client_id":"c","expires_at":"2026-01-01T00:00:00Z"}}"#;
+        let fresh = refresh_grok(&format!("http://{addr}/token"), auth, 0).await.unwrap();
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /token "), "{request}");
+        assert!(request.contains("refresh_token=old-refresh"), "{request}");
+        assert_eq!(grok_entry(&fresh).unwrap().1["key"], "new-access");
     }
 
     /// Refreshes a real Grok sign-in: `GROK_AUTH_FILE=/path/to/auth.json cargo test -- --ignored`.

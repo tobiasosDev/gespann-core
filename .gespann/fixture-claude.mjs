@@ -34,7 +34,7 @@ if (args[0] === 'login' && ((agent === 'copilot' && args[1] === '--device-code')
       const dir = join(homedir(), '.grok');
       mkdirSync(dir, { recursive: true });
       const now = Date.now();
-      writeFileSync(join(dir, 'auth.json'), JSON.stringify({ 'https://fixture.invalid::fixture': { key: 'fixture-access-token', refresh_token: 'fixture-refresh-token', user_id: 'fixture-user', email: 'tester@fixture.invalid', create_time: new Date(now).toISOString(), expires_at: new Date(now + 86400000).toISOString() } }), { mode: 0o600 });
+      writeFileSync(join(dir, 'auth.json'), JSON.stringify({ 'https://fixture.invalid::fixture': { key: 'fixture-access-token', refresh_token: 'fixture-refresh-token', user_id: 'fixture-user', email: 'tester@fixture.invalid', create_time: new Date(now).toISOString(), expires_at: new Date(now + 2 * 3600000).toISOString() } }), { mode: 0o600 });
     }
     console.log('Fixture sign-in complete.');
   } finally {

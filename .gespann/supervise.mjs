@@ -123,6 +123,8 @@ function startOrchestrator() {
     BASE_URL: origin.replace("http:", "https:"),
     UI_URL: `http://127.0.0.1:${process.env.PORT ?? 3000}`,
     SSH_ALLOW_FORKS: sshAllowForks ? "1" : "0",
+    // Grok sign-ins refresh at the app's fake xAI token endpoint (serve.mjs), never at xAI.
+    XAI_TOKEN_URL: `http://127.0.0.1:${process.env.PORT ?? 3000}/fixture/xai/token`,
   };
   const child = spawn("/usr/local/bin/gespann-orchestrator", [], { env, stdio: "inherit" });
   orchestrator = child;

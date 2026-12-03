@@ -88,6 +88,8 @@ pub struct Config {
     pub production: bool,
     /// `SSH_ALLOW_FORKS=1`: the operator lets `ssh` providers run pull requests from forks anyway.
     pub ssh_allow_forks: bool,
+    /// `XAI_TOKEN_URL`: where Grok sign-ins are refreshed; empty means xAI's own endpoint. For test copies.
+    pub xai_token_url: String,
 }
 
 impl Config {
@@ -177,6 +179,7 @@ impl Config {
             health_port,
             production,
             ssh_allow_forks: matches!(get("SSH_ALLOW_FORKS").trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+            xai_token_url: get("XAI_TOKEN_URL").trim().to_string(),
         })
     }
 

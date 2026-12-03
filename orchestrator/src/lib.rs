@@ -86,3 +86,34 @@ impl Locks {
 pub fn log(level: &str, message: &str) {
     println!("{}", serde_json::json!({ "level": level, "message": message }));
 }
+
+/// Every HTTP client starts here. TLS runs on rustls with aws-lc-rs, which offers the hybrid
+/// post-quantum key exchange X25519MLKEM768 first; ring, reqwest's default, has only classical key
+/// exchange, so a recording of today's traffic (agent refresh tokens, PR code) could be decrypted
+/// once quantum computers can break it. Classical key exchange stays available for servers without ML-KEM.
+pub fn http() -> reqwest::ClientBuilder {
+    static PROVIDER: std::sync::Once = std::sync::Once::new();
+    PROVIDER.call_once(|| {
+        // Err only when a provider is already installed: keep that one.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+    reqwest::Client::builder()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tls_offers_the_post_quantum_key_exchange_first() {
+        super::http().build().expect("client");
+        let provider = rustls::crypto::CryptoProvider::get_default().expect("installed by http()");
+        assert_eq!(provider.kx_groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    /// Network: `cargo test -- --ignored tls_negotiates`. Cloudflare's trace names the key exchange used.
+    #[tokio::test]
+    #[ignore]
+    async fn tls_negotiates_ml_kem_with_a_server_that_offers_it() {
+        let trace = super::http().build().unwrap().get("https://pq.cloudflareresearch.com/cdn-cgi/trace").send().await.unwrap().text().await.unwrap();
+        assert!(trace.lines().any(|l| l == "kex=X25519MLKEM768"), "{trace}");
+    }
+}

@@ -76,6 +76,15 @@ async function fixtureFetch(input, init = {}) {
   throw new Error(`Unexpected provider fixture URL: ${url.origin}${url.pathname}`);
 }
 const escapeHtml = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+// Fake xAI token endpoint: the orchestrator refreshes the fixture Grok sign-in here (XAI_TOKEN_URL).
+const xaiRefreshes = [];
+async function xaiRefresh(request) {
+  const form = new URLSearchParams(await request.text());
+  const ok = form.get("grant_type") === "refresh_token" && !!form.get("refresh_token")?.startsWith("fixture-refresh-token");
+  xaiRefreshes.push({ at: new Date().toISOString(), ok });
+  if (!ok) return Response.json({ error: "invalid_grant", error_description: "unknown refresh token" }, { status: 400 });
+  return Response.json({ access_token: "fixture-access-token", refresh_token: `fixture-refresh-token-${xaiRefreshes.length}`, expires_in: 21600, token_type: "Bearer" });
+}
 const showModelLog = process.env.ACCEPTANCE_CODEX_MODEL === "1" || process.env.ACCEPTANCE_CI_SCOPE === "1" || openRouter;
 if (!/^http:\/\/127\.0\.0\.[123]:\d+$/.test(origin.origin)) throw new Error("Expected a loopback acceptance URL");
 if (showModelLog) enableModelLog();
@@ -286,6 +295,10 @@ if (existsSync("/app/dist/server/retention.js")) {
 const listener = getRequestListener(async (request) => {
   const url = new URL(request.url);
   const { pathname } = url;
+  if (pathname === "/fixture/xai") {
+    const rows = xaiRefreshes.map(({ at, ok }) => `<li>${at}: ${ok ? "refreshed" : "refused"}</li>`).join("") || "<li>none yet</li>";
+    return new Response(`<!doctype html><meta charset="utf-8"><title>Fixture xAI</title><body style="font:16px system-ui;max-width:660px;margin:4rem auto"><h1>Fixture xAI token endpoint</h1><p>Grok sign-in refreshes: <strong id="refreshes">${xaiRefreshes.filter((r) => r.ok).length}</strong></p><ul>${rows}</ul></body>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+  }
   if (cloudEnabled && request.method === "GET" && pathname.startsWith(`${cloudPath}/`)) {
     return cloudResponse(new URL(cloudSite + pathname.slice(cloudPath.length) + url.search), request.headers);
   }
@@ -339,9 +352,11 @@ const listener = getRequestListener(async (request) => {
 const browser = createServer(listener).listen("/transport/app.sock");
 const listeners = [once(browser, "listening")];
 if (external) {
-  const internal = getRequestListener((request) => new URL(request.url).pathname.startsWith("/internal/")
-    ? app.fetch(request)
-    : new Response(null, { status: 404 }));
+  const internal = getRequestListener((request) => {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/fixture/xai/token" && request.method === "POST") return xaiRefresh(request);
+    return pathname.startsWith("/internal/") ? app.fetch(request) : new Response(null, { status: 404 });
+  });
   listeners.push(once(createServer(internal).listen(config.port, "127.0.0.1"), "listening"));
 }
 await Promise.all(listeners);
