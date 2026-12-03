@@ -1065,8 +1065,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const email = await gh.verifiedEmail(token.access, u.email);
     if (email) db.offerEmail(user.id, email, "github");
     await syncRepos(db, gh, token.access, user.id);
-    afterGithub(c, { config, db, methods }, user.id, token, tag);
-    return signedIn(c, user.id);
+    return afterGithub(c, { config, db, methods }, user.id, token, tag) ?? signedIn(c, user.id);
   });
   // Other ways to sign in, from the server module.
   mountSignIn(app, { config, db, github: d.github, githubReady: d.githubReady, methods, allowed, signedIn });

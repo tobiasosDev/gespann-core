@@ -662,16 +662,11 @@ export class Db {
     return this.one<User>("select u.* from identities i join users u on u.id = i.user_id where i.provider = ? and i.subject = ?", provider, subject);
   }
 
-  /** Links a module's sign-in to a user; a later link of the same sign-in replaces it. */
-  linkIdentity(provider: string, subject: string, userId: number, email: string | null): void {
-    this.run(
-      "insert into identities (provider, subject, user_id, email, created) values (?, ?, ?, ?, ?) on conflict(provider, subject) do update set user_id = excluded.user_id, email = excluded.email",
-      provider,
-      subject,
-      userId,
-      email,
-      now(),
-    );
+  /** First link wins, including when two GitHub callbacks complete concurrently. */
+  linkIdentity(provider: string, subject: string, userId: number, email: string | null): boolean {
+    return Number(this.sql.prepare(
+      "insert into identities (provider, subject, user_id, email, created) values (?, ?, ?, ?, ?) on conflict(provider, subject) do update set email = excluded.email where identities.user_id = excluded.user_id",
+    ).run(provider, subject, userId, email, now()).changes) > 0;
   }
 
   /** The user's GitHub token, sealed; kept only on instances with other sign-ins, to re-read repositories. */

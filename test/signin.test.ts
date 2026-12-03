@@ -136,15 +136,21 @@ test("a GitHub token that stopped working sends the user to link GitHub again", 
 
   gh.refreshFails = "refused";
   const again = await viaProvider();
-  assert.equal(again.headers.get("location"), "/?link=sso");
+  assert.equal(again.headers.get("location"), "/?link=sso&account=tobi");
   assert.equal(cookies(again).gs, undefined);
   assert.equal(db.githubToken(user.id), null, "the dead token is dropped");
 
-  // The person connects another GitHub account: the sign-in follows it.
+  // Reconnecting another account must keep the original identity.
   gh.refreshFails = null;
   gh.who = { id: 8, login: "tobi-work", name: null, avatar_url: "" };
-  await viaGithub(`; gs_link=${cookies(again).gs_link}`);
-  assert.equal(db.identityUser("sso", "user_1")?.login, "tobi-work");
+  const wrong = await viaGithub(`; gs_link=${cookies(again).gs_link}`);
+  assert.equal(db.identityUser("sso", "user_1")?.github_id, 7);
+  assert.equal(cookies(wrong).gs, undefined);
+  assert.match(wrong.headers.get("location") ?? "", /account=tobi/);
+  gh.who = { id: 7, login: "renamed", name: null, avatar_url: "" };
+  const right = await viaGithub(`; gs_link=${cookies(again).gs_link}`);
+  assert.ok(cookies(right).gs);
+  assert.equal(db.identityUser("sso", "user_1")?.login, "renamed");
 });
 
 test("GitHub out of reach keeps the token; two sign-ins at once refresh it once", async () => {
@@ -155,7 +161,7 @@ test("GitHub out of reach keeps the token; two sign-ins at once refresh it once"
 
   gh.refreshFails = "down";
   const down = await viaProvider();
-  assert.equal(down.headers.get("location"), "/?signin=failed");
+  assert.equal(down.headers.get("location"), "/?signin=github-unavailable");
   assert.equal(db.githubToken(user.id), kept, "the token stays for the next try");
 
   gh.refreshFails = null;
@@ -197,7 +203,7 @@ test("a refusal that arrives after a newer GitHub sign-in keeps the newer token"
   await viaGithub("", false);
   const newer = db.githubToken(user.id);
   release();
-  assert.equal((await late).headers.get("location"), "/?signin=failed", "a retry uses the newer token");
+  assert.equal((await late).headers.get("location"), "/?signin=github-unavailable", "a retry uses the newer token");
   assert.equal(db.githubToken(user.id), newer, "the token from the GitHub sign-in stays");
 });
 
