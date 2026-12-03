@@ -370,6 +370,7 @@ test("upgrading a connected Jira project preserves projects used in recent runs"
   const comments: string[] = [];
   const gh = {
     pull: async () => current, linkedIssues: async () => [],
+    updateCheck: async () => {},
     comment: async (_i: number, _r: string, _pr: number, body: string) => { comments.push(body); return 77; },
   } as unknown as Github;
   const jira = fakeJira(CLOUD.url, {
@@ -402,8 +403,8 @@ test("upgrading a connected Jira project preserves projects used in recent runs"
   db.setJira(u.id, { ...CLOUD, token: sealKey(config.sessionSecret, CLOUD.token), site: "{}" });
   assert.ok(!jira.calls.some((c) => /issue\/(OPS|OLD|FORK|AWAY)-2\?fields=/.test(c.url)));
   assert.match((await detail(run)).tracker_notice ?? "", setting);
-  db.updateRun(run, { status: "done", outcome: "PASS" });
-  assert.equal((await server.request(`/internal/runs/${run}/report`, { method: "POST", headers: internal, body: JSON.stringify({ judged }) })).status, 200);
+  db.updateRun(run, { status: "done", outcome: "PASS", check_run_id: 31, verdict: JSON.stringify(judged) });
+  assert.equal((await server.request(`/internal/runs/${run}/report`, { method: "POST", headers: internal, body: "{}" })).status, 200);
   assert.match(comments[0] ?? "", setting);
 
   assert.equal((await server.request(`/api/projects/${p}/tracker-policy`, {

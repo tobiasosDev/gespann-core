@@ -762,6 +762,7 @@ export function Run({ id }: { id: number }) {
         <Card className="mb-4 px-4 py-3 text-body">{r.tracker_notice}</Card>
       )}
       {r.error && <Log text={r.error} className="mb-4 border-bad/40 text-bad" />}
+      {r.publicationError && <Log text={r.publicationError} className="mb-4 border-bad/40 text-bad" />}
       {r.verdict?.problems.length ? (
         <Card className="mb-4 border-bad/40">
           <CardHeader title="Verdict rejected" description="The tester's verdict broke the rules, so the run counts as FAIL." />

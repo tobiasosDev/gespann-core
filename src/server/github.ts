@@ -711,7 +711,25 @@ export class Github {
     await this.asInstallation(installationId, "PATCH", `/repos/${repo}/check-runs/${checkId}`, body);
   }
 
-  async comment(installationId: number, repo: string, pr: number, body: string): Promise<number> {
+  async comment(installationId: number, repo: string, pr: number, body: string, recover = false): Promise<number> {
+    if (recover) {
+      // GitHub lists issue comments oldest first. Read the latest pages first.
+      type Comment = { id: number; body: string; user: { login: string } | null };
+      const signal = AbortSignal.timeout(20_000);
+      const pagePath = (page: number) => `/repos/${repo}/issues/${pr}/comments?per_page=100&page=${page}`;
+      const find = (comments: Comment[]) => comments.findLast((c) => c.user?.login === `${this.app.slug}[bot]` && c.body === body);
+      let last = 1;
+      const first = await this.asInstallation<Comment[]>(installationId, "GET", pagePath(1), undefined, signal, (headers) => {
+        const link = headers.get("link")?.match(/<([^>]+)>;\s*rel="last"/)?.[1];
+        const page = link ? Number(new URL(link).searchParams.get("page")) : 1;
+        if (Number.isSafeInteger(page) && page > 1) last = page;
+      });
+      for (let page = last; page > Math.max(0, last - 5); page--) {
+        const comments = page === 1 ? first : await this.asInstallation<Comment[]>(installationId, "GET", pagePath(page), undefined, signal);
+        const found = find(comments);
+        if (found) return found.id;
+      }
+    }
     return (await this.asInstallation<{ id: number }>(installationId, "POST", `/repos/${repo}/issues/${pr}/comments`, { body })).id;
   }
 
