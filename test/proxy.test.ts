@@ -139,6 +139,27 @@ test("a call without a recording goes to the provider with the key, is recorded 
   }
 });
 
+test("proxy evidence excludes encoded request credentials while preserving normal responses", async (t) => {
+  const d = dir();
+  const key = "synthetic-provider-fixture";
+  const encoded = Buffer.from(key).toString("base64url");
+  const url = await serve(t, (req, res) => res.end(req.url === "/ordinary" ? "healthy" : encoded));
+  const proxy = await startProxy(config(url, d), key);
+  t.after(proxy.close);
+  assert.equal(await (await fetch(proxy.url + "/echo")).text(), encoded);
+  assert.deepEqual(readdirSync(join(d, "rec")), []);
+  assert.equal(await (await fetch(proxy.url + "/ordinary")).text(), "healthy");
+  assert.equal(readdirSync(join(d, "rec")).length, 1);
+
+  const offline = await startProxy(config(url, d, { live: "none" }), key);
+  t.after(offline.close);
+  assert.equal((await fetch(offline.url + "/" + encoded)).status, 400);
+  const misses = join(d, "misses");
+  const diagnostic = readFileSync(join(misses, readdirSync(misses)[0]!), "utf8");
+  assert.ok(!diagnostic.includes(encoded));
+  assert.ok(!JSON.stringify(events(d)).includes(encoded));
+});
+
 test("the proxy replays reordered queries in sequence and keeps response variants separate", async (t) => {
   const p = await provider();
   t.after(p.close);
