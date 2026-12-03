@@ -52,7 +52,7 @@ async function realFinish(t, files, dir, recipe, announced) {
   return finished.outcome;
 }
 
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, manifest, runner, recipe } = {}) {
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, manifest, oldAdapter = false, runner, recipe } = {}) {
   const processes = new Map();
   const boxes = new Map();
   const latestRun = new Map();
@@ -67,7 +67,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
     const ok = (body = {}) => ({ body });
     const missing = { status: 404, body: {} };
     const exited = (stdout = "", exitCode = 0) => ok({ state: "exited", exitCode, stdout });
-    if (method === "GET" && path === "/info") return ok({ kind: "fixture", home: "/home/user", maxJobs, pollSeconds: 0 });
+    if (method === "GET" && path === "/info") return ok({ kind: "fixture", home: "/home/user", ...(!oldAdapter && { downloads: ["rooted"] }), maxJobs, pollSeconds: 0 });
     if (method === "POST" && path === "/sandboxes") {
       const id = `box-${++nextBox}`;
       boxes.set(id, new Map([["/home/user/gespann/project/verify.yml", Buffer.from("version: 1")]]));
@@ -96,12 +96,30 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       return value ? ok({ content: value.toString() }) : missing;
     }
     if (method === "GET" && route === "download") {
-      const value = files.get(searchParams.get("path"));
+      const root = searchParams.get("root");
+      if (root && oldAdapter) return missing;
+      const relative = searchParams.get("relative");
+      if (root && (!relative || relative.split("/").some(part => !part || part.startsWith(".")))) return missing;
+      const value = files.get(root ? `${root}/${relative}` : searchParams.get("path"));
       return value ? ok(value) : missing;
     }
     if (method === "POST" && route === "exec") {
       const command = body.command;
       const result = (stdout = "", exitCode = 0) => ok({ stdout, exitCode, timedOut: false });
+      if (oldAdapter && command.startsWith("exec node -e ")) {
+        const args = command.match(/ -- '\/home\/user' '([^']+)' '([^']+)' '(\/tmp\/gespann-proof-[0-9a-f]+)' (\d+)$/);
+        assert.ok(args, "staging reads under the sandbox home into a temporary file");
+        const [, root, relative, snapshot, limit] = args;
+        const bytes = files.get(`${root}/${relative}`);
+        if (!bytes || bytes.length > Number(limit)) return result("", 1);
+        files.set(snapshot, Buffer.from(bytes));
+        return result();
+      }
+      const cleanup = command.match(/^rm -f '(\/tmp\/gespann-proof-[0-9a-f]+)'$/);
+      if (cleanup) {
+        files.delete(cleanup[1]);
+        return result();
+      }
       if (command.includes("tar -czf /home/user/gespann/project.tgz")) {
         files.set("/home/user/gespann/project.tgz", Buffer.from("fixture recipe archive"));
         return result();

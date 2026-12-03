@@ -8,7 +8,7 @@ use anyhow::{bail, Result};
 use async_trait::async_trait;
 
 use super::scripts::{prelude, q, safe_path, screen_script};
-use super::shell::{head, sandbox_name, spawn_collect, Ran, ShellSandboxes};
+use super::shell::{head, sandbox_name, spawn_collect, spawn_download, Ran, ShellSandboxes};
 use super::{CommandResult, CreateOpts, ProcessStatus, Sandboxes, SharedCleanup};
 
 pub(crate) fn ssh_target(host: &str, port: &str) -> String {
@@ -73,10 +73,14 @@ impl Ssh {
         a
     }
 
+    fn script_args(&self, script: &str) -> Vec<String> {
+        let mut args = self.args();
+        args.push(format!("bash -c {}", q(script)));
+        args
+    }
+
     async fn raw(&self, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
-        let mut a = self.args();
-        a.push(format!("bash -c {}", q(script)));
-        let r = spawn_collect(&self.bin, &a, input, timeout).await?;
+        let r = spawn_collect(&self.bin, &self.script_args(script), input, timeout).await?;
         // 255 is ssh's own failure (connection, key, host key); the command never ran.
         if r.code == Some(255) {
             bail!("ssh {}: {}", self.o.host, head(r.err().trim(), 300));
@@ -357,6 +361,11 @@ impl Sandboxes for Ssh {
             bail!("ssh {}: connection probe did not finish successfully", self.o.host);
         }
         Ok(())
+    }
+
+    async fn download_to(&self, id: &str, root: &str, path: &str, dest: &mut super::ProofSink<'_>, limit: u64) -> Result<u64> {
+        let args = self.script_args(&format!("{}\n{}", prelude(id), super::scripts::proof_command(&self.home(id), root, path)));
+        spawn_download(&self.bin, &args, dest, limit).await
     }
 
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {

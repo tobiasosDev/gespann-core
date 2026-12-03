@@ -60,6 +60,11 @@ const cases = [
   },
   { name: "manifest PASS with colliding names", outcomes: ["PASS"], manifest: "present", conclusion: "success" },
   { name: "manifest missing cited screenshot", outcomes: ["PASS"], manifest: "missing", conclusion: "neutral" },
+  { name: "manifest PASS on a path-only adapter", outcomes: ["PASS"], manifest: "present", oldAdapter: true, conclusion: "success",
+    assertPublished(w) {
+      for (const files of w.sb.boxes.values()) assert.ok([...files.keys()].every(path => !path.startsWith("/tmp/gespann-proof-")));
+    },
+  },
   { name: "manifest FAIL", outcomes: ["FAIL"], manifest: "present", conclusion: "neutral" },
   { name: "previous server with complete proof", outcomes: ["PASS"], manifest: "present", oldServer: true, conclusion: "success" },
   { name: "previous server with missing proof", outcomes: ["PASS"], manifest: "missing", oldServer: true, conclusion: "neutral" },
