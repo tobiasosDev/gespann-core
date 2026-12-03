@@ -209,7 +209,7 @@ async function cmdVerify(root: string, args: Args) {
     const ctx = runContext(root, args, false);
     const wait = Number(str(args, "wait") ?? 600);
     const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000);
-    say(JSON.stringify({ outcome: f.outcome, problems: f.judged.problems, alongside: f.alongside, teardownErrors: f.teardownErrors, run: ctx.run }));
+    say(JSON.stringify({ outcome: f.outcome, problems: f.judged.problems, notes: f.judged.notes, alongside: f.alongside, teardownErrors: f.teardownErrors, run: ctx.run }));
     if (f.outcome === "FAIL") process.exitCode = 1;
     return;
   }

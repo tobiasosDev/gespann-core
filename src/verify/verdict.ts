@@ -134,6 +134,8 @@ export interface Judged {
   /** What the run counts: the written verdict, or FAIL when the file is missing or rejected. */
   outcome: VerdictKind;
   problems: string[];
+  /** Progress diagnostics that do not change the outcome. */
+  notes?: string[];
   /** The recipe's outside services as this run used them; absent when the recipe lists none. */
   access?: AccessUse[];
   /** Data the repair set up for this run; absent when it set up none. */
@@ -154,6 +156,7 @@ type Entry = Record<string, unknown>;
 const object = (v: unknown): v is Entry => typeof v === "object" && v !== null && !Array.isArray(v);
 const string = (v: unknown): string => typeof v === "string" ? v : "";
 const nonempty = (v: unknown): v is string => string(v).trim().length > 0;
+const checkId = (v: unknown): string => typeof v === "number" && Number.isFinite(v) ? String(v) : string(v).trim();
 const listOf = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
 const proofFiles = (v: unknown): string[] => listOf(v).filter(nonempty);
 
@@ -180,10 +183,10 @@ function validateEntries(v: Entry, problems: string[]): void {
         requiredText(e, name, ["expect", "observed"]);
         if (!RESULTS.has(string(e.result))) problems.push(`${name} needs a result of pass, fail, blocked or not_applicable`);
         if (e.id != null) {
-          requiredText(e, name, ["id"]);
-          const id = string(e.id).trim();
-          if (id && ids.has(id)) problems.push(`check ID ${id} has more than one final result`);
-          if (id) ids.add(id);
+          const id = checkId(e.id);
+          if (!id) problems.push(`${name} needs an ID as nonempty text or a finite number`);
+          else if (ids.has(id)) problems.push(`check ID ${id} has more than one final result`);
+          else ids.add(id);
         }
         for (const field of ["fix", "gap", "pre_existing"]) {
           if (e[field] !== undefined) requiredText(e, name, [field]);
@@ -214,41 +217,40 @@ function validateEntries(v: Entry, problems: string[]): void {
   }
 }
 
-function readPlan(raw: string, file: string, problems: string[]): unknown {
+function readProgress(raw: string | undefined): unknown {
+  if (raw === undefined) return undefined;
   try {
     return JSON.parse(raw) as unknown;
   } catch {
-    problems.push(`${file} is not JSON. Write the plan as a JSON object with a checks array.`);
     return undefined;
   }
 }
 
-function validatePlan(attempt: { progress?: string; observedProgress?: string }, verdict: Entry, problems: string[]): void {
-  const snapshots: unknown[] = [];
-  if (attempt.observedProgress !== undefined) {
-    const observed = readPlan(attempt.observedProgress, "progress-observed.json", problems);
-    if (Array.isArray(observed)) snapshots.push(...observed);
-    else if (observed !== undefined) problems.push("progress-observed.json needs an array of plans");
+const isPlan = (v: unknown): v is { checks: unknown[] } => object(v) && Array.isArray(v.checks);
+
+function validatePlan(attempt: { progress?: string; observedProgress?: string }, verdict: Entry, problems: string[], notes: string[]): void {
+  const observed = readProgress(attempt.observedProgress);
+  const snapshots = listOf(observed).filter(isPlan);
+  if (attempt.observedProgress !== undefined && (!Array.isArray(observed) || snapshots.length !== observed.length)) {
+    notes.push("Ignored unreadable plans in progress-observed.json.");
   }
-  if (attempt.progress !== undefined) {
-    const final = readPlan(attempt.progress, "progress.json", problems);
-    if (final !== undefined) snapshots.push(final);
-  }
+  const final = readProgress(attempt.progress);
+  if (isPlan(final)) snapshots.push(final);
+  else notes.push(snapshots.length
+    ? "progress.json is missing or unreadable. Using the last observed plan."
+    : "progress.json is missing or unreadable. No plan is available to check.");
+
   const planned = new Map<string, { expect: string; status: string; focus: boolean; lastSeen: number }>();
   const planProblems: string[] = [];
   for (const [index, snapshot] of snapshots.entries()) {
-    if (!object(snapshot) || !Array.isArray(snapshot.checks)) {
-      planProblems.push("progress.json needs a checks array");
-      continue;
-    }
     const ids = new Set<string>();
     for (const [i, check] of snapshot.checks.entries()) {
       if (!object(check) || check.id == null) continue; // Legacy plans have no stable identity to reconcile.
-      if (!nonempty(check.id) || !nonempty(check.expect)) {
+      const id = checkId(check.id);
+      if (!id || !nonempty(check.expect)) {
         planProblems.push(`planned check ${i + 1} needs nonempty expect text and a nonempty ID if given`);
         continue;
       }
-      const id = check.id.trim();
       if (ids.has(id)) planProblems.push(`planned check ID ${id} is repeated. Give each planned check its own ID.`);
       ids.add(id);
       const previous = planned.get(id);
@@ -260,28 +262,37 @@ function validatePlan(attempt: { progress?: string; observedProgress?: string },
   }
   problems.push(...new Set(planProblems));
   const answers = new Map<string, Entry>();
-  let anonymous = 0;
+  const anonymous: string[] = [];
   for (const check of entriesOf(verdict, "checks")) {
-    if (!RESULTS.has(string(check.result)) || !nonempty(check.expect) || !nonempty(check.observed)) continue;
-    const id = string(check.id).trim();
+    const result = string(check.result);
+    if (!RESULTS.has(result) || !nonempty(check.expect) || !nonempty(check.observed)) continue;
+    const id = checkId(check.id);
     if (id) answers.set(id, check);
-    else anonymous++;
+    else anonymous.push(result);
   }
-  // A fully legacy verdict can still be judged without requiring IDs.
-  if (!answers.size && anonymous) return;
+  const legacy = !answers.size && anonymous.length > 0;
+  const open: string[] = [];
   for (const [id, { expect, status, focus, lastSeen }] of planned) {
-    if (!status && lastSeen !== snapshots.length - 1) continue;
+    const completed = RESULTS.has(status);
+    if ((!status && lastSeen !== snapshots.length - 1) || (legacy && !completed)) continue;
     const answer = answers.get(id);
     if (!answer) {
-      if (anonymous > 0) anonymous--;
-      else problems.push(`planned check ${id} (${expect}) has no final result. Use its ID in verdict.json.`);
+      const missing = `planned check ${id} (${expect}) has no final result. Use its ID in verdict.json.`;
+      if (!completed) open.push(missing);
+      else {
+        const match = anonymous.indexOf(status);
+        if (match < 0) problems.push(missing);
+        else anonymous.splice(match, 1);
+      }
       continue;
     }
     if (focus) answer.focus = true;
-    if (RESULTS.has(status) && answer.result !== status) {
+    if (completed && answer.result !== status) {
       problems.push(`planned check ${id} (${expect}) ended with ${status} in progress.json. Report that result in verdict.json.`);
     }
   }
+  // Only answers left over after matching recorded results can cover open checks.
+  problems.push(...open.slice(anonymous.length));
 }
 
 function validateSkip(v: Entry, problems: string[]): void {
@@ -315,10 +326,11 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   }
   if (!object(v)) return { verdict: null, outcome: "FAIL", problems: ["verdict.json is not an object"] };
   const problems: string[] = [];
+  const notes: string[] = [];
   validateEntries(v, problems);
   validateSkip(v, problems);
   if (!KINDS.has(string(v.verdict))) problems.push("verdict must be PASS, FAIL, BLOCKED or SKIP");
-  validatePlan(attempt, v, problems);
+  validatePlan(attempt, v, problems, notes);
   // The repair merge can substitute a result from the first test or discard an entry from the second.
   const entries = problems.length || !attempt.settled ? v : mergeSettled(attempt.settled, v);
   const written = string(entries.verdict);
@@ -327,7 +339,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     const result = string(c.result);
     if (!RESULTS.has(result)) continue;
     const proof = c.proof === undefined ? undefined : proofFiles(c.proof);
-    const id = string(c.id).trim();
+    const id = checkId(c.id);
     const fix = result === "blocked" && typeof c.fix === "string" && c.fix.trim() ? c.fix.trim() : undefined;
     const gap = fix && c.gap !== undefined && c.gap !== null ? string(c.gap) : undefined;
     if (gap !== undefined && !GAPS.has(gap)) problems.push(`check gap ${JSON.stringify(gap)} is not setup or data`);
@@ -431,7 +443,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   const all = [...proof, ...checks.flatMap((c) => c.proof ?? []), ...goals.flatMap((g) => g.proof ?? []), ...refs.flatMap((r) => r.proof ?? [])];
   const missing = [...new Set(all.filter((f) => f.includes("/") || f.startsWith(".") || !proofExists(f)))];
   if (missing.length) problems.push(`proof files missing: ${missing.join(", ")}`);
-  return { verdict, outcome: problems.length ? "FAIL" : (kind as VerdictKind), problems };
+  return { verdict, outcome: problems.length ? "FAIL" : (kind as VerdictKind), problems, ...(notes.length ? { notes } : {}) };
 }
 
 /** Where the orchestrator leaves what the first test settled, in the second test's work dir. */

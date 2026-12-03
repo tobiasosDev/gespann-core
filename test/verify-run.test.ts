@@ -234,6 +234,54 @@ test("legacy plans and verdicts without IDs keep their original verdict rules", 
   }
 });
 
+test("anonymous passing answers cannot cover failed planned checks", async (t) => {
+  const home = { id: "home", expect: "Open home", result: "pass", observed: "Home opened" };
+  const save = { id: "save", expect: "Save invoice", result: "fail" };
+  const anonymous = { expect: "Browse recent invoices", result: "pass", observed: "List loaded" };
+  for (const [name, first] of [["no IDs", { ...home, id: undefined }], ["mixed IDs", home]] as const) {
+    await t.test(name, () => {
+      const raw = JSON.stringify({ verdict: "PASS", summary: "Home opened", checks: [first, anonymous], proof: ["a.png"] });
+      const progress = JSON.stringify({ checks: [home, save] });
+      const judged = judge(raw, () => true, [], [], [], [], { progress });
+      assert.equal(judged.outcome, "FAIL");
+      assert.match(judged.problems.join("\n"), /planned check save .* has no final result/);
+    });
+  }
+});
+
+test("reworded anonymous results cover matching planned results one at a time", () => {
+  const home = { id: "home", expect: "Open home", result: "pass", observed: "Home opened" };
+  const retry = { id: "retry", expect: "Retry loading invoices", result: "running" };
+  const save = { id: "save", expect: "Save invoice", result: "fail" };
+  const answer = { expect: "Writing a new invoice fails", observed: "Error 500", result: "fail" };
+  const raw = JSON.stringify({ verdict: "FAIL", summary: "Saving failed", checks: [home, answer, { ...home, id: undefined }] });
+  const check = (planned: object[]) => judge(raw, () => true, [], [], [], [], { progress: JSON.stringify({ checks: planned }) });
+  assert.deepEqual(check([home, retry, save]).problems, []);
+  assert.match(check([home, save, { ...save, id: "export", expect: "Export invoice" }]).problems.join("\n"), /planned check export .* has no final result/);
+});
+
+test("unusable progress leaves a note and does not invalidate a verdict", () => {
+  const raw = JSON.stringify({ verdict: "SKIP", summary: "Covered by CI" });
+  for (const progress of ['{"now":"nothing to test"}', '{"checks":[', "null", undefined]) {
+    const judged = judge(raw, () => true, [], [], [], [], { progress });
+    assert.equal(judged.outcome, "SKIP", progress);
+    assert.deepEqual(judged.problems, []);
+    assert.match(judged.notes?.join("\n") ?? "", /progress\.json.*no plan/i);
+  }
+});
+
+test("numeric check IDs match string IDs in progress and verdict", () => {
+  const check = { expect: "Open home", observed: "Opened", result: "pass" };
+  for (const [planId, verdictId] of [[0, "0"], ["2", 2]] as const) {
+    const raw = JSON.stringify({ verdict: "PASS", summary: "Opened", proof: ["a.png"], checks: [{ ...check, id: verdictId }] });
+    const progress = JSON.stringify({ checks: [{ ...check, id: planId }] });
+    const judged = judge(raw, () => true, [], [], [], [], { progress });
+    assert.deepEqual(judged.problems, []);
+    assert.equal(judged.outcome, "PASS");
+    assert.equal(judged.verdict?.checks[0]?.id, String(verdictId));
+  }
+});
+
 test("a planned ID must keep its terminal result even if the verdict rewrites the expectation", () => {
   const save = { id: "save", expect: "[Phone] Save invoice", result: "fail" };
   const verdict = { verdict: "PASS", summary: "Saved", proof: ["a.png"] };
@@ -320,17 +368,19 @@ test("finish reconciles the observed plan after deletion or replacement of progr
   writeFileSync(join(c.work, "progress-observed.json"), JSON.stringify([
     { checks: [home, { ...save, result: null }] },
     { checks: [home, { ...save, result: "fail" }] },
+    null,
   ]));
   writeFileSync(join(c.out, "home.png"), PNG);
   const verdictFile = join(c.out, "verdict.json");
   const pass = { verdict: "PASS", summary: "Home opened", checks: [home], proof: ["home.png"] };
   writeFileSync(verdictFile, JSON.stringify(pass));
-  writeFileSync(progressFile, JSON.stringify({ checks: [home] }));
-  for (const deleted of [false, true]) {
-    if (deleted) unlinkSync(progressFile);
+  for (const progress of [JSON.stringify({ checks: [home] }), '{"checks":[', undefined]) {
+    if (progress === undefined) unlinkSync(progressFile);
+    else writeFileSync(progressFile, progress);
     const f = await finish(c, r, 0);
     assert.equal(f.outcome, "FAIL");
     assert.match(f.judged.problems.join("\n"), /planned check save .* has no final result/);
+    assert.doesNotMatch(f.judged.problems.join("\n"), /is not JSON|needs a checks array/);
   }
   writeFileSync(progressFile, JSON.stringify({ checks: [home] }));
   writeFileSync(verdictFile, JSON.stringify({ ...pass, checks: [home, { ...save, observed: "Saved", result: "pass" }] }));
