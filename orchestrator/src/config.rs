@@ -95,7 +95,10 @@ impl CheckoutTransport {
         let proxy = get("PROXY").map(|raw| {
             let url = checkout_url(&raw).filter(|u| matches!(u.scheme(), "http" | "https") && u.path() == "/")
                 .with_context(|| format!("{} must be an HTTP(S) proxy URL without credentials", setting("PROXY")))?;
-            Ok::<_, anyhow::Error>(url.origin().ascii_serialization())
+            // Keep the port explicit: Git hands a port-less proxy to libcurl, which then uses its own
+            // default proxy port (1080) instead of the scheme's, so `http://proxy:80` must stay `:80`.
+            let port = url.port_or_known_default().context("unreachable: http(s) has a default port")?;
+            Ok::<_, anyhow::Error>(format!("{}://{}:{port}", url.scheme(), url.host().context("checked above")?))
         }).transpose()?;
         let loopback = get("ALLOW_HTTP_LOOPBACK").as_deref() == Some("1");
         let mirror = get("MIRROR").map(|raw| {
@@ -504,9 +507,35 @@ mod tests {
         assert_eq!(ssh.proxy, None);
         assert_eq!(ssh.mirror.as_deref(), Some("https://mirror.example.test/github/"));
         assert_eq!(ssh.extra_ca_dir.as_deref(), Some("/etc/certs/extra"));
-        assert_eq!(mac.proxy.as_deref(), Some("https://mac-proxy.example.test"));
+        assert_eq!(mac.proxy.as_deref(), Some("https://mac-proxy.example.test:443"));
         assert_eq!(mac.ca_bundle, docker.ca_bundle);
         assert_eq!(mac.extra_ca_dir, None);
+    }
+
+    #[test]
+    fn checkout_proxy_keeps_the_port_the_operator_wrote() {
+        for (raw, stored) in [
+            ("http://proxy.example.test:80", "http://proxy.example.test:80"),
+            ("http://proxy.example.test:80/", "http://proxy.example.test:80"),
+            ("http://proxy.example.test", "http://proxy.example.test:80"),
+            ("http://proxy.example.test/", "http://proxy.example.test:80"),
+            ("http://proxy.example.test:8080", "http://proxy.example.test:8080"),
+            ("https://proxy.example.test:443", "https://proxy.example.test:443"),
+            ("https://proxy.example.test", "https://proxy.example.test:443"),
+            ("https://proxy.example.test:8443/", "https://proxy.example.test:8443"),
+            ("HTTP://Proxy.Example.Test:3128", "http://proxy.example.test:3128"),
+            ("http://10.0.0.5:80", "http://10.0.0.5:80"),
+            ("http://[::1]:80", "http://[::1]:80"),
+            ("http://[2001:db8::1]", "http://[2001:db8::1]:80"),
+            ("https://[2001:db8::1]:3129/", "https://[2001:db8::1]:3129"),
+        ] {
+            let c = cfg(&[("CHECKOUT_GIT_PROXY", raw)]).unwrap();
+            assert_eq!(c.checkout_transport("linux:docker").proxy.as_deref(), Some(stored), "{raw}");
+        }
+        for bad in ["http://user:secret@proxy.example.test:80", "http://user@proxy.example.test/", "socks5://proxy.example.test:1080", "http://proxy.example.test:80/path"] {
+            let e = cfg(&[("CHECKOUT_GIT_PROXY", bad)]).unwrap_err().to_string();
+            assert!(e.contains("CHECKOUT_GIT_PROXY") && !e.contains("secret"), "{e}");
+        }
     }
 
     #[test]

@@ -349,11 +349,14 @@ export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 G
 rm -f -- {legacy_token}
 repo={repo}
 dot_git={dot_git}
-test ! -L "$repo" && test ! -L "$dot_git" || exit 1
+changed() {{ echo "Code in this sandbox changed the checkout ($1). Delete the sandbox and run again." >&2; exit 1; }}
+test ! -L "$repo" || changed "the repository folder is a symlink"
+test ! -L "$dot_git" || changed ".git is a symlink"
 if [ -d "$dot_git" ]; then
-    test ! -e "$dot_git/commondir" && test ! -L "$dot_git/commondir" || exit 1
+    # The fetch no longer honours repository-local redirection of its Git directory.
+    test ! -e "$dot_git/commondir" && test ! -L "$dot_git/commondir" || changed ".git/commondir exists"
     cfg="$dot_git/config"
-    test ! -d "$cfg"
+    test ! -d "$cfg" || changed ".git/config is a folder"
     clean=$(mktemp "$dot_git/config.gespann.XXXXXX")
     trap 'rm -f -- "$clean"' EXIT
     {{
@@ -393,30 +396,55 @@ pub(crate) async fn git(cx: &Cx<'_>, b: &Sbx, p: &Project, command: &str, timeou
     let r = result.map_err(|_| anyhow!("The sandbox did not finish the GitHub checkout command. Try the run again."))?;
     if r.exit_code != Some(0) {
         let output = format!("{}{}", r.stdout, r.stderr).replace(&basic, "[redacted]").replace(&token, "[redacted]");
+        if output.trim().is_empty() {
+            bail!("GitHub checkout failed: the sandbox's Git command exited with code {} and printed nothing. Try the run again; if it fails again, delete the sandbox.",
+                r.exit_code.map_or("unknown".into(), |c| c.to_string()));
+        }
         bail!("GitHub checkout failed: {}{}", checkout_transport_hint(&output, transport), tail(&output, 1500));
     }
     Ok(())
 }
 
-fn checkout_transport_hint(output: &str, transport: &CheckoutTransport) -> &'static str {
+/// One plain sentence naming the cause and the one setting that would help. It never suggests
+/// setting an option that is already in effect; it says to check that option instead.
+fn checkout_transport_hint(output: &str, transport: &CheckoutTransport) -> String {
     let output = output.to_ascii_lowercase();
-    if output.contains("resolve proxy") {
-        "The sandbox could not resolve the proxy. Check CHECKOUT_GIT_PROXY and the sandbox's DNS. "
-    } else if ["ssl certificate", "tls certificate", "certificate verify", "certificate verification",
+    let has = |needles: &[&str]| needles.iter().any(|n| output.contains(n));
+    let host = |url: &str| reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+    let hint = if output.contains("resolve proxy") {
+        if transport.proxy.is_some() {
+            "The sandbox could not resolve the proxy host. Check CHECKOUT_GIT_PROXY and the sandbox's DNS.".to_string()
+        } else {
+            "The sandbox could not resolve the proxy host from its own proxy environment (HTTPS_PROXY or ALL_PROXY). Set CHECKOUT_GIT_PROXY to a proxy the sandbox can reach.".to_string()
+        }
+    } else if has(&["ssl certificate", "tls certificate", "certificate verify", "certificate verification",
         "server certificate", "certificate signer", "error setting certificate",
-        "self-signed certificate", "unable to get local issuer certificate"]
-        .iter().any(|message| output.contains(message)) {
-        "The sandbox could not verify a TLS certificate. Check CHECKOUT_GIT_CA_BUNDLE or CHECKOUT_GIT_EXTRA_CA_DIR. "
-    } else if output.contains("could not resolve host") || output.contains("resolving timed out") {
-        "The sandbox could not resolve the Git host. Check its DNS or set CHECKOUT_GIT_MIRROR or CHECKOUT_GIT_PROXY. "
-    } else if ["connect tunnel", "proxy connect", "proxy authentication", "returned error: 407"]
-        .iter().any(|message| output.contains(message))
+        "self-signed certificate", "unable to get local issuer certificate"]) {
+        match (&transport.ca_bundle, &transport.extra_ca_dir) {
+            (Some(_), _) => "The sandbox could not verify a TLS certificate. Check that the file in CHECKOUT_GIT_CA_BUNDLE exists in the sandbox and contains the CA that signed the Git server's and proxy's certificates.",
+            (None, Some(_)) => "The sandbox could not verify a TLS certificate. Check that CHECKOUT_GIT_EXTRA_CA_DIR exists in the sandbox and holds the CA that signed the Git server's certificate.",
+            (None, None) => "The sandbox could not verify a TLS certificate. Set CHECKOUT_GIT_CA_BUNDLE to a PEM bundle in the sandbox that contains your CA.",
+        }.to_string()
+    } else if has(&["could not resolve host", "resolving timed out"]) {
+        if let Some(mirror) = &transport.mirror {
+            format!("The sandbox could not resolve the CHECKOUT_GIT_MIRROR host ({}). Check the sandbox's DNS for that host.", host(mirror))
+        } else if transport.proxy.is_some() {
+            "The sandbox resolved the Git host itself instead of using CHECKOUT_GIT_PROXY. Remove github.com from NO_PROXY in the sandbox's environment.".to_string()
+        } else {
+            "The sandbox could not resolve the Git host. If it reaches GitHub only through a proxy, set CHECKOUT_GIT_PROXY.".to_string()
+        }
+    } else if has(&["connect tunnel", "proxy connect", "proxy authentication", "returned error: 407"])
         || (transport.proxy.is_some() && output.contains("failed to connect"))
     {
-        "The sandbox could not fetch through the proxy. Check CHECKOUT_GIT_PROXY and proxy access from the sandbox. "
+        if transport.proxy.is_some() {
+            "The sandbox could not fetch through the proxy. Check CHECKOUT_GIT_PROXY (host and port) and that the proxy allows the sandbox without a login.".to_string()
+        } else {
+            "The sandbox could not fetch through the proxy from its own environment (HTTPS_PROXY or ALL_PROXY). Set CHECKOUT_GIT_PROXY to a proxy that allows the sandbox.".to_string()
+        }
     } else {
-        ""
-    }
+        String::new()
+    };
+    if hint.is_empty() { hint } else { format!("{hint} ") }
 }
 
 fn github_url(p: &Project) -> String {
@@ -1123,17 +1151,74 @@ mod tests {
 
     #[test]
     fn checkout_transport_errors_name_the_setting() {
-        let transport = CheckoutTransport { proxy: Some("http://proxy.example.test".into()), ..Default::default() };
+        let transport = CheckoutTransport { proxy: Some("http://proxy.example.test:80".into()), ..Default::default() };
         for (error, setting) in [
-            ("fatal: Could not resolve host: github.com", "CHECKOUT_GIT_MIRROR"),
+            ("fatal: Could not resolve host: github.com", "NO_PROXY"),
             ("fatal: Could not resolve proxy: proxy.example.test", "CHECKOUT_GIT_PROXY"),
             ("fatal: CONNECT tunnel failed, response 407", "CHECKOUT_GIT_PROXY"),
             ("fatal: Failed to connect to proxy.example.test port 8080", "CHECKOUT_GIT_PROXY"),
             ("fatal: SSL certificate problem: unable to get local issuer certificate", "CHECKOUT_GIT_CA_BUNDLE"),
         ] {
-            assert!(checkout_transport_hint(error, &transport).contains(setting));
+            assert!(checkout_transport_hint(error, &transport).contains(setting), "{error}");
         }
         assert!(checkout_transport_hint("fatal: remote ref not found", &transport).is_empty());
+    }
+
+    /// Each hint names the cause and one setting. A setting already in effect is something to
+    /// check, never something to "set".
+    #[test]
+    fn checkout_hints_never_suggest_a_setting_already_in_effect() {
+        let none = CheckoutTransport::default();
+        let proxy = CheckoutTransport { proxy: Some("http://proxy.example.test:80".into()), ..Default::default() };
+        let mirror = CheckoutTransport { mirror: Some("https://mirror.example.test/github/".into()), ..proxy.clone() };
+        let ca = CheckoutTransport { ca_bundle: Some("/etc/ca.pem".into()), ..Default::default() };
+        let dns = "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com";
+        let mirror_dns = "fatal: unable to access 'https://mirror.example.test/github/o/r.git/': Could not resolve host: mirror.example.test";
+        let tls = "fatal: unable to access 'https://github.com/o/r.git/': server certificate verification failed. CAfile: /etc/ca.pem";
+        let tunnel = "fatal: unable to access 'https://github.com/o/r.git/': CONNECT tunnel failed, response 403";
+        let cases: [(&str, &CheckoutTransport, &[&str], &[&str]); 7] = [
+            (dns, &none, &["resolve the Git host", "set CHECKOUT_GIT_PROXY"], &[]),
+            (dns, &proxy, &["NO_PROXY"], &["set CHECKOUT_GIT_PROXY", "set CHECKOUT_GIT_MIRROR"]),
+            (mirror_dns, &mirror, &["CHECKOUT_GIT_MIRROR host (mirror.example.test)", "DNS"], &["set CHECKOUT_GIT_MIRROR", "set CHECKOUT_GIT_PROXY"]),
+            (tls, &none, &["Set CHECKOUT_GIT_CA_BUNDLE"], &[]),
+            (tls, &ca, &["Check that the file in CHECKOUT_GIT_CA_BUNDLE"], &["Set CHECKOUT_GIT_CA_BUNDLE"]),
+            (tunnel, &none, &["HTTPS_PROXY", "Set CHECKOUT_GIT_PROXY"], &[]),
+            (tunnel, &proxy, &["Check CHECKOUT_GIT_PROXY"], &["Set CHECKOUT_GIT_PROXY"]),
+        ];
+        for (error, transport, wanted, unwanted) in cases {
+            let hint = checkout_transport_hint(error, transport);
+            for w in wanted { assert!(hint.contains(w), "{hint:?} lacks {w:?}"); }
+            for u in unwanted { assert!(!hint.to_lowercase().contains(&u.to_lowercase()), "{hint:?} has {u:?}"); }
+        }
+    }
+
+    /// A checkout blocked by a guard says why. Pins that the fetch no longer honours
+    /// repository-local redirection of its Git directory.
+    #[test]
+    fn checkout_guards_refuse_with_a_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut b = test_sbx();
+        b.repo = root.join("repo").to_string_lossy().into_owned();
+        b.gespann = root.to_string_lossy().into_owned();
+        let repo = q(&b.repo);
+        let other = q(root.join("other.git").to_str().unwrap());
+        sh(root, &format!(
+            "git init --quiet {repo} && git init --quiet --bare {other} &&
+             git -C {other} config http.proxy http://planted.example.test:1 &&
+             printf '%s\n' {other} > {repo}/.git/commondir"
+        ));
+        let script = github_git_script(&b, "https://github.com/o/r.git", &format!("-C {repo} config --get http.proxy"), "t", &CheckoutTransport::default());
+        let out = std::process::Command::new("sh").args(["-c", &script]).current_dir(root).output().unwrap();
+        assert!(!out.status.success());
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(text.contains(".git/commondir exists") && text.contains("Delete the sandbox"), "{text}");
+        assert!(!text.contains("planted"), "{text}");
+
+        sh(root, &format!("rm {repo}/.git/commondir && mv {repo}/.git {repo}/real.git && ln -s real.git {repo}/.git"));
+        let out = std::process::Command::new("sh").args(["-c", &script]).current_dir(root).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(".git is a symlink"));
     }
 
     /// The lite flow with real git: the UI's `git bundle create --branches` on the host's repository, the

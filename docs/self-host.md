@@ -142,15 +142,31 @@ Set these variables on the **orchestrator** and restart it. They apply to the sa
 
 | Variable | Value |
 |---|---|
-| `CHECKOUT_GIT_PROXY` | HTTP(S) proxy URL without embedded credentials, e.g. `http://proxy.example.com:8080`. Uses Git's `http.proxy`. |
+| `CHECKOUT_GIT_PROXY` | HTTP(S) proxy URL without embedded credentials or a path, e.g. `http://proxy.example.com:8080`. Uses Git's `http.proxy`. The port you write is kept; without one, gespann uses 80 for `http://` and 443 for `https://`. The proxy must allow the sandbox without a login. |
 | `CHECKOUT_GIT_CA_BUNDLE` | Absolute path inside the sandbox to a PEM bundle used for TLS verification of the Git server and any HTTPS proxy. |
 | `CHECKOUT_GIT_EXTRA_CA_DIR` | Absolute path inside the sandbox to a directory with extra CA certificates for the Git server. Requires a Git/libcurl TLS backend that supports `http.sslCAPath`. For OpenSSL, index the PEM certificates with `openssl rehash`. |
-| `CHECKOUT_GIT_MIRROR` | HTTPS base URL, e.g. `https://mirror.example.com/github/`. Git fetches `https://github.com/owner/repo.git` from `https://mirror.example.com/github/owner/repo.git`. The mirror must serve the base branches, PR head refs (`refs/pull/*/head`), and commits the run fetches. Protect private mirrors at the network boundary. Checkout does not forward the GitHub App token to the mirror. |
+| `CHECKOUT_GIT_MIRROR` | HTTPS base URL, e.g. `https://mirror.example.com/github/`. Git fetches `https://github.com/owner/repo.git` from `https://mirror.example.com/github/owner/repo.git`. The mirror must serve the base branches, PR head refs (`refs/pull/*/head`), and commits the run fetches. Checkout does not forward the GitHub App token to the mirror. See [What a mirror exposes](#what-a-mirror-exposes). |
 | `CHECKOUT_GIT_ALLOW_HTTP_LOOPBACK` | `1` permits HTTP mirrors at localhost or a loopback IP for local fixtures. The sandbox connects directly to a loopback mirror, bypassing its proxy. |
 
 Prefix any of these variables with `DOCKER_`, `SSH_`, `REMOTE_`, `MACOS_SSH_`, or `MACOS_REMOTE_` to override it for that provider. Each unset override inherits the instance value. An empty override clears the inherited option. Provision CA files through the sandbox image or operator-managed read-only mounts outside the checkout.
 
-Checkout ignores the sandbox's system and global Git config, including its proxy, CA and `url.*.insteadOf` settings. Provider-supplied curl proxy variables such as `HTTPS_PROXY`, `https_proxy`, `ALL_PROXY` and `NO_PROXY` still apply as libcurl normally handles them. Git-specific variables such as `GIT_SSL_CAINFO` and `GIT_PROXY_SSL_CAINFO` are cleared. If only the sandbox needs a proxy or private CA, configure it here. A DNS, proxy, or certificate failure in the run names the settings to check.
+Checkout ignores the sandbox's system and global Git config, including its proxy, CA and `url.*.insteadOf` settings. Provider-supplied curl proxy variables such as `HTTPS_PROXY`, `https_proxy`, `ALL_PROXY` and `NO_PROXY` still apply as libcurl normally handles them. Git-specific variables such as `GIT_SSL_CAINFO` and `GIT_PROXY_SSL_CAINFO` are cleared. A DNS, proxy, or certificate failure in the run names the cause and the one setting to check.
+
+### What a mirror exposes
+
+A mirror cannot ask the checkout for a login: gespann sends it no credentials, and a mirror that answers with a login request fails the checkout. So the mirror can be protected only by who can reach it on the network, and **every program running in any sandbox that can reach the mirror can read everything the mirror serves**. That includes the code of earlier PRs and of other projects' PRs in sandboxes on the same provider. A direct GitHub checkout does not have this exposure: its token reads one repository and is revoked after the fetch.
+
+- Serve from a mirror only repositories that every project using that sandbox provider may read, for example public repositories or one organisation's code that all its projects share anyway.
+- Keep projects with different readers apart: give each provider its own mirror or mirror path with `<PROVIDER>_CHECKOUT_GIT_MIRROR` (for example `DOCKER_CHECKOUT_GIT_MIRROR`), and let the mirror or the network enforce that each provider's sandboxes reach only their own.
+- Leave `CHECKOUT_GIT_MIRROR` unset for projects whose code must stay readable only by their own runs; they then use the per-repository GitHub token.
+
+### What these settings do not cover
+
+These settings apply only to the project's clone and fetch. Everything else in the sandbox uses the sandbox's own network setup: the runner install at the start of each job (a `git clone` and `git fetch` of `https://github.com/tobiasosDev/gespann-core.git`, then `npm ci` from the npm registry), Codex, and every recipe command. A sandbox that reaches GitHub or npm only through a proxy, private CA or mirror therefore also needs, in its image or provider environment:
+
+- `HTTPS_PROXY` (and `NO_PROXY` for internal hosts) in the sandbox environment. Git, npm and Codex honour it. Checkout honours it too unless `CHECKOUT_GIT_PROXY` overrides it.
+- Your CA in the image's system certificate store, which Git and npm use by default (or `NODE_EXTRA_CA_CERTS` for Node).
+- If the sandbox cannot reach github.com at all: a Git `url.<mirror>.insteadOf=https://github.com/tobiasosDev/gespann-core.git` in the image's system or global Git config, with a mirror of gespann-core, and an npm `registry` setting for your registry mirror. Checkout ignores that Git config, so set `CHECKOUT_GIT_MIRROR` as well.
 
 Gespann's GitHub integration currently targets GitHub.com. GitHub Enterprise Server would require configurable UI API (`https://<host>/api/v3`), App setup and OAuth endpoints, and a canonical Git remote and checkout credential scope for that host. Those endpoints are currently fixed. A checkout mirror still uses GitHub.com for the App, PR metadata, and checks.
 
