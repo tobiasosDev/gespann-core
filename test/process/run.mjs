@@ -59,7 +59,7 @@ const cases = [
     },
   },
   { name: "manifest PASS with colliding names", outcomes: ["PASS"], manifest: "present", conclusion: "success" },
-  { name: "manifest missing cited screenshot", outcomes: ["PASS"], manifest: "missing", conclusion: "neutral" },
+  { name: "manifest missing cited screenshot", outcomes: ["PASS"], manifest: "missing", conclusion: "success" },
   { name: "manifest PASS on a path-only adapter", outcomes: ["PASS"], manifest: "present", oldAdapter: true, conclusion: "success",
     assertPublished(w) {
       for (const files of w.sb.boxes.values()) assert.ok([...files.keys()].every(path => !path.startsWith("/tmp/gespann-proof-")));
@@ -67,7 +67,7 @@ const cases = [
   },
   { name: "manifest FAIL", outcomes: ["FAIL"], manifest: "present", conclusion: "neutral" },
   { name: "previous server with complete proof", outcomes: ["PASS"], manifest: "present", oldServer: true, conclusion: "success" },
-  { name: "previous server with missing proof", outcomes: ["PASS"], manifest: "missing", oldServer: true, conclusion: "neutral" },
+  { name: "previous server with missing proof", outcomes: ["PASS"], manifest: "missing", oldServer: true, conclusion: "success" },
   { name: "FAIL with the gate off", outcomes: ["FAIL"], conclusion: "neutral" },
   { name: "tester crash without a verdict", outcomes: ["crash"], conclusion: "neutral" },
   {
@@ -271,12 +271,16 @@ test("signed GitHub webhook through the real server and worker", { concurrency: 
       const run = w.run();
       const judged = JSON.parse(run.verdict);
       const missing = scenario.manifest === "missing";
-      assert.equal(run.outcome, missing ? "BLOCKED" : scenario.outcomes[0]);
+      assert.equal(run.outcome, scenario.outcomes[0]);
       assert.deepEqual(checkHistory(w, run.head), history(run.head, scenario.conclusion));
       assert.equal(w.gh.comments.length, 1);
       assert.deepEqual(judged.verdict.proof, missing ? ["file-0.png"] : ["file-0.png", "file-1.png"]);
-      if (missing) assert.match(w.gh.comments[0], /Proof incomplete[\s\S]*file-0\.png/);
-      if (scenario.oldServer) assert.match(w.job().log, /Older server/);
+      if (missing) {
+        assert.match(w.gh.comments[0], /Could not show all proof[\s\S]*file-0\.png/);
+        assert.deepEqual(judged.problems, []);
+        assert.equal(judged.proofWarnings.length, 1);
+      }
+      if (scenario.oldServer) assert.match(w.job().log, /Server has no proof judge/);
       const expected = [png, Buffer.concat([png, Buffer.from("second")])];
       for (const [i, file] of judged.verdict.proof.entries()) {
         const response = await fetch(`${w.origin}/proof/${run.token}/${file}`);

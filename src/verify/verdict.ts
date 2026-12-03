@@ -132,6 +132,8 @@ export interface DataState {
 
 export interface Judged {
   proofManifest?: ProofManifest;
+  /** Visual evidence that could not be shown, separate from validation errors. */
+  proofWarnings?: string[];
   cuts?: { from: string; id: string; file: string }[];
   attachments?: { path: string; file: string }[];
   /** The verdict as written, when it was readable at all. */
@@ -308,8 +310,8 @@ function validateSkip(v: Entry, problems: string[]): void {
 }
 
 /**
- * Validates `verdict.json`. A verdict that breaks its own rules (PASS without proof,
- * BLOCKED with a failed check, proof files that do not exist) counts as FAIL. `issues` are the
+ * Validates `verdict.json`. A verdict that contradicts its checks (e.g. BLOCKED with a failed
+ * check) counts as FAIL. Missing visual evidence is reported separately. `issues` are the
  * linked issues the tester was given: each needs a goal, and a missed goal fails the PR. A failed
  * check marked `pre_existing` behaves the same on the base branch: it never fails the PR, unless it is a
  * focus check (`focus` there, or its text among `focus`, the focus checks of progress.json): a check of
@@ -332,6 +334,7 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
   if (!object(v)) return { verdict: null, outcome: "FAIL", problems: ["verdict.json is not an object"] };
   const problems: string[] = [];
   const notes: string[] = [];
+  const proofWarnings: string[] = [];
   validateEntries(v, problems);
   validateSkip(v, problems);
   if (!KINDS.has(string(v.verdict))) problems.push("verdict must be PASS, FAIL, BLOCKED or SKIP");
@@ -385,7 +388,7 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
         const own = checks.filter((c) => c.flag === f.flag && c.state === st && c.result !== "not_applicable");
         if (!own.length) problems.push(`flag ${f.flag} tested without a check with it ${st}`);
         // The run page and PR comment put the two states side by side: a state the copy reached needs a picture.
-        else if (own.some((c) => c.result !== "blocked") && !own.some((c) => c.proof?.some((x) => IMAGE.test(x)))) problems.push(`flag ${f.flag} tested ${st} without a screenshot`);
+        else if (own.some((c) => c.result !== "blocked") && !own.some((c) => c.proof?.some((x) => IMAGE.test(x)))) proofWarnings.push(`flag ${f.flag} tested ${st} without a screenshot`);
       }
     } else if (!f.why) problems.push(`flag ${f.flag} not tested without saying why`);
   }
@@ -416,7 +419,7 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
   for (const r of refs) {
     if (!references.includes(r.image)) problems.push(`reference ${JSON.stringify(r.image)}, which is no image the tester was given`);
     // The run page and PR comment show the target next to the copy: a comparison needs the picture it was made with.
-    if (r.target && (r.result === "met" || r.result === "missed") && !r.proof?.some((x) => IMAGE.test(x))) problems.push(`image ${r.image} compared without a screenshot of the copy`);
+    if (r.target && (r.result === "met" || r.result === "missed") && !r.proof?.some((x) => IMAGE.test(x))) proofWarnings.push(`image ${r.image} compared without a screenshot of the copy`);
   }
   const targets = refs.filter((r) => r.target);
   const proof = proofFiles(entries.proof);
@@ -432,7 +435,7 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
     if (checks.some((c) => c.result !== "pass" && c.result !== "not_applicable" && !preExisting(c))) problems.push("PASS with a check that did not pass");
     if (goals.some((g) => g.result !== "met")) problems.push("PASS with an issue goal that was not met");
     if (targets.some((r) => r.result !== "met")) problems.push("PASS with a target image the copy does not match");
-    if (!proof.some((f) => IMAGE.test(f))) problems.push("PASS without a screenshot in proof");
+    if (!proof.some((f) => IMAGE.test(f))) proofWarnings.push("PASS without a screenshot in proof");
   } else if (kind === "BLOCKED") {
     if (!checks.some((c) => c.result === "blocked") && !blockedGoal) problems.push("BLOCKED without a blocked check");
     if (checks.some(failed)) problems.push("BLOCKED with a failed check");
@@ -445,11 +448,11 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
     if (issues.length && (!goals.length || goals.some((g) => g.result !== "met"))) problems.push("SKIP although the PR resolves an issue whose goal was not met");
     if (targets.some((r) => r.result !== "met")) problems.push("SKIP although a target image was not matched");
   }
-  if (proofExists) problems.push(...missingProofProblems(verdict, proofExists));
-  return { verdict, outcome: problems.length ? "FAIL" : (kind as VerdictKind), problems, ...(notes.length ? { notes } : {}) };
+  if (proofExists) proofWarnings.push(...missingProofWarnings(verdict, proofExists));
+  return { verdict, outcome: problems.length ? "FAIL" : (kind as VerdictKind), problems, ...(notes.length ? { notes } : {}), ...(proofWarnings.length ? { proofWarnings } : {}) };
 }
 
-export function missingProofProblems(verdict: Verdict, exists: (file: string) => boolean): string[] {
+export function missingProofWarnings(verdict: Verdict, exists: (file: string) => boolean): string[] {
   const paths = new Set(proofGroups(verdict).flatMap(group => group.proof ?? []));
   const missing = [...paths].filter(path => !proofPath(path) || !exists(path));
   return missing.length ? [`proof files missing: ${missing.join(", ")}`] : [];

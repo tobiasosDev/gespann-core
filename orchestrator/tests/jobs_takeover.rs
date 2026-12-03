@@ -30,6 +30,7 @@ struct State {
     execs: Vec<String>,
     recordings: usize,
     files: HashMap<String, Vec<u8>>,
+    collection_files: Vec<&'static str>,
     /// The fake tester runs until this is set.
     tester_done: bool,
     /// Status polls of the tester's process.
@@ -216,6 +217,8 @@ impl Sandboxes for FakeSandboxes {
             }
         } else if command.contains("test -f") && (command.contains("state.json") || (command.contains("/project/verify.yml") && self.state(|s| s.missing_saved_recipe))) {
             CommandResult { exit_code: Some(1), ..ok("") }
+        } else if command.contains("printf '%s %s\\n'") {
+            ok(&self.state(|s| s.collection_files.iter().map(|file| format!("3 {file}\n")).collect::<String>()))
         } else if command.contains("rev-parse --verify") {
             // main moved on since GitHub's base commit of the PR.
             ok(&format!("{}\n", "d".repeat(40)))
@@ -963,6 +966,7 @@ async fn claimed_run(same: bool) -> World {
     let w = world("run", None).await;
     w.sb.state(|s| {
         s.claim = Some(same);
+        s.collection_files = vec!["a.png", "b.png", "base-total.png"];
         s.tester_done = true;
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
@@ -1015,6 +1019,7 @@ async fn unconfirmed_teardown_leaves_base_claims_as_failures() {
         s.claim = Some(false);
         s.tester_done = true;
         s.finish_without_summary = true;
+        s.collection_files = vec!["a.png", "b.png"];
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
@@ -1036,6 +1041,7 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
         s.tester_done = true;
         s.gap = true;
         s.mixed = true;
+        s.collection_files = vec!["a.png", "first-login.png", "first-cart.png"];
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
@@ -1250,6 +1256,7 @@ async fn a_second_test_that_skips_leaves_the_blocked_check_blocked_never_passed(
     // Astra's case: the first test passed one check and was blocked on another; the second wrote SKIP without checks.
     let w = repaired_world(Some(serde_json::json!({"verdict": {"verdict": "SKIP", "summary": "nothing observable", "checks": [], "proof": []}, "outcome": "SKIP", "problems": []}))).await;
     w.sb.state(|s| {
+        s.collection_files = vec!["first-login.png"];
         s.first = Some(serde_json::json!({
             "verdict": {"verdict": "BLOCKED", "summary": "no mail fake", "checks": [
                 {"expect": "sign in", "observed": "ok", "result": "pass", "proof": ["login.png"]},

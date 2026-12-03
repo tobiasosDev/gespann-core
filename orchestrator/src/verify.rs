@@ -777,18 +777,14 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     let failed = checks.iter().any(|c| c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()));
     let mut problems: Vec<Value> = list(second, "problems");
     let mut outcome = if missed || failed { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
+    let mut warnings: Vec<Value> = list(second, "proofWarnings");
     if outcome == "PASS" {
         let image = |f: &Value| f.as_str().is_some_and(|f| [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| f.to_ascii_lowercase().ends_with(e)));
-        let mut problem = |p: &str| {
-            if !problems.iter().any(|x| x == p) {
-                problems.push(Value::String(p.into()));
-            }
-        };
-        if checks.is_empty() {
-            problem("PASS without checks");
+        if checks.is_empty() && !problems.iter().any(|p| p == "PASS without checks") {
+            problems.push(Value::String("PASS without checks".into()));
         }
-        if !proof.iter().any(image) {
-            problem("PASS without a screenshot in proof");
+        if !proof.iter().any(image) && !warnings.iter().any(|p| p == "PASS without a screenshot in proof") {
+            warnings.push(Value::String("PASS without a screenshot in proof".into()));
         }
     }
     if !problems.is_empty() {
@@ -814,6 +810,9 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     judged["verdict"] = verdict;
     judged["outcome"] = Value::String(outcome.into());
     judged["problems"] = Value::Array(problems);
+    if !warnings.is_empty() {
+        judged["proofWarnings"] = Value::Array(warnings);
+    }
     judged
 }
 
@@ -1258,6 +1257,21 @@ mod tests {
         broken["problems"] = json!(["proof files missing: x.png"]);
         assert!(settle(&broken).is_none(), "a verdict with problems is no ground to stand on");
         assert!(settle(&json!({"outcome": "FAIL", "problems": [], "verdict": null})).is_none());
+    }
+
+    #[test]
+    fn merged_retest_keeps_pass_when_no_screenshot_was_captured() {
+        let settled = json!({"summary": "First attempt", "checks": [
+            {"expect": "A", "observed": "worked", "result": "pass"},
+            {"expect": "B", "observed": "missing seed", "result": "blocked"}
+        ], "proof": []});
+        let retest = judged_of(json!({"verdict": "PASS", "summary": "Second attempt", "checks": [
+            {"expect": "B", "observed": "worked", "result": "pass"}
+        ], "proof": []}));
+        let merged = merge_settled(&settled, &retest);
+        assert_eq!(merged["outcome"], "PASS");
+        assert_eq!(merged["problems"], json!([]));
+        assert_eq!(merged["proofWarnings"], json!(["PASS without a screenshot in proof"]));
     }
 
     fn judged_of(verdict: Value) -> Value {

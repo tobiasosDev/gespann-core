@@ -52,15 +52,15 @@ export function findMarker(rgb: Uint8Array, width: number, height: number): { x:
   return null;
 }
 
-/** Each frame of the layout on the screen, from where the page's top left corner sits; frames off the screen drop out. */
+/** Complete frames on the screen, measured from the page's top left corner. */
 export function cropsOf(layout: MirrorLayout, origin: { x: number; y: number }, screen: { w: number; h: number }): Crop[] {
   const out: Crop[] = [];
   for (const f of layout.frames) {
-    const x = Math.max(0, Math.round(origin.x + f.x * layout.dpr));
-    const y = Math.max(0, Math.round(origin.y + f.y * layout.dpr));
-    const w = Math.min(screen.w - x, Math.round(f.w * layout.dpr));
-    const h = Math.min(screen.h - y, Math.round(f.h * layout.dpr));
-    if (w >= 16 && h >= 16) out.push({ id: f.id, x, y, w, h });
+    const x = Math.round(origin.x + f.x * layout.dpr);
+    const y = Math.round(origin.y + f.y * layout.dpr);
+    const w = Math.round(f.w * layout.dpr);
+    const h = Math.round(f.h * layout.dpr);
+    if (x >= 0 && y >= 0 && w >= 16 && h >= 16 && x + w <= screen.w && y + h <= screen.h) out.push({ id: f.id, x, y, w, h });
   }
   return out;
 }
@@ -100,6 +100,9 @@ export function cutSizes(file: string, display: string, stage: string): boolean 
   const origin = findMarker(grab.stdout, screen.w, screen.h);
   if (!origin) return false;
   const crops = cropsOf(layout, origin, screen);
+  const captured = new Set(crops.map(({ id }) => id));
+  const clipped = layout.frames.filter(({ id }) => !captured.has(id)).map(({ id }) => id);
+  if (clipped.length) process.stderr.write(`Could not show the full mirror frame for ${clipped.join(", ")}. Open those sizes separately to capture them.\n`);
   if (!crops.length) return false;
   const names = crops.map((c) => sizeFile(name, c.id));
   const filter = `[0]split=${crops.length + 1}[all]${crops.map((_, i) => `[s${i}]`).join("")};${crops.map((c, i) => `[s${i}]crop=${c.w}:${c.h}:${c.x}:${c.y}[c${i}]`).join(";")}`;

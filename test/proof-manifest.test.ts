@@ -63,12 +63,14 @@ test("the server resolves exact citations once and names every uncollected proof
     e.reason = "transfer failed";
   }
   const answer = judgeProof(j, { version: 1, entries });
-  assert.equal(answer.outcome, "BLOCKED");
+  assert.equal(answer.outcome, "PASS");
+  assert.equal(answer.verdict?.verdict, "PASS");
+  assert.deepEqual(answer.problems, []);
   assert.equal(answer.verdict?.references?.[0]?.proof?.length, paths.length - 4);
   assert.equal(answer.verdict?.goals?.[0]?.proof?.filter((p) => p === "file-0.png").length, 1);
   assert.equal(answer.verdict?.summary, "passed");
-  assert.match(answer.problems.join(" "), /Missing proof "file-0.png": transfer failed/);
-  assert.equal(answer.problems.length, 3);
+  assert.match(answer.proofWarnings?.join(" ") ?? "", /Missing proof "file-0.png": transfer failed/);
+  assert.equal(answer.proofWarnings?.length, 3);
 });
 
 test("published attachments and per-size media resolve to the original citation's bytes", () => {

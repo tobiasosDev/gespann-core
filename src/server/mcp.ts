@@ -160,6 +160,7 @@ function issuesOf(run: Run, judged: Judged | null) {
   }
   if (run.error) issues.push({ kind: judged?.verdict ? "run_note" : "run_error", text: run.error });
   for (const p of judged?.problems ?? []) issues.push({ kind: "verdict_rejected", text: p });
+  for (const warning of judged?.proofWarnings ?? []) issues.push({ kind: "proof_unavailable", text: warning });
   for (const c of judged?.verdict?.checks ?? []) {
     if (c.result === "pass" || c.result === "not_applicable") continue;
     const kind = preExisting(c) ? "pre_existing" : c.result === "fail" ? "check_failed" : "check_blocked";

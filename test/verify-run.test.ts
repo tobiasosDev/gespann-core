@@ -97,17 +97,17 @@ test("finish checks cited files when the proof manifest cannot be written", asyn
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass" }], proof: ["home.png"] }));
   for (const image of [null, Buffer.from("invalid"), PNG]) {
     if (image) writeFileSync(join(c.out, "home.png"), image);
-    const result = await finish(c, r, 0, true);
-    assert.equal(result.outcome, image === PNG ? "PASS" : "FAIL");
-    assert.deepEqual(result.judged.problems, image === PNG ? [] : ["proof files missing: home.png"]);
+    const result = await finish(c, r, 0);
+    assert.equal(result.outcome, "PASS");
+    assert.deepEqual(result.judged.proofWarnings, image === PNG ? undefined : ["proof files missing: home.png"]);
     assert.equal(result.judged.proofManifest, undefined);
   }
   mkdirSync(join(c.out, "shots"));
   writeFileSync(join(c.out, "shots", "home.png"), PNG);
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass" }], proof: ["shots/home.png"] }));
-  const result = await finish(c, r, 0, true);
-  assert.equal(result.outcome, "FAIL");
-  assert.deepEqual(result.judged.problems, ["proof files missing: shots/home.png"]);
+  const result = await finish(c, r, 0);
+  assert.equal(result.outcome, "PASS");
+  assert.deepEqual(result.judged.proofWarnings, ["proof files missing: shots/home.png"]);
   assert.equal(result.judged.proofManifest, undefined);
 });
 
@@ -203,9 +203,11 @@ test("judge enforces the verdict rules", () => {
   const ok = (v: unknown, exists = true) => judge(JSON.stringify(v), () => exists);
   const pass = { verdict: "PASS", summary: "s", checks: [{ expect: "e", observed: "o", result: "pass" }], proof: ["a.png"] };
   assert.equal(ok(pass).outcome, "PASS");
-  assert.equal(ok(pass, false).outcome, "FAIL");
-  assert.equal(ok({ ...pass, proof: [] }).outcome, "FAIL");
-  assert.equal(ok({ ...pass, proof: ["../x.png"] }).outcome, "FAIL");
+  assert.deepEqual(ok(pass, false).proofWarnings, ["proof files missing: a.png"]);
+  assert.equal(ok(pass, false).outcome, "PASS");
+  assert.deepEqual(ok({ ...pass, proof: [] }).proofWarnings, ["PASS without a screenshot in proof"]);
+  assert.equal(ok({ ...pass, proof: [] }).outcome, "PASS");
+  assert.deepEqual(ok({ ...pass, proof: ["../x.png"] }).proofWarnings, ["proof files missing: ../x.png"]);
   assert.equal(ok({ verdict: "BLOCKED", summary: "The reader is missing.", checks: [{ expect: "Pay by card", result: "blocked", observed: "no card" }], proof: [] }).outcome, "BLOCKED");
   assert.equal(ok({ verdict: "BLOCKED", checks: [{ result: "blocked", observed: "" }] }).outcome, "FAIL");
   assert.equal(ok({ verdict: "BLOCKED", checks: [{ result: "blocked", observed: "x" }, { result: "fail" }] }).outcome, "FAIL");
@@ -213,7 +215,7 @@ test("judge enforces the verdict rules", () => {
   assert.equal(ok({ verdict: "SKIP", summary: "docs only" }).outcome, "SKIP");
   assert.equal(judge("nope", () => true).outcome, "FAIL");
   assert.equal(judge("null", () => true).outcome, "FAIL");
-  assert.equal(ok({ ...pass, proof: ["verdict.json"] }).outcome, "FAIL", "PASS needs a screenshot");
+  assert.equal(ok({ ...pass, proof: ["verdict.json"] }).outcome, "PASS");
 });
 
 test("SKIP cannot hide a failed or blocked check and still accepts a reason to skip", () => {

@@ -438,7 +438,7 @@ export interface RunDetail extends RunRow {
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string; source?: string | null };
-  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; proof: string[] } | null; cuts?: { from: string; id: string; file: string }[]; attachments?: { path: string; file: string }[]; problems: string[]; access?: AccessUse[]; data?: DataState[] } | null;
+  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; proof: string[] } | null; cuts?: { from: string; id: string; file: string }[]; attachments?: { path: string; file: string }[]; problems: string[]; proofWarnings?: string[]; access?: AccessUse[]; data?: DataState[] } | null;
   files: string[];
   token: string;
   progress: Progress | null;

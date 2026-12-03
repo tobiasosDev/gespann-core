@@ -215,13 +215,13 @@ test("judge: every image needs an entry, a target the copy does not match fails 
   assert.equal(blocked.outcome, "BLOCKED", "a blocked target is enough for BLOCKED");
   assert.ok(judge(verdict("BLOCKED", [missed, other]), () => true, [], [], both).problems.includes("BLOCKED with a target image the copy does not match"));
   assert.ok(judge(verdict("SKIP", [missed, other]), () => true, [], [], both).problems.includes("SKIP although a target image was not matched"));
-  assert.ok(judge(verdict("PASS", [{ ...target, proof: [] }, other]), () => true, [], [], both).problems.includes("image reference-1.png compared without a screenshot of the copy"));
-  assert.ok(judge(verdict("FAIL", [{ ...missed, proof: [] }, other]), () => true, [], [], both).problems.includes("image reference-1.png compared without a screenshot of the copy"));
+  assert.ok(judge(verdict("PASS", [{ ...target, proof: [] }, other]), () => true, [], [], both).proofWarnings?.includes("image reference-1.png compared without a screenshot of the copy"));
+  assert.ok(judge(verdict("FAIL", [{ ...missed, proof: [] }, other]), () => true, [], [], both).proofWarnings?.includes("image reference-1.png compared without a screenshot of the copy"));
   const unclassified = judge(verdict("PASS", [target, { image: "reference-2.png", why: "something" }]), () => true, [], [], both);
   assert.ok(unclassified.problems.includes('image reference-2.png without "target": true or false'), "an image the tester did not classify cannot pass");
   assert.ok(judge(verdict("PASS", [target, { ...other, why: " " }]), () => true, [], [], both).problems.includes("image reference-2.png without what it shows"));
   assert.ok(judge(verdict("PASS", [target, other, { ...other, image: "reference-9.png" }]), () => true, [], [], both).problems.includes('reference "reference-9.png", which is no image the tester was given'));
-  assert.ok(judge(verdict("FAIL", [{ ...missed, proof: ["gone.png"] }, other]), (f) => f !== "gone.png", [], [], both).problems.some((p) => /gone\.png/.test(p)));
+  assert.ok(judge(verdict("FAIL", [{ ...missed, proof: ["gone.png"] }, other]), (f) => f !== "gone.png", [], [], both).proofWarnings?.some((p) => /gone\.png/.test(p)));
   assert.equal(judge(verdict("PASS", []), () => true).outcome, "PASS", "without images nothing changes");
 });
 

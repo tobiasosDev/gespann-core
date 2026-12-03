@@ -262,12 +262,8 @@ impl Manifest {
         for list in ["checks", "goals", "references"] {
             for group in j["verdict"].get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() { rewrite(group); }
         }
-        if !self.complete() && j["outcome"] == "PASS" {
-            j["outcome"] = "BLOCKED".into();
-            j["verdict"]["verdict"] = "BLOCKED".into();
-            j["problems"] = serde_json::json!(self.entries.iter().filter(|e| matches!(e.role, Role::Proof) && e.published.is_none())
-                .map(|e| format!("Missing proof \"{}\": {}.", e.path, e.reason.as_deref().unwrap_or("not collected"))).collect::<Vec<_>>());
-        }
+        add_proof_warnings(&mut j, self.entries.iter().filter(|e| matches!(e.role, Role::Proof) && e.published.is_none())
+            .map(|e| format!("Missing proof \"{}\": {}.", e.path, e.reason.as_deref().unwrap_or("not collected"))));
         j
     }
 
@@ -277,6 +273,38 @@ impl Manifest {
     pub(super) fn complete(&self) -> bool {
         self.entries.iter().all(|e| !matches!(e.role, Role::Proof) || e.published.is_some())
     }
+}
+
+/// Legacy collection only has the names it kept. Drop broken links without changing the verdict.
+pub(super) fn reconcile_legacy(mut judged: Value, files: &[String]) -> Value {
+    if !judged["verdict"].is_object() { return judged; }
+    let present: HashSet<_> = files.iter().map(String::as_str).collect();
+    let mut missing = Vec::new();
+    let mut rewrite = |group: &mut Value| {
+        if let Some(proof) = group.get_mut("proof").and_then(Value::as_array_mut) {
+            proof.retain(|file| {
+                let Some(path) = file.as_str() else { return false; };
+                if present.contains(path) { return true; }
+                if path != "verdict.json" {
+                    missing.push(format!("Missing proof \"{path}\": not collected."));
+                }
+                false
+            });
+        }
+    };
+    rewrite(&mut judged["verdict"]);
+    for list in ["checks", "goals", "references"] {
+        for group in judged["verdict"].get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() { rewrite(group); }
+    }
+    add_proof_warnings(&mut judged, missing);
+    judged
+}
+
+fn add_proof_warnings(judged: &mut Value, warnings: impl IntoIterator<Item = String>) {
+    let mut seen = HashSet::new();
+    let previous = judged["proofWarnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let all: Vec<_> = previous.map(str::to_string).chain(warnings).filter(|w| seen.insert(w.clone())).collect();
+    if !all.is_empty() { judged["proofWarnings"] = serde_json::json!(all); }
 }
 
 #[cfg(test)]

@@ -74,22 +74,21 @@ const ON_BASE: u32 = 3;
 
 /// Copies another test's screenshots that the combined result keeps (the first test's, or the base
 /// test's) next to this test's proof, renamed with `prefix`, and writes the combined verdict there.
-/// Fails when either did not happen: the published verdict.json and its files must match the reported
-/// result, so the step is not journaled and the run does not report a verdict naming missing files.
+/// If a screenshot cannot be copied, collection records the unavailable citation.
 #[allow(clippy::too_many_arguments)]
 async fn keep_first(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, carried: &[String], judged: &Value) -> Result<()> {
-    if !copy_proof(cx, b, from, to, prefix, carried).await {
-        bail!("the screenshots of another test the combined result names did not come over");
-    }
+    copy_proof(cx, b, from, to, prefix, carried).await;
     cx.sb().write_file(&b.id, &format!("{to}/verdict.json"), format!("{:#}\n", judged["verdict"]).as_bytes()).await.context("could not write the combined verdict.json")
 }
 
 /// Copies another test's proof files from `from` to `to`, renamed with `prefix`, with their cut-outs per
-/// screen size. False when any did not come over.
-async fn copy_proof(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, carried: &[String]) -> bool {
+/// screen size.
+async fn copy_proof(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, carried: &[String]) {
     let sb = cx.sb();
     let safe = |f: &&String| !f.contains(['\\', '\0', '\r', '\n']) && f.split('/').all(|p| !p.is_empty() && !p.starts_with('.'));
-    let mut ok = carried.iter().all(|f| safe(&f));
+    if carried.iter().any(|f| !safe(&f)) {
+        cx.log("Could not copy some screenshots with invalid output paths");
+    }
     let copy: Vec<String> = carried
         .iter()
         .filter(safe)
@@ -128,25 +127,20 @@ async fn copy_proof(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, ca
             Ok(r) if r.exit_code == Some(0) => {}
             Ok(r) => {
                 cx.log(&format!("✗ some screenshots of another test were not kept: {}", cut(r.stdout.trim(), 400)));
-                ok = false;
             }
             Err(e) => {
                 cx.log(&format!("✗ some screenshots of another test were not kept: {e:#}"));
-                ok = false;
             }
         }
     }
-    ok
 }
 
 /// Puts what the first test settled next to the second test's work: its proof files in the second's out
 /// dir, renamed with `FIRST` (and their cut-outs per screen size), and the settled verdict as
-/// `work/settled.json`, which finish adds to the second test's verdict. False when any of it failed.
+/// `work/settled.json`, which finish adds to the second test's verdict. False when that verdict could not be written.
 async fn carry_settled(cx: &Cx<'_>, b: &Sbx, s: &Settled, from: &str, dir: &str) -> bool {
     let sb = cx.sb();
-    if !copy_proof(cx, b, &format!("{from}/out"), &format!("{dir}/out"), FIRST, &s.files).await {
-        return false;
-    }
+    copy_proof(cx, b, &format!("{from}/out"), &format!("{dir}/out"), FIRST, &s.files).await;
     match sb.write_file(&b.id, &format!("{dir}/work/settled.json"), format!("{:#}\n", s.verdict).as_bytes()).await {
         Ok(()) => true,
         Err(e) => {
@@ -170,13 +164,14 @@ fn first_videos_command(from: &str, to: &str) -> String {
 
 /// Makes the second test's out dir show the result that counts: the merged verdict as its verdict.json,
 /// which the run page and the PR link, and the first test's videos of the change when it made none.
-/// Fails when either did not happen, so the run never reports a result its published files contradict.
+/// An unavailable video is logged without changing the verdict.
 async fn publish_merged(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, verdict: &Value) -> Result<()> {
     let sb = cx.sb();
     sb.write_file(&b.id, &format!("{to}/verdict.json"), format!("{verdict:#}\n").as_bytes()).await.context("could not write the combined verdict.json")?;
-    let r = sb.exec(&b.id, &first_videos_command(from, to), 120).await.context("the first test's video of the change did not come over")?;
-    if r.exit_code != Some(0) {
-        bail!("the first test's video of the change did not come over: {}", cut(r.stdout.trim(), 300));
+    match sb.exec(&b.id, &first_videos_command(from, to), 120).await {
+        Ok(r) if r.exit_code == Some(0) => {}
+        Ok(r) => cx.log(&format!("Could not copy the first test’s video: {}", cut(r.stdout.trim(), 300))),
+        Err(err) => cx.log(&format!("Could not copy the first test’s video: {err:#}")),
     }
     Ok(())
 }
@@ -480,7 +475,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     }
     // A run with merge conflicts tested nothing, so it has no outcome rather than a FAIL.
     let conflict = db.run(run.id)?.and_then(|r| r.conflict);
-    let mut outcome = if conflict.is_some() { None } else { Some(a.outcome.clone()) };
+    let outcome = if conflict.is_some() { None } else { Some(a.outcome.clone()) };
     // Several screen sizes: the same page at two sizes can look alike on a small thumbnail, and each size needs its own proof.
     // A tested feature flag too: its off and on screenshots often differ in one button and are shown side by side.
     let sizes = viewports_of(&web_viewports(&db.project(p.id)?.unwrap_or_else(|| p.clone()))).len();
@@ -524,12 +519,13 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     let judged = if let (Some(manifest), Some(j)) = (&col.manifest, &a.judged) {
         let wire = serde_json::to_value(manifest)?;
         let judged: Value = cx.jr.step("proof.judged", || async {
-            let reply = ctx.ui.judge_proof(run.id, j, &wire).await?;
-            if !reply.is_null() { return Ok(reply); }
-            cx.log("Older server has no proof judge; reporting the worker’s collection result.");
+            match ctx.ui.judge_proof(run.id, j, &wire).await {
+                Ok(reply) if !reply.is_null() => return Ok(reply),
+                Ok(_) => cx.log("Server has no proof judge; using the worker’s collection result."),
+                Err(err) => cx.log(&format!("Could not resolve collected proof on the server: {err:#}")),
+            }
             Ok(manifest.legacy_judged(j))
         }).await?;
-        if outcome.as_deref() == Some("PASS") && judged["outcome"] == "BLOCKED" { outcome = Some("BLOCKED".into()); }
         if judged["verdict"].is_object() {
             match tokio::fs::write(dir_on_host.join("verdict.json"), format!("{:#}\n", judged["verdict"])).await {
                 Ok(()) => files.push("verdict.json".into()),
@@ -538,7 +534,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         }
         Some(judged)
     } else {
-        a.judged.map(|j| with_aliases(&j, &col.alias))
+        a.judged.map(|j| proof::reconcile_legacy(with_aliases(&j, &col.alias), &files))
     };
     let (judged, files, unread) = (&judged, &files, pr.as_ref().and_then(|c| c.unread.as_ref()));
     cx.jr
@@ -1174,7 +1170,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         .await?;
     // A second test of only what the copy blocked: the first test's settled proof comes over, renamed, and
     // finish adds its settled checks to the new verdict. Once: after a takeover the tester may be running.
-    // False when the proof could not come over: the second test then runs in full.
+    // False when the settled verdict could not come over: the second test then runs in full.
     let retest: bool = match settled {
         None => false,
         Some((s, from)) => cx.jr.step(&k("settled"), || async move { Ok(carry_settled(cx, b, s, from, dir).await) }).await?,

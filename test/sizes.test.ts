@@ -29,9 +29,9 @@ test("the mirror's marker is found on the screen, and each frame is placed from 
   const at = findMarker(rgb, w, h);
   assert.deepEqual(at, { x: 10, y: 40 });
 
-  const layout = { dpr: 1, frames: [{ id: "phone-s", x: 16, y: 136, w: 37.5, h: 66.7 }, { id: "desktop", x: 60, y: 10, w: 144, h: 90 }, { id: "tablet", x: 300, y: 0, w: 76, h: 100 }] };
-  // The phone and tablet frames sit off the screen and drop out; the desktop frame is cut at the screen's edge.
-  assert.deepEqual(cropsOf(layout, at as { x: number; y: number }, { w, h }), [{ id: "desktop", x: 70, y: 50, w: 130, h: 70 }]);
+  const layout = { dpr: 1, frames: [{ id: "phone-s", x: 16, y: 136, w: 37.5, h: 66.7 }, { id: "desktop", x: 60, y: 10, w: 144, h: 90 }, { id: "tablet", x: 300, y: 0, w: 76, h: 100 }, { id: "left", x: -20, y: 0, w: 30, h: 20 }, { id: "fit", x: 60, y: 10, w: 130, h: 70 }] };
+  // Frames off the screen or clipped at either edge do not supply per-size proof.
+  assert.deepEqual(cropsOf(layout, at as { x: number; y: number }, { w, h }), [{ id: "fit", x: 70, y: 50, w: 130, h: 70 }]);
   assert.deepEqual(cropsOf({ ...layout, dpr: 2, frames: [{ id: "phone-s", x: 5, y: 5, w: 20, h: 20 }] }, { x: 0, y: 0 }, { w, h }), [{ id: "phone-s", x: 10, y: 10, w: 40, h: 40 }], "device pixels at a zoom of 2");
 });
 

@@ -219,13 +219,13 @@ test("a difference with the flag off fails the PR, and the comment shows both st
   assert.match(renderComment({ outcome: skipped.outcome, judged: skipped, files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" }), /Feature flag `new-cart`: not tested, the PR removes it/);
 });
 
-test("a tested flag needs a screenshot in each state the copy reached", () => {
+test("a tested flag reports missing screenshots for the states the copy reached", () => {
   const tested = [{ flag: "new-cart", tested: true, how: "admin page" }];
-  assert.match(judged("PASS", [{ ...offCheck, proof: [] }, onCheck], tested).problems.join(), /flag new-cart tested off without a screenshot/);
-  assert.match(judged("PASS", [offCheck, { ...onCheck, proof: ["on.mp4"] }], tested).problems.join(), /flag new-cart tested on without a screenshot/);
+  assert.match(judged("PASS", [{ ...offCheck, proof: [] }, onCheck], tested).proofWarnings?.join() ?? "", /flag new-cart tested off without a screenshot/);
+  assert.match(judged("PASS", [offCheck, { ...onCheck, proof: ["on.mp4"] }], tested).proofWarnings?.join() ?? "", /flag new-cart tested on without a screenshot/);
   // A state the copy could not reach has nothing to show.
   const unreachable = { ...onCheck, result: "blocked", proof: [], fix: "a flags.switch command in the recipe" };
-  assert.doesNotMatch(judged("BLOCKED", [offCheck, unreachable], tested).problems.join(), /screenshot/);
+  assert.equal(judged("BLOCKED", [offCheck, unreachable], tested).proofWarnings, undefined);
 });
 
 test("the comment puts the screenshots and videos of both flag states side by side", () => {

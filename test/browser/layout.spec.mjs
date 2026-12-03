@@ -88,6 +88,10 @@ for (const screen of screens) {
         try {
           const ready = page.getByRole(screen.role ?? "heading", { name: screen.ready, exact: true });
           await expect(ready.first()).toBeVisible();
+          if (screen.name === "run") {
+            await expect(page.getByText("Could not show all proof", { exact: true })).toBeVisible();
+            await expect(page.getByText('Missing proof "checkout detail.png": file is missing.')).toBeVisible();
+          }
           await page.evaluate(() => document.fonts.ready);
         } finally {
           await page.screenshot({ path: info.outputPath(`${screen.name}-${width}-${theme}.png`), fullPage: true, animations: "disabled" });

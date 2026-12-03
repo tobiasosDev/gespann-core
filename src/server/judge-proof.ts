@@ -32,12 +32,7 @@ export function judgeProof(input: Judged, manifest: ProofManifest): Judged {
     });
   }
   if (attachments.size) judged.attachments = [...attachments].map(([path, file]) => ({ path, file }));
-  if (missing.size) {
-    if (judged.outcome === "PASS" || judged.outcome === "BLOCKED") {
-      judged.outcome = judged.verdict.verdict = "BLOCKED";
-    }
-    judged.problems = [...new Set([...judged.problems, ...missing])];
-  }
+  if (missing.size) judged.proofWarnings = [...new Set([...(judged.proofWarnings ?? []), ...missing])];
   return judged;
 }
 

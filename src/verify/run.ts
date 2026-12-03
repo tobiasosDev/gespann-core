@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { matchesAny } from "../glob.ts";
 import { FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
-import { missingProofProblems, judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
+import { missingProofWarnings, judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
 import { httpUrl, probe, probeUrl, tcpUrl, READINESS_MS, type PrepareFailure, type ProbeMode } from "./readiness.ts";
 import { stepFileName, type Access, type Recipe, type Service, type Step } from "./recipe.ts";
@@ -1070,17 +1070,11 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, m
     // unchecked, and a newer server checks the files that worker copied against it.
     judged.proofManifest = await writeProofManifest(ctx.out, judged.verdict);
     if (judged.proofManifest.signatureOnly) log(ctx, "Image decoder unavailable; checked image signatures and sizes instead.");
-    const missing = judged.proofManifest.entries.filter((e) => e.role === "proof" && e.reason);
-    if (manifestCollector && missing.length && outcome === "PASS") {
-      outcome = judged.outcome = "BLOCKED";
-      judged.problems.push(...missing.map((e) => `Missing proof "${e.path}": ${e.reason}.`));
-    }
+    const missing = judged.proofManifest.entries.flatMap((e) => e.role === "proof" && e.reason ? [`Missing proof "${e.path}": ${e.reason}.`] : []);
+    if (missing.length) judged.proofWarnings = [...(judged.proofWarnings ?? []), ...missing];
   } catch (err) {
-    const missing = manifestCollector && judged.verdict ? missingProofProblems(judged.verdict, (path) => legacyCollected(ctx.out, path)) : [];
-    if (missing.length) {
-      judged.problems.push(...missing);
-      outcome = judged.outcome = "FAIL";
-    }
+    const missing = judged.verdict ? missingProofWarnings(judged.verdict, path => !path.includes("/") && legacyProofOk(ctx.out, path)) : [];
+    if (missing.length) judged.proofWarnings = [...(judged.proofWarnings ?? []), ...missing];
     log(ctx, `Could not write the proof manifest. Using legacy collection: ${String(err)}`);
   }
   const result: Finished = { judged, alongside, outcome, teardownErrors };

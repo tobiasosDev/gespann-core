@@ -494,6 +494,11 @@ export function renderComment(c: CommentInput): string {
   } else if (v.summary.trim()) {
     top.push("", sentences(v.summary, 260));
   }
+  const missingProof = c.judged?.proofWarnings ?? [];
+  if (missingProof.length) {
+    const summary = missingProof.slice(0, 3).map((warning) => sentences(warning, 200)).join(" ");
+    top.push("", `**Could not show all proof.** ${summary}${missingProof.length > 3 ? " See the run page for the other missing files." : ""}`);
+  }
   if (c.gate) top.push("", c.gate);
   top.push(...trackerNotice);
   // GitHub plays no video in a comment but shows a GIF: the tester's path at the top, linked to the video it was made from.

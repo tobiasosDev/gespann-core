@@ -97,7 +97,7 @@ export async function startDemoServer({ role = "manage" } = {}) {
     const summary = "The demo page now shows a clear welcome heading.";
     const verdict = {
       verdict: { verdict: "PASS", summary, checks: [{ expect: "The demo page shows its welcome heading.", observed: summary, result: "pass", proof: ["welcome.png"] }], proof: ["welcome.png"] },
-      outcome: "PASS", problems: [],
+      outcome: "PASS", problems: [], proofWarnings: ['Missing proof "checkout detail.png": file is missing.'],
     };
     const proofToken = randomUUID().replaceAll("-", "");
     const { lastInsertRowid: runId } = db.sql.prepare(

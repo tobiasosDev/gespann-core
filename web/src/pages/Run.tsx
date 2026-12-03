@@ -784,6 +784,15 @@ export function Run({ id }: { id: number }) {
         </Card>
       ) : null}
 
+      {r.verdict?.proofWarnings?.length ? (
+        <Card className="mb-4">
+          <CardHeader title="Could not show all proof" />
+          <ul className="list-disc break-words px-8 py-3 text-body text-muted-foreground">
+            {r.verdict.proofWarnings.map((warning) => <li key={warning}>{warning}</li>)}
+          </ul>
+        </Card>
+      ) : null}
+
       {live || conflict || (!v && !r.files.length) ? (
         // While the run runs, its plan fills in live; a run with merge conflicts, or one that broke off before a verdict,
         // tested nothing. None of them has proof to show, so the log says the rest.
