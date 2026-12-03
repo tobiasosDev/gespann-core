@@ -1172,6 +1172,10 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number
   const waiting = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
   if (waiting) d.db.setHold(p.id, pr.number, { wait_head: null, wait_check: null });
   await cancelChecks(d, p, superseded);
+  return publishQueuedRun(d, p, pr, runId, waiting);
+}
+
+async function publishQueuedRun(d: AppDeps, p: Project, pr: PullRequest, runId: number, waiting: number | null): Promise<number> {
   const details = `${d.config.baseUrl}/runs/${runId}`;
   const check = waiting
     ? await d
@@ -1269,8 +1273,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
       // Held first, before anything else can take time; the label alone starts a run.
       await holdPr();
     } else {
-      const changed = await d.github().changedFiles(p.installation_id, p.repo, pr.number);
-      if (!triggered(trigger, { base: pr.base.ref, labels: pr.labels.map((l) => l.name), changed }).run) {
+      if (!await matchesAutomaticTrigger(d, p, pr, trigger)) {
         return;
       }
     }
@@ -1399,6 +1402,32 @@ async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: str
   await queueRun(d, p, pr).catch((err: Error) => logError("test", err));
 }
 
+async function matchesAutomaticTrigger(d: AppDeps, p: Project, pr: PullRequest, trigger: Trigger): Promise<boolean> {
+  if (!targetsBase(trigger.branches, pr.base.ref)) return false;
+  const labels = pr.labels.map((label) => label.name);
+  if (trigger.label && labels.includes(trigger.label)) return true;
+  // GitHub returns at most 3,000 changed files. An incomplete listing cannot rule out a match.
+  if ((pr.changed_files ?? 0) > 3_000) return true;
+  try {
+    const changed = await d.github().changedFiles(p.installation_id, p.repo, pr.number);
+    return triggered(trigger, { base: pr.base.ref, labels, changed }).run || changed.length < (pr.changed_files ?? 0);
+  } catch (err) {
+    logError("read changed files", err as Error);
+    return true;
+  }
+}
+
+function failedCiNames(run: Run): string[] {
+  if (run.ci_failed !== null) {
+    const parsed: unknown = JSON.parse(run.ci_failed);
+    return Array.isArray(parsed) && parsed.every((name) => typeof name === "string" && name.length > 0) ? parsed : [];
+  }
+  const legacy = /^the PR's other checks failed first \((.+)\); gespann tests once they pass$/.exec(run.error ?? "")?.[1];
+  // The legacy summary joined names without escaping. A comma may be part of a name.
+  if (!legacy || legacy.includes(", ") || / and \d+ more$/.test(legacy)) return [];
+  return [legacy];
+}
+
 const CI_RECOVERY_BATCH = 10;
 const CI_RECOVERY_INTERVAL_MS = 60_000;
 
@@ -1410,22 +1439,32 @@ export async function recoverCiSkippedRuns(d: AppDeps, after: number): Promise<n
     if (!p) continue;
     await withPrLock(p, run.pr, async () => {
       const checks = await d.github().otherChecks(p.installation_id, p.repo, run.head);
-      if (checks.pending.length || checks.failed.length || !checks.passed.length) return;
-      const failed: string[] = run.ci_failed ? JSON.parse(run.ci_failed) : [];
-      if (!failed.every((name) => checks.passed.includes(name))) return;
-      const pr = await d.github().pull(p.installation_id, p.repo, run.pr);
-      if (!sameRepository(p, pr)) return;
-      if (pr.state !== "open") {
-        recordPrState(d.db, p.id, pr);
+      if (checks.pending.length || checks.failed.length) return;
+      const failed = failedCiNames(run);
+      if (!failed.length || !failed.every((name) => checks.successful?.includes(name))) return;
+      const before = await d.github().pull(p.installation_id, p.repo, run.pr);
+      if (!sameRepository(p, before)) return;
+      if (before.state !== "open") {
+        recordPrState(d.db, p.id, before);
         return;
       }
       const project = d.db.project(p.id);
       if (!project?.active || project.setup !== "ready" || !project.recipe) return;
-      if (!targetsBase(targetBranches(project, recipeTrigger(project.recipe)?.branches ?? []), pr.base.ref)) return;
-      if (pr.head.sha !== run.head || pr.base.ref !== run.base_ref || (pr.draft && !d.db.hold(p.id, pr.number)?.held)) return;
-      if (d.db.runsOfPr(p.id, run.pr, 1)[0]?.id !== run.id || forkGate(d.db, project, pr).refused) return;
-      if (d.db.runForHead(p.id, run.pr, run.head)?.id !== run.id) return;
-      await queueRun(d, project, pr);
+      const fromRecipe = recipeTrigger(project.recipe);
+      if (!fromRecipe) return;
+      const trigger = { ...fromRecipe, branches: targetBranches(project, fromRecipe.branches) };
+      if (!targetsBase(trigger.branches, before.base.ref) || before.head.sha !== run.head || before.base.ref !== run.base_ref) return;
+      if (!gated(project, before) && !await matchesAutomaticTrigger(d, project, before, trigger)) return;
+
+      const pr = await d.github().pull(p.installation_id, p.repo, run.pr);
+      const hasLabel = (pull: PullRequest, name: string | undefined) => pull.labels.some((label) => label.name === name);
+      if (!sameRepository(project, pr) || pr.state !== "open" || pr.head.sha !== run.head || pr.base.ref !== run.base_ref
+        || pr.base.sha !== before.base.sha || (pr.draft && !d.db.hold(p.id, pr.number)?.held)
+        || hasLabel(pr, trigger.label) !== hasLabel(before, trigger.label) || hasLabel(pr, GATE_LABEL) !== hasLabel(before, GATE_LABEL)) return;
+      const fork = forkGate(d.db, project, pr);
+      if (fork.refused) return;
+      const queued = d.db.claimCiRecovery(run.id, project, { project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork });
+      if (queued) await publishQueuedRun(d, project, pr, queued.runId, queued.waiting);
     }).catch((err: Error) => logError("CI recovery", err));
   }
   return candidates.length === CI_RECOVERY_BATCH ? candidates.at(-1)!.id : 0;

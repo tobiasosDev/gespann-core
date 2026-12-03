@@ -112,6 +112,8 @@ export interface OtherChecks {
   pending: string[];
   failed: string[];
   passed: string[];
+  /** Checks that explicitly succeeded. Neutral and skipped still satisfy ordinary admission. */
+  successful?: string[];
   /** False when the app may not read commit statuses (permission "Commit statuses: read"); only check runs count then. */
   statuses: boolean;
 }
@@ -119,18 +121,20 @@ export interface OtherChecks {
 const FAILED = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale", "error"]);
 
 export function otherChecks(runs: CheckRun[], statuses: CommitStatus[] | null, slug?: string): OtherChecks {
-  const out: OtherChecks = { pending: [], failed: [], passed: [], statuses: statuses !== null };
+  const out = { pending: [] as string[], failed: [] as string[], passed: [] as string[], successful: [] as string[], statuses: statuses !== null };
   for (const r of runs) {
     if (r.name === CHECK_NAME || (slug && r.app?.slug === slug)) continue;
     if (r.status !== "completed") out.pending.push(r.name);
     else if (FAILED.has(r.conclusion ?? "")) out.failed.push(r.name);
     else out.passed.push(r.name);
+    if (r.status === "completed" && r.conclusion === "success") out.successful.push(r.name);
   }
   for (const s of statuses ?? []) {
     if (s.context === CHECK_NAME) continue;
     if (s.state === "pending") out.pending.push(s.context);
     else if (FAILED.has(s.state)) out.failed.push(s.context);
     else out.passed.push(s.context);
+    if (s.state === "success") out.successful.push(s.context);
   }
   return out;
 }

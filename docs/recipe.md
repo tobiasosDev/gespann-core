@@ -81,7 +81,7 @@ cleanup:
 
 ## Order
 
-gespann is the last stage of a PR's checks. Before it takes a sandbox, a run waits until the PR head's other checks (GitHub check runs and commit statuses, for example CI's types, lint, tests and build) have passed. If one fails, the run ends as SKIP and its check says which; a retry that passes CI starts a new test automatically if the PR still has the same head and target and is eligible for automatic testing. A PR whose CI has not reported anything gets a minute for it to start; checks that still run after an hour no longer hold the test back.
+gespann is the last stage of a PR's checks. Before it takes a sandbox, a run waits until the PR head's other checks (GitHub check runs and commit statuses, for example CI's types, lint, tests and build) have passed. If one fails, the run ends as SKIP and its check says which; a retry starts a new test automatically when every previously failed check reports success and the PR still has the same head and target and matches its trigger. Older skipped runs whose logs cannot identify every failed check stay skipped. A PR whose CI has not reported anything gets a minute for it to start; checks that still run after an hour no longer hold the test back.
 
 Then a run executes the recipe in this order. Steps marked *always* run even when an earlier one failed.
 

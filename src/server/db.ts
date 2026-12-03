@@ -986,6 +986,29 @@ export class Db {
     return [...this.cancelQueuedRuns(projectId, pr, reason), ...running];
   }
 
+  /** The replacement is the claim. A competing recovery sees it before it can create its own. */
+  claimCiRecovery(skippedId: number, project: Project, run: Parameters<Db["createRun"]>[0]): { runId: number; waiting: number | null } | undefined {
+    this.sql.exec("begin immediate");
+    try {
+      const skipped = this.runsOfPr(run.project_id, run.pr, 1)[0];
+      const current = this.project(run.project_id);
+      if (skipped?.id !== skippedId || skipped.status !== "done" || skipped.outcome !== "SKIP"
+        || !current?.active || current.setup !== "ready" || current.recipe !== project.recipe || current.gate !== project.gate || current.branches !== project.branches) {
+        this.sql.exec("commit");
+        return;
+      }
+      const runId = this.createRun(run);
+      const hold = this.hold(run.project_id, run.pr);
+      const waiting = hold?.wait_head === run.head ? hold.wait_check : null;
+      if (waiting) this.setHold(run.project_id, run.pr, { wait_head: null, wait_check: null });
+      this.sql.exec("commit");
+      return { runId, waiting };
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
   /** Only the latest run of a PR can restart on CI recovery. Older CI skips used a fixed error message. */
   ciRecoveryCandidates(after: number, limit: number): Run[] {
     return this.all<Run>(
