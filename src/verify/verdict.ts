@@ -134,6 +134,7 @@ export interface Judged {
   /** What the run counts: the written verdict, or FAIL when the file is missing or rejected. */
   outcome: VerdictKind;
   problems: string[];
+  interruptedRetest?: { attempt: number; reason: string; partialChecks: NonNullable<Judged["partialChecks"]> };
   complete?: false;
   partialChecks?: (Pick<Check, "expect" | "result"> & Partial<Pick<Check, "observed" | "flag" | "state">> & { id?: string | number })[];
   /** Progress diagnostics that do not change the outcome. */

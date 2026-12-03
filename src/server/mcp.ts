@@ -401,6 +401,7 @@ const TOOLS: Tool[] = [
         spans: runSpans(d.db, run.id),
         merge_gate: mergeGate(d, project, run),
         ...(judged?.complete === false ? { complete: false, partial_checks: judged.partialChecks ?? [] } : {}),
+        ...(judged?.interruptedRetest ? { interrupted_retest: judged.interruptedRetest } : {}),
         verdict_written: judged?.verdict?.verdict ?? null,
         summary: judged?.verdict?.summary ?? null,
         issues: issuesOf(run, judged),

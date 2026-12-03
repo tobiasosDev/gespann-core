@@ -490,6 +490,11 @@ export function renderComment(c: CommentInput): string {
   } else if (v.summary.trim()) {
     top.push("", sentences(v.summary, 260));
   }
+  const interrupted = c.judged?.interruptedRetest;
+  if (interrupted) {
+    top.push("", `Retest interrupted. ${cell(interrupted.reason, 400)} The first verdict stands.`);
+    for (const check of interrupted.partialChecks) top.push(`- ${cell(check.expect ?? check.id?.toString() ?? "Check", 160)}: ${cell(check.observed ?? check.result, 200)}`);
+  }
   if (c.gate) top.push("", c.gate);
   top.push(...trackerNotice);
   // GitHub plays no video in a comment but shows a GIF: the tester's path at the top, linked to the video it was made from.
