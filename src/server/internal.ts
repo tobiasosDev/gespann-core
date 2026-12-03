@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { Context, Hono } from "hono";
 import type { Judged } from "../verify/verdict.ts";
 import type { AppDeps, Env } from "./app.ts";
+import { isLoopbackHostname } from "./config.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { skipClosedRuns, withPrLock } from "./gate.ts";
 import { isWait, priorityFor } from "./extension.ts";
@@ -150,8 +151,12 @@ function isOwnProof(baseUrl: string, u: URL): boolean {
 
 export function mountInternal(app: Hono<Env>, d: AppDeps): void {
   const { db, config } = d;
+  const hosts = new Set([new URL(config.baseUrl).hostname, new URL(config.uiUrl).hostname]);
   const want = Buffer.from(`Bearer ${internalToken(config.sessionSecret)}`);
   app.use("/internal/*", async (c, next) => {
+    // Check Host itself: the request URL and forwarded headers can come from a proxy.
+    const host = c.req.header("host")?.toLowerCase().match(/^(\[[a-f0-9:.]+\]|[a-z0-9._-]+)(?::\d{1,5})?$/)?.[1];
+    if (!host || !(hosts.has(host) || isLoopbackHostname(host))) return c.json({ error: "internal API host not allowed" }, 403);
     const got = Buffer.from(c.req.header("authorization") ?? "");
     if (!config.sessionSecret || got.length !== want.length || !timingSafeEqual(got, want)) return c.json({ error: "unauthorized" }, 401);
     return next();

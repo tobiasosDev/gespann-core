@@ -18,7 +18,8 @@ import { parseRecipe, recipeLine } from "../src/verify/recipe.ts";
 import { judge } from "../src/verify/verdict.ts";
 
 const SECRET = "internal-test-secret";
-const AUTH = { Authorization: `Bearer ${internalToken(SECRET)}` };
+const HOST = { Host: "localhost:3000" };
+const AUTH = { ...HOST, Authorization: `Bearer ${internalToken(SECRET)}` };
 
 function pull(over: Partial<PullRequest> = {}): PullRequest {
   return {
@@ -88,11 +89,24 @@ function setup(over: { module?: ServerModule; env?: NodeJS.ProcessEnv } = {}) {
 
 test("internal API: 401 without the token or with a wrong one", async () => {
   const { server, run } = setup();
-  assert.equal((await server.request(`/internal/runs/${run}/pull`)).status, 401);
-  assert.equal((await server.request(`/internal/runs/${run}/pull`, { headers: { Authorization: `Bearer ${internalToken("other")}` } })).status, 401);
-  assert.equal((await server.request(`/internal/jobs/1/admit`, { method: "POST", headers: { Authorization: internalToken(SECRET) } })).status, 401, "the Bearer prefix is part of it");
+  assert.equal((await server.request(`/internal/runs/${run}/pull`, { headers: HOST })).status, 401);
+  assert.equal((await server.request(`/internal/runs/${run}/pull`, { headers: { ...HOST, Authorization: `Bearer ${internalToken("other")}` } })).status, 401);
+  assert.equal((await server.request(`/internal/jobs/1/admit`, { method: "POST", headers: { ...HOST, Authorization: internalToken(SECRET) } })).status, 401, "the Bearer prefix is part of it");
   assert.equal((await server.request(`/internal/runs/${run}/pull`, { headers: AUTH })).status, 200);
   assert.equal(internalToken("s"), createHash("sha256").update("gespann-internal:s").digest("hex"));
+});
+
+test("internal API requires an approved Host in development, lite and production", async () => {
+  for (const env of [{}, { LITE: "1" }, { NODE_ENV: "production", BASE_URL: "https://gespann.example", UI_URL: "http://gespann:3000", SESSION_SECRET: SECRET.repeat(3) }]) {
+    const { config, server, run } = setup({ env });
+    const path = `/internal/runs/${run}/pull`;
+    const headers = { Authorization: `Bearer ${internalToken(config.sessionSecret)}` };
+    assert.equal((await server.request(path, { headers: { Host: "unlisted.example", "X-Forwarded-Host": "localhost" } })).status, 403);
+    assert.equal((await server.request(path, { headers })).status, 403);
+    for (const host of ["127.0.0.1:3000", "[::1]:3000", new URL(config.baseUrl).host, new URL(config.uiUrl).host]) {
+      assert.equal((await server.request(path, { headers: { ...headers, Host: host } })).status, 200);
+    }
+  }
 });
 
 test("internal API: pull, skip-closed, check, git-token and context ask GitHub", async () => {

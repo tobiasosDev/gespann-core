@@ -2,3 +2,5 @@ node_modules/
 dist/
 *.tgz
 .data/
+.session-secret
+.session-secret-*

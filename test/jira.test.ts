@@ -198,8 +198,9 @@ test("the hosted service calls Jira only over https at public addresses; JIRA_AL
 
   const got = await jiraIssues(inside, pull(), { fetchImpl: j.fetchImpl, allowPrivate: true });
   assert.deepEqual(got.map((i) => i.url), ["http://10.0.0.5:8080/browse/ENG-12"]);
-  assert.equal(loadConfig({ JIRA_ALLOW_PRIVATE: "1" }).jiraAllowPrivate, true);
-  assert.equal(loadConfig({}).jiraAllowPrivate, false);
+  const env = { SESSION_SECRET: "test-session-secret" };
+  assert.equal(loadConfig({ ...env, JIRA_ALLOW_PRIVATE: "1" }).jiraAllowPrivate, true);
+  assert.equal(loadConfig(env).jiraAllowPrivate, false);
 });
 
 test("the tester's context: GitHub, Linear and Jira issues together, each key once; Jira down keeps the rest and says so", async () => {

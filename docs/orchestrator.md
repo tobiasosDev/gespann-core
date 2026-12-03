@@ -40,7 +40,9 @@ takes them over at once, and exits.
 ## Internal API (UI side)
 
 All under `/internal/`, `Authorization: Bearer <token>` with
-`token = hex(sha256("gespann-internal:" + SESSION_SECRET))`. Any other request gets 401. JSON in and out.
+`token = hex(sha256("gespann-internal:" + SESSION_SECRET))`. Missing or invalid credentials get 401.
+The UI accepts the hostnames from `BASE_URL`, `UI_URL`, and loopback. Other hosts get 403.
+Set `UI_URL` on both services if the orchestrator uses a different hostname to reach the UI.
 The orchestrator calls `UI_URL` (default `BASE_URL`) and retries with backoff while the UI is down
 (a deploy), up to 20 minutes per call.
 

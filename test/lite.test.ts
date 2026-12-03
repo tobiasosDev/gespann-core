@@ -56,7 +56,7 @@ function setup(env: NodeJS.ProcessEnv = {}) {
   };
   const call = async (name: string, args: Record<string, unknown>) => (await rpc("tools/call", { name, arguments: args })).body.result as { isError?: boolean; content: { text: string }[]; structuredContent?: any };
   const internal = async (method: string, path: string, body?: unknown) => {
-    const res = await server.request(path, { method, headers: { ...AUTH, "Content-Type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const res = await server.request(path, { method, headers: { ...AUTH, Host: "127.0.0.1:3000", "Content-Type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     return { status: res.status, body: (await res.json()) as Record<string, any> };
   };
   return { root, dataDir, config, db, server, rpc, call, internal };
@@ -71,7 +71,7 @@ test("lite config: LITE=1 allows an http BASE_URL in production; LITE_ROOT and C
   assert.equal(c.codexEndpoint, true);
   assert.equal(loadConfig({ ...env, LITE: "1" }).liteRoot, "/", "default root");
   assert.equal(loadConfig({ ...env, LITE: "1" }).codexEndpoint, false);
-  assert.equal(loadConfig({ CODEX_BASE_URL: "https://llm.example.com/v1" }).codexEndpoint, false, "lite only: hosted runs stay on the owner's sign-in");
+  assert.equal(loadConfig({ SESSION_SECRET: SECRET, CODEX_BASE_URL: "https://llm.example.com/v1" }).codexEndpoint, false, "lite only: hosted runs stay on the owner's sign-in");
   assert.throws(() => loadConfig({ ...env, LITE: "1", SESSION_SECRET: "short" }), /SESSION_SECRET/, "the secret is still required");
   assert.throws(() => loadConfig({ ...env, LITE: "1", LITE_ROOT: "repos" }), /absolute/);
 });

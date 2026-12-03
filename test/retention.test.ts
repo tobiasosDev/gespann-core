@@ -79,11 +79,12 @@ test("a PR GitHub cannot answer for keeps its media", async () => {
 });
 
 test("MEDIA_RETENTION_DAYS: 10 by default, merged PRs 90, off keeps media, anything else is refused", () => {
-  assert.equal(loadConfig({}).mediaRetentionDays, 10);
-  assert.equal(loadConfig({}).mediaRetentionMergedDays, 90);
-  assert.equal(loadConfig({ MEDIA_RETENTION_MERGED_DAYS: "off" }).mediaRetentionMergedDays, null);
-  assert.throws(() => loadConfig({ MEDIA_RETENTION_MERGED_DAYS: "-1" }), /MEDIA_RETENTION_MERGED_DAYS/);
-  assert.equal(loadConfig({ MEDIA_RETENTION_DAYS: "30" }).mediaRetentionDays, 30);
-  assert.equal(loadConfig({ MEDIA_RETENTION_DAYS: "off" }).mediaRetentionDays, null);
-  assert.throws(() => loadConfig({ MEDIA_RETENTION_DAYS: "ten" }), /MEDIA_RETENTION_DAYS/);
+  const env = { SESSION_SECRET: "test-session-secret" };
+  assert.equal(loadConfig(env).mediaRetentionDays, 10);
+  assert.equal(loadConfig(env).mediaRetentionMergedDays, 90);
+  assert.equal(loadConfig({ ...env, MEDIA_RETENTION_MERGED_DAYS: "off" }).mediaRetentionMergedDays, null);
+  assert.throws(() => loadConfig({ ...env, MEDIA_RETENTION_MERGED_DAYS: "-1" }), /MEDIA_RETENTION_MERGED_DAYS/);
+  assert.equal(loadConfig({ ...env, MEDIA_RETENTION_DAYS: "30" }).mediaRetentionDays, 30);
+  assert.equal(loadConfig({ ...env, MEDIA_RETENTION_DAYS: "off" }).mediaRetentionDays, null);
+  assert.throws(() => loadConfig({ ...env, MEDIA_RETENTION_DAYS: "ten" }), /MEDIA_RETENTION_DAYS/);
 });
