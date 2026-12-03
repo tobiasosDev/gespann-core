@@ -304,6 +304,7 @@ export interface ProjectDetail extends ProjectRow {
   gate: number;
   /** Target images: images of the intended result in the PR or its issues are compared with the copy. */
   target_images: number;
+  trackerPolicy: { linearTeams: string[]; jiraProjects: string[]; confluenceSpaces: string[]; publishDetails: boolean } | null;
   /** Codex sign-in of the project's owner (Settings). */
   codex: CodexState;
   codex_account: string | null;

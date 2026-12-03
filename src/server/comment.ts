@@ -1,5 +1,6 @@
 import { sizeFile, sizeOfFile } from "../verify/sizes.ts";
 import { preExisting, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
+import type { TrackerIssueTitle } from "./tracker-policy.ts";
 import { VIEWPORTS, type Viewport } from "../verify/viewports.ts";
 
 export interface CommentInput {
@@ -21,6 +22,8 @@ export interface CommentInput {
   conflict?: string[] | null;
   /** The PR comes from a fork: every outside service ran as a fake. */
   fork?: boolean;
+  /** Details of tracker-backed runs stay on the signed-in run page unless the owner opts in. */
+  trackerTitles?: TrackerIssueTitle[] | null;
 }
 
 /** A status icon: the badge's name and its alt text, which mail notifications show instead. */
@@ -227,6 +230,17 @@ function title(base: string, status: Status, text: string, buttons: string): str
  */
 export function renderComment(c: CommentInput): string {
   const base = badges(c);
+  if (c.trackerTitles) {
+    const status = OUTCOME[c.outcome];
+    const buttons = button(base, "view", "View in gespann", c.runUrl);
+    return [
+      title(base, status, status[1], buttons),
+      ...(c.gate ? ["", c.gate] : []),
+      "",
+      "Sign in to gespann to see the test details and proof.",
+      ...(c.trackerTitles.length ? ["", ...c.trackerTitles.map(({ ref, title }) => `- <code>${esc(cell(ref, 40))}</code> <code>${esc(cell(title, 160))}</code>`)] : []),
+    ].join("\n");
+  }
   const v = c.judged?.verdict ?? null;
   const checks = v?.checks ?? [];
   const passed = checks.filter((x) => x.result === "pass");

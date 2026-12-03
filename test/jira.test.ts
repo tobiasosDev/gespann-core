@@ -7,7 +7,7 @@ import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github, LinkedIssue, PullRequest } from "../src/server/github.ts";
-import { type JiraAccess, jiraBaseUrl, jiraIssues, jiraRefs, jiraSite, type Lookup } from "../src/server/jira.ts";
+import { type JiraAccess, jiraBaseUrl, jiraIssues as scopedJiraIssues, jiraRefs, jiraSite, type JiraNet, type Lookup } from "../src/server/jira.ts";
 import { issuesText, prContext } from "../src/server/jobs.ts";
 import { renderComment } from "../src/server/comment.ts";
 import { open as openKey } from "../src/server/openrouter.ts";
@@ -35,6 +35,9 @@ function pull(over: Partial<PullRequest> = {}): PullRequest {
   };
 }
 
+const jiraIssues = (a: JiraAccess, pr: PullRequest, net?: JiraNet, unread?: string[]) =>
+  scopedJiraIssues(a, pr, net, { projects: ["ENG", "OPS"], spaces: ["ENG"], unread });
+
 type Known = Record<string, { summary: string; description?: unknown }>;
 
 type Wiki = { links?: Record<string, { application?: { type?: string }; object?: { url?: string } }[]>; pages?: Record<string, { title: string; storage: string; blog?: boolean }> };
@@ -51,19 +54,22 @@ function fakeJira(base: string, known: Known, deployment: "Cloud" | "Server" = "
     const path = url.slice(base.length);
     const link = /^\/rest\/api\/2\/issue\/([^/?]+)\/remotelink$/.exec(path);
     if (link) return json(wiki.links?.[decodeURIComponent(link[1] ?? "")] ?? []);
-    const wp = /^\/wiki\/api\/v2\/(pages|blogposts)\/(\d+)\?body-format=storage$/.exec(path);
+    if (path === "/wiki/api/v2/spaces/9") return json({ id: "9", key: "ENG" });
+    const wp = /^\/wiki\/api\/v2\/(pages|blogposts)\/(\d+)(\?body-format=storage)?$/.exec(path);
     if (wp) {
       const page = wiki.pages?.[wp[2] ?? ""];
       if (!page || !!page.blog !== (wp[1] === "blogposts")) return json({ errors: [{ status: 404, title: "Not Found" }] }, 404);
-      return json({ id: wp[2], title: page.title, body: { storage: { value: page.storage, representation: "storage" } }, _links: { webui: `/spaces/ENG/pages/${wp[2]}/${encodeURIComponent(page.title)}` } });
+      return json({ id: wp[2], spaceId: "9", title: page.title, ...(wp[3] ? { body: { storage: { value: page.storage, representation: "storage" } } } : {}), _links: { webui: `/spaces/ENG/pages/${wp[2]}/${encodeURIComponent(page.title)}` } });
     }
     if (path === "/rest/api/2/myself") return json({ displayName: "Tobi", name: "tobi" });
     if (path === "/rest/api/2/serverInfo") return json({ serverTitle: "Acme Jira", deploymentType: deployment });
-    const m = /^\/rest\/api\/2\/issue\/([^?]+)\?fields=summary,description,attachment$/.exec(path);
+    const m = /^\/rest\/api\/2\/issue\/([^?]+)\?fields=(project(?:,summary,description,attachment)?)$/.exec(path);
     if (!m) return json({ errorMessages: ["not found"] }, 404);
-    const key = decodeURIComponent(m[1] ?? "");
-    const issue = known[key];
-    return issue ? json({ key, fields: issue }) : json({ errorMessages: ["Issue does not exist or you do not have permission to see it."] }, 404);
+    const requested = decodeURIComponent(m[1] ?? "");
+    const keys = Object.keys(known);
+    const key = known[requested] ? requested : keys[Number(requested) - 1];
+    const issue = key ? known[key] : undefined;
+    return issue ? json({ id: String(keys.indexOf(key!) + 1), key, fields: { project: { key: key!.split("-")[0] }, ...(m[2] === "project" ? {} : issue) } }) : json({ errorMessages: ["Issue does not exist or you do not have permission to see it."] }, 404);
   }) as typeof fetch;
   return { fetchImpl, calls, failWith: (status: number, body: unknown) => (fail = { status, body: typeof body === "string" ? body : JSON.stringify(body) }) };
 }
@@ -103,9 +109,10 @@ test("Jira Cloud issues: email and API token as Basic auth, unknown keys left ou
     { ref: "ENG-12", title: "Export orders", body: "Admins export all orders as *CSV*.", url: "https://acme.atlassian.net/browse/ENG-12" },
     { ref: "ENG-3", title: "Paging", body: "", url: "https://acme.atlassian.net/browse/ENG-3" },
   ]);
-  assert.deepEqual(j.calls.map((c) => c.url), [
-    ...["ENG-12", "UTF-8", "ENG-3"].map((k) => `https://acme.atlassian.net/rest/api/2/issue/${k}?fields=summary,description,attachment`),
-    ...["ENG-12", "ENG-3"].map((k) => `https://acme.atlassian.net/rest/api/2/issue/${k}/remotelink`),
+  assert.deepEqual(j.calls.map((c) => c.url.slice(CLOUD.url.length)), [
+    ...["ENG-12", "UTF-8", "ENG-3"].map((k) => `/rest/api/2/issue/${k}/remotelink`),
+    ...["ENG-12", "ENG-3"].map((k) => `/rest/api/2/issue/${k}?fields=project`),
+    ...[1, 2].map((id) => `/rest/api/2/issue/${id}?fields=project,summary,description,attachment`),
   ]);
   assert.equal(j.calls[0]?.auth, `Basic ${Buffer.from("tobi@acme.com:ATATT3xFfGF0abc").toString("base64")}`);
   assert.ok(j.calls.every((c) => c.redirect === "manual"));
@@ -153,9 +160,10 @@ test("Confluence: pages a Jira Cloud issue links, in its description or as a Jir
   ]);
   assert.equal(issue?.pages?.[0]?.text, "## Goal\nAdmins export all orders & refunds, Übersicht – café ü✓.\n\n- CSV, UTF-8\n- Max 10 000 rows\nField | Format |\ndate | ISO |\n\na < b\n[image: mock.png]");
   // Linked in Jira: a blog post by page id, and a page that is gone.
-  const linked = (await jiraIssues(CLOUD, pull({ head: { sha: "a", ref: "main", repo: null }, title: "ENG-13" }), { fetchImpl: j.fetchImpl, lookup: PUBLIC }))[0]?.pages;
-  assert.deepEqual(linked?.map((p) => p.title), ["Release note", ""]);
-  assert.match(linked?.[1]?.text ?? "", /could not read this page: Confluence 404: Not Found/);
+  const unread: string[] = [];
+  const linked = (await jiraIssues(CLOUD, pull({ head: { sha: "a", ref: "main", repo: null }, title: "ENG-13" }), { fetchImpl: j.fetchImpl, lookup: PUBLIC }, unread))[0]?.pages;
+  assert.deepEqual(linked?.map((p) => p.title), ["Release note"]);
+  assert.match(unread.join(" "), /Confluence page 333 not read/);
   assert.ok(!j.calls.some((c) => c.url.includes("other.atlassian.net") || c.url.includes("/444")), "only Confluence pages of this site, and only Confluence links");
   assert.ok(j.calls.filter((c) => c.url.includes("/wiki/")).every((c) => c.auth === `Basic ${Buffer.from("tobi@acme.com:ATATT3xFfGF0abc").toString("base64")}`));
 
@@ -165,7 +173,7 @@ test("Confluence: pages a Jira Cloud issue links, in its description or as a Jir
   // A self-hosted Jira: its Confluence has its own address and credentials, so nothing is read.
   const dc = fakeJira(DC.url, { "ENG-12": { summary: "x", description: "https://jira.acme.com/jira/wiki/spaces/ENG/pages/111" } }, "Server");
   assert.equal((await jiraIssues(DC, pull(), { fetchImpl: dc.fetchImpl, lookup: PUBLIC }))[0]?.pages, undefined);
-  assert.equal(dc.calls.length, 1);
+  assert.equal(dc.calls.length, 3);
 });
 
 test("self-hosted Jira Data Center: a personal access token as Bearer, the context path in every URL", async () => {
@@ -207,7 +215,7 @@ test("the tester's context: GitHub, Linear and Jira issues together, each key on
     pull: async () => pull({ body: "Fixes #2, fixes OPS-5" }),
     linkedIssues: async (): Promise<LinkedIssue[]> => [{ ref: "#2", title: "Checkout", body: "Users pay.", url: "https://github.com/acme/shop/issues/2" }],
   } as unknown as Github;
-  const p = { installation_id: 9, repo: "acme/shop" } as never;
+  const p = { installation_id: 9, repo: "acme/shop", tracker_policy: JSON.stringify({ linearTeams: ["ENG", "OPS"], jiraProjects: ["ENG", "OPS"], confluenceSpaces: [], publishDetails: false }) } as never;
   const j = fakeJira(CLOUD.url, { "ENG-12": { summary: "Export orders" }, "OPS-5": { summary: "Slow export" } });
   const both = await prContext(gh, p, 4, { jira: CLOUD }, { fetchImpl: j.fetchImpl, lookup: PUBLIC });
   assert.deepEqual(both.issues.map((i) => i.ref), ["#2", "ENG-12", "OPS-5"]);
@@ -292,4 +300,25 @@ test("a goal from a self-hosted Jira over http keeps its link on the run and in 
   assert.deepEqual(f.judged.verdict?.goals?.map((g) => g.url), ["http://jira.internal:8080/browse/FIX-42", undefined], "http and https links only");
   const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["a.png"], fileUrl: (x) => `https://x/${x}`, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" });
   assert.match(body, /\| \[FIX-42\]\(http:\/\/jira\.internal:8080\/browse\/FIX-42\) \| it works/);
+});
+
+test("Jira requires an exact tracker link or project allow rule, and Confluence requires a verified space", async () => {
+  const j = fakeJira(CLOUD.url, {
+    "ENG-12": { summary: "Linked", description: "https://acme.atlassian.net/wiki/spaces/ENG/pages/111/Spec" },
+    "OPS-5": { summary: "Other repo", description: "Private" },
+  }, "Cloud", {
+    links: {
+      "ENG-12": [{ object: { url: "https://github.com/acme/shop/pull/4" } }],
+      "OPS-5": [{ object: { url: "https://github.com/acme/shop/pull/40" } }],
+    },
+    pages: { 111: { title: "Private space", storage: "<p>Private</p>" } },
+  });
+  const unread: string[] = [];
+  const got = await scopedJiraIssues(CLOUD, pull({ body: "Fixes OPS-5" }), { fetchImpl: j.fetchImpl, lookup: PUBLIC }, {
+    githubPaths: ["/acme/shop", "/acme/shop/pull/4"], spaces: ["OTHER"], unread,
+  });
+  assert.deepEqual(got.map((i) => [i.ref, i.pages]), [["ENG-12", undefined]]);
+  assert.ok(!j.calls.some((c) => c.url.includes("issue/OPS-5?") || c.url.includes("body-format")));
+  assert.match(unread.join(" "), /OPS-5 not read/);
+  assert.match(unread.join(" "), /Confluence page 111 not read/);
 });

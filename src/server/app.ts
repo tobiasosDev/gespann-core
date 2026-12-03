@@ -7,6 +7,7 @@ import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { html } from "hono/html";
 import { triggered } from "../verify/plan.ts";
+import type { Judged } from "../verify/verdict.ts";
 import { parseProgress } from "../verify/progress.ts";
 import { DEFAULT_CHECKS } from "../verify/prompt.ts";
 import { catalog, KITS } from "../verify/kits.ts";
@@ -18,7 +19,8 @@ import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
-import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
+import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, trackerTitles, withPrLock } from "./gate.ts";
+import { parseTrackerPolicy, readTrackerPolicy } from "./tracker-policy.ts";
 import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
@@ -691,7 +693,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.get("/api/projects/:id", (c) => {
     const p = project(c);
-    const { codex_login: _unused, codex: _old, ...rest } = p;
+    const { codex_login: _unused, codex: _old, tracker_policy: policy, ...rest } = p;
     const owner = db.codex(p.owner_id);
     const agent = db.agent(p.owner_id);
     const ciWait = db.runsWaitingForChecks(p.id);
@@ -717,6 +719,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       proof: existsSync(join(config.dataDir, "projects", String(p.id), "setup-proof.png")),
       access: accessOf(p),
       kits: kitsOf(p),
+      trackerPolicy: p.owner_id === me(c).id ? readTrackerPolicy(policy) : null,
       // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
       runs: db.runs(p.id).map((r) => ({ ...r, waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") })),
       closed: db.closedPrs(p.id),
@@ -857,6 +860,19 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (choice === "auto") delete chosen[kit];
     else chosen[kit] = choice;
     db.updateProject(p.id, { kits: Object.keys(chosen).length ? JSON.stringify(chosen) : "" });
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/projects/:id/tracker-policy", async (c) => {
+    const p = project(c);
+    if (p.owner_id !== me(c).id) throw new HttpError(403, "Only the project owner can choose tracker access.");
+    if (p.source) throw new HttpError(409, "Local projects do not read external trackers.");
+    try {
+      const policy = parseTrackerPolicy(await c.req.json());
+      db.updateProject(p.id, { tracker_policy: JSON.stringify(policy) });
+    } catch (err) {
+      throw new HttpError(400, (err as Error).message);
+    }
     return c.json({ ok: true });
   });
 
@@ -1100,6 +1116,14 @@ export function createApp(d: AppDeps): Hono<Env> {
     const run = db.runByToken(c.req.param("token"));
     const file = c.req.param("file");
     if (!run || !(JSON.parse(run.files) as string[]).includes(file)) return c.text("Not found", 404);
+    const p = db.project(run.project_id);
+    const judged = run.verdict ? JSON.parse(run.verdict) as Judged : null;
+    if (!p) return c.text("Not found", 404);
+    if (trackerTitles(p, run, judged)) {
+      const user = c.get("user");
+      if (!user || !db.canSee(user.id, p)) return c.text("Not found", 404);
+      return sendFile(c, join(config.dataDir, "runs", String(run.id), file), "private, no-store");
+    }
     return sendFile(c, join(config.dataDir, "runs", String(run.id), file), "private, max-age=3600");
   });
 

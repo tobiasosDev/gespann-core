@@ -264,7 +264,7 @@ export function jiraRefs(pull: Pick<PullRequest, "title" | "body" | "head">, bas
 }
 
 type Attachment = { filename?: string; content?: string; mimeType?: string };
-type JiraIssue = { key?: string; fields?: { summary?: string; description?: unknown; attachment?: Attachment[] } };
+type JiraIssue = { id?: string; key?: string; fields?: { project?: { key?: string }; summary?: string; description?: unknown; attachment?: Attachment[] } };
 
 /**
  * Images in a description in Jira's wiki markup: `!screenshot.png!`, `!screenshot.png|width=600,alt="Target"!`,
@@ -335,11 +335,23 @@ export function confluenceRefs(a: JiraAccess, text: string): PageRef[] {
 
 type RemoteLink = { application?: { type?: string }; object?: { url?: string } };
 
-/** Confluence pages linked to the issue in Jira itself ("Link Confluence page", or an issue created from a page). */
-async function remotePages(a: JiraAccess, key: string, net: JiraNet): Promise<PageRef[]> {
-  const r = await call<RemoteLink[]>(a, `/rest/api/2/issue/${encodeURIComponent(key)}/remotelink`, net).catch(() => null);
-  if (r?.status !== 200 || !Array.isArray(r.json)) return [];
-  return r.json.flatMap((l) => (l.application?.type === "com.atlassian.confluence" && l.object?.url ? (pageRef(a, l.object.url) ?? []) : []));
+async function remoteLinks(a: JiraAccess, key: string, net: JiraNet): Promise<RemoteLink[]> {
+  const r = await call<RemoteLink[]>(a, `/rest/api/2/issue/${encodeURIComponent(key)}/remotelink`, net);
+  if (r.status === 400 || r.status === 404) return [];
+  if (r.status !== 200 || !Array.isArray(r.json)) throw failure(r);
+  return r.json;
+}
+
+function linkedToGithub(links: RemoteLink[], urls: Set<string>): boolean {
+  return links.some((l) => {
+    try {
+      const url = new URL(l.object?.url ?? "");
+      if (url.origin !== "https://github.com" || url.username || url.password) return false;
+      return urls.has(url.pathname.replace(/\/$/, "").toLowerCase());
+    } catch {
+      return false;
+    }
+  });
 }
 
 /** HTML's named characters a Confluence page uses: Latin-1 (`&aacute;`, U+00A0 to U+00FF, in order) and common punctuation. */
@@ -395,31 +407,48 @@ export function storageText(xml: string): string {
   return text.length > MAX_PAGE_CHARS ? `${text.slice(0, MAX_PAGE_CHARS - cut.length)}${cut}` : text;
 }
 
-type Page = { title?: string; body?: { storage?: { value?: string } }; _links?: { webui?: string } };
+type Page = { spaceId?: string; title?: string; body?: { storage?: { value?: string } }; _links?: { webui?: string } };
 
 /** One Confluence page, read with the Jira credentials (Atlassian Cloud: one account for both). A page it cannot read says why. */
-async function confluencePage(a: JiraAccess, ref: PageRef, net: JiraNet): Promise<LinkedPage> {
+async function confluencePage(a: JiraAccess, ref: PageRef, net: JiraNet, spaces: string[], unread?: string[]): Promise<LinkedPage | null> {
   const fallback = `${a.url}/wiki/pages/viewpage.action?pageId=${ref.id}`;
   try {
-    const get = (kind: PageRef["kind"]) => call<Page>(a, `/wiki/api/v2/${kind}/${ref.id}?body-format=storage`, net);
-    const first = await get(ref.kind);
-    // A link by page id may be a blog post.
-    const r = first.status === 404 && ref.kind === "pages" ? await get("blogposts") : first;
-    if (r.status !== 200 || !r.json) throw failure(r.status === 404 ? first : r, "Confluence");
+    const skip = () => {
+      unread?.push(`Confluence page ${ref.id} not read. Allow its space in project Setup.`);
+      return null;
+    };
+    if (!spaces.length) return skip();
+    const path = (kind: PageRef["kind"]) => `/wiki/api/v2/${kind}/${ref.id}`;
+    const first = await call<Page>(a, path(ref.kind), net);
+    const kind = first.status === 404 && ref.kind === "pages" ? "blogposts" : ref.kind;
+    const meta = kind === ref.kind ? first : await call<Page>(a, path(kind), net);
+    if (meta.status !== 200 || !meta.json) throw failure(meta, "Confluence");
+    const spaceId = meta.json.spaceId;
+    if (!spaceId || !/^\d+$/.test(spaceId)) return skip();
+    const space = await call<{ key?: string }>(a, `/wiki/api/v2/spaces/${spaceId}`, net);
+    if (space.status !== 200 || !spaces.includes(space.json?.key?.toUpperCase() ?? "")) return skip();
+    const r = await call<Page>(a, `${path(kind)}?body-format=storage`, net);
+    if (r.status !== 200 || !r.json) throw failure(r, "Confluence");
+    if (r.json.spaceId !== spaceId) return skip();
     const webui = r.json._links?.webui;
     return { title: r.json.title ?? "", url: webui?.startsWith("/") ? `${a.url}/wiki${webui}` : fallback, text: storageText(r.json.body?.storage?.value ?? "") };
-  } catch (err) {
-    return { title: "", url: fallback, text: `(gespann could not read this page: ${(err as Error).message.slice(0, 300)})` };
+  } catch {
+    unread?.push(`Confluence page ${ref.id} not read. Check the connected account's access to the page and its space.`);
+    return null;
   }
 }
 
 /** The Confluence pages an issue links, from its description first, then from Jira's links. */
-async function issuePages(a: JiraAccess, key: string, description: string, net: JiraNet): Promise<LinkedPage[]> {
-  // Confluence Cloud shares the Jira Cloud site and account; a self-hosted Confluence has its own address and credentials.
+async function issuePages(a: JiraAccess, description: string, links: RemoteLink[], net: JiraNet, spaces: string[], unread?: string[]): Promise<LinkedPage[]> {
+  // Confluence Cloud shares the Jira Cloud site and account.
   if (!new URL(a.url).hostname.toLowerCase().endsWith(".atlassian.net")) return [];
   const refs = confluenceRefs(a, description);
-  for (const r of await remotePages(a, key, net)) if (!refs.some((x) => x.id === r.id)) refs.push(r);
-  return Promise.all(refs.slice(0, MAX_PAGES).map((r) => confluencePage(a, r, net)));
+  for (const l of links) {
+    const r = l.application?.type === "com.atlassian.confluence" && l.object?.url ? pageRef(a, l.object.url) : null;
+    if (r && !refs.some((x) => x.id === r.id)) refs.push(r);
+  }
+  if (refs.length > MAX_PAGES) unread?.push(`${refs.length - MAX_PAGES} more Confluence pages not read. Each issue can include up to ${MAX_PAGES} pages.`);
+  return (await Promise.all(refs.slice(0, MAX_PAGES).map((r) => confluencePage(a, r, net, spaces, unread)))).filter((p) => p !== null);
 }
 
 /**
@@ -427,26 +456,47 @@ async function issuePages(a: JiraAccess, key: string, description: string, net: 
  * show these credentials) are left out. Throws when Jira does not answer or refuses the credentials,
  * so the run can say it judged without them. A PR that names no key costs no request.
  */
-export async function jiraIssues(a: JiraAccess, pull: Pick<PullRequest, "title" | "body" | "head">, net: JiraNet = {}): Promise<LinkedIssue[]> {
-  const refs = jiraRefs(pull, a.url);
-  const answers = await Promise.all(refs.map((id) => call<JiraIssue>(a, `/rest/api/2/issue/${encodeURIComponent(id)}?fields=summary,description,attachment`, net)));
-  const found = new Map<string, LinkedIssue>();
-  for (const r of answers) {
-    // 404: no such issue, or one these credentials may not see; 400: not a valid key in this Jira.
-    if (r.status === 404 || r.status === 400) continue;
+export async function jiraIssues(
+  a: JiraAccess, pull: Pick<PullRequest, "title" | "body" | "head">, net: JiraNet = {},
+  scope: { projects?: string[]; spaces?: string[]; githubPaths?: string[]; unread?: string[] } = {},
+): Promise<LinkedIssue[]> {
+  const paths = new Set(scope.githubPaths);
+  const issuePath = (id: string) => `/rest/api/2/issue/${encodeURIComponent(id)}`;
+  const candidates = await Promise.all(jiraRefs(pull, a.url).map(async (ref) => {
+    const allowedKey = scope.projects?.includes(ref.split("-")[0]!);
+    const links = await remoteLinks(a, ref, net);
+    const linked = linkedToGithub(links, paths);
+    const skip = () => {
+      scope.unread?.push(`Jira issue goal ${ref} not read. Link the issue to this PR or repository in Jira, or allow its project in project Setup.`);
+      return null;
+    };
+    if (!linked && !allowedKey) return skip();
+    const meta = await call<JiraIssue>(a, `${issuePath(ref)}?fields=project`, net);
+    if (meta.status === 404 || meta.status === 400) return skip();
+    if (meta.status !== 200 || !meta.json) throw failure(meta);
+    const { id, key, fields } = meta.json;
+    if (!id || !/^\d+$/.test(id) || !key) return skip();
+    const project = fields?.project?.key;
+    if (!linked && !scope.projects?.includes(project?.toUpperCase() ?? "")) return skip();
+    return { id, key, project, links };
+  }));
+  const found = new Map(candidates.filter((c) => c !== null).map((c) => [c.id, c]));
+  if (found.size > MAX_ISSUES) scope.unread?.push(`Jira issues ${[...found.values()].slice(MAX_ISSUES).map((c) => c.key).join(", ")} not read. A run can include up to ${MAX_ISSUES} Jira issues.`);
+  return (await Promise.all([...found.values()].slice(0, MAX_ISSUES).map(async ({ id, key, project, links }): Promise<LinkedIssue | null> => {
+    const r = await call<JiraIssue>(a, `${issuePath(id)}?fields=project,summary,description,attachment`, net);
+    if (r.status === 404 || r.status === 400) {
+      scope.unread?.push(`Jira issue goal ${key} not read. Check whether the connected account can still read it.`);
+      return null;
+    }
     if (r.status !== 200 || !r.json?.key) throw failure(r);
-    const { key, fields } = r.json;
-    if (found.has(key)) continue;
+    const { fields } = r.json;
+    if (r.json.key !== key || fields?.project?.key !== project) {
+      scope.unread?.push(`Jira issue goal ${key} not read. Its project changed during lookup.`);
+      return null;
+    }
     const body = typeof fields?.description === "string" ? fields.description : "";
     const images = jiraImages(a, body, Array.isArray(fields?.attachment) ? fields.attachment : [], key);
-    found.set(key, { ref: key, title: fields?.summary ?? "", body, url: `${a.url}/browse/${key}`, ...(images.length ? { images } : {}) });
-  }
-  const issues = [...found.values()].slice(0, MAX_ISSUES);
-  await Promise.all(
-    issues.map(async (i) => {
-      const pages = await issuePages(a, i.ref, i.body, net);
-      if (pages.length) i.pages = pages;
-    }),
-  );
-  return issues;
+    const pages = await issuePages(a, body, links, net, scope.spaces ?? [], scope.unread);
+    return { ref: key, title: fields?.summary ?? "", body, url: `${a.url}/browse/${key}`, ...(images.length ? { images } : {}), ...(pages.length ? { pages } : {}) };
+  }))).filter((i) => i !== null);
 }

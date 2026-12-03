@@ -261,9 +261,10 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     // The calling agent's summary stands in for the PR text; a local branch links no issues.
     if (found.p.source) return c.json({ prText: liteContext(found.run), issues: [], issuesMd: "", references: [], unread: null });
     try {
-      const linear = linearKeyOf(d, found.p);
-      const jira = jiraOf(d, found.p);
-      const ctx = await prContext(d.github(), found.p, found.run.pr, { linear, jira }, jiraNet(d));
+      const linear = found.run.fork === 1 ? null : linearKeyOf(d, found.p);
+      const jira = found.run.fork === 1 ? null : jiraOf(d, found.p);
+      const ctx = await prContext(d.github(), found.p, found.run.pr, { linear, jira }, jiraNet(d), found.run);
+      if (ctx.trackerIssues.length) db.updateRun(found.run.id, { tracker_context: JSON.stringify(ctx.trackerIssues) });
       const { prText, issues } = ctx;
       // Saved next to the run's screenshots; the orchestrator hands them to the tester.
       const saved = await saveImages(join(config.dataDir, "runs", String(found.run.id)), ctx.images, imageNet(d, linear, jira), (u) => isOwnProof(config.baseUrl, u), !found.p.private);

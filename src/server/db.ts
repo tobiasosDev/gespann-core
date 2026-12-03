@@ -96,6 +96,8 @@ export interface Project {
   gate: number;
   /** 1: images of the intended result in the PR text or its issues are compared with the copy (references.ts); 0: images are not read. */
   target_images: number;
+  /** Project owner’s tracker allow rules as JSON. */
+  tracker_policy: string | null;
   /** Screen sizes the tester checks every PR at, preset ids joined with commas (`phone-s,desktop`); empty: the browser's own size. */
   viewports: string;
   /** What the project's sandboxes run on: `linux` (web apps, servers) or `macos` (iOS apps, built with Xcode). */
@@ -163,6 +165,8 @@ export interface Run {
   outcome: "PASS" | "FAIL" | "BLOCKED" | "SKIP" | null;
   /** JSON: the judged verdict (verdict, problems). */
   verdict: string | null;
+  /** Issue keys and titles of external tracker context that reached this run. */
+  tracker_context: string | null;
   check_run_id: number | null;
   comment_id: number | null;
   /** Unguessable part of the public proof URLs. */
@@ -419,6 +423,7 @@ export class Db {
       this.sql.exec("update projects set gate = 1");
     }
     if (!pcols.has("target_images")) this.sql.exec("alter table projects add column target_images integer not null default 1");
+    if (!pcols.has("tracker_policy")) this.sql.exec("alter table projects add column tracker_policy text");
     if (!pcols.has("kits")) this.sql.exec("alter table projects add column kits text not null default ''");
     const tcols = new Set((this.sql.prepare("pragma table_info(api_tokens)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
@@ -433,6 +438,7 @@ export class Db {
     }
     this.sql.exec("create unique index if not exists api_tokens_refresh on api_tokens(refresh_hash)");
     const rcols = new Set((this.sql.prepare("pragma table_info(runs)").all() as { name: string }[]).map((c) => c.name));
+    if (!rcols.has("tracker_context")) this.sql.exec("alter table runs add column tracker_context text");
     if (!rcols.has("progress")) this.sql.exec("alter table runs add column progress text");
     if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
     if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
