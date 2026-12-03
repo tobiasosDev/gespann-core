@@ -179,6 +179,7 @@ async function assertVerdict(w, run, outcome) {
   const seconds = Math.round((Date.parse(run.finished) - Date.parse(run.started)) / 1000);
   assert.ok(seconds >= 0);
   const expected = readFileSync(new URL(`fixtures/${outcome.toLowerCase()}-comment.md`, import.meta.url), "utf8").trimEnd()
+    .replace("\nThe total is visible\n", w.sb.repairs.length ? "\nThe copy has no cart data After the copy was fixed, the checks it had blocked were tested again: The total is visible\n" : "\nThe total is visible\n")
     .replaceAll("{{token}}", run.token).replaceAll("{{run}}", String(run.id)).replaceAll("{{head}}", run.head.slice(0, 7)) + `\n\nTest duration: ${seconds} s.`;
   assert.deepEqual(w.gh.comments, [expected]);
   assert.deepEqual(JSON.parse(run.files).sort(), ["cart.png", "verdict.json"]);
