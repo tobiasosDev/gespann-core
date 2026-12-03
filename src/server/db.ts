@@ -237,6 +237,9 @@ create table if not exists projects (
   codex text not null default 'none', codex_login text,
   setup text not null default 'none', setup_error text, recipe text, notes text,
   active integer not null default 0, created text not null);
+create table if not exists gate_check_writes (
+  token text primary key, run_id integer not null references runs(id) on delete cascade,
+  check_id integer not null, retry_at integer not null);
 create table if not exists gate_release_requests (
   project_id integer primary key references projects(id) on delete cascade,
   token text not null
@@ -830,6 +833,7 @@ export class Db {
     this.sql.exec("begin immediate");
     try {
       this.updateProject(id, { gate: gate ? 1 : 0 });
+      this.run("update pr_run_generations set generation = generation + 1 where project_id = ?", id);
       if (gate) this.run("delete from gate_release_requests where project_id = ?", id);
       else this.run("insert into gate_release_requests (project_id, token) values (?, ?) on conflict (project_id) do update set token = excluded.token", id, randomBytes(16).toString("hex"));
       this.sql.exec("commit");
@@ -837,6 +841,27 @@ export class Db {
       this.sql.exec("rollback");
       throw err;
     }
+  }
+
+  // Each outstanding PATCH owns a row. Another server completing a newer PATCH cannot
+  // acknowledge this one. If its sender dies, the next sweep can repair the same check.
+  startGateCheckWrite(runId: number, checkId: number): string {
+    const token = randomBytes(16).toString("hex");
+    this.run("insert into gate_check_writes values (?, ?, ?, ?)", token, runId, checkId, Date.now() + 60_000);
+    return token;
+  }
+
+  finishGateCheckWrite(token: string): void {
+    this.run("delete from gate_check_writes where token = ?", token);
+  }
+
+  retryGateCheckWrite(token: string, runId: number, checkId: number): void {
+    this.run("insert into gate_check_writes values (?, ?, ?, 0) on conflict(token) do update set retry_at = 0", token, runId, checkId);
+  }
+
+  dueGateCheckWrites(projectId?: number): { token: string; run_id: number; check_id: number }[] {
+    return this.all(`select w.* from gate_check_writes w join runs r on r.id = w.run_id
+      where retry_at <= ? and (? is null or r.project_id = ?) order by retry_at, token`, Date.now(), projectId ?? null, projectId ?? null);
   }
 
   gateReleaseRequests(projectId?: number): { project_id: number; token: string }[] {

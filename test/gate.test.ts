@@ -450,3 +450,48 @@ test("gate-off repairs a failed approval PATCH and publishes the approval output
   await withPrLock(p, gh.current.number, async () => {});
   assert.deepEqual(gh.checks.at(-1), { id: 12, conclusion: "neutral", title: "Approved by @tobi without a passing test" });
 });
+
+for (const late of [false, true]) {
+  test(`a gate-off check stays neutral when an in-flight report arrives ${late ? "last" : "first"}`, async (t) => {
+    const { db, gh, github, config, path, project } = setup(true);
+    const second = new Db(path);
+    t.after(() => { second.sql.close(); db.sql.close(); rmSync(config.dataDir, { recursive: true, force: true }); });
+    // Separate module instance gives the second server its own process-local PR locks.
+    const gate = await import(new URL("../src/server/gate.ts?other-server", import.meta.url).href) as typeof import("../src/server/gate.ts");
+    const p = project();
+    seedFailedCheck(db, p, gh.current);
+    const judged = judge(JSON.stringify({ verdict: "FAIL", summary: "Wrong total.", checks: [{ expect: "10", observed: "9", result: "fail", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
+    const run = db.runsOfPr(p.id, 7)[0]!;
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>((r) => { entered = r; });
+    const blocked = new Promise<void>((r) => { release = r; });
+    const patch = gh.updateCheck.bind(gh);
+    gh.updateCheck = async (...args) => {
+      if (args[3].conclusion === "failure") { entered(); await blocked; }
+      await patch(...args);
+    };
+    const reporting = report({ db, github, config }, p, run, judged, ["a.png"], () => {});
+    await started;
+    second.setProjectGate(p.id, false);
+    const deps = { db: second, github, baseUrl: config.baseUrl };
+    if (late) await gate.reconcileGateReleases(deps);
+    release();
+    await reporting;
+    await gate.reconcileGateReleases(deps);
+    assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
+    assert.deepEqual(second.gateReleaseRequests(), []);
+  });
+}
+
+test("disabling the gate while closed repairs the same check for a later reopen", async () => {
+  const { db, gh, github, project, config } = setup();
+  const p = project();
+  seedFailedCheck(db, p, gh.current);
+  gh.current.state = "closed";
+  db.setProjectGate(p.id, false);
+  const gate = await import("../src/server/gate.ts");
+  await gate.reconcileGateReleases({ db, github, baseUrl: config.baseUrl });
+  gh.current.state = "open";
+  await gate.reconcileGateReleases({ db, github, baseUrl: config.baseUrl });
+  assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
+});

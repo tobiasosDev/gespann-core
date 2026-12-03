@@ -1,9 +1,10 @@
+import { readRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { alertJobEnded } from "./alerts.ts";
 import { conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import type { Db, Job, Project, Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
-import { applyGate, approvedHead, automaticTestAllowed, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, runComment, upsertComment, withPrLock } from "./gate.ts";
+import { applyGate, approvedHead, automaticTestAllowed, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, publishFailedCheck, runComment, upsertComment, withPrLock } from "./gate.ts";
 import type { CheckIdentity, Github, LinkedIssue, OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
@@ -109,13 +110,16 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
   const outcome = run.outcome ?? "FAIL";
   const gate = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
   // Gate, check and comment together under the PR lock, so an approval cannot interleave.
-  await withPrLock(started, run.pr, async () => {
+  await withPrLock(started, run.pr, () => retryRunSnapshot(async () => {
     // The merge gate as it is now: a person may switch it while the test runs.
+    const pull = await readRunSnapshot(d, started, run.pr).catch((err: unknown) => {
+      if (err instanceof StaleRunSnapshot) throw err;
+      return null;
+    });
     const p = d.db.project(started.id) ?? started;
     // The gate follows the result only for the PR's current head; a newer push has its own run.
     let state = "off" as GateState;
     let gateText = "";
-    const pull = await gh.pull(p.installation_id, p.repo, run.pr).catch(() => null);
     const latest = d.db.runsOfPr(p.id, run.pr, 1)[0];
     const stored = d.db.run_(run.id);
     if (stored?.status === "cancelled" || stored?.obsolete) return;
@@ -139,14 +143,17 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
       const reason = matchesPull(run, pull) ? "the pull request is outside automatic testing" : "the pull request changed target branch";
       await neutralizeObsoleteCheck(gate, p, { ...run, check_run_id: checkId }, reason).catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     } else if (checkId) {
-      await gh
-        .updateCheck(p.installation_id, p.repo, checkId, {
-          status: "completed",
-          conclusion,
-          title: conflict ? conflict.title.slice(0, 200) : !judged?.verdict ? `gespann could not test this PR: ${(run.error ?? "no verdict").slice(0, 160)}` : `${outcome}${judged.verdict.summary ? `: ${judged.verdict.summary.slice(0, 200)}` : ""}`,
-          summary: body.slice(0, 60_000),
-        })
-        .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
+      const output = {
+        title: conflict ? conflict.title.slice(0, 200) : !judged?.verdict ? `gespann could not test this PR: ${(run.error ?? "no verdict").slice(0, 160)}` : `${outcome}${judged.verdict.summary ? `: ${judged.verdict.summary.slice(0, 200)}` : ""}`,
+        summary: body.slice(0, 60_000),
+      };
+      const patch = outcome === "FAIL" && !conflict && judged?.verdict
+        ? publishFailedCheck(gate, p, run, checkId, output, pull ?? undefined)
+        : gh.updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion, ...output });
+      await patch.catch((err: Error) => {
+        if (err instanceof StaleRunSnapshot) throw err;
+        log(`could not complete the GitHub check: ${err.message}`);
+      });
     }
     // A comment when there is something to read: a verdict, or a held PR that needs a person. Runs of
     // one PR run side by side; one of an older push that ends last must not replace the newer result.
@@ -159,7 +166,7 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
       });
       if (commentId) d.db.updateRun(run.id, { comment_id: commentId });
     }
-  });
+  }));
 }
 
 /**

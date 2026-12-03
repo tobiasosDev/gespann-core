@@ -1,3 +1,4 @@
+import { readRunSnapshot, checkRunSnapshot, retryRunSnapshot } from "./observations.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { recipeTrigger, targetBranches, targetsBase } from "./branches.ts";
 import { renderComment } from "./comment.ts";
@@ -224,6 +225,33 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, {
   }
 }
 
+/** Only a tested FAIL follows the gate setting. Plan and acknowledge its exact check in SQLite,
+ * on either side of the network call. A PATCH that lands late leaves its own durable repair. */
+export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, checkId: number, output: { title?: string; summary?: string } = {}, observed?: PullRequest): Promise<void> {
+  const desired = () => {
+    const hold = d.db.hold(p.id, run.pr);
+    const approved = hold?.approved_head === run.head && hold.approved_by;
+    if (approved) return approvedCheck(approved);
+    const stored = d.db.run_(run.id);
+    const blocks = d.db.project(p.id)?.gate && !stored?.obsolete && stored?.status !== "cancelled";
+    return { ...output, status: "completed" as const, conclusion: blocks ? "failure" as const : "neutral" as const };
+  };
+  const { token, fields } = d.db.writeRunChange(() => {
+    if (observed) checkRunSnapshot(d.db, p.id, observed);
+    return { token: d.db.startGateCheckWrite(run.id, checkId), fields: desired() };
+  });
+  await d.github().updateCheck(p.installation_id, p.repo, checkId, fields);
+  d.db.writeRunChange(() => {
+    const current = desired();
+    const settled = current.conclusion === fields.conclusion && current.title === fields.title;
+    if (settled) d.db.finishGateCheckWrite(token);
+    else {
+      console.info(JSON.stringify({ at: "stale gate publication", run: run.id, checkId }));
+      d.db.retryGateCheckWrite(token, run.id, checkId);
+    }
+  });
+}
+
 /**
  * Releases every held PR the gate no longer applies to: all of them when the gate is switched off,
  * the ones into other branches when the target branches change. With the gate off, also unblock
@@ -234,27 +262,24 @@ export async function releaseAll(d: GateDeps, p: Project): Promise<boolean> {
   const pulls = new Set(d.db.heldPrs(p.id));
   if (!p.gate) for (const n of d.db.failedCheckPrs(p.id)) pulls.add(n);
   for (const n of pulls) {
-    await withPrLock(p, n, async () => {
-      const gh = d.github();
-      const pr = await gh.pull(p.installation_id, p.repo, n);
+    await withPrLock(p, n, () => retryRunSnapshot(async () => {
+      const pr = await readRunSnapshot(d, p, n);
       const project = d.db.project(p.id);
-      if (!project || pr.base.repo.id !== project.repo_id || pr.state !== "open" || gated(project, pr)) return;
+      if (!project || pr.base.repo.id !== project.repo_id || pr.merged || gated(project, pr)) return;
       if (!project.gate) {
         const run = d.db.runWithCheckForHead(p.id, n, pr.head.sha);
         if (run?.check_run_id && run.status === "done" && run.outcome === "FAIL" && run.verdict && !run.conflict) {
-          const hold = d.db.hold(project.id, n);
-          const approved = hold?.approved_head === pr.head.sha ? hold.approved_by : null;
-          await gh.updateCheck(project.installation_id, project.repo, run.check_run_id, approved ? approvedCheck(approved) : { status: "completed", conclusion: "neutral" })
+          await publishFailedCheck(d, project, run, run.check_run_id, {}, pr)
             .catch((err: Error) => {
               complete = false;
               console.error(JSON.stringify({ level: "error", at: "release-check", pr: n, message: err.message }));
             });
         }
       }
-      if (!d.db.hold(p.id, n)?.held) return;
+      if (pr.state !== "open" || !d.db.hold(p.id, n)?.held) return;
       await applyGate(d, project, pr);
       await refreshComment(d, project, pr);
-    }).catch((err: Error) => {
+    })).catch((err: Error) => {
       complete = false;
       console.error(JSON.stringify({ level: "error", at: "release", pr: n, message: err.message }));
     });
@@ -263,6 +288,18 @@ export async function releaseAll(d: GateDeps, p: Project): Promise<boolean> {
 }
 
 export async function reconcileGateReleases(d: GateDeps, onlyProject?: number): Promise<void> {
+  for (const write of d.db.dueGateCheckWrites(onlyProject)) {
+    const run = d.db.run_(write.run_id);
+    const p = run && d.db.project(run.project_id);
+    if (p && run?.check_run_id === write.check_id) {
+      try {
+        await publishFailedCheck(d, p, run, write.check_id);
+      } catch {
+        // The new attempt has its own durable retry.
+      }
+    }
+    d.db.finishGateCheckWrite(write.token);
+  }
   for (const request of d.db.gateReleaseRequests(onlyProject)) {
     const p = d.db.project(request.project_id);
     if (!p) continue;
