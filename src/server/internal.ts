@@ -4,7 +4,8 @@ import type { Context, Hono } from "hono";
 import type { Judged } from "../verify/verdict.ts";
 import type { AppDeps, Env } from "./app.ts";
 import type { Db, Project, Run } from "./db.ts";
-import { skipClosedRuns, withPrLock } from "./gate.ts";
+import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, skipClosedRuns, withPrLock } from "./gate.ts";
+import { sameRepository } from "./fork.ts";
 import { isWait, priorityFor } from "./extension.ts";
 import { awaitChecks, ended, issuesText, pendingCheck, prContext, refusal, report } from "./jobs.ts";
 import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
@@ -230,7 +231,27 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     // A local branch has no CI that gespann could wait for.
     if (found.p.source) return c.json({ step: "go" });
     const log = (s: string) => db.appendLog(job.id, s);
-    return c.json({ step: await awaitChecks(d, job, found.p, found.run, log) });
+    const step = await awaitChecks(d, job, found.p, found.run, log);
+    if (step !== "go") return c.json({ step });
+    const { p, run } = found;
+    // Check again after CI, immediately before the orchestrator can request a sandbox.
+    return withPrLock(p, run.pr, async () => {
+      const current = db.run_(run.id);
+      if (!current || current.status === "cancelled") return c.json({ step: "skipped" });
+      const pr = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
+      if (!pr) return c.json({ step: "go" });
+      if (pr.state !== "open" && sameRepository(p, pr)) {
+        await skipClosedRuns(d, p, pr, run.id);
+        return c.json({ step: "skipped" });
+      }
+      const project = db.project(p.id) ?? p;
+      if (sameRepository(project, pr) && matchesPull(current, pr) && (!current.automatic || automaticTestAllowed(db, project, pr))) return c.json({ step: "go" });
+      const reason = "the pull request changed or is outside automatic testing";
+      for (const old of db.cancelQueuedRuns(p.id, run.pr, reason, run.id)) {
+        await neutralizeObsoleteCheck(d, p, old, reason).catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
+      }
+      return c.json({ step: "skipped" });
+    });
   });
 
   app.post("/internal/runs/:id/check", async (c) => {
