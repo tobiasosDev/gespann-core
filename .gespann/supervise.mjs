@@ -324,7 +324,8 @@ createServer(async (request, response) => {
       response.writeHead(409).end("The orchestrator restart control is unavailable.");
       return;
     }
-    if (action !== "restart-orchestrator") sshAllowForks = action === "ssh-forks-on";
+    if (sshAction) sshAllowForks = action === "ssh-forks-on";
+    if (endpointAction) sharedEndpoint = action === "fork-endpoint-on" ? forkEndpointEnv(process.env) : null;
     if (orchestrator) {
       orchestratorReady = false;
       orchestratorRestarting = true;
