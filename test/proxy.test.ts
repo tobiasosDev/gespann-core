@@ -756,6 +756,11 @@ test("prepare: a repair replays the first attempt's recordings even for changed 
   const second = { ...first, run: "abcdef012345", work: join(next, "work"), out: join(next, "out"), previousAttempt: join(first.root, "run") };
   assert.equal((await run(second)).answer, "call 1");
   assert.equal(p.calls().length, 1);
+  const mode = (work: string) => JSON.parse(readFileSync(join(work, "access.json"), "utf8"))[0].proxyMode;
+  assert.equal(mode(second.work), "miss", "this retest actually replayed an answer");
+  const third = { ...second, work: join(next, "no-recording/work"), out: join(next, "no-recording/out"), previousAttempt: join(first.root, "missing") };
+  assert.equal((await run(third)).answer, "call 2");
+  assert.equal(mode(third.work), "all", "without a carried answer both copies used the live service");
 });
 
 test("prepare: a configured consumer probe must reach the proxy before testing", async (t) => {

@@ -172,7 +172,7 @@ export function proxyMode(a: Access, use: AccessUse, keys: Record<string, string
 /** Why a proxied service ran as it did, before any call. */
 function proxyWhy(a: Access, use: AccessUse, mode: ProxyConfig["live"], repair: boolean): AccessUse {
   const budget = a.proxy?.budget ?? 0;
-  use = { ...use, proxyMode: mode === "all" && repair ? "miss" : mode };
+  use = { ...use, proxyMode: mode };
   // `recorded` on every proxied service: a run whose calls all replayed stays "recorded", not a fake.
   if (mode === "all" && repair) return { ...use, real: true, recorded: true, why: `${use.why}; first-attempt answers replay when available, other calls go to the real service (up to ${budget})` };
   if (mode === "all") return { ...use, real: true, recorded: true, why: `${use.why}; every call went to the real service (up to ${budget})` };
@@ -278,7 +278,9 @@ function proxyCounts(ctx: RunContext, r: Recipe): void {
     const s = readStats(proxyFile(ctx, a, "stats.json"));
     changed = true;
     const parts = [`${s.replayed} replayed`, `${s.live} real`, `${s.missed} without an answer${s.overBudget ? ` (${s.overBudget} over budget)` : ""}`];
-    return { ...u, real: s.live > 0, why: `${u.why} · ${parts.join(", ")}` };
+    // An all-live proxy can replay only a carried answer during a retest.
+    const carried = u.proxyMode === "all" && s.replayed > 0;
+    return { ...u, ...(carried ? { proxyMode: "miss" as const } : {}), real: s.live > 0, why: `${u.why} · ${parts.join(", ")}` };
   });
   if (changed) writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(next, null, 2)}\n`);
 }
