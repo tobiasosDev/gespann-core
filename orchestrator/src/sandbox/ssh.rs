@@ -1,6 +1,5 @@
-//! A Linux machine you already run, e.g. a CI server, reached over SSH. Each sandbox is a directory
-//! under `root` that serves as `HOME` for everything gespann runs there, so projects keep their checkout, recipe and Codex sign-in apart. They share the
-//! machine's user, tools and Docker engine.
+//! A host you already run, reached over SSH. Each sandbox uses its own directory as `HOME`.
+//! All sandboxes run as the same OS user and share the host's processes, network and devices.
 
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;

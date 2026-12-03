@@ -51,6 +51,9 @@ export function hostRefusal(db: Db, p: Pick<Project, "owner_id" | "platform">): 
   if (provider?.forks === true) return null;
   // No provider for the owner, or an orchestrator from before fork PRs.
   if (provider?.forks !== false) return "gespann cannot tell yet whether this instance's sandbox host keeps projects apart, so it does not test pull requests from forks until its orchestrator says so";
+  if (provider.spec !== "ssh") {
+    return `this gespann instance does not test pull requests from forks on its ${provider.spec} sandbox configuration. Ask its operator for an isolated sandbox provider`;
+  }
   return `this gespann instance does not test pull requests from forks: its sandbox host (${provider.spec}) does not keep projects apart, so code from a fork could read other projects' sign-ins and keys. Its operator can allow it with SSH_ALLOW_FORKS=1`;
 }
 

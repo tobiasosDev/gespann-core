@@ -83,7 +83,7 @@ async fn run() -> i32 {
         log("info", "no SANDBOX_PROVIDER_MACOS: jobs of macOS projects stay queued");
     }
     if !pool.providers().iter().any(|p| p.default && p.platform == sandbox::Platform::Linux) {
-        log("warn", "no SANDBOX_PROVIDER: web projects get Linux sandboxes only for the users in SANDBOX_PROVIDER_BY_USER; the jobs of everyone else's web projects stay queued");
+        log("warn", "no default Linux sandbox provider: jobs from owners without an eligible Linux provider stay queued");
     }
     let ui = Ui::new(&cfg.ui_url, &cfg.session_secret);
     let ctx = Arc::new(Ctx { db, pool, ui, cfg, locks: Locks::default(), refresh_backoff: Default::default() });

@@ -6,6 +6,28 @@ use gespann_orchestrator::config::{Config, MacosConfig, SshConfig};
 use gespann_orchestrator::sandbox::{from_spec, Platform};
 
 #[tokio::test]
+async fn shared_providers_only_route_the_trusted_owner() {
+    use gespann_orchestrator::sandbox::pool::Pool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from(|key| Some(match key {
+        "DATA_DIR" => dir.path().to_str().unwrap(),
+        "SANDBOX_TRUSTED_OWNER" => "Alice",
+        "SANDBOX_PROVIDER" | "SANDBOX_PROVIDER_MACOS" => "ssh",
+        "SSH_HOST" | "MACOS_SSH_HOST" => "ci@example.test",
+        "MAX_PARALLEL_JOBS" | "MACOS_MAX_PARALLEL_JOBS" => "3",
+        _ => return None,
+    }.into())).unwrap();
+    let pool = Pool::from_config(&cfg).await.unwrap();
+    for platform in [Platform::Linux, Platform::Macos] {
+        let provider = pool.for_login(Some("Alice"), platform).unwrap();
+        assert!(!provider.default);
+        assert!(pool.for_login(Some("bob"), platform).is_none());
+        assert!(pool.for_login(None, platform).is_none());
+    }
+}
+
+#[tokio::test]
 async fn providers_from_config() {
     assert!(from_spec(&Config::default(), Platform::Linux, "").await.unwrap().is_none());
     let dir = tempfile::tempdir().unwrap();
