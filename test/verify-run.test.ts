@@ -843,6 +843,8 @@ test("a proven repair can clear a failure caused by the same gap", () => {
   const second = { verdict: "PASS", checks, proof: ["sent.png", "inbox.png"] };
   const skipped = mergeSettled(settled, { ...second, checks: [{ ...checks[0], result: "not_applicable" }] });
   assert.match(JSON.stringify(skipped.checks), /"result":"blocked"/);
+  const unverified = judge(JSON.stringify(second), () => true, [], [], [], [], { settled });
+  assert.equal(unverified.outcome, "FAIL", "renaming carried screenshots and claiming they were captured cannot clear the earlier failure");
   const result = mergeSettled(settled, second);
   assert.equal(result.verdict, "PASS");
   assert.deepEqual(mergeSettled(settled, result), result);
