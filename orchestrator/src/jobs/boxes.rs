@@ -162,7 +162,7 @@ async fn bundled_install(cx: &Cx<'_>, b: &Sbx) -> Result<String> {
     use sha2::{Digest, Sha256};
     const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runner.tar.gz"));
     static HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| hex::encode(Sha256::digest(BYTES)));
-    let dir = format!("{}/runner-{}", b.gespann, &*HASH);
+    let dir = format!("{}/runner-{}", b.gespann, *HASH);
     let archive = format!("{dir}.tar.gz");
     let cached = cx.sb().exec(&b.id, &format!("test -f {}/.ready", q(&dir)), 30).await?;
     if cached.exit_code != Some(0) {
@@ -185,7 +185,7 @@ bin="$(npm prefix -g)/bin/gespann"
 mkdir -p "$(dirname "$bin")"
 printf '#!/bin/sh\nexec node "%s/src/bin.ts" "$@"\n' "$dir" > "$bin"
 chmod +x "$bin"
-"$bin" --version"#, digest = &*HASH))
+"$bin" --version"#, digest = *HASH))
 }
 
 async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
