@@ -25,11 +25,11 @@ function verdict(outcome) {
 
 // Same script and result protocol as jobs_takeover.rs, over the real remote provider.
 // Commands are matched as data. This fake never runs a shell or launches a model.
-// `runner`: the checkout whose real `gespann verify prepare|finish` run for the sandbox's copy, in a local
+// `runnerRoot`: the checkout whose real `gespann verify prepare|finish` run for the sandbox's copy, in a local
 // mirror of the sandbox's run directories. `testerExits`: each tester's exit code (Codex run directly).
 // `loseSummary`: finish of the first test dies as it prints its summary, after the result is judged.
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, runner, testerExits = [], loseSummary = false } = {}) {
-  const local = runner && await realRunner(t, runner);
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, runnerRoot, testerExits = [], loseSummary = false } = {}) {
+  const local = runnerRoot && await realRunner(t, runnerRoot);
   const processes = new Map();
   const boxes = new Map();
   const latestRun = new Map();

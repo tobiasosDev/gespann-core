@@ -1,15 +1,14 @@
 // Mixed versions (PR #205): the real runner, worker and server of this checkout and of an older one,
 // in every combination, with a fixture sandbox and GitHub. Run by .buildkite/jobs/mixed-versions.sh:
-// TEST_ORCHESTRATOR is this checkout's worker, TEST_OLD_ORCHESTRATOR and TEST_OLD_ROOT the older
+// TEST_ORCHESTRATOR is this checkout's worker, TEST_OLD_ORCHESTRATOR and TEST_OLD_SERVER the older
 // worker binary and checkout (origin/main), with its dependencies installed.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { root, until } from "./child.mjs";
-import { world } from "./world.mjs";
+import { previousServer, previousWorker, world } from "./world.mjs";
 
-const old = { root: process.env.TEST_OLD_ROOT, worker: process.env.TEST_OLD_ORCHESTRATOR };
-const current = { root: fileURLToPath(root), worker: process.env.TEST_ORCHESTRATOR };
+const current = fileURLToPath(root);
 
 const faults = {
   "clean run": {},
@@ -19,10 +18,8 @@ const faults = {
 
 const versions = ["old", "new"];
 const combos = versions.flatMap((runner) => versions.flatMap((worker) => versions.map((server) => ({ runner, worker, server }))));
-const pick = (v) => (v === "old" ? old : current);
-
-const missing = !old.root || !old.worker;
-if (missing && process.env.GESPANN_REQUIRE_MIXED) throw new Error("TEST_OLD_ROOT and TEST_OLD_ORCHESTRATOR are required");
+const missing = !previousServer || !previousWorker;
+if (missing && process.env.GESPANN_REQUIRE_MIXED) throw new Error("TEST_OLD_SERVER and TEST_OLD_ORCHESTRATOR are required");
 
 test("a PASS stands only when its tester and finish completed, in every mix of versions", { skip: missing, concurrency: 8 }, async (t) => {
   const results = [];
@@ -30,9 +27,9 @@ test("a PASS stands only when its tester and finish completed, in every mix of v
     await Promise.all(combos.map((c) => t.test(`${name}: runner ${c.runner}, worker ${c.worker}, server ${c.server}`, { timeout: 120_000 }, async (t) => {
       const w = await world(t, {
         outcomes: ["PASS"], ...fault,
-        runner: pick(c.runner).root,
-        serverRoot: pick(c.server).root,
-        workerBinary: pick(c.worker).worker,
+        runnerRoot: c.runner === "old" ? previousServer : current,
+        previousServer: c.server === "old",
+        previousWorker: c.worker === "old",
       });
       await w.server();
       await w.gh.send(w.origin);

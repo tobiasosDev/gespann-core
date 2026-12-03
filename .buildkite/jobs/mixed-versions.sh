@@ -3,7 +3,7 @@ set -euo pipefail
 export CI=true
 # A merged runner runs with the previous worker and server until they are deployed. This job runs
 # the real runner, worker and server of this checkout and of main in every combination
-# (test/process/mixed.mjs). Docker is not needed: the sandbox and GitHub are fixtures.
+# (test/process/mixed-interrupted.mjs). Docker is not needed: the sandbox and GitHub are fixtures.
 export PATH="/opt/gespann-ci/node24/bin:/usr/local/bin:${HOME}/.cargo/bin:${PATH}"
 if [ -z "${RUSTUP_HOME:-}" ] && [ -d /opt/rustup/toolchains ]; then export RUSTUP_HOME=/opt/rustup; fi
 cd "$(git rev-parse --show-toplevel)"
@@ -28,5 +28,5 @@ CARGO_TARGET_DIR="$work/old-target" cargo build --manifest-path "$work/old/orche
 echo "+++ runner, worker and server in every mix of versions"
 TEST_ORCHESTRATOR="$work/new-target/debug/gespann-orchestrator" \
 TEST_OLD_ORCHESTRATOR="$work/old-target/debug/gespann-orchestrator" \
-TEST_OLD_ROOT="$work/old" GESPANN_REQUIRE_MIXED=1 \
-  node --test test/process/mixed.mjs
+TEST_OLD_SERVER="$work/old" GESPANN_REQUIRE_MIXED=1 \
+  node --test test/process/mixed-interrupted.mjs

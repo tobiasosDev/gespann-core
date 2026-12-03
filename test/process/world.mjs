@@ -31,8 +31,14 @@ export function dataDirectory() {
   return { dir, path: join(dir, "gespann.sqlite"), remove: () => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) };
 }
 
-// `serverRoot`: another checkout's server (an older version for mixed-version tests).
-export function startServer(t, dir, { port = 0, githubUrl, preload, serverRoot } = {}) {
+/**
+ * Real binaries of the previous release for mixed-version cases: an orchestrator built from origin/main, and a
+ * checkout of origin/main with its runtime dependencies for the server. Without them those cases are skipped.
+ */
+export const previousWorker = process.env.TEST_OLD_ORCHESTRATOR;
+export const previousServer = process.env.TEST_OLD_SERVER;
+
+export function startServer(t, dir, { port = 0, githubUrl, preload, cwd } = {}) {
   const imports = ["test/process/github-fetch.mjs", ...(preload ? [preload] : [])];
   const args = imports.flatMap((file) => ["--import", fileURLToPath(new URL(file, root))]);
   return start(t, process.execPath, [...args, "src/bin.ts", "serve"], {
@@ -40,7 +46,7 @@ export function startServer(t, dir, { port = 0, githubUrl, preload, serverRoot }
     GITHUB_APP_ID: "1", GITHUB_APP_SLUG: "fixture", GITHUB_APP_PRIVATE_KEY: privateKey,
     GITHUB_WEBHOOK_SECRET: webhookSecret, TEST_GITHUB_URL: githubUrl ?? "",
     GITHUB_CLIENT_ID: "fixture-client", GITHUB_CLIENT_SECRET: "fixture-client-secret",
-  }, { pause: !!preload, ...(serverRoot && { cwd: serverRoot }) });
+  }, { pause: !!preload, cwd });
 }
 
 export function startWorker(t, dir, { origin = "", sandboxUrl = "", binary = workerBinary } = {}) {
@@ -83,7 +89,7 @@ export async function world(t, scenario) {
   let port = 0;
   let origin;
   async function server() {
-    const child = startServer(t, data.dir, { port, githubUrl: gh.url, serverRoot: scenario.serverRoot });
+    const child = startServer(t, data.dir, { port, githubUrl: gh.url, ...(scenario.previousServer && { cwd: previousServer }) });
     children.push(child);
     const [, bound] = await child.wait(/gespann listening on (\d+)/);
     port = Number(bound);
@@ -91,7 +97,7 @@ export async function world(t, scenario) {
     return child;
   }
   async function worker() {
-    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, ...(scenario.workerBinary && { binary: scenario.workerBinary }) });
+    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, ...(scenario.previousWorker && { binary: previousWorker }) });
     children.push(child);
     await child.wait(/orchestrator \w+ started/);
     await until(() => sql.prepare("select value from settings where key = 'orchestrator'").get(), "worker to advertise sandbox capabilities");
