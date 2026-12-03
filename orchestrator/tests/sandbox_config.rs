@@ -41,3 +41,21 @@ async fn a_mac_over_ssh_gets_its_own_key() {
     assert_eq!(std::fs::read_to_string(dir.path().join("ssh-macos/id")).unwrap(), "MAC\n");
     assert!(!dir.path().join("ssh/id").exists(), "the Linux key is written only for a Linux provider");
 }
+
+#[tokio::test]
+async fn a_shared_ssh_mac_only_offers_one_job_slot() {
+    use gespann_orchestrator::sandbox::pool::Pool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from(|key| Some(match key {
+        "DATA_DIR" => dir.path().to_str().unwrap(),
+        "SANDBOX_PROVIDER_MACOS" => "ssh",
+        "MACOS_SSH_HOST" => "ci@example.test",
+        "MACOS_MAX_PARALLEL_JOBS" => "8",
+        _ => return None,
+    }.into())).unwrap();
+    let pool = Pool::from_config(&cfg).await.unwrap();
+    let mac = pool.for_login(Some("alice"), Platform::Macos).unwrap();
+    assert_eq!(mac.parallel.jobs, 1);
+    assert!(mac.parallel.why.contains("Simulator"));
+}

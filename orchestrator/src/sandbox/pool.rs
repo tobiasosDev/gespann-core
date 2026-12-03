@@ -78,7 +78,11 @@ impl Pool {
             // yet, a vendor outage), web projects still run and macOS projects wait until the next start.
             match from_spec(cfg, Platform::Macos, spec).await {
                 Ok(Some(sb)) => {
-                    let parallel = parallel_jobs(cfg.macos.max_parallel, sb.as_ref()).await;
+                    let parallel = if spec == "ssh" {
+                        Parallel { jobs: 1, why: "the SSH Mac shares its iOS Simulator between jobs".into() }
+                    } else {
+                        parallel_jobs(cfg.macos.max_parallel, sb.as_ref()).await
+                    };
                     providers.push(Provider { spec: spec.to_string(), platform: Platform::Macos, sb, parallel, logins: Vec::new(), default: true });
                 }
                 Ok(None) => return Err(anyhow!("no macOS sandbox provider {spec}")),

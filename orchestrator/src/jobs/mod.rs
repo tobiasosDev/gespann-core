@@ -119,6 +119,12 @@ pub async fn process(ctx: Arc<Ctx>, job: Job) {
             return;
         }
     };
+    // Takeovers also pass here, even if the scheduler's slot is already occupied.
+    let _mac_job = if ctx.pool.key_of(sb.as_ref()).as_deref() == Some("macos:ssh") {
+        Some(ctx.locks.lock("macos-ssh-job", 0).await)
+    } else {
+        None
+    };
     // Whether the job's PR comes from a fork decides what its sandbox may hand back: read once, and a job
     // that cannot tell does not run (it counts as a fork while it fails, so nothing is trusted).
     let fork = match job.run_id.map(|id| ctx.db.run(id)) {
