@@ -55,6 +55,12 @@ async function fixtureFetch(input, init = {}) {
     return linearFixture.fetch(init);
   }
   if (url.origin === "https://openrouter.ai") return openRouterFixtureFetch(input, init);
+  // First-time GitHub App setup: GitHub turns the manifest code into the new app's id, key and secrets.
+  if (url.origin === "https://api.github.com" && /^\/app-manifests\/[^/]+\/conversions$/.test(url.pathname)) {
+    const pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
+    const { appId, slug, webhookSecret, clientId, clientSecret } = githubAppSettings;
+    return Response.json({ id: Number(appId), slug, pem, webhook_secret: webhookSecret, client_id: clientId, client_secret: clientSecret }, { status: 201 });
+  }
   const token = new Headers(init.headers).get("authorization");
   if (url.href === "https://api.github.com/user") {
     if (process.env.COPILOT_GITHUB_TOKEN) {
@@ -69,6 +75,7 @@ async function fixtureFetch(input, init = {}) {
   }
   throw new Error(`Unexpected provider fixture URL: ${url.origin}${url.pathname}`);
 }
+const escapeHtml = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const showModelLog = process.env.ACCEPTANCE_CODEX_MODEL === "1" || process.env.ACCEPTANCE_CI_SCOPE === "1" || openRouter;
 if (!/^http:\/\/127\.0\.0\.[123]:\d+$/.test(origin.origin)) throw new Error("Expected a loopback acceptance URL");
 if (showModelLog) enableModelLog();
@@ -110,6 +117,9 @@ if (!db.setting("github_app")) {
     ...githubAppSettings, privateKey: privateKey.export({ type: "pkcs8", format: "pem" }),
   }));
 }
+// main.ts seals a GitHub App row from before sealing; the fixture owns startup, so it does the same.
+const appModule = await import("/app/dist/server/app.js");
+appModule.sealStoredGithubApp?.(config, db);
 linearFixture = createLinearFixture(origin.origin, join(config.dataDir, "fixture-linear.json"));
 const githubFixture = createGithubFixture(config.baseUrl, commits, join(config.dataDir, "fixture-github.json"), { compareDemo, demoFile });
 const github = githubFixture.github(githubApp(config, db));
@@ -282,10 +292,30 @@ const listener = getRequestListener(async (request) => {
   if (pathname === "/fixture/reference/target.png" || pathname === "/fixture/reference/before.png") return new Response(readFileSync(`/acceptance/reference-${pathname.split("/").pop()}`), { headers: { "content-type": "image/png" } });
   if (pathname === "/fixture/jira/browse/FIX-42" && process.env.ACCEPTANCE_JIRA === "1") return new Response('<!doctype html><html><head><title>FIX-42 - Acceptance Jira</title></head><body><h1>FIX-42: Make release notes discoverable</h1><p>Show a Release notes link to /release-notes on the demo home page.</p></body></html>', { headers: { "content-type": "text/html; charset=utf-8" } });
   if (pathname === "/fixture/linear" && process.env.ACCEPTANCE_LINEAR === "1") return linearFixture.browser(request);
+  const setupLink = "/setup?token=gespann-fixture-admin";
+  if (pathname === "/fixture/github-app") {
+    if (request.method === "POST") {
+      db.setSetting("github_app", "");
+      return new Response(null, { status: 303, headers: { location: setupLink } });
+    }
+    const row = db.setting("github_app");
+    const stored = !row ? "none" : row.includes("PRIVATE KEY") ? "private key in plain text" : JSON.parse(row).sealed ? "sealed" : "no private key";
+    return new Response(`<!doctype html><meta charset="utf-8"><title>Fixture GitHub App</title><body style="font:16px system-ui;max-width:660px;margin:4rem auto"><h1>Fixture GitHub App</h1><p>Connected app: <strong>${githubApp(config, db)?.slug ?? "none"}</strong></p><p>Stored row: <strong id="stored">${stored}</strong></p><form method="post"><button>Forget the GitHub App</button></form><p>Forgetting it lets <a href="${setupLink}">instance Setup</a> create one again through the manifest flow.</p></body>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+  }
+  if (request.method === "POST" && /^\/fixture\/github\/(organizations\/[^/]+\/)?settings\/apps\/new$/.test(pathname)) {
+    const form = await request.formData();
+    const name = JSON.parse(String(form.get("manifest") ?? "{}")).name ?? "gespann";
+    const back = `/setup/github/created?state=${encodeURIComponent(url.searchParams.get("state") ?? "")}&code=fixture-manifest-code`;
+    return new Response(`<!doctype html><meta charset="utf-8"><title>Fixture GitHub: create app</title><body style="font:16px system-ui;max-width:660px;margin:4rem auto"><h1>Create GitHub App ${escapeHtml(name)}</h1><p>Fixture GitHub received the app manifest.</p><p><a href="${back}">Create GitHub App for acceptance-tester</a></p></body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+  }
   if (pathname.startsWith("/fixture/github/")) {
     return githubFixture.browser(request, { deliver: (webhook) => app.fetch(webhook), pushDemoHead, pushScanHead, demoMain, advanceDemoMain });
   }
   const response = await app.fetch(request);
+  const location = response.headers.get("location");
+  if (location?.startsWith("https://github.com/")) {
+    return new Response(null, { status: response.status, headers: { location: `/fixture/github/${location.slice("https://github.com/".length)}` } });
+  }
   if (showModelLog && request.method === "GET" && /^\/api\/runs\/\d+$/.test(pathname) && response.ok) {
     const run = await response.clone().json();
     const evidence = modelLog(run.token);
@@ -299,7 +329,7 @@ const listener = getRequestListener(async (request) => {
 
   const body = await response.text();
   const localized = pathname === "/setup"
-    ? body.replaceAll('href="https://github.com/', 'href="/fixture/github/')
+    ? body.replaceAll('href="https://github.com/', 'href="/fixture/github/').replaceAll('action="https://github.com/', 'action="/fixture/github/')
     : body.replace("</head>", '<script src="/fixture/github/links.js" defer></script></head>');
   const headers = new Headers(response.headers);
   headers.delete("content-length");

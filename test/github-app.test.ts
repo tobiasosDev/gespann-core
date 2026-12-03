@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { githubApp, saveGithubApp, sealStoredGithubApp } from "../src/server/app.ts";
+import { createApp, githubApp, saveGithubApp, sealStoredGithubApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 
@@ -41,4 +41,16 @@ test("without a stored app nothing is sealed", () => {
   const { config, db } = setup();
   assert.equal(sealStoredGithubApp(config, db), false);
   assert.equal(db.setting("github_app"), undefined);
+});
+
+test("the setup flow stores the new app sealed", async () => {
+  const { config, db } = setup();
+  const conversion = { id: 1, slug: APP.slug, pem: KEY, webhook_secret: APP.webhookSecret, client_id: APP.clientId, client_secret: APP.clientSecret };
+  const fetch = async (url: string | URL | Request) => (String(url).endsWith("/app-manifests/code-1/conversions") ? Response.json(conversion, { status: 201 }) : new Response(null, { status: 404 }));
+  const server = createApp({ config: { ...config, adminToken: "adm" }, db, github: () => { throw new Error("no app yet"); }, githubReady: () => false, fetch: fetch as typeof globalThis.fetch });
+  const state = /state=([0-9a-f]{32})/.exec(await (await server.request("/setup?token=adm")).text())?.[1];
+  const res = await server.request(`/setup/github/created?state=${state}&code=code-1`);
+  assert.equal(res.headers.get("location"), `https://github.com/apps/${APP.slug}/installations/new`);
+  assert.ok(!(db.setting("github_app") ?? "").includes("PRIVATE KEY"));
+  assert.deepEqual(githubApp(config, db), APP);
 });

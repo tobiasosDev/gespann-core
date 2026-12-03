@@ -1090,7 +1090,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const saved = JSON.parse(db.setting("setup_state") ?? "null") as { state: string; expires: number } | null;
     if (!saved || saved.expires < Date.now() || c.req.query("state") !== saved.state) return c.text("This link expired. Start again at /setup.", 400);
     db.setSetting("setup_state", "null");
-    const r = await convertManifest(c.req.query("code") ?? "");
+    const r = await convertManifest(c.req.query("code") ?? "", f);
     saveGithubApp(config, db, { appId: String(r.id), slug: r.slug, privateKey: r.pem, webhookSecret: r.webhook_secret, clientId: r.client_id, clientSecret: r.client_secret });
     return c.redirect(`https://github.com/apps/${r.slug}/installations/new`);
   });
