@@ -544,7 +544,8 @@ export function mergeSettled(settled: Entry, second: Entry): Entry {
     if (!found.length) found = next.flatMap((n, i) => (copy[i] && sameRetest(f, n) ? [i] : [])).slice(0, 1);
     for (const i of found) used[i] = true;
     for (const i of found) copy[i] = false;
-    return found.length ? found.map((i) => next[i] as Entry) : [noted(f, NOT_AGAIN)];
+    const repeated = found.map((i) => next[i] as Entry).filter((n) => n.result !== "not_applicable");
+    return repeated.length ? repeated : [noted(f, NOT_AGAIN)];
   });
   for (const f of first.filter((f) => !blocked(f))) {
     next.forEach((n, i) => {

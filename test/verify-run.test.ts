@@ -841,6 +841,8 @@ test("a proven repair can clear a failure caused by the same gap", () => {
     { id: "inbox", expect: "open inbox", result: "pass", observed: "arrived", repairedGap: "send", captured:["inbox.png"], proof: ["inbox.png"] },
   ];
   const second = { verdict: "PASS", checks, proof: ["sent.png", "inbox.png"] };
+  const skipped = mergeSettled(settled, { ...second, checks: [{ ...checks[0], result: "not_applicable" }] });
+  assert.match(JSON.stringify(skipped.checks), /"result":"blocked"/);
   const result = mergeSettled(settled, second);
   assert.equal(result.verdict, "PASS");
   assert.deepEqual(mergeSettled(settled, result), result);

@@ -793,9 +793,9 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
         for &i in &found {
             used[i] = true;
             copy[i] = false;
-            checks.push(next_checks[i].clone());
+            if next_checks[i]["result"] != "not_applicable" { checks.push(next_checks[i].clone()); }
         }
-        if found.is_empty() {
+        if found.iter().all(|&i| next_checks[i]["result"] == "not_applicable") {
             checks.push(noted(f, NOT_AGAIN));
         }
     }
