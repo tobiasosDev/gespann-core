@@ -320,10 +320,14 @@ fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
 
 /// Frees the job's sandboxes, stopped first, also when the job failed halfway. A fork run's sandbox is
 /// deleted instead: on every way a job ends (done, failed, cancelled, after a takeover) it comes here,
-/// and a job that stopped before it is cleaned up by the project's next job (`ensure_sandbox`).
+/// and the periodic sweep retries cleanup for any fork sandbox left after a job ends.
 async fn release_slots(cx: &Cx<'_>) {
     let db = &cx.ctx.db;
+    let scope = cx.ctx.sandbox_scope_of(cx.sb()).ok();
     for s in db.slots(cx.job.project_id).unwrap_or_default().into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
+        if s.provider.is_some() && s.provider != scope {
+            continue;
+        }
         let _ = cx.sb().stop(&s.sandbox_id).await;
         if s.fork {
             match cx.sb().remove(&s.sandbox_id).await {
@@ -331,8 +335,8 @@ async fn release_slots(cx: &Cx<'_>) {
                     let _ = db.drop_slot_if(s.id, &s.sandbox_id);
                     cx.log(&format!("deleted sandbox {}: it was this fork run's alone", s.sandbox_id));
                 }
-                // Kept, marked as a fork's: never handed to another job, and deleted at the project's next job.
-                Err(e) => cx.log(&format!("✗ could not delete sandbox {} of this fork run yet; it is never reused and deleted at the project's next job: {e:#}", s.sandbox_id)),
+                // Kept, marked as a fork's: never handed to another job, and retried by the cleanup sweep.
+                Err(e) => cx.log(&format!("✗ could not delete sandbox {} of this fork run yet; the cleanup sweep will retry: {e:#}", s.sandbox_id)),
             }
         }
     }
