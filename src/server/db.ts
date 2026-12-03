@@ -273,6 +273,16 @@ create table if not exists webhook_deliveries (
   id text primary key, event text not null, body text, run_id integer references runs(id),
   tries integer not null default 0, due text default '', error text, created text not null default '');
 create index if not exists webhook_due on webhook_deliveries(due) where due is not null;
+create table if not exists pr_run_generations (
+  project_id integer not null references projects(id) on delete cascade,
+  pr integer not null, generation integer not null,
+  primary key (project_id, pr)
+);
+create table if not exists pr_observed_times (project_id integer not null references projects(id) on delete cascade, pr integer not null, updated_at text not null, primary key (project_id, pr));
+create trigger if not exists advance_pr_run_generation after insert on runs begin
+  insert into pr_run_generations (project_id, pr, generation) values (new.project_id, new.pr, 1)
+  on conflict (project_id, pr) do update set generation = generation + 1;
+end;
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
@@ -1138,6 +1148,7 @@ export class Db {
   }
 
   private write<T>(fn: () => T): T {
+    if (this.sql.isTransaction) return fn();
     this.sql.exec("begin immediate");
     try {
       const result = fn();
@@ -1180,11 +1191,12 @@ export class Db {
   }
 
   /** The run, worker job, supersession and check intent commit together. */
-  queueRun(input: Omit<Parameters<Db["createRun"]>[0], "pr" | "branch"> & ({ pr: number; branch?: null } | { branch: string }), delivery?: string): { run: Run; joined: boolean; superseded: Run[] } {
+  queueRun(input: Omit<Parameters<Db["createRun"]>[0], "pr" | "branch"> & ({ pr: number; branch?: null } | { branch: string }), delivery?: string, validate?: () => void): { run: Run; joined: boolean; superseded: Run[] } {
     return this.write(() => {
       const r = { ...input, pr: "pr" in input ? input.pr : this.prForBranch(input.project_id, input.branch) };
       const delivered = delivery ? this.one<Run>("select r.* from webhook_deliveries w join runs r on r.id = w.run_id where w.id = ?", delivery) : undefined;
       if (delivered) return { run: delivered, joined: true, superseded: [] };
+      validate?.();
       const live = this.liveRunForHead(r.project_id, r.pr, r.head);
       if (live?.base_ref === r.base_ref) {
         if (!r.automatic && live.automatic) this.updateRun(live.id, { automatic: 0 });
@@ -1649,6 +1661,29 @@ export class Db {
     if (!keys.length) return;
     const values = keys.map((k) => (fields as Record<string, string | number | null>)[k] ?? null);
     this.run(`update releases set ${keys.map((k) => `${k} = ?`).join(", ")}, updated = ? where id = ?`, ...values, now(), id);
+  }
+
+  runGeneration(projectId: number, pr: number): number {
+    return this.one<{ generation: number }>("select generation from pr_run_generations where project_id = ? and pr = ?", projectId, pr)?.generation ?? 0;
+  }
+
+  advanceRunGeneration(projectId: number, pr: number): void {
+    this.run("insert into pr_run_generations (project_id, pr, generation) values (?, ?, 1) on conflict (project_id, pr) do update set generation = generation + 1", projectId, pr);
+  }
+
+  observePull(projectId: number, pr: number, updatedAt?: string): boolean {
+    if (updatedAt) {
+      const wrote = this.sql.prepare(`insert into pr_observed_times values (?, ?, ?)
+        on conflict(project_id, pr) do update set updated_at = excluded.updated_at
+        where excluded.updated_at >= updated_at`).run(projectId, pr, updatedAt);
+      if (!wrote.changes) return false;
+    }
+    this.advanceRunGeneration(projectId, pr);
+    return true;
+  }
+
+  writeRunChange<T>(fn: () => T): T {
+    return this.write(fn);
   }
 
   /** Queues the agent that writes the notes and links it to them in one step, so the orchestrator never takes a job without its notes. */

@@ -1,3 +1,4 @@
+import { readRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { logTimings, publishPhase, recordPush, waitPhase } from "./timings.ts";
 import { alertJobEnded } from "./alerts.ts";
 import { checkTitle, conflictNote } from "./comment.ts";
@@ -162,7 +163,12 @@ export async function publishRun(d: ReportDeps, id: number, locked = false): Pro
       checkId = latest.check_run_id ?? checkId;
       if (checkId && !latest.check_run_id) d.db.setPublicationCheck(id, attempt.tries, null, checkId);
       if (checkId && latest.status === "cancelled") {
-        await publishPhase(d.db, latest.id, "Publish check", () => gh.updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: "cancelled", title: "Test cancelled", summary: latest.error ?? "This run was cancelled." }));
+        const reason = latest.error ?? "This run was cancelled.";
+        await publishPhase(d.db, latest.id, "Publish check", () =>
+          reason === "the pull request changed target branch" || reason === "the pull request became a draft"
+            ? neutralizeObsoleteCheck({ db: d.db, github: d.github }, p, { ...latest, check_run_id: checkId }, reason)
+            : gh.updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: "cancelled", title: "Test cancelled", summary: reason }),
+        );
       } else if (checkId && (latest.status === "done" || latest.status === "failed")) {
         await reportLocked(d, p, { ...latest, check_run_id: checkId }, JSON.parse(latest.verdict ?? "null") as Judged | null, JSON.parse(latest.files) as string[], console.error, owns);
       } else if (checkId) {
@@ -207,8 +213,8 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   // The gate follows the result only for the PR's current head; a newer push has its own run.
   let state = "off" as GateState;
   let gateText = "";
-  const pull = await gh.pull(p.installation_id, p.repo, run.pr).catch((err: unknown) => {
-    if (owns) throw err;
+  const pull = await retryRunSnapshot(() => readRunSnapshot(d, p, run.pr)).catch((err: unknown) => {
+    if (owns || err instanceof StaleRunSnapshot) throw err;
     return null;
   });
   if (owns && !owns()) return;

@@ -372,7 +372,7 @@ test("a waiting fork head is scanned once: a clean scan goes into its check, wit
   assert.equal(wait.title, "Waiting for a maintainer: comment /gespann test <commit>");
   assert.match(wait.summary ?? "", /\*\*Scan: nothing found in 1 file\*\* for head `aaaaaaa`/);
   assert.deepEqual(gh.comments, [], "nothing found: no comment");
-  assert.equal(hold()?.scan_head, HEAD);
+  assert.deepEqual(JSON.parse(hold()?.scan_head ?? "null"), [gh.current.base.ref, gh.current.base.sha, HEAD]);
   assert.deepEqual(gh.compared, [`${"b".repeat(40)}...${HEAD}`], "the scan reads the diff of exactly this head, not the PR as it is later");
   // The same head again (a label, a second webhook) is not scanned again.
   gh.files = [STEAL];
@@ -436,3 +436,30 @@ test("a scan GitHub does not answer for leaves the head waiting, and the check s
   await say(`/gespann test ${HEAD}`, "MEMBER");
   assert.equal(runs()[0]?.status, "queued", "without a scan the maintainer's word decides, as before");
 });
+for (const changed of ["pushed", "retargeted"] as const) {
+  test(`a ${changed} fork must be read again after scanning before a maintainer's test starts`, async () => {
+    const { gh, say, runs, hold } = setup();
+    let entered!: () => void;
+    let release!: (files: FakeGithub["files"]) => void;
+    const scanning = new Promise<void>((resolve) => { entered = resolve; });
+    const files = new Promise<FakeGithub["files"]>((resolve) => { release = resolve; });
+    gh.compareFiles = () => {
+      entered();
+      return files;
+    };
+    const command = say(`/gespann test ${HEAD}`, "MEMBER");
+    await scanning;
+    gh.current = changed === "pushed" ? forkPr("CONTRIBUTOR", NEWER) : { ...gh.current, base: { ...gh.current.base, ref: "develop" } };
+    release(gh.files);
+    await command;
+    assert.deepEqual(runs(), []);
+    assert.equal(hold()?.test_head, null);
+    if (changed === "retargeted") {
+      let comparisons = 0;
+      gh.compareFiles = async () => { comparisons++; return gh.files; };
+      await say(`/gespann test ${HEAD}`, "MEMBER");
+      assert.equal(comparisons, 1);
+      assert.equal(runs()[0]?.base_ref, "develop");
+    }
+  });
+}

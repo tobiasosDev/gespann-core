@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 import { test, type TestContext } from "node:test";
 import { createApp, drainWebhooks } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
@@ -56,7 +57,7 @@ class FakeGithub {
     await this.wait();
     return this.current;
   }
-  async matchChangedFiles() {
+  async matchChangedFiles(): Promise<string> {
     return "match";
   }
   async createCheck() {
@@ -101,7 +102,7 @@ function setup() {
     assert.equal(res.status, 200);
     return ((await res.json()) as { runId: number }).runId;
   };
-  return { config, db, gh, send, webhook, start, command, id, runs: () => db.runsOfPr(id, 7, 50) };
+  return { config, db, gh, send, webhook, start, command, id, path: config.dbPath, runs: () => db.runsOfPr(id, 7, 50) };
 }
 
 function whenQueued(t: TestContext, db: Db): Promise<void> {
@@ -166,7 +167,7 @@ test("a failed PR delivery is retried after a moved repository reconnects", { ti
 
   t.mock.timers.tick(5_000);
   await queued;
-  assert.deepEqual(installations, [9, 10]);
+  assert.deepEqual(installations, [9, 10, 10]);
   const [run] = runs();
   assert.ok(run);
   assert.equal(db.jobs(run.project_id)[0]?.run_id, run.id);
@@ -389,4 +390,84 @@ test("upgrading retains legacy delivery IDs and stamps subsequent legacy inserts
   const rows = upgraded.sql.prepare("select id, body, created from webhook_deliveries order by id").all();
   assert.deepEqual(rows.map((row) => [row.id, row.body]), [["dead", null], ["old-writer", "{}"]]);
   assert.ok(rows.every((row) => Date.parse(String(row.created)) > Date.now() - 60_000));
+});
+
+for (const change of ["push", "retarget"] as const) {
+  test(`a webhook cannot queue an obsolete snapshot after a ${change} during its changed-files read`, async () => {
+    const { gh, webhook, start, runs } = setup();
+    let entered!: () => void;
+    let release!: (files: "match") => void;
+    const readingFiles = new Promise<void>((resolve) => { entered = resolve; });
+    const files = new Promise<"match">((resolve) => { release = resolve; });
+    gh.matchChangedFiles = () => {
+      entered();
+      return files;
+    };
+    const delivery = webhook("opened");
+    await readingFiles;
+
+    gh.current = change === "push" ? pr("c".repeat(40)) : { ...pr(), base: { ...pr().base, ref: "develop" } };
+    const manual = start();
+    release("match");
+    const [id] = await Promise.all([manual, delivery]);
+    assert.deepEqual(runs().map((run) => [run.id, run.head, run.base_ref, run.status]), [[id, gh.current.head.sha, gh.current.base.ref, "queued"]]);
+    assert.equal(gh.checks, 1);
+    assert.deepEqual(gh.cancelled, []);
+  });
+}
+
+for (const blockedRead of [1, 2]) test(`webhook read ${blockedRead} cannot supersede a run started by another server`, { timeout: 10_000 }, async (t) => {
+  const { db, gh, webhook, path, config, id, runs } = setup();
+  let seen!: () => void;
+  let release!: (pr: PullRequest) => void;
+  const reading = new Promise<void>((resolve) => { seen = resolve; });
+  const stale = new Promise<PullRequest>((resolve) => { release = resolve; });
+  let reads = 0;
+  gh.pull = async () => {
+    if (++reads !== blockedRead) return gh.current;
+    seen();
+    return stale;
+  };
+  const delivery = webhook("opened");
+  await reading;
+  const newer = pr("c".repeat(40));
+  gh.current = newer;
+
+  const worker = new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads");
+    (async () => {
+      const { createApp } = await import(workerData.app);
+      const { Db } = await import(workerData.db);
+      const db = new Db(workerData.path);
+      const server = createApp({
+        config: workerData.config, db,
+        github: () => ({ pull: async () => workerData.pr, createCheck: async () => 99 }),
+        githubReady: () => true,
+      });
+      const response = await server.request(workerData.route, {
+        method: "POST", body: JSON.stringify({ pr: 7 }),
+        headers: { Authorization: "Bearer adm", "content-type": "application/json" },
+      });
+      parentPort.postMessage({ status: response.status, body: await response.json() });
+      db.sql.close();
+    })().catch((err) => { throw err; });
+  `, { eval: true, workerData: {
+    app: new URL("../src/server/app.ts", import.meta.url).href,
+    db: new URL("../src/server/db.ts", import.meta.url).href,
+    path, config, pr: newer, route: `/ops/projects/${id}/runs`,
+  } });
+  t.after(async () => {
+    await worker.terminate();
+    db.sql.close();
+    rmSync(config.dataDir, { force: true, recursive: true });
+  });
+  const result = await new Promise<{ status: number; body: { runId: number } }>((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+  });
+  assert.equal(result.status, 200);
+  release(blockedRead === 1 ? { ...pr(), base: { ...pr().base, ref: "old" } } : pr());
+  await delivery;
+  assert.deepEqual(runs().map((run) => [run.id, run.head, run.status]), [[result.body.runId, newer.head.sha, "queued"]]);
+  assert.ok(reads > 2, "a stale generation forces a fresh GitHub read");
 });

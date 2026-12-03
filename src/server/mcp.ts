@@ -1,4 +1,5 @@
 import { runSpans } from "./timings.ts";
+import { retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
@@ -501,7 +502,7 @@ const TOOLS: Tool[] = [
       if (!pull || !queueRun) throw new ToolError("this gespann instance cannot start runs: it has no GitHub App");
       if (project.setup !== "ready") throw new ToolError(`${project.repo} has no prepared environment yet (setup: ${project.setup}); prepare it on the project page first`);
       // Under the PR's lock, so two calls at once (or a push arriving) cannot start two runs.
-      return withPrLock(project, run.pr, async () => {
+      return withPrLock(project, run.pr, () => retryRunSnapshot(async () => {
         const inFlight = () => {
           const live = d.db.runsOfPr(project.id, run.pr, 1)[0];
           return live && (live.status === "queued" || live.status === "running") ? json({ started: false, reason: `run ${live.id} of this PR is already ${live.status}; follow it with get_run`, run: runRow(d, live) }) : null;
@@ -512,6 +513,7 @@ const TOOLS: Tool[] = [
         try {
           pr = await pull(project, run.pr);
         } catch (err) {
+          if (err instanceof StaleRunSnapshot) throw err;
           throw new ToolError(`GitHub did not return ${project.repo}#${run.pr}: ${(err as Error).message}`);
         }
         if (pr.state !== "open") throw new ToolError(`${project.repo}#${pr.number} is ${pr.state}; gespann tests open pull requests only`);
@@ -525,11 +527,12 @@ const TOOLS: Tool[] = [
         try {
           id = await queueRun(project, pr);
         } catch (err) {
+          if (err instanceof StaleRunSnapshot) throw err;
           throw new ToolError(`gespann could not start a run: ${(err as Error).message}`);
         }
         const started = d.db.run_(id);
         return json({ started: true, run: started ? runRow(d, started) : { run_id: id, url: `${d.baseUrl}/runs/${id}` } });
-      });
+      }));
     },
   },
   {
