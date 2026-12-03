@@ -49,6 +49,7 @@ async fn a_shared_ssh_mac_only_offers_one_job_slot() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config::from(|key| Some(match key {
         "DATA_DIR" => dir.path().to_str().unwrap(),
+        "SANDBOX_TRUSTED_OWNER" => "alice",
         "SANDBOX_PROVIDER_MACOS" => "ssh",
         "MACOS_SSH_HOST" => "ci@example.test",
         "MACOS_MAX_PARALLEL_JOBS" => "8",
