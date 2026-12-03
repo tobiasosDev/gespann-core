@@ -85,6 +85,55 @@ async fn a_stale_job_of_another_instance_is_adopted() {
 }
 
 #[tokio::test]
+async fn an_old_device_login_cannot_complete_after_disconnect_or_reconnect() {
+    for (provider, state, progress, credential, path, auth, reconnect, finished) in [
+        (Provider::Codex, "codex_state", "codex_login", "codex_auth", ".codex/auth.json", r#"{"tokens":{"account_id":"old"}}"#, false, true),
+        (Provider::Copilot, "copilot_login_state", "copilot_login", "copilot_key", ".copilot/config.json", r#"{"authTokens":{"github.com":{"token":"old-token"}}}"#, true, true),
+        (Provider::Grok, "grok_login_state", "grok_login", "grok_auth", ".grok/auth.json", "", true, false),
+    ] {
+        let sb = Arc::new(Fake::default());
+        let c = ctx(sb.clone(), "http://127.0.0.1:1", None);
+        let (u, _) = user(&c.db);
+        let request = format!("{progress}_request");
+        c.db.set_codex(u, &[(state, text("pending")), (&request, text("old-request"))]).unwrap();
+        sb.set_file(&format!("/home/user/{path}"), auth);
+        let db = c.db.clone();
+        let task = tokio::spawn(async move {
+            if provider == Provider::Codex {
+                gespann_orchestrator::codex::run_login(&c, u).await
+            } else {
+                gespann_orchestrator::agent_auth::run_agent_login(&c, u, provider).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sb.starts.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the old login command starts");
+        // Disconnect, possibly followed immediately by a new login. The old command may already
+        // have exited successfully by the time the next poll sees the change.
+        use rusqlite::types::Value::Null;
+        db.set_codex(u, &[(state, text("none")), (progress, Null), (&request, Null)]).unwrap();
+        if reconnect {
+            db.set_codex(u, &[(state, text("pending")), (&request, text("new-request"))]).unwrap();
+        }
+        sb.finished.store(finished, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("the old sign-in stopped").unwrap().unwrap();
+        let row: (String, bool, bool, Option<String>) = db.with(|conn| {
+            conn.query_row(&format!("select {state}, {progress} is null, {credential} is null, {request} from users where id = ?"), [u], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        }).unwrap();
+        let expected = if reconnect { ("pending", Some("new-request")) } else { ("none", None) };
+        assert_eq!(row, (expected.0.into(), true, true, expected.1.map(str::to_string)), "{} left a stale sign-in result", provider.agent_name());
+        assert_eq!(sb.removed.lock().unwrap().len(), 1);
+        if !finished {
+            assert_eq!(sb.killed.lock().unwrap().as_slice(), [100]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn the_worker_recovers_its_job_after_finish_rolls_back() {
     let (base, _) = ui_server().await;
     let c = ctx(Arc::new(Fake::default()), &base, Some(2));
@@ -130,7 +179,7 @@ async fn the_loop_signs_in_delivers_the_outbox_and_publishes() {
     let c = ctx(sb.clone(), &base, Some(2));
     let (u, _) = user(&c.db);
     // A Codex sign-in the UI started, and a job end the UI has not heard of yet.
-    c.db.set_codex(u, &[("codex_state", text("pending"))]).unwrap();
+    c.db.set_codex(u, &[("codex_state", text("pending")), ("codex_login_request", text("request-1"))]).unwrap();
     c.db.outbox_add("ended", r#"{"jobId":42}"#).unwrap();
     let auth = r#"{"tokens":{"account_id":"acc"},"last_refresh":"2026-11-26T08:00:00Z"}"#;
     sb.set_file("/home/user/.codex/auth.json", auth);

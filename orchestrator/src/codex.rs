@@ -23,7 +23,6 @@ use anyhow::{anyhow, bail, Result};
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use base64::engine::DecodePaddingMode;
 use base64::Engine;
-use futures::future::BoxFuture;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -32,10 +31,10 @@ use sha2::{Digest, Sha256};
 use rusqlite::types::Value;
 
 use crate::config::{CodexApi, CODEX_KEY_VAR};
-use crate::db::{opt_text, text};
+use crate::db::text;
 use crate::journal::Journal;
 use crate::sandbox::scripts::q;
-use crate::sandbox::{run_long, CreateOpts, Purpose, Sandboxes, WaitOpts};
+use crate::sandbox::{CreateOpts, Purpose, Sandboxes};
 use crate::Ctx;
 
 /// Who runs the model for a job's Codex steps.
@@ -304,8 +303,7 @@ pub fn keep(ctx: &Ctx, owner_id: i64, auth: &str) -> Result<bool> {
     if auth == stored || refreshed_at(auth) < refreshed_at(&stored) {
         return Ok(false);
     }
-    ctx.db.set_codex(owner_id, &[("codex_auth", text(seal(&ctx.cfg.session_secret, auth)))])?;
-    Ok(true)
+    ctx.db.update_user_if(owner_id, &[("codex_auth", text(seal(&ctx.cfg.session_secret, auth)))], "codex_auth", Some(&sealed))
 }
 
 fn keep_logged(ctx: &Ctx, owner_id: i64, auth: &str) -> bool {
@@ -764,68 +762,18 @@ pub fn login_progress(tail: &str) -> serde_json::Value {
     })
 }
 
-/// `startLogin` without the UI: the device-code sign-in for a user whose `codex_state` is pending.
+/// The device-code sign-in for a user whose Codex sign-in is pending.
 pub async fn run_login(ctx: &Ctx, user_id: i64) -> Result<()> {
-    let sandboxes = match ctx.sign_in_sandboxes(user_id) {
-        Ok(sb) => sb,
-        Err(e) => {
-            let lines = format!("{e:#}");
-            ctx.db.set_codex(user_id, &[("codex_state", text("failed")), ("codex_login", text(json!({ "url": null, "code": null, "lines": lines }).to_string()))])?;
-            return Err(e);
-        }
-    };
-    let sb = sandboxes.as_ref();
-    let mut id: Option<String> = None;
-    let result = login(ctx, sb, user_id, &mut id).await;
-    if let Err(e) = &result {
-        // Settings shows it to the user.
-        let lines = sb.public(&format!("{e:#}"));
-        ctx.db.set_codex(user_id, &[("codex_state", text("failed")), ("codex_login", text(json!({ "url": null, "code": null, "lines": lines }).to_string()))])?;
-    }
-    // The sign-in sandbox never outlives the sign-in.
-    if let Some(id) = id {
-        let _ = sb.remove(&id).await;
-    }
-    result
+    crate::agent_auth::run_agent_login(ctx, user_id, Provider::Codex).await
 }
 
-async fn login(ctx: &Ctx, sb: &dyn Sandboxes, user_id: i64, id_out: &mut Option<String>) -> Result<()> {
-    let id = sb
-        .create(CreateOpts { name: format!("gespann-login-{user_id}"), purpose: Purpose::Login, labels: vec![("gespann_login".into(), user_id.to_string())], ttl_seconds: Some(1800) })
-        .await?;
-    *id_out = Some(id.clone());
-    sb.ensure_running(&id).await?;
-    let db = ctx.db.clone();
-    let tick = move |tail: String| -> BoxFuture<'_, ()> {
-        let db = db.clone();
-        Box::pin(async move {
-            let _ = db.set_codex(user_id, &[("codex_login", text(login_progress(&tail).to_string()))]);
-        })
-    };
-    let never = || false;
-    let opts = WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::minutes(15), cancelled: &never, on_tick: Some(&tick), poll: Duration::from_secs(2), done: None };
-    let result = run_long(sb, &id, "codex login --device-auth 2>&1", opts).await?;
-    let auth = if result.exit_code == Some(0) { sb.read_file(&id, &auth_file(sb, &id)).await? } else { None };
-    let Some(auth) = auth.filter(|a| !a.is_empty()) else {
-        if result.timed_out {
-            bail!("The code was not confirmed within 15 minutes.");
-        }
-        let tail = &result.tail;
-        let start = tail.char_indices().rev().nth(599).map(|(i, _)| i).unwrap_or(0);
-        bail!("codex login ended without a sign-in: {}", &tail[start..]);
-    };
-    let status = sb.exec(&id, "codex login status 2>&1", 60).await?;
+/// Reads the credential and label after a successful Codex login.
+pub(crate) async fn login_result(ctx: &Ctx, sb: &dyn Sandboxes, id: &str) -> Result<[(&'static str, Value); 2]> {
+    let auth = sb.read_file(id, &auth_file(sb, id)).await?.filter(|a| !a.is_empty()).ok_or_else(|| anyhow!("Codex login did not save a sign-in. Try connecting again in Settings."))?;
+    let status = sb.exec(id, "codex login status 2>&1", 60).await?;
     let account: String = status.stdout.trim().chars().take(200).collect();
     let account = if account.is_empty() { "ChatGPT".to_string() } else { account };
-    let fields: [(&str, Value); 4] = [
-        ("codex_state", text("connected")),
-        ("codex_login", opt_text(None::<String>)),
-        ("codex_auth", text(seal(&ctx.cfg.session_secret, &auth))),
-        ("codex_account", text(account)),
-    ];
-    ctx.db.set_codex(user_id, &fields)?;
-    ctx.db.auto_setup(user_id)?;
-    Ok(())
+    Ok([("codex_auth", text(seal(&ctx.cfg.session_secret, &auth))), ("codex_account", text(account))])
 }
 
 #[cfg(test)]

@@ -395,6 +395,7 @@ export class Db {
     for (const [name, def] of [
       ["codex_state", "text not null default 'none'"],
       ["codex_login", "text"],
+      ["codex_login_request", "text"],
       ["codex_auth", "text"],
       ["codex_account", "text"],
       ["codex_model", "text"],
@@ -408,7 +409,7 @@ export class Db {
       ["openrouter_model", "text"],
       ["openrouter_context", "integer"],
       ...KEY_AGENTS.flatMap((a) => [[`${a}_key`, "text"], [`${a}_label`, "text"], [`${a}_model`, "text"]] as const),
-      ...SIGN_IN_AGENTS.flatMap((a) => [[`${a}_login_state`, "text"], [`${a}_login`, "text"]] as const),
+      ...SIGN_IN_AGENTS.flatMap((a) => [[`${a}_login_state`, "text"], [`${a}_login`, "text"], [`${a}_login_request`, "text"]] as const),
       ["grok_auth", "text"],
       ["email", "text"],
       ["email_source", "text"],
@@ -497,7 +498,7 @@ export class Db {
     return this.one("select codex_state, codex_login, codex_account, codex_model from users where id = ?", userId);
   }
 
-  setCodex(userId: number, fields: Partial<{ codex_state: CodexState; codex_login: string | null; codex_auth: string | null; codex_account: string | null; codex_model: string | null }>): void {
+  setCodex(userId: number, fields: Partial<{ codex_state: CodexState; codex_login: string | null; codex_login_request: string | null; codex_auth: string | null; codex_account: string | null; codex_model: string | null }>): void {
     const keys = Object.keys(fields);
     if (!keys.length) return;
     this.run(`update users set ${keys.map((k) => `${k} = ?`).join(", ")} where id = ?`, ...keys.map((k) => (fields as Record<string, string | null>)[k] ?? null), userId);
@@ -541,10 +542,21 @@ export class Db {
   }
 
   /** Sets a key agent's sealed key, its label or its model. */
-  setKeyAgent(userId: number, agent: KeyAgent, fields: Partial<{ key: string | null; label: string | null; model: string | null; login_state: string | null; login: string | null; auth: string | null }>): void {
+  setKeyAgent(userId: number, agent: KeyAgent, fields: Partial<{ key: string | null; label: string | null; model: string | null; login_state: string | null; login: string | null; login_request: string | null; auth: string | null }>): void {
     const keys = Object.keys(fields) as (keyof typeof fields)[];
     if (!keys.length) return;
     this.run(`update users set ${keys.map((k) => `${agent}_${k} = ?`).join(", ")} where id = ?`, ...keys.map((k) => fields[k] ?? null), userId);
+  }
+
+  /** Atomically start a device sign-in, or leave the same request waiting for its code. */
+  requestDeviceLogin(userId: number, agent: "codex" | (typeof SIGN_IN_AGENTS)[number]): void {
+    const state = agent === "codex" ? "codex_state" : `${agent}_login_state`;
+    this.run(
+      `update users set ${state} = 'pending', ${agent}_login = null, ${agent}_login_request = ?
+       where id = ? and (${state} is not 'pending' or ${agent}_login_request is null)`,
+      randomBytes(16).toString("hex"),
+      userId,
+    );
   }
 
   /** The agent of the user's projects can run: Codex connected, or an OpenRouter key and model. */
