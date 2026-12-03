@@ -26,18 +26,18 @@ test("checks the longest documented command and falls back to the parent command
     "`gespann recipe --base main trigger`",
     "`gespann verify prepare|finish`",
     "`gespann verify prompt <tester|setup> --input <file.json>`",
+    "`gespann verify prepare --run example --dir work`",
     "`gespann shot --help`",
     "`gespann lite logs [--tail 10]`",
     "`gespann <noreply@example.com>`",
   ].join("\n"));
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Checked 6 documented commands/);
+  assert.match(result.stdout, /Checked 7 documented commands/);
 });
 
-test("reports inline references missing from help without failing", (t) => {
-  const result = check(t, "The tester updates the run with `gespann progress WORK`.");
+test("accepts the agent hook listed outside the help command table", (t) => {
+  const result = check(t, "Agents call `gespann hook codex stop`.");
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /"progress WORK" is missing from gespann --help/);
 });
 
 test("checks only arguments passed to gespann in shell examples", (t) => {
@@ -69,4 +69,34 @@ test("rejects unknown command options and options from a different subcommand", 
   assert.equal(result.status, 1);
   assert.match(result.stderr, /README\.md:2: "recipe" does not list --typo/);
   assert.match(result.stderr, /README\.md:3: "verify finish" does not list --data/);
+});
+
+test("rejects an unknown command in an inline example", (t) => {
+  const result = check(t, [
+    "`gespann recpie`",
+    "`gespann verify prepare|finsih`",
+    "`gespann recipe triger`",
+    "`gespann recpie --help`",
+  ].join("\n"));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /README\.md:1: "recpie" is missing/);
+  assert.match(result.stderr, /README\.md:2: "verify finsih" is missing/);
+  assert.match(result.stderr, /README\.md:3: "recipe triger" is missing/);
+  assert.match(result.stderr, /README\.md:4: "recpie --help" is missing/);
+});
+
+test("checks flags before a shell comment with parentheses", (t) => {
+  const result = check(t, [
+    "```sh",
+    "gespann shot example.png --typo # Save the image (optional)",
+    "```",
+  ].join("\n"));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /README\.md:2: "shot" does not list --typo/);
+});
+
+test("fails when no CLI examples were checked", (t) => {
+  const result = check(t, "# No examples");
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /No documented Gespann commands/);
 });

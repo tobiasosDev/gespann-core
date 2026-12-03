@@ -236,11 +236,12 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   recipe trigger --base b [--labels a,b] [--file f] < changed-files
                                          exit 0 when the PR runs, 1 when it does not
 
-  verify prepare [--recipe f] [--pr n --head sha --base sha] [--run id] [--dir d] [--sizes phone-s,desktop] [--keys f] [--fork] [--data script]
+  verify prepare [--recipe f] [--pr n --head sha --base sha] [--sizes phone-s,desktop] [--keys f] [--fork] [--data script]
                                          bring the copy up; prints {"ok","url","mirror","run","work","out"}
                                          (two sizes or more also start the mirror; --fork: a PR from a fork,
                                          every outside service runs as a fake; --data: a script that sets up
                                          data for this run on the running copy, data.json next to it)
+                 [--run id] [--dir d]
   verify finish [--recipe f] [--pr n --head sha --base sha] [--run id] [--dir d] [--wait s]
                                          wait for alongside checks, judge verdict.json, tear down
   verify recipe --recipe f               check a recipe; prints {"ok","timeout","prompt"} or {"ok":false,"error"}

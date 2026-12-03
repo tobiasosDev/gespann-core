@@ -6,23 +6,33 @@ import { pathToFileURL } from "node:url";
 const { parseArgs } = await import(pathToFileURL(resolve("dist/cli.js")).href);
 const help = execFileSync(process.execPath, ["dist/bin.js", "--help"], { encoding: "utf8" });
 const commands = new Map();
+function addFlags(allowed, usage) {
+  for (const [, flag] of usage.matchAll(/(?:^|[\s\[])(--[a-z][\w-]*)/g)) allowed.add(flag);
+}
+
+let previousUsage;
 for (const line of help.split("\n")) {
+  const continuation = /^ {3,}(\[--.*)$/.exec(line)?.[1];
+  if (continuation && previousUsage) {
+    addFlags(previousUsage, continuation);
+    continue;
+  }
+  if (!line.trim()) previousUsage = undefined;
   const usage = /^  (\S.*?)(?:\s{2,}|$)/.exec(line)?.[1];
   if (!usage) continue;
   // Literal words before the first option or operand form the command prefix.
   const command = /^(?:--[a-z][\w-]*|[a-z][\w-]*(?: [a-z][\w-]*)*)/.exec(usage)?.[0];
   if (!command) continue;
   const allowed = commands.get(command) ?? new Set();
-  for (const [, flag] of usage.matchAll(/(?:^|[\s\[])(--[a-z][\w-]*)/g)) allowed.add(flag);
+  addFlags(allowed, usage);
   commands.set(command, allowed);
+  previousUsage = allowed;
 }
 // Hook commands are documented on the final, agent-only line.
 if (help.includes("gespann hook ")) commands.set("hook", new Set());
 const commandPrefixes = [...commands.keys()].sort((a, b) => b.length - a.length);
 
 function shellCommands(line, inline) {
-  // These examples can contain arbitrary shell syntax. Only inspect static words.
-  if (/\$[({]|[\x60()]/.test(line)) return [];
   // Shell control operators and redirections only count outside quotes. Inline
   // usage can also contain operands such as <tester|setup> or <work dir>.
   const part = String.raw`'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'";&|<>\\]`;
@@ -36,8 +46,12 @@ function shellCommands(line, inline) {
   );
   const commands = [[]];
   let redirect = false;
-  for (const { groups } of line.matchAll(tokens)) {
-    if (groups.comment) break;
+  let commandEnd = line.length;
+  for (const { groups, index } of line.matchAll(tokens)) {
+    if (groups.comment) {
+      commandEnd = index;
+      break;
+    }
     if (groups.separator) {
       commands.push([]);
       redirect = false;
@@ -51,7 +65,8 @@ function shellCommands(line, inline) {
         (_, single, double, escaped) => single ?? double?.replace(/\\(["\\$`])/g, "$1") ?? escaped));
     }
   }
-  return commands;
+  // Ignore dynamic shell syntax only in the command, after removing comments.
+  return /\$[({]|[\x60()]/.test(line.slice(0, commandEnd)) ? [] : commands;
 }
 
 const problems = [];
@@ -64,41 +79,39 @@ function check(path, line, commandLine, inline = false) {
   if (alternatives) {
     const [, parent, choices] = alternatives;
     const prefixes = choices.split("|").map((choice) => `${parent} ${choice}`);
-    if (prefixes.every((prefix) => commands.has(prefix))) {
-      const rest = commandLine.slice(alternatives[0].length);
-      const options = shellCommands(rest, true)[0] ?? [];
-      for (const prefix of prefixes) checkInvocation(path, line, [...prefix.split(" "), ...options], inline);
-      count++; // The alternatives occupy one example in the documentation.
-      return;
-    }
+    const rest = commandLine.slice(alternatives[0].length);
+    const options = shellCommands(rest, true)[0] ?? [];
+    for (const prefix of prefixes) checkInvocation(path, line, [...prefix.split(" "), ...options]);
+    count++; // The alternatives occupy one example in the documentation.
+    return;
   }
   for (const words of shellCommands(commandLine, inline)) {
     const first = words.findIndex((word) => !/^[a-zA-Z_][\w]*=/.test(word));
     if (words[first] !== "gespann" || first === words.length - 1) continue;
-    checkInvocation(path, line, words.slice(first + 1), inline);
+    checkInvocation(path, line, words.slice(first + 1));
     count++;
   }
 }
 
-function checkInvocation(path, line, args, inline) {
+function checkInvocation(path, line, args) {
   const { _: operands, flags } = parseArgs(args);
   const [first] = operands;
-  if (flags.help || flags.version || first === "help" || first === "version") return;
   const found = commandPrefixes.find((prefix) =>
     operands.slice(0, prefix.split(" ").length).join(" ") === prefix);
-  if (!found) {
-    if (args.length === 1 && commandPrefixes.some((prefix) => prefix.startsWith(first + " "))) return;
-    const message = `${path}:${line}: "${args.slice(0, 2).join(" ")}" is missing from gespann --help`;
-    // Prose can refer to agent-only commands that the public help omits.
-    if (inline) console.warn(message);
-    else problems.push(message);
+  const group = commandPrefixes.some((prefix) => prefix.startsWith(first + " "));
+  if (!found && first && first !== "help" && first !== "version" && !(group && operands.length === 1)) {
+    problems.push(`${path}:${line}: "${args.slice(0, 2).join(" ")}" is missing from gespann --help`);
+    return;
+  }
+  if (found === first && group && operands.length > 1) {
+    problems.push(`${path}:${line}: "${operands.slice(0, 2).join(" ")}" is missing from gespann --help`);
     return;
   }
   const allowed = commands.get(found);
   for (const key of Object.keys(flags)) {
     const flag = "--" + key;
-    if (!allowed.has(flag)) {
-      problems.push(`${path}:${line}: "${found}" does not list ${flag} in gespann --help`);
+    if (flag !== "--help" && flag !== "--version" && !allowed?.has(flag)) {
+      problems.push(`${path}:${line}: "${found ?? first ?? "gespann"}" does not list ${flag} in gespann --help`);
     }
   }
 }
@@ -131,6 +144,7 @@ for (const path of ["README.md", ...docs.map((path) => "docs/" + path)]) {
   }
 }
 
+if (count === 0) problems.push("No documented Gespann commands were checked.");
 if (problems.length) {
   for (const problem of problems) console.error(problem);
   process.exitCode = 1;
