@@ -7,7 +7,8 @@ import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github } from "../src/server/github.ts";
-import { githubRole, type ProjectRole } from "../src/server/roles.ts";
+import { syncRepos } from "../src/server/signin.ts";
+import { grantResolver, githubRole, type ProjectRole } from "../src/server/roles.ts";
 
 const projectWrites = {
   manage: [
@@ -51,16 +52,111 @@ test("every web API write has an account or project access rule", async (t) => {
       }
     }
   }
-  db.setRepos(owner.id, [repo]);
+  db.setRepos(owner.id, [{ ...repo, role: "read" }]);
   assert.equal(db.projectRole(owner.id, db.project(id)!), "manage");
   db.setRepos(owner.id, []);
   assert.equal(db.projectRole(owner.id, db.project(id)!), null);
   db.sql.close();
 });
 
-test("repository permissions default to read until GitHub reports a write grant", () => {
-  assert.equal(githubRole(), "read");
-  assert.equal(githubRole({ push: false }), "read");
-  assert.equal(githubRole({ push: true }), "run");
+test("repository permissions distinguish known grants from incomplete permission information", () => {
+  assert.equal(githubRole(), null);
+  assert.equal(githubRole({ push: false }), null);
+  assert.equal(githubRole({ admin: false, push: false }), "read");
+  assert.equal(githubRole({ admin: false, push: true }), "run");
   assert.equal(githubRole({ admin: true, push: true }), "manage");
+});
+
+test("an upgraded session and MCP token resolve old grants once without signing in again", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-upgrade-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "old.sqlite");
+  const old = new Db(path);
+  const owner = old.upsertUser({ github_id: 1, login: "owner", avatar: null, name: null });
+  const member = old.upsertUser({ github_id: 2, login: "member", avatar: null, name: null });
+  const repo = { repo_id: 11, installation_id: 9, account: "org", full_name: "org/demo", private: true, default_branch: "main" };
+  const project = old.createProject({ owner_id: owner.id, repo: repo.full_name, ...repo });
+  old.setRepos(member.id, [{ ...repo, role: null }]);
+  old.updateProject(project, { setup: "ready" });
+  old.createSession("s".repeat(64), member.id);
+  const { token } = old.createToken(member.id, "agent");
+  old.sql.exec("alter table user_repos drop column role");
+  old.sql.close();
+
+  const db = new Db(path);
+  t.after(() => db.sql.close());
+  let available = false;
+  let calls = 0;
+  const gh = { asInstallation: async () => ({ id: 11, full_name: "org/demo" }), collaboratorPermission: async (installation: number, name: string, login: string) => {
+    calls++;
+    assert.deepEqual([installation, name, login], [9, "org/demo", "member"]);
+    if (!available) throw new Error("unavailable");
+    return { user: { id: 2 }, permission: "admin" };
+  } };
+  const app = createApp({ config: loadConfig({ DATA_DIR: dir }), db, githubReady: () => true, github: () => gh as unknown as Github });
+  const settings = () => app.request(`/api/projects/${project}/suggestion/dismiss`, { method: "POST", headers: { cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1" } });
+  const mcp = async () => (await app.request("/mcp", {
+    method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "start_pr_testing", arguments: { project: "org/demo" } } }),
+  })).json() as Promise<{ result: { isError?: boolean; content: { text: string }[] } }>;
+  const unavailable = await settings();
+  assert.equal(unavailable.status, 503);
+  assert.match(await unavailable.text(), /could not check your GitHub access/i);
+  assert.match((await mcp()).result.content[0]!.text, /could not check your GitHub access/i);
+  assert.equal(db.project(project)?.active, 0);
+
+  available = true;
+  const [web, agent] = await Promise.all([settings(), mcp()]);
+  assert.equal(web.status, 200);
+  assert.ok(!agent.result.isError);
+  assert.equal(db.project(project)?.active, 1);
+  assert.equal(calls, 3);
+  assert.equal((await settings()).status, 200);
+  assert.equal(calls, 3);
+
+  db.setRepos(member.id, [{ ...repo, role: "read" }]);
+  assert.equal((await settings()).status, 403);
+  assert.equal(calls, 3);
+});
+
+
+test("an earlier read-default database rechecks ambiguous readers and preserves confirmed writers", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-role-default-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "old.sqlite");
+  const old = new Db(path);
+  old.sql.exec(`alter table user_repos drop column role;
+    alter table user_repos add column role text not null default 'read';
+    insert into user_repos values (1, 1, 9, 'org', 'org/a', 1, 'main', 'read'),
+                                 (1, 2, 9, 'org', 'org/b', 1, 'main', 'run')`);
+  old.sql.close();
+  const db = new Db(path);
+  t.after(() => db.sql.close());
+  assert.deepEqual(db.repos(1).map((r) => r.role), [null, "run"]);
+});
+
+test("a sign-in with missing permissions resolves only the selected grant and checks the account ID", async (t) => {
+  const db = new Db(":memory:");
+  t.after(() => db.sql.close());
+  const user = db.upsertUser({ github_id: 2, login: "member", name: null, avatar: null });
+  const repo = { id: 11, full_name: "org/demo", private: true, default_branch: "main" };
+  let account = 5;
+  let calls = 0;
+  const gh = {
+    userInstallations: async () => [{ id: 9, account: "org" }],
+    userRepos: async () => [repo, { ...repo, id: 12, full_name: "org/other" }],
+    asInstallation: async () => repo,
+    collaboratorPermission: async () => {
+      calls++;
+      return { permission: "write", user: { id: account } };
+    },
+  } as unknown as Github;
+  await syncRepos(db, gh, "token", user.id);
+  const resolve = grantResolver(db, () => gh);
+  await assert.rejects(resolve(user.id, repo.id), /could not check your GitHub access/i);
+  assert.equal(db.repos(user.id)[0]?.role, null);
+  account = 2;
+  await Promise.all([resolve(user.id, repo.id), resolve(user.id, repo.id)]);
+  assert.deepEqual(db.repos(user.id).map((r) => r.role), ["run", null]);
+  assert.equal(calls, 2);
 });

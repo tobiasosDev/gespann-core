@@ -423,7 +423,7 @@ export interface RunDetail extends RunRow {
 export interface RepoGroup {
   account: string;
   installation: number;
-  repos: { id: number; full_name: string; private: boolean; canAdd: boolean; project: number | null }[];
+  repos: { id: number; full_name: string; private: boolean; canAdd: boolean | null; project: number | null }[];
 }
 
 export class ApiError extends Error {

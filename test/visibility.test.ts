@@ -67,7 +67,7 @@ test("a project takes its visibility from the repository list and keeps it fresh
   assert.equal(db.project(id)?.private, 0, "created from the repository list: public");
 
   // The repository went private: the next sign-in's list says so.
-  db.setRepos(u.id, [repo(11, "tobi/lib", true)]);
+  db.setRepos(u.id, [{ ...repo(11, "tobi/lib", true), role: "read" }]);
   assert.equal(db.project(id)?.private, 1);
 
   // Every webhook that carries the repository updates it, whatever the event.

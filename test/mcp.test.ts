@@ -18,8 +18,8 @@ function setup(gh?: unknown) {
   const server = createApp({ config, db, github: () => { if (!gh) throw new Error("no github in this test"); return gh as Github; }, githubReady: () => !!gh });
   const tobi = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
   const eve = db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
-  db.setRepos(tobi.id, [{ repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
-  db.setRepos(eve.id, [{ repo_id: 2, installation_id: 9, account: "evil", full_name: "evil/other", private: true, default_branch: "main" }]);
+  db.setRepos(tobi.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.setRepos(eve.id, [{ role: "read", repo_id: 2, installation_id: 9, account: "evil", full_name: "evil/other", private: true, default_branch: "main" }]);
   const shop = db.createProject({ owner_id: tobi.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
   const other = db.createProject({ owner_id: eve.id, installation_id: 9, repo: "evil/other", repo_id: 2, default_branch: "main" });
 
@@ -496,7 +496,7 @@ test("MCP setup: a new person goes from no repository to tested PRs, one next st
   assert.match((await call(token, "add_project", { repo: "acme/new" })).content[0].text, /cannot reach "acme\/new".*installations\/new/);
 
   // 2. The app is installed (the sign-in read the repositories): connect the tester.
-  db.setRepos(neu.id, [{ role: "manage", repo_id: 3, installation_id: 9, account: "acme", full_name: "acme/new", private: false, default_branch: "main" }, { repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.setRepos(neu.id, [{ role: "manage", repo_id: 3, installation_id: 9, account: "acme", full_name: "acme/new", private: false, default_branch: "main" }, { role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
   const repos = (await call(token, "list_repos")).structuredContent.repos;
   assert.deepEqual(repos.map((r: { repo: string; project: unknown }) => [r.repo, !!r.project]), [["acme/new", false], ["acme/shop", true]]);
   s = (await call(token, "setup_status")).structuredContent;

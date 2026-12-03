@@ -62,7 +62,7 @@ export interface AlertStreak {
 }
 
 export interface UserRepo {
-  role: ProjectRole;
+  role: ProjectRole | null;
   repo_id: number;
   installation_id: number;
   account: string;
@@ -367,8 +367,21 @@ export class Db {
     this.sql = new DatabaseSync(path);
     this.sql.exec("pragma journal_mode = wal; pragma foreign_keys = on; pragma busy_timeout = 5000;");
     this.sql.exec(SCHEMA);
-    if (!this.sql.prepare("select 1 from pragma_table_info('user_repos') where name = 'role'").get()) {
-      this.sql.exec("alter table user_repos add column role text not null default 'read'");
+    this.sql.exec("begin immediate");
+    try {
+      const role = this.sql.prepare("select dflt_value from pragma_table_info('user_repos') where name = 'role'").get();
+      if (!role) this.sql.exec("alter table user_repos add column role text");
+      else if (role.dflt_value === "'read'") {
+        // The earlier default made old grants indistinguishable from confirmed readers.
+        this.sql.exec(`alter table user_repos rename column role to old_role;
+          alter table user_repos add column role text;
+          update user_repos set role = old_role where old_role in ('run','manage');
+          alter table user_repos drop column old_role`);
+      }
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
     }
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
@@ -694,7 +707,7 @@ export class Db {
   }
 
   /** The repositories this user can access through the app, as GitHub reported at sign-in. */
-  setRepos(userId: number, list: (Omit<UserRepo, "role"> & { role?: ProjectRole })[]): void {
+  setRepos(userId: number, list: UserRepo[]): void {
     this.run("delete from user_repos where user_id = ?", userId);
     this.run("update users set repos_synced = ? where id = ?", now(), userId);
     for (const r of list) {
@@ -707,7 +720,7 @@ export class Db {
         r.full_name,
         r.private ? 1 : 0,
         r.default_branch,
-        r.role ?? "read",
+        r.role,
       );
       this.run("update projects set private = ? where repo_id = ?", r.private ? 1 : 0, r.repo_id);
     }
@@ -721,6 +734,17 @@ export class Db {
 
   repos(userId: number): UserRepo[] {
     return this.all<UserRepo>("select repo_id, installation_id, account, full_name, private, default_branch, role from user_repos where user_id = ? order by account, full_name", userId);
+  }
+
+  unknownGrant(userId: number, repoId: number): UserRepo | undefined {
+    return this.one<UserRepo>("select * from user_repos where user_id = ? and repo_id = ? and role is null", userId, repoId);
+  }
+
+  cacheGrant(userId: number, repo: UserRepo, role: ProjectRole | null): void {
+    const where = "where user_id = ? and repo_id = ? and installation_id = ? and full_name = ? and role is null";
+    const keys = [userId, repo.repo_id, repo.installation_id, repo.full_name] as const;
+    if (role === null) this.run("delete from user_repos " + where, ...keys);
+    else this.run("update user_repos set role = ? " + where, role, ...keys);
   }
 
   /** The one user of a lite instance (login `local`), created when missing. */
@@ -760,9 +784,9 @@ export class Db {
 
   projectRole(userId: number, p: Project): ProjectRole | null {
     if (p.source !== null) return p.owner_id === userId ? "manage" : null;
-    const grant = this.one<{ role: ProjectRole }>("select role from user_repos where user_id = ? and repo_id = ?", userId, p.repo_id);
+    const grant = this.one<{ role: ProjectRole | null }>("select role from user_repos where user_id = ? and repo_id = ?", userId, p.repo_id);
     if (!grant) return null;
-    return p.owner_id === userId ? "manage" : grant.role;
+    return p.owner_id === userId ? "manage" : (grant.role ?? "read");
   }
 
   /** The lite project of the git repository at this path. */
