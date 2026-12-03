@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -11,10 +11,10 @@ import type { Github, PullRequest } from "../src/server/github.ts";
 
 const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0f01f0005000201a5f3d2b50000000049454e44ae426082", "hex");
 
-function setup(gh?: unknown) {
+function setup(gh?: unknown, persistent = false) {
   const dataDir = mkdtempSync(join(tmpdir(), "gespann-mcp-"));
   const config = loadConfig({ DATA_DIR: dataDir, ADMIN_TOKEN: "adm-token", BASE_URL: "http://localhost:3000" });
-  const db = new Db(":memory:");
+  const db = new Db(persistent ? config.dbPath : ":memory:");
   const server = createApp({ config, db, github: () => { if (!gh) throw new Error("no github in this test"); return gh as Github; }, githubReady: () => !!gh });
   const tobi = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
   const eve = db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
@@ -62,7 +62,7 @@ function setup(gh?: unknown) {
     return { status: res.status, body: res.status === 202 ? null : ((await res.json()) as { result?: any; error?: { code: number; message: string } }) };
   };
   const call = async (token: string, name: string, args: Record<string, unknown> = {}) => (await rpc(token, "tools/call", { name, arguments: args })).body?.result;
-  return { db, server, dataDir, tobi, eve, shop, run, old, foreign, rpc, call };
+  return { db, server, config, dataDir, tobi, eve, shop, run, old, foreign, rpc, call };
 }
 
 test("MCP: a token is needed; a revoked or wrong token is refused; the admin token sees every project", async () => {
@@ -252,8 +252,15 @@ test("API: tokens are created, listed without the secret, and revoked only by th
   assert.equal(db.tokens(tobi.id).length, 0);
 });
 
-test("MCP OAuth: an agent discovers the sign-in, registers, gets the user's consent and reads runs; refresh rotates", async () => {
-  const { db, server, tobi, rpc, call } = setup();
+test("MCP OAuth: an agent discovers the sign-in, registers, gets the user's consent and reads runs across server processes; refresh rotates", async (t) => {
+  const { db, config, server, tobi, rpc, call } = setup(undefined, true);
+  const peerDb = new Db(config.dbPath);
+  const peer = createApp({ config, db: peerDb, github: () => { throw new Error("no github in this test"); }, githubReady: () => false });
+  t.after(() => {
+    peerDb.sql.close();
+    db.sql.close();
+    rmSync(config.dataDir, { recursive: true, force: true });
+  });
   const base = "http://localhost:3000";
   // 1. The 401 points at the protected-resource metadata, which names gespann as authorization server.
   const denied = await server.request("/mcp", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
@@ -311,8 +318,8 @@ test("MCP OAuth: an agent discovers the sign-in, registers, gets the user's cons
   const code = yes.searchParams.get("code") ?? "";
 
   // 5. Code for tokens: PKCE is checked, a code works once.
-  const token = async (fields: Record<string, string>) => {
-    const res = await server.request("/oauth/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: client.client_id, resource: `${base}/mcp`, ...fields }).toString() });
+  const token = async (fields: Record<string, string>, target = server) => {
+    const res = await target.request("/oauth/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: client.client_id, resource: `${base}/mcp`, ...fields }).toString() });
     return { status: res.status, body: (await res.json()) as { access_token: string; refresh_token: string; expires_in: number; error?: string } };
   };
   assert.equal((await token({ grant_type: "authorization_code", code, redirect_uri: redirect, code_verifier: "w".repeat(50) })).body.error, "invalid_grant");
@@ -321,7 +328,7 @@ test("MCP OAuth: an agent discovers the sign-in, registers, gets the user's cons
   const code2 = new URL(again.headers.get("location") ?? "").searchParams.get("code") ?? "";
   const code3 = new URL((await post({ csrf, decision: "allow" })).headers.get("location") ?? "").searchParams.get("code") ?? "";
   assert.equal((await token({ grant_type: "authorization_code", code: code3, redirect_uri: redirect })).body.error, "invalid_grant", "no verifier, no token");
-  const t1 = await token({ grant_type: "authorization_code", code: code2, redirect_uri: redirect, code_verifier: verifier });
+  const t1 = await token({ grant_type: "authorization_code", code: code2, redirect_uri: redirect, code_verifier: verifier }, peer);
   assert.equal(t1.status, 200);
   assert.equal(t1.body.expires_in, 3600);
   assert.equal((await token({ grant_type: "authorization_code", code: code2, redirect_uri: redirect, code_verifier: verifier })).body.error, "invalid_grant", "a code works once");
@@ -333,7 +340,7 @@ test("MCP OAuth: an agent discovers the sign-in, registers, gets the user's cons
   assert.deepEqual(listed.map((t) => [t.name, t.client]), [["Claude Code (gespann)", client.client_id]]);
 
   // 7. Refresh rotates both tokens; the old ones stop working.
-  const t2 = await token({ grant_type: "refresh_token", refresh_token: t1.body.refresh_token });
+  const t2 = await token({ grant_type: "refresh_token", refresh_token: t1.body.refresh_token }, peer);
   assert.equal(t2.status, 200);
   assert.equal((await rpc(t1.body.access_token, "ping")).status, 401);
   assert.equal((await rpc(t2.body.access_token, "ping")).status, 200);
