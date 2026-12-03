@@ -217,7 +217,7 @@ pub(crate) fn prepare_limit(recipe_minutes: f64) -> Duration {
 pub(crate) async fn long_prepare(cx: &Cx<'_>, b: &Sbx, key: &str, command: &str, run: &str, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<LongResult> {
     let timeout = recipe_check(cx, b, &b.recipe).await.map_or(Duration::from_secs(60 * 60), |r| prepare_limit(r.timeout));
     let done = |tail: &str| prepared(tail, run);
-    let observe = crate::timing::prepare_observer(key);
+    let observe = crate::timing::prepare_observer(key, cx.jr.clone());
     let tick = |tail| { observe(tail); Box::pin(std::future::ready(())) as futures::future::BoxFuture<'_, ()> };
     cx.jr.long(cx.sb(), &b.id, key, command, Long { timeout, cancelled, on_tick: Some(&tick), done: Some(&done) }).await
 }
@@ -357,6 +357,7 @@ pub(crate) async fn git(cx: &Cx<'_>, b: &Sbx, p: &Project, command: &str, timeou
     let token = cx.ctx.ui.git_token(p.id).await?;
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
     let url = github_url(p);
+    cx.jr.remember_output([token.as_str(), basic.as_str()])?;
     let script = github_git_script(b, &url, command, &token);
     let result = cx.sb().exec(&b.id, &script, timeout).await;
     if !cx.ctx.ui.revoke_git_token(&token).await {

@@ -10,6 +10,8 @@ export interface Config {
   dataDir: string;
   dbPath: string;
   sessionSecret: string;
+  previousSessionSecret?: string;
+  browserSessionRevocationId?: string;
   internalTokens?: { control: string; checkout: string; allowLegacy: boolean };
   /** Startup allows a generated secret only for a loopback development instance. */
   usesGeneratedSessionSecret: boolean;
@@ -94,6 +96,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dataDir,
     dbPath,
     sessionSecret: usesGeneratedSessionSecret ? localSessionSecret(dbPath) : explicitSecret,
+    previousSessionSecret: env.SESSION_SECRET_PREVIOUS || undefined,
+    browserSessionRevocationId: env.BROWSER_SESSION_REVOCATION_ID?.trim() || undefined,
     usesGeneratedSessionSecret,
     internalTokens: control ? { control, checkout, allowLegacy: env.GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN === "1" } : undefined,
     serverModule: (env.SERVER_MODULE ?? "").trim(),

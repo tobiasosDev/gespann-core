@@ -830,3 +830,21 @@ test("a quick check keeps both clocks even when no worker polled it while it ran
   assert.equal(snapshot.plannedMs, 1000);
   assert.deepEqual(snapshot.checks, [{ expect: "visible", result: "pass", startedMs: 1050, endedMs: 1150 }]);
 });
+
+test("background service output is filtered before it reaches the run log directory", async (t) => {
+  const c = ctx();
+  t.after(() => rmSync(c.root, { recursive: true, force: true }));
+  const secret = "ghp_" + "A".repeat(36);
+  const r = parseRecipe(RECIPE.replace(
+    'echo up > "$GESPANN_WORK/svc.txt"; sleep 60',
+    `printf "%s\\n" "ordinary output" "${secret}"; sleep 60`,
+  ).replace('test -f "$GESPANN_WORK/svc.txt"', 'grep -q "ordinary output" "$GESPANN_WORK/svc.log"'));
+  try {
+    assert.equal((await prepare(c, r)).ok, true);
+    const log = readFileSync(join(c.work, "svc.log"), "utf8");
+    assert.ok(!log.includes(secret), "the log includes the unfiltered credential");
+    assert.match(log, /\[redacted GitHub token\]/);
+  } finally {
+    await finish(c, r, 1000);
+  }
+});

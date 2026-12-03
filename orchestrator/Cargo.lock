@@ -422,6 +422,7 @@ name = "gespann-orchestrator"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "aho-corasick",
  "anyhow",
  "async-trait",
  "aws-lc-rs",

@@ -1,9 +1,11 @@
+import { filterEvidence } from "../verify/output.ts";
+import { APP_SECRETS, openStoredSecret } from "./rotate-secrets.ts";
 import { readRunSnapshot, checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot, type RunSnapshot } from "./observations.ts";
 import { logTimings, publishPhase, recordPush, runSpans } from "./timings.ts";
 import { sizeVideoNotices } from "./size-video-notices.ts";
 import { installationEvent } from "./installations.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,7 +37,7 @@ import { LiteError, queueLite, rereadTarget } from "./local.ts";
 import { mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
 import { mountOAuth } from "./oauth.ts";
 import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INFO, KEY_AGENTS } from "./agentkeys.ts";
-import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, open, seal, suggestModels } from "./openrouter.ts";
+import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
 import { readPrState } from "./pulls.ts";
 import { bodyTooLarge, boundedBody, readBoundedBody } from "./request-body.ts";
@@ -112,7 +114,6 @@ export interface AppDeps {
 }
 
 /** The GitHub App's secrets: in the settings table they are sealed with SESSION_SECRET, like every other secret. */
-const APP_SECRETS = ["privateKey", "webhookSecret", "clientSecret"] as const;
 type StoredApp = Partial<GithubApp> & { sealed?: boolean };
 
 export function saveGithubApp(config: Config, db: Db, app: Partial<GithubApp>): void {
@@ -134,7 +135,7 @@ export function githubApp(config: Config, db: Db): GithubApp | null {
   const stored = db.setting("github_app");
   const { sealed, ...row } = stored ? (JSON.parse(stored) as StoredApp) : {};
   // A secret the environment sets is never opened, so it still works when SESSION_SECRET changed.
-  if (sealed) for (const k of APP_SECRETS) if (row[k] && !config.github[k]) row[k] = open(config.sessionSecret, row[k]);
+  if (sealed) for (const k of APP_SECRETS) if (row[k] && !config.github[k]) row[k] = openStoredSecret(config, row[k]);
   const merged = { ...row, ...config.github };
   return merged.appId && merged.privateKey && merged.webhookSecret && merged.clientId && merged.clientSecret && merged.slug ? (merged as GithubApp) : null;
 }
@@ -186,6 +187,8 @@ const WEBHOOK_BODY_BYTES = 4 * 1024 * 1024;
 
 export function createApp(d: AppDeps): Hono<Env> {
   const { config, db } = d;
+  db.evidenceSeed = config.sessionSecret;
+  db.openEvidenceSecret = (sealed) => openStoredSecret(config, sealed);
   const app = new Hono<Env>();
   const secure = config.baseUrl.startsWith("https://");
   // ALLOWED_USERS closes the instance to everyone else, including users who signed in before.
@@ -719,7 +722,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
   const runRows = (projectId: number, runs: Run[]) => {
     const ciWait = db.runsWaitingForChecks(projectId);
-    return runs.map((r) => ({ ...r, waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") }));
+    return runs.map((r) => ({ ...r, title: r.title && db.evidence(r.id)(r.title), error: r.error && db.evidence(r.id)(r.error), waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") }));
   };
 
   app.get("/api/projects/:id", (c) => {
@@ -962,7 +965,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const files = JSON.parse(run.files) as string[];
     const log = job?.log ?? "";
     const notices = (run.status === "done" || run.status === "failed") && !run.media_cleared ? sizeVideoNotices(log, files) : [];
-    return c.json({ ...run, timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
+    return c.json(filterEvidence({ ...run, timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting }, db.evidence(run.id)));
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {
@@ -1238,12 +1241,27 @@ export function createApp(d: AppDeps): Hono<Env> {
     const p = db.project(run.project_id);
     const judged = run.verdict ? JSON.parse(run.verdict) as Judged : null;
     if (!p) return c.text("Not found", 404);
-    if (trackerTitles(p, run, judged)) {
+    const filter = db.evidence(run.id);
+    if (filter(file) !== file) return c.text("Not found", 404);
+    const path = join(config.dataDir, "runs", String(run.id), file);
+    const text = /\.(?:jsonl?|txt|log)$/i.test(file);
+    // The unguessable link is shareable for media the verdict explicitly publishes.
+    // Other originals require a viewer who can read the project.
+    const published = judged?.verdict;
+    const listed = published && [published.proof, ...published.checks.map((c) => c.proof), ...(published.goals ?? []).map((g) => g.proof), ...(published.references ?? []).map((r) => r.proof)].some((names) => names?.includes(file));
+    if ((!text && !listed) || trackerTitles(p, run, judged)) {
       const user = c.get("user");
       if (!user || !db.canSee(user.id, p)) return c.text("Not found", 404);
-      return sendFile(c, join(config.dataDir, "runs", String(run.id), file), "private, no-store");
     }
-    return sendFile(c, join(config.dataDir, "runs", String(run.id), file), "private, max-age=3600");
+    if (!text) return sendFile(c, path, "private, no-store");
+    if (!existsSync(path)) return c.text("Not found", 404);
+    const raw = readFileSync(path, "utf8");
+    c.header("Cache-Control", "private, no-store");
+    c.header("X-Content-Type-Options", "nosniff");
+    if (file.endsWith(".json")) {
+      try { return c.json(filterEvidence(JSON.parse(raw), filter)); } catch { /* Plain text fallback. */ }
+    }
+    return c.text(filter(raw));
   });
 
   app.post("/github/webhook", async (c) => {

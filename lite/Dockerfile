@@ -1,6 +1,10 @@
 # gespann lite: the UI and the orchestrator in one container on a developer's machine, sandboxes on the
 # same Docker engine (its socket is mounted). Build from the repo root: docker build -f lite/Dockerfile .
 # `gespann lite start` builds and runs it; the sandbox image is lite/sandbox.Dockerfile.
+FROM node:24-slim AS codex-login
+RUN npm install --prefix /cli --no-audit --no-fund @openai/codex@0.172.0 \
+    && cp /cli/node_modules/@openai/codex-linux-*/vendor/*/bin/codex /codex
+
 FROM node:24-slim AS ui
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json tsconfig.build.json ./
@@ -18,6 +22,7 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
   && cargo build --release --locked \
   && rm -rf src
 COPY orchestrator/src ./src
+COPY src/verify/output-patterns.json /src/src/verify/
 # The intro and outro cards of the run videos, built into the binary.
 COPY orchestrator/assets ./assets
 # COPY keeps the files' old times; touch them so cargo rebuilds the crate itself.
@@ -30,7 +35,9 @@ FROM node:24-slim
 # docker CLI drives the sandboxes on the host's engine.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/* \
   && git config --system safe.directory '*'
+COPY --from=codex-login /codex /usr/local/bin/codex
 COPY --from=docker:28-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY licenses/codex/ /usr/local/share/doc/codex/
 COPY licenses/docker-cli/ /usr/local/share/doc/docker-cli/
 WORKDIR /app
 COPY --from=ui /app/node_modules ./node_modules

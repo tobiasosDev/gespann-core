@@ -78,6 +78,7 @@ pub struct Config {
     pub data_dir: String,
     pub db_path: String,
     pub session_secret: String,
+    pub previous_session_secret: Option<String>,
     pub internal_tokens: Option<(String, String)>,
     /// "docker", "ssh", "remote" or "" for none: everyone's provider, unless `sandbox_provider_by_user` names them.
     pub sandbox_provider: String,
@@ -103,9 +104,20 @@ pub struct Config {
     pub ssh_allow_forks: bool,
     /// `XAI_TOKEN_URL`: where Grok sign-ins are refreshed; empty means xAI's own endpoint. For test copies.
     pub xai_token_url: String,
+    /// Operator override for offline acceptance fixtures.
+    pub codex_token_url: Option<String>,
+    /// Test installations may supply their own CLI executable.
+    pub codex_binary: Option<String>,
 }
 
 impl Config {
+    pub fn open_stored_secret(&self, sealed: &str) -> Result<String> {
+        crate::codex::open(&self.session_secret, sealed).or_else(|error| {
+            let Some(previous) = &self.previous_session_secret else { return Err(error) };
+            crate::codex::open(previous, sealed)
+        })
+    }
+
     pub fn from_env() -> Result<Config> {
         Self::from(|k| std::env::var(k).ok())
     }
@@ -239,6 +251,7 @@ impl Config {
             base_url,
             data_dir,
             session_secret,
+            previous_session_secret: env("SESSION_SECRET_PREVIOUS").filter(|s| !s.is_empty()),
             internal_tokens,
             sandbox_provider,
             sandbox_provider_by_user,
@@ -256,6 +269,8 @@ impl Config {
             sandbox_allow_unsafe_sharing,
             lite,
             ssh_allow_forks: matches!(get("SSH_ALLOW_FORKS").trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+            codex_binary: None,
+            codex_token_url: nonempty("CODEX_REFRESH_TOKEN_URL_OVERRIDE"),
             xai_token_url: get("XAI_TOKEN_URL").trim().to_string(),
         })
     }
@@ -419,6 +434,18 @@ mod tests {
         let dir = tempfile::tempdir()?;
         Config::from(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
             .or_else(|| (k == "DATA_DIR").then(|| dir.path().display().to_string())))
+    }
+
+    #[test]
+    fn during_rotation_the_worker_reads_both_secrets() {
+        let cfg = Config {
+            session_secret: "active".into(),
+            previous_session_secret: Some("previous".into()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.open_stored_secret(&crate::codex::seal("active", "new data")).unwrap(), "new data");
+        assert_eq!(cfg.open_stored_secret(&crate::codex::seal("previous", "old data")).unwrap(), "old data");
+        assert!(cfg.open_stored_secret(&crate::codex::seal("other", "unreadable")).is_err());
     }
 
     #[test]

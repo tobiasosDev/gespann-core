@@ -1,3 +1,4 @@
+import { openStoredSecret } from "./rotate-secrets.ts";
 import { assignedRoute, workerAssignment } from "./assignment.ts";
 import { checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { readPrState } from "./pulls.ts";
@@ -15,7 +16,6 @@ import { isWait, priorityFor } from "./extension.ts";
 import { awaitChecks, ended, issuesText, pendingCheck, prContext, refusal, report } from "./jobs.ts";
 import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
 import { type ImageNet, saveImages } from "./references.ts";
-import { open } from "./openrouter.ts";
 import { liteContext, writeBundle } from "./local.ts";
 import { removeTrackerInputs } from "./retention.ts";
 
@@ -112,7 +112,7 @@ function linearKeyOf(d: AppDeps, p: Project): string | Error | null {
   const sealed = d.db.linear(p.owner_id)?.linear_key;
   if (!sealed) return null;
   try {
-    return open(d.config.sessionSecret, sealed);
+    return openStoredSecret(d.config, sealed);
   } catch {
     return new Error("the Linear key cannot be opened with this SESSION_SECRET; connect Linear again in Settings");
   }
@@ -123,7 +123,7 @@ function jiraOf(d: AppDeps, p: Project): JiraAccess | Error | null {
   const j = d.db.jira(p.owner_id);
   if (!j?.jira_token || !j.jira_url) return null;
   try {
-    return { url: j.jira_url, user: j.jira_user ?? "", token: open(d.config.sessionSecret, j.jira_token) };
+    return { url: j.jira_url, user: j.jira_user ?? "", token: openStoredSecret(d.config, j.jira_token) };
   } catch {
     return new Error("the Jira token cannot be opened with this SESSION_SECRET; connect Jira again in Settings");
   }

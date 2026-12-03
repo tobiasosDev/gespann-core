@@ -196,7 +196,7 @@ struct Event {
 
 /// Prepare already sends a bounded stdout tail on every poll. Persist starts while the command
 /// is still running, without another sandbox request. The file fills gaps after takeover.
-pub fn prepare_observer(key: &str) -> impl Fn(String) + Send + Sync {
+pub fn prepare_observer(key: &str, journal: crate::journal::Journal) -> impl Fn(String) + Send + Sync {
     let attempt = step(key).map_or(1, |(n, _)| n);
     let previous = std::sync::Mutex::new(String::new());
     move |tail| {
@@ -206,13 +206,13 @@ pub fn prepare_observer(key: &str) -> impl Fn(String) + Send + Sync {
         let events = tail.lines().filter_map(|l| l.strip_prefix("gespann-span ")).collect::<Vec<_>>().join("\n");
         let mut last = previous.lock().expect("prepare events");
         if !events.is_empty() && events != *last {
-            sandbox_events(&events, attempt);
+            sandbox_events(&events, attempt, journal.clone());
             *last = events;
         }
     }
 }
 
-pub fn sandbox_events(raw: &str, attempt: u32) {
+pub fn sandbox_events(raw: &str, attempt: u32, journal: crate::journal::Journal) {
     if raw.len() > 256 * 1024 {
         incomplete();
         return;
@@ -222,7 +222,7 @@ pub fn sandbox_events(raw: &str, attempt: u32) {
         let tx = c.unchecked_transaction()?;
         for line in raw.lines().take(2048) {
             let Ok(e) = serde_json::from_str::<Event>(line) else { continue };
-            if !matches!(e.phase.as_str(), "Prepare step" | "Readiness" | "Screenshot" | "Teardown") || e.key.len() != 36 {
+            if !matches!(e.phase.as_str(), "Prepare step" | "Readiness" | "Screenshot" | "Teardown") || !(e.key.len() == 36 && e.key.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })) {
                 continue;
             }
             let valid = |t: i64| (now() - 86_400_000..=now() + 300_000).contains(&t);
@@ -231,7 +231,7 @@ pub fn sandbox_events(raw: &str, attempt: u32) {
             }
             let outcome = e.outcome.as_deref().filter(|x| matches!(*x, "ok" | "error"));
             let cache = e.cache.as_deref().filter(|x| matches!(*x, "hit" | "miss"));
-            let detail = e.detail.unwrap_or_default().chars().take(160).collect::<String>();
+            let detail = journal.text(e.detail.as_deref().unwrap_or("")).chars().take(160).collect::<String>();
             tx.execute("insert into run_spans(run_id,attempt,source_key,phase,detail,started,ended,elapsed_ms,outcome,cache) values(?,?,?,?,?,?,?,?,?,?)
                 on conflict(run_id,attempt,source_key) do update set ended=excluded.ended,elapsed_ms=excluded.elapsed_ms,outcome=excluded.outcome,cache=excluded.cache where run_spans.ended is null and excluded.ended is not null",
                 params![run,attempt,format!("cli.{}",e.key),e.phase,detail,e.started,e.ended,e.elapsed_ms.filter(|v| (0..=86_400_000).contains(v)),outcome,cache])?;

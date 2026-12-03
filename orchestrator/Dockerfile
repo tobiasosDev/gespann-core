@@ -1,4 +1,8 @@
 # gespann-orchestrator. Build from the repo root: docker build -f orchestrator/Dockerfile .
+FROM node:24-slim AS codex-login
+RUN npm install --prefix /cli --no-audit --no-fund @openai/codex@0.172.0 \
+    && cp /cli/node_modules/@openai/codex-linux-*/vendor/*/bin/codex /codex
+
 FROM rust:1-slim-bookworm AS build
 WORKDIR /src/orchestrator
 # Dependencies first, against a dummy crate, so a source change does not rebuild them.
@@ -7,6 +11,7 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
   && cargo build --release --locked \
   && rm -rf src
 COPY orchestrator/src ./src
+COPY src/verify/output-patterns.json /src/src/verify/
 # The intro and outro cards of the run videos, built into the binary.
 COPY orchestrator/assets ./assets
 # COPY keeps the files' old times; touch them so cargo rebuilds the crate itself.
@@ -17,7 +22,9 @@ RUN sh collect-licenses.sh /licenses
 FROM debian:bookworm-slim
 # Clients for the docker and ssh sandbox providers (SANDBOX_PROVIDER).
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssh-client && rm -rf /var/lib/apt/lists/*
+COPY --from=codex-login /codex /usr/local/bin/codex
 COPY --from=docker:28-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY licenses/codex/ /usr/local/share/doc/codex/
 COPY licenses/docker-cli/ /usr/local/share/doc/docker-cli/
 # uid and gid 1000 like the UI image's node user: both write the same /data volume.
 RUN groupadd --gid 1000 gespann && useradd --uid 1000 --gid 1000 --create-home gespann \

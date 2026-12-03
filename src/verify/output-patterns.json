@@ -1,0 +1,11 @@
+{
+  "GitHub token": "(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{82,255})",
+  "provider API key": "(?:sk-(?:ant-api03-|ant-admin01-|or-v1-|proj-|svcacct-)[A-Za-z0-9_-]{32,512}|sk-[A-Za-z0-9]{48}|AIza[A-Za-z0-9_-]{35}|xai-[A-Za-z0-9]{40,128})",
+  "AWS access key": "(?:AKIA|ASIA)[A-Z0-9]{16}",
+  "Slack token": "xox[baprs]-[A-Za-z0-9-]{10,250}",
+  "Stripe key": "[sr]k_live_[A-Za-z0-9]{16,128}",
+  "Linear token": "lin_api_[A-Za-z0-9]{32,64}",
+  "npm token": "npm_[A-Za-z0-9]{36}",
+  "JWT": "eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}",
+  "private key": "-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----[A-Za-z0-9+/=\\r\\n\\\\nr ]+-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----"
+}
