@@ -60,9 +60,21 @@ once it is reachable again.
 
 ## Internal API (UI side)
 
-All under `/internal/`, `Authorization: Bearer <token>` with
-`token = hex(sha256("gespann-internal:" + SESSION_SECRET))`. Missing or invalid credentials get 401.
-When the UI uses the generated local secret, it also requires a loopback Host header. Other hosts get 403.
+The server authenticates requests under `/internal/` with a bearer token.
+Set distinct random `GESPANN_CONTROL_TOKEN` and `GESPANN_CHECKOUT_TOKEN` values
+of at least 32 characters on the server and orchestrator. The checkout token
+covers only issuing and revoking repository tokens and creating local bundles.
+The control token covers job and run coordination.
+
+For an existing installation, first deploy the server with the two tokens and
+`GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN=1`. Then deploy the orchestrator with both
+new tokens. Remove the legacy flag from the server after the worker is running
+with the new credentials. An installation that omits both scoped settings
+still uses the legacy bearer derived from `SESSION_SECRET`. When the server
+uses the generated local secret, requests also require a loopback Host header.
+Keep Docker-network HTTP on the same isolated host. Use a verified HTTPS
+endpoint across hosts.
+
 The orchestrator calls `UI_URL` (default `BASE_URL`). Ordinary calls retry with backoff while the UI
 is down, up to 20 minutes per call. Each outbox delivery for an ended job or run report makes one
 request with a ten-second deadline. The durable outbox row schedules later attempts.

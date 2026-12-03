@@ -163,10 +163,23 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       return next();
     });
   }
-  const want = Buffer.from(`Bearer ${internalToken(config.sessionSecret)}`);
+  const legacy = Buffer.from(`Bearer ${internalToken(config.sessionSecret)}`);
+  const scoped = config.internalTokens;
+  const control = scoped && Buffer.from(`Bearer ${scoped.control}`);
+  const checkout = scoped && Buffer.from(`Bearer ${scoped.checkout}`);
   app.use("/internal/*", async (c, next) => {
     const got = Buffer.from(c.req.header("authorization") ?? "");
-    if (!config.sessionSecret || got.length !== want.length || !timingSafeEqual(got, want)) return c.json({ error: "unauthorized" }, 401);
+    const matches = (want: Buffer | undefined) => want && got.length === want.length && timingSafeEqual(got, want);
+    let path: string;
+    try {
+      path = decodeURI(c.req.path);
+    } catch {
+      return c.json({ error: "invalid path" }, 400);
+    }
+    const git = path === "/internal/git-token/revoke" || /^\/internal\/projects\/[^/]+\/(?:git-token|bundle)$/.test(path);
+    if (!matches(git ? checkout : control) && !(config.sessionSecret && (!scoped || scoped.allowLegacy) && matches(legacy))) {
+      return c.json({ error: "unauthorized" }, 401);
+    }
     return next();
   });
 
@@ -249,7 +262,8 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = runOf(c);
     const { jobId } = await c.req.json<{ jobId?: number }>();
     const job = db.job(Number(jobId));
-    if (!found || !job) return notFound(c, found ? "job" : "run");
+    if (!found) return notFound(c, "run");
+    if (!job || job.run_id !== found.run.id || job.project_id !== found.p.id) return notFound(c, "job for this run");
     // A local branch has no CI that gespann could wait for.
     if (found.p.source) return c.json({ step: "go" });
     const log = (s: string) => db.appendLog(job.id, s);
@@ -362,8 +376,11 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     // No check, no comment, no gate: the calling agent reads the result over MCP.
     if (found.p.source) return c.json({});
     const body = await c.req.json<{ jobId?: number; judged?: Judged | null; files?: string[] }>();
-    const jobId = Number(body.jobId);
-    const log = (s: string) => (Number.isInteger(jobId) && jobId > 0 ? db.appendLog(jobId, s) : undefined);
+    const job = body.jobId === undefined ? undefined : db.job(Number(body.jobId));
+    if (body.jobId !== undefined && (!job || job.run_id !== found.run.id || job.project_id !== found.p.id)) {
+      return notFound(c, "job for this run");
+    }
+    const log = (s: string) => { if (job) db.appendLog(job.id, s); };
     await report(d, found.p, found.run, body.judged ?? null, Array.isArray(body.files) ? body.files : [], log);
     return c.json({});
   });

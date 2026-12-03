@@ -545,3 +545,36 @@ test("a private repository's tracker-backed GitHub report includes details and p
   db.setRepoPrivate(db.project(p)!.repo_id, false);
   assert.equal((await server.request(`/proof/${"0".repeat(32)}/a.png`)).status, 404);
 });
+
+test("internal credentials are split by purpose and legacy access is opt-in during upgrade", async () => {
+  const control = "c".repeat(40);
+  const checkout = "x".repeat(40);
+  for (const legacy of [false, true]) {
+    const t = setup({ env: {
+      GESPANN_CONTROL_TOKEN: control, GESPANN_CHECKOUT_TOKEN: checkout, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: legacy ? "1" : "0",
+    } });
+    const status = async (token: string, path: string, method = "GET") =>
+      (await t.server.request(path, { method, headers: { Authorization: `Bearer ${token}` } })).status;
+    const pull = `/internal/runs/${t.run}/pull`;
+    const git = `/internal/projects/${t.p}/git-token`;
+    assert.equal(await status(control, pull), 200);
+    assert.equal(await status(checkout, pull), 401);
+    assert.equal(await status(checkout, git, "POST"), 200);
+    assert.equal(await status(control, git, "POST"), 401);
+    assert.equal(await status(control, git.replace("git-token", "%67it-token"), "POST"), 401);
+    assert.equal(await status(internalToken(SECRET), pull), legacy ? 200 : 401);
+    assert.equal(await status(internalToken(SECRET), git, "POST"), legacy ? 200 : 401);
+    t.db.sql.close();
+  }
+});
+
+test("an internal run request cannot use another run's job ID", async () => {
+  const t = setup();
+  const other = t.db.createRun({ project_id: t.p, pr: 5, title: "other", head: "1".repeat(40), base: "2".repeat(40), base_ref: "main", token: "3".repeat(32) });
+  const jobId = t.db.enqueue(t.p, "run", other);
+  for (const route of ["await-checks", "report"]) {
+    const response = await t.call("POST", `/internal/runs/${t.run}/${route}`, { jobId });
+    assert.equal(response.status, 404);
+  }
+  t.db.sql.close();
+});

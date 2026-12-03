@@ -74,6 +74,7 @@ pub struct Context {
 pub struct Ui {
     base: String,
     token: String,
+    checkout_token: Option<String>,
     http: reqwest::Client,
     /// How long a call keeps retrying while the UI does not answer.
     patience: std::time::Duration,
@@ -111,7 +112,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 impl Ui {
     pub fn new(base: &str, session_secret: &str) -> Ui {
         let http = crate::http().timeout(REQUEST_TIMEOUT).build().unwrap_or_default();
-        Ui { base: base.trim_end_matches('/').to_string(), token: internal_token(session_secret), http, patience: std::time::Duration::from_secs(20 * 60) }
+        Ui { base: base.trim_end_matches('/').to_string(), token: internal_token(session_secret), checkout_token: None, http, patience: std::time::Duration::from_secs(20 * 60) }
+    }
+
+    pub fn with_internal_tokens(mut self, tokens: Option<&(String, String)>) -> Self {
+        if let Some((control, checkout)) = tokens {
+            self.token.clone_from(control);
+            self.checkout_token = Some(checkout.clone());
+        }
+        self
     }
 
     /// For tests: give up sooner.
@@ -123,7 +132,10 @@ impl Ui {
     async fn attempt(&self, post: bool, path: &str, body: &Value) -> std::result::Result<Value, Failure> {
         let url = format!("{}{path}", self.base);
         let req = if post { self.http.post(&url).json(body) } else { self.http.get(&url) };
-        let res = req.bearer_auth(&self.token).send().await.map_err(|e| Failure::Retry(anyhow!("{} {path}: {e}", if post { "POST" } else { "GET" })))?;
+        let checkout = path == "/internal/git-token/revoke"
+            || (path.starts_with("/internal/projects/") && (path.ends_with("/git-token") || path.ends_with("/bundle")));
+        let token = if checkout { self.checkout_token.as_ref().unwrap_or(&self.token) } else { &self.token };
+        let res = req.bearer_auth(token).send().await.map_err(|e| Failure::Retry(anyhow!("{} {path}: {e}", if post { "POST" } else { "GET" })))?;
         let status = res.status();
         let text = res.text().await.map_err(|e| Failure::Retry(anyhow!("{path}: reading the answer: {e}")))?;
         if status.is_success() {

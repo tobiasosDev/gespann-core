@@ -78,6 +78,7 @@ pub struct Config {
     pub data_dir: String,
     pub db_path: String,
     pub session_secret: String,
+    pub internal_tokens: Option<(String, String)>,
     /// "docker", "ssh", "remote" or "" for none: everyone's provider, unless `sandbox_provider_by_user` names them.
     pub sandbox_provider: String,
     /// `SANDBOX_PROVIDER_BY_USER`: lower-case GitHub login → provider spec.
@@ -218,12 +219,23 @@ impl Config {
         };
         let db_path = env("DATABASE_PATH").unwrap_or_else(|| format!("{data_dir}/gespann.sqlite"));
         let session_secret = if secret.is_empty() { local_session_secret(Path::new(&db_path))? } else { explicit_secret };
+        let control = get("GESPANN_CONTROL_TOKEN").trim().to_string();
+        let checkout = get("GESPANN_CHECKOUT_TOKEN").trim().to_string();
+        let internal_tokens = if control.is_empty() && checkout.is_empty() {
+            None
+        } else {
+            if control.chars().count() < 32 || checkout.chars().count() < 32 || control == checkout {
+                bail!("Set GESPANN_CONTROL_TOKEN and GESPANN_CHECKOUT_TOKEN to distinct random values of at least 32 characters.");
+            }
+            Some((control, checkout))
+        };
         Ok(Config {
             ui_url,
             db_path,
             base_url,
             data_dir,
             session_secret,
+            internal_tokens,
             sandbox_provider,
             sandbox_provider_by_user,
             docker,
