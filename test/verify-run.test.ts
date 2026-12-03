@@ -840,7 +840,7 @@ test("a proven repair can clear a failure caused by the same gap", () => {
     { id: "send", expect: "send message", result: "pass", observed: "sent", captured:["sent.png"], proof: ["sent.png"] },
     { id: "inbox", expect: "open inbox", result: "pass", observed: "arrived", repairedGap: "send", captured:["inbox.png"], proof: ["inbox.png"] },
   ];
-  const second = { verdict: "PASS", checks, proof: ["sent.png", "inbox.png"] };
+  const second = { verdict: "PASS", summary: "Mail works", checks, proof: ["sent.png", "inbox.png"] };
   const skipped = mergeSettled(settled, { ...second, checks: [{ ...checks[0], result: "not_applicable" }] });
   assert.match(JSON.stringify(skipped.checks), /"result":"blocked"/);
   const unverified = judge(JSON.stringify(second), () => true, [], [], [], [], { settled });
