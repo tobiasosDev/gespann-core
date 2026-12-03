@@ -43,10 +43,27 @@ export function capturedFor(work: string, out: string, run: string, check: Obser
     if (!existsSync(record)) return false;
     const saved = JSON.parse(readFileSync(record, "utf8"));
     const before = saved.check;
-    return saved.run === run && before.expect === check.expect && before.id === check.id &&
-      before.flag === check.flag && before.state === check.state &&
+    return saved.run === run && sameCheck(before, check) && (before.flag ?? null) === (check.flag ?? null) && (before.state ?? null) === (check.state ?? null) &&
       typeof saved.bytes === "string" && saved.bytes === digest(join(out, file));
   } catch {
     return false;
   }
+}
+
+/** A check's stable ID as a string: `7` and `"7"` are one ID (docs/recipe.md). */
+function idOf(c: Observation): string | undefined {
+  if (typeof c.id === "number" && Number.isFinite(c.id)) return String(c.id);
+  if (typeof c.id === "string" && c.id.trim()) return c.id.trim();
+  return undefined;
+}
+
+const words = (v: unknown) => (typeof v === "string" ? v.trim().split(/\s+/).join(" ").toLowerCase() : "");
+
+/** The same check: by its stable ID when both have one (the verdict may reword it), else by its text. */
+function sameCheck(before: Observation, check: Observation): boolean {
+  const [a, b] = [idOf(before), idOf(check)];
+  // The screen size leads the text ("[Small phone 375x667] ..."): a reworded check keeps it.
+  const size = (v: unknown) => /^\[([^\]]+)\]/.exec(words(v))?.[1];
+  if (a !== undefined || b !== undefined) return a === b && size(before.expect) === size(check.expect);
+  return words(before.expect) !== "" && words(before.expect) === words(check.expect);
 }
