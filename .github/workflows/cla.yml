@@ -40,28 +40,37 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           REPO_ID: ${{ github.event.repository.id }}
-        run: |
+        run: &ensure-prompt |
           set -euo pipefail
-          owner=$(jq -er '.workflow_run.head_repository.owner.login' "$GITHUB_EVENT_PATH")
-          branch=$(jq -er '.workflow_run.head_branch' "$GITHUB_EVENT_PATH")
-          fork_id=$(jq -er '.workflow_run.head_repository.id' "$GITHUB_EVENT_PATH")
-          head=$(jq -er '.workflow_run.head_sha' "$GITHUB_EVENT_PATH")
-          pulls=$(gh api --method GET --paginate --slurp "repos/$REPO/pulls" -f state=open -f "head=$owner:$branch" -F per_page=100)
-          prs=$(jq -r --argjson fork "$fork_id" --argjson base "$REPO_ID" --arg head "$head" '
-            .[][] | select(.head.repo.id == $fork and .base.repo.id == $base and .head.sha == $head) | .number
-          ' <<< "$pulls")
-          if [[ -z "$prs" ]]; then exit 0; fi
+          if [[ "$GITHUB_EVENT_NAME" == issue_comment ]]; then
+            prs=$(jq -er '.issue.number' "$GITHUB_EVENT_PATH")
+            head=$(gh api "repos/$REPO/pulls/$prs" --jq '.head.sha')
+            echo "head=$head" >> "$GITHUB_OUTPUT"
+          else
+            owner=$(jq -er '.workflow_run.head_repository.owner.login' "$GITHUB_EVENT_PATH")
+            branch=$(jq -er '.workflow_run.head_branch' "$GITHUB_EVENT_PATH")
+            fork_id=$(jq -er '.workflow_run.head_repository.id' "$GITHUB_EVENT_PATH")
+            head=$(jq -er '.workflow_run.head_sha' "$GITHUB_EVENT_PATH")
+            pulls=$(gh api --method GET --paginate --slurp "repos/$REPO/pulls" -f state=open -f "head=$owner:$branch" -F per_page=100)
+            prs=$(jq -r --argjson fork "$fork_id" --argjson base "$REPO_ID" --arg head "$head" '
+              .[][] | select(.head.repo.id == $fork and .base.repo.id == $base and .head.sha == $head) | .number
+            ' <<< "$pulls")
+            if [[ -z "$prs" ]]; then exit 0; fi
+            signatures=$(gh api "repos/$REPO/contents/signatures/v1/cla.json?ref=cla-signatures" --jq .content | base64 -d)
+          fi
 
-          signatures=$(gh api "repos/$REPO/contents/signatures/v1/cla.json?ref=cla-signatures" --jq .content | base64 -d)
-          marker='<!-- gespann-cla-reminder -->'
+          # The pinned signer recognizes this text and preserves it when editing the prompt.
+          marker='CLA Assistant Lite bot'
           for pr in $prs; do
-            commits=$(gh api --paginate --slurp "repos/$REPO/pulls/$pr/commits?per_page=100")
-            if ! jq -e --argjson signatures "$signatures" --arg maintainer "${REPO%/*}" '
-              any(.[][]; .author as $a |
-                $a.type != "Bot" and $a.login != $maintainer and
-                ($a == null or all($signatures.signedContributors[]; .id != $a.id)))
-            ' <<< "$commits" >/dev/null; then
-              continue
+            if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+              commits=$(gh api --paginate --slurp "repos/$REPO/pulls/$pr/commits?per_page=100")
+              if ! jq -e --argjson signatures "$signatures" --arg maintainer "${REPO%/*}" '
+                any(.[][]; .author as $a |
+                  $a.type != "Bot" and $a.login != $maintainer and
+                  ($a == null or all($signatures.signedContributors[]; .id != $a.id)))
+              ' <<< "$commits" >/dev/null; then
+                continue
+              fi
             fi
             comments=$(gh api --paginate --slurp "repos/$REPO/issues/$pr/comments?per_page=100")
             if jq -e --arg marker "$marker" '
@@ -69,12 +78,13 @@ jobs:
             ' <<< "$comments" >/dev/null; then
               continue
             fi
-            gh api "repos/$REPO/issues/$pr/comments" -f body="$marker
-          Please read the [Contributor License Agreement](https://github.com/$REPO/blob/main/CLA.md) and post this sentence as its own comment:
+            gh api "repos/$REPO/issues/$pr/comments" -f body="Please read the [Contributor License Agreement](https://github.com/$REPO/blob/main/CLA.md) and post this sentence as its own comment:
 
           I have read the gespann CLA and I hereby sign it.
 
-          You sign once. If your commits are not linked to your GitHub account or the bot does not record your signature, ask a maintainer on this PR." --silent
+          You sign once. If your commits are not linked to your GitHub account or the bot does not record your signature, ask a maintainer on this PR.
+
+          <sub>Posted by the **$marker**.</sub>" --silent
           done
 
   cla:
@@ -88,10 +98,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     # The assistant reads workflow history, records signatures and comments on the PR.
+    # The success status is attached to the PR head rather than the issue_comment SHA.
     permissions:
       actions: read
       contents: write
       pull-requests: write
+      statuses: write
     steps:
       # The action writes into an existing branch and file only (the pinned
       # version fails when the file is missing). Create the branch `cla-signatures`
@@ -119,6 +131,14 @@ jobs:
               || gh api "repos/${REPO}/contents/${FILE}?ref=cla-signatures" --silent
           fi
 
+      # A contributor can sign before Fork PR CI sends its workflow_run event.
+      - name: Ensure the signer can find the prompt
+        id: prompt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: *ensure-prompt
+
       - name: CLA Assistant
         uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
@@ -137,3 +157,17 @@ jobs:
             [Contributor License Agreement](https://github.com/tobiasosDev/gespann-core/blob/main/CLA.md)
             and sign it: post exactly the sentence below as a comment of its own. You sign once, for all your PRs.
           custom-allsigned-prcomment: All contributors have signed the CLA.
+
+      - name: Publish CLA success on the PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number }}
+          HEAD_SHA: ${{ steps.prompt.outputs.head }}
+        run: |
+          set -euo pipefail
+          current_head=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
+          if [[ -z "$HEAD_SHA" || "$current_head" != "$HEAD_SHA" ]]; then exit 0; fi
+          gh api "repos/$REPO/statuses/$HEAD_SHA" -f state=success -f context=cla \
+            -f description="All contributors have signed the CLA" \
+            -f target_url="$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID" --silent

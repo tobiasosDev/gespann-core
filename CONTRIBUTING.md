@@ -44,7 +44,7 @@ You do not need write access. Fork the repository, push a branch to your fork an
    I have read the gespann CLA and I hereby sign it.
    ```
 
-   You can sign as soon as you open the PR. If the bot does not record your signature, ask a maintainer on the PR to comment `recheck`.
+   You can sign as soon as you open the PR, even before the bot asks. Once all contributors have signed, the bot posts a green `cla` status on the PR. If the bot does not record your signature, ask a maintainer on the PR to comment `recheck`.
 
    The CLA lets TecMinds GmbH distribute your contribution under the project's licenses and in the hosted service at gespann.app. You keep the copyright to your work.
 
