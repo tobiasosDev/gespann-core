@@ -1,8 +1,7 @@
 //! The model behind Codex, per user: their ChatGPT plan or OpenRouter with their own API key.
 //!
 //! ChatGPT: one Codex sign-in per user, made in a short-lived login sandbox, kept sealed in the
-//! database, written into a project sandbox only for the length of a Codex step and read back
-//! afterwards, because Codex refreshes it in place.
+//! database and renewed at the token endpoint by the orchestrator. Project sandboxes only get access tokens.
 //!
 //! OpenRouter: the same Codex CLI with OpenRouter as its model provider (Responses API). The sealed key
 //! is written into the sandbox just before a Codex step; the step's shell reads it into
@@ -15,7 +14,6 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -30,11 +28,12 @@ use sha2::{Digest, Sha256};
 
 use rusqlite::types::Value;
 
+use crate::codex_refresh::RenewError;
 use crate::config::{CodexApi, CODEX_KEY_VAR};
 use crate::db::text;
 use crate::journal::Journal;
 use crate::sandbox::scripts::q;
-use crate::sandbox::{CreateOpts, Purpose, Sandboxes};
+use crate::sandbox::Sandboxes;
 use crate::Ctx;
 
 /// Who runs the model for a job's Codex steps.
@@ -161,7 +160,7 @@ where
 }
 
 /// `with_agent` for a step whose time limit is `step_ms` and whose background process the journal keeps
-/// under `launch`: in a fork run the access-only sign-in has to outlast the step from its (re)start, or
+/// under `launch`: the access-only sign-in has to outlast the step from its (re)start, or
 /// is refreshed first, or the step does not start; a process still running after a takeover keeps its copy.
 #[allow(clippy::too_many_arguments)]
 pub async fn with_agent_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, step_ms: i64, launch: &str, f: F) -> Result<T>
@@ -201,8 +200,8 @@ where
             // The key of the provider this job decided on, even when the owner switched since. Read only
             // here: a takeover attaches to the running step even after the owner removed the key.
             let sealed = ctx.db.agent_key(owner_id, agent.provider)?.ok_or_else(|| anyhow!("{}", agent.provider.missing_key()))?;
-            let api_key = open(&ctx.cfg.session_secret, &sealed)?;
-            j.remember_output([api_key.as_str()])?;
+            let api_key = ctx.cfg.open_stored_secret(&sealed)?;
+        j.remember_output([api_key.as_str()])?;
             sb.exec(sandbox_id, &format!("umask 077 && : > {}", q(&file)), 30).await?;
             sb.write_file(sandbox_id, &file, api_key.as_bytes()).await?;
             Ok(true)
@@ -217,13 +216,6 @@ where
     }
     outcome
 }
-
-/// Codex refreshes its sign-in once it is this old; each refresh token works once.
-pub const REFRESH_AFTER_MS: i64 = 8 * 86_400_000;
-/// A sign-in this close to its refresh is due.
-pub const DUE_MARGIN_MS: i64 = 3 * 3_600_000;
-/// How often a job's sandbox is checked for a sign-in Codex refreshed.
-pub const WATCH_SECS: u64 = 15;
 
 /// Node's `Buffer.from(s, "base64")` accepts missing padding; so does this.
 const LENIENT: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
@@ -268,17 +260,6 @@ pub fn refreshed_at(auth: &str) -> i64 {
     chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").map(|t| t.and_utc().timestamp_millis()).unwrap_or(0)
 }
 
-pub fn refresh_due(auth: &str, now_ms: i64) -> bool {
-    now_ms - refreshed_at(auth) > REFRESH_AFTER_MS - DUE_MARGIN_MS
-}
-
-fn account(auth: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(auth)
-        .ok()
-        .and_then(|v| v.pointer("/tokens/account_id").and_then(|a| a.as_str()).map(str::to_string))
-        .unwrap_or_default()
-}
-
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -289,38 +270,13 @@ fn auth_file(sb: &dyn Sandboxes, id: &str) -> String {
     format!("{}/{AUTH_FILE}", sb.home(id))
 }
 
-/// `keep`: stores a sign-in a job's Codex refreshed, unless another job of the owner already stored a
-/// newer one (or the owner disconnected or switched accounts). True when it was stored.
-pub fn keep(ctx: &Ctx, owner_id: i64, auth: &str) -> Result<bool> {
-    if !auth.trim().starts_with('{') {
-        return Ok(false);
-    }
-    let Some(sealed) = ctx.db.codex_auth(owner_id)? else { return Ok(false) };
-    let stored = open(&ctx.cfg.session_secret, &sealed)?;
-    let (a, b) = (account(auth), account(&stored));
-    if !a.is_empty() && !b.is_empty() && a != b {
-        return Ok(false);
-    }
-    if auth == stored || refreshed_at(auth) < refreshed_at(&stored) {
-        return Ok(false);
-    }
-    ctx.db.update_user_if(owner_id, &[("codex_auth", text(seal(&ctx.cfg.session_secret, auth)))], "codex_auth", Some(&sealed))
-}
-
-fn keep_logged(ctx: &Ctx, owner_id: i64, auth: &str) -> bool {
-    keep(ctx, owner_id, auth).unwrap_or_else(|e| {
-        crate::log("warn", &format!("could not keep the refreshed Codex sign-in of user {owner_id}: {e:#}"));
-        false
-    })
-}
-
-/// A fork run's sandbox gets an access-only copy of the sign-in (`access_only`): no refresh token, so
+/// A project sandbox gets an access-only copy of the sign-in (`access_only`): no refresh token, so
 /// the PR's code can neither keep a durable credential nor spend the owner's one-time refresh token.
 /// That copy has to last the step, outside of which only it is refreshed. Codex refreshes a sign-in
 /// after 8 days (it could not without a refresh token); a day of margin covers the longest run.
-pub const FORK_REFRESH_AFTER_MS: i64 = 7 * 86_400_000;
+pub const ACCESS_REFRESH_AFTER_MS: i64 = 7 * 86_400_000;
 /// The access token has to stay valid for the step's own time limit plus this, from the step's start.
-pub const FORK_MARGIN_MS: i64 = 2 * 3_600_000;
+pub const ACCESS_MARGIN_MS: i64 = 2 * 3_600_000;
 /// The time limit of an agent step that does not name one (the setup's, the longest of them).
 pub const DEFAULT_STEP_MS: i64 = 2 * 3_600_000;
 
@@ -331,16 +287,16 @@ pub fn access_expires_at(auth: &str) -> Option<i64> {
     let v: serde_json::Value = serde_json::from_str(auth).ok()?;
     let token = v.pointer("/tokens/access_token")?.as_str()?;
     let claims: serde_json::Value = serde_json::from_slice(&JWT.decode(token.split('.').nth(1)?).ok()?).ok()?;
-    claims.get("exp")?.as_i64().map(|s| s * 1000)
+    claims.get("exp")?.as_i64().and_then(|s| s.checked_mul(1000))
 }
 
-/// The sign-in may go into a fork run's sandbox for a step of up to `step_ms`: refreshed recently enough
-/// that Codex does not try to refresh, with an access token that outlasts the step by `FORK_MARGIN_MS`.
-pub fn fork_ready(auth: &str, now_ms: i64, step_ms: i64) -> bool {
-    now_ms - refreshed_at(auth) <= FORK_REFRESH_AFTER_MS && access_expires_at(auth).is_some_and(|exp| exp - now_ms >= step_ms + FORK_MARGIN_MS)
+/// The sign-in may go into a project sandbox for a step of up to `step_ms`: refreshed recently enough
+/// that Codex does not try to refresh, with an access token that outlasts the step by `ACCESS_MARGIN_MS`.
+pub fn step_ready(auth: &str, now_ms: i64, step_ms: i64) -> bool {
+    now_ms - refreshed_at(auth) <= ACCESS_REFRESH_AFTER_MS && access_expires_at(auth).is_some_and(|exp| exp.saturating_sub(now_ms) >= step_ms.saturating_add(ACCESS_MARGIN_MS))
 }
 
-/// The copy of a sign-in a fork run's sandbox gets, built from an allowlist: `auth_mode`,
+/// The copy of a sign-in a project sandbox gets, built from an allowlist: `auth_mode`,
 /// `tokens.{id_token, access_token, account_id}`, `last_refresh`, `OPENAI_API_KEY` null, and
 /// `tokens.refresh_token` as the empty string (Codex 0.172.0 rejects the file as invalid credential
 /// JSON without the key, and loads it with ""). Nothing else of the stored file reaches the sandbox: no
@@ -367,36 +323,6 @@ pub fn access_only(auth: &str) -> Result<String> {
     Ok(serde_json::Value::Object(out).to_string())
 }
 
-/// Codex refreshes a sign-in whose `last_refresh` is old enough; this copy says it is.
-fn backdated(auth: &str) -> Result<String> {
-    let mut v: serde_json::Value = serde_json::from_str(auth)?;
-    let o = v.as_object_mut().ok_or_else(|| anyhow!("the stored sign-in is not a JSON object"))?;
-    o.insert("last_refresh".into(), json!("2000-01-01T00:00:00Z"));
-    Ok(v.to_string())
-}
-
-/// How long a refresh sandbox is its refresh's alone (`refresh_sandboxes.lease_until`) from each
-/// heartbeat. While the lease runs the sweep leaves it alone, so it does not delete a sandbox whose
-/// rotated sign-in is not stored yet.
-pub const REFRESH_LEASE_MS: i64 = 15 * 60_000;
-/// How often a running refresh renews its lease: far more often than the lease lasts, so even a provider
-/// call that waits half an hour (a remote file read) never lets it lapse.
-pub const REFRESH_HEARTBEAT: Duration = Duration::from_secs(60);
-
-fn lease_until(from_ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(from_ms + REFRESH_LEASE_MS).unwrap_or_default().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
-}
-
-/// Renews the lease of a refresh sandbox every `every` for as long as it is polled (alongside the refresh).
-pub async fn refresh_heartbeat(ctx: &Ctx, provider: &str, sandbox_id: &str, every: Duration) {
-    loop {
-        tokio::time::sleep(every).await;
-        if let Err(e) = ctx.db.renew_doom_lease(provider, sandbox_id, &lease_until(now_ms())) {
-            crate::log("warn", &format!("could not renew the lease of the refresh sandbox {sandbox_id}: {e:#}"));
-        }
-    }
-}
-
 /// Deletes refresh sandboxes whose delete failed before (`refresh_sandboxes`), whose refresh has ended or
 /// whose lease ran out, with the provider that made them (matched by `Provider::key`). One whose provider
 /// is gone or still fails stays listed for the next try, also across restarts.
@@ -413,124 +339,148 @@ pub async fn sweep_doomed(ctx: &Ctx) {
     }
 }
 
-/// How long `refresh_ahead` backs off for an owner after a failed attempt on the same sign-in, so
-/// repeated Codex steps do not keep spawning throwaway refresh sandboxes when Codex does not refresh.
-pub const REFRESH_AHEAD_COOLDOWN_MS: i64 = 60 * 60_000;
+/// How long the orchestrator stops trying to renew an owner's login after a renewal failed for a
+/// reason that may pass (the vendor did not answer, the client is missing), while the stored login
+/// still covers the steps that come: they run on it instead of waiting for the vendor again.
+pub const RENEWAL_BACKOFF_MS: i64 = 60 * 60_000;
 
-/// Remembers a failed `refresh_ahead` per owner and sign-in `last_refresh` timestamp.
+/// A failed renewal, remembered per owner, provider and login version (`last_refresh` for Codex,
+/// `create_time` for Grok): a renewed or new login is tried at once.
 #[derive(Default)]
 pub struct RefreshBackoff {
-    /// owner_id -> (refreshed_at_ms, retry_after_ms)
-    map: Mutex<HashMap<i64, (i64, i64)>>,
+    map: Mutex<HashMap<BackoffKey, BackoffEntry>>,
+}
+
+/// (owner_id, provider)
+type BackoffKey = (i64, &'static str);
+/// (version, retry_after_ms, revoked)
+type BackoffEntry = (i64, i64, bool);
+
+/// What the back-off remembers about a login version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backoff {
+    /// The vendor no longer accepts it: only a new sign-in helps.
+    Revoked,
+    /// Renewing it failed less than `RENEWAL_BACKOFF_MS` ago for a reason that may pass.
+    Failed,
 }
 
 impl RefreshBackoff {
-    pub fn active(&self, owner_id: i64, auth_refreshed_at: i64, now_ms: i64) -> bool {
+    pub fn get(&self, owner_id: i64, provider: &'static str, version: i64, now_ms: i64) -> Option<Backoff> {
         let map = self.map.lock().expect("refresh backoff");
-        map.get(&owner_id).is_some_and(|&(at, until)| at == auth_refreshed_at && now_ms < until)
+        match map.get(&(owner_id, provider)) {
+            Some(&(v, _, true)) if v == version => Some(Backoff::Revoked),
+            Some(&(v, until, false)) if v == version && now_ms < until => Some(Backoff::Failed),
+            _ => None,
+        }
     }
 
-    pub fn record(&self, owner_id: i64, auth_refreshed_at: i64, now_ms: i64) {
-        self.map.lock().expect("refresh backoff").insert(owner_id, (auth_refreshed_at, now_ms + REFRESH_AHEAD_COOLDOWN_MS));
+    pub fn record(&self, owner_id: i64, provider: &'static str, version: i64, revoked: bool, now_ms: i64) {
+        self.map.lock().expect("refresh backoff").insert((owner_id, provider), (version, now_ms + RENEWAL_BACKOFF_MS, revoked));
     }
 
-    pub fn clear(&self, owner_id: i64) {
-        self.map.lock().expect("refresh backoff").remove(&owner_id);
+    pub fn clear(&self, owner_id: i64, provider: &'static str) {
+        self.map.lock().expect("refresh backoff").remove(&(owner_id, provider));
     }
 }
 
-/// Before a fork run's Codex step of up to `step_ms`: refreshes the owner's sign-in unless it is
-/// `fork_ready`, in a fresh sandbox that never sees PR code (like the sign-in sandbox). There Codex runs
-/// one tiny prompt on a full copy marked as due, its refreshed sign-in is kept, and the sandbox is
-/// deleted; it is listed until the delete worked (`sweep_doomed`). An error means the fork run must not
-/// start Codex.
-pub async fn refresh_before_fork(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, step_ms: i64) -> Result<()> {
-    refresh_in_own_sandbox(ctx, owner_id, sb, |auth| fork_ready(auth, now_ms(), step_ms), &format!("its access token does not last this step ({} hours with margin), or its expiry cannot be read", (step_ms + FORK_MARGIN_MS) / 3_600_000), false)
-        .await
-        .map_err(|e: anyhow::Error| anyhow!("the Codex sign-in is due for a refresh, which gespann does outside a fork PR's sandbox, and that failed: {e:#}. Run the test again, or sign in to Codex again in Settings."))
+/// Codex renews a sign-in itself 8 days after its `last_refresh`; an access-only copy cannot, so it
+/// must not reach that age during a step.
+pub const CODEX_RENEWS_AFTER_MS: i64 = 8 * 86_400_000;
+
+/// The stored sign-in, as it is, can serve a step of up to `step_ms` that starts now: its access
+/// token outlasts the step by `ACCESS_MARGIN_MS`, and Codex does not try to renew it before then.
+pub fn step_covered(auth: &str, now_ms: i64, step_ms: i64) -> bool {
+    let need = step_ms.saturating_add(ACCESS_MARGIN_MS);
+    access_expires_at(auth).is_some_and(|exp| exp.saturating_sub(now_ms) >= need) && refreshed_at(auth).saturating_add(CODEX_RENEWS_AFTER_MS).saturating_sub(now_ms) >= need
 }
 
-/// Before a branch run's Codex step, while the owner's sign-in is due (`refresh_due`): refreshes it the way
-/// a fork run does (`refresh_before_fork`), in a sandbox of its own, in about a minute. Otherwise the first
-/// Codex step of the owner held the refresh for as long as it ran, often without Codex refreshing (it does
-/// at 8 days, gespann counts a sign-in due 3 hours before), and every other run of the owner waited for
-/// that step to end: a tester waited 8 minutes for another run's repair. An error leaves the old way and
-/// backs off for an hour on the same sign-in so later steps do not keep spawning refresh sandboxes.
-pub async fn refresh_ahead(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes) -> Result<()> {
-    refresh_in_own_sandbox(ctx, owner_id, sb, |auth| !refresh_due(auth, now_ms()), "it is still due after the refresh", true).await
+/// The job message when OpenAI rejects the stored Codex sign-in.
+pub const CODEX_REVOKED: &str = "Could not test: OpenAI no longer accepts the Codex sign-in (it expired or was revoked). Reconnect Codex in Settings.";
+
+/// The job message when a Codex sign-in cannot be renewed for `e`, and the stored one does not last the step.
+fn codex_renew_failed(e: &RenewError, step_ms: i64) -> anyhow::Error {
+    match e {
+        RenewError::Revoked => anyhow!(CODEX_REVOKED),
+        RenewError::Unavailable(why) => anyhow!("Could not test: the Codex sign-in had to be renewed for this step, and OpenAI did not renew it ({why}). Retry the run later."),
+        RenewError::NoClient(why) => anyhow!(
+            "Could not test: this gespann instance cannot renew Codex sign-ins: {why}. Its operator has to install the Codex CLI on the orchestrator (docs/self-host.md). The stored sign-in does not last this step ({} hours with margin).",
+            step_ms.saturating_add(ACCESS_MARGIN_MS) / 3_600_000
+        ),
+    }
 }
 
-/// Refreshes the owner's sign-in unless it is `fresh`, in a fresh sandbox that never sees PR code (like the
-/// sign-in sandbox): Codex runs one tiny prompt on a full copy marked as due, its refreshed sign-in is kept,
-/// and the sandbox is deleted; it is listed until the delete worked (`sweep_doomed`). `stale` says why a
-/// stored refresh is still not `fresh`.
-async fn refresh_in_own_sandbox(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, fresh: impl Fn(&str) -> bool, stale: &str, backoff: bool) -> Result<()> {
-    let current = || -> Result<String> {
+/// Return the access-only sign-in for a new step. A sign-in that is due is renewed first, once per
+/// owner at a time; when that fails, a stored sign-in that still covers the step is used.
+async fn step_sign_in(ctx: &Ctx, owner_id: i64, step_ms: i64) -> Result<String> {
+    const CODEX: &str = "codex";
+    let current = || -> Result<(String, String)> {
         let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;
-        open(&ctx.cfg.session_secret, &sealed)
+        let auth = ctx.cfg.open_stored_secret(&sealed)?;
+        Ok((sealed, auth))
     };
-    let initial = current()?;
-    if fresh(&initial) {
-        ctx.refresh_backoff.clear(owner_id);
-        return Ok(());
-    }
-    if backoff && ctx.refresh_backoff.active(owner_id, refreshed_at(&initial), now_ms()) {
-        return Ok(());
-    }
-    // The provider as the sweep finds it again: a sandbox it cannot attribute is not made.
-    let provider = ctx.pool.key_of(sb).ok_or_else(|| anyhow!("the sandbox provider of this job is not one of the instance's"))?;
-    // One refresh per owner at a time, also against branch runs that refresh in their own sandboxes.
-    let _guard = ctx.locks.lock("codex-refresh", owner_id).await;
-    let before = current()?;
-    if fresh(&before) {
-        ctx.refresh_backoff.clear(owner_id);
-        return Ok(());
-    }
-    let before_at = refreshed_at(&before);
-    if backoff && ctx.refresh_backoff.active(owner_id, before_at, now_ms()) {
-        return Ok(());
-    }
-    let id = sb.create(CreateOpts { name: format!("gespann-refresh-{owner_id}"), purpose: Purpose::Login, labels: vec![("gespann_login".into(), owner_id.to_string())], ttl_seconds: Some(900) }).await?;
-    // Listed before anything secret goes in, leased to this refresh: forgotten only once it is deleted.
-    ctx.db.doom_sandbox(&provider, &id, &format!("codex refresh of user {owner_id}"), &lease_until(now_ms()))?;
-    let work = async {
-        sb.ensure_running(&id).await?;
-        let file = auth_file(sb, &id);
-        sb.exec(&id, "mkdir -p ~/.codex && umask 077 && : > ~/.codex/auth.json", 30).await?;
-        sb.write_file(&id, &file, backdated(&before)?.as_bytes()).await?;
-        let r = sb.exec(&id, "codex exec --json --skip-git-repo-check -c model_reasoning_effort=low 'Reply with OK.' < /dev/null > /dev/null 2>&1", 300).await?;
-        let after = sb.read_file(&id, &file).await?.unwrap_or_default();
-        if refreshed_at(&after) <= before_at {
-            bail!("Codex did not refresh it (exit {})", r.exit_code.map_or_else(|| "none".into(), |c| c.to_string()));
+    let ready = |auth: &str| step_ready(auth, now_ms(), step_ms);
+    let covered = |auth: &str| step_covered(auth, now_ms(), step_ms);
+    let backed_off = |auth: &str| -> Option<Result<String>> {
+        match ctx.refresh_backoff.get(owner_id, CODEX, refreshed_at(auth), now_ms())? {
+            Backoff::Revoked => Some(Err(anyhow!(CODEX_REVOKED))),
+            Backoff::Failed => covered(auth).then(|| access_only(auth)),
         }
-        // Another job may have stored a newer one meanwhile; then that one is fresh.
-        if !keep(ctx, owner_id, &after)? && !fresh(&current()?) {
-            bail!("the refreshed sign-in could not be stored");
-        }
-        if !fresh(&current()?) {
-            bail!("{stale}");
-        }
-        Ok(())
     };
-    // The lease is renewed for as long as the refresh runs, however long one provider call waits.
-    let refreshed: Result<()> = tokio::select! {
-        r = work => r,
-        _ = refresh_heartbeat(ctx, &provider, &id, REFRESH_HEARTBEAT) => unreachable!("the heartbeat never ends"),
+    let (_, initial) = current()?;
+    if ready(&initial) {
+        return access_only(&initial);
+    }
+    if let Some(r) = backed_off(&initial) {
+        return r;
+    }
+    let lease = ctx.db.renewal_lease(owner_id, CODEX).await;
+    let (sealed, before) = current()?;
+    if ready(&before) {
+        return access_only(&before);
+    }
+    let _guard = match lease {
+        Ok(guard) => guard,
+        // Another job is still renewing: the stored sign-in serves this step when it can.
+        Err(_) if covered(&before) => return access_only(&before),
+        Err(e) => return Err(e),
     };
-    // The refresh is over: from here the sweep may delete the sandbox if this delete fails.
-    let _ = ctx.db.end_doom_lease(&provider, &id);
-    match sb.remove(&id).await {
-        Ok(()) => {
-            let _ = ctx.db.undoom_sandbox(&provider, &id);
+    if let Some(r) = backed_off(&before) {
+        return r;
+    }
+    match crate::codex_refresh::renew(&ctx.cfg, &before).await {
+        Ok(after) => {
+            ctx.refresh_backoff.clear(owner_id, CODEX);
+            // A disconnect or a different sign-in while Codex was renewing takes precedence.
+            let latest = if ctx.db.update_user_if(owner_id, &[("codex_auth", text(seal(&ctx.cfg.session_secret, &after)))], "codex_auth", Some(&sealed))? {
+                after
+            } else {
+                current()?.1
+            };
+            if !covered(&latest) {
+                bail!("Could not test: the Codex sign-in's access token does not last this step ({} hours with margin), or its expiry cannot be read. Shorten the step's timeout or choose another agent in Settings.", step_ms.saturating_add(ACCESS_MARGIN_MS) / 3_600_000);
+            }
+            access_only(&latest)
         }
-        Err(e) => crate::log("warn", &format!("could not delete the refresh sandbox {id} yet; it is tried again: {e:#}")),
+        Err(e) => {
+            // A worker of another version may have renewed it meanwhile.
+            let (_, latest) = current()?;
+            if latest != before && covered(&latest) {
+                return access_only(&latest);
+            }
+            let revoked = matches!(e, RenewError::Revoked);
+            ctx.refresh_backoff.record(owner_id, CODEX, refreshed_at(&before), revoked, now_ms());
+            if revoked {
+                ctx.db.login_rejected(owner_id, Provider::Codex, &sealed, "OpenAI no longer accepts this sign-in (it expired or was revoked). Connect your ChatGPT plan again.")?;
+                bail!(CODEX_REVOKED);
+            }
+            crate::log("warn", &format!("could not renew the Codex sign-in of user {owner_id}: {e}"));
+            if covered(&before) {
+                return access_only(&before);
+            }
+            Err(codex_renew_failed(&e, step_ms))
+        }
     }
-    if refreshed.is_ok() {
-        ctx.refresh_backoff.clear(owner_id);
-    } else if backoff {
-        ctx.refresh_backoff.record(owner_id, before_at, now_ms());
-    }
-    refreshed
 }
 
 /// A shared endpoint key is reserved for runs on branches of the repository.
@@ -550,12 +500,7 @@ where
     with_codex_for(ctx, j, key, owner_id, sb, sandbox_id, DEFAULT_STEP_MS, "", f).await
 }
 
-/// `withCodex`: the owner's sign-in in the sandbox while `f` runs, refreshed copies shared at once.
-/// Under the journal key `key`: on a takeover the sign-in is not written again (Codex may have
-/// refreshed the copy in the sandbox meanwhile), only watched and read back. In a fork run
-/// (`j.fork`) the sandbox gets an access-only copy (`access_only`), refreshed beforehand unless it
-/// outlasts the step's limit `step_ms` (`refresh_before_fork`), and nothing is read back: the file is
-/// deleted, never kept. `launch` is the journal key of the background process `f` starts ("" when none).
+/// Attach to an acknowledged step or prepare an access-only login valid for a fresh start.
 #[allow(clippy::too_many_arguments)]
 pub async fn with_codex_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, step_ms: i64, launch: &str, f: F) -> Result<T>
 where
@@ -573,87 +518,25 @@ where
     if let Some(api) = &ctx.cfg.codex_api {
         return with_api_key(j, key, sb, sandbox_id, api, f).await;
     }
-    // A fork step's sign-in has to outlast the step from when its process starts. After a takeover the
-    // process may still run (confirmed in the journal under `launch`): it keeps the copy it started with.
-    // Otherwise it starts afresh, perhaps hours after the copy was written: checked (and refreshed) again
-    // and written again.
-    let auth_done = j.step_done(&format!("{key}.auth"))?;
-    let attached = !launch.is_empty() && ctx.db.proc_get(j.job_id, launch)?.is_some_and(|p| p.acked);
-    let rewrite = j.fork && auth_done && !attached;
-    if j.fork && !attached {
-        refresh_before_fork(ctx, owner_id, sb, step_ms).await?;
-    }
-    let current = || -> Result<String> {
-        let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;
-        open(&ctx.cfg.session_secret, &sealed)
-    };
-    let mut before = current()?;
-    // Due: refreshed ahead in a sandbox of its own, so no step holds the refresh for as long as it runs.
-    // Never once the sign-in is written (a takeover): the refresh token is one-use, so refreshing now
-    // would leave the sandbox's copy, which is not written again, with a dead one.
-    if !j.fork && !auth_done && refresh_due(&before, now_ms()) {
-        if let Err(e) = refresh_ahead(ctx, owner_id, sb).await {
-            crate::log("warn", &format!("could not refresh the Codex sign-in of user {owner_id} ahead of the step; its Codex refreshes it: {e:#}"));
-        }
-        before = current()?;
-    }
-    // While a refresh is still due, one job of the owner at a time starts Codex; the others wait until its
-    // Codex refreshed (or it ended), then start with the new sign-in. A fork run refreshed it first.
-    let refreshing = Mutex::new(None);
-    if !j.fork && refresh_due(&before, now_ms()) {
-        let guard = ctx.locks.lock("codex-refresh", owner_id).await;
-        before = current()?;
-        if refresh_due(&before, now_ms()) {
-            *refreshing.lock().expect("refresh guard") = Some(guard);
-        }
-    }
-    let release = || drop(refreshing.lock().expect("refresh guard").take());
+    let installed = format!("{key}.auth");
     let file = auth_file(sb, sandbox_id);
-    let before = before;
-    // A fork run's sandbox never sees the refresh token.
-    let written = if j.fork { access_only(&before)? } else { before.clone() };
     let write = || async {
-        let values = crate::output::auth_values(&written);
-        j.remember_output(values.iter().map(String::as_str))?;
-        sb.exec(sandbox_id, "mkdir -p ~/.codex && umask 077 && : > ~/.codex/auth.json", 30).await?;
-        sb.write_file(sandbox_id, &file, written.as_bytes()).await?;
+        let auth = step_sign_in(ctx, owner_id, step_ms).await?;
+        j.remember_output(crate::output::auth_values(&auth).iter().map(String::as_str))?;
+        let prepared = sb.exec(sandbox_id, "mkdir -p ~/.codex && umask 077 && : > ~/.codex/auth.json", 30).await?;
+        anyhow::ensure!(prepared.exit_code == Some(0), "Could not test: could not prepare the Codex sign-in file.");
+        sb.write_file(sandbox_id, &file, auth.as_bytes()).await?;
         Ok(true)
     };
     let outcome = async {
-        j.step(&format!("{key}.auth"), write).await?;
-        // A fork step that starts afresh after a takeover: the copy checked just now replaces the old one.
-        if rewrite {
+        if !j.step_done(&installed)? {
+            j.step(&installed, write).await?;
+        } else if launch.is_empty() || !ctx.db.proc_get(j.job_id, launch)?.is_some_and(|p| p.acked) {
             write().await?;
         }
-        if j.fork {
-            return f().await;
-        }
-        // Shares a refresh while the job still runs, so jobs starting meanwhile get the new sign-in.
-        let watcher = async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(WATCH_SECS)).await;
-                if let Ok(Some(now)) = sb.read_file(sandbox_id, &file).await {
-                    if now != before && keep_logged(ctx, owner_id, &now) {
-                        release();
-                    }
-                }
-            }
-        };
-        tokio::select! {
-            r = f() => r,
-            _ = watcher => unreachable!("the watcher never ends"),
-        }
+        f().await
     }
     .await;
-    // A fork run's sandbox file is not even read (its size is the PR's to choose): only deleted.
-    if !j.fork {
-        if let Ok(Some(after)) = sb.read_file(sandbox_id, &file).await {
-            if after != before {
-                keep_logged(ctx, owner_id, &after);
-            }
-        }
-    }
-    release();
     let _ = sb.exec(sandbox_id, "rm -f ~/.codex/auth.json", 30).await;
     if outcome.is_ok() {
         j.step(&done, || async { Ok(true) }).await?;
@@ -716,25 +599,10 @@ where
     outcome
 }
 
-/// Gives back the sign-in of Codex steps that never finished (a cancelled run taken over mid-test): a
-/// copy Codex refreshed is kept, and auth.json leaves the sandbox, as `with_codex` would have done. No
-/// Codex step of the job runs any more, so whatever auth.json the sandbox has is the job's, also one
-/// written just before an orchestrator stopped. Scopes count as given back only once that worked.
-/// A fork run keeps nothing: its sign-ins only leave the sandbox.
-pub async fn give_back(ctx: &Ctx, j: &Journal, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str) -> Result<()> {
+/// Delete credentials when a cancelled job is taken over.
+pub async fn give_back(ctx: &Ctx, j: &Journal, sb: &dyn Sandboxes, sandbox_id: &str) -> Result<()> {
     if ctx.cfg.codex_api.is_some() {
         set_key(sb, sandbox_id, None).await?;
-    }
-    if !j.fork {
-        if let Some(now) = sb.read_file(sandbox_id, &auth_file(sb, sandbox_id)).await? {
-            keep_logged(ctx, owner_id, &now);
-        }
-        // Grok may have refreshed its sign-in too; xAI may hand out each refresh token once.
-        if let Some(now) = sb.read_file(sandbox_id, &format!("{}/{}", sb.home(sandbox_id), crate::agent_auth::GROK_AUTH_FILE)).await? {
-            if let Err(e) = crate::agent_auth::keep_grok(ctx, owner_id, &now) {
-                crate::log("warn", &format!("could not keep the refreshed Grok sign-in of user {owner_id}: {e:#}"));
-            }
-        }
     }
     let rm = sb.exec(sandbox_id, &format!("rm -f ~/.codex/auth.json ~/{OPENROUTER_KEY_FILE} ~/{AGENT_KEY_FILE} ~/{}", crate::agent_auth::GROK_AUTH_FILE), 30).await?;
     if rm.exit_code != Some(0) {
@@ -791,21 +659,6 @@ mod tests {
         assert_eq!(open("k", &s).unwrap(), "{\"a\":1}");
         assert!(open("other", &s).is_err());
         assert!(open("k", "nope").is_err());
-    }
-
-    #[test]
-    fn refresh_due_follows_last_refresh() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-26T12:00:00Z").unwrap().timestamp_millis();
-        let at = |days: i64, hours: i64| {
-            let t = chrono::DateTime::from_timestamp_millis(now - days * 86_400_000 - hours * 3_600_000).unwrap();
-            json!({ "last_refresh": t.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string() }).to_string()
-        };
-        assert!(!refresh_due(&at(1, 0), now));
-        assert!(!refresh_due(&at(7, 20), now), "8 days minus 4 hours: not yet");
-        assert!(refresh_due(&at(7, 22), now), "within 3 hours of the refresh");
-        assert!(refresh_due("{}", now), "unknown: due");
-        assert!(refresh_due("not json", now));
-        assert_eq!(refreshed_at(r#"{"last_refresh":"2026-11-26T12:00:00.123456789Z"}"#), now + 123);
     }
 
     #[test]

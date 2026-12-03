@@ -44,12 +44,12 @@ impl Journal {
         Journal { db, job_id, fork: false, poll: Duration::from_secs(2), output: Arc::default(), output_key: None }
     }
 
-    pub(crate) fn with_output(mut self, key: &str) -> Result<Self> {
+    pub(crate) fn with_output(mut self, cfg: &crate::config::Config) -> Result<Self> {
         if let Some(sealed) = self.db.step_get(self.job_id, OUTPUT_CREDENTIALS)? {
-            let decoded = crate::codex::open(key, &sealed)?;
+            let decoded = cfg.open_stored_secret(&sealed)?;
             self.output = Arc::new(Mutex::new(Output::new(serde_json::from_str(&decoded)?)));
         }
-        self.output_key = Some(key.to_string());
+        self.output_key = Some(cfg.session_secret.clone());
         Ok(self)
     }
 

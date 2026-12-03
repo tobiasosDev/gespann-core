@@ -428,11 +428,12 @@ export class Db {
   readonly sql: DatabaseSync;
 
   readonly path: string;
-  constructor(path: string) {
+  constructor(path: string, options: { exclusive?: boolean } = {}) {
     this.path = path;
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.sql = new DatabaseSync(path);
     try {
+      if (options.exclusive) this.sql.exec("pragma locking_mode = exclusive");
       this.sql.exec("pragma busy_timeout = 5000; pragma journal_mode = wal; pragma foreign_keys = on;");
       // Both the server and orchestrator acquire the write lock before reading the schema.
       this.sql.exec("begin immediate");
@@ -634,7 +635,7 @@ export class Db {
       return { state, ...progress };
     };
     const keyed = Object.fromEntries(
-      KEY_AGENTS.map((a) => [a, { connected: !!r[`${a}_has`] || (a === "grok" && !!r.grok_signed_in), label: s(`${a}_label`), model: s(`${a}_model`), login: login(a) }]),
+      KEY_AGENTS.map((a) => [a, { connected: !!r[`${a}_has`] || (a === "grok" && !!r.grok_signed_in && s("grok_login_state") !== "failed"), label: s(`${a}_label`), model: s(`${a}_model`), login: login(a) }]),
     ) as Record<KeyAgent, KeyAgentState>;
     const agent = AGENT_PROVIDERS.find((p) => p === r.agent) ?? "codex";
     return { agent, openrouter: !!r.has_key, openrouter_label: s("openrouter_label"), openrouter_model: s("openrouter_model"), openrouter_context: typeof r.openrouter_context === "number" ? r.openrouter_context : null, ready: !!r.ready, ...keyed };
@@ -814,8 +815,12 @@ export class Db {
     this.run("update alert_streaks set mailed = 0 where project_id = ? and category = ? and mailed = ?", projectId, category, -jobId);
   }
 
+  private sessionId(token: string): string {
+    return this.setting("session_hashes") === "1" ? `sha256:${tokenHash(token)}` : token;
+  }
+
   createSession(id: string, userId: number, days = 7): void {
-    this.run("insert into sessions (id, user_id, created, expires) values (?, ?, ?, ?)", id, userId, now(), new Date(Date.now() + days * 86_400_000).toISOString());
+    this.run("insert into sessions (id, user_id, created, expires) values (?, ?, ?, ?)", this.sessionId(id), userId, now(), new Date(Date.now() + days * 86_400_000).toISOString());
   }
 
   user(id: number): User | undefined {
@@ -823,11 +828,11 @@ export class Db {
   }
 
   sessionUser(id: string): User | undefined {
-    return this.one<User>("select u.* from sessions s join users u on u.id = s.user_id where s.id = ? and s.expires > ?", id, now());
+    return this.one<User>("select u.* from sessions s join users u on u.id = s.user_id where s.id = ? and s.expires > ?", this.sessionId(id), now());
   }
 
   deleteSession(id: string): void {
-    this.run("delete from sessions where id = ?", id);
+    this.run("delete from sessions where id = ?", this.sessionId(id));
   }
 
   /** The user a module's sign-in (provider, subject) is linked to. */

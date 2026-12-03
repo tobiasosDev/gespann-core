@@ -147,7 +147,7 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
         Some(Ok(None)) => Err(anyhow!("run gone")),
         Some(Err(e)) => Err(anyhow!("could not tell whether the run's pull request comes from a fork: {e:#}")),
     };
-    let journal = match journal.with_output(&ctx.cfg.session_secret) {
+    let journal = match journal.with_output(&ctx.cfg) {
         Ok(journal) => journal,
         Err(_) => {
             let _ = ctx.db.finish_job(job.id, "failed", Some("The worker could not read this job’s output filter. Restore the previous instance secret and rerun."));

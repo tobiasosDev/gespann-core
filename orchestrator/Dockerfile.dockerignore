@@ -2,6 +2,7 @@
 *
 !LICENSE
 !licenses/docker-cli
+!licenses/codex
 !orchestrator/Cargo.toml
 !orchestrator/Cargo.lock
 !orchestrator/collect-licenses.sh
