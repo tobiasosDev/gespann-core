@@ -308,7 +308,7 @@ test("a GitHub outage preserves confirmed reads for at most one hour", async () 
 
 for (const endpoint of ["user", "userRepos"] as const) {
   for (const status of [403, 429]) {
-    test(`a rate-limited ${endpoint} (${status}) requires independent repository confirmation`, async () => {
+    test(`a rate-limited ${endpoint} (${status}) requires independent repository confirmation`, async (t) => {
       const { db, gh, server, viaGithub } = setup();
       const headers = { Cookie: `gs=${cookies(await viaGithub("", false)).gs}` };
       const age = () => db.sql.prepare("update users set repos_synced = ?").run(new Date(Date.now() - 600_000).toISOString());
@@ -316,6 +316,8 @@ for (const endpoint of ["user", "userRepos"] as const) {
       gh[endpoint] = async () => { throw new GithubError(status, "rate limited", status === 403); };
       age();
       assert.equal((await read()).status, 503);
+      const now = Date.now();
+      t.mock.method(Date, "now", () => now + 60_000);
       Object.assign(gh, {
         asInstallation: async () => ({ id: 1, full_name: "acme/shop", private: true, default_branch: "main" }),
         collaboratorPermission: async (installation: number, repo: string, login: string) => {
@@ -332,6 +334,46 @@ for (const endpoint of ["user", "userRepos"] as const) {
     });
   }
 }
+
+test("a throttled refresh bounds repository checks and waits before retrying", async (t) => {
+  const { db, gh, server, viaGithub } = setup();
+  const headers = { Cookie: `gs=${cookies(await viaGithub("", false)).gs}` };
+  const [repo] = db.repos(1);
+  assert.ok(repo);
+  const grants = Array.from({ length: 40 }, (_, i) => ({ ...repo, repo_id: i + 1, full_name: `acme/r${i + 1}` }));
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let users = 0;
+  let lookups = 0;
+  let active = 0;
+  let peak = 0;
+  gh.user = async () => { users++; throw new GithubError(429, "rate limited"); };
+  Object.assign(gh, {
+    asInstallation: async (_installation: number, _method: string, path: string) => {
+      lookups++;
+      peak = Math.max(peak, ++active);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      active--;
+      const id = Number(path.split("/").pop());
+      return { id, full_name: `acme/r${id}`, private: true, default_branch: "main" };
+    },
+    collaboratorPermission: async () => ({ permission: "read", user: { id: 7 } }),
+  });
+  const seed = (count: number) => {
+    db.setRepos(1, grants.slice(0, count));
+    db.sql.prepare("update users set repos_synced = null").run();
+  };
+  const read = async () => (await server.request("/api/repos", { headers })).status;
+  seed(40);
+  for (let i = 0; i < 10; i++) {
+    assert.equal(await read(), 503);
+    now += 6_000;
+  }
+  assert.deepEqual([users, lookups], [1, 0]);
+  seed(20);
+  assert.equal(await read(), 200);
+  assert.deepEqual([users, lookups, peak], [2, 20, 4]);
+});
 
 test("an invalid repository response cannot start outage grace", async () => {
   const { db, gh, server, viaGithub } = setup();

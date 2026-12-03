@@ -71,8 +71,8 @@ async function syncWithInstallation(db: Db, gh: Github, user: User, sealed: stri
   const snapshot = { revision: db.setting("access_revision"), previous: user.repos_synced, dirty: user.repos_dirty, started: Date.now() };
   const repos: UserRepo[] = [];
   const candidates = db.grantCandidates(user.id);
-  if (!candidates.length) throw new Error("No repository available for an installation check");
-  for (const { repo_id, installation_id } of candidates) {
+  if (!candidates.length || candidates.length > 20) throw new Error("Repository count outside installation check limits");
+  const check = async ({ repo_id, installation_id }: (typeof candidates)[number]) => {
     try {
       const repo = await gh.asInstallation<{ id: number; full_name: string; default_branch: string; private: boolean }>(
         installation_id, "GET", `/repositories/${repo_id}`, undefined, signal);
@@ -85,6 +85,10 @@ async function syncWithInstallation(db: Db, gh: Github, user: User, sealed: stri
       // GitHub cannot find this repository or collaborator for this installation.
       if (!(err instanceof GithubError && err.status === 404)) throw err;
     }
+  };
+  for (let i = 0; i < candidates.length; i += 4) {
+    signal.throwIfAborted();
+    await Promise.all(candidates.slice(i, i + 4).map(check));
   }
   if (db.githubToken(user.id) !== sealed) throw new Error("GitHub credential changed");
   db.setRepos(user.id, repos, snapshot);
@@ -136,6 +140,7 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
    * per user: GitHub accepts each refresh token once.
    */
   const inflight = new Map<number, Promise<"ok" | "relink" | "failed" | "unavailable">>();
+  const retryAfter = new Map<number, number>();
   const refresh = (userId: number, githubId: number, rotate = true) => {
     let p = inflight.get(userId);
     if (!p) {
@@ -147,6 +152,7 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
   const refreshOnce = async (userId: number, githubId: number, rotate: boolean): Promise<"ok" | "relink" | "failed" | "unavailable"> => {
     let sealed = db.githubToken(userId);
     if (!sealed) return "relink";
+    if ((retryAfter.get(userId) ?? 0) > Date.now()) return "failed";
     const signal = AbortSignal.timeout(5_000);
     try {
       const gh = d.github();
@@ -187,6 +193,15 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
           } catch {
             // A partial installation lookup cannot confirm the cached membership list.
           }
+        }
+        if (invalidated.changes) {
+          const now = Date.now();
+          // Entries are ordered by deadline. Retain only users still in cooldown.
+          for (const [id, deadline] of retryAfter) {
+            if (deadline > now) break;
+            retryAfter.delete(id);
+          }
+          retryAfter.set(userId, now + 60_000);
         }
         return "failed";
       }
