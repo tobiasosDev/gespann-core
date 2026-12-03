@@ -67,8 +67,8 @@ class FakeGithub {
   async pull() {
     return this.current;
   }
-  async changedFiles() {
-    return ["src/app.ts"];
+  async matchChangedFiles() {
+    return "match";
   }
   async createCheck(_i: number, _r: string, sha: string, url: string) {
     const id = this.created.length + 1;

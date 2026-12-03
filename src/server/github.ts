@@ -388,14 +388,19 @@ export class Github {
     return [...found.values()].slice(0, MAX_ISSUES);
   }
 
-  async changedFiles(installationId: number, repo: string, pr: number): Promise<string[]> {
-    const out: string[] = [];
-    for (let page = 1; page <= 30; page++) {
-      const r = await this.asInstallation<{ filename: string; previous_filename?: string }[]>(installationId, "GET", `/repos/${repo}/pulls/${pr}/files?per_page=100&page=${page}`);
-      for (const f of r) out.push(f.filename, ...(f.previous_filename ? [f.previous_filename] : []));
-      if (r.length < 100) break;
+  /** GitHub lists at most 3,000 files. A matching old or new name is enough to stop paging. */
+  async matchChangedFiles(installationId: number, repo: string, pr: Pick<PullRequest, "number" | "changed_files">, matches: (path: string) => boolean): Promise<"match" | "no-match" | "incomplete"> {
+    const pageSize = 100;
+    const maxFiles = 3_000;
+    let seen = 0;
+    for (let page = 1; page <= maxFiles / pageSize; page++) {
+      const files = await this.asInstallation<{ filename: string; previous_filename?: string }[]>(installationId, "GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=${pageSize}&page=${page}`);
+      if (files.some((f) => matches(f.filename) || (f.previous_filename !== undefined && matches(f.previous_filename)))) return "match";
+      seen += files.length;
+      if (files.length < pageSize) break;
     }
-    return out;
+    if (pr.changed_files !== undefined && seen !== pr.changed_files) return "incomplete";
+    return pr.changed_files === undefined && seen >= maxFiles ? "incomplete" : "no-match";
   }
 
   /**

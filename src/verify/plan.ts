@@ -7,11 +7,24 @@ export interface PullRequest {
   changed: string[];
 }
 
-/** Whether a PR runs, and why: the label forces it, otherwise one changed file that matters. */
-export function triggered(t: Trigger, pr: PullRequest): { run: boolean; reason: string } {
+type TriggerDecision = { run: boolean; reason: string };
+
+/** A branch exclusion or forcing label settles the decision before any files are read. */
+export function triggerByMetadata(t: Trigger, pr: Pick<PullRequest, "base" | "labels">): TriggerDecision | null {
   if (t.branches.length && !t.branches.includes(pr.base)) return { run: false, reason: `base ${pr.base} is not ${t.branches.join(" or ")}` };
   if (t.label && pr.labels.includes(t.label)) return { run: true, reason: `label ${t.label}` };
-  const hit = pr.changed.find((f) => !matchesAny(f, t.ignore) && matchesAny(f, t.paths));
+  return null;
+}
+
+export function matchesTriggerPath(t: Trigger, path: string): boolean {
+  return !matchesAny(path, t.ignore) && matchesAny(path, t.paths);
+}
+
+/** Whether a PR runs, and why: the label forces it, otherwise one changed file that matters. */
+export function triggered(t: Trigger, pr: PullRequest): TriggerDecision {
+  const decision = triggerByMetadata(t, pr);
+  if (decision) return decision;
+  const hit = pr.changed.find((path) => matchesTriggerPath(t, path));
   return hit ? { run: true, reason: `${hit} changed` } : { run: false, reason: "no changed file matches trigger.paths" };
 }
 

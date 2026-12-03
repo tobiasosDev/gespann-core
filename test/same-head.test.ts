@@ -43,8 +43,8 @@ class FakeGithub {
   async pull() {
     return this.current;
   }
-  async changedFiles() {
-    return ["src/a.ts"];
+  async matchChangedFiles() {
+    return "match";
   }
   async createCheck() {
     return ++this.checks;
