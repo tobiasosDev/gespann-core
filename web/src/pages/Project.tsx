@@ -7,6 +7,7 @@ import { PrRuns, RunsPanel } from "../components/PrRuns.tsx";
 import { ScreenSizes } from "../components/ScreenSizes.tsx";
 import { ShotList } from "../components/Shots.tsx";
 import { branchesSummary, TargetBranches } from "../components/TargetBranches.tsx";
+import { PageState } from "../components/states.tsx";
 import { Button, Card, CardHeader, Checkbox, Input, Log, Mono, Textarea } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { JobStatus, ProjectStatus } from "../nav.tsx";
@@ -39,7 +40,7 @@ function Step({ n, title, state, summary, action, children }: { n: number; title
 const jobsBusy = (d: ProjectDetail) => d.jobs.some((j) => j.status === "queued" || j.status === "running");
 
 export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setup"; onChange?: () => Promise<void> }) {
-  const { data: p, error, reload } = useResource<ProjectDetail>(`/projects/${id}`, jobsBusy);
+  const { data: p, reload } = useResource<ProjectDetail>(`/projects/${id}`, jobsBusy);
   const [criteria, setCriteria] = useState("");
   const [model, setModel] = useState("");
   const [editing, setEditing] = useState(false);
@@ -53,8 +54,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
   /** Target branches shown at once on a click, like the sizes; undefined: the server's. */
   const [targets, setTargets] = useState<string[] | null | undefined>(undefined);
 
-  if (error) return <p className="text-bad">{error}</p>;
-  if (!p) return <p className="text-muted-foreground">Loading…</p>;
+  if (!p) return <PageState path={`/projects/${id}`} what="the project" />;
 
   const post = async (path: string, body: unknown = {}) => {
     setBusy(true);
