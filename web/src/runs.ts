@@ -111,5 +111,19 @@ export function mergeRuns<R extends { id: number }>(newer: R[], older: R[]): R[]
   return [...newer, ...older.filter((r) => !seen.has(r.id))].sort((a, b) => b.id - a.id);
 }
 
+/**
+ * The runs a list keeps after "Show older runs": every run already on screen plus the older page, which
+ * continues below the oldest of them (`before` = its id). Polling only refreshes the newest runs; when a new
+ * run arrives it pushes the oldest of those out of that window, and that run must stay on screen instead of
+ * falling into the gap between the newest runs and the older page. Running and queued runs are not kept,
+ * so a stale copy never claims a run still runs: they sit among the newest runs, which poll.
+ */
+export function keepWithOlder<R extends Pick<RunLike, "id" | "status">>(onScreen: R[], olderPage: R[]): R[] {
+  return mergeRuns(
+    onScreen.filter((r) => r.status !== "running" && r.status !== "queued"),
+    olderPage,
+  );
+}
+
 /** All runs in a count by result, as the server sends it: results without runs are left out. */
 export const total = (c: Partial<Record<RunResult, number>>): number => Object.values(c).reduce((a: number, b) => a + (b ?? 0), 0);

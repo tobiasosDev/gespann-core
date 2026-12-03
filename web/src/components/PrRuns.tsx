@@ -1,10 +1,10 @@
 import { ChevronRight, Clapperboard, ExternalLink, Search } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { ago, api, attempt, changeLabel, duration, type RunRow, type RunsPage } from "../api.ts";
-import { navigate, useResource } from "../live.ts";
+import { debounce, navigate, useResource } from "../live.ts";
 import { Link, RunStatus } from "../nav.tsx";
-import { type ClosedPr, counts, groupByPr, mergeRuns, type PrGroup, type PrState, result, type RunResult, total, usualSeconds } from "../runs.ts";
-import { Button, Card, cn, Empty, Input, LinkButton, Mono, Select } from "./ui.tsx";
+import { type ClosedPr, counts, groupByPr, keepWithOlder, mergeRuns, type PrGroup, type PrState, result, type RunResult, total, usualSeconds } from "../runs.ts";
+import { Button, Card, cn, EmptyState, ErrorState, Input, LinkButton, Loading, Mono, Notice, Select, Toolbar } from "./ui.tsx";
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
@@ -141,24 +141,32 @@ const pageBusy = (d: RunsPage) => d.runs.some((r) => r.status === "running" || r
  */
 export function PrRuns({ projectId, runs: newest, counts: all, closed, header, branches }: { projectId: number; runs: RunRow[]; counts: Partial<Record<RunResult, number>>; closed: ClosedPr[]; header: ReactNode; branches?: boolean }) {
   const [want, setWant] = useState<RunResult | "">("");
+  /** What the field shows, at once; `search` follows it once typing pauses, and only `search` asks the server. */
   const [q, setQ] = useState("");
-  /** Pages loaded with "Show older runs", for the filter they were loaded under. */
+  const [search, setSearch] = useState("");
+  const [later] = useState(() => debounce((v: string) => setSearch(v.trim()), 250));
+  /** Runs kept by "Show older runs", for the filter they were loaded under (keepWithOlder). */
   const [older, setOlder] = useState<{ key: string; runs: RunRow[]; more: boolean } | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const search = q.trim();
   const params = new URLSearchParams({ ...(want ? { result: want } : {}), ...(search ? { q: search } : {}) });
   const key = params.toString();
   const filtered = key !== "";
   const page = useResource<RunsPage>(filtered ? `/projects/${projectId}/runs?${key}` : null, pageBusy);
+  // While the next filter loads, the last answer stays on screen (dimmed) instead of a blank "Loading…".
+  const [shownPage, setShownPage] = useState<RunsPage | null>(null);
+  if (filtered && page.data && page.data !== shownPage) setShownPage(page.data);
+  if (!filtered && shownPage) setShownPage(null);
+  const data = filtered ? (page.data ?? shownPage) : null;
+  const stale = filtered && !page.data && !page.error;
+  const failed = filtered && !page.data && !!page.error;
   const extra = older?.key === key ? older : null;
-  const first = filtered ? (page.data?.runs ?? []) : newest;
+  const first = filtered ? (data?.runs ?? newest) : newest;
   const runs = extra ? mergeRuns(first, extra.runs) : first;
   // Counts follow the search but not the result filter, so each choice says how many runs it would show.
-  const facets = filtered ? (page.data?.counts ?? {}) : all;
+  const facets = filtered ? (data?.counts ?? all) : all;
   const matching = want ? (facets[want] ?? 0) : total(facets);
-  const more = extra ? extra.more : filtered ? !!page.data?.more : total(all) > newest.length;
-  const waiting = filtered && !page.data;
+  const more = extra ? extra.more : filtered ? !!data?.more : total(all) > newest.length;
 
   const groups = groupByPr(runs, closed);
   const usual = usualSeconds(runs);
@@ -171,6 +179,7 @@ export function PrRuns({ projectId, runs: newest, counts: all, closed, header, b
     const last = runs[runs.length - 1];
     if (!last) return;
     const at = key;
+    const onScreen = runs;
     setLoading(true);
     setLoadError(null);
     const next = new URLSearchParams(params);
@@ -178,26 +187,47 @@ export function PrRuns({ projectId, runs: newest, counts: all, closed, header, b
     next.set("limit", "100");
     const r = await attempt(api<RunsPage>(`/projects/${projectId}/runs?${next}`));
     setLoading(false);
-    if (r.error !== undefined) setLoadError(`Could not load older runs: ${r.error}`);
-    else setOlder((o) => ({ key: at, runs: [...(o?.key === at ? o.runs : []), ...r.value.runs], more: r.value.more }));
+    if (r.error !== undefined) setLoadError(r.error);
+    else setOlder({ key: at, runs: keepWithOlder(onScreen, r.value.runs), more: r.value.more });
+  };
+  const type = (v: string) => {
+    setQ(v);
+    // An emptied field shows every run at once; there is nothing to wait for.
+    if (v.trim() === "") {
+      later.cancel();
+      setSearch("");
+    } else later(v);
   };
   const clear = () => {
+    later.cancel();
     setWant("");
     setQ("");
+    setSearch("");
   };
   const what = want ? `${PHONE[want].word.toLowerCase()} runs` : "runs";
   const heading = want ? `${PHONE[want].word} runs` : undefined;
+  const typed = q.trim();
+  // Typing has not paused yet, or the answer for what was typed is on its way.
+  const busy = stale || typed !== search;
 
   return (
     <Card>
       {header}
-      {(filtered || total(all) > FILTER_FROM) && (
-        <div role="search" className="flex flex-wrap gap-2 border-b border-border px-4 py-3">
-          <div className="relative min-w-0 flex-[1_1_14rem]">
+      {(filtered || q !== "" || total(all) > FILTER_FROM) && (
+        <Toolbar className="border-b border-border px-4 py-3">
+          <div role="search" className="relative min-w-0 flex-1 basis-56">
             <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-            <Input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={branches ? "Branch name" : "PR number or title"} aria-label={branches ? "Find a branch" : "Find a pull request by number or title"} className="h-11 pl-8 sm:h-9" />
+            <Input
+              type="search"
+              value={q}
+              onChange={(e) => type(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && later.now()}
+              placeholder={branches ? "Branch name" : "PR number or title"}
+              aria-label={branches ? "Find a branch" : "Find a pull request by number or title"}
+              className="pl-8"
+            />
           </div>
-          <Select value={want} onChange={(e) => setWant(e.target.value as RunResult | "")} aria-label="Show runs that ended as" className="h-11 w-auto max-w-full flex-[1_1_auto] sm:h-9 sm:flex-none">
+          <Select value={want} onChange={(e) => setWant(e.target.value as RunResult | "")} aria-label="Show runs that ended as" wrapperClassName="w-auto max-w-full grow sm:grow-0">
             <option value="">All results ({n(total(facets))})</option>
             {FILTER_ORDER.filter((r) => (facets[r] ?? 0) > 0 || r === want).map((r) => (
               <option key={r} value={r}>
@@ -205,24 +235,28 @@ export function PrRuns({ projectId, runs: newest, counts: all, closed, header, b
               </option>
             ))}
           </Select>
-        </div>
+        </Toolbar>
       )}
-      {page.error && filtered && <p className="px-4 pt-3 text-body text-bad">Could not load the runs: {page.error}</p>}
-      {waiting ? (
-        <Empty>Loading…</Empty>
+      {failed ? (
+        <ErrorState className="m-4" title="The runs for this search did not load." detail={page.error} onRetry={() => void page.reload()} />
       ) : runs.length === 0 ? (
-        filtered ? (
-          <Empty>
-            No {what} {search ? <>match “{search}”</> : "yet"}.{" "}
-            <button type="button" className="cursor-pointer underline underline-offset-2 hover:text-foreground" onClick={clear}>
-              Show all runs
-            </button>
-          </Empty>
+        busy ? (
+          <Loading lines={4} label="Loading runs" className="p-4" />
+        ) : filtered ? (
+          <EmptyState
+            title={`No ${what} ${search ? `match “${search}”` : "yet"}`}
+            action={
+              <Button variant="outline" onClick={clear}>
+                Show all runs
+              </Button>
+            }
+          />
         ) : (
-          <Empty>No runs yet.</Empty>
+          <EmptyState title="No runs yet">Open or push to a pull request, and its run shows here.</EmptyState>
         )
       ) : (
-        <>
+        // Dimmed while the next search loads; the fade waits a moment, so a fast answer never flickers.
+        <div aria-busy={busy || undefined} className={cn("transition-opacity motion-reduce:transition-none", busy && "opacity-50 delay-150")}>
           {live.map((r) => (
             <div key={r.id} className="hidden grid-cols-[auto_1fr_auto] items-center gap-x-4 gap-y-2 border-b border-border px-4 py-3 sm:grid panel:hidden md:grid-cols-[auto_minmax(0,1fr)_16rem_auto]">
               <RunStatus run={r} />
@@ -262,18 +296,30 @@ export function PrRuns({ projectId, runs: newest, counts: all, closed, header, b
           </div>
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-border px-4 py-3 text-body text-muted-foreground">
             <p aria-live="polite">
-              {more ? `Showing the newest ${n(runs.length)} of ${n(Math.max(matching, runs.length))} ${what}` : `All ${n(runs.length)} ${what}`}
-              {search && <> matching “{search}”</>}
-              {`, in ${n(groups.length)} ${branches ? (groups.length === 1 ? "branch" : "branches") : groups.length === 1 ? "pull request" : "pull requests"}.`}
+              {busy
+                ? `Looking for ${what}${typed ? ` matching “${typed}”` : ""}…`
+                : `${more ? `Showing the newest ${n(runs.length)} of ${n(Math.max(matching, runs.length))} ${what}` : `All ${n(runs.length)} ${what}`}${search ? ` matching “${search}”` : ""}, in ${n(groups.length)} ${branches ? (groups.length === 1 ? "branch" : "branches") : groups.length === 1 ? "pull request" : "pull requests"}.`}
             </p>
-            {more && (
-              <Button variant="outline" className="h-11 w-full text-foreground sm:h-9 sm:w-auto" disabled={loading} onClick={loadOlder}>
+            {more && !busy && (
+              <Button variant="outline" className="w-full text-foreground sm:w-auto" disabled={loading} onClick={loadOlder}>
                 {loading ? "Loading…" : "Show older runs"}
               </Button>
             )}
-            {loadError && <p className="basis-full text-bad">{loadError}</p>}
+            {loadError && (
+              <Notice
+                tone="bad"
+                className="basis-full"
+                action={
+                  <Button variant="outline" size="sm" disabled={loading} onClick={loadOlder}>
+                    Try again
+                  </Button>
+                }
+              >
+                Older runs did not load: {loadError}
+              </Notice>
+            )}
           </div>
-        </>
+        </div>
       )}
     </Card>
   );
@@ -340,7 +386,7 @@ function PhoneRow({ run, group, usual, commit }: { run: RunRow; group: PrGroup<R
       >
         <span aria-hidden="true" className={cn("absolute inset-y-3 left-0 w-1 rounded-r-full", look.stripe, done && "opacity-40")} />
         <div className="min-w-0 flex-1">
-          <span className={cn("block leading-snug [overflow-wrap:anywhere]", done && "text-muted-foreground")}>{title}</span>
+          <span className={cn("block leading-snug wrap-anywhere", done && "text-muted-foreground")}>{title}</span>
           <span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-small whitespace-nowrap text-muted-foreground">
             <span className={cn("font-medium", done ? "text-muted-foreground" : look.text)}>{look.word}</span>
             {named && <span className="tabular-nums">{changeLabel(run)}</span>}
