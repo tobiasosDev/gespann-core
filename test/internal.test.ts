@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createApp } from "../src/server/app.ts";
+import { createApp, drainWebhooks } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { ModuleJobEnd, ServerModule } from "../src/server/extension.ts";
@@ -299,13 +299,15 @@ test("internal API: a worker without the CI protocol has its wait applied by the
   assert.ok(db.job(jobId)?.not_before);
 });
 
-test("internal API: report publishes the saved verdict once", async () => {
+test("internal API: report publishes the saved verdict once", async (t) => {
   const { db, p, run, gh, call } = setup();
   const job = db.enqueue(p, "run", run);
   db.updateRun(run, { check_run_id: 31 });
   const judged = judge(JSON.stringify({ verdict: "PASS", summary: "Checkout works.", checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
   db.updateRun(run, { status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(["a.png"]) });
+  const reads = t.mock.method(gh, "pull");
   assert.deepEqual((await call("POST", `/internal/runs/${run}/report`, { jobId: job, judged, files: ["a.png"] })).body, {});
+  assert.equal(reads.mock.callCount(), 1);
   assert.equal(gh.checks.length, 1);
   assert.equal(gh.checks[0]?.conclusion, "success");
   assert.equal(gh.checks[0]?.title, "Passed: 1 check", "the check's title says the same as the comment's");
@@ -357,6 +359,37 @@ test("late testing progress cannot reopen a superseded check", async () => {
   await call("POST", `/internal/runs/${run}/check`, { title: "Testing" });
   assert.deepEqual(gh.checks.map((check) => [check.status, check.conclusion]), [["completed", "cancelled"]]);
 });
+
+for (const target of ["main", "release"]) {
+  test(`a saved PASS waits for GitHub to confirm the target, then sees ${target}`, async () => {
+    const { config, db, p, run, gh, call } = setup();
+    db.updateProject(p, { active: 1, setup: "ready", recipe: "version: 1\ntrigger:\n  paths: ['**']\nenv:\n  up: echo up\n  down: echo down\n  url: http://localhost:4000\n" });
+    Object.assign(gh, { matchChangedFiles: async () => "match", createCheck: async () => 42 });
+    const judged = judge(JSON.stringify({ verdict: "PASS", summary: "OK", checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
+    db.updateRun(run, { check_run_id: 31, status: "done", outcome: "PASS", verdict: JSON.stringify(judged) });
+    const snapshot = pull();
+    snapshot.base.ref = target;
+    let available = false;
+    gh.pull = async () => {
+      if (!available) throw new GithubError(503, "unavailable");
+      return snapshot;
+    };
+    await call("POST", `/internal/runs/${run}/report`, {});
+    assert.equal(db.run_(run)?.outcome, "PASS");
+    assert.deepEqual(gh.checks.map(c => c.status), ["in_progress"]);
+    assert.match(gh.checks[0]?.title ?? "", /confirm/i);
+    available = true;
+    db.sql.exec("update run_publications set due = ''");
+    const deps = { config, db, github: () => gh as unknown as Github };
+    await drainRunPublications(deps);
+    await drainRunPublications(deps);
+    assert.deepEqual(gh.checks.map(c => c.conclusion), [undefined, target === "main" ? "success" : "neutral"]);
+    assert.equal(gh.comments.length, target === "main" ? 1 : 0);
+    await drainWebhooks({ ...deps, githubReady: () => true });
+    assert.equal(db.run_(run)?.obsolete, target === "main" ? 0 : 1);
+    assert.deepEqual(db.runsOfPr(p, 4, 5).map(r => r.base_ref), target === "main" ? ["main"] : ["release", "main"]);
+  });
+}
 
 test("a final check that fails once is retried from the saved verdict", async () => {
   const { config, db, run, gh, call } = setup();

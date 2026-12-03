@@ -1,4 +1,4 @@
-import { readRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
+import { checkRunSnapshot, readRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { logTimings, publishPhase, recordPush, waitPhase } from "./timings.ts";
 import { createHash } from "node:crypto";
 import { alertJobEnded } from "./alerts.ts";
@@ -238,7 +238,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   let gateText = "";
   let followupError: unknown;
   const pull = await retryRunSnapshot(() => readRunSnapshot(d, p, run.pr)).catch((err: unknown) => {
-    if (err instanceof StaleRunSnapshot) throw err;
+    if (err instanceof StaleRunSnapshot && outcome !== "PASS") throw err;
     followupError = err;
     return null;
   });
@@ -264,6 +264,26 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
   const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
   const checkId = stored?.check_run_id ?? run.check_run_id;
+  if (conclusion === "success" && !pull) {
+    if (checkId) await updateRunCheck(d, p, { ...run, check_run_id: checkId }, {
+      status: "in_progress", title: "Waiting to confirm the pull request target",
+      summary: "The test result is saved. GitHub has not confirmed the tested head and target branch.",
+    });
+    throw followupError;
+  }
+  if (conclusion === "success" && pull && (pull.head.sha !== run.head || pull.number !== run.pr || pull.base.repo.id !== p.repo_id)) {
+    await neutralizeObsoleteCheck(gate, p, { ...run, check_run_id: checkId }, "the pull request no longer matches this test");
+    log("this result is no longer current: it does not update the PR comment");
+    return;
+  }
+  if (obsolete && pull.state === "open" && pull.base.ref !== run.base_ref && latest?.id === run.id) {
+    // Dispatch through the normal trigger, fork approval and run deduplication path,
+    // including when the retarget webhook itself is delayed or never arrives.
+    d.db.storeWebhook(`observed-retarget-${run.id}-${pull.runGeneration}`, "pull_request", JSON.stringify({
+      action: "edited", changes: { base: true }, repository: { id: p.repo_id },
+      pull_request: { number: run.pr, state: "open" },
+    }));
+  }
   const skip = checkId && !obsolete ? await ciSkipCheck(d, p, currentRun) : undefined;
   const summary = checkId && !obsolete && !skip ? (body + await earlierCiFailures(d, p, run)).slice(0, 60_000) : "";
   if (owns && !owns()) return;
@@ -282,6 +302,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
       if ((outcome === "FAIL" && !conflict && judged?.verdict) || ciPageLimitBlocked(run)) {
         await publishFailedCheck(gate, p, run, checkId, skip ?? output, pull ?? undefined, publication);
       } else {
+        if (conclusion === "success" && pull) checkRunSnapshot(d.db, p.id, pull);
         await gh.updateCheck(p.installation_id, p.repo, checkId, skip ?? { status: "completed", conclusion, ...output });
       }
     }, !!judged?.verdict && !conflict)
