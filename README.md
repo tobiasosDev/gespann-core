@@ -39,17 +39,14 @@ claude mcp add --transport http gespann http://localhost:3737/mcp
 
 ## CLI
 
-Build and install from a checkout with Node 22.18 or newer and npm. The npm registry package named `gespann` is from the archived CLI.
+Install the prebuilt CLI from GitHub with Git and Node 22.18 or newer.
 
 ```bash
-git clone https://github.com/tobiasosDev/gespann-core.git
-cd gespann-core
-npm ci
-npm run build
-package=$(npm pack --silent)
-npm install -g "./$package"
+npm i -g github:tobiasosDev/gespann-core#cli-v0.3.1
 gespann --help
 ```
+
+With npm 12, add `--allow-git=root` to the install command. The npm registry package named `gespann` is from the archived CLI.
 
 In the repository where you want the stop hook, run `gespann init`. It merges one `Stop` hook into `.claude/settings.json` and `.codex/hooks.json` and leaves your other hooks alone. If `gespann` is not installed on a teammate's machine, the hook does nothing. Codex runs new project hooks only after you trust them: open Codex in the repo and run `/hooks` once.
 

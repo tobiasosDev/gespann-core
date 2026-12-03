@@ -21,7 +21,8 @@
     "url": "git+https://github.com/tobiasosDev/gespann-core.git"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && vite build --config web/vite.config.ts",
+    "build": "npm run build:runner && vite build --config web/vite.config.ts",
+    "build:runner": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json",
     "test": "node --test 'test/**/*.test.ts'",
     "lint": "eslint . --max-warnings 0",

@@ -20,10 +20,29 @@ echo "+++ build"
 npm run build
 echo "+++ built CLI prints the package version"
 test "$(node dist/bin.js --version)" = "$(node -p "require('./package.json').version")"
-echo "+++ packed CLI installs and runs in an empty prefix"
+echo "+++ prebuilt CLI installs from Git"
 package_test_dir=$(mktemp -d)
 trap 'rm -rf "$package_test_dir"' EXIT
-package_file=$(npm pack --ignore-scripts --silent --pack-destination "$package_test_dir")
-npm install --global --prefix "$package_test_dir/prefix" --no-audit --no-fund "$package_test_dir/$package_file"
-"$package_test_dir/prefix/bin/gespann" --help
-test -s "$package_test_dir/prefix/lib/node_modules/gespann/dist/web/index.html"
+version=$(node -p "require('./package.json').version")
+repo="$package_test_dir/package"
+bash scripts/package-cli.sh "$repo"
+
+check_git_install() {
+  local spec=$1
+  local prefix=$2
+  local -a options=(--prefix "$prefix" --cache "$prefix/cache" --no-audit --no-fund)
+  if [[ "$(npm --version | cut -d. -f1)" -ge 12 ]]; then
+    options+=(--allow-git=root)
+  fi
+  (
+    cd "$package_test_dir"
+    npm i -g "$spec" "${options[@]}"
+    test "$("$prefix/bin/gespann" --version)" = "$version"
+    "$prefix/bin/gespann" --help
+    "$prefix/bin/gespann" lite start --help
+    test -s "$prefix/lib/node_modules/gespann/dist/web/index.html"
+  )
+}
+
+check_git_install "git+file://$repo#cli-v$version" "$package_test_dir/from-build"
+check_git_install "github:tobiasosDev/gespann-core#cli-v$version" "$package_test_dir/from-github"

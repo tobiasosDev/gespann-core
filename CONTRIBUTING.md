@@ -16,6 +16,10 @@ cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets -- -D warning
 
 CI runs exactly these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/check.sh) and [.buildkite/jobs/orchestrator.sh](.buildkite/jobs/orchestrator.sh), plus `npm audit` for runtime dependencies. Run them before you push. [README.md](README.md#develop) shows how to start the UI and the orchestrator locally.
 
+## Package a CLI version
+
+From a clean checkout of the source commit for the new version, run `npm ci`, `npm run build` and `bash scripts/package-cli.sh /absolute/path/to/new-directory`. The script creates a standalone Git repo with the CLI, web build and runtime manifest on `cli-v<version>`. Push that branch from the package directory to `https://github.com/tobiasosDev/gespann-core.git` and update the README install command. Keep existing version branches intact so their install commands continue to install the same build.
+
 ## Commits and pull requests
 
 - One topic per PR. Add or change tests with the code.
