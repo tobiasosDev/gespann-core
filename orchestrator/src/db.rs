@@ -487,6 +487,18 @@ impl Db {
     pub fn update_run(&self, id: i64, fields: Fields) -> Result<()> {
         self.with(|c| update(c, "runs", id, fields))
     }
+    /// Writes a run transition only while the same job claim owns an active run.
+    pub fn update_live_run(&self, job: &Job, fields: Fields) -> Result<bool> {
+        let Some(id) = job.run_id else { return Ok(false) };
+        Ok(self.with_job_lease(job, |tx| {
+            let live = tx.query_row("select exists(select 1 from runs where id = ? and status in ('queued', 'running'))", [id], |r| r.get::<_, bool>(0))?;
+            if live {
+                update(tx, "runs", id, fields)?;
+            }
+            Ok(live)
+        })?.unwrap_or(false))
+    }
+
     /// The owner's sealed Codex sign-in.
     pub fn codex_auth(&self, user_id: i64) -> Result<Option<String>> {
         Ok(self.with(|c| c.query_row("select codex_auth from users where id = ?", [user_id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())
@@ -652,23 +664,24 @@ impl Db {
     }
     /// `end_job` and the outbox item that tells the UI (`POST /internal/jobs/:id/ended`), in one
     /// transaction, so the note is never lost across a restart.
-    pub fn finish_job(&self, id: i64, status: &str, error: Option<&str>) -> Result<()> {
-        self.finish_job_and(id, status, error, None)
+    pub fn finish_job(&self, job: &Job, status: &str, error: Option<&str>) -> Result<()> {
+        self.finish_job_and(job, status, error, None)
     }
     /// `finish_job` plus one more outbox item in the same transaction (a failed run's report).
-    pub fn finish_job_and(&self, id: i64, status: &str, error: Option<&str>, also: Option<(&str, &str)>) -> Result<()> {
-        let mut conn = self.conn.lock().expect("db lock");
-        let tx = conn.transaction()?;
-        let at = now();
-        tx.execute("update jobs set status = ?, finished = ?, error = ?, owner = null where id = ?", rusqlite::params![status, at, error, id])?;
-        tx.execute(
-            "insert into outbox (kind, payload, created, next_try) values ('ended', ?, ?, ?)",
-            rusqlite::params![serde_json::json!({ "jobId": id }).to_string(), at, at],
-        )?;
-        if let Some((kind, payload)) = also {
-            tx.execute("insert into outbox (kind, payload, created, next_try) values (?, ?, ?, ?)", rusqlite::params![kind, payload, at, at])?;
-        }
-        tx.commit()?;
+    pub fn finish_job_and(&self, job: &Job, status: &str, error: Option<&str>, also: Option<(&str, &str)>) -> Result<()> {
+        let id = job.id;
+        self.with_job_lease(job, |tx| {
+            let at = now();
+            tx.execute("update jobs set status = ?, finished = ?, error = ?, owner = null where id = ?", rusqlite::params![status, at, error, id])?;
+            tx.execute(
+                "insert into outbox (kind, payload, created, next_try) values ('ended', ?, ?, ?)",
+                rusqlite::params![serde_json::json!({ "jobId": id }).to_string(), at, at],
+            )?;
+            if let Some((kind, payload)) = also {
+                tx.execute("insert into outbox (kind, payload, created, next_try) values (?, ?, ?, ?)", rusqlite::params![kind, payload, at, at])?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
     /// The queued job that may start first now, by the order of `next_jobs`.
@@ -1339,6 +1352,21 @@ mod tests {
     }
 
     #[test]
+    fn a_superseded_run_cannot_start_finish_or_fail_under_its_old_job() {
+        let db = Db::memory().unwrap();
+        let (_, a, _) = owner(&db, 1, "t");
+        set(&db, "insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) values (1, ?, 7, 'h', 'b', 'main', 'queued', 't', '2026')", [a]);
+        let job = db.enqueue(a, "run", Some(1)).unwrap();
+        assert!(db.claim_job(job, "one").unwrap());
+        let claim = db.job(job).unwrap().unwrap();
+        set(&db, "update runs set status = 'cancelled' where id = ?", [1]);
+        for status in ["running", "done", "failed"] {
+            assert!(!db.update_live_run(&claim, &[("status", text(status))]).unwrap());
+            assert_eq!(db.run(1).unwrap().unwrap().status, "cancelled");
+        }
+    }
+
+    #[test]
     fn a_run_says_whether_its_pr_comes_from_a_fork() {
         let db = Db::memory().unwrap();
         let (_, a, _) = owner(&db, 1, "t");
@@ -1470,7 +1498,7 @@ mod tests {
         // Released: the next instance takes it at once, whatever the time.
         let before = ts(chrono::Utc::now() - chrono::Duration::seconds(60));
         assert_eq!(db.adopt_stale("next", &before).unwrap().len(), 1);
-        db.finish_job(j2, "done", None).unwrap();
+        db.finish_job(&db.job(j2).unwrap().unwrap(), "done", None).unwrap();
         let j = db.job(j2).unwrap().unwrap();
         assert_eq!((j.owner, j.status.as_str(), j.finished.is_some()), (None, "done", true));
         let due = db.outbox_due().unwrap();

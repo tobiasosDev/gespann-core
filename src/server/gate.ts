@@ -153,7 +153,8 @@ export async function approve(d: GateDeps, p: Project, pr: PullRequest, login: s
   const run = d.db.runForHead(p.id, pr.number, pr.head.sha);
   if (!(run?.status === "done" && run.outcome === "PASS" && run.check_run_id)) {
     const gh = d.github();
-    const checkId = run?.check_run_id ?? (await gh.createCheck(p.installation_id, p.repo, pr.head.sha, run ? `${d.baseUrl}/runs/${run.id}` : d.baseUrl));
+    const checkId = run?.check_run_id ?? (await gh.createCheck(p.installation_id, p.repo, pr.head.sha, run ? `${d.baseUrl}/runs/${run.id}` : d.baseUrl, !!run));
+    if (run && !run.check_run_id) d.db.updateRun(run.id, { check_run_id: checkId });
     await gh.updateCheck(p.installation_id, p.repo, checkId, approvedCheck(login));
   }
   if (!gated(p, pr)) return;
