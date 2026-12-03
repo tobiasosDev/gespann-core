@@ -1,0 +1,220 @@
+import { readFileSync } from "node:fs";
+import { expect, test as base } from "@playwright/test";
+import axe from "axe-core";
+import { parseAllowlist } from "./allowlist.mjs";
+import { mergedDay, releaseTitle, releaseToken, runTitle, startDemoServer } from "./demo-server.mjs";
+
+const test = base.extend({
+  demo: [async ({}, use) => {
+    const demo = await startDemoServer();
+    try {
+      await use(demo);
+    } finally {
+      await demo.close();
+    }
+  }, { scope: "worker" }],
+});
+
+const widths = [375, 768, 1280, 1920];
+const themes = ["light", "dark"];
+const screens = [
+  { name: "sign-in", path: () => "/", ready: "Acceptance tests for every pull request", public: true },
+  { name: "projects", path: () => "/projects", ready: /^acceptance-fixture\/gespann-demo /, role: "link" },
+  { name: "new-project", path: () => "/projects/new", ready: "Add", role: "button" },
+  { name: "project", path: ({ projectId }) => `/projects/${projectId}/setup`, ready: "acceptance-fixture/gespann-demo" },
+  { name: "project-runs", path: ({ projectId }) => `/projects/${projectId}/runs`, ready: new RegExp(runTitle), role: "link" },
+  { name: "run", path: ({ runId }) => `/runs/${runId}`, ready: `#41 ${runTitle}` },
+  { name: "settings", path: () => "/settings", ready: "Agent" },
+  { name: "sandboxes", path: () => "/settings#sandboxes", ready: "Sandboxes" },
+  { name: "releases", path: ({ projectId }) => `/projects/${projectId}/releases`, ready: /^What.s new in gespann-demo /, role: "link" },
+  { name: "release", path: ({ releaseId }) => `/releases/${releaseId}`, ready: "Title", role: "textbox" },
+  { name: "report", path: ({ projectId }) => `/projects/${projectId}/report?week=${mergedDay}`, ready: "Weekly report" },
+  { name: "mail", path: () => "/settings#mail", ready: "Mail" },
+  { name: "public-notes", path: () => `/notes/${releaseToken}`, ready: releaseTitle, public: true },
+];
+
+const { entries: allowlist, marker } = parseAllowlist(readFileSync(new URL("allowlist.tsv", import.meta.url), "utf8"));
+const cases = new Set(screens.flatMap(({ name }) => widths.flatMap((width) => themes.map((theme) => `${name}\t${width}\t${theme}`))));
+for (const [index, entry] of allowlist.entries()) {
+  const line = index + (marker ? 2 : 1);
+  const [page, width, theme, rule, target, ...extra] = entry.split("\t");
+  if (!cases.has(`${page}\t${width}\t${theme}`) || !rule?.startsWith("axe/") || !target || extra.length) {
+    throw new Error(`Invalid browser exemption at allowlist.tsv:${line}: ${entry}`);
+  }
+  if (index > 0 && allowlist[index - 1] >= entry) {
+    throw new Error(`Sort the browser exemptions and remove duplicates at allowlist.tsv:${line}`);
+  }
+}
+
+for (const screen of screens) {
+  for (const width of widths) {
+    for (const theme of themes) {
+      test(`${screen.name} ${width} ${theme}`, async ({ page, context, demo }, info) => {
+        const failures = [];
+        const record = (rule, target) => failures.push({ rule, target });
+        page.on("pageerror", (error) => record("page-error", error.message));
+        page.on("console", (message) => {
+          if (message.type() === "error") record("console-error", `${message.location().url} ${message.text()}`.trim().replaceAll(demo.baseURL, "<loopback>"));
+        });
+        await context.route("**/*", (route) => {
+          if (new URL(route.request().url()).origin === demo.baseURL) return route.continue();
+          record("external-request", route.request().url());
+          return route.abort();
+        });
+        await page.setViewportSize({ width, height: width === 375 ? 812 : width === 768 ? 1024 : 1080 });
+        await page.clock.setFixedTime(new Date("2026-11-23T12:00:00Z"));
+        await page.emulateMedia({ colorScheme: theme });
+        if (!screen.public) await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
+        const response = await page.goto(demo.baseURL + screen.path(demo));
+        expect(response.ok()).toBe(true);
+        // The React bundle defaults to the dark class. Test its light CSS by removing that class.
+        if (screen.name !== "public-notes") {
+          await page.evaluate((dark) => document.documentElement.classList.toggle("dark", dark), theme === "dark");
+        }
+        try {
+          const ready = page.getByRole(screen.role ?? "heading", { name: screen.ready, exact: true });
+          await expect(ready.first()).toBeVisible();
+          await page.evaluate(() => document.fonts.ready);
+        } finally {
+          await page.screenshot({ path: info.outputPath(`${screen.name}-${width}-${theme}.png`), fullPage: true, animations: "disabled" });
+        }
+
+        const layout = await page.evaluate(() => {
+          const viewport = document.documentElement.clientWidth;
+          const identify = (element) => {
+            const parents = [];
+            for (let node = element; node && node !== document.body; node = node.parentElement) {
+              const id = node.id ? `#${node.id}` : "";
+              const name = node.getAttribute("aria-label") || node.getAttribute("name") || node.getAttribute("href")?.replace(location.origin, "") || "";
+              // Include a sibling index to distinguish otherwise identical controls.
+              const index = node.parentElement ? [...node.parentElement.children].indexOf(node) + 1 : 1;
+              parents.unshift(`${node.localName}${id}${name ? `[${name}]` : ""}:nth-child(${index})`);
+            }
+            return parents.join(" > ");
+          };
+          window.identifyForLayoutTest = identify;
+          const overflow = [...document.body.querySelectorAll("*")].filter((element) => {
+            if (!element.checkVisibility({ visibilityProperty: true }) || element.ownerSVGElement) return false;
+            const { width, height, left, right } = element.getBoundingClientRect();
+            if (!width || !height || (left >= -1 && right <= viewport + 1)) return false;
+            // A locally scrollable or clipped container can keep its contents within the viewport.
+            for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+              const bounds = parent.getBoundingClientRect();
+              if (bounds.left >= -1 && bounds.right <= viewport + 1 && getComputedStyle(parent).overflowX !== "visible") return false;
+            }
+            return true;
+          }).map(identify);
+          return { scrollbar: document.documentElement.scrollWidth > viewport, overflow };
+        });
+        if (layout.scrollbar) record("horizontal-scrollbar", "document");
+        for (const target of layout.overflow) record("viewport-overflow", target);
+
+        await page.evaluate(axe.source);
+        const axeFailures = await page.evaluate(findAxeFailures);
+        failures.push(...axeFailures);
+
+        for (const target of await unreachableByTab(page)) record("keyboard-unreachable", target);
+        if (screen.name === "run") {
+          await test.step("Open the recording and load a frame", async () => {
+            const tab = page.getByRole("tab", { name: /^Recording\b/ });
+            await expect(tab).toBeVisible();
+            await tab.click();
+            await expect(tab).toHaveAttribute("aria-selected", "true");
+            const player = page.locator("video[controls]");
+            await expect(player).toBeVisible();
+            await expect.poll(() => player.evaluate((video) => ({
+              error: video.error?.message ?? null,
+              decoded: video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA,
+              width: video.videoWidth,
+              height: video.videoHeight,
+              duration: video.duration,
+            })), { message: "The recording should load the seeded video" }).toEqual({
+              error: null, decoded: true, width: 96, height: 54, duration: 2,
+            });
+            const bounds = await player.boundingBox();
+            expect(bounds.x).toBeGreaterThanOrEqual(0);
+            expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
+            await page.screenshot({ path: info.outputPath(`run-video-${width}-${theme}.png`), fullPage: true, animations: "disabled" });
+          });
+        }
+        const scope = `${screen.name}\t${width}\t${theme}\t`;
+        const unused = new Set(allowlist.filter((entry) => entry.startsWith(scope)));
+        const unexpected = failures.filter(({ rule, target, allowlistable }) =>
+          !allowlistable || !unused.delete(`${scope}${rule}\t${target}`));
+        if (failures.length) {
+          await info.attach("findings", {
+            body: JSON.stringify(failures.map((failure) => ({ page: screen.name, width, theme, ...failure })), null, 2),
+            contentType: "application/json",
+          });
+        }
+        expect.soft(unexpected, "New browser regressions").toEqual([]);
+        expect([...unused], "Remove these unused exemptions from test/browser/allowlist.tsv").toEqual([]);
+      });
+    }
+  }
+}
+
+async function findAxeFailures() {
+  const { violations } = await window.axe.run({ elementRef: true });
+  const describe = (element) => {
+    const label = element.id ? `#${element.id}` :
+      element.getAttribute("aria-label") || element.getAttribute("name") ||
+      element.getAttribute("href")?.replace(location.origin, "") ||
+      element.textContent.replace(/\s+/g, " ").trim();
+    return label ? `${element.localName} ${JSON.stringify(label)}` : element.localName;
+  };
+
+  // Use the actual axe node. Qualify duplicate labels with their semantic
+  // ancestors until this path identifies one element in the whole document.
+  const identify = (element) => {
+    if (!element || !document.contains(element)) return null;
+    let candidates = [...document.getElementsByTagName(element.localName)];
+    const path = [];
+    let hasLabel = false;
+    for (let node = element; node && node !== document.body; node = node.parentElement) {
+      const part = describe(node);
+      path.unshift(part);
+      hasLabel ||= part !== node.localName;
+      candidates = candidates.filter((candidate) => describe(candidate) === part);
+      if (candidates.length === 1 && hasLabel) return path.join(" > ");
+      candidates = candidates.map((candidate) => candidate.parentElement).filter(Boolean);
+    }
+    return null;
+  };
+
+  return violations.flatMap(({ id, impact, nodes }) => nodes
+    .filter((node) => ["serious", "critical"].includes(node.impact ?? impact))
+    .map((node) => {
+      const identity = identify(node.element);
+      return { rule: `axe/${id}`, target: identity ?? node.target.join(" > "), allowlistable: identity !== null };
+    }));
+}
+
+async function unreachableByTab(page) {
+  const candidates = await page.evaluate(() => {
+    const selector = "a[href], area[href], button, input, select, textarea, summary, iframe, audio[controls], video[controls], [tabindex], [contenteditable]:not([contenteditable=false]), [role=button], [role=link], [role=checkbox], [role=switch], [role=radio], [role=tab], [role=combobox]";
+    const elements = [...document.querySelectorAll(selector)].filter((element) =>
+      !element.matches(":disabled,[type=hidden]") &&
+      !element.closest("[inert],[aria-disabled=true]") &&
+      element.checkVisibility({ visibilityProperty: true }) &&
+      (element.matches("area") || element.getClientRects().length > 0),
+    );
+    // Native radio groups use arrow keys within a single stop in the tab order.
+    const groupOf = (element) => element.matches("input[type=radio]") && element.name
+      ? elements.filter((radio) => radio.matches("input[type=radio]") && radio.name === element.name && radio.form === element.form)
+      : [element];
+    return [...new Set(elements.map((element) => groupOf(element).map(window.identifyForLayoutTest).join(" | ")))];
+  });
+  const remaining = new Set(candidates);
+  // Tab from the start of the document and stop when the browser leaves it.
+  for (let i = 0; i < candidates.length * 3 + 12 && remaining.size > 0; i++) {
+    await page.keyboard.press("Tab");
+    const active = await page.evaluate(() =>
+      document.activeElement === document.body ? null : window.identifyForLayoutTest(document.activeElement));
+    if (!active) break;
+    for (const candidate of remaining) {
+      if (candidate.split(" | ").includes(active)) remaining.delete(candidate);
+    }
+  }
+  return [...remaining];
+}
