@@ -47,6 +47,8 @@ struct State {
     gap: bool,
     checkout_fault: Option<&'static str>,
     finish_without_summary: bool,
+    /// Finish reports its result, then fails to tear the copy down.
+    teardown_errors: bool,
     /// With `gap`: the first test also passed one check and failed another.
     mixed: bool,
     /// The repository keeps its own recipe in `.gespann/verify.yml`.
@@ -245,7 +247,8 @@ impl Sandboxes for FakeSandboxes {
                 exited(&format!("gespann-span {start}\ngespann-span {end}\n{{\"ok\":true,\"url\":\"http://127.0.0.1:4000/\",\"run\":\"{run}\"}}\n"))
             } else if command.contains("verify finish") {
                 let missing = s.finish_without_summary && (command.contains("--wait 5") || run == "0123456789ab");
-                let summary = format!("{{\"outcome\":\"FAIL\",\"teardownErrors\":[],\"run\":\"{run}\"}}\n");
+                let errors = if s.teardown_errors { r#"["env.down failed"]"# } else { "[]" };
+                let summary = format!("{{\"outcome\":\"FAIL\",\"teardownErrors\":{errors},\"run\":\"{run}\"}}\n");
                 ProcessStatus { exit_code: Some(1), ..exited(if missing { "" } else { &summary }) }
             } else if command.contains("npm prefix -g") {
                 exited("gespann: installing gespann main in the sandbox\n")
@@ -296,8 +299,8 @@ impl Sandboxes for FakeSandboxes {
             } else {
                 serde_json::json!({
                     "verdict": {"verdict": "PASS", "summary": "works", "checks": [
-                        {"expect": "e", "observed": "o", "result": "pass", "proof": ["a.png"]},
-                        {"expect": "the total is right", "observed": "off by one", "result": "fail", "pre_existing": "Total.tsx is unchanged", "proof": ["b.png"]}
+                        {"expect": "e", "observed": "o", "result": "pass", "proof": ["a.png"], "captured": ["a.png"]},
+                        {"expect": "the total is right", "observed": "off by one", "result": "fail", "pre_existing": "Total.tsx is unchanged", "proof": ["b.png"], "captured": ["b.png"]}
                     ], "proof": ["a.png", "b.png"]},
                     "outcome": "PASS", "problems": []
                 })
@@ -954,7 +957,7 @@ async fn a_check_put_down_to_main_that_passes_there_fails_the_run() {
     let verdict = verdict_of(&w);
     let c = &verdict["verdict"]["checks"][1];
     assert!(c.get("pre_existing").is_none(), "{c}");
-    assert_eq!(c["observed"], "off by one Not confirmed on main at dddddddddddd without this PR: it passed there: the total is right");
+    assert_eq!(c["observed"], "off by one Not confirmed on main at dddddddddddd without this PR: it passed there: the total is right.");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(log.matches("verdict: FAIL, a failed check did not fail the same way on main at dddddddddddd").count(), 1, "{log}");
 }
@@ -974,7 +977,7 @@ async fn unconfirmed_teardown_leaves_base_claims_blocked() {
     assert_eq!(judged["verdict"]["verdict"], "BLOCKED");
     let check = &judged["verdict"]["checks"][1];
     assert!(check.get("pre_existing").is_none(), "{check}");
-    assert!(check["observed"].as_str().unwrap().contains("teardown was not confirmed"), "{check}");
+    assert!(check["observed"].as_str().unwrap().contains("own screenshot of this check was not verified"), "{check}");
     assert_eq!(w.sb.started("codex exec"), 1, "the base tester does not run over an unconfirmed copy");
     let published = w.sb.read_file(SB, &format!("{SB}/gespann/runs/0123456789ab/out/verdict.json")).await.unwrap().unwrap();
     assert_eq!(serde_json::from_str::<serde_json::Value>(&published).unwrap(), judged["verdict"]);
@@ -1298,6 +1301,12 @@ async fn a_failed_base_checkout_and_a_superseded_comparison_have_distinct_outcom
         for (phase,outcome) in [("Base checkout", "error"), ("Base comparison", if cancel { "superseded" } else { "error" })] {
             until(phase,2,|| w.ctx.db.with(|c| c.query_row("select count(*) from run_spans where phase=? and outcome=? and ended is not null", [phase,outcome], |r| r.get::<_,i64>(0))).unwrap()==1).await;
         }
+        if !cancel {
+            // Fixture "base checkout failed": the PR's proved failure counts, with a note.
+            let (outcome, judged) = result_of(&w);
+            assert_eq!(outcome.as_deref(), Some("FAIL"), "{judged}");
+            assert!(judged["verdict"]["checks"][1]["observed"].as_str().unwrap().contains("could not be compared"), "{judged}");
+        }
     }
 }
 
@@ -1309,4 +1318,24 @@ async fn a_publication_failure_preserves_the_completed_base_comparison() {
     let (outcome, judged) = result_of(&w);
     assert_eq!(outcome.as_deref(), Some("FAIL"));
     assert!(judged["proofWarnings"][0].as_str().unwrap().contains("base-total.png"));
+}
+
+/// Decision table #210: finish reported the PR's result and only the teardown failed. The proved
+/// failure counts against the PR; the base was not compared on an unconfirmed copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reported_result_with_a_failed_teardown_keeps_the_proved_failure() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.claim = Some(true);
+        s.tester_done = true;
+        s.teardown_errors = true;
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("FAIL"), "{judged}");
+    let check = &judged["verdict"]["checks"][1];
+    assert_eq!(check["result"], "fail");
+    assert!(check["observed"].as_str().unwrap().contains("a clean teardown was not confirmed"), "{check}");
+    assert_eq!(w.sb.started("codex exec"), 1, "no base tester over an unconfirmed copy");
 }

@@ -1038,13 +1038,22 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, b
       focusChecks(progress),
       { capture: (check, file) => capturedFor(ctx.work, ctx.out, ctx.run, check, file), baseComparison, progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work) },
     );
-    if (!comparisonWorker && judged.outcome !== "FAIL" && judged.verdict?.checks.some((c) => c.pre_existing)) {
-      for (const check of judged.verdict.checks.filter((c) => c.pre_existing)) {
+    // An older worker cannot compare on the base branch with verified evidence, so nothing excuses a
+    // failure here: one this run proved with its own verified screenshot counts against the PR; one
+    // without that proof could not be tested.
+    if (!comparisonWorker && judged.outcome !== "FAIL" && judged.verdict?.checks.some((c) => c.pre_existing && c.result === "fail")) {
+      let proved = 0;
+      for (const check of judged.verdict.checks.filter((c) => c.pre_existing && c.result === "fail")) {
         delete check.pre_existing;
-        check.result = "blocked";
-        check.observed += " The worker cannot verify comparison evidence. Update the worker and rerun verification.";
+        if (check.captured?.some((f) => !check.proof?.length || check.proof.includes(f))) {
+          proved++;
+          check.observed += " The worker could not compare this on the base branch, so the PR's own failure counts. Update the worker to compare it.";
+        } else {
+          check.result = "blocked";
+          check.observed += " Not tested: the PR's own screenshot of this check was not verified. Rerun verification.";
+        }
       }
-      judged.outcome = judged.verdict.verdict = "BLOCKED";
+      judged.outcome = judged.verdict.verdict = proved ? "FAIL" : "BLOCKED";
     }
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {

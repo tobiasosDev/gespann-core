@@ -843,3 +843,24 @@ test("an older worker cannot confirm a claim with an unverified comparison", asy
   assert.equal(f.outcome, "BLOCKED");
   assert.equal(f.judged.verdict?.checks[0]?.pre_existing, undefined);
 });
+
+test("#210 with an older worker: a failure the PR proved with its own verified screenshot counts against it", async () => {
+  const { PNG } = await import("pngjs");
+  const { recordCapture } = await import("../src/verify/captures.ts");
+  const c = ctx();
+  const r = parseRecipe(RECIPE);
+  assert.ok((await prepare(c, r)).ok);
+  writeFileSync(join(c.work, "progress.json"), JSON.stringify({ checks: [{ expect: "cart", result: "running" }] }));
+  writeFileSync(join(c.out, "cart.png"), PNG.sync.write(new PNG({ width: 2, height: 2 })));
+  recordCapture(c.work, join(c.out, "cart.png"));
+  writeFileSync(join(c.work, "progress.json"), JSON.stringify({ checks: [{ expect: "cart", result: "fail" }] }));
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", proof: ["cart.png"], checks: [
+    { expect: "cart", observed: "old error", result: "fail", pre_existing: "same code", proof: ["cart.png"] },
+  ] }));
+  const f = await finish(c, r, 10000, false, false);
+  assert.equal(f.outcome, "FAIL", f.judged.problems.join("; "));
+  const check = f.judged.verdict?.checks[0];
+  assert.equal(check?.result, "fail");
+  assert.equal(check?.pre_existing, undefined);
+  assert.match(check?.observed ?? "", /could not compare this on the base branch/);
+});

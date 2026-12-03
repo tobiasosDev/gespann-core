@@ -281,3 +281,9 @@ pub(crate) async fn tear_down(cx: &Cx<'_>, b: &Sbx, key: &str, run: Option<&str>
     let fin = long(cx, b, key, &with_env(b, &format!("cd {} && gespann verify finish --recipe {}{arg} --wait 5", b.repo, b.recipe)), Duration::from_secs(20 * 60), &super::never).await?;
     confirm_teardown(&fin, run)
 }
+
+/// Finish reported its result for `run` (its summary, with an exit code that fits), even when the
+/// teardown after it failed. Without that report the attempt's own screenshots prove nothing.
+pub(crate) fn finish_reported(fin: &LongResult, run: &str) -> bool {
+    !fin.timed_out && matches!(fin.exit_code, Some(0 | 1)) && last_json::<Finished>(&fin.tail).is_some_and(|s| s.run == run)
+}
