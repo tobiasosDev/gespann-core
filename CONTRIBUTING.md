@@ -4,12 +4,13 @@ Thank you for helping. gespann is source available under [FSL-1.1-ALv2](LICENSE)
 
 ## Set up and run the checks
 
-You need Node 24 (at least 22.18) and a stable Rust toolchain with clippy.
+You need Node 24 (at least 22.18) and a stable Rust toolchain with clippy. The CLI docs check reads shell blocks and inline examples. An inline command missing from help gets a warning because prose can mention agent-only commands.
 
 ```bash
 npm install
 npm run check                                        # lint, typecheck (server + web), tests
 npm run build                                        # server to dist/, React app to dist/web
+node scripts/check-cli-docs.mjs                     # documented commands and flags appear in the built help
 cargo test --manifest-path orchestrator/Cargo.toml   # the orchestrator (Rust)
 cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets -- -D warnings
 ```
