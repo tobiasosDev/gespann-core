@@ -4,8 +4,8 @@ import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import type { Db, Job, Project, Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
-import { acceptanceHistory, applyGate, approvedHead, automaticTestAllowed, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
-import { GithubCiPageLimit, GithubRateLimited, type Github, type LinkedIssue, type OtherChecks } from "./github.ts";
+import { acceptanceHistory, applyGate, approvedCheck, approvedHead, automaticTestAllowed, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
+import { GithubCiPageLimit, GithubError, GithubRateLimited, type Github, type LinkedIssue, type OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
 import { linearIssues } from "./linear.ts";
@@ -139,70 +139,139 @@ async function earlierCiFailures(d: ReportDeps, p: Project, run: Run): Promise<s
   }
 }
 
+/** Retry check creation from SQLite, including when GitHub accepted a POST before the UI stopped. */
+export async function publishRun(d: ReportDeps, id: number, locked = false): Promise<void> {
+  const initial = d.db.run_(id);
+  const p = initial && d.db.project(initial.project_id);
+  if (!initial || !p) return;
+  const publish = async () => {
+    const attempt = d.db.takeRunPublication(id);
+    const run = d.db.run_(id);
+    if (!attempt || !run) return;
+    const owns = () => d.db.ownsRunPublication(id, attempt.tries);
+    const details = `${d.config.baseUrl}/runs/${id}`;
+    try {
+      const gh = d.github();
+      // A POST may have succeeded even if its response was lost. Look up the same run before retrying.
+      let checkId = run.check_run_id ?? (attempt.tries > 1 ? await gh.findCheck(p.installation_id, p.repo, run.head, details) : null);
+      if (!owns()) return;
+      if (!checkId && d.db.canCreateRunCheck(run)) checkId = await gh.createCheck(p.installation_id, p.repo, run.head, details);
+      if (!owns()) return;
+      const latest = d.db.run_(id) ?? run;
+      // A legacy server may have finished its check while recovery was reading GitHub.
+      checkId = latest.check_run_id ?? checkId;
+      if (checkId && !latest.check_run_id) d.db.setPublicationCheck(id, attempt.tries, null, checkId);
+      if (checkId && latest.status === "cancelled") {
+        await publishPhase(d.db, latest.id, "Publish check", () => gh.updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: "cancelled", title: "Test cancelled", summary: latest.error ?? "This run was cancelled." }));
+      } else if (checkId && (latest.status === "done" || latest.status === "failed")) {
+        await reportLocked(d, p, { ...latest, check_run_id: checkId }, JSON.parse(latest.verdict ?? "null") as Judged | null, JSON.parse(latest.files) as string[], console.error, owns);
+      } else if (checkId) {
+        const hold = d.db.hold(p.id, run.pr);
+        if (hold?.approved_head === run.head && hold.approved_by) {
+          await gh.updateCheck(p.installation_id, p.repo, checkId, { ...approvedCheck(hold.approved_by), detailsUrl: details });
+        } else if (run.check_run_id && latest.status === "queued") {
+          try {
+            await gh.updateCheck(p.installation_id, p.repo, checkId, { status: "queued", detailsUrl: details, title: "Queued", summary: `Follow the test at ${details}.` });
+          } catch (err) {
+            if (err instanceof GithubError && err.status === 404) d.db.setPublicationCheck(id, attempt.tries, checkId, null);
+            throw err;
+          }
+        }
+      }
+      d.db.finishRunPublication(id, attempt.tries, latest.status);
+    } catch (err) {
+      d.db.retryRunPublication(id, attempt.tries, errText(err));
+    }
+  };
+  if (locked) await publish();
+  else await withPrLock(p, initial.pr, publish);
+}
+
+export async function drainRunPublications(d: ReportDeps): Promise<void> {
+  await Promise.all(d.db.dueRunPublications().map((id) => publishRun(d, id)));
+}
+
 /** Gate, check and PR comment for a finished run. */
 export async function report(d: ReportDeps, started: Project, run: Run, judged: Judged | null, files: string[], log: (s: string) => void): Promise<void> {
+  await withPrLock(started, run.pr, () => reportLocked(d, started, run, judged, files, log));
+}
+
+async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: Judged | null, files: string[], log: (s: string) => void, owns?: () => boolean): Promise<void> {
   // A lite project has no pull request to report to.
   if (started.source) return;
   const gh = d.github();
   const outcome = run.outcome ?? "FAIL";
   const gate = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
-  // Gate, check and comment together under the PR lock, so an approval cannot interleave.
-  await withPrLock(started, run.pr, async () => {
-    // The merge gate as it is now: a person may switch it while the test runs.
-    const p = d.db.project(started.id) ?? started;
-    // The gate follows the result only for the PR's current head; a newer push has its own run.
-    let state = "off" as GateState;
-    let gateText = "";
-    const pull = await gh.pull(p.installation_id, p.repo, run.pr).catch(() => null);
-    const latest = d.db.runsOfPr(p.id, run.pr, 1)[0];
-    const stored = d.db.run_(run.id);
-    if (stored?.status === "cancelled" || stored?.obsolete) return;
-    const obsolete = pull?.head.sha === run.head && (!matchesPull(run, pull) || (run.automatic && !automaticTestAllowed(d.db, p, pull)));
-    const current = pull?.state === "open" && matchesPull(run, pull) && !obsolete && latest?.id === run.id;
-    if (pull && current && gated(p, pull)) {
-      try {
-        state = await applyGate(gate, p, pull);
-        gateText = gateLine(state, d.db.hold(p.id, run.pr)?.approved_by);
-      } catch (err) {
-        state = gateState(d.db, p, pull);
-        gateText = `⚠️ gespann could not change the PR's draft state: ${(err as Error).message.slice(0, 200)}`;
-      }
-      log(`merge gate: ${state}`);
-    }
-    const currentRun = d.db.run_(run.id) ?? run;
-    const titles = trackerTitles(p, currentRun, judged);
-    const body = runComment(d.config.baseUrl, currentRun, judged, files, gateText, d.db.jobOfRun(run.id)?.log, titles, d.db);
-    const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
-    const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
-    const checkId = stored?.check_run_id ?? run.check_run_id;
-    if (checkId && obsolete) {
-      const reason = matchesPull(run, pull) ? "the pull request is outside automatic testing" : "the pull request changed target branch";
-      await neutralizeObsoleteCheck(gate, p, { ...run, check_run_id: checkId }, reason).catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
-    } else if (checkId) {
-      await publishPhase(d.db, run.id, "Publish check", async () => gh.updateCheck(p.installation_id, p.repo, checkId, {
-          status: "completed",
-          conclusion,
-          // The same words as the comment's title; a run gespann could not finish says so, never as the PR's failure.
-          title: checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref }),
-          summary: (body + await earlierCiFailures(d, p, run)).slice(0, 60_000),
-        }), !!judged?.verdict && !conflict)
-        .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
-    }
-    // A comment when there is something to read: a verdict, a tracker notice or a held PR that needs a person. Runs of
-    // one PR run side by side; one of an older push that ends last must not replace the newer result.
-    if (current && pull && judged?.verdict && !d.db.sql.prepare("select 1 from run_clocks where run_id=? and pushed is not null").get(run.id)) {
-      void recordPush(d.db, gh, p.installation_id, pull, run.id).catch(() => {});
-    }
-    if (!current) log(pull ? "this result is no longer current: it does not update the PR comment" : "could not read the PR: its comment stays as it is");
-    // A PR with merge conflicts gets the comment too: it tells the PR's agent to update the branch.
-    else if ((outcome !== "SKIP" && (judged?.verdict || currentRun.tracker_notice)) || conflict || state === "failed" || state === "skipped") {
-      const commentId = await publishPhase(d.db, run.id, "Publish comment", () => upsertComment(gate, p, run.pr, body)).catch((err: Error) => {
-        log(`could not comment on the PR: ${err.message}`);
-        return null;
-      });
-      if (commentId) d.db.updateRun(run.id, { comment_id: commentId });
-    }
+  // The merge gate as it is now: a person may switch it while the test runs.
+  const p = d.db.project(started.id) ?? started;
+  // The gate follows the result only for the PR's current head; a newer push has its own run.
+  let state = "off" as GateState;
+  let gateText = "";
+  const pull = await gh.pull(p.installation_id, p.repo, run.pr).catch((err: unknown) => {
+    if (owns) throw err;
+    return null;
   });
+  if (owns && !owns()) return;
+  const latest = d.db.runsOfPr(p.id, run.pr, 1)[0];
+  const stored = d.db.run_(run.id);
+  if (stored?.status === "cancelled" || stored?.obsolete) return;
+  const obsolete = pull?.head.sha === run.head && (!matchesPull(run, pull) || (run.automatic && !automaticTestAllowed(d.db, p, pull)));
+  const current = pull?.state === "open" && matchesPull(run, pull) && !obsolete && latest?.id === run.id;
+  if (pull && current && gated(p, pull)) {
+    try {
+      state = await applyGate(gate, p, pull);
+      gateText = gateLine(state, d.db.hold(p.id, run.pr)?.approved_by);
+    } catch (err) {
+      if (owns) throw err;
+      state = gateState(d.db, p, pull);
+      gateText = `⚠️ gespann could not change the PR's draft state: ${(err as Error).message.slice(0, 200)}`;
+    }
+    log(`merge gate: ${state}`);
+  }
+  const currentRun = d.db.run_(run.id) ?? run;
+  const titles = trackerTitles(p, currentRun, judged);
+  const body = runComment(d.config.baseUrl, currentRun, judged, files, gateText, d.db.jobOfRun(run.id)?.log, titles, d.db);
+  const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
+  const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
+  const checkId = stored?.check_run_id ?? run.check_run_id;
+  const skip = checkId && !obsolete ? await ciSkipCheck(d, p, currentRun) : undefined;
+  const summary = checkId && !obsolete && !skip ? (body + await earlierCiFailures(d, p, run)).slice(0, 60_000) : "";
+  if (owns && !owns()) return;
+  if (checkId && obsolete) {
+    const reason = matchesPull(run, pull) ? "the pull request is outside automatic testing" : "the pull request changed target branch";
+    await neutralizeObsoleteCheck(gate, p, { ...run, check_run_id: checkId }, reason).catch((err: Error) => {
+      if (owns) throw err;
+      log(`could not complete the GitHub check: ${err.message}`);
+    });
+  } else if (checkId) {
+    await publishPhase(d.db, run.id, "Publish check", () => gh.updateCheck(p.installation_id, p.repo, checkId, skip ?? {
+        status: "completed",
+        conclusion,
+        // The same words as the comment's title; a run gespann could not finish says so, never as the PR's failure.
+        title: checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref }),
+        summary,
+      }), !!judged?.verdict && !conflict)
+      .catch((err: Error) => {
+        if (owns) throw err;
+        log(`could not complete the GitHub check: ${err.message}`);
+      });
+  }
+  // A comment when there is something to read: a verdict, a tracker notice or a held PR that needs a person. Runs of
+  // one PR run side by side; one of an older push that ends last must not replace the newer result.
+  if (current && pull && judged?.verdict && !d.db.sql.prepare("select 1 from run_clocks where run_id=? and pushed is not null").get(run.id)) {
+    void recordPush(d.db, gh, p.installation_id, pull, run.id).catch(() => {});
+  }
+  if (owns && !owns()) return;
+  if (!current) log(pull ? "this result is no longer current: it does not update the PR comment" : "could not read the PR: its comment stays as it is");
+  // A PR with merge conflicts gets the comment too: it tells the PR's agent to update the branch.
+  else if ((outcome !== "SKIP" && (judged?.verdict || currentRun.tracker_notice)) || conflict || state === "failed" || state === "skipped") {
+    const commentId = await publishPhase(d.db, run.id, "Publish comment", () => upsertComment(gate, p, run.pr, body)).catch((err: Error) => {
+      if (owns) throw err;
+      log(`could not comment on the PR: ${err.message}`);
+      return null;
+    });
+    if (commentId && (!owns || owns())) d.db.updateRun(run.id, { comment_id: commentId });
+  }
   if (run.status === "failed") logTimings(d.db, run.id);
 }
 
@@ -242,6 +311,23 @@ export function ciStep(c: OtherChecks, ageMs: number): CiStep {
   }
   if (!c.passed.length && ageMs < CI_GRACE_MS) return { kind: "wait", ms: CI_GRACE_MS - ageMs, line: "no other checks yet: waiting 30 s for CI to report" };
   return c.ignored?.length ? { kind: "go", note: `the required upstream checks passed; optional checks did not hold the run (${names(c.ignored)})` } : { kind: "go" };
+}
+
+async function ciSkipCheck(d: ReportDeps, p: Project, run: Run): Promise<Parameters<Github["updateCheck"]>[3] | undefined> {
+  const reason = run.error;
+  if (!reason) return;
+  const blocked = run.outcome === "BLOCKED" && reason.includes("100-page limit");
+  const unread = run.outcome === "SKIP" && reason.startsWith("could not read the PR's other checks");
+  const failed = run.outcome === "SKIP" && reason.startsWith("the PR's other checks failed first");
+  if (!blocked && !unread && !failed) return;
+  const title = blocked ? "Blocked: incomplete CI results" : unread ? "Skipped: could not read CI results" : checkTitle({ outcome: "SKIP", judged: null, error: reason, conflict: null, baseRef: run.base_ref });
+  const action = blocked ? "Reduce the number of CI results on this commit, then start gespann again." : unread ? "Start gespann again once GitHub's CI results are available." : "Fix them, then push or start gespann again.";
+  return {
+    status: "completed",
+    conclusion: blocked ? (p.gate === 1 && !approvedHead(d.db, p, run.pr, run.head) ? "failure" : "neutral") : "skipped",
+    title,
+    summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. ${action}${acceptanceHistory(d.db, d.config.baseUrl, run)}${await earlierCiFailures(d, p, run)}`.slice(0, 60_000),
+  };
 }
 
 /** A run whose PR failed its other checks ends as SKIP, without a sandbox; a held PR stays held for a person. */

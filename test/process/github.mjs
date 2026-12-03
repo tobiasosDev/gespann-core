@@ -21,7 +21,7 @@ export async function github(t, { fork = false, failPublication = false, beforeC
     base: { sha: b, ref: "main", repo }, html_url: "https://github.com/example/shop/pull/7",
   };
   let terminalAttempts = 0;
-  const url = await listen(t, async (method, { pathname: path }, body, headers) => {
+  const url = await listen(t, async (method, { pathname: path, searchParams }, body, headers) => {
     const json = (body, status) => ({ body, status });
     if (method === "POST" && path === "/app/installations/9/access_tokens") {
       assert.match(headers.authorization, /^Bearer .+\..+\..+$/);
@@ -48,7 +48,12 @@ export async function github(t, { fork = false, failPublication = false, beforeC
     if (method === "GET" && path === `/repositories/${repo.id}`) return json(repo);
     if (method === "GET" && path.endsWith("/status")) return json({ statuses: [{ context: "fixture/ci", state: "success" }] });
     if (method === "GET" && path.endsWith("/statuses")) return json([{ context: "fixture/ci", state: "success" }]);
-    if (method === "GET" && path.endsWith("/check-runs")) return json({ check_runs: [] });
+    if (method === "GET" && path.endsWith("/check-runs")) {
+      const existing = searchParams.get("check_name") === "gespann/verify"
+        ? [...checks].filter(([, check]) => path.includes(`/${check.head_sha}/`)).map(([id, check]) => ({ ...check, id, app: { slug: "fixture" } }))
+        : [];
+      return json({ check_runs: existing });
+    }
     if (method === "POST" && path === `${prefix}/check-runs`) {
       if (beforeCreate) await beforeCreate();
       const id = checks.size + 1;

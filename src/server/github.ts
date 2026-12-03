@@ -654,12 +654,23 @@ export class Github {
     return history;
   }
 
-  async createCheck(installationId: number, repo: string, headSha: string, detailsUrl: string): Promise<number> {
+  async findCheck(installationId: number, repo: string, headSha: string, detailsUrl: string, externalId?: string): Promise<number | null> {
+    for (let page = 1; ; page++) {
+      type Existing = { id: number; details_url: string; external_id?: string; app: { slug: string } | null };
+      const { check_runs } = await this.asInstallation<{ check_runs: Existing[] }>(installationId, "GET", `/repos/${repo}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(CHECK_NAME)}&filter=all&per_page=100&page=${page}`);
+      const match = check_runs.find((check) => check.app?.slug === this.app.slug && ((externalId && check.external_id === externalId) || check.details_url === detailsUrl));
+      if (match) return match.id;
+      if (check_runs.length < 100) return null;
+    }
+  }
+
+  async createCheck(installationId: number, repo: string, headSha: string, detailsUrl: string, externalId?: string): Promise<number> {
     const r = await this.asInstallation<{ id: number }>(installationId, "POST", `/repos/${repo}/check-runs`, {
       name: CHECK_NAME,
       head_sha: headSha,
       status: "queued",
       details_url: detailsUrl,
+      ...(externalId ? { external_id: externalId } : {}),
     });
     return r.id;
   }
