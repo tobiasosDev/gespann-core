@@ -102,6 +102,18 @@ pub(crate) struct SandboxCreate {
     cleanup_tries: i64,
 }
 
+/// Work a provider must confirm before a slot can return to the pool.
+#[derive(Debug)]
+pub struct SlotCleanup {
+    pub scope: Option<String>,
+    pub slot_id: i64,
+    pub sandbox_id: String,
+    pub provider: String,
+    pub remove: bool,
+    /// An SSH copy's finish command and expected run, when teardown was unconfirmed.
+    pub teardown: Option<String>,
+}
+
 /// A background command a job started under a journal key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proc {
@@ -248,6 +260,11 @@ create table if not exists sandbox_creates (
     key text primary key, provider text not null, job_id integer, sandbox_id text, created text not null, retired integer not null default 0
 );
 create unique index if not exists sandbox_create_job on sandbox_creates (provider, job_id) where job_id is not null;
+create table if not exists slot_cleanup (
+  slot_id integer not null, sandbox_id text not null, provider text not null, remove integer not null,
+  teardown text, next_try text not null, attempts integer not null default 0, project_id integer,
+  primary key (slot_id, sandbox_id));
+create index if not exists slot_cleanup_due on slot_cleanup(next_try);
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
 
@@ -310,6 +327,11 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
     })
 }
 
+fn queue_outbox(conn: &rusqlite::Connection, kind: &str, payload: serde_json::Value, at: &str) -> rusqlite::Result<()> {
+    conn.execute("insert into outbox (kind, payload, created, next_try) values (?, ?, ?, ?)", rusqlite::params![kind, payload.to_string(), at, at])?;
+    Ok(())
+}
+
 fn job_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     Ok(Job {
         id: r.get("id")?,
@@ -327,6 +349,17 @@ fn job_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
 
 fn create_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SandboxCreate> {
     Ok(SandboxCreate { key: r.get(0)?, provider: r.get(1)?, sandbox_id: r.get(2)?, created: r.get(3)?, cleanup_tries: r.get(4)? })
+}
+
+fn slot_cleanup_row(r: &rusqlite::Row) -> rusqlite::Result<SlotCleanup> {
+    Ok(SlotCleanup {
+        slot_id: r.get(0)?,
+        sandbox_id: r.get(1)?,
+        provider: r.get(2)?,
+        remove: r.get(3)?,
+        teardown: r.get(4)?,
+        scope: r.get(6)?,
+    })
 }
 
 fn slot_row(r: &rusqlite::Row) -> rusqlite::Result<Slot> {
@@ -414,6 +447,13 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     add_columns(&tx, "projects", ["source text"])?;
     // Jobs from before `acked` already confirmed every process they recorded.
     add_columns(&tx, "job_procs", ["acked integer not null default 1"])?;
+    add_columns(&tx, "slot_cleanup", ["attempts integer not null default 0", "project_id integer", "scope text"])?;
+    tx.execute_batch(
+        "update slot_cleanup set project_id = (
+           select s.project_id from slots s where s.id = slot_cleanup.slot_id and s.sandbox_id = slot_cleanup.sandbox_id
+         ) where project_id is null;
+         create index if not exists slot_cleanup_project on slot_cleanup(project_id);",
+    )?;
     tx.commit()
 }
 
@@ -440,6 +480,7 @@ const NEEDS_PREFLIGHT: &str = "j.kind = 'run' and j.started is null and not exis
       and json_extract(s.result, '$[2]') > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 )";
 const QUEUE_ELIGIBLE: &str = "j.status = 'queued'
+    and not exists (select 1 from slot_cleanup q where q.project_id = j.project_id and q.provider like '%:ssh')
     and (j.not_before is null or j.not_before <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     and not exists (select 1 from jobs r where r.project_id = j.project_id and r.status = 'running' and (r.kind = 'setup' or j.kind = 'setup'))
     and not exists (select 1 from jobs s where s.project_id = j.project_id and s.kind = 'setup' and s.status = 'queued' and s.id < j.id)";
@@ -661,16 +702,53 @@ impl Db {
         let tx = conn.transaction()?;
         let at = now();
         tx.execute("update jobs set status = ?, finished = ?, error = ?, owner = null where id = ?", rusqlite::params![status, at, error, id])?;
-        tx.execute(
-            "insert into outbox (kind, payload, created, next_try) values ('ended', ?, ?, ?)",
-            rusqlite::params![serde_json::json!({ "jobId": id }).to_string(), at, at],
-        )?;
+        queue_outbox(&tx, "ended", serde_json::json!({ "jobId": id }), &at)?;
         if let Some((kind, payload)) = also {
             tx.execute("insert into outbox (kind, payload, created, next_try) values (?, ?, ?, ?)", rusqlite::params![kind, payload, at, at])?;
         }
         tx.commit()?;
         Ok(())
     }
+    /// Finish affected queued jobs without leasing a sandbox, even if the host is full.
+    /// The quarantine itself stays in place until cleanup succeeds or the host is removed.
+    pub(crate) fn fail_jobs_for_ssh_cleanup(&self, provider: &str, attempts: u32, error: &str) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let at = now();
+            let jobs = {
+                let mut st = tx.prepare(
+                    "update jobs set status = 'failed', started = null, finished = ?1, error = ?2,
+                       owner = null, heartbeat = null, log = substr(log || ?3, -200000)
+                     where id in (
+                       select j.id from jobs j where j.status = 'queued' and exists (
+                         select 1 from slot_cleanup q where q.project_id = j.project_id and q.provider = ?4 and q.attempts >= ?5
+                       ) order by j.id limit 100
+                     ) returning *",
+                )?;
+                let jobs = st.query_map(rusqlite::params![at, error, log_line(&format!("✗ {error}")), provider, attempts], job_row)?;
+                jobs.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for job in jobs {
+                queue_outbox(&tx, "ended", serde_json::json!({ "jobId": job.id }), &at)?;
+                if job.kind == "setup" {
+                    tx.execute("update projects set setup = 'failed', setup_error = ? where id = ? and setup = 'queued'",
+                        rusqlite::params![error, job.project_id])?;
+                }
+                if let Some(run) = job.run_id.filter(|_| job.kind == "run") {
+                    let updated = tx.execute(
+                        "update runs set status = 'failed', outcome = 'FAIL', error = ?, finished = ?
+                         where id = ? and status = 'queued'",
+                        rusqlite::params![error, at, run],
+                    )?;
+                    if updated > 0 {
+                        queue_outbox(&tx, "report", serde_json::json!({ "runId": run, "jobId": job.id }), &at)?;
+                    }
+                }
+            }
+            tx.commit()
+        })
+    }
+
     /// The queued job that may start first now, by the order of `next_jobs`.
     pub fn next_job(&self) -> Result<Option<Job>> {
         Ok(self.next_jobs(0, 1)?.into_iter().next().map(|(j, _)| j))
@@ -879,11 +957,13 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
-    /// Low-level lease claim for fixtures. The scheduler uses `claim_eligible_job`.
+    /// Takes a queued job if it is still eligible. An SSH quarantine may have appeared since paging.
     pub fn claim_job(&self, id: i64, owner: &str) -> Result<bool> {
         let at = now();
         self.with(|c| {
-            c.execute("update jobs set status = 'running', started = coalesce(started, ?1), heartbeat = ?1, owner = ?2 where id = ?3 and status = 'queued'", rusqlite::params![at, owner, id])
+            c.execute("update jobs set status = 'running', started = coalesce(started, ?), heartbeat = ?, owner = ? where id = ? and status = 'queued'
+                and not exists (select 1 from slot_cleanup q where q.project_id = jobs.project_id and q.provider like '%:ssh')",
+                rusqlite::params![at, at, owner, id])
                 .map(|n| n == 1)
         })
     }
@@ -1003,14 +1083,20 @@ impl Db {
             }
             let free = {
                 let mut st = c.prepare(
-                    "select s.* from slots s where s.project_id = ? and s.fork = 0 and (?2 is null or s.provider is null or s.provider = ?2) and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))) order by s.id",
+                    "select s.* from slots s where s.project_id = ? and s.fork = 0 and (?2 is null or s.provider is null or s.provider = ?2) and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running')))
+                     and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id) order by s.id",
                 )?;
                 let free = st.query_map(rusqlite::params![project_id, provider], slot_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
                 free
             };
             for s in free {
                 // Conditional, so a second process cannot take the same slot.
-                if c.execute("update slots set job_id = ? where id = ? and job_id is ?", rusqlite::params![job_id, s.id, s.job_id])? == 1 {
+                if c.execute(
+                    "update slots set job_id = ? where id = ? and sandbox_id = ? and job_id is ?
+                     and not exists (select 1 from jobs j where j.id = slots.job_id and j.status in ('queued', 'running'))
+                     and not exists (select 1 from slot_cleanup q where q.slot_id = slots.id and q.sandbox_id = slots.sandbox_id)",
+                    rusqlite::params![job_id, s.id, s.sandbox_id, s.job_id],
+                )? == 1 {
                     return Ok(Some(Slot { job_id: Some(job_id), ..s }));
                 }
             }
@@ -1035,7 +1121,8 @@ impl Db {
     pub(crate) fn idle_legacy_fork_slots(&self) -> Result<Vec<Slot>> {
         self.with(|c| {
             let mut st = c.prepare("select * from slots s where s.fork = 1 and s.provider is null
-                and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running')) order by s.id")?;
+                and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running'))
+                and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id) order by s.id")?;
             let rows = st.query_map([], slot_row)?;
             rows.collect()
         })
@@ -1099,6 +1186,8 @@ impl Db {
                 and (retired = 1 or (job_id is not null and not exists (
                     select 1 from jobs where id = sandbox_creates.job_id and status in ('queued','running')
                 ))) and (cleanup_after is null or cleanup_after <= ?)
+                and not exists (select 1 from slot_cleanup q where q.sandbox_id = sandbox_creates.sandbox_id
+                    and (q.scope = sandbox_creates.provider or q.scope is null))
                 order by coalesce(cleanup_after, created), sandbox_id is null, key")?;
             let rows = st.query_map(rusqlite::params![provider, now()], create_row)?;
             rows.collect()
@@ -1132,7 +1221,8 @@ impl Db {
         let tx = conn.transaction()?;
         let deleted = tx.execute("delete from slots as s where id = ? and provider is ? and sandbox_id = ?
             and (provider = ? or (provider is null and fork = 1))
-            and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running'))",
+            and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running'))
+            and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id)",
             rusqlite::params![slot.id, slot.provider, slot.sandbox_id, provider],
         )?;
         if deleted == 1 {
@@ -1143,6 +1233,19 @@ impl Db {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Keep the slot and its directory until SSH cleanup has checked the shared host.
+    pub(crate) fn quarantine_idle_ssh_slot(&self, slot: &Slot, scope: &str, provider: &str) -> Result<()> {
+        self.with(|c| c.execute(
+            "insert into slot_cleanup (slot_id, sandbox_id, provider, scope, remove, next_try, project_id)
+             select s.id, s.sandbox_id, ?1, ?2, 1, ?3, s.project_id from slots s
+             where s.id = ?4 and s.provider is ?5 and s.sandbox_id = ?6
+               and (s.provider = ?2 or (s.provider is null and s.fork = 1))
+               and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running'))
+             on conflict (slot_id, sandbox_id) do nothing",
+            rusqlite::params![provider, scope, now(), slot.id, slot.provider, slot.sandbox_id],
+        ).map(|_| ()))
     }
 
     pub fn slot(&self, id: i64) -> Result<Option<Slot>> {
@@ -1209,8 +1312,92 @@ impl Db {
             Ok(n > 0)
         })
     }
+    pub fn slot_needs_teardown(&self, slot: i64, sandbox: &str) -> Result<bool> {
+        self.with(|c| c.query_row(
+            "select exists (select 1 from slot_cleanup where slot_id = ? and sandbox_id = ? and teardown is not null)",
+            rusqlite::params![slot, sandbox],
+            |r| r.get(0),
+        ))
+    }
+
+    pub fn quarantine_slot(&self, work: &SlotCleanup) -> Result<()> {
+        self.with(|c| c.execute(
+            "insert into slot_cleanup (slot_id, sandbox_id, provider, remove, teardown, next_try, project_id, scope)
+             values (?1, ?2, ?3, ?4, ?5, ?6, (select project_id from slots where id = ?1 and sandbox_id = ?2), ?7)
+             on conflict (slot_id, sandbox_id) do update set
+               remove = max(slot_cleanup.remove, excluded.remove),
+               teardown = coalesce(slot_cleanup.teardown, excluded.teardown)",
+            rusqlite::params![work.slot_id, work.sandbox_id, work.provider, work.remove, work.teardown, now(), work.scope],
+        ).map(|_| ()))
+    }
+
+    pub(crate) fn ssh_slot_cleanups(&self) -> Result<Vec<(SlotCleanup, u32)>> {
+        self.with(|c| {
+            let mut st = c.prepare("select slot_id, sandbox_id, provider, remove, teardown, attempts, scope from slot_cleanup where provider like '%:ssh'")?;
+            let rows = st.query_map([], |r| Ok((slot_cleanup_row(r)?, r.get(5)?)))?;
+            rows.collect()
+        })
+    }
+
+    /// Lease due cleanup at startup and on each sweep, even if the project has no other job.
+    pub fn claim_slot_cleanups(&self) -> Result<Vec<(SlotCleanup, u32)>> {
+        let due = now();
+        let retry = (chrono::Utc::now() + chrono::Duration::minutes(5)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        self.with(|c| {
+            let mut st = c.prepare(
+                "update slot_cleanup set next_try = ? where (slot_id, sandbox_id) in (
+                   select q.slot_id, q.sandbox_id from slot_cleanup q
+                   left join slots s on s.id = q.slot_id and s.sandbox_id = q.sandbox_id
+                   where q.next_try <= ? and not exists (
+                     select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running')
+                   ) order by q.next_try limit 8
+                 ) returning slot_id, sandbox_id, provider, remove, teardown, attempts + 1, scope",
+            )?;
+            let work = st.query_map([retry, due], |r| Ok((slot_cleanup_row(r)?, r.get(5)?)))?.collect::<rusqlite::Result<_>>()?;
+            Ok(work)
+        })
+    }
+
+    pub fn retry_slot_cleanup_later(&self, work: &SlotCleanup, attempts: u32) -> Result<()> {
+        let delay = (60_i64 << attempts.saturating_sub(1).min(3)).min(300);
+        let retry = ts(chrono::Utc::now() + chrono::Duration::seconds(delay));
+        self.with(|c| c.execute(
+            "update slot_cleanup set next_try = ?1, attempts = ?2
+             where slot_id = ?3 and sandbox_id = ?4 and attempts = ?2 - 1",
+            rusqlite::params![retry, attempts, work.slot_id, work.sandbox_id],
+        ).map(|_| ()))
+    }
+
+    pub fn degraded_ssh_providers(&self, attempts: u32) -> Result<Vec<String>> {
+        self.with(|c| {
+            let mut st = c.prepare("select distinct provider from slot_cleanup where provider like '%:ssh' and attempts >= ?")?;
+            let providers = st.query_map([attempts], |r| r.get(0))?.collect();
+            providers
+        })
+    }
+
+    pub fn slot_cleanup_done(&self, work: &SlotCleanup, remove: bool) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let slot = rusqlite::params![work.slot_id, work.sandbox_id];
+            if remove {
+                if tx.execute("delete from slots where id = ? and sandbox_id = ?", slot)? > 0 {
+                    tx.execute("update projects set sandbox_id = null where sandbox_id = ?", [&work.sandbox_id])?;
+                }
+            } else {
+                tx.execute("update slots set job_id = null where id = ? and sandbox_id = ?", slot)?;
+            }
+            tx.execute("delete from slot_cleanup where slot_id = ? and sandbox_id = ?", slot)?;
+            tx.commit()
+        })
+    }
+
     pub fn release_slots(&self, job_id: i64) -> Result<()> {
-        self.with(|c| c.execute("update slots set job_id = null where job_id = ?", [job_id]).map(|_| ()))
+        self.with(|c| c.execute(
+            "update slots set job_id = null where job_id = ? and fork = 0
+             and not exists (select 1 from slot_cleanup q where q.slot_id = slots.id and q.sandbox_id = slots.sandbox_id)",
+            [job_id],
+        ).map(|_| ()))
     }
     /// Status of the job a slot holds, for "is this sandbox busy".
     pub fn job_status(&self, id: i64) -> Result<Option<String>> {
@@ -1827,6 +2014,24 @@ mod tests {
         db.release_slots(j1).unwrap();
         db.drop_slot(s2.id).unwrap();
         assert_eq!(db.slots(p).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn slots_of_ended_jobs_can_be_reclaimed_unless_quarantined() {
+        let db = Db::memory().unwrap();
+        let (_, p, _) = owner(&db, 1, "t");
+        let ended = db.enqueue(p, "run", None).unwrap();
+        let next = db.enqueue(p, "run", None).unwrap();
+        let dirty = db.add_slot(p, "dirty", ended).unwrap();
+        let clean = db.add_slot(p, "clean", ended).unwrap();
+        db.quarantine_slot(&SlotCleanup {
+            scope: None,
+            slot_id: dirty.id, sandbox_id: dirty.sandbox_id, provider: "linux:ssh".into(), remove: false, teardown: None,
+        }).unwrap();
+        db.end_job(ended, "cancelled", None).unwrap();
+
+        assert_eq!(db.take_slot(p, next).unwrap().map(|slot| slot.id), Some(clean.id));
+        assert_eq!(db.slot(dirty.id).unwrap().unwrap().job_id, Some(ended));
     }
 
     #[test]

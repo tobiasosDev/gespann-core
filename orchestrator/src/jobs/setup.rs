@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::boxes::{agent_for, agent_exec, ensure_sandbox, fetch_branch, last_json, long, long_prepare, recipe_check, save_bundle, stop_sandbox, with_env, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_exec, ensure_sandbox, fetch_branch, last_json, long, long_prepare, quarantine_teardown, recipe_check, save_bundle, stop_sandbox, with_env, write_prompt, Sbx};
 use super::run::repo_recipe;
 use super::{cut, tail, Cx};
 use crate::codex::with_agent;
@@ -33,8 +33,10 @@ pub(crate) async fn setup(cx: &Cx<'_>, p: &Project, pre: &str, again: bool) -> R
         if !again {
             let _ = db.update_project(p.id, &[("setup", text("failed")), ("setup_error", text(cut(&cx.public(&format!("{e:#}")), 4000)))]);
         } else if let Some(b) = &b {
-            // A recipe that failed its check must not count as set up: the next PR tries again.
-            let _ = cx.sb().exec(&b.id, &format!("rm -f {}", b.recipe), 30).await;
+            // Keep the recipe a pending SSH teardown must rerun. That sandbox is retired.
+            if db.slot_needs_teardown(b.slot.id, &b.id).is_ok_and(|pending| !pending) {
+                let _ = cx.sb().exec(&b.id, &format!("rm -f {}", b.recipe), 30).await;
+            }
         }
     }
     if let Some(b) = &b {
@@ -278,6 +280,10 @@ pub(crate) fn confirm_teardown(fin: &LongResult, expected: Option<&str>) -> Resu
 /// Tears a copy down (the newest one without `run`) and requires its teardown acknowledgment.
 pub(crate) async fn tear_down(cx: &Cx<'_>, b: &Sbx, key: &str, run: Option<&str>) -> Result<()> {
     let arg = run.map(|r| format!(" --run {}", q(r))).unwrap_or_default();
-    let fin = long(cx, b, key, &with_env(b, &format!("cd {} && gespann verify finish --recipe {}{arg} --wait 5", b.repo, b.recipe)), Duration::from_secs(20 * 60), &super::never).await?;
-    confirm_teardown(&fin, run)
+    let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {}{arg} --wait 5", b.repo, b.recipe));
+    let result = long(cx, b, key, &command, Duration::from_secs(20 * 60), &super::never).await.and_then(|r| confirm_teardown(&r, run));
+    if result.is_err() {
+        quarantine_teardown(cx, b, &command, run)?;
+    }
+    result
 }

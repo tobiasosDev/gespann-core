@@ -13,10 +13,10 @@ use serde_json::Value;
 use super::{cut, never, tail, Cx};
 use crate::codex::{Agent, Provider};
 use crate::config::{CodexApi, CODEX_KEY_VAR};
-use crate::db::{AgentRow, Db, Project, Slot};
+use crate::db::{AgentRow, Db, Project, Slot, SlotCleanup};
 use crate::journal::Long;
 use crate::sandbox::scripts::{install_script, q};
-use crate::sandbox::{CreateOpts, LongResult, Purpose};
+use crate::sandbox::{CreateOpts, LongResult, Purpose, SharedCleanup};
 
 /// A project's sandbox and the places in it: the repo checkout, gespann's files, the recipe.
 #[derive(Debug, Clone)]
@@ -444,22 +444,92 @@ fn record_interval(cx: &Cx<'_>, id: i64, ms: i64) {
     }
 }
 
-/// Capture the cutoff before teardown. An ambiguous stop leaves this interval unpriced, even
-/// if a cleanup retry succeeds much later.
-pub(crate) async fn stop_id(cx: &Cx<'_>, sandbox: &str) {
+const CLEANUP_BUDGET: Duration = Duration::from_secs(120);
+
+fn cleanup_work(cx: &Cx<'_>, slot: &Slot, remove: bool, teardown: Option<String>) -> Result<SlotCleanup> {
+    let provider = cx.ctx.pool.provider_of(cx.sb())
+        .context("the cleanup provider is missing from the pool")?.cleanup_key();
+    Ok(SlotCleanup { scope: Some(cx.ctx.sandbox_scope_of(cx.sb())?), slot_id: slot.id, sandbox_id: slot.sandbox_id.clone(), provider, remove, teardown })
+}
+
+/// Once cleanup has failed, the slot remains reserved until the independent retry confirms it.
+pub(crate) async fn stop_slot(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
     let interval = take_interval(cx);
-    match crate::timing::measured(0, "Sandbox stop", cx.sb().stop(sandbox)).await {
-        Ok(()) => {
-            if let Some((id, ms)) = interval {
-                record_interval(cx, id, ms);
-            }
-        }
-        Err(e) => cx.log(&format!("could not confirm sandbox stop: {e:#}")),
+    let result = crate::timing::measured(0, "Sandbox stop", async {
+        tokio::time::timeout(CLEANUP_BUDGET, cx.sb().stop(&slot.sandbox_id)).await.context("sandbox stop timed out")?
+    }).await;
+    if let Err(e) = result {
+        cx.ctx.db.quarantine_slot(&cleanup_work(cx, slot, slot.fork, None)?)?;
+        cx.log(&format!("✗ sandbox {} could not stop and will stay out of the pool while cleanup retries: {e:#}", slot.sandbox_id));
+    } else if let Some((id, ms)) = interval {
+        record_interval(cx, id, ms);
     }
+    Ok(())
 }
 
 pub(crate) async fn stop_sandbox(cx: &Cx<'_>, b: &Sbx) {
-    stop_id(cx, &b.id).await;
+    if let Err(e) = stop_slot(cx, &b.slot).await {
+        cx.log(&format!("✗ could not record cleanup for sandbox {}: {e:#}", b.id));
+    }
+}
+
+pub(crate) async fn retire_fork(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
+    let work = cleanup_work(cx, slot, true, None)?;
+    cx.ctx.db.quarantine_slot(&work)?;
+    if work.provider.ends_with(":ssh") {
+        return Ok(()); // The sweep checks shared processes and ports before deleting the directory.
+    }
+    stop_slot(cx, slot).await?;
+    match tokio::time::timeout(CLEANUP_BUDGET, cx.sb().remove(&slot.sandbox_id)).await.context("sandbox deletion timed out").and_then(|r| r) {
+        Ok(()) => {
+            cx.ctx.db.slot_cleanup_done(&work, true)?;
+            cx.log(&format!("deleted sandbox {}: it was this fork run's alone", slot.sandbox_id));
+        }
+        Err(e) => cx.log(&format!("✗ could not delete sandbox {} of this fork run yet; cleanup will retry: {e:#}", slot.sandbox_id)),
+    }
+    Ok(())
+}
+
+/// Retire an isolated sandbox with an uncertain copy. On SSH, first confirm that the
+/// recipe cleaned the shared host. Keep the checkout and recipe available for the retry.
+pub(crate) fn quarantine_teardown(cx: &Cx<'_>, b: &Sbx, command: &str, run: Option<&str>) -> Result<()> {
+    let teardown = (cx.sb().kind() == "ssh").then(|| serde_json::to_string(&(command, run))).transpose()?;
+    cx.ctx.db.quarantine_slot(&cleanup_work(cx, &b.slot, true, teardown)?)
+}
+
+pub(crate) async fn retry_slot_cleanup(ctx: &crate::Ctx, work: &SlotCleanup, escalate: bool) -> Result<()> {
+    let provider = ctx.pool.providers().find(|p| p.matches_cleanup_key(&work.provider) && work.scope.as_ref().is_none_or(|scope| ctx.sandbox_scope(p) == *scope)).context("the original cleanup provider is unavailable")?;
+    let sb = provider.sb.as_ref();
+    let id = &work.sandbox_id;
+    let ssh = provider.spec == "ssh";
+    let remove = work.remove || (escalate && !ssh);
+    tokio::time::timeout(CLEANUP_BUDGET, async {
+        if ssh {
+            let teardown: Option<(String, Option<String>)> = work.teardown.as_deref().map(serde_json::from_str).transpose()?;
+            let run = teardown.as_ref().and_then(|(_, run)| run.as_deref());
+            let phase = if escalate { SharedCleanup::Terminate } else { SharedCleanup::Record };
+            sb.reconcile_shared_host(id, run, phase).await?;
+            if let Some((command, _)) = &teardown {
+                // A previous timed-out SSH client may still have a command on the host.
+                sb.stop(id).await?;
+                sb.ensure_running(id).await?;
+                let r = sb.exec(id, command, CLEANUP_BUDGET.as_secs()).await?;
+                super::setup::confirm_teardown(&LongResult { exit_code: r.exit_code, tail: r.stdout, timed_out: r.timed_out }, run)?;
+            }
+            sb.stop(id).await?;
+            sb.reconcile_shared_host(id, run, SharedCleanup::Verify).await?;
+            if remove {
+                sb.remove(id).await?;
+            }
+        } else if remove {
+            // Docker and remote delete are idempotent, including if the sandbox is already gone.
+            sb.remove(id).await?;
+        } else {
+            sb.stop(id).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    }).await.context("sandbox cleanup timed out")??;
+    ctx.db.slot_cleanup_done(work, remove)
 }
 
 /// The folder of the project's recipe bundles on the server.

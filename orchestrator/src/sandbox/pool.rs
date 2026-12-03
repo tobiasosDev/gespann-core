@@ -34,6 +34,20 @@ impl Provider {
         format!("{}:{}", self.platform.as_str(), self.spec)
     }
 
+    /// Unlike a provider spec, this identifies the configured SSH host across restarts.
+    pub(crate) fn cleanup_key(&self) -> String {
+        match self.sb.ssh_target() {
+            Some(target) => format!("{}:{target}:ssh", self.platform.as_str()),
+            None => self.key(),
+        }
+    }
+
+    pub(crate) fn matches_cleanup_key(&self, key: &str) -> bool {
+        // Older quarantines stored the platform and spec only. Keep them fenced if SSH
+        // is still configured for that platform, as there is no recorded host to compare.
+        self.key() == key || self.cleanup_key() == key
+    }
+
     /// For the log: whom it serves, e.g. "tobi, ops" or "everyone else".
     pub fn serves(&self, named: bool) -> String {
         if self.platform == Platform::Macos && self.default {
@@ -204,14 +218,31 @@ impl Pool {
         &self.routes
     }
 
+    /// Compare the saved destination with configured routes, even before any probe succeeds.
+    pub(crate) fn ssh_destination_removed(&self, cfg: &Config, key: &str) -> bool {
+        let Some((platform, destination)) = key.split_once(':') else { return false };
+        let ssh = match platform {
+            "linux" => &cfg.ssh,
+            "macos" => &cfg.macos.ssh,
+            _ => return false,
+        };
+        let Some(route) = self.routes.iter().find(|r| r.platform.as_str() == platform && r.spec == "ssh") else { return true };
+        if destination == "ssh" {
+            return false; // Legacy fence: the previous destination was not recorded.
+        }
+        let configured = route.provider().and_then(|p| p.sb.ssh_target())
+            .or_else(|| (!ssh.host.is_empty()).then(|| super::ssh::ssh_target(&ssh.host, &ssh.port)));
+        destination.strip_suffix(":ssh").zip(configured.as_deref())
+            .is_some_and(|(saved, configured)| !saved.is_empty() && saved != configured)
+    }
+
     /// The key (`Provider::key`) of the provider whose sandboxes `sb` is, or None.
     pub fn key_of(&self, sb: &dyn Sandboxes) -> Option<String> {
         self.provider_of(sb).map(Provider::key)
     }
 
     pub(crate) fn provider_of(&self, sb: &dyn Sandboxes) -> Option<&Provider> {
-        let want = sb as *const dyn Sandboxes as *const ();
-        self.providers().find(|p| Arc::as_ptr(&p.sb) as *const () == want)
+        self.providers().find(|p| std::ptr::addr_eq(p.sb.as_ref(), sb))
     }
 
     pub fn is_empty(&self) -> bool {

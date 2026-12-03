@@ -14,7 +14,7 @@ use rusqlite::types::Value as Sql;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, quarantine_teardown, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::repair::{keep_fixed, repair};
 use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
@@ -614,10 +614,10 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
         }
         let dir = format!("{}/runs/{id}", b.gespann);
         let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {head} --base {} --run {id} --dir {dir} --wait 0", b.repo, b.recipe, run.pr, run.base));
-        match long(cx, b, &format!("stop.{id}"), &command, Duration::from_secs(20 * 60), &never).await {
-            Ok(r) if r.exit_code == Some(0) => {}
-            Ok(r) => cx.log(&format!("✗ the copy did not go down cleanly: {}", tail(&r.tail, 800))),
-            Err(e) => cx.log(&format!("could not take the copy down: {e:#}")),
+        let result = long(cx, b, &format!("stop.{id}"), &command, Duration::from_secs(20 * 60), &never).await.and_then(|r| confirm_teardown(&r, Some(&id)));
+        if let Err(e) = result {
+            quarantine_teardown(cx, b, &command, Some(&id))?;
+            cx.log(&format!("✗ the copy did not go down cleanly: {e:#}"));
         }
     }
     stop_sandbox(cx, b).await;
@@ -886,6 +886,8 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let clean = match confirm_teardown(&fin, Some(gid)) {
         Ok(()) => true,
         Err(e) => {
+            let retry = command.strip_suffix(" --wait 600").map(|base| format!("{base} --wait 0"));
+            quarantine_teardown(cx, b, retry.as_deref().unwrap_or(&command), Some(gid))?;
             cx.log(&format!("✗ {e:#}"));
             false
         }
