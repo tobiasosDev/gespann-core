@@ -26,6 +26,7 @@ export interface RunContext {
   recipeFile: string;
   pr: string;
   head: string;
+  accessHead?: string;
   base: string;
   run: string;
   /** Scratch dir for this run; the tester may read it. */
@@ -171,6 +172,7 @@ export function proxyMode(a: Access, use: AccessUse, keys: Record<string, string
 /** Why a proxied service ran as it did, before any call. */
 function proxyWhy(a: Access, use: AccessUse, mode: ProxyConfig["live"], repair: boolean): AccessUse {
   const budget = a.proxy?.budget ?? 0;
+  use = { ...use, proxyMode: mode === "all" && repair ? "miss" : mode };
   // `recorded` on every proxied service: a run whose calls all replayed stays "recorded", not a fake.
   if (mode === "all" && repair) return { ...use, real: true, recorded: true, why: `${use.why}; first-attempt answers replay when available, other calls go to the real service (up to ${budget})` };
   if (mode === "all") return { ...use, real: true, recorded: true, why: `${use.why}; every call went to the real service (up to ${budget})` };
@@ -780,7 +782,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   save(ctx, state);
   // `gespann verify flag` runs recipe commands for this run later, from the work dir alone.
   writeJson(join(ctx.work, "context.json"), ctx);
-  const plain = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
+  const plain = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.accessHead ?? ctx.head) : [], fork);
   const modes = new Map(r.access.map((a, i) => [a.name, proxyMode(a, plain[i] as AccessUse, keys, fork)]));
   const uses = plain.map((u, i) => (r.access[i]?.proxy ? proxyWhy(r.access[i] as Access, u, modes.get(u.name) ?? "none", !!ctx.previousAttempt) : u));
   writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(uses, null, 2)}\n`);
@@ -992,7 +994,7 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   return errors;
 }
 
-export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): Promise<Finished> {
+export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, baseComparison = false): Promise<Finished> {
   mkdirSync(ctx.work, { recursive: true });
   const timing = snapshotTimings(ctx.work);
   useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
@@ -1029,7 +1031,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
       flagKeys(ctx),
       images.map((i) => i.file),
       focusChecks(progress),
-      { progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work) },
+      { baseComparison, progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work) },
     );
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {

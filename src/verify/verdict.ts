@@ -112,6 +112,7 @@ export interface AccessUse {
   real: boolean;
   /** Not real and not a fake: answers recorded from the real service, replayed by gespann's recording proxy. */
   recorded?: boolean;
+  proxyMode?: "all" | "miss" | "none";
   /** Why, in a few words: the files the PR changes, or why the fake ran. */
   why: string;
 }
@@ -315,7 +316,7 @@ function validateSkip(v: Entry, problems: string[]): void {
  * match fails the PR like a missed goal. Progress checks are reconciled with this attempt's verdict
  * by ID before a repair merges results from the previous attempt.
  */
-export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = [], attempt: { progress?: string; observedProgress?: string; settled?: Entry } = {}): Judged {
+export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = [], attempt: { progress?: string; observedProgress?: string; settled?: Entry; baseComparison?: boolean } = {}): Judged {
   const focused = new Set(focus.map(sameCheck));
   if (raw === null) return { verdict: null, outcome: "FAIL", problems: ["the tester wrote no verdict.json"] };
   let v: unknown;
@@ -384,7 +385,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
       }
     } else if (!f.why) problems.push(`flag ${f.flag} not tested without saying why`);
   }
-  for (const key of new Set(checks.flatMap((c) => (c.flag && c.result !== "not_applicable" ? [c.flag] : [])))) if (!flagged.some((f) => f.flag === key && f.tested)) problems.push(`checks for the flag ${key}, which the verdict does not list as tested`);
+  for (const key of new Set(checks.flatMap((c) => (c.flag && c.result !== "not_applicable" ? [c.flag] : [])))) if (!attempt.baseComparison && !flagged.some((f) => f.flag === key && f.tested)) problems.push(`checks for the flag ${key}, which the verdict does not list as tested`);
   const goals: Goal[] = [];
   for (const g of entriesOf(entries, "goals")) {
     const proof = g.proof === undefined ? undefined : proofFiles(g.proof);

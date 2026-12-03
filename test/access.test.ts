@@ -107,6 +107,16 @@ test("a PR that changes the service's code runs against the real service; the ke
   assert.deepEqual(f.judged.access, [{ name: "MAC_PROVIDER_TOKEN", about: "Mac sandbox provider", real: true, why: "the PR changes orchestrator/src/sandbox/macos.rs; a feature-flag switch ran without the key, so checks after it may have used the fake" }]);
 });
 
+test("the same direct service is available on the base copy using the PR diff", async () => {
+  const pr = repo("orchestrator/src/sandbox/macos.rs");
+  git(pr.root, "checkout", "--detach", pr.base);
+  const c = { ...pr, head: pr.base, accessHead: pr.head };
+  const r = parseRecipe(recipe(ACCESS));
+  assert.ok((await prepare(c, r, [], keysFile(c))).ok);
+  assert.equal(readFileSync(join(c.work, "seen"), "utf8"), `up saw ${KEY}\n`);
+  await finish(c, r, 1000);
+});
+
 test("every other PR runs against the fake, even when the machine's environment has the variable", async () => {
   const c = repo("web/src/pages/Run.tsx");
   const r = parseRecipe(recipe(ACCESS));

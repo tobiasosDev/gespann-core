@@ -956,7 +956,7 @@ async fn a_check_put_down_to_main_that_passes_there_fails_the_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unconfirmed_teardown_leaves_base_claims_as_failures() {
+async fn unconfirmed_teardown_leaves_base_claims_blocked() {
     let w = world("run", None).await;
     w.sb.state(|s| {
         s.claim = Some(false);
@@ -966,8 +966,8 @@ async fn unconfirmed_teardown_leaves_base_claims_as_failures() {
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
     let (outcome, judged) = result_of(&w);
-    assert_eq!(outcome.as_deref(), Some("FAIL"));
-    assert_eq!(judged["verdict"]["verdict"], "FAIL");
+    assert_eq!(outcome.as_deref(), Some("BLOCKED"));
+    assert_eq!(judged["verdict"]["verdict"], "BLOCKED");
     let check = &judged["verdict"]["checks"][1];
     assert!(check.get("pre_existing").is_none(), "{check}");
     assert!(check["observed"].as_str().unwrap().contains("teardown was not confirmed"), "{check}");

@@ -85,3 +85,9 @@ test("the base tester's answer whether a check failed the same way survives the 
   assert.equal(judge(verdict("FAIL", [{ ...pass, result: "fail", same: false }]), () => true).verdict?.checks[0]?.same, false);
   assert.equal(judge(verdict("PASS", [pass]), () => true).verdict?.checks[0]?.same, undefined);
 });
+
+test("a base comparison can answer a single flag state", () => {
+  const raw = verdict("FAIL", [{ ...pass, result: "fail", flag: "cart", state: "off", same: true }]);
+  assert.deepEqual(judge(raw, () => true, [], [], [], [], { baseComparison: true }).problems, []);
+  assert.ok(judge(raw, () => true).problems.length);
+});

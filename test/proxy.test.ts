@@ -702,7 +702,7 @@ test("prepare: the app gets the proxy's address and a placeholder, never the key
     assert.ok(existsSync(join(c.out, "recordings", "AI_KEY")), "the run keeps what it recorded");
     writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
     const f = await finish(c, r, 1000);
-    assert.deepEqual(f.judged.access, [{ name: "AI_KEY", about: "AI provider", real: true, recorded: true, why: "recorded answers first; a call without one may go to the real service (up to 3) · 0 replayed, 1 real, 0 without an answer" }]);
+    assert.deepEqual(f.judged.access, [{ name: "AI_KEY", about: "AI provider", real: true, recorded: true, proxyMode: "miss", why: "recorded answers first; a call without one may go to the real service (up to 3) · 0 replayed, 1 real, 0 without an answer" }]);
   } finally {
     await p.close();
   }

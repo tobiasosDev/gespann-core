@@ -554,33 +554,40 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
             Some("a clean teardown was not confirmed".into())
         };
         // prepare and finish see the base as head too: nothing in the copy is the PR's.
-        let base_run = Run { head: run.base.clone(), ..run.clone() };
         let tested = match &unavailable {
-            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some(&claims), None).await?),
+            None => Some(attempt(cx, p, run, b, &gid, &bdir, pr, ON_BASE, data, Some(&claims), None).await?),
             Some(_) => None,
         };
         Ok::<_, anyhow::Error>((unavailable, tested))
     }.await;
-    let (unavailable, tested) = compared.inspect_err(|_| crate::timing::boundary(ON_BASE, "Base comparison", Some("error")))?;
+    let (unavailable, tested) = compared.unwrap_or_else(|e| (Some(format!("base verification stopped: {}", cut(&cx.public(&format!("{e:#}")), 400))), None));
     if cx.stopped() {
         crate::timing::boundary(ON_BASE, "Base comparison", Some("cancelled"));
         return Ok(a);
     }
-    let base = tested.as_ref().and_then(|t| t.judged.as_ref()).filter(|j| has_verdict(Some(j)));
+    let base = tested.as_ref().filter(|t| t.error.is_none()).and_then(|t| t.judged.as_ref()).filter(|j| has_verdict(Some(j)));
     crate::timing::boundary(ON_BASE, "Base comparison", Some(if base.is_some() { "ok" } else { "error" }));
     let why = unavailable.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
-    let (judged, carried) = confirm_on_base(judged, base, on, &why);
+    let (mut compared, carried) = confirm_on_base(judged, base, on, &why);
+    let (from, to) = (format!("{bdir}/out"), format!("{dir}/out"));
+    let copy_error: Option<String> = cx.jr.step("base.evidence", || async {
+        let kept = cx.jr.step("base.keep", || keep_first(cx, b, &from, &to, BASE, &carried, &compared)).await;
+        Ok(kept.err().map(|e| format!("the base evidence could not be saved: {}", cut(&cx.public(&format!("{e:#}")), 300))))
+    }).await?;
+    if let Some(why) = copy_error {
+        compared = confirm_on_base(judged, None, on, &why).0;
+        cx.jr.step("base.inconclusive", || keep_first(cx, b, &from, &to, BASE, &[], &compared)).await?;
+    }
+    let judged = compared;
     let outcome = judged["outcome"].as_str().unwrap_or("FAIL").to_string();
-    let message = if !a.clean {
-        format!("verdict: FAIL, {why}, so failed checks put down to {on} count against this PR")
+    let message = if outcome == "BLOCKED" {
+        format!("verdict: BLOCKED, {}", judged["verdict"]["summary"].as_str().unwrap_or(""))
     } else if outcome == "FAIL" {
         format!("verdict: FAIL, a failed check did not fail the same way on {on}")
     } else {
         format!("every failed check put down to {on} failed the same way there; the verdict stays {outcome}")
     };
     cx.note("base.verdict", &message).await;
-    let (from, to, files, verdict) = (&format!("{bdir}/out"), &format!("{dir}/out"), &carried, &judged);
-    cx.jr.step("base.keep", || keep_first(cx, b, from, to, BASE, files, verdict)).await?;
     Ok(Attempt { judged: Some(judged), outcome, clean: a.clean && tested.as_ref().is_none_or(|t| t.clean), error: None, retest: a.retest, videos: None })
 }
 
@@ -855,7 +862,9 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         Ok(())
     }).await;
     let wait = if cx.stopped() { 0 } else { 600 };
-    let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}", b.repo, b.recipe, run.pr, run.head, run.base));
+    let tested_head = if claims.is_some() { &run.base } else { &run.head };
+    let comparison = if claims.is_some() { " --base-comparison" } else { "" };
+    let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}{comparison}", b.repo, b.recipe, run.pr, tested_head, run.base));
     let cancelled = || cx.stopped();
     // Always tear down the copy. A takeover must rejudge if it can now deliver the saved plan.
     let finish_key = k(if saved_plan.is_ok() { "finish" } else { "finish.without-plan" });
@@ -1147,7 +1156,9 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     } else {
         String::new()
     };
-    let prepare = with_env(b, &format!("cd {} && GESPANN_STREAM_TIMINGS=1 gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data}{previous} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
+    let tested_head = if claims.is_some() { &run.base } else { &run.head };
+    let access = if claims.is_some() { format!(" --access-head {}", q(&run.head)) } else { String::new() };
+    let prepare = with_env(b, &format!("cd {} && GESPANN_STREAM_TIMINGS=1 gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data}{previous}{access} --keys {}", b.repo, b.recipe, run.pr, tested_head, run.base, q(keys_file)));
     let prep = long_prepare(cx, b, &k("prepare"), &prepare, gid, &cancelled).await;
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
@@ -1195,7 +1206,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             let mut input = json!({
                 "repo": p.repo,
                 "pr": run.pr,
-                "head": run.head,
+                "head": tested_head,
                 "base": run.base,
                 "url": url,
                 "out": format!("{dir}/out"),
