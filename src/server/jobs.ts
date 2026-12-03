@@ -9,7 +9,7 @@ import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
 import { linearIssues } from "./linear.ts";
 import { isFork } from "./fork.ts";
-import { legacyJiraIssues, readTrackerPolicy, type TrackerIssueTitle } from "./tracker-policy.ts";
+import { legacyJiraProjects, readTrackerPolicy, type TrackerIssueTitle } from "./tracker-policy.ts";
 import { type ImageLink, imagesInHtml, imagesInMarkdown } from "./references.ts";
 import type { Judged } from "../verify/verdict.ts";
 
@@ -79,7 +79,7 @@ export async function prContext(
       linearIssues(key, { ...pull, html_url: `https://github.com/${pull.base.repo.full_name}/pull/${pr}` }, net.fetchImpl ?? fetch, { teams: policy.linearTeams, repoUrl: `https://github.com/${pull.base.repo.full_name}`, unread })),
     from("Jira", mayRead ? trackers.jira : null, (a) =>
       jiraIssues(a, pull, net, {
-        projects: policy.jiraProjects, legacyIssues: legacyJiraIssues(p.jira_legacy_scope, a.url),
+        projects: [...policy.jiraProjects, ...legacyJiraProjects(p.jira_legacy_scope, a.url)],
         spaces: policy.confluenceSpaces, githubPaths: [repoPath, pullPath], unread,
         onProjectNotAllowed: () => { jiraProjectNotAllowed = true; },
       })),

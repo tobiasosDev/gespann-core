@@ -306,7 +306,7 @@ export interface ProjectDetail extends ProjectRow {
   target_images: number;
   trackerPolicy: { linearTeams: string[]; jiraProjects: string[]; confluenceSpaces: string[]; publishDetails: boolean } | null;
   trackerNotice: string | null;
-  hasLegacyJiraIssues: boolean;
+  hasLegacyJiraProjects: boolean;
   /** Codex sign-in of the project's owner (Settings). */
   codex: CodexState;
   codex_account: string | null;

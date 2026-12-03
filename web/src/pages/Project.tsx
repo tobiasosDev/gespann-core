@@ -419,8 +419,8 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               }).catch((err: Error) => setTrackerError(err.message));
             }}
           >
-            {p.hasLegacyJiraIssues && (
-              <p className="text-body text-muted-foreground">Saving replaces the Jira access carried over from before the upgrade. Add the Jira project keys you want to keep using.</p>
+            {p.hasLegacyJiraProjects && (
+              <p className="text-body text-muted-foreground">Jira project keys from recent runs before the upgrade are prefilled. Saving applies the keys listed below.</p>
             )}
             <div className="grid gap-3 sm:grid-cols-3">
               <label className="grid gap-1 text-small">Linear team keys<Input name="linearTeams" defaultValue={p.trackerPolicy.linearTeams.join(", ")} /></label>

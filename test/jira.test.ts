@@ -325,7 +325,7 @@ test("Jira requires an exact tracker link or project allow rule, and Confluence 
   assert.match(unread.join(" "), /Confluence page 111 not read/);
 });
 
-test("upgrading a connected Jira project shows how to restore goals on the project, run and PR", async (t) => {
+test("upgrading a connected Jira project preserves projects used in recent runs", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "gespann-jira-upgrade-"));
   const config = loadConfig({ DATA_DIR: dir, SESSION_SECRET: "upgrade-secret" });
   const path = join(dir, "upgrade.sqlite");
@@ -336,14 +336,23 @@ test("upgrading a connected Jira project shows how to restore goals on the proje
   old.createSession("s".repeat(64), u.id);
   old.setJira(u.id, { ...CLOUD, token: sealKey(config.sessionSecret, CLOUD.token), site: "{}" });
   const p = old.createProject({ owner_id: u.id, ...repo, repo: repo.full_name });
-  const current = pull({ body: "Fixes ENG-13", base: { ...pull().base, repo: { ...pull().base.repo, id: repo.repo_id } } });
+  const current = pull({ body: "Fixes ENG-13, fixes OPS-2, fixes OLD-2, fixes FORK-2, fixes AWAY-2", base: { ...pull().base, repo: { ...pull().base.repo, id: repo.repo_id } } });
   const makeRun = (db: Db, pr: number, token = String(pr).repeat(32)) =>
     db.createRun({ project_id: p, pr, title: current.title, head: current.head.sha, base: current.base.sha, base_ref: current.base.ref, token });
-  const legacy = makeRun(old, 3);
   const judged = judge(JSON.stringify({
     verdict: "PASS", summary: "Export works", checks: [{ expect: "Export", observed: "CSV saved", result: "pass", proof: ["a.png"] }], proof: ["a.png"],
   }), () => true);
-  old.updateRun(legacy, { status: "done", outcome: "PASS", verdict: JSON.stringify({ ...judged, verdict: { ...judged.verdict, goals: [{ issue: "ENG-12", url: `${CLOUD.url}/browse/ENG-12`, goal: "Export", observed: "CSV saved", result: "met", proof: ["a.png"] }] } }) });
+  const remember = (pr: number, issue: string, site = CLOUD.url, fields: Parameters<Db["updateRun"]>[1] = {}) => {
+    old.updateRun(makeRun(old, pr), {
+      status: "done", outcome: "PASS",
+      verdict: JSON.stringify({ ...judged, verdict: { ...judged.verdict, goals: [{ issue, url: `${site}/browse/${issue}`, goal: "Export", observed: "CSV saved", result: "met", proof: ["a.png"] }] } }),
+      ...fields,
+    });
+  };
+  remember(3, "ENG-12");
+  remember(5, "OLD-1", CLOUD.url, { created: new Date(Date.now() - 91 * 86_400_000).toISOString() });
+  remember(6, "FORK-1", CLOUD.url, { fork: 1 });
+  remember(7, "AWAY-1", "https://other.atlassian.net");
   old.sql.exec(`alter table projects drop column tracker_policy; alter table projects drop column jira_legacy_scope;
     alter table runs drop column tracker_context; alter table runs drop column tracker_notice`);
   old.sql.close();
@@ -359,7 +368,14 @@ test("upgrading a connected Jira project shows how to restore goals on the proje
     pull: async () => current, linkedIssues: async () => [],
     comment: async (_i: number, _r: string, _pr: number, body: string) => { comments.push(body); return 77; },
   } as unknown as Github;
-  const jira = fakeJira(CLOUD.url, { "ENG-12": { summary: "Export orders", description: "Export to CSV" }, "ENG-13": { summary: "New goal" } });
+  const jira = fakeJira(CLOUD.url, {
+    "ENG-12": { summary: "Export orders", description: "Export to CSV" },
+    "ENG-13": { summary: "New goal" },
+    "OPS-2": { summary: "Ops goal" },
+    "OLD-2": { summary: "Old project goal" },
+    "FORK-2": { summary: "Fork project goal" },
+    "AWAY-2": { summary: "Other site project goal" },
+  });
   const server = createApp({ config, db, github: () => gh, githubReady: () => true, fetch: jira.fetchImpl, lookup: PUBLIC });
   const headers = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1", "Content-Type": "application/json" };
   const internal = { Authorization: `Bearer ${internalToken(config.sessionSecret)}`, "Content-Type": "application/json" };
@@ -369,11 +385,18 @@ test("upgrading a connected Jira project shows how to restore goals on the proje
   const setting = /Setup.+Tracker access.+Jira project keys/;
 
   const issueKeys = (result: { issues: LinkedIssue[] }) => result.issues.map((issue) => issue.ref);
-  const notice = (await project()).trackerNotice ?? "";
-  assert.match(notice, /Issues tested in the 90 days before the upgrade still work/);
-  assert.match(notice, setting);
-  assert.deepEqual(issueKeys(await ctx(run)), ["ENG-12"]);
-  assert.ok(!jira.calls.some((c) => c.url.includes("issue/2?fields=")), "historical access does not allow new issues in the same Jira project");
+  const upgraded = await ctx(run);
+  assert.deepEqual(issueKeys(upgraded), ["ENG-12", "ENG-13"]);
+  for (const ref of ["OPS-2", "OLD-2", "FORK-2", "AWAY-2"]) {
+    assert.ok(upgraded.unread.includes(`${ref} not read`));
+  }
+  const { trackerPolicy, trackerNotice } = await project();
+  assert.deepEqual(trackerPolicy.jiraProjects, ["ENG"]);
+  assert.equal(trackerNotice, null);
+  db.setJira(u.id, { ...CLOUD, url: "https://other.atlassian.net", token: sealKey(config.sessionSecret, CLOUD.token), site: "{}" });
+  assert.deepEqual((await project()).trackerPolicy.jiraProjects, []);
+  db.setJira(u.id, { ...CLOUD, token: sealKey(config.sessionSecret, CLOUD.token), site: "{}" });
+  assert.ok(!jira.calls.some((c) => /issue\/(OPS|OLD|FORK|AWAY)-2\?fields=/.test(c.url)));
   assert.match((await detail(run)).tracker_notice ?? "", setting);
   db.updateRun(run, { status: "done", outcome: "PASS" });
   assert.equal((await server.request(`/internal/runs/${run}/report`, { method: "POST", headers: internal, body: JSON.stringify({ judged }) })).status, 200);
@@ -381,11 +404,11 @@ test("upgrading a connected Jira project shows how to restore goals on the proje
 
   assert.equal((await server.request(`/api/projects/${p}/tracker-policy`, {
     method: "POST", headers,
-    body: JSON.stringify({ jiraProjects: ["ENG"], linearTeams: [], confluenceSpaces: [], publishDetails: false }),
+    body: JSON.stringify({ ...trackerPolicy, linearTeams: ["WEB"] }),
   })).status, 200);
   assert.equal((await project()).trackerNotice, null);
   assert.equal(db.project(p)?.jira_legacy_scope, null);
   const rerun = makeRun(db, current.number, "f".repeat(32));
   assert.deepEqual(issueKeys(await ctx(rerun)), ["ENG-12", "ENG-13"]);
-  assert.equal((await detail(rerun)).tracker_notice, null);
+  assert.match((await detail(rerun)).tracker_notice ?? "", setting);
 });

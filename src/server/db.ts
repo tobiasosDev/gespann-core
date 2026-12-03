@@ -498,17 +498,18 @@ export class Db {
            and r.created >= ? and r.status = 'done' and r.fork = 0 and r.tracker_context is null and goal.type = 'object'`,
         new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString(),
       );
-      const scopes = new Map<number, { site: string; issues: Set<string> }>();
+      const scopes = new Map<number, { site: string; projects: Set<string> }>();
       for (const { id, site, goal } of histories) {
         const { issue, url } = JSON.parse(goal) as { issue?: unknown; url?: unknown };
         const key = typeof issue === "string" ? issue.trim().toUpperCase() : "";
-        if (!/^[A-Z][A-Z0-9]{0,9}-\d{1,7}$/.test(key) || url !== `${site}/browse/${key}`) continue;
-        const scope = scopes.get(id) ?? { site, issues: new Set<string>() };
-        scope.issues.add(key);
+        const project = /^([A-Z][A-Z0-9]{0,9})-\d{1,7}$/.exec(key)?.[1];
+        if (!project || url !== `${site}/browse/${key}`) continue;
+        const scope = scopes.get(id) ?? { site, projects: new Set<string>() };
+        scope.projects.add(project);
         scopes.set(id, scope);
       }
-      for (const [id, { site, issues }] of scopes) {
-        this.updateProject(id, { jira_legacy_scope: JSON.stringify({ site, issues: [...issues] }) });
+      for (const [id, { site, projects }] of scopes) {
+        this.updateProject(id, { jira_legacy_scope: JSON.stringify({ site, projects: [...projects].sort() }) });
       }
       this.sql.exec("commit");
     } catch (err) {
