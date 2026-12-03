@@ -22,7 +22,6 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json && vite build --config web/vite.config.ts",
-    "prepare": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json",
     "test": "node --test 'test/**/*.test.ts'",
     "lint": "eslint . --max-warnings 0",

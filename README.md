@@ -39,13 +39,19 @@ claude mcp add --transport http gespann http://localhost:3737/mcp
 
 ## CLI
 
+Build and install from a checkout with Node 22.18 or newer and npm. The npm registry package named `gespann` is from the archived CLI.
+
 ```bash
-npm install -g github:tobiasosDev/gespann-core
-cd your-repo
-gespann init          # installs the stop hook for Claude Code and Codex
+git clone https://github.com/tobiasosDev/gespann-core.git
+cd gespann-core
+npm ci
+npm run build
+package=$(npm pack --silent)
+npm install -g "./$package"
+gespann --help
 ```
 
-`init` merges one `Stop` hook into `.claude/settings.json` and `.codex/hooks.json` and leaves your other hooks alone. If `gespann` is not installed on a teammate's machine, the hook does nothing. Codex runs new project hooks only after you trust them: open Codex in the repo and run `/hooks` once.
+In the repository where you want the stop hook, run `gespann init`. It merges one `Stop` hook into `.claude/settings.json` and `.codex/hooks.json` and leaves your other hooks alone. If `gespann` is not installed on a teammate's machine, the hook does nothing. Codex runs new project hooks only after you trust them: open Codex in the repo and run `/hooks` once.
 
 ```bash
 gespann status        # which hooks are installed
