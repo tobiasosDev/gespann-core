@@ -816,13 +816,10 @@ export function screenshotTries(file: string, platform: NodeJS.Platform = proces
 export function screenshot(file: string): boolean {
   mkdirSync(dirname(resolve(file)), { recursive: true });
   const display = process.env.DISPLAY || ":0";
+  if (process.platform !== "darwin" && cutSizes(file, display)) return true;
   for (const t of screenshotTries(file, process.platform, display)) {
     const r = spawnSync("bash", ["-c", t], { env: { ...process.env, DISPLAY: display }, timeout: 20_000 });
-    if (r.status === 0 && existsSync(resolve(file))) {
-      // With the mirror on screen, each size is cut out too, for the run page and the PR comment.
-      if (process.platform !== "darwin") cutSizes(file, display);
-      return true;
-    }
+    if (r.status === 0 && existsSync(resolve(file))) return true;
   }
   return false;
 }

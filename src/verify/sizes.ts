@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { MARKER, type MirrorLayout, parseLayout } from "./mirror.ts";
 
@@ -71,46 +71,43 @@ export function streamSize(log: string): { w: number; h: number } | null {
   return m ? { w: Number(m[1]), h: Number(m[2]) } : null;
 }
 
-/**
- * After a screenshot: when the mirror is on screen, grabs the screen once more and saves from that one
- * frame both `file` (replacing the first grab, untrimmed) and each size cut out of it, so the sizes
- * show exactly the moment of the screenshot with every size. Returns the cut-outs' names. Nothing when
- * there is no mirror, it is not in front, or a tool is missing.
- */
-export function cutSizes(file: string, display: string): string[] {
-  const out = dirname(resolve(file));
+/** Captures the mirror once for the full screenshot and every crop. False asks the caller to take a normal screenshot. */
+export function cutSizes(file: string, display: string): boolean {
+  const full = resolve(file);
+  const out = dirname(full);
+  const name = basename(full);
   const work = join(out, "..", "work");
+  // These crops belong to the old screenshot even if the new layout is absent or has different sizes.
+  for (const old of readdirSync(out)) {
+    if (sizeOfFile(old)?.from === name) rmSync(join(out, old), { force: true });
+  }
   const layoutFile = join(work, MIRROR_LAYOUT);
-  if (!existsSync(layoutFile)) return [];
+  if (!existsSync(layoutFile)) return false;
   const layout = parseLayout(readFileSync(layoutFile, "utf8"));
-  if (!layout?.frames.length) return [];
-  // Cut-outs of an earlier screenshot of the same name would show another moment.
-  const drop = (ids: string[]) => ids.forEach((id) => rmSync(join(out, sizeFile(basename(file), id)), { force: true }));
-  drop(layout.frames.map((f) => f.id));
+  if (!layout?.frames.length) return false;
   const grab = spawnSync("ffmpeg", ["-nostdin", "-hide_banner", "-f", "x11grab", "-i", display, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], {
     env: { ...process.env, DISPLAY: display },
     maxBuffer: 128 * 1024 * 1024,
     timeout: 20_000,
   });
   const screen = streamSize(grab.stderr?.toString() ?? "");
-  if (grab.status !== 0 || !screen || grab.stdout.length !== screen.w * screen.h * 3) return [];
+  if (grab.status !== 0 || !screen || grab.stdout.length !== screen.w * screen.h * 3) return false;
   const origin = findMarker(grab.stdout, screen.w, screen.h);
-  if (!origin) return [];
+  if (!origin) return false;
   const crops = cropsOf(layout, origin, screen);
-  if (!crops.length) return [];
-  const names = crops.map((c) => sizeFile(basename(file), c.id));
+  if (!crops.length) return false;
+  const names = crops.map((c) => sizeFile(name, c.id));
   const filter = `[0]split=${crops.length + 1}[all]${crops.map((_, i) => `[s${i}]`).join("")};${crops.map((c, i) => `[s${i}]crop=${c.w}:${c.h}:${c.x}:${c.y}[c${i}]`).join(";")}`;
-  const args = ["-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", `${screen.w}x${screen.h}`, "-i", "-", "-filter_complex", filter, "-map", "[all]", "-frames:v", "1", `${resolve(file)}.tmp.png`];
+  const args = ["-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", `${screen.w}x${screen.h}`, "-i", "-", "-filter_complex", filter, "-map", "[all]", "-frames:v", "1", `${full}.tmp.png`];
   names.forEach((n, i) => args.push("-map", `[c${i}]`, "-frames:v", "1", join(out, n)));
   const cut = spawnSync("ffmpeg", args, { input: grab.stdout, timeout: 20_000 });
-  // A failed cut keeps the first grab as the screenshot.
-  if (cut.status !== 0 || !existsSync(`${resolve(file)}.tmp.png`)) {
-    rmSync(`${resolve(file)}.tmp.png`, { force: true });
-    drop(crops.map((c) => c.id));
-    return [];
+  if (cut.status !== 0 || !existsSync(`${full}.tmp.png`) || names.some((n) => !existsSync(join(out, n)))) {
+    rmSync(`${full}.tmp.png`, { force: true });
+    for (const n of names) rmSync(join(out, n), { force: true });
+    return false;
   }
-  renameSync(`${resolve(file)}.tmp.png`, resolve(file));
+  renameSync(`${full}.tmp.png`, full);
   // The video is cut the same way: the window does not move during a run.
   writeFileSync(join(work, MIRROR_CROPS), `${JSON.stringify({ screen, frames: crops } satisfies Crops)}\n`);
-  return names.filter((n) => existsSync(join(out, n)));
+  return true;
 }
