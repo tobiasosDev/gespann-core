@@ -122,6 +122,17 @@ export interface KeyAgent {
   label: string | null;
   model: string | null;
   login: { state: "pending" | "connected" | "failed" | string; url: string | null; code: string | null; lines: string } | null;
+  /** Where the account is during a test, by the installation's configuration. Missing from older servers. */
+  sandbox?: SandboxPlacement;
+}
+
+/** Where a tester account is during a test, by the installation's configuration (server `sandboxPlacement`). */
+export type SandboxPlace = "out" | "in" | "keyless" | "unknown";
+export interface SandboxPlacement {
+  place: SandboxPlace | "mixed";
+  platforms: { platform: "linux" | "macos"; place: SandboxPlace }[];
+  /** Milliseconds from the answer until the heartbeat this rests on is too old; then nothing is promised. */
+  expiresIn?: number;
 }
 
 /** A model the OpenRouter picker offers; the field takes any other OpenRouter id too. */
@@ -136,7 +147,7 @@ export interface OpenRouterModel {
 
 export interface Settings {
   agent: AgentProvider;
-  openrouter: { connected: boolean; label: string | null; model: string | null };
+  openrouter: { connected: boolean; label: string | null; model: string | null; sandbox?: SandboxPlacement };
   keyAgents: KeyAgent[];
   linear: { workspace: { name: string; urlKey: string } | null };
   jira: { site: { url: string; title: string; deployment: "Cloud" | "Server"; user: string } | null };
@@ -146,6 +157,7 @@ export interface Settings {
     /** Codex runs against CODEX_BASE_URL: no ChatGPT sign-in. */
     endpoint?: boolean;
     model: string | null;
+    sandbox?: SandboxPlacement;
     models: CodexModel[];
     login: { url: string | null; code: string | null; lines: string } | null;
   };

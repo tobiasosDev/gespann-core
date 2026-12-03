@@ -110,7 +110,7 @@ test("API: OpenRouter key, model and provider; setup starts once the agent is re
 
   const s1 = await get("/settings");
   assert.equal(s1.agent, "openrouter");
-  assert.deepEqual(s1.openrouter, { connected: true, label: "sk-or-v1-goo...789", model: "anthropic/claude-x" });
+  assert.deepEqual(s1.openrouter, { connected: true, label: "sk-or-v1-goo...789", model: "anthropic/claude-x", sandbox: { place: "unknown", platforms: [] } }, "where the key is during a test: unknown until the orchestrator says");
   const detail = await get(`/projects/${p}`);
   assert.deepEqual([detail.agent, detail.agent_ready, detail.openrouter_model], ["openrouter", true, "anthropic/claude-x"]);
   for (const body of [s1, detail]) assert.equal(JSON.stringify(body).includes("good-key"), false, "the key never leaves the server");

@@ -487,6 +487,32 @@ test("API: Claude Code, Copilot and Grok keys and models; setup starts once the 
   assert.equal(db.agentReady(u.id), false);
   assert.equal((await post("/settings/agents/grok/key", { key: `xai-${"x".repeat(40)}` })).status, 200);
   assert.equal(db.agentReady(u.id), true);
+  // Where each account is during a test, by the installation's configuration, per platform that serves the user.
+  const placed = async (id: string) => (await get("/settings")).keyAgents.find((a: { id: string }) => a.id === id).sandbox;
+  // Where it is, apart from how long the heartbeat behind it lasts (checked once below).
+  const place = async (id: string) => {
+    const { expiresIn: _, ...where } = await placed(id);
+    return where;
+  };
+  assert.deepEqual(await place("grok"), { place: "unknown", platforms: [] }, "unknown until the orchestrator says");
+  const provider = (platform: string, relay?: boolean) => ({ spec: platform === "macos" ? "ssh" : "docker", kind: "docker", platform, parallel: 2, why: "", logins: [], default: true, ...(relay === undefined ? {} : { relay }) });
+  const say = (providers: object[], extra: object = {}) => db.setSetting("orchestrator", JSON.stringify({ kind: "docker", parallel: 2, why: "", providers, instance: "i", beat: new Date().toISOString(), relayVersion: 1, ...extra }));
+  say([provider("linux", true)]);
+  assert.deepEqual(await place("grok"), { place: "out", platforms: [{ platform: "linux", place: "out" }] }, "an API key on a relayed provider");
+  const until = (await placed("grok")).expiresIn;
+  assert.ok(until > 55_000 && until <= 60_000, `the promise lasts as long as the heartbeat: ${until}`);
+  assert.equal((await place("claude")).place, "in", "a Claude subscription token cannot go through the relay");
+  say([provider("linux", true), provider("macos", false)]);
+  assert.deepEqual(await place("grok"), { place: "mixed", platforms: [{ platform: "linux", place: "out" }, { platform: "macos", place: "in" }] }, "every platform that serves the user counts");
+  say([provider("linux", true)], { beat: new Date(Date.now() - 10 * 60_000).toISOString() });
+  assert.equal((await place("grok")).place, "unknown", "a stale heartbeat promises nothing");
+  say([provider("linux", true)], { relayVersion: undefined });
+  assert.equal((await place("grok")).place, "unknown", "an orchestrator that may still fall back promises nothing");
+  say([provider("linux", false)]);
+  assert.equal((await place("grok")).place, "in", "without the relay the key goes in");
+  say([provider("linux", true)]);
+  assert.equal((await get("/settings")).codex.sandbox.place, "in", "a ChatGPT sign-in cannot go through the relay");
+  db.sql.prepare("delete from settings where key = 'orchestrator'").run();
   assert.equal((await post("/settings/agent", { agent: "copilot" })).status, 200);
   assert.equal((await post("/settings/agents/copilot/key", { key: `github_pat_${"p".repeat(30)}` })).status, 400, "a token that can read GitHub profiles without Copilot Requests does not connect");
   assert.equal(db.agentReady(u.id), false);

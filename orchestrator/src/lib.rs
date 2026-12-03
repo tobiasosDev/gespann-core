@@ -4,6 +4,7 @@
 pub mod agent_auth;
 pub mod codex;
 pub mod config;
+pub mod credential_note;
 pub mod db;
 pub mod delivery;
 pub mod jobs;

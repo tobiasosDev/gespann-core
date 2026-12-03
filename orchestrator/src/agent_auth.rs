@@ -17,6 +17,7 @@ use serde_json::{json, Value as Json};
 
 use crate::codex::{login_progress, open, seal, Provider};
 use crate::db::{opt_text, text, Db, Fields};
+use crate::credential_note::Note;
 use crate::delivery::{decide, Decision, Delivery, Secret};
 use crate::journal::Journal;
 use crate::sandbox::scripts::q;
@@ -207,6 +208,7 @@ where
     let file = auth_file(sb, sandbox_id);
     let attached = !launch.is_empty() && ctx.db.proc_get(j.job_id, launch)?.is_some_and(|p| p.acked);
     let rewrite = j.fork && !attached && j.step_done(&format!("{key}.grok"))?;
+    let step = format!("{key}.grok");
     let write = || async {
         let auth = fresh_grok_auth(ctx, owner_id, grok_refresh_within(j.fork, step_ms)).await?;
         let need = step_ms + crate::codex::FORK_MARGIN_MS;
@@ -217,11 +219,11 @@ where
         let Decision::Direct(signin) = decide(&ctx.cfg, sb.relay_kind(), Secret::GrokSignin { auth, access_only: j.fork }) else {
             bail!("an xAI sign-in cannot go through the model relay");
         };
-        crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, Delivery::Direct(&signin)).await?;
+        crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, Delivery::Direct(&signin), Some(&Note { db: &ctx.db, job: j.job_id, key: &step })).await?;
         Ok(true)
     };
     let outcome = async {
-        j.step(&format!("{key}.grok"), write).await?;
+        j.step(&step, write).await?;
         if rewrite {
             write().await?;
         }

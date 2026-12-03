@@ -429,6 +429,9 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
             "parallel": provider.map_or(0, |p| p.parallel.jobs),
             "why": provider.map_or("Waiting for the sandbox provider to respond", |p| p.parallel.why.as_str()),
             "logins": p.logins, "default": p.default, "forks": ctx.cfg.forks_on(&p.spec), "available": provider.is_some(),
+            // Configuration: the API keys of its sandboxes' testers stay outside them (model_relay.rs
+            // `address`). Read with `relayVersion`.
+            "relay": crate::model_relay::address(&ctx.cfg, &p.spec).is_some(),
         })
     }).collect();
     serde_json::json!({
@@ -436,6 +439,11 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
         "parallel": main.map(|p| p.parallel.jobs),
         "why": main.map(|p| p.parallel.why.clone()),
         "providers": providers,
+        // 1: `relay` and `endpointKey` say what this worker is configured to do, and a configured relay
+        // never falls back to putting keys in (model_relay.rs). Servers treat anything else as unknown.
+        "relayVersion": 1,
+        // The instance's own Codex endpoint has a key (none: nothing goes into sandboxes for it).
+        "endpointKey": ctx.cfg.codex_api.as_ref().is_some_and(|api| api.key.is_some()),
         "instance": instance,
         "beat": crate::db::now(),
     })

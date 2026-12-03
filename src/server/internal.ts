@@ -45,6 +45,11 @@ export interface OrchestratorProvider {
    * Whether the orchestrator allows fork PRs on this provider. Missing from orchestrators before fork PRs (no).
    */
   forks?: boolean;
+  /**
+   * Configuration: the orchestrator relays its sandboxes' tester API keys, so they never go in (read only with
+   * `relayVersion` 1). Missing from orchestrators before the relay.
+   */
+  relay?: boolean;
 }
 
 /** The provider that serves this user's projects on `platform`, as the orchestrator picks it (`Pool::index_for`). */
@@ -63,9 +68,57 @@ export interface OrchestratorState {
   why: string | null;
   /** Every provider; missing from orchestrators before several providers. */
   providers?: OrchestratorProvider[];
+  /** 1: `relay` and `endpointKey` describe what the orchestrator is configured to do. Anything else: unknown. */
+  relayVersion?: number;
+  /** The instance's own Codex endpoint has a key; read with `relayVersion` 1. */
+  endpointKey?: boolean;
   instance: string;
   /** Its last beat: an ISO time, or milliseconds since 1970. */
   beat: string | number;
+}
+
+/** Where a tester account is during a test, by this installation's configuration (not a run's record). */
+export type SandboxPlace = "out" | "in" | "keyless" | "unknown";
+
+export interface SandboxPlacement {
+  /** "mixed": out on some platforms, in on others. */
+  place: SandboxPlace | "mixed";
+  /** Each sandbox platform that serves this user, and the place there. */
+  platforms: { platform: "linux" | "macos"; place: SandboxPlace }[];
+  /**
+   * When the place rests on the orchestrator's heartbeat: milliseconds from this answer until that heartbeat
+   * is too old. The page then says the installation has not said, also without a new answer.
+   */
+  expiresIn?: number;
+}
+
+/**
+ * What this installation is configured to do with one tester account in this user's project sandboxes:
+ * `account` "key" is an API key the model relay can carry, "other" a credential it cannot (a sign-in, a
+ * Copilot or Claude subscription token), "endpoint" the instance's own Codex endpoint, which may have no
+ * key. Every answer that rests on the orchestrator (out, in for a key, no key at all) needs its heartbeat
+ * to be current now, from an orchestrator that says it never falls back (`relayVersion` 1); otherwise
+ * unknown. `expiresIn` says how long that heartbeat stays current.
+ */
+export function sandboxPlacement(s: OrchestratorState | null, login: string, account: "key" | "other" | "endpoint", now = Date.now()): SandboxPlacement {
+  const beat = typeof s?.beat === "number" ? s.beat : Date.parse(String(s?.beat ?? ""));
+  const current = !!s && Number.isFinite(beat) && now - beat < PRESENT_MS;
+  const expiresIn = current ? beat + PRESENT_MS - now : undefined;
+  if (account === "endpoint") {
+    if (current && s?.relayVersion === 1 && s.endpointKey === false) return { place: "keyless", platforms: [], expiresIn };
+    account = "key";
+  }
+  const platforms = (["linux", "macos"] as const).flatMap((platform) => {
+    const p = current ? providerFor(s, login, platform) : null;
+    if (!p) return [];
+    const place: SandboxPlace = account === "other" ? "in" : s?.relayVersion !== 1 || typeof p.relay !== "boolean" ? "unknown" : p.relay ? "out" : "in";
+    return [{ platform, place }];
+  });
+  const places = new Set(platforms.map((p) => p.place));
+  const only = places.size === 1 ? [...places][0] : undefined;
+  const place = places.size === 0 || places.has("unknown") ? (account === "other" ? "in" : "unknown") : (only ?? "mixed");
+  // A sign-in goes in whatever the orchestrator says; everything else lasts as long as its heartbeat.
+  return account === "other" || place === "unknown" || expiresIn === undefined ? { place, platforms } : { place, platforms, expiresIn };
 }
 
 /** How many jobs at once the Linux sandbox provider of this user runs; null when none serves them or the orchestrator has not said. */

@@ -254,6 +254,10 @@ create table if not exists model_grants (
     expires integer not null, fault text, reached integer not null default 0,
     calls integer not null default 0, settled integer not null default 0, completed integer not null default 0, primary key (job, step)
 );
+create table if not exists credential_writes (
+    job integer not null references jobs(id) on delete cascade, key text not null, what text not null, class text not null, state text not null,
+    primary key (job, key)
+);
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
 
@@ -407,6 +411,9 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
             .chain(AGENT_COLUMNS),
     )?;
     add_columns(&tx, "outbox", ["parked text", "last_error text"])?;
+    // A sentence when a tester credential was written into the run's sandbox; 1 when the run's worker
+    // records that (credential_note.rs).
+    add_columns(&tx, "runs", ["credential_note text", "credential_record integer"])?;
     add_columns(&tx, "users", ["codex_login_request text", "copilot_login_request text", "grok_login_request text"])?;
     for (state, progress, request) in [
         ("codex_state", "codex_login", "codex_login_request"),
@@ -669,6 +676,11 @@ impl Db {
         let tx = conn.transaction()?;
         let at = now();
         tx.execute("update jobs set status = ?, finished = ?, error = ?, owner = null where id = ?", rusqlite::params![status, at, error, id])?;
+        // What went into the run's sandbox is known only once its job ended here (credential_note.rs). A
+        // record that cannot be written stays unknown; it never keeps the job from ending.
+        if let Err(e) = tx.execute(crate::credential_note::RECORD_AT_END, [id]) {
+            crate::log("warn", &format!("could not record what went into the sandbox of job {id}; its run's record stays unknown: {e}"));
+        }
         tx.execute(
             "insert into outbox (kind, payload, created, next_try) values ('ended', ?, ?, ?)",
             rusqlite::params![serde_json::json!({ "jobId": id }).to_string(), at, at],
