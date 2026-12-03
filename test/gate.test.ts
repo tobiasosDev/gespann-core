@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,7 +9,7 @@ import { Hono } from "hono";
 import { createApp, sendFile } from "../src/server/app.ts";
 import { renderComment } from "../src/server/comment.ts";
 import { loadConfig } from "../src/server/config.ts";
-import { Db } from "../src/server/db.ts";
+import { Db, type Project } from "../src/server/db.ts";
 import { applyGate, gateLine } from "../src/server/gate.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
 import { checkConclusion, report } from "../src/server/jobs.ts";
@@ -71,9 +71,10 @@ class FakeGithub {
   }
 }
 
-function setup() {
+function setup(shared = false) {
   const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-gate-")) });
-  const db = new Db(":memory:");
+  const path = join(config.dataDir, "test.sqlite");
+  const db = new Db(shared ? path : ":memory:");
   const app = { appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" };
   db.setSetting("github_app", JSON.stringify(app));
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
@@ -96,7 +97,7 @@ function setup() {
     headers: { Cookie: `gs=${session}`, "x-gespann": "1", "Content-Type": "application/json" },
     body: JSON.stringify({ gate: false }),
   });
-  return { db, gh, github, send, config, switchOff, project: () => db.project(id)! };
+  return { db, gh, github, send, config, path, switchOff, project: () => db.project(id)! };
 }
 
 const person = { login: "tobi", type: "User" };
@@ -401,4 +402,51 @@ test("switching the merge gate off turns a finished FAIL check neutral, includin
   assert.deepEqual(gh.checks.at(-1), { id: 12, conclusion: "neutral", title: undefined });
   assert.equal(db.run_(id)?.outcome, "FAIL");
   assert.equal(db.run_(id)?.verdict, JSON.stringify(judged));
+});
+
+function seedFailedCheck(db: Db, p: Project, pull: PullRequest): void {
+  const id = db.createRun({ project_id: p.id, pr: pull.number, title: pull.title, head: pull.head.sha, base: pull.base.sha, base_ref: pull.base.ref, token: "failed-check" });
+  db.updateRun(id, { status: "done", outcome: "FAIL", verdict: "{}", check_run_id: 12 });
+}
+
+test("a failed gate-off PATCH is retried from the database after restart", async (t) => {
+  const { db, gh, github, config, path, switchOff, project } = setup(true);
+  const gate = await import("../src/server/gate.ts");
+  const p = project();
+  seedFailedCheck(db, p, gh.current);
+  const update = gh.updateCheck.bind(gh);
+  let attempts = 0;
+  gh.updateCheck = async (...args) => {
+    if (++attempts === 1) throw new Error("GitHub 502");
+    await update(...args);
+  };
+  assert.equal((await switchOff()).status, 200);
+  await gate.withPrLock(p, gh.current.number, async () => {});
+  assert.equal(attempts, 1);
+  const restarted = new Db(path);
+  t.after(() => {
+    restarted.sql.close();
+    db.sql.close();
+    rmSync(config.dataDir, { force: true, recursive: true });
+  });
+  const deps = { db: restarted, github, baseUrl: config.baseUrl };
+  // The startup sweep has no in-memory state from the request.
+  await gate.reconcileGateReleases(deps);
+  assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
+  await gate.reconcileGateReleases(deps);
+  assert.equal(attempts, 2, "successful delivery clears the retry");
+});
+
+test("gate-off repairs a failed approval PATCH and publishes the approval output", async () => {
+  const { db, gh, github, config, switchOff, project } = setup();
+  const { approve, withPrLock } = await import("../src/server/gate.ts");
+  const p = project();
+  seedFailedCheck(db, p, gh.current);
+  const update = gh.updateCheck.bind(gh);
+  gh.updateCheck = async () => { throw new Error("GitHub 502"); };
+  await assert.rejects(approve({ db, github, baseUrl: config.baseUrl }, p, gh.current, "tobi"), /GitHub 502/);
+  gh.updateCheck = update;
+  assert.equal((await switchOff()).status, 200);
+  await withPrLock(p, gh.current.number, async () => {});
+  assert.deepEqual(gh.checks.at(-1), { id: 12, conclusion: "neutral", title: "Approved by @tobi without a passing test" });
 });

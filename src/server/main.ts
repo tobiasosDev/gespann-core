@@ -5,6 +5,7 @@ import { AGENT_READY, Db } from "./db.ts";
 import { capFor, loadServerModule, priorityFor } from "./extension.ts";
 import { Github } from "./github.ts";
 import { createMailer } from "./mail.ts";
+import { startGateReconciliation } from "./gate.ts";
 import { startPrSync } from "./pulls.ts";
 import { startWeeklyReports } from "./report.ts";
 import { startMediaSweep } from "./retention.ts";
@@ -38,6 +39,7 @@ export async function serve(): Promise<void> {
   publish();
   setInterval(publish, 10_000).unref();
   startWeeklyReports({ db, baseUrl: config.baseUrl, mailer });
+  if (!config.lite) startGateReconciliation({ db, github, baseUrl: config.baseUrl }, () => !!githubApp(config, db));
   if (!config.lite) startMediaSweep({ db, github, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });
   listen({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }, (info) => {
     console.log(JSON.stringify({ level: "info", message: `gespann listening on ${info.port}`, baseUrl: config.baseUrl }));

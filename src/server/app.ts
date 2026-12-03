@@ -31,6 +31,7 @@ import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INF
 import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, open, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
 import { recordPrState } from "./pulls.ts";
+import { reconcileGateReleases } from "./gate.ts";
 import { validWeek, weekOf, weeklyReport } from "./report.ts";
 import { applyEdit, copyMedia, LIMITS, mediaOf, periodOf, planRelease, releaseDir, releaseMarkdown, releasePage, removeMedia, type ReleaseContent, validDate } from "./releases.ts";
 import { afterGithub, landingAfterSignIn, linkTag, mountSignIn, signInMethods, syncRepos } from "./signin.ts";
@@ -871,8 +872,8 @@ export function createApp(d: AppDeps): Hono<Env> {
     const p = project(c);
     if (p.source) throw new HttpError(409, "a local repository has no pull requests to gate");
     const { gate } = await c.req.json<{ gate: boolean }>();
-    db.updateProject(p.id, { gate: gate ? 1 : 0 });
-    if (!gate) void releaseAll({ db, github: d.github, baseUrl: config.baseUrl }, { ...p, gate: 0 });
+    db.setProjectGate(p.id, !!gate);
+    if (!gate) void reconcileGateReleases({ db, github: d.github, baseUrl: config.baseUrl }, p.id).catch((err: Error) => logError("release gate", err));
     return c.json({ ok: true });
   });
 

@@ -213,7 +213,8 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest): 
  * the ones into other branches when the target branches change. With the gate off, also unblock
  * completed tests on open PRs whose check could fail while the gate was on.
  */
-export async function releaseAll(d: GateDeps, p: Project): Promise<void> {
+export async function releaseAll(d: GateDeps, p: Project): Promise<boolean> {
+  let complete = true;
   const pulls = new Set(d.db.heldPrs(p.id));
   if (!p.gate) for (const n of d.db.failedCheckPrs(p.id)) pulls.add(n);
   for (const n of pulls) {
@@ -222,18 +223,52 @@ export async function releaseAll(d: GateDeps, p: Project): Promise<void> {
       const pr = await gh.pull(p.installation_id, p.repo, n);
       const project = d.db.project(p.id);
       if (!project || pr.base.repo.id !== project.repo_id || pr.state !== "open" || gated(project, pr)) return;
-      if (!project.gate && !approvedHead(d.db, project, n, pr.head.sha)) {
+      if (!project.gate) {
         const run = d.db.runWithCheckForHead(p.id, n, pr.head.sha);
         if (run?.check_run_id && run.status === "done" && run.outcome === "FAIL" && run.verdict && !run.conflict) {
-          // Leave the check's output and the stored verdict intact.
-          await gh.updateCheck(project.installation_id, project.repo, run.check_run_id, { status: "completed", conclusion: "neutral" })
-            .catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "release-check", pr: n, message: err.message })));
+          const hold = d.db.hold(project.id, n);
+          const approved = hold?.approved_head === pr.head.sha ? hold.approved_by : null;
+          await gh.updateCheck(project.installation_id, project.repo, run.check_run_id, approved ? approvedCheck(approved) : { status: "completed", conclusion: "neutral" })
+            .catch((err: Error) => {
+              complete = false;
+              console.error(JSON.stringify({ level: "error", at: "release-check", pr: n, message: err.message }));
+            });
         }
       }
       if (!d.db.hold(p.id, n)?.held) return;
       await applyGate(d, project, pr);
       await refreshComment(d, project, pr);
-    }).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "release", pr: n, message: err.message })));
+    }).catch((err: Error) => {
+      complete = false;
+      console.error(JSON.stringify({ level: "error", at: "release", pr: n, message: err.message }));
+    });
+  }
+  return complete;
+}
+
+export async function reconcileGateReleases(d: GateDeps, onlyProject?: number): Promise<void> {
+  for (const request of d.db.gateReleaseRequests(onlyProject)) {
+    const p = d.db.project(request.project_id);
+    if (!p) continue;
+    // Reserve a project-level lock independently of the individual PR locks taken by releaseAll.
+    await withPrLock(p, 0, async () => {
+      if (d.db.gateReleaseRequests(p.id)[0]?.token !== request.token) return;
+      const current = d.db.project(p.id);
+      if (current && !current.gate && !await releaseAll(d, current)) return;
+      d.db.finishGateRelease(p.id, request.token);
+    });
   }
 }
 
+export function startGateReconciliation(d: GateDeps, githubReady: () => boolean): void {
+  const tick = async () => {
+    try {
+      if (githubReady()) await reconcileGateReleases(d);
+    } catch (err) {
+      console.error(JSON.stringify({ level: "error", at: "release gate", message: (err as Error).message }));
+    } finally {
+      setTimeout(() => void tick(), 60_000).unref();
+    }
+  };
+  void tick();
+}

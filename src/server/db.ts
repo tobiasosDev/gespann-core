@@ -231,6 +231,10 @@ create table if not exists projects (
   codex text not null default 'none', codex_login text,
   setup text not null default 'none', setup_error text, recipe text, notes text,
   active integer not null default 0, created text not null);
+create table if not exists gate_release_requests (
+  project_id integer primary key references projects(id) on delete cascade,
+  token text not null
+);
 create table if not exists runs (
   id integer primary key, project_id integer not null references projects(id), pr integer not null, title text,
   head text not null, base text not null, base_ref text not null,
@@ -797,6 +801,30 @@ export class Db {
       p.private === false ? 0 : 1,
       now(),
     );
+  }
+
+  /** A gate-off setting and its GitHub reconciliation must survive a restart together. */
+  setProjectGate(id: number, gate: boolean): void {
+    this.sql.exec("begin immediate");
+    try {
+      this.updateProject(id, { gate: gate ? 1 : 0 });
+      if (gate) this.run("delete from gate_release_requests where project_id = ?", id);
+      else this.run("insert into gate_release_requests (project_id, token) values (?, ?) on conflict (project_id) do update set token = excluded.token", id, randomBytes(16).toString("hex"));
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  gateReleaseRequests(projectId?: number): { project_id: number; token: string }[] {
+    return projectId === undefined
+      ? this.all("select project_id, token from gate_release_requests order by project_id")
+      : this.all("select project_id, token from gate_release_requests where project_id = ?", projectId);
+  }
+
+  finishGateRelease(projectId: number, token: string): void {
+    this.run("delete from gate_release_requests where project_id = ? and token = ?", projectId, token);
   }
 
   updateProject(id: number, fields: Partial<Omit<Project, "id">>): void {
