@@ -830,3 +830,16 @@ test("a quick check keeps both clocks even when no worker polled it while it ran
   assert.equal(snapshot.plannedMs, 1000);
   assert.deepEqual(snapshot.checks, [{ expect: "visible", result: "pass", startedMs: 1050, endedMs: 1150 }]);
 });
+
+test("an older worker cannot confirm a claim with an unverified comparison", async () => {
+  const c = ctx();
+  const r = parseRecipe(RECIPE);
+  assert.ok((await prepare(c, r)).ok);
+  writeFileSync(join(c.out, "home.png"), Buffer.from("89504e470d0a1a0a", "hex"));
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict:"PASS", summary:"ok", proof:["home.png"], checks:[
+    { expect:"cart", observed:"old error", result:"fail", pre_existing:"same code", proof:["home.png"] },
+  ] }));
+  const f = await finish(c, r, 10000, false, false);
+  assert.equal(f.outcome, "BLOCKED");
+  assert.equal(f.judged.verdict?.checks[0]?.pre_existing, undefined);
+});
