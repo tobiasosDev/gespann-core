@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::repair::{keep_fixed, repair};
-use super::setup::{setup, Finished};
+use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
 use crate::codex::with_agent_for;
 use crate::db::{now, opt_text, text, Db, Project, Run};
@@ -428,6 +428,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     dir = again_dir;
                     data = fixed.as_ref().and_then(|f| f.data.clone());
                 } else {
+                    a.clean &= second.clean;
                     cx.log("the second test produced no verdict; the result of the first test stands");
                     if !cancelled() {
                         db.update_run(run.id, &[("error", opt_text(before))])?;
@@ -442,11 +443,14 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         make_videos(cx, b, run, &first_dir, 1, Some(w), true, &cancelled).await;
         cx.note("a1.log.stands", &format!("the first test's result stands: its videos took {} s", t.elapsed().as_secs())).await;
     }
-    if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
+    if let Some(pr) = pr.as_ref().filter(|_| a.clean && !cancelled()) {
         a = on_base(cx, p, run, b, &dir, pr, data.as_deref(), a).await?;
     }
     if cancelled() {
         return stop(cx, b, run).await;
+    }
+    if !a.clean {
+        keep = None;
     }
     // A run with merge conflicts tested nothing, so it has no outcome rather than a FAIL.
     let conflict = db.run(run.id)?.and_then(|r| r.conflict);
@@ -555,7 +559,7 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     .await;
     let (from, to, files, verdict) = (&format!("{bdir}/out"), &format!("{dir}/out"), &carried, &judged);
     cx.jr.step("base.keep", || keep_first(cx, b, from, to, BASE, files, verdict)).await?;
-    Ok(Attempt { judged: Some(judged), outcome, clean: a.clean, error: None, retest: a.retest, videos: None })
+    Ok(Attempt { judged: Some(judged), outcome, clean: a.clean && tested.as_ref().is_none_or(|t| t.clean), error: None, retest: a.retest, videos: None })
 }
 
 /// The newer push's run reports; this one only frees its sandbox. A run superseded while no
@@ -779,11 +783,13 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         cx.log(&format!("verdict judged and copy down after {verdict_secs} s; the videos took {videos_secs} s alongside"));
     }
     let result = sb.read_file(&b.id, &format!("{dir}/work/result.json")).await.ok().flatten();
-    let teardown = last_json::<Finished>(&fin.tail).unwrap_or_default().teardown_errors;
-    if !teardown.is_empty() {
-        cx.log(&format!("✗ the copy did not go down cleanly: {}", cut(&teardown.join("; "), 800)));
-    }
-    let clean = teardown.is_empty();
+    let clean = match confirm_teardown(&fin, Some(gid)) {
+        Ok(()) => true,
+        Err(e) => {
+            cx.log(&format!("✗ {e:#}"));
+            false
+        }
+    };
     // A stopped attempt has no verdict: what finish judged is only the cut-off tester.
     if cx.stopped() {
         return Ok(Attempt::failed(clean));
