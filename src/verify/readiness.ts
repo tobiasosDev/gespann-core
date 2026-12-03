@@ -43,8 +43,11 @@ export function probeUrl(url: URL): string {
 
 type ProbeFailure = Pick<PrepareFailure, "url" | "code" | "reason">;
 const REDIRECT = new Set([301, 302, 303, 307, 308]);
+const GATEWAY_ERROR = new Set([502, 503, 504]);
 
-async function httpAttempt(entry: URL, origins: ReadonlySet<string>, signal: AbortSignal, liveness: boolean): Promise<ProbeFailure | undefined> {
+export type ProbeMode = "entry" | "health" | "setup";
+
+async function httpAttempt(entry: URL, origins: ReadonlySet<string>, signal: AbortSignal, mode: ProbeMode): Promise<ProbeFailure | undefined> {
   let target = entry;
   for (let hops = 0; ; hops++) {
     let response: Response;
@@ -55,9 +58,10 @@ async function httpAttempt(entry: URL, origins: ReadonlySet<string>, signal: Abo
       return transportFailure(target, signal, error);
     }
     void response.body?.cancel().catch(() => {});
-    // The entry URL only establishes that the copy answers. The tester handles sign-in and routes.
-    if (liveness || response.ok) return undefined;
-    if (!REDIRECT.has(response.status)) return { url, code: "http-status", reason: `HTTP ${response.status}` };
+    // Only explicit health probes follow redirects. An entry redirect may be a sign-in page.
+    const status = response.status;
+    if (response.ok || (mode === "entry" && !GATEWAY_ERROR.has(status)) || (mode === "setup" && status >= 300 && status < 400)) return undefined;
+    if (mode !== "health" || !REDIRECT.has(status)) return { url, code: "http-status", reason: `HTTP ${status}` };
 
     const location = response.headers.get("location");
     const next = location ? httpUrl(location, target) : undefined;
@@ -118,19 +122,19 @@ async function firstEntryAttempt(attempt: (signal: AbortSignal) => Promise<Probe
 }
 
 /** Give a cold response the full remaining time. Retry quick transport and health failures in that same budget. */
-export async function probe(entry: URL, origins: ReadonlySet<string>, deadline: number, liveness: boolean): Promise<ProbeFailure | undefined> {
+export async function probe(entry: URL, origins: ReadonlySet<string>, deadline: number, mode: ProbeMode): Promise<ProbeFailure | undefined> {
   const tcp = entry.protocol !== "http:" && entry.protocol !== "https:";
   const method = tcp ? "TCP connect" : "HTTP GET";
-  let failure: ProbeFailure = { url: probeUrl(entry), code: "timeout", reason: "setup deadline expired before the probe could start" };
+  let failure: ProbeFailure = { url: probeUrl(entry), code: "timeout", reason: "readiness deadline expired before the probe could start" };
   let attempts = 0;
   while (performance.now() < deadline) {
     const remaining = deadline - performance.now();
     const signal = AbortSignal.timeout(Math.max(1, Math.ceil(remaining)));
     const attempt = (requestSignal: AbortSignal) => {
       attempts++;
-      return tcp ? tcpAttempt(entry, requestSignal) : httpAttempt(entry, origins, requestSignal, liveness);
+      return tcp ? tcpAttempt(entry, requestSignal) : httpAttempt(entry, origins, requestSignal, mode);
     };
-    const result = !tcp && liveness && attempts === 0 && remaining >= 1000
+    const result = !tcp && mode !== "health" && attempts === 0 && remaining >= 1000
       ? await firstEntryAttempt(attempt, signal, Math.min(5000, remaining / 2))
       : await attempt(signal);
     if (!result) return undefined;

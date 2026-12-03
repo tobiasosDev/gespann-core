@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
@@ -8,7 +8,7 @@ import { FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
 import { judge, mergeSettled, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
-import { httpUrl, probe, probeUrl, tcpUrl, READINESS_MS, type PrepareFailure } from "./readiness.ts";
+import { httpUrl, probe, probeUrl, tcpUrl, READINESS_MS, type PrepareFailure, type ProbeMode } from "./readiness.ts";
 import { stepFileName, type Access, type Recipe, type Service, type Step } from "./recipe.ts";
 import { PLACEHOLDER, type ProxyConfig, readStats } from "./proxy.ts";
 import { cutSizes, MIRROR_LAYOUT } from "./sizes.ts";
@@ -34,6 +34,9 @@ export interface RunContext {
 }
 
 interface ProcessGroup { name: string; pid: number }
+
+/** Only required processes are watched for startup failures. Teardown tracks all groups. */
+interface WatchedService { name: string; child: ChildProcess; proxyLog?: string }
 
 interface State {
   services: ProcessGroup[];
@@ -178,7 +181,7 @@ const proxyFile = (ctx: RunContext, a: Access, ext: string) => join(ctx.work, `p
  * the key over stdin (never an argument, a file or the environment of a recipe command), and adds the
  * proxy's address to $GESPANN_ENV under the variable the app reads. Returns why one did not start.
  */
-async function proxiesUp(ctx: RunContext, r: Recipe, state: State, keys: Record<string, string>, modes: Map<string, ProxyConfig["live"]>): Promise<string | undefined> {
+async function proxiesUp(ctx: RunContext, r: Recipe, state: State, watched: WatchedService[], keys: Record<string, string>, modes: Map<string, ProxyConfig["live"]>): Promise<string | undefined> {
   const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
   for (const a of r.access) {
     if (!a.proxy) continue;
@@ -209,7 +212,9 @@ async function proxiesUp(ctx: RunContext, r: Recipe, state: State, keys: Record<
     child.stdin?.end(mode === "none" ? "" : (keys[a.name] ?? ""));
     child.unref();
     if (!child.pid) return `the recording proxy for ${a.about} could not start`;
-    state.services.push({ name: `proxy ${a.name}`, pid: child.pid });
+    const name = `proxy ${a.name}`;
+    state.services.push({ name, pid: child.pid });
+    watched.push({ name, child, proxyLog: proxyFile(ctx, a, "log") });
     save(ctx, state);
     let url = "";
     const until = performance.now() + 15_000;
@@ -442,7 +447,7 @@ async function runStep(ctx: RunContext, step: Step, timeoutMs: number, state?: S
 }
 
 /** Starts a long-running command in its own process group so teardown can stop all of it. */
-function background(ctx: RunContext, name: string, command: string): number | undefined {
+function background(ctx: RunContext, name: string, command: string): ChildProcess {
   const file = join(ctx.work, `${stepFileName(name)}.log`);
   const fd = openSync(file, "a");
   const child = spawn("bash", ["-c", command], { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
@@ -450,7 +455,7 @@ function background(ctx: RunContext, name: string, command: string): number | un
   child.on("error", (error) => log(ctx, `✗ ${name}: ${error.message}`));
   child.unref();
   log(ctx, `▶ ${name} in the background (pid ${child.pid}, log ${file})`);
-  return child.pid;
+  return child;
 }
 
 const alive = (pid: number) => {
@@ -545,7 +550,7 @@ async function mirrorUp(ctx: RunContext, state: State, url: string, viewports: V
   const out = join(ctx.work, "mirror.json");
   const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
   const command = [process.execPath, bin, "mirror", "--url", url, "--sizes", viewports.map((v) => v.id).join(","), "--notes", join(ctx.work, "mirror-notes.txt"), "--layout", join(ctx.work, MIRROR_LAYOUT), "--out", out];
-  const pid = background(ctx, "mirror", `exec ${command.map(shellQuote).join(" ")}`);
+  const { pid } = background(ctx, "mirror", `exec ${command.map(shellQuote).join(" ")}`);
   if (!pid) return undefined;
   state.services.push({ name: "mirror", pid });
   save(ctx, state);
@@ -576,35 +581,43 @@ function kitSheet(uses: KitUse[], vars: NodeJS.ProcessEnv): string {
  * Starts one background service and waits for its `ready` check. Returns why it did not come up, or
  * nothing. A check that never passed leaves its last output in the log.
  */
-async function startService(ctx: RunContext, state: State, s: Service): Promise<string | undefined> {
-  const pid = background(ctx, s.name, s.run);
+async function startService(ctx: RunContext, state: State, watched: WatchedService[], s: Service): Promise<string | undefined> {
+  const child = background(ctx, s.name, s.run);
+  const { pid } = child;
   if (!pid) return `service "${s.name}" could not start`;
   state.services.push({ name: s.name, pid });
+  watched.push({ name: s.name, child });
   save(ctx, state);
   if (!s.ready) return undefined;
   const until = performance.now() + s.readyTimeout * 1000;
   let last = "";
-  while (left(until) && alive(pid)) {
+  const canServe = () => child.exitCode === 0 || alive(pid);
+  while (left(until) && canServe()) {
     const check = await captureSetup(ctx, state, `${s.name} readiness check`, ["-c", s.ready], env(ctx), Math.max(100, Math.min(30_000, left(until))), 4096);
-    if (!check.error && check.status === 0 && alive(pid)) {
+    if (!check.error && check.status === 0 && canServe()) {
       log(ctx, `✓ ${s.name} ready`);
       return undefined;
     }
     last = `${check.stdout}${check.stderr}`.trim();
-    if (!alive(pid)) break;
+    if (!canServe()) break;
     await sleep(Math.min(1000, left(until)));
   }
   if (last) appendFileSync(logFile(ctx), `${scrub(last)}\n`);
-  return alive(pid) ? `service "${s.name}" was not ready within ${s.readyTimeout} s` : `service "${s.name}" stopped before it was ready (log ${join(ctx.work, `${stepFileName(s.name)}.log`)})`;
+  return canServe() ? `service "${s.name}" was not ready within ${s.readyTimeout} s` : `service "${s.name}" stopped before it was ready (log ${join(ctx.work, `${stepFileName(s.name)}.log`)})`;
 }
 
-function serviceFailure(ctx: RunContext, r: Recipe, state: State): PrepareFailure | undefined {
-  const stopped = state.services.find((s) => !alive(s.pid));
+function serviceFailure(ctx: RunContext, r: Recipe, watched: WatchedService[]): PrepareFailure | undefined {
+  const stopped = watched.find(({ child, proxyLog }) => {
+    if (child.signalCode !== null) return true;
+    if (child.exitCode !== null) return child.exitCode !== 0 || proxyLog !== undefined;
+    return proxyLog !== undefined && child.pid !== undefined && !alive(child.pid);
+  });
   if (!stopped) return undefined;
-  const declared = r.env.readiness?.find((check) => check.name === stopped.name);
+  const { name, child, proxyLog } = stopped;
+  const declared = r.env.readiness?.find((check) => check.name === name);
   const address = declared?.url ? expand(declared.url, env(ctx)) : "";
   const url = httpUrl(address) ?? tcpUrl(address);
-  const log = join(ctx.work, `${stepFileName(stopped.name)}.log`);
+  const log = proxyLog ?? join(ctx.work, `${stepFileName(name)}.log`);
   let logTail = "";
   try {
     const fd = openSync(log, constants.O_RDONLY | constants.O_NONBLOCK);
@@ -622,28 +635,38 @@ function serviceFailure(ctx: RunContext, r: Recipe, state: State): PrepareFailur
   } catch {
     // The stopped process may have written no log.
   }
-  return { stage: "readiness", name: stopped.name, ...(url ? { url: probeUrl(url) } : {}), code: "service-exited", reason: "background service exited before testing", ...(logTail ? { logTail } : {}) };
+  const status = child.signalCode ?? (child.exitCode === null ? "" : `exit ${child.exitCode}`);
+  const reason = `background service exited before testing${status ? ` (${status})` : ""}`;
+  return { stage: "readiness", name, ...(url ? { url: probeUrl(url) } : {}), code: "service-exited", reason, ...(logTail ? { logTail } : {}) };
 }
 
-async function checkReadiness(ctx: RunContext, r: Recipe, state: State, url: string, timeoutMs: number): Promise<PrepareFailure | undefined> {
+async function checkReadiness(ctx: RunContext, r: Recipe, watched: WatchedService[], url: string, validateCopy: boolean): Promise<PrepareFailure | undefined> {
   const vars = env(ctx);
   const origins = new Set<string>();
-  const targets: { name: string; url: URL; liveness: boolean }[] = [];
-  const simulator = r.env.entryProbe === undefined && simulatorBundle(url);
+  const targets: { name: string; url: URL; mode: ProbeMode }[] = [];
+  // Setup and repair still check the browser entry unless the recipe validates its own flow.
+  const defaultValidation = validateCopy && !r.env.validate;
+  const checkEntry = r.env.entryProbe === undefined || defaultValidation;
+  const simulator = checkEntry && simulatorBundle(url);
   const entry = httpUrl(url);
   if (entry) origins.add(entry.origin);
-  const entries = [
-    { name: "env.url", url: r.env.entryProbe ?? (simulator ? false : r.env.url), liveness: r.env.entryProbe === undefined },
-    ...(r.env.readiness ?? []).map((check) => ({ ...check, liveness: false })),
+  if (checkEntry && !simulator) {
+    const target = entry ?? tcpUrl(url);
+    if (!target) return { stage: "readiness", name: "env.url", code: "invalid-url", reason: "expected an HTTP(S), WebSocket or tcp://host:port URL without credentials" };
+    targets.push({ name: "env.url", url: target, mode: defaultValidation ? "setup" : "entry" });
+  }
+  const healthChecks = [
+    { name: "env.url", url: r.env.entryProbe ?? false },
+    ...(r.env.readiness ?? []),
   ];
-  for (const entry of entries) {
-    if (entry.url === false) continue;
-    const value = entry.liveness ? url : expand(entry.url, vars);
+  for (const check of healthChecks) {
+    if (check.url === false) continue;
+    const value = expand(check.url, vars);
     const http = httpUrl(value);
     const target = http ?? tcpUrl(value);
-    if (!target) return { stage: "readiness", name: entry.name, code: "invalid-url", reason: "expected an HTTP(S), WebSocket or tcp://host:port URL without credentials" };
+    if (!target) return { stage: "readiness", name: check.name, code: "invalid-url", reason: "expected an HTTP(S), WebSocket or tcp://host:port URL without credentials" };
     if (http) origins.add(http.origin);
-    targets.push({ name: entry.name, url: target, liveness: entry.liveness });
+    targets.push({ name: check.name, url: target, mode: "health" });
   }
   for (const origin of r.env.origins ?? []) {
     const allowed = httpUrl(expand(origin, vars));
@@ -652,11 +675,11 @@ async function checkReadiness(ctx: RunContext, r: Recipe, state: State, url: str
     }
     origins.add(allowed.origin);
   }
-  const stopped = serviceFailure(ctx, r, state);
+  const stopped = serviceFailure(ctx, r, watched);
   if (stopped) return stopped;
-  const until = performance.now() + Math.min(timeoutMs, READINESS_MS);
+  const until = performance.now() + READINESS_MS;
   const checks: Promise<PrepareFailure | undefined>[] = targets.map(async (target): Promise<PrepareFailure | undefined> => {
-    const failure = await probe(target.url, origins, until, target.liveness);
+    const failure = await probe(target.url, origins, until, target.mode);
     return failure && { stage: "readiness", name: target.name, ...failure };
   });
   if (simulator) {
@@ -674,7 +697,7 @@ async function checkReadiness(ctx: RunContext, r: Recipe, state: State, url: str
     })());
   }
   const results = await Promise.all(checks);
-  return serviceFailure(ctx, r, state) ?? results.find((failure) => failure !== undefined);
+  return serviceFailure(ctx, r, watched) ?? results.find((failure) => failure !== undefined);
 }
 
 function readinessMessage(failure: PrepareFailure): string {
@@ -708,6 +731,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     }
   }
   const state: State = { services: [], alongside: [] };
+  const watched: WatchedService[] = [];
   save(ctx, state);
   // `gespann verify flag` runs recipe commands for this run later, from the work dir alone.
   writeJson(join(ctx.work, "context.json"), ctx);
@@ -742,11 +766,11 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     return result.ok ? undefined : `${label} ${result.timedOut ? "timed out" : "failed"}`;
   };
 
-  const proxyError = await proxiesUp(ctx, r, state, keys, modes);
+  const proxyError = await proxiesUp(ctx, r, state, watched, keys, modes);
   if (proxyError) return fail(proxyError);
 
   for (const u of r.uses) {
-    const error = await startService(ctx, state, { name: kitService(u.kit), run: u.run, ready: u.ready, readyTimeout: u.readyTimeout });
+    const error = await startService(ctx, state, watched, { name: kitService(u.kit), run: u.run, ready: u.ready, readyTimeout: u.readyTimeout });
     if (error) return fail(error.replace(/^service/, "building block"));
     if (u.once) {
       const seed = await stepError({ name: `${kitService(u.kit)} seed`, run: u.once }, `the seed of building block "${u.kit}"`);
@@ -761,9 +785,9 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   }
 
   for (const s of r.services) {
-    const error = await startService(ctx, state, s);
+    const error = await startService(ctx, state, watched, s);
     if (error) {
-      const stopped = serviceFailure(ctx, r, state);
+      const stopped = serviceFailure(ctx, r, watched);
       return stopped ? failReadiness(stopped) : fail(error);
     }
   }
@@ -787,7 +811,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   }
 
   const readyAt = performance.now();
-  const unready = await checkReadiness(ctx, r, state, url, stepTime());
+  const unready = await checkReadiness(ctx, r, watched, url, validateCopy);
   if (unready) return failReadiness(unready);
   log(ctx, `✓ copy readiness verified in ${Math.round(performance.now() - readyAt)} ms`);
 
@@ -803,15 +827,18 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   for (const [index, a] of r.alongside.entries()) {
     const statusFile = join(ctx.work, `alongside-${index + 1}.exit`);
     const temp = shellQuote(`${statusFile}.tmp`);
-    const pid = background(ctx, a.name, `(${a.run}); echo $? > ${temp} && mv -f -- ${temp} ${shellQuote(statusFile)}`);
+    const { pid } = background(ctx, a.name, `(${a.run}); echo $? > ${temp} && mv -f -- ${temp} ${shellQuote(statusFile)}`);
     if (!pid) return fail(`alongside check "${a.name}" could not start`);
     state.alongside.push({ name: a.name, pid, statusFile, required: a.required, ...(a.output ? { output: a.output } : {}) });
     save(ctx, state);
   }
   save(ctx, state);
   const mirror = viewports.length > 1 && httpUrl(url) ? await mirrorUp(ctx, state, url, viewports) : undefined;
-  const stopped = serviceFailure(ctx, r, state);
+  const stopped = serviceFailure(ctx, r, watched);
   if (stopped) return failReadiness(stopped);
+  for (const { name, child } of watched) {
+    if (child.exitCode === 0) log(ctx, `✓ ${name} exited successfully`);
+  }
   log(ctx, `✓ copy is up at ${url}`);
   const prepared: Prepared = { ok: true, url, ...(mirror ? { mirror } : {}) };
   writeJson(preparedFile(ctx), prepared);
