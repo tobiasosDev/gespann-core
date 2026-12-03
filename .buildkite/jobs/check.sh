@@ -46,7 +46,6 @@ trap 'docker image rm "$viewport_image" >/dev/null 2>&1 || true' EXIT
 docker build -t "$viewport_image" - < .buildkite/viewport-proof.Dockerfile
 docker run --rm --network none -v "$PWD:/repo:ro" -w /repo \
   -e GESPANN_REQUIRE_VIEWPORT_PROOF=1 "$viewport_image" node --test test/viewport-proof.test.ts
-docker image rm "$viewport_image" >/dev/null 2>&1 || true
 echo "+++ build"
 npm run build
 echo "+++ built CLI help matches documented commands"
@@ -57,6 +56,13 @@ echo "+++ browser layout, keyboard and accessibility"
 npm ci --prefix .gespann/comment-renderer --no-audit --no-fund
 PLAYWRIGHT_SKIP_BROWSER_GC=1 npx --no-install playwright install --only-shell chromium
 npm run test:browser
+echo "+++ clean sandbox checkout uses the fixture HTTPS Git endpoint"
+docker run --rm --network none --add-host github.com:127.0.0.1 \
+  -v "$PWD/.gespann:/acceptance:ro" -v "$PWD/dist:/app/dist:ro" \
+  -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
+  "$viewport_image" bash /acceptance/probe-git-https.sh
+docker image rm "$viewport_image" >/dev/null 2>&1 || true
+trap - EXIT
 echo "+++ prebuilt CLI installs from Git"
 package_test_dir=$(mktemp -d)
 image="gespann-cli-smoke:$(basename "$package_test_dir")"
