@@ -24,7 +24,7 @@ const server = createServer({
 
   if (!match[3]) {
     const fullName = url.pathname.slice(1, url.pathname.indexOf(".git/"));
-    const status = checkout.isPublic(fullName) ? 200 : checkout.gitStatus(request.headers.authorization, fullName);
+    const status = checkout.gitStatus(request.headers.authorization, fullName);
     if (status === 401) return response.writeHead(401, { "WWW-Authenticate": 'Basic realm="GitHub"' }).end();
     if (status !== 200) return response.writeHead(status).end();
   }
