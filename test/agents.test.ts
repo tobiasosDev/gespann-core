@@ -276,7 +276,7 @@ test("a required MCP server can recover from a startup failure", () => {
   assert.equal(last.text, "");
 });
 
-test("first installs pass a pinned version and reuse the installed binary on the next step", (t) => {
+test("first installs use reviewed inputs and reuse the installed binary on the next step", (t) => {
   const bin = mkdtempSync(join(tmpdir(), "gespann-installer-"));
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   const fixture = (name: string, script: string) => writeFileSync(join(bin, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
@@ -299,14 +299,16 @@ INSTALLER
 `);
   const log = join(bin, "installs");
   const env = { PATH: `${bin}:/bin:/usr/bin`, INSTALL_BIN: bin, INSTALL_LOG: log };
-  for (const agent of ["claude", "copilot", "grok"] as const) {
+  for (const agent of ["claude", "copilot"] as const) {
     ensureCli(agent, env);
     ensureCli(agent, env);
   }
+  assert.throws(() => ensureCli("grok", env), /Could not verify the Grok installer/);
+  fixture("grok", "exit 0");
+  ensureCli("grok", env);
   assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), [
     `@anthropic-ai/claude-code@${TESTER_CLI_VERSIONS.claude}`,
     `@github/copilot@${TESTER_CLI_VERSIONS.copilot}`,
-    TESTER_CLI_VERSIONS.grok,
   ]);
   for (const version of Object.values(TESTER_CLI_VERSIONS)) assert.match(version, /^\d+\.\d+\.\d+$/);
 });

@@ -6,7 +6,7 @@
 # The launcher copies the exact compiled runner and dependencies from its UI image.
 # A standalone build can still compile the runner directly from the checkout.
 ARG LITE_RUNNER_IMAGE=runner
-FROM node:24-slim AS runner
+FROM node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS runner
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json tsconfig.build.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
@@ -16,21 +16,25 @@ RUN npm run build:runner && npm prune --omit=dev
 
 FROM ${LITE_RUNNER_IMAGE} AS bundled
 
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash ca-certificates curl git gnupg procps iptables xz-utils \
     xvfb x11-utils ffmpeg imagemagick \
   && install -m 0755 -d /etc/apt/keyrings \
   && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
+  && echo "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570  /etc/apt/keyrings/docker.asc" | sha256sum -c - \
   && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable" > /etc/apt/sources.list.d/docker.list \
   && apt-get update && apt-get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
   && rm -rf /var/lib/apt/lists/*
 
 # Codex and the browser tool for every sandbox; Chromium and its system libraries where every user reads them.
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-RUN npm i -g --no-audit --no-fund @openai/codex @playwright/mcp \
-  && node "$(npm root -g)/@playwright/mcp/node_modules/playwright/cli.js" install --with-deps chromium \
+COPY lite/sandbox/toolchain/package.json lite/sandbox/toolchain/package-lock.json /opt/gespann-tools/
+RUN (cd /opt/gespann-tools && npm ci --no-audit --no-fund) \
+  && ln -s /opt/gespann-tools/node_modules/.bin/codex /usr/local/bin/codex \
+  && ln -s /opt/gespann-tools/node_modules/.bin/playwright-mcp /usr/local/bin/playwright-mcp \
+  && node /opt/gespann-tools/node_modules/playwright/cli.js install --with-deps chromium \
   && rm -rf /var/lib/apt/lists/* /root/.npm
 
 # The provider's default SANDBOX_HOME is /home/user: the image's uid 1000 (node) becomes `user` there, with

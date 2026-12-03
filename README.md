@@ -99,6 +99,8 @@ The UI (TypeScript) serves the web app, MCP and the GitHub webhook; the orchestr
 
 Each GitHub checkout uses a fresh read-only token for the repository under test. Gespann requests revocation before running the recipe. [Checkout access](docs/access.md#github-checkout)
 
+Container builds use reviewed image and tool pins. See [Refresh build inputs](CONTRIBUTING.md#refresh-build-inputs).
+
 Contributions are welcome, also from forks: [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately: [SECURITY.md](SECURITY.md).
 
 ## Run your own instance
