@@ -16,32 +16,7 @@ const read = (commit) => parseAllowlist(
 const before = read(mergeBase);
 const after = read(head);
 const oldRows = new Set(before.entries);
-const newRows = new Set(after.entries);
-
-// A move can change the ancestors, but must keep the page, width, theme, axe
-// rule and the element's own tag and label. Consume each removed row once.
-function moveKey(entry) {
-  const [page, width, theme, rule, target] = entry.split("\t");
-  // The final element can have a JSON-quoted label that itself contains " > ".
-  const element = target?.match(/(?:^| > )([a-z][\w-]*(?: "(?:[^"\\]|\\.)*")?)$/)?.[1];
-  return element ? JSON.stringify([page, width, theme, rule, element]) : null;
-}
-
-const removals = new Map();
-for (const row of oldRows) {
-  if (newRows.has(row)) continue;
-  const key = moveKey(row);
-  if (key) removals.set(key, (removals.get(key) ?? 0) + 1);
-}
-
-const additions = [];
-for (const row of newRows) {
-  if (oldRows.has(row)) continue;
-  const key = moveKey(row);
-  const available = removals.get(key) ?? 0;
-  if (available > 0) removals.set(key, available - 1);
-  else additions.push(row);
-}
+const additions = after.entries.filter((row) => !oldRows.has(row));
 
 if (additions.length && after.marker && after.marker !== before.marker) {
   console.log("Explicit accessibility exemption requested in this PR.\n" + after.marker);
