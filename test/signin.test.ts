@@ -316,8 +316,8 @@ for (const endpoint of ["user", "userRepos"] as const) {
       gh[endpoint] = async () => { throw new GithubError(status, "rate limited", status === 403); };
       age();
       assert.equal((await read()).status, 503);
-      const now = Date.now();
-      t.mock.method(Date, "now", () => now + 60_000);
+      let now = Date.now() + 60_000;
+      t.mock.method(Date, "now", () => now);
       Object.assign(gh, {
         asInstallation: async () => ({ id: 1, full_name: "acme/shop", private: true, default_branch: "main" }),
         collaboratorPermission: async (installation: number, repo: string, login: string) => {
@@ -327,6 +327,7 @@ for (const endpoint of ["user", "userRepos"] as const) {
       });
       assert.equal((await read()).status, 200);
       assert.deepEqual(db.repos(1).map(r => r.role), ["read"]);
+      now += 60_000;
       age();
       Object.assign(gh, { collaboratorPermission: async () => ({ permission: "none", user: { id: 7 } }) });
       assert.equal((await read()).status, 200);
@@ -364,7 +365,11 @@ test("a throttled refresh bounds repository checks and waits before retrying", a
     db.sql.prepare("update users set repos_synced = null").run();
   };
   const read = async () => (await server.request("/api/repos", { headers })).status;
+  const write = () => server.request("/api/projects/999/rerun", { method: "POST", headers: { ...headers, "x-gespann": "1" } });
   seed(40);
+  const denied = await write();
+  assert.equal(denied.status, 503);
+  assert.equal((await denied.json()).error, `GitHub is limiting your account right now; try again after ${new Date(now + 60_000).toISOString()}.`);
   for (let i = 0; i < 10; i++) {
     assert.equal(await read(), 503);
     now += 6_000;
@@ -372,7 +377,15 @@ test("a throttled refresh bounds repository checks and waits before retrying", a
   assert.deepEqual([users, lookups], [1, 0]);
   seed(20);
   assert.equal(await read(), 200);
+  for (let i = 0; i < 5; i++) {
+    now += 10_000;
+    assert.equal((await write()).status, 404);
+    assert.equal(await read(), 200);
+  }
   assert.deepEqual([users, lookups, peak], [2, 20, 4]);
+  now += 10_000;
+  assert.equal((await write()).status, 404);
+  assert.deepEqual([users, lookups], [3, 40]);
 });
 
 test("an invalid repository response cannot start outage grace", async () => {

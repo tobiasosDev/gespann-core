@@ -140,7 +140,11 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
    * per user: GitHub accepts each refresh token once.
    */
   const inflight = new Map<number, Promise<"ok" | "relink" | "failed" | "unavailable">>();
-  const retryAfter = new Map<number, number>();
+  const retryAfter = new Map<number, { until: number; ok: boolean; sealed: string; revision: string | undefined }>();
+  const cooldown = (userId: number) => {
+    const entry = retryAfter.get(userId);
+    return entry && entry.until > Date.now() ? entry : undefined;
+  };
   const refresh = (userId: number, githubId: number, rotate = true) => {
     let p = inflight.get(userId);
     if (!p) {
@@ -152,7 +156,11 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
   const refreshOnce = async (userId: number, githubId: number, rotate: boolean): Promise<"ok" | "relink" | "failed" | "unavailable"> => {
     let sealed = db.githubToken(userId);
     if (!sealed) return "relink";
-    if ((retryAfter.get(userId) ?? 0) > Date.now()) return "failed";
+    const cached = cooldown(userId);
+    if (cached) {
+      return !rotate && cached.ok && cached.sealed === sealed && db.user(userId)?.repos_dirty === null
+        && cached.revision === db.setting("access_revision") ? "ok" : "failed";
+    }
     const signal = AbortSignal.timeout(5_000);
     try {
       const gh = d.github();
@@ -186,10 +194,12 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
       if (err instanceof GithubError && (err.status === 429 || err.throttled)) {
         const invalidated = db.sql.prepare("update users set repos_synced = null, repos_outage = 0 where id = ? and github_token = ?").run(userId, sealed);
         const user = db.user(userId);
+        let ok = false;
+        const revision = db.setting("access_revision");
         if (!rotate && invalidated.changes && user) {
           try {
             await syncWithInstallation(db, d.github(), user, sealed, signal);
-            return "ok";
+            ok = true;
           } catch {
             // A partial installation lookup cannot confirm the cached membership list.
           }
@@ -198,12 +208,12 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
           const now = Date.now();
           // Entries are ordered by deadline. Retain only users still in cooldown.
           for (const [id, deadline] of retryAfter) {
-            if (deadline > now) break;
+            if (deadline.until > now) break;
             retryAfter.delete(id);
           }
-          retryAfter.set(userId, now + 60_000);
+          retryAfter.set(userId, { until: now + 60_000, ok, sealed, revision });
         }
-        return "failed";
+        return ok ? "ok" : "failed";
       }
       if (githubUnavailable(err) && db.githubToken(userId) === sealed) return "unavailable";
       if (err instanceof GithubError && (err.status === 403 || err.status === 404)) {
@@ -257,7 +267,7 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
     setCookie(c, LINK_COOKIE, `${payload}.${mac(config, payload)}`, cookie);
     return c.redirect(`/?link=${m.id}`);
   });
-  return refresh;
+  return { refresh, retryDeadline: (userId: number) => cooldown(userId)?.until };
 }
 
 /** Where a fresh session starts: a pending agent sign-in, else the projects. */

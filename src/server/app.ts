@@ -224,7 +224,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   const access = async (user: User, write = false, allowGrace = true): Promise<"ok" | "failed" | "relink"> => {
     if (!allowed(user.login)) return "relink";
     const age = Date.now() - Date.parse(user.repos_synced ?? "");
-    if (!user.repos_dirty && age >= 0 && age < (write ? 5_000 : REPO_MAX_AGE) && !(write && db.githubToken(user.id))) return "ok";
+    if (!retryDeadline(user.id) && !user.repos_dirty && age >= 0 && age < (write ? 5_000 : REPO_MAX_AGE) && !(write && db.githubToken(user.id))) return "ok";
     const read = !write && allowGrace;
     if (read && user.repos_outage && !user.repos_dirty && retries.has(user.id) && age >= 0 && age < REPO_READ_GRACE) return "ok";
     const result = await refreshRepos(user.id, user.github_id, false);
@@ -248,6 +248,11 @@ export function createApp(d: AppDeps): Hono<Env> {
     return "ok";
   };
 
+  const grantCheckMessage = (userId: number) => {
+    const until = retryDeadline(userId);
+    return until ? `GitHub is limiting your account right now; try again after ${new Date(until).toISOString()}.` : GRANT_CHECK_MESSAGE;
+  };
+
   const setupAccessibleProjects = async (user: User) => {
     if (liteUser || await access(user, true) === "ok") db.autoSetup(user.id);
   };
@@ -261,7 +266,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!liteUser && /^\/api\/(projects|repos|runs|releases|boxes)(?:\/|$)/.test(c.req.path)) {
       const result = await access(user, c.req.method !== "GET");
       if (result === "relink") throw new HttpError(401, "Sign in with GitHub again to check repository access.");
-      if (result !== "ok") return c.json({ error: GRANT_CHECK_MESSAGE }, 503);
+      if (result !== "ok") return c.json({ error: grantCheckMessage(user.id) }, 503);
     }
     return apiBody(c, next);
   });
@@ -302,7 +307,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       const user = found && allowed(found.login) ? found : undefined;
       if (user) {
         const result = await access(user);
-        if (result === "failed") return c.json({ error: GRANT_CHECK_MESSAGE }, 503);
+        if (result === "failed") return c.json({ error: grantCheckMessage(user.id) }, 503);
         if (result !== "ok") return mcpDenied(c, config.baseUrl, `sign in to gespann again (${config.baseUrl}) to check repository access`, true);
         viewer = { userId: user.id, setup: user.token_setup === 1, write: user.token_scope !== "read" };
       }
@@ -1149,7 +1154,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     return signedIn(c, user.id);
   });
   // Other ways to sign in, from the server module.
-  const refreshRepos = mountSignIn(app, { config, db, github: d.github, githubReady: d.githubReady, methods, allowed, signedIn });
+  const { refresh: refreshRepos, retryDeadline } = mountSignIn(app, { config, db, github: d.github, githubReady: d.githubReady, methods, allowed, signedIn });
 
   // GitHub App creation for this instance (manifest flow), guarded by ADMIN_TOKEN.
   app.get("/setup", (c) => {
