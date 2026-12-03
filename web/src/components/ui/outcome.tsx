@@ -1,4 +1,4 @@
-import { Check, CircleAlert, Clock, GitCommitHorizontal, GitMerge, Hourglass, type LucideIcon, Minus, SkipForward, Square, X } from "lucide-react";
+import { Check, CircleDashed, Clock, GitCommitHorizontal, GitMerge, Hourglass, type LucideIcon, Minus, SkipForward, Square, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "../../cn.ts";
 import { OUTCOMES, type OutcomeIcon as IconName, type OutcomeKey, type OutcomeTone } from "../../outcome.ts";
@@ -9,7 +9,7 @@ const GLYPH: Record<Exclude<IconName, "live">, LucideIcon> = {
   cross: X,
   dash: Minus,
   skip: SkipForward,
-  alert: CircleAlert,
+  untested: CircleDashed,
   split: GitMerge,
   clock: Clock,
   hourglass: Hourglass,

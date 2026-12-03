@@ -8,7 +8,7 @@ import { result, type RunLike } from "./runs.ts";
 export type OutcomeTone = "ok" | "bad" | "warn" | "info" | "muted";
 
 /** The icon's meaning; the app maps it to a glyph, the PR comment to its badge image. */
-export type OutcomeIcon = "check" | "cross" | "dash" | "skip" | "alert" | "split" | "live" | "clock" | "hourglass" | "replaced" | "stop";
+export type OutcomeIcon = "check" | "cross" | "dash" | "skip" | "untested" | "split" | "live" | "clock" | "hourglass" | "replaced" | "stop";
 
 export type OutcomeKey = "pass" | "fail" | "blocked" | "skip" | "error" | "conflict" | "running" | "queued" | "waiting" | "superseded" | "cancelled";
 
@@ -20,7 +20,7 @@ export interface OutcomeInfo {
   tone: OutcomeTone;
   icon: OutcomeIcon;
   /** The PR comment's status image (`/badges/<name>.svg`, web/src/brand.ts). */
-  badge: "pass" | "fail" | "blocked" | "skip";
+  badge: "pass" | "fail" | "blocked" | "skip" | "untested";
   /** One plain sentence: what happened and what it means for the PR. */
   means: string;
   /** Still changing: the run waits or works. */
@@ -44,8 +44,8 @@ export const OUTCOMES: Record<OutcomeKey, OutcomeInfo> = {
     word: "Could not test",
     mark: null,
     tone: "muted",
-    icon: "alert",
-    badge: "skip",
+    icon: "untested",
+    badge: "untested",
     live: false,
     means: "gespann broke off before the tester gave a verdict. This is not a verdict on the PR: rerun it, or open the log.",
   },

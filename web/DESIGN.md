@@ -52,7 +52,7 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 
 ## Outcome vocabulary
 
-One source: `web/src/outcome.ts` (`OUTCOMES`, `outcomeOf(run)`, `countText`). It has no React, so the server and tests import it too. `test/outcome.test.ts` checks that the PR comment uses the same words.
+One source: `web/src/outcome.ts` (`OUTCOMES`, `outcomeOf(run)`, `countText`). It has no React, so the server and tests import it too. `test/outcome.test.ts` and `test/comment.test.ts` check that the PR comment uses the same words and status icons.
 
 | Key | Word | Mark | Tone | Means |
 |---|---|---|---|---|
@@ -68,7 +68,7 @@ One source: `web/src/outcome.ts` (`OUTCOMES`, `outcomeOf(run)`, `countText`). It
 | `superseded` | Superseded | | muted | A newer push replaced this run before it finished. |
 | `cancelled` | Cancelled | | muted | Someone stopped this run before it finished. |
 
-Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Capitals appear only as the mark inside `VerdictMark`. A gespann error is never red: red means the PR is broken.
+Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Capitals appear only as the mark inside `VerdictMark`. A gespann error is never red: red means the PR is broken. It shows the hollow dashed grey ring (`CircleDashed`, the comment's `untested` icon), never the Skipped icon, which is a verdict.
 
 ## Rules
 
