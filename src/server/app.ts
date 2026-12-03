@@ -20,7 +20,7 @@ import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
 import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, matchesPull, neutralizeObsoleteCheck, offTarget, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
-import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
+import { appManifest, convertManifest, Github, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
@@ -1487,15 +1487,23 @@ async function matchesAutomaticTrigger(d: AppDeps, p: Project, pr: PullRequest, 
   }
 }
 
-function failedCiNames(run: Run): string[] {
+function failedCiChecks(run: Run): (string | CheckIdentity)[] {
   if (run.ci_failed !== null) {
     const parsed: unknown = JSON.parse(run.ci_failed);
-    return Array.isArray(parsed) && parsed.every((name) => typeof name === "string" && name.length > 0) ? parsed : [];
+    return Array.isArray(parsed) && parsed.every((c) => typeof c === "string" ? c.length > 0 : c && (c.source === "status" || c.source === "check") && typeof c.name === "string" && (c.producer === null || typeof c.producer === "string")) ? parsed : [];
   }
   const legacy = /^the PR's other checks failed first \((.+)\); gespann tests once they pass$/.exec(run.error ?? "")?.[1];
   // The legacy summary joined names without escaping. A comma may be part of a name.
   if (!legacy || legacy.includes(", ") || / and \d+ more$/.test(legacy)) return [];
   return [legacy];
+}
+
+function recovered(checks: OtherChecks, failed: string | CheckIdentity): boolean {
+  if (typeof failed === "string" && !(checks.complete ?? checks.statuses)) return false;
+  if (!checks.observations) return typeof failed === "string" && checks.successful?.includes(failed) === true;
+  const matches = checks.observations.filter(({ check }) => typeof failed === "string" ? check.name === failed
+    : check.source === failed.source && check.name === failed.name && (failed.producer === null || check.producer === failed.producer));
+  return matches.length === 1 && matches[0]?.result === "success";
 }
 
 const CI_RECOVERY_BATCH = 10;
@@ -1507,12 +1515,12 @@ export async function recoverCiSkippedRuns(d: AppDeps, after: number): Promise<n
   for (const run of candidates) {
     const p = d.db.project(run.project_id);
     if (!p) continue;
-    await withPrLock(p, run.pr, async () => {
+    await withPrLock(p, run.pr, () => retryRunSnapshot(async () => {
+      const before = await readRunSnapshot(d, p, run.pr);
       const checks = await d.github().otherChecks(p.installation_id, p.repo, run.head);
       if (checks.pending.length || checks.failed.length) return;
-      const failed = failedCiNames(run);
-      if (!failed.length || !failed.every((name) => checks.successful?.includes(name))) return;
-      const before = await d.github().pull(p.installation_id, p.repo, run.pr);
+      const failed = failedCiChecks(run);
+      if (!failed.length || !failed.every((check) => recovered(checks, check))) return;
       if (!sameRepository(p, before) || before.state !== "open") return;
       const project = d.db.project(p.id);
       if (!project?.active || project.setup !== "ready" || !project.recipe) return;
@@ -1522,16 +1530,17 @@ export async function recoverCiSkippedRuns(d: AppDeps, after: number): Promise<n
       if (!targetsBase(trigger.branches, before.base.ref) || before.head.sha !== run.head || before.base.ref !== run.base_ref) return;
       if (!gated(project, before) && !await matchesAutomaticTrigger(d, project, before, trigger)) return;
 
-      const pr = await d.github().pull(p.installation_id, p.repo, run.pr);
+      checkRunSnapshot(d.db, p.id, before);
+      const pr = await readRunSnapshot(d, p, run.pr);
       const hasLabel = (pull: PullRequest, name: string | undefined) => pull.labels.some((label) => label.name === name);
       if (!sameRepository(project, pr) || pr.state !== "open" || pr.head.sha !== run.head || pr.base.ref !== run.base_ref
         || pr.base.sha !== before.base.sha || (pr.draft && !d.db.hold(p.id, pr.number)?.held)
         || hasLabel(pr, trigger.label) !== hasLabel(before, trigger.label) || hasLabel(pr, GATE_LABEL) !== hasLabel(before, GATE_LABEL)) return;
       const fork = forkGate(d.db, project, pr);
       if (fork.refused) return;
-      const queued = d.db.claimCiRecovery(run.id, project, { project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork });
+      const queued = d.db.claimCiRecovery(run.id, project, { project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork, automatic: true }, () => checkRunSnapshot(d.db, p.id, pr));
       if (queued) await publishQueuedRun(d, project, pr, queued.runId, queued.waiting);
-    }).catch((err: Error) => logError("CI recovery", err));
+    })).catch((err: Error) => logError("CI recovery", err));
   }
   return candidates.length === CI_RECOVERY_BATCH ? candidates.at(-1)!.id : 0;
 }

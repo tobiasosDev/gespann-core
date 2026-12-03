@@ -25,7 +25,10 @@ test("other checks: gespann's own check never counts; check runs and commit stat
     ],
     "gespann-app",
   );
-  assert.deepEqual(c, { pending: ["lint", "buildkite/acme/checks"], failed: ["e2e", "buildkite/acme/smoke", "gespann-integration"], passed: ["check", "docs"], successful: ["check"], statuses: true });
+  const { observations, complete, ...summary } = c;
+  assert.equal(complete, true);
+  assert.equal(observations?.length, 7);
+  assert.deepEqual(summary, { pending: ["lint", "buildkite/acme/checks"], failed: ["e2e", "buildkite/acme/smoke", "gespann-integration"], passed: ["check", "docs"], successful: ["check"], statuses: true });
   assert.equal(otherChecks([], null).statuses, false);
 });
 
@@ -155,7 +158,7 @@ test("github: a source GitHub refuses for good (404) counts as none; a 502 throw
     return json({ message: "Not Found" }, 404);
   }) as typeof fetch;
   const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
-  assert.deepEqual(await gh.otherChecks(9, "acme/shop", "h"), { pending: [], failed: [], passed: ["buildkite/acme"], successful: ["buildkite/acme"], statuses: true });
+  assert.deepEqual(await gh.otherChecks(9, "acme/shop", "h"), { ...otherChecks([], [{ context: "buildkite/acme", state: "success" }]), complete: false });
   statusCode = 502;
   await assert.rejects(gh.otherChecks(9, "acme/shop", "h"), /GitHub 502/);
 });
@@ -216,6 +219,12 @@ test("CI recovery requires success for the recorded legacy CI checks", async () 
   await recoverCiSkippedRuns(t.deps, 0);
   assert.equal(t.db.runsOfPr(1, 4).length, 1);
   t.setChecks(otherChecks([run("build", "completed", "success")], null));
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1, "legacy name could refer to the unreadable statuses");
+  t.setChecks(otherChecks([run("build", "completed", "success")], [{ context: "build", state: "success" }]));
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1, "ambiguous legacy name");
+  t.setChecks(otherChecks([run("build", "completed", "success")], []));
   await recoverCiSkippedRuns(t.deps, 0);
   assert.equal(t.db.runsOfPr(1, 4).length, 2);
 });
@@ -289,4 +298,41 @@ test("CI recovery leaves closed snapshots to PR state reconciliation", async () 
   await recoverCiSkippedRuns(t.deps, 0);
   assert.deepEqual(t.db.closedPrs(1), []);
   assert.equal(t.db.runsOfPr(1, 4).length, 1);
+});
+
+for (const source of ["status", "check"] as const) {
+  test(`CI recovery requires the failed ${source} and its producer`, async () => {
+    const build = (slug: string, conclusion: string) => run("build", "completed", conclusion, slug);
+    const status = (id: number, state: string) => ({ context: "build", state, creator: { id } });
+    const t = setup(source === "status" ? otherChecks([], [status(1, "failure")]) : otherChecks([build("first", "failure")], []));
+    await t.ask();
+    for (const unrelated of [otherChecks([build("second", "success")], null), otherChecks([], [status(2, "success")])]) {
+      t.setChecks(unrelated);
+      await recoverCiSkippedRuns(t.deps, 0);
+      assert.equal(t.db.runsOfPr(1, 4).length, 1);
+    }
+    t.setChecks(source === "status" ? otherChecks([], [status(1, "success")]) : otherChecks([build("first", "success")], []));
+    await recoverCiSkippedRuns(t.deps, 0);
+    assert.equal(t.db.runsOfPr(1, 4).length, 2);
+  });
+}
+
+test("dispatch skips a recovered test when its author makes the PR a draft", async () => {
+  const t = setup(otherChecks([run("build", "completed", "failure")], []));
+  t.db.updateRun(t.id, { automatic: 1 });
+  await t.ask();
+  t.setChecks(otherChecks([run("build", "completed", "success")], []));
+  await recoverCiSkippedRuns(t.deps, 0);
+  const replacement = t.db.runsOfPr(1, 4)[0]!;
+  assert.notEqual(replacement.id, t.id);
+  t.pull.draft = true;
+  const jobId = t.db.jobOfRun(replacement.id)!.id;
+  startJob(t.db, jobId);
+  const { internalToken } = await import("../src/server/internal.ts");
+  const { createApp } = await import("../src/server/app.ts");
+  const res = await createApp(t.deps).request(`/internal/runs/${replacement.id}/await-checks`, {
+    method: "POST", headers: { Authorization: `Bearer ${internalToken(t.deps.config.sessionSecret)}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ jobId }),
+  });
+  assert.deepEqual(await res.json(), { step: "skipped" });
 });

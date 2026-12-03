@@ -1006,9 +1006,10 @@ export class Db {
   }
 
   /** The replacement is the claim. A competing recovery sees it before it can create its own. */
-  claimCiRecovery(skippedId: number, project: Project, run: Parameters<Db["createRun"]>[0]): { runId: number; waiting: number | null } | undefined {
+  claimCiRecovery(skippedId: number, project: Project, run: Parameters<Db["createRun"]>[0], validate: () => void): { runId: number; waiting: number | null } | undefined {
     this.sql.exec("begin immediate");
     try {
+      validate();
       const skipped = this.runsOfPr(run.project_id, run.pr, 1)[0];
       const current = this.project(run.project_id);
       if (skipped?.id !== skippedId || skipped.status !== "done" || skipped.outcome !== "SKIP"

@@ -4,7 +4,7 @@ import type { Config } from "./config.ts";
 import type { Db, Job, Project, Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
 import { applyGate, approvedHead, automaticTestAllowed, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, runComment, upsertComment, withPrLock } from "./gate.ts";
-import type { Github, LinkedIssue, OtherChecks } from "./github.ts";
+import type { CheckIdentity, Github, LinkedIssue, OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
 import { linearIssues } from "./linear.ts";
@@ -199,7 +199,7 @@ export function ciStep(c: OtherChecks, ageMs: number): CiStep {
 }
 
 /** A run whose PR failed its other checks ends as SKIP, without a sandbox; a held PR stays held for a person. */
-async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: string, failed: string[], log: (s: string) => void): Promise<void> {
+async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: string, failed: (string | CheckIdentity)[], log: (s: string) => void): Promise<void> {
   d.db.updateRun(run.id, { status: "done", outcome: "SKIP", error: reason, ci_failed: JSON.stringify(failed), finished: new Date().toISOString() });
   log(`skipped: ${reason}`);
   const gate = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
@@ -260,7 +260,7 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
     return "go";
   }
   if (step.kind === "skip") {
-    await skipForChecks(d, p, run, step.reason, checks?.failed ?? [], log);
+    await skipForChecks(d, p, run, step.reason, checks?.observations?.filter((o) => o.result === "failed").map((o) => o.check) ?? checks?.failed ?? [], log);
     return "skipped";
   }
   const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1) ?? "";
