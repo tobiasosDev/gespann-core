@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
+import { installationEvent } from "../src/server/installations.ts";
 import { Db } from "../src/server/db.ts";
 import type { ServerModule, SignInMethod } from "../src/server/extension.ts";
 import { type Github, Github as GithubImpl, GithubError, type UserToken } from "../src/server/github.ts";
@@ -290,4 +291,36 @@ test("operator revocation ends browser and agent credentials and prevents OAuth 
   assert.equal(db.refreshOAuthToken(oauth.refresh, "client", () => true), "unknown");
   assert.deepEqual(db.repos(1), []);
   assert.equal(db.githubToken(1), null);
+});
+
+test("a GitHub outage preserves confirmed reads for at most four hours", async () => {
+  const { db, gh, server, viaGithub } = setup();
+  const headers = { Cookie: `gs=${cookies(await viaGithub("", false)).gs}` };
+  const project = db.createProject({ owner_id: 1, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
+  gh.userRepos = async () => { throw new GithubError(503, "unavailable"); };
+  const age = (hours: number) => db.sql.prepare("update users set repos_synced = ?").run(new Date(Date.now() - hours * 3_600_000).toISOString());
+  age(3);
+  assert.equal((await server.request(`/api/projects/${project}`, { headers })).status, 200);
+  age(4);
+  assert.equal((await server.request(`/api/projects/${project}`, { headers })).status, 503);
+  assert.deepEqual(db.projects(1), []);
+});
+
+test("a member event preserves other grants and the next request restores confirmed access", async () => {
+  const { db, gh, server, viaGithub } = setup();
+  const headers = { Cookie: `gs=${cookies(await viaGithub("", false)).gs}` };
+  const project = db.createProject({ owner_id: 1, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
+  const [shop] = db.repos(1);
+  assert.ok(shop);
+  const grants = [shop, { ...shop, repo_id: 2, full_name: "acme/other" }];
+  db.setRepos(1, grants);
+  const peer = db.upsertUser({ github_id: 8, login: "peer", name: null, avatar: null });
+  db.setRepos(peer.id, grants);
+  const remove = (repository?: { id: number }) => installationEvent(db, () => gh as unknown as Github, "member", { action: "removed", member: { id: 7 }, repository });
+  await remove({ id: 1 });
+  assert.deepEqual(db.repos(1).map(r => r.repo_id), [2]);
+  assert.equal(db.repos(peer.id).length, 2);
+  assert.equal((await server.request(`/api/projects/${project}`, { headers })).status, 200);
+  await remove();
+  assert.equal(db.repos(1).length, 1, "a delivery without a repository cannot remove a grant");
 });

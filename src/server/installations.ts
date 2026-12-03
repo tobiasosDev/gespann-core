@@ -9,15 +9,13 @@ export async function installationEvent(db: Db, github: () => Github, event: str
   type Repo = { id: number; full_name?: string };
   const repo = payload.repository as Repo | undefined;
   const member = (payload.member as { id?: number } | undefined)?.id;
-  if ((event === "member" || event === "membership") && action === "removed" && member) db.removeMember(member, repo?.id ?? null, installation);
-  if (event === "organization" && action === "member_removed") {
-    const user = (payload.membership as { user?: { id?: number } } | undefined)?.user;
-    if (user?.id) db.removeMember(user.id, null, installation);
+  if (event === "member" && action === "removed" && member && repo?.id) db.removeMember(member, { repoId: repo.id, installation });
+  if ((event === "membership" && action === "removed") || (event === "organization" && action === "member_removed")) {
+    const userId = event === "membership" ? member : (payload.membership as { user?: { id?: number } } | undefined)?.user?.id;
+    const account = (payload.organization as { login?: string } | undefined)?.login;
+    if (userId && (installation || account)) db.removeMember(userId, installation ? { installation } : { account });
   }
-  if (event === "repository" && action === "privatized" && repo) {
-    db.invalidateAccess();
-    db.sql.prepare("delete from user_repos where repo_id = ?").run(repo.id);
-  }
+  if (event === "repository" && action === "privatized" && repo?.id) db.privatizeRepo(repo.id);
   if (!installation) return;
   if (event === "installation" && (action === "deleted" || action === "suspend")) {
     db.disconnectInstallation(installation, null);

@@ -39,6 +39,8 @@ export interface User {
   avatar: string | null;
   /** When GitHub last reported this user's repositories (sign-in). */
   repos_synced?: string | null;
+  repos_dirty?: string | null;
+  repos_outage?: number;
   /** Where gespann sends this user's mail; null until a sign-in brought one or the user confirmed one. */
   email?: string | null;
   /** Who vouched for `email`: `github`, another sign-in's id, or `user` (confirmed by a link in a mail). */
@@ -61,6 +63,16 @@ export interface AlertStreak {
 }
 
 export const REPO_MAX_AGE = 5 * 60_000;
+export const REPO_READ_GRACE = 4 * 3_600_000;
+
+// Called inside the grant queries as well as the HTTP check, so expiry applies on every path.
+function readableGrants(alias: string) {
+  return `${alias}.repos_synced > ? and (${alias}.repos_outage = 1 or ${alias}.repos_synced > ?)`;
+}
+function readCutoffs() {
+  const at = Date.now();
+  return [new Date(at - REPO_READ_GRACE).toISOString(), new Date(at - REPO_MAX_AGE).toISOString()];
+}
 
 export interface UserRepo {
   repo_id: number;
@@ -376,6 +388,8 @@ export class Db {
       ["codex_account", "text"],
       ["codex_model", "text"],
       ["repos_synced", "text"],
+      ["repos_dirty", "text"],
+      ["repos_outage", "integer not null default 0"],
       ["max_jobs", "integer"],
       ["job_cap", "integer"],
       ["job_priority", "integer"],
@@ -691,14 +705,15 @@ export class Db {
   }
 
   /** Atomically replace the complete grant list after a successful GitHub read. */
-  setRepos(userId: number, list: UserRepo[], snapshot?: { revision?: string; previous?: string | null; started: number }): void {
+  setRepos(userId: number, list: UserRepo[], snapshot?: { revision?: string; previous?: string | null; dirty?: string | null; started: number }): void {
     this.sql.exec("begin immediate");
     try {
-      if (snapshot && (snapshot.revision !== this.setting("access_revision") || snapshot.previous !== this.user(userId)?.repos_synced || Date.now() - snapshot.started >= REPO_MAX_AGE)) {
+      const user = this.user(userId);
+      if (snapshot && (snapshot.dirty !== user?.repos_dirty || snapshot.revision !== this.setting("access_revision") || snapshot.previous !== user?.repos_synced || Date.now() - snapshot.started >= REPO_MAX_AGE)) {
         throw new Error("Repository access changed during the check. Try again.");
       }
       this.run("delete from user_repos where user_id = ?", userId);
-      this.run("update users set repos_synced = ? where id = ?", snapshot ? new Date(snapshot.started).toISOString() : now(), userId);
+      this.run("update users set repos_synced = ?, repos_dirty = null, repos_outage = 0 where id = ?", snapshot ? new Date(snapshot.started).toISOString() : now(), userId);
       for (const r of list) {
         this.run(
           "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch) values (?, ?, ?, ?, ?, ?, ?)",
@@ -723,13 +738,37 @@ export class Db {
     this.setSetting("access_revision", randomBytes(16).toString("hex"));
   }
 
-  removeMember(githubId: number, repoId: number | null, installation: number | null = null): void {
-    this.invalidateAccess();
-    this.run("delete from user_repos where user_id = (select id from users where github_id = ?) and (? is null or repo_id = ?) and (? is null or installation_id = ?)", githubId, repoId, repoId, installation, installation);
+  /** The deletion and refresh marker must become visible together, including to other server processes. */
+  removeMember(githubId: number, scope?: { repoId?: number; installation?: number; account?: string }): void {
+    const user = this.one<User>("select * from users where github_id = ?", githubId);
+    if (!user) return;
+    this.sql.exec("begin immediate");
+    try {
+      this.run("update users set repos_dirty = ? where id = ?", randomBytes(16).toString("hex"), user.id);
+      this.run("delete from user_repos where user_id = ? and (? is null or repo_id = ?) and (? is null or installation_id = ?) and (? is null or account = ? collate nocase)",
+        user.id, scope?.repoId ?? null, scope?.repoId ?? null, scope?.installation ?? null, scope?.installation ?? null, scope?.account ?? null, scope?.account ?? null);
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  privatizeRepo(repoId: number): void {
+    this.sql.exec("begin immediate");
+    try {
+      this.invalidateAccess();
+      this.run("update users set repos_dirty = ? where id in (select user_id from user_repos where repo_id = ?)", randomBytes(16).toString("hex"), repoId);
+      this.run("delete from user_repos where repo_id = ?", repoId);
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
   }
 
   revokeUserAccess(githubId: number): void {
-    this.removeMember(githubId, null);
+    this.removeMember(githubId);
     this.run("delete from sessions where user_id = (select id from users where github_id = ?)", githubId);
     this.run("delete from api_tokens where user_id = (select id from users where github_id = ?)", githubId);
     this.run("update users set github_token = null, repos_synced = null where github_id = ?", githubId);
@@ -760,7 +799,7 @@ export class Db {
   }
 
   repos(userId: number): UserRepo[] {
-    return this.all<UserRepo>("select repo_id, installation_id, account, full_name, private, default_branch from user_repos where user_id = ? and exists (select 1 from users where id = user_id and repos_synced > ?) order by account, full_name", userId, new Date(Date.now() - REPO_MAX_AGE).toISOString());
+    return this.all<UserRepo>(`select repo_id, installation_id, account, full_name, private, default_branch from user_repos where user_id = ? and exists (select 1 from users u where u.id = user_id and ${readableGrants("u")}) order by account, full_name`, userId, ...readCutoffs());
   }
 
   /** The one user of a lite instance (login `local`), created when missing. */
@@ -775,10 +814,10 @@ export class Db {
    */
   projects(userId: number): Project[] {
     return this.all<Project>(
-      "select p.* from projects p where (p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r join users u on u.id = r.user_id where r.repo_id = p.repo_id and r.user_id = ? and u.repos_synced > ?)) order by p.repo",
+      `select p.* from projects p where (p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r join users u on u.id = r.user_id where r.repo_id = p.repo_id and r.user_id = ? and ${readableGrants("u")})) order by p.repo`,
       userId,
       userId,
-      new Date(Date.now() - REPO_MAX_AGE).toISOString(),
+      ...readCutoffs(),
     );
   }
 
@@ -797,7 +836,7 @@ export class Db {
 
   canSee(userId: number, p: Project): boolean {
     if (p.source !== null) return p.owner_id === userId;
-    return !!this.one("select 1 from user_repos r join users u on u.id = r.user_id where r.user_id = ? and r.repo_id = ? and u.repos_synced > ?", userId, p.repo_id, new Date(Date.now() - REPO_MAX_AGE).toISOString());
+    return !!this.one(`select 1 from user_repos r join users u on u.id = r.user_id where r.user_id = ? and r.repo_id = ? and ${readableGrants("u")}`, userId, p.repo_id, ...readCutoffs());
   }
 
   /** The lite project of the git repository at this path. */

@@ -16,7 +16,7 @@ import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches } from "./branches.ts";
 import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
-import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
+import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
 import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
@@ -213,16 +213,33 @@ export function createApp(d: AppDeps): Hono<Env> {
     c.header("Referrer-Policy", "same-origin");
   });
 
-  const access = async (user: User, write = false) => {
+  // Only a failed read starts a retry. A removal changes repos_dirty and bypasses the backoff.
+  const retries = new Map<number, ReturnType<typeof setTimeout>>();
+  const access = async (user: User, write = false, allowGrace = true): Promise<"ok" | "failed" | "relink"> => {
     if (!allowed(user.login)) return "relink";
     const age = Date.now() - Date.parse(user.repos_synced ?? "");
-    // New sign-ins keep a token for live checks before writes. During upgrade the last
-    // sign-in can cover simultaneous requests for five seconds before a reconnect is needed.
-    if (age >= 0 && age < (write ? 5_000 : REPO_MAX_AGE) && !(write && db.githubToken(user.id))) return "ok";
+    if (!user.repos_dirty && age >= 0 && age < (write ? 5_000 : REPO_MAX_AGE) && !(write && db.githubToken(user.id))) return "ok";
+    const read = !write && allowGrace;
+    if (read && user.repos_outage && !user.repos_dirty && retries.has(user.id) && age >= 0 && age < REPO_READ_GRACE) return "ok";
     const result = await refreshRepos(user.id, user.github_id, false);
     const current = db.user(user.id);
-    if (result === "ok" && (!current || !allowed(current.login))) return "relink";
-    return result;
+    if (!current || !allowed(current.login)) return "relink";
+    if (result !== "unavailable") {
+      if (result !== "ok") db.sql.prepare("update users set repos_outage = 0 where id = ?").run(user.id);
+      return result;
+    }
+    const confirmedAge = Date.now() - Date.parse(current.repos_synced ?? "");
+    if (!read || !(confirmedAge >= 0 && confirmedAge < REPO_READ_GRACE) || !db.githubToken(user.id)) return "failed";
+    db.sql.prepare("update users set repos_outage = 1 where id = ?").run(user.id);
+    if (!retries.has(user.id)) {
+      const timer = setTimeout(() => {
+        retries.delete(user.id);
+        const latest = db.user(user.id);
+        if (latest?.repos_outage) void access(latest).catch((err: Error) => logError("repository access retry", err));
+      }, 60_000);
+      retries.set(user.id, timer.unref());
+    }
+    return "ok";
   };
 
   const setupAccessibleProjects = async (user: User) => {
@@ -298,7 +315,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     c.header("Allow", "POST");
     return c.json({ error: "POST JSON-RPC messages to this endpoint" }, 405);
   });
-  mountOAuth(app, { config, db, access });
+  mountOAuth(app, { config, db, access: (user) => access(user, false, false) });
   // Other discovery documents: 404, not the web app.
   app.get("/.well-known/*", (c) => c.json({ error: "not found" }, 404));
 

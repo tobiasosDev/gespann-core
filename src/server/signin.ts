@@ -42,15 +42,15 @@ export function signInMethods(methods: SignInMethod[] | undefined): SignInMethod
 }
 
 /** Reads the repositories this GitHub user can access through the app, as at every sign-in. */
-export async function syncRepos(db: Db, gh: Github, token: string, userId: number): Promise<void> {
+export async function syncRepos(db: Db, gh: Github, token: string, userId: number, signal?: AbortSignal): Promise<void> {
   const revision = db.setting("access_revision");
-  const previous = db.user(userId)?.repos_synced;
+  const user = db.user(userId);
   const started = Date.now();
   const repos = [];
-  for (const i of await gh.userInstallations(token)) {
-    for (const r of await gh.userRepos(token, i.id)) repos.push({ repo_id: r.id, installation_id: i.id, account: i.account, full_name: r.full_name, private: r.private, default_branch: r.default_branch });
+  for (const i of await gh.userInstallations(token, signal)) {
+    for (const r of await gh.userRepos(token, i.id, signal)) repos.push({ repo_id: r.id, installation_id: i.id, account: i.account, full_name: r.full_name, private: r.private, default_branch: r.default_branch });
   }
-  db.setRepos(userId, repos, { revision, previous, started });
+  db.setRepos(userId, repos, { revision, previous: user?.repos_synced, dirty: user?.repos_dirty, started });
 }
 
 const mac = (config: Config, s: string) => createHmac("sha256", config.sessionSecret).update(`signin:${s}`).digest("base64url");
@@ -98,7 +98,7 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
    * longer takes the token, "failed" when GitHub could not be asked (the token stays). One at a time
    * per user: GitHub accepts each refresh token once.
    */
-  const inflight = new Map<number, Promise<"ok" | "relink" | "failed">>();
+  const inflight = new Map<number, Promise<"ok" | "relink" | "failed" | "unavailable">>();
   const refresh = (userId: number, githubId: number, rotate = true) => {
     let p = inflight.get(userId);
     if (!p) {
@@ -107,31 +107,32 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
     }
     return p;
   };
-  const refreshOnce = async (userId: number, githubId: number, rotate: boolean): Promise<"ok" | "relink" | "failed"> => {
+  const refreshOnce = async (userId: number, githubId: number, rotate: boolean): Promise<"ok" | "relink" | "failed" | "unavailable"> => {
     let sealed = db.githubToken(userId);
     if (!sealed) return "relink";
     try {
       const gh = d.github();
+      const signal = AbortSignal.timeout(5_000);
       let token = JSON.parse(open(config.sessionSecret, sealed)) as UserToken;
       let u;
       if (!rotate) {
         try {
-          u = await gh.user(token.access);
+          u = await gh.user(token.access, signal);
         } catch (err) {
           if (!(err instanceof GithubError && err.status === 401 && token.refresh)) throw err;
         }
       }
       if (!u && token.refresh) {
-        token = await gh.refreshUserToken(token.refresh);
+        token = await gh.refreshUserToken(token.refresh, signal);
         // A GitHub sign-in meanwhile stored a newer token: keep that one.
         if (!db.swapGithubToken(userId, sealed, seal(config.sessionSecret, JSON.stringify(token)))) return "failed";
         sealed = db.githubToken(userId) ?? "";
       }
-      u ??= await gh.user(token.access);
+      u ??= await gh.user(token.access, signal);
       if (u.id !== githubId) throw new GithubError(401, "unexpected GitHub account");
       db.upsertUser({ github_id: u.id, login: u.login, name: u.name, avatar: u.avatar_url });
       if (db.githubToken(userId) !== sealed) return "failed";
-      await syncRepos(db, gh, token.access, userId);
+      await syncRepos(db, gh, token.access, userId, signal);
       return "ok";
     } catch (err) {
       // GitHub refused the token (a bad refresh token answers 400): link again. Anything else, e.g. a
@@ -139,8 +140,11 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
       const refused = err instanceof GithubError && (err.status === 400 || err.status === 401);
       console.error(JSON.stringify({ level: "warn", at: "sign-in github token", userId, refused, message: err instanceof Error ? err.message : String(err) }));
       // A refusal of a token a GitHub sign-in has since replaced: the newer one may work, try again.
+      const unavailable = err instanceof GithubError ? err.status >= 500 || err.status === 429 :
+        err instanceof TypeError || (err instanceof Error && err.name === "TimeoutError");
+      if (unavailable && db.githubToken(userId) === sealed) return "unavailable";
       if (!refused || !db.swapGithubToken(userId, sealed, null)) return "failed";
-      db.removeMember(githubId, null);
+      db.removeMember(githubId);
       return "relink";
     }
   };
@@ -175,7 +179,7 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
     }
     const user = db.identityUser(m.id, who.subject);
     const refreshed = user ? await refresh(user.id, user.github_id) : "relink";
-    if (refreshed === "failed") return c.redirect("/?signin=failed");
+    if (refreshed === "failed" || refreshed === "unavailable") return c.redirect("/?signin=failed");
     if (user && refreshed === "ok") {
       const fresh = db.user(user.id);
       if (!fresh || !d.allowed(fresh.login)) return c.redirect("/?closed=1");

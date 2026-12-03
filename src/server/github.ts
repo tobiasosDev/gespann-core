@@ -200,14 +200,15 @@ export class Github {
   }
 
   /** A new user token for a refresh token. GitHub accepts each refresh token once. */
-  async refreshUserToken(refresh: string): Promise<UserToken> {
-    return this.userToken({ grant_type: "refresh_token", refresh_token: refresh });
+  async refreshUserToken(refresh: string, signal?: AbortSignal): Promise<UserToken> {
+    return this.userToken({ grant_type: "refresh_token", refresh_token: refresh }, signal);
   }
 
-  private async userToken(grant: Record<string, string>): Promise<UserToken> {
+  private async userToken(grant: Record<string, string>, signal?: AbortSignal): Promise<UserToken> {
     const res = await this.fetchImpl("https://github.com/login/oauth/access_token", {
       method: "POST",
       headers: { Accept: "application/json", "Content-Type": "application/json", "User-Agent": "gespann" },
+      signal,
       body: JSON.stringify({ client_id: this.app.clientId, client_secret: this.app.clientSecret, ...grant }),
     });
     // GitHub answers a refused code or refresh token with 200 and `error`; other statuses are outages.
@@ -222,8 +223,8 @@ export class Github {
     return { access, refresh: text(r.refresh_token) };
   }
 
-  async user(userToken: string): Promise<{ id: number; login: string; name: string | null; avatar_url: string; email?: string | null }> {
-    return request(userToken, "GET", "/user", undefined, this.fetchImpl);
+  async user(userToken: string, signal?: AbortSignal): Promise<{ id: number; login: string; name: string | null; avatar_url: string; email?: string | null }> {
+    return request(userToken, "GET", "/user", undefined, this.fetchImpl, signal);
   }
 
   /**
@@ -242,16 +243,16 @@ export class Github {
   }
 
   /** Installations of this app the user can access. */
-  async userInstallations(userToken: string): Promise<{ id: number; account: string }[]> {
-    const r = await request<{ installations: { id: number; suspended_at?: string | null; account: { login: string } }[] }>(userToken, "GET", "/user/installations?per_page=100", undefined, this.fetchImpl);
+  async userInstallations(userToken: string, signal?: AbortSignal): Promise<{ id: number; account: string }[]> {
+    const r = await request<{ installations: { id: number; suspended_at?: string | null; account: { login: string } }[] }>(userToken, "GET", "/user/installations?per_page=100", undefined, this.fetchImpl, signal);
     return r.installations.filter((i) => !i.suspended_at).map((i) => ({ id: i.id, account: i.account.login }));
   }
 
   /** Repositories of one installation that this user can access (user token). */
-  async userRepos(userToken: string, installationId: number): Promise<{ id: number; full_name: string; default_branch: string; private: boolean }[]> {
+  async userRepos(userToken: string, installationId: number, signal?: AbortSignal): Promise<{ id: number; full_name: string; default_branch: string; private: boolean }[]> {
     const out: { id: number; full_name: string; default_branch: string; private: boolean }[] = [];
     for (let page = 1; ; page++) {
-      const r = await request<{ repositories: typeof out }>(userToken, "GET", `/user/installations/${installationId}/repositories?per_page=100&page=${page}`, undefined, this.fetchImpl);
+      const r = await request<{ repositories: typeof out }>(userToken, "GET", `/user/installations/${installationId}/repositories?per_page=100&page=${page}`, undefined, this.fetchImpl, signal);
       out.push(...r.repositories);
       if (r.repositories.length < 100) break;
     }
