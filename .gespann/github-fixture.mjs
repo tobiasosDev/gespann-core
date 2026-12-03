@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { renderCommentMarkdown } from "/opt/fixture/comment-renderer/comment-markdown.mjs";
+import { createLifecycle } from "./github-lifecycle.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo } from "./fixture-setup.mjs";
 import { performancePr } from "./fixture-goal.mjs";
@@ -32,16 +33,16 @@ export const retentionPulls = [
 export const user = { id: 1001, login: "acceptance-tester", name: "Acceptance Tester", avatar_url: "" };
 export const mailUser = { id: 1003, login: "acceptance-mail", name: "Acceptance Mail", avatar_url: "" };
 export const guest = { id: 1002, login: "acceptance-guest", name: "Acceptance Guest", avatar_url: "" };
-export const repositories = [
+const seededRepositories = [
   { id: 2001, full_name: demoRepo, private: true, default_branch: "main" },
   { id: 2002, full_name: `${owner}/extra-demo`, private: true, default_branch: "main" },
 ];
 if (process.env.ACCEPTANCE_QUEUE_PROJECT === "1") {
-  repositories.push({ id: 2003, full_name: `${owner}/queue-demo`, private: true, default_branch: "main" });
-  if (process.env.ACCEPTANCE_MODULE_QUEUE === "1") repositories.push({ id: 2004, full_name: `${owner}/guest-demo`, private: true, default_branch: "main" });
+  seededRepositories.push({ id: 2003, full_name: `${owner}/queue-demo`, private: true, default_branch: "main" });
+  if (process.env.ACCEPTANCE_MODULE_QUEUE === "1") seededRepositories.push({ id: 2004, full_name: `${owner}/guest-demo`, private: true, default_branch: "main" });
 }
-if (process.env.ACCEPTANCE_REDIS === "1") repositories.push(redisDemo);
-export const repoAccess = repositories.map((r) => ({
+if (process.env.ACCEPTANCE_REDIS === "1") seededRepositories.push(redisDemo);
+export const repoAccess = seededRepositories.map((r) => ({
   repo_id: r.id, installation_id: installation, account: owner,
   full_name: r.full_name, private: r.private, default_branch: r.default_branch,
 }));
@@ -81,13 +82,11 @@ const escape = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<",
 
 export function createGithubFixture(origin, commits, stateFile, { compareDemo, demoFile }) {
   const saved = JSON.parse(readOptional(stateFile) ?? "{}");
-  for (const repo of repositories) {
-    if (typeof saved.visibility?.[repo.full_name] === "boolean") repo.private = saved.visibility[repo.full_name];
-  }
+  const repositories = seededRepositories.map((repo) => ({ ...repo }));
   const routing = process.env.ACCEPTANCE_ROUTING_PROFILE === "1" || process.env.ACCEPTANCE_MODULE_QUEUE === "1";
   const ownerCapScenario = process.env.ACCEPTANCE_JOB_CAP === "1";
   const accounts = routing || process.env.ACCEPTANCE_ALLOWLIST === "1" ? [user, guest, mailUser] : [user, mailUser];
-  const tokenFor = (account) => `fixture-user-token-${account.id}`;
+  const lifecycle = createLifecycle(saved.lifecycle ?? {}, repositories, installation);
   const oauthCodes = new Map();
   const supportsIssueGoals = process.env.ACCEPTANCE_ISSUE_GOALS === "1";
   const supportsUpstreamCi = process.env.ACCEPTANCE_UPSTREAM_CI === "1";
@@ -116,11 +115,13 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     url: `${origin}${issuePath}`,
     repository: { nameWithOwner: demoRepo },
   };
-  const pulls = repositories.filter(({ id }) => routing || id === repositories[0].id || id === redisDemo.id).map(({ id, full_name: repo }) => {
+  const pulls = repositories.filter(({ id }) => routing || id === repositories[0].id || id === redisDemo.id).map((repository) => {
+    const { id } = repository;
+    const repo = id === repositories[0].id ? demoRepo : repository.full_name;
     const state = repo === demoRepo ? saved : (saved.otherRepos?.[repo] ?? (id === 2002 ? saved.extra : undefined) ?? {});
     const pullPath = `${prefix}/${repo}/pull/42`;
     return {
-      repo, id, pullPath, apiRepo: `/repos/${repo}`,
+      get repo() { return repository.full_name; }, id, pullPath, get apiRepo() { return `/repos/${repository.full_name}`; },
       checks: new Map(state.checks), comments: new Map(state.comments),
       pr: {
         number: 42, node_id: `fixture-pr-42-${id}`, title: "Show the demo PR heading",
@@ -130,8 +131,8 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         },
         draft: state.draft ?? false, state: "open", labels: state.labels ?? [],
         author_association: state.authorAssociation ?? "MEMBER",
-        base: { sha: state.base ?? commits.base, ref: supportsBranches && state.baseRef === "release" ? "release" : "main", repo: { id, full_name: repo } },
-        head: { sha: commits.head, ref: "demo-pr-42", repo: { id: state.fork ? 3001 : id, full_name: state.fork ? "fixture-contributor/gespann-demo" : repo } },
+        base: { sha: state.base ?? commits.base, ref: supportsBranches && state.baseRef === "release" ? "release" : "main", repo: { id, get full_name() { return repository.full_name; } } },
+        head: { sha: commits.head, ref: "demo-pr-42", repo: { id: state.fork ? 3001 : id, full_name: state.fork ? "fixture-contributor/gespann-demo" : repository.full_name } },
         html_url: `${origin}${pullPath}`,
       },
     };
@@ -139,6 +140,9 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   const [demoPull, ...otherPulls] = pulls;
   const quotePulls = new Map(quoteScenarios.filter(({ number }) => commits.quoteHeads[number]).map((scenario) => [scenario.number, scenario]));
   const scenarioPulls = new Map([mixedRepairPr, setupRepairPr, performancePr].filter(({ number }) => commits.scenarioHeads[number]).map((scenario) => [scenario.number, scenario]));
+  for (const repo of repositories) {
+    if (typeof saved.visibility?.[repo.full_name] === "boolean") repo.private = saved.visibility[repo.full_name];
+  }
   const callback = `${origin}/auth/github/callback`;
 
   function save() {
@@ -147,12 +151,13 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       base: pr.base.sha, baseRef: pr.base.ref, draft: pr.draft, labels: pr.labels, fork: pr.head.repo.full_name !== pr.base.repo.full_name, authorAssociation: pr.author_association, checks: [...checks], comments: [...comments],
     });
     const otherRepos = Object.fromEntries(otherPulls.map((pull) => [pull.repo, state(pull)]));
-    writeFileSync(temp, JSON.stringify({ ...state(demoPull), providerChanged, imagesEnabled, issueLinked, linearNamed, jiraNamed, cloudNamed, upstreamOverrides: [...upstreamOverrides], otherRepos, visibility: Object.fromEntries(repositories.map((repo) => [repo.full_name, repo.private])) }));
+    writeFileSync(temp, JSON.stringify({ ...state(demoPull), providerChanged, imagesEnabled, issueLinked, linearNamed, jiraNamed, cloudNamed, lifecycle: lifecycle.snapshot(), upstreamOverrides: [...upstreamOverrides], otherRepos, visibility: Object.fromEntries(repositories.map((repo) => [repo.full_name, repo.private])) }));
     renameSync(temp, stateFile);
   }
 
   let nextCheckoutToken = 0;
   const checkoutTokens = new Set();
+  const tokenForInstallation = (id) => id === installation ? installationToken : `${installationToken}-${id}`;
   async function api(target, options = {}) {
     const url = new URL(target);
     const path = url.pathname;
@@ -169,31 +174,44 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       return json({ error_description: "Invalid fixture OAuth code" }, 400);
     }
     if (url.origin !== "https://api.github.com") return json({ message: "External requests are unavailable in the fixture" }, 404);
-    if (path === `/app/installations/${installation}/access_tokens` && method === "POST") {
+    const tokenRequest = path.match(/^\/app\/installations\/(\d+)\/access_tokens$/);
+    if (tokenRequest && method === "POST") {
+      const id = Number(tokenRequest[1]);
+      if (!lifecycle.knowsInstallation(id)) return json({ message: "Installation not found" }, 404);
       if (data.repository_ids) {
-        const selected = repositories.filter((repo) => data.repository_ids.includes(repo.id));
+        const selected = lifecycle.reposFor(id).filter((repo) => data.repository_ids.includes(repo.id));
         const token = `fixture-checkout-token-${++nextCheckoutToken}`;
         checkoutTokens.add(`Bearer ${token}`);
         return json({ token, repositories: selected, permissions: { contents: "read" } });
       }
-      return json({ token: installationToken, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+      return json({ token: tokenForInstallation(id), expires_at: new Date(Date.now() + 3_600_000).toISOString() });
     }
     const bearer = options.headers?.Authorization;
     if (method === "DELETE" && path === "/installation/token") {
       return checkoutTokens.delete(bearer) ? new Response(null, { status: 204 }) : json({ message: "Invalid checkout token" }, 401);
     }
-    const account = accounts.find((account) => bearer === `Bearer ${tokenFor(account)}`);
+    const account = accounts.find((account) => bearer === `Bearer ${lifecycle.tokenFor(account)}`);
     if (account && method === "GET") {
       if (path === "/user") return json(account);
-      if (path === "/user/installations") return json({ installations: [{ id: installation, account: { login: owner } }] });
-      if (path === `/user/installations/${installation}/repositories`) return json({ repositories });
+      if (path === "/user/installations") return json({ installations: lifecycle.installationsFor(account) });
+      const userRepos = path.match(/^\/user\/installations\/(\d+)\/repositories$/);
+      if (userRepos) return json({ repositories: lifecycle.reposFor(Number(userRepos[1]), account) });
     }
-    if (bearer !== `Bearer ${installationToken}`) return json({ message: "Invalid fixture token" }, 401);
-    if (method === "GET" && path === "/installation/repositories") return json({ repositories });
+    const requestedInstallation = repositories.find((repo) => path === `/repos/${repo.full_name}/installation`);
+    if (method === "GET" && requestedInstallation) {
+      const installed = lifecycle.repoInstallation(requestedInstallation);
+      return installed ? json(installed) : json({ message: "Installation not found" }, 404);
+    }
+    const id = [installation, lifecycle.idFor(repositories[0])].find((id) => bearer === `Bearer ${tokenForInstallation(id)}`);
+    if (!id || !lifecycle.knowsInstallation(id)) return json({ message: "Invalid fixture token" }, 401);
+    const accessible = lifecycle.reposFor(id);
+    if (method === "GET" && path === "/installation/repositories") return json({ repositories: accessible });
+    const metadata = accessible.find((repo) => path === `/repos/${repo.full_name}`);
+    if (method === "GET" && metadata) return json(metadata);
     const repositoryById = path.match(/^\/repositories\/(\d+)$/);
     if (method === "GET" && repositoryById) {
       if (process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
-      const repo = repositories.find((item) => item.id === Number(repositoryById[1]));
+      const repo = accessible.find((item) => item.id === Number(repositoryById[1]));
       return repo ? json(repo) : json({ message: "Not Found" }, 404);
     }
     if (method === "POST" && path === "/graphql") {
@@ -215,7 +233,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       }
     }
     const pull = pulls.find(({ apiRepo }) => path.startsWith(`${apiRepo}/`));
-    if (!pull) return json({ message: `No fixture endpoint for ${method} ${path}` }, 404);
+    if (!pull || !accessible.some((repo) => repo.id === pull.id)) return json({ message: `No fixture endpoint for ${method} ${path}` }, 404);
     const { apiRepo, pr, checks, comments } = pull;
     const pullMatch = path.slice(apiRepo.length).match(/^\/pulls\/(\d+)(\/files)?$/);
     const scenarioPull = pull === demoPull && pullMatch && scenarioPulls.get(Number(pullMatch[1]));
@@ -326,12 +344,12 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       </form>`, error ? 401 : 200);
   }
 
-  function webhook(event, pull, payload) {
+  function webhook(event, pull, payload, installationId = lifecycle.idFor(pull)) {
     const body = JSON.stringify({
-      ...payload,
       repository: { id: pull.id, full_name: pull.repo, private: repositories.find((repo) => repo.id === pull.id)?.private },
       sender: { ...user, type: "User" },
-      installation: { id: installation },
+      installation: { id: installationId },
+      ...payload,
     });
     const signature = createHmac("sha256", githubAppSettings.webhookSecret).update(body).digest("hex");
     return new Request(`${origin}/github/webhook`, {
@@ -401,7 +419,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
             return loginForm(state, "Use a fixture login and its fixture password.");
           }
           const code = randomBytes(24).toString("hex");
-          oauthCodes.set(code, tokenFor(account));
+          oauthCodes.set(code, lifecycle.tokenFor(account));
           setTimeout(() => oauthCodes.delete(code), 600_000).unref();
           const url = new URL(callback);
           url.searchParams.set("code", code);
@@ -410,6 +428,44 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         }
       }
       return new Response("Invalid OAuth request", { status: 400 });
+    }
+    if (pathname === `${prefix}/lifecycle`) {
+      const path = `${prefix}/lifecycle`;
+      const repo = repositories[0];
+      if (request.method === "POST") {
+        if (request.headers.get("origin") !== origin) return new Response("Invalid origin", { status: 403 });
+        const form = await request.formData();
+        const account = accounts.find(({ login }) => login === form.get("account"));
+        const action = form.get("action");
+        if (!account) return new Response("Choose a fixture account", { status: 400 });
+        const fork = demoPull.pr.head.repo.full_name !== demoPull.repo;
+        const change = lifecycle.change(action, account);
+        if (!change) return new Response("This lifecycle action is unavailable in the current state", { status: 409 });
+        if (!fork) demoPull.pr.head.repo.full_name = repo.full_name;
+        save();
+        if (action !== "transfer" || !form.has("sign-in-only")) {
+          const response = await deliver(webhook(change.event, demoPull, change.payload, change.installation));
+          if (!response.ok) return new Response("The app rejected the fixture webhook.", { status: 502 });
+        }
+        return Response.redirect(`${origin}${path}`, 303);
+      }
+      const state = lifecycle.snapshot();
+      const choices = [
+        ["revoke", "Revoke GitHub authorisation"],
+        ["remove-member", "Remove member repository access"], ["restore-member", "Restore member repository access"],
+        ["remove-repository", "Remove repository from installation"], ["restore-repository", "Restore repository to installation"],
+        ["transfer", "Transfer repository to fixture-transferred"],
+        ["suspend", "Suspend transferred installation"], ["unsuspend", "Unsuspend transferred installation"],
+        ["delete", "Delete transferred installation"], ["reinstall", "Reinstall App on transferred repository"],
+      ];
+      return html("Repository lifecycle", `<h1>Repository lifecycle</h1>
+        <p>${escape(repo.full_name)} (${repo.id}), default branch ${escape(repo.default_branch)}.
+        Installation ${state.demoInstallation}: ${state.state}.</p>
+        <form method="post" action="${path}">
+        <label>Fixture account <select name="account">${accounts.map(({ login }) => `<option>${escape(login)}</option>`).join("")}</select></label>
+        <p><label><input type="checkbox" name="sign-in-only"> Transfer without sending a webhook</label></p>
+        ${choices.map(([value, label]) => `<p><button name="action" value="${value}">${label}</button></p>`).join("")}</form>
+        <p><a href="${demoPull.pullPath}">Demo PR #42</a></p>`);
     }
     if (pathname === `${prefix}/visibility`) {
       if (request.method === "POST") {
@@ -692,5 +748,5 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     }
   }
 
-  return { browser, github: (settings) => new FixtureGithub(settings, api) };
+  return { api, browser, github: (settings) => new FixtureGithub(settings, api) };
 }
