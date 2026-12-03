@@ -377,11 +377,17 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = s.read(&mut buf).await.unwrap();
+            // Read until the whole form body is in: headers and body may arrive in separate reads.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !String::from_utf8_lossy(&buf).contains("client_id=") {
+                let n = s.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "connection closed before the body");
+                buf.extend_from_slice(&chunk[..n]);
+            }
             let body = r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":21600}"#;
             s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-            String::from_utf8_lossy(&buf[..n]).into_owned()
+            String::from_utf8_lossy(&buf).into_owned()
         });
         let auth = r#"{"https://auth.x.ai::c":{"key":"old","refresh_token":"old-refresh","oidc_client_id":"c","expires_at":"2026-01-01T00:00:00Z"}}"#;
         let fresh = refresh_grok(&format!("http://{addr}/token"), auth, 0).await.unwrap();
