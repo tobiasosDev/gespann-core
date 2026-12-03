@@ -335,6 +335,15 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
             .chain(AGENT_COLUMNS),
     )?;
     add_columns(&tx, "outbox", ["parked text", "last_error text"])?;
+    add_columns(&tx, "users", ["codex_login_request text", "copilot_login_request text", "grok_login_request text"])?;
+    for (state, progress, request) in [
+        ("codex_state", "codex_login", "codex_login_request"),
+        ("copilot_login_state", "copilot_login", "copilot_login_request"),
+        ("grok_login_state", "grok_login", "grok_login_request"),
+    ] {
+        // An upgrade restarts pending sign-ins with new codes and assigns each its own request.
+        tx.execute(&format!("update users set {request} = lower(hex(randomblob(16))), {progress} = null where {state} = 'pending' and {request} is null"), [])?;
+    }
     add_columns(&tx, "slots", ["fork integer not null default 0"])?;
     add_columns(&tx, "projects", ["source text"])?;
     // Jobs from before `acked` already confirmed every process they recorded.

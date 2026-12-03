@@ -1,5 +1,4 @@
-//! Sign-ins of the agents that are not Codex: GitHub Copilot and Grok sign in with a device code, like
-//! `codex login --device-auth`, in a short-lived login sandbox.
+//! Device-code sign-ins for Codex, GitHub Copilot and Grok, in a short-lived login sandbox.
 //!
 //! Copilot: `copilot login --device-code` stores a GitHub OAuth token (plaintext, as asked in its
 //! settings.json); gespann keeps that token as the user's Copilot key, so a job uses it like a pasted one.
@@ -13,10 +12,11 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use futures::future::BoxFuture;
+use rusqlite::{types::Value, OptionalExtension};
 use serde_json::{json, Value as Json};
 
 use crate::codex::{login_progress, open, seal, Provider};
-use crate::db::{opt_text, text};
+use crate::db::{opt_text, text, Db, Fields};
 use crate::journal::Journal;
 use crate::sandbox::scripts::q;
 use crate::sandbox::{run_long, CreateOpts, Purpose, Sandboxes, WaitOpts};
@@ -42,18 +42,10 @@ pub fn grok_refresh_within(fork: bool, step_ms: i64) -> i64 {
 }
 const XAI_TOKEN_ENDPOINT: &str = "https://auth.x.ai/oauth2/token";
 
-/// The users columns of a provider's sign-in: its state and the progress the UI shows.
-fn columns(provider: Provider) -> Result<(&'static str, &'static str)> {
-    match provider {
-        Provider::Copilot => Ok(("copilot_login_state", "copilot_login")),
-        Provider::Grok => Ok(("grok_login_state", "grok_login")),
-        _ => bail!("{} has no sign-in here", provider.agent_name()),
-    }
-}
-
 /// The shell command of the sign-in: installs the CLI in the login sandbox if needed, then waits for the code.
 fn login_command(provider: Provider) -> &'static str {
     match provider {
+        Provider::Codex => "codex login --device-auth 2>&1",
         // Without a keychain Copilot stores the token only when its settings allow plaintext.
         Provider::Copilot => {
             r#"mkdir -p ~/.copilot && printf '{"storeTokenPlaintext": true}\n' > ~/.copilot/settings.json && { command -v copilot >/dev/null 2>&1 || npm install -g --no-audit --no-fund @github/copilot >/dev/null 2>&1; } && copilot login --device-code 2>&1"#
@@ -248,85 +240,128 @@ where
     outcome
 }
 
-/// The device-code sign-in of `provider` (Copilot or Grok) for a user whose sign-in is pending.
+/// One request from Settings. A replacement request always has a different ID.
+struct DeviceLogin<'a> {
+    db: &'a Db,
+    user: i64,
+    state: &'static str,
+    progress: &'static str,
+    request: &'static str,
+    id: String,
+}
+
+impl<'a> DeviceLogin<'a> {
+    fn pending(db: &'a Db, user: i64, provider: Provider) -> Result<Option<Self>> {
+        let (state, progress, request) = match provider {
+            Provider::Codex => ("codex_state", "codex_login", "codex_login_request"),
+            Provider::Copilot => ("copilot_login_state", "copilot_login", "copilot_login_request"),
+            Provider::Grok => ("grok_login_state", "grok_login", "grok_login_request"),
+            _ => bail!("{} does not use a device sign-in", provider.agent_name()),
+        };
+        let id = db.with(|c| {
+            c.query_row(&format!("select {request} from users where id = ? and {state} = 'pending' and {request} is not null"), [user], |r| r.get(0)).optional()
+        })?;
+        Ok(id.map(|id| Self { db, user, state, progress, request, id }))
+    }
+
+    fn active(&self) -> Result<bool> {
+        self.db.with(|c| {
+            c.query_row(&format!("select exists(select 1 from users where id = ? and {request} = ?)", request = self.request), rusqlite::params![self.user, self.id], |r| r.get(0))
+        })
+    }
+
+    fn update(&self, fields: Fields<'_>) -> Result<bool> {
+        self.db.update_user_if(self.user, fields, self.request, Some(&self.id))
+    }
+
+    fn finish(&self, state: &str, progress: Value, mut fields: Vec<(&'static str, Value)>) -> Result<bool> {
+        fields.extend([(self.state, text(state)), (self.progress, progress), (self.request, Value::Null)]);
+        self.update(&fields)
+    }
+}
+
+/// Runs the provider's current device-code sign-in if one is pending.
 pub async fn run_agent_login(ctx: &Ctx, user_id: i64, provider: Provider) -> Result<()> {
-    let (state, progress) = columns(provider)?;
-    // Only while the sign-in is still wanted: after a sign-out the user sees no failure of the old attempt.
-    let failed = |lines: String| -> Result<()> {
-        ctx.db.update_user_if(user_id, &[(state, text("failed")), (progress, text(json!({ "url": null, "code": null, "lines": lines }).to_string()))], state, Some("pending")).map(|_| ())
+    let Some(request) = DeviceLogin::pending(&ctx.db, user_id, provider)? else { return Ok(()) };
+    let failed = |e: anyhow::Error, lines: String| -> Result<bool> {
+        let progress = text(json!({ "url": null, "code": null, "lines": lines }).to_string());
+        if request.finish("failed", progress, vec![])? {
+            return Err(e);
+        }
+        Ok(false)
     };
     let sandboxes = match ctx.sign_in_sandboxes(user_id) {
         Ok(sb) => sb,
         Err(e) => {
-            failed(format!("{e:#}"))?;
-            return Err(e);
+            let lines = format!("{e:#}");
+            return failed(e, lines).map(|_| ());
         }
     };
     let sb = sandboxes.as_ref();
-    let mut id: Option<String> = None;
-    let result = login(ctx, sb, user_id, provider, &mut id).await;
-    if let Err(e) = &result {
-        failed(sb.public(&format!("{e:#}")))?;
-    }
+    let mut id = None;
+    let result = login(ctx, sb, &request, provider, &mut id).await.or_else(|e| {
+        let lines = sb.public(&format!("{e:#}"));
+        failed(e, lines)
+    });
     if let Some(id) = id {
         let _ = sb.remove(&id).await;
     }
-    result
+    if result? {
+        ctx.db.auto_setup(user_id)?;
+    }
+    Ok(())
 }
 
-async fn login(ctx: &Ctx, sb: &dyn Sandboxes, user_id: i64, provider: Provider, id_out: &mut Option<String>) -> Result<()> {
-    let (state, progress) = columns(provider)?;
-    let cli = provider.cli().unwrap_or("agent");
-    let id = sb
-        .create(CreateOpts { name: format!("gespann-login-{cli}-{user_id}"), purpose: Purpose::Login, labels: vec![("gespann_login".into(), user_id.to_string())], ttl_seconds: Some(1800) })
-        .await?;
+async fn login(ctx: &Ctx, sb: &dyn Sandboxes, request: &DeviceLogin<'_>, provider: Provider, id_out: &mut Option<String>) -> Result<bool> {
+    let name = match provider.cli() {
+        Some(cli) => format!("gespann-login-{cli}-{}", request.user),
+        None => format!("gespann-login-{}", request.user),
+    };
+    let id = sb.create(CreateOpts { name, purpose: Purpose::Login, labels: vec![("gespann_login".into(), request.user.to_string())], ttl_seconds: Some(1800) }).await?;
     *id_out = Some(id.clone());
     sb.ensure_running(&id).await?;
-    let db = ctx.db.clone();
-    let tick = move |tail: String| -> BoxFuture<'_, ()> {
-        let db = db.clone();
+    let tick = |tail: String| -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let _ = db.set_codex(user_id, &[(progress, text(login_progress(&tail).to_string()))]);
+            let _ = request.update(&[(request.progress, text(login_progress(&tail).to_string()))]);
         })
     };
-    let never = || false;
-    let opts = WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::minutes(15), cancelled: &never, on_tick: Some(&tick), poll: Duration::from_secs(2), done: None };
+    let cancelled = || !request.active().unwrap_or(true);
+    let opts = WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::minutes(15), cancelled: &cancelled, on_tick: Some(&tick), poll: Duration::from_secs(2), done: None };
     let result = run_long(sb, &id, login_command(provider), opts).await?;
+    // The command can finish in the same poll that sees a disconnect. The final write also checks
+    // the request in case it is replaced while the worker reads or seals the credential.
+    if !request.active()? {
+        return Ok(false);
+    }
     if result.exit_code != Some(0) {
         if result.timed_out {
             bail!("The code was not confirmed within 15 minutes.");
         }
-        let tail = &result.tail;
-        let start = tail.char_indices().rev().nth(599).map(|(i, _)| i).unwrap_or(0);
-        bail!("{cli} login ended without a sign-in: {}", &tail[start..]);
+        let tail = crate::jobs::tail(&result.tail, 600);
+        bail!("{} login ended without a sign-in: {tail}", provider.agent_name());
     }
-    let home = sb.home(&id);
+    let fields = login_result(ctx, sb, &id, provider).await?;
+    request.finish("connected", Value::Null, fields)
+}
+
+async fn login_result(ctx: &Ctx, sb: &dyn Sandboxes, id: &str, provider: Provider) -> Result<Vec<(&'static str, Value)>> {
+    let home = sb.home(id);
     let secret = &ctx.cfg.session_secret;
-    if provider == Provider::Copilot {
-        let config = sb.read_file(&id, &format!("{home}/.copilot/config.json")).await?.unwrap_or_default();
-        let (token, login) = copilot_token(&config).ok_or_else(|| anyhow!("copilot login stored no token"))?;
-        let label = if login.is_empty() { "GitHub (signed in)".to_string() } else { format!("GitHub @{login} (signed in)") };
-        // Only while this sign-in is still wanted: a key pasted or a sign-out meanwhile wins.
-        ctx.db.update_user_if(user_id, &[("copilot_key", text(seal(secret, &token))), ("copilot_label", text(label)), (state, text("connected")), (progress, opt_text(None::<String>))], state, Some("pending"))?;
-    } else {
-        let auth = sb.read_file(&id, &format!("{home}/{GROK_AUTH_FILE}")).await?.unwrap_or_default();
-        let account = grok_account(&auth).ok_or_else(|| anyhow!("grok login wrote no sign-in"))?;
-        // A pasted key would win over the sign-in: signing in replaces it.
-        ctx.db.update_user_if(
-            user_id,
-            &[
-                ("grok_auth", text(seal(secret, &auth))),
-                ("grok_key", opt_text(None::<String>)),
-                ("grok_label", text(format!("xAI account {account}"))),
-                (state, text("connected")),
-                (progress, opt_text(None::<String>)),
-            ],
-            state,
-            Some("pending"),
-        )?;
+    match provider {
+        Provider::Codex => Ok(crate::codex::login_result(ctx, sb, id).await?.into()),
+        Provider::Copilot => {
+            let config = sb.read_file(id, &format!("{home}/.copilot/config.json")).await?.unwrap_or_default();
+            let (token, login) = copilot_token(&config).ok_or_else(|| anyhow!("Copilot login did not save a token. Try connecting again in Settings."))?;
+            let label = if login.is_empty() { "GitHub (signed in)".to_string() } else { format!("GitHub @{login} (signed in)") };
+            Ok(vec![("copilot_key", text(seal(secret, &token))), ("copilot_label", text(label))])
+        }
+        Provider::Grok => {
+            let auth = sb.read_file(id, &format!("{home}/{GROK_AUTH_FILE}")).await?.unwrap_or_default();
+            let account = grok_account(&auth).ok_or_else(|| anyhow!("Grok login did not save a sign-in. Try connecting again in Settings."))?;
+            Ok(vec![("grok_auth", text(seal(secret, &auth))), ("grok_key", opt_text(None::<String>)), ("grok_label", text(format!("xAI account {account}")))])
+        }
+        _ => unreachable!("only device sign-in providers reach login_result"),
     }
-    ctx.db.auto_setup(user_id)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -359,6 +394,21 @@ mod tests {
         let kept = grok_refreshed(GROK, &json!({ "access_token": "a2" }), now).unwrap();
         assert_eq!(grok_entry(&kept).unwrap().1["refresh_token"].as_str(), Some("refresh-1"));
         assert!(grok_refreshed(GROK, &json!({}), now).is_err());
+    }
+
+    #[test]
+    fn a_login_replaced_while_reading_credentials_cannot_write_its_result() {
+        let db = Db::memory().unwrap();
+        db.with(|c| c.execute("insert into users (id, github_id, login, created, codex_state, codex_login_request) values (1, 1, 'test', 'now', 'pending', 'first')", [])).unwrap();
+        let login = DeviceLogin::pending(&db, 1, Provider::Codex).unwrap().unwrap();
+        assert!(login.active().unwrap());
+        db.set_codex(1, &[("codex_login_request", text("replacement"))]).unwrap();
+        assert!(!login.update(&[("codex_login", text("stale code"))]).unwrap());
+        assert!(!login.finish("connected", Value::Null, vec![("codex_auth", text("stale credential"))]).unwrap());
+        assert!(!login.finish("failed", text("stale error"), vec![]).unwrap());
+        assert_eq!(db.codex_state(1).unwrap().as_deref(), Some("pending"));
+        assert!(db.codex_auth(1).unwrap().is_none());
+        assert_eq!(DeviceLogin::pending(&db, 1, Provider::Codex).unwrap().unwrap().id, "replacement");
     }
 
     #[test]
