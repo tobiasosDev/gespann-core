@@ -7,7 +7,7 @@ import { PrRuns, RunsPanel } from "../components/PrRuns.tsx";
 import { ScreenSizes } from "../components/ScreenSizes.tsx";
 import { ShotList } from "../components/Shots.tsx";
 import { branchesSummary, TargetBranches } from "../components/TargetBranches.tsx";
-import { Button, Card, CardHeader, Input, Log, Mono, Textarea } from "../components/ui.tsx";
+import { Button, Card, CardHeader, Checkbox, Input, Log, Mono, Textarea } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { JobStatus, ProjectStatus } from "../nav.tsx";
 
@@ -418,10 +418,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               <label className="grid gap-1 text-small">Jira project keys<Input name="jiraProjects" defaultValue={p.trackerPolicy.jiraProjects.join(", ")} /></label>
               <label className="grid gap-1 text-small">Confluence space keys<Input name="confluenceSpaces" defaultValue={p.trackerPolicy.confluenceSpaces.join(", ")} /></label>
             </div>
-            <label className="flex items-start gap-2 text-small">
-              <input type="checkbox" name="publishDetails" className="mt-0.5" defaultChecked={p.trackerPolicy.publishDetails} />
-              Publish tracker-based test details and proof on GitHub when the repository is public
-            </label>
+            <Checkbox name="publishDetails" defaultChecked={p.trackerPolicy.publishDetails} label="Publish tracker-based test details and proof on GitHub when the repository is public" />
             {trackerError && <p role="alert" className="text-small text-bad">{trackerError}</p>}
             <Button type="submit" size="sm" variant="outline" className="justify-self-start" disabled={busy}>Save tracker access</Button>
           </form>
