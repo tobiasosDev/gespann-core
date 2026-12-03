@@ -57,7 +57,9 @@ gespann uninstall     # remove gespann's hooks, keep all others
 
 At each stop the hook runs gespann's stop checks. If one returns a reason, the agent is sent back with it as its next prompt, at most twice per session, so a check that cannot pass never traps the agent. Errors in the hook go to `<git-common-dir>/gespann/errors.log` and never break the agent.
 
-## Earlier versions
+## Examples and versions
+
+Try the [static-site recipe](docs/examples/static-site.md) with Lite or a GitHub PR. See the [changelog](CHANGELOG.md) for changes by version.
 
 Up to `v0.2.0` gespann was a rule loop (observe sessions, propose and approve versioned rules, measure them in a trial). That code is archived at the tag [`v0.2.0`](https://github.com/tobiasosDev/gespann-core/tree/v0.2.0). `gespann init` removes the hooks it installed.
 
