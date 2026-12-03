@@ -84,7 +84,7 @@ export function appJwt(appId: string, privateKey: string, at = Math.floor(Date.n
 }
 
 /** GitHub signs webhook bodies with HMAC-SHA256 of the webhook secret. */
-export function verifySignature(secret: string, body: string, header: string | undefined): boolean {
+export function verifySignature(secret: string, body: string | Uint8Array, header: string | undefined): boolean {
   if (!header?.startsWith("sha256=")) return false;
   const want = Buffer.from(`sha256=${createHmac("sha256", secret).update(body).digest("hex")}`);
   const got = Buffer.from(header);
