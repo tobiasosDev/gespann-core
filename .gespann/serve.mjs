@@ -10,7 +10,7 @@ import { loadConfig } from "/app/dist/server/config.js";
 import { Db } from "/app/dist/server/db.js";
 import { parseRecipe } from "/app/dist/verify/recipe.js";
 import { enableModelLog, modelLog } from "./fixture-codex-model.mjs";
-import { createGithubFixture, githubAppSettings, guest, repoAccess, retentionPulls, user } from "./github-fixture.mjs";
+import { createGithubFixture, githubAppSettings, guest, legacyWriter, repoAccess, retentionPulls, user } from "./github-fixture.mjs";
 import { advanceDemoMain, compareDemo, createFixtureRepos, demoFile, demoMain, fixtureCoreRevision, pushDemoHead, pushScanHead } from "./fixture-git.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo } from "./fixture-setup.mjs";
@@ -205,6 +205,15 @@ async function seedProject(account, repo, kits = []) {
   });
 }
 await seedProject(user, repoAccess[0]);
+// Seed the persisted state of a pre-upgrade browser session before its first project request.
+let upgradeSession;
+if (typeof db.unknownGrant === "function") {
+  const member = db.upsertUser({ github_id: legacyWriter.id, login: legacyWriter.login, name: legacyWriter.name, avatar: null });
+  db.setRepos(member.id, [{ ...repoAccess[0], role: null }]);
+  upgradeSession = randomBytes(32).toString("hex");
+  db.createSession(upgradeSession, member.id);
+}
+
 // Only revisions with releases understand this historical merged test.
 if (existsSync("/app/dist/server/releases.js")) {
   const project = db.projectByRepoId(repoAccess[0].repo_id);
@@ -224,6 +233,9 @@ if (existsSync("/app/dist/server/releases.js")) {
       rmSync(page, { force: true });
       rmSync(join(dir, "chrome"), { recursive: true, force: true });
     }
+    const projectDir = join(config.dataDir, "projects", String(project.id));
+    mkdirSync(projectDir, { recursive: true });
+    copyFileSync(join(dir, "welcome.png"), join(projectDir, "setup-proof.png"));
     execFileSync("ffmpeg", ["-loglevel", "error", "-nostdin", "-y", "-loop", "1", "-framerate", "10", "-i", join(dir, "welcome.png"), "-t", "2", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart", join(dir, "change.mp4")]);
   }
 }
@@ -298,6 +310,13 @@ if (existsSync("/app/dist/server/retention.js")) {
 const listener = getRequestListener(async (request) => {
   const url = new URL(request.url);
   const { pathname } = url;
+  // Resume the seeded session without running the OAuth callback or refreshing grants.
+  if (request.method === "GET" && pathname === "/fixture/upgrade-session" && upgradeSession) {
+    return new Response(null, { status: 303, headers: {
+      location: "/projects/1/runs", "cache-control": "no-store",
+      "set-cookie": `gs=${upgradeSession}; Path=/; HttpOnly; SameSite=Lax`,
+    } });
+  }
   if (pathname === "/fixture/xai") {
     const rows = xaiRefreshes.map(({ at, ok }) => `<li>${at}: ${ok ? "refreshed" : "refused"}</li>`).join("") || "<li>none yet</li>";
     return new Response(`<!doctype html><meta charset="utf-8"><title>Fixture xAI</title><body style="font:16px system-ui;max-width:660px;margin:4rem auto"><h1>Fixture xAI token endpoint</h1><p>Grok sign-in refreshes: <strong id="refreshes">${xaiRefreshes.filter((r) => r.ok).length}</strong></p><ul>${rows}</ul></body>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });

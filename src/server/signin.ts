@@ -1,3 +1,4 @@
+import { githubRole } from "./roles.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -47,7 +48,7 @@ export function signInMethods(methods: SignInMethod[] | undefined): SignInMethod
 export async function syncRepos(db: Db, gh: Github, token: string, userId: number): Promise<void> {
   const repos = [];
   for (const i of await gh.userInstallations(token)) {
-    for (const r of await gh.userRepos(token, i.id)) repos.push({ repo_id: r.id, installation_id: i.id, account: i.account, full_name: r.full_name, private: r.private, default_branch: r.default_branch });
+    for (const r of await gh.userRepos(token, i.id)) repos.push({ repo_id: r.id, role: githubRole(r.permissions), installation_id: i.id, account: i.account, full_name: r.full_name, private: r.private, default_branch: r.default_branch });
   }
   db.setRepos(userId, repos);
 }

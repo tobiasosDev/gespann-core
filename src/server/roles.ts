@@ -1,0 +1,67 @@
+import type { Db, UserRepo } from "./db.ts";
+import type { Github } from "./github.ts";
+
+export type ProjectRole = "read" | "run" | "manage";
+
+export function githubRole(permissions?: { admin?: boolean; push?: boolean }): ProjectRole | null {
+  if (permissions?.admin === true) return "manage";
+  if (permissions?.admin !== false || typeof permissions.push !== "boolean") return null;
+  return permissions.push ? "run" : "read";
+}
+
+export function permits(role: ProjectRole | null, required: ProjectRole): boolean {
+  return role === "manage" || role === required || (role === "run" && required === "read");
+}
+
+export const roleNeeded = {
+  run: "GitHub write access is required to run tests or change release notes.",
+  manage: "Only the project creator or a GitHub repository admin can change project settings.",
+  add: "A GitHub repository admin must add this project.",
+};
+
+export class GrantCheckError extends Error {
+  constructor() {
+    super("Could not check your GitHub access. Try again.");
+  }
+}
+
+/** Fill only missing roles. A normal sign-in replaces these grants along with the repository list. */
+export function grantResolver(db: Db, github: () => Github) {
+  const pending = new Map<string, Promise<void>>();
+  async function check(userId: number, repo: UserRepo) {
+    const user = db.user(userId);
+    if (!user) throw new GrantCheckError();
+    let permission;
+    try {
+      const gh = github();
+      // A renamed repository's old name may now belong to another repository.
+      const current = await gh.asInstallation<{ id: number; full_name: string }>(repo.installation_id, "GET", `/repositories/${repo.repo_id}`);
+      if (current.id !== repo.repo_id) throw new GrantCheckError();
+      const grant = await gh.collaboratorPermission(repo.installation_id, current.full_name, user.login);
+      if (grant.user?.id !== user.github_id) throw new GrantCheckError();
+      permission = grant.permission;
+    } catch {
+      throw new GrantCheckError();
+    }
+    switch (permission) {
+      case "admin": return db.cacheGrant(userId, repo, "manage");
+      case "maintain":
+      case "write": return db.cacheGrant(userId, repo, "run");
+      case "triage":
+      case "read": return db.cacheGrant(userId, repo, "read");
+      case "none": return db.cacheGrant(userId, repo, null);
+      default: throw new GrantCheckError();
+    }
+  }
+  return async (userId: number, repoId: number) => {
+    const repo = db.unknownGrant(userId, repoId);
+    if (!repo) return;
+    const key = `${userId}:${repo.repo_id}:${repo.installation_id}`;
+    let lookup = pending.get(key);
+    if (!lookup) {
+      lookup = check(userId, repo).finally(() => pending.delete(key));
+      pending.set(key, lookup);
+    }
+    await lookup;
+  };
+}

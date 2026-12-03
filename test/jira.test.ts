@@ -335,7 +335,7 @@ test("upgrading a connected Jira project preserves projects used in recent runs"
   const path = join(dir, "upgrade.sqlite");
   const old = new Db(path);
   const u = old.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null });
-  const repo = { repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: false, default_branch: "main" };
+  const repo = { role: "manage" as const, repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: false, default_branch: "main" };
   old.setRepos(u.id, [repo]);
   old.createSession("s".repeat(64), u.id);
   old.setJira(u.id, { ...CLOUD, token: sealKey(config.sessionSecret, CLOUD.token), site: "{}" });

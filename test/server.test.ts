@@ -124,7 +124,7 @@ test("API: a signed-in user sees own projects through every step, not others'", 
   const db = new Db(":memory:");
   const server = createApp({ config, db, github: () => { throw new Error("no github in this test"); }, githubReady: () => false });
   const u = db.upsertUser({ github_id: 1, login: "tobi", name: "T", avatar: null });
-  db.setRepos(u.id, [{ repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.setRepos(u.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
   db.createSession("s".repeat(64), u.id);
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
   const h = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1" };
@@ -184,7 +184,7 @@ test("API: a signed-in user sees own projects through every step, not others'", 
 
   const other = db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
   // Eve is in the same installation but has access to a different repository only.
-  db.setRepos(other.id, [{ repo_id: 2, installation_id: 9, account: "acme", full_name: "acme/blog", private: true, default_branch: "main" }]);
+  db.setRepos(other.id, [{ role: "read", repo_id: 2, installation_id: 9, account: "acme", full_name: "acme/blog", private: true, default_branch: "main" }]);
   db.createSession("e".repeat(64), other.id);
   const eve = { Cookie: `gs=${"e".repeat(64)}`, "x-gespann": "1" };
   assert.equal((await get(`/runs/${run}`, eve)).status, 404, "no access to a repository of the same installation without a grant for it");

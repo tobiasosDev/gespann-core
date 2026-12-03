@@ -482,7 +482,7 @@ test("internal API: dispatch skips a retarget or an automatic run on an author d
 test("tracker-backed GitHub reports show only the issue key and title unless the owner allows details", async () => {
   const { db, u, p, run, config, gh, server, call } = setup();
   const peer = db.upsertUser({ github_id: 2, login: "peer", name: null, avatar: null });
-  const repo = { repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: false, default_branch: "main" };
+  const repo = { role: "read" as const, repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: false, default_branch: "main" };
   db.setRepos(u.id, [repo]);
   db.setRepos(peer.id, [repo]);
   db.createSession("s".repeat(64), u.id);

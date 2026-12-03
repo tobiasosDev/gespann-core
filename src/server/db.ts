@@ -1,4 +1,5 @@
 import { TIMING_SCHEMA, waitPhase } from "./timings.ts";
+import type { ProjectRole } from "./roles.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -62,6 +63,7 @@ export interface AlertStreak {
 }
 
 export interface UserRepo {
+  role: ProjectRole | null;
   repo_id: number;
   installation_id: number;
   account: string;
@@ -460,6 +462,15 @@ export class Db {
         update webhook_deliveries set created = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') where id = new.id;
       end;
       create index if not exists webhook_retention on webhook_deliveries(created) where due is null`);
+    const role = this.sql.prepare("select dflt_value from pragma_table_info('user_repos') where name = 'role'").get();
+    if (!role) this.sql.exec("alter table user_repos add column role text");
+    else if (role.dflt_value === "'read'") {
+      // The earlier default made old grants indistinguishable from confirmed readers.
+      this.sql.exec(`alter table user_repos rename column role to old_role;
+        alter table user_repos add column role text;
+        update user_repos set role = old_role where old_role in ('run','manage');
+        alter table user_repos drop column old_role`);
+    }
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
@@ -859,7 +870,7 @@ export class Db {
     this.run("update users set repos_synced = ? where id = ?", now(), userId);
     for (const r of list) {
       this.run(
-        "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch) values (?, ?, ?, ?, ?, ?, ?)",
+        "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch, role) values (?, ?, ?, ?, ?, ?, ?, ?)",
         userId,
         r.repo_id,
         r.installation_id,
@@ -867,6 +878,7 @@ export class Db {
         r.full_name,
         r.private ? 1 : 0,
         r.default_branch,
+        r.role,
       );
       this.reconcileRepo(r);
     }
@@ -896,7 +908,18 @@ export class Db {
   }
 
   repos(userId: number): UserRepo[] {
-    return this.all<UserRepo>("select repo_id, installation_id, account, full_name, private, default_branch from user_repos where user_id = ? order by account, full_name", userId);
+    return this.all<UserRepo>("select repo_id, installation_id, account, full_name, private, default_branch, role from user_repos where user_id = ? order by account, full_name", userId);
+  }
+
+  unknownGrant(userId: number, repoId: number): UserRepo | undefined {
+    return this.one<UserRepo>("select * from user_repos where user_id = ? and repo_id = ? and role is null", userId, repoId);
+  }
+
+  cacheGrant(userId: number, repo: UserRepo, role: ProjectRole | null): void {
+    const where = "where user_id = ? and repo_id = ? and installation_id = ? and full_name = ? and role is null";
+    const keys = [userId, repo.repo_id, repo.installation_id, repo.full_name] as const;
+    if (role === null) this.run("delete from user_repos " + where, ...keys);
+    else this.run("update user_repos set role = ? " + where, role, ...keys);
   }
 
   /** The one user of a lite instance (login `local`), created when missing. */
@@ -931,8 +954,14 @@ export class Db {
   }
 
   canSee(userId: number, p: Project): boolean {
-    if (p.source !== null) return p.owner_id === userId;
-    return !!this.one("select 1 from user_repos where user_id = ? and repo_id = ?", userId, p.repo_id);
+    return this.projectRole(userId, p) !== null;
+  }
+
+  projectRole(userId: number, p: Project): ProjectRole | null {
+    if (p.source !== null) return p.owner_id === userId ? "manage" : null;
+    const grant = this.one<{ role: ProjectRole | null }>("select role from user_repos where user_id = ? and repo_id = ?", userId, p.repo_id);
+    if (!grant) return null;
+    return p.owner_id === userId ? "manage" : (grant.role ?? "read");
   }
 
   /** The lite project of the git repository at this path. */

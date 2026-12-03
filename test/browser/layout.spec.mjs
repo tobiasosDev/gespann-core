@@ -15,6 +15,20 @@ const test = base.extend({
   }, { scope: "worker" }],
 });
 
+test("repository reader cannot add a project", async ({ page, context }) => {
+  const demo = await startDemoServer({ role: "read" });
+  try {
+    await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
+    await page.goto(demo.baseURL + "/projects/new");
+    const denied = page.getByRole("button", { name: "Admin access required", exact: true }).first();
+    await expect(denied).toBeVisible();
+    await expect(denied).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Add", exact: true })).toHaveCount(0);
+  } finally {
+    await demo.close();
+  }
+});
+
 const widths = [375, 768, 1280, 1920];
 const themes = ["light", "dark"];
 const screens = [
