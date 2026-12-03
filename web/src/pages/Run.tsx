@@ -188,7 +188,7 @@ export function Run({ id }: { id: number }) {
   const video = short && !wholeTest ? (pair ? null : clip) : (whole ?? clip);
   // The video on screen, cut to each screen size of the mirror (src/verify/sizes.ts).
   const videoCuts = cutsOf(r.files, video);
-  const bySize = videoCuts.length > 1 && !together;
+  const bySize = videoCuts.length > 0 && !together;
   const hasVideo = pair || !!video;
   const live = r.status === "queued" || r.status === "running";
   const livePlan = r.status === "running" && r.progress?.checks.length ? r.progress : null;
@@ -661,6 +661,11 @@ export function Run({ id }: { id: number }) {
           ) : null}
         </div>
       </div>
+      {!!r.sizeVideoNotices?.length && (
+        <ul aria-label="Screen-size videos" className="space-y-1 border-b border-border px-4 py-2 text-small text-muted-foreground">
+          {r.sizeVideoNotices.map((notice) => <li key={notice}>{notice}</li>)}
+        </ul>
+      )}
       {pane === "video" ? (
         recording
       ) : sel ? (

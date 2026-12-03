@@ -22,7 +22,7 @@ export function requestedScreens(prompt, mirror) {
   return { viewports, canvas: { width: Number(together.width), height: Number(together.height) } };
 }
 
-export async function captureMirror(mirror, path, file, canvas, viewports, onDisplay = false) {
+export async function captureMirror(mirror, path, file, canvas, viewports, onDisplay = false, afterShot) {
   const url = new URL(mirror);
   if (path !== "/") url.searchParams.set("path", path);
   // The mirror keeps the non-driving iframes inside closed shadow roots.
@@ -31,7 +31,7 @@ export async function captureMirror(mirror, path, file, canvas, viewports, onDis
     width: el.contentWindow.innerWidth,
     height: el.contentWindow.innerHeight,
     heading: el.contentDocument.querySelector('h1')?.textContent,
-  }))`, onDisplay);
+  }))`, onDisplay, afterShot);
   if (frames.length !== viewports.length || viewports.some(({ label, width, height }, index) => {
     const frame = frames[index];
     return frame.label !== label || frame.width !== width || frame.height !== height;
@@ -54,10 +54,13 @@ async function* devtoolsMessages(stream) {
   }
 }
 
-async function capturePage(url, file, { width, height }, expression, onDisplay = false) {
+async function capturePage(url, file, { width, height }, expression, onDisplay = false, afterShot) {
+  // Kiosk mode hides Chrome's toolbar on Xvfb but does not size its window.
+  // Use the real display and let the mirror fit its frames to the visible viewport.
+  const window = onDisplay ? displayWindow() : ["--headless"];
   const profile = mkdtempSync(join(tmpdir(), "acceptance-viewport-chrome-"));
   const browser = spawn("chromium", [
-    ...(onDisplay ? ["--kiosk"] : ["--headless"]), "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking",
+    ...window, "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking",
     "--no-first-run", `--user-data-dir=${profile}`, "--remote-debugging-pipe", "about:blank",
   ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], timeout: 15_000, killSignal: "SIGKILL" });
   const closed = once(browser, "close");
@@ -92,7 +95,9 @@ async function capturePage(url, file, { width, height }, expression, onDisplay =
     ({ sessionId } = await send("Target.attachToTarget", { targetId, flatten: true }));
     await send("Page.enable");
     await send("Page.setLifecycleEventsEnabled", { enabled: true });
-    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    if (!onDisplay) {
+      await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    }
     const { loaderId, errorText } = await send("Page.navigate", { url });
     if (errorText) throw new Error(`Chromium could not load ${url}: ${errorText}`);
     if (!loaded.has(loaderId)) {
@@ -103,13 +108,14 @@ async function capturePage(url, file, { width, height }, expression, onDisplay =
       returnByValue: true,
     });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-    if (result.value.width !== width || result.value.height !== height) {
+    if (!onDisplay && (result.value.width !== width || result.value.height !== height)) {
       throw new Error(`Chromium reported ${result.value.width}x${result.value.height}, expected ${width}x${height}.`);
     }
     if (onDisplay) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
       execFileSync("gespann", ["shot", file], { timeout: 30000, stdio: "pipe" });
       if (!existsSync(join(dirname(file), "..", "work", "mirror-crops.json"))) throw new Error("Mirror crop metadata was not captured on the display.");
+      await afterShot?.(send);
     } else {
       const { data } = await send("Page.captureScreenshot", { format: "png" });
       writeFileSync(file, Buffer.from(data, "base64"));
@@ -126,4 +132,11 @@ async function capturePage(url, file, { width, height }, expression, onDisplay =
       rmSync(profile, { force: true, recursive: true });
     }
   }
+}
+
+export function displayWindow() {
+  const info = execFileSync("xdpyinfo", [], { encoding: "utf8", timeout: 5000 });
+  const dimensions = /dimensions:\s+(\d+)x(\d+) pixels/.exec(info);
+  if (!dimensions) throw new Error("Could not read the sandbox display dimensions.");
+  return ["--kiosk", "--window-position=0,0", `--window-size=${dimensions[1]},${dimensions[2]}`];
 }
