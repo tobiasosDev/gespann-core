@@ -4,7 +4,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
 import { parseRecipe } from "../verify/recipe.ts";
-import { preExisting, type Judged } from "../verify/verdict.ts";
+import { preExisting, untestedFlagFix, type Judged } from "../verify/verdict.ts";
 import { CLIP, conflictNote, FORK_FAKES } from "./comment.ts";
 import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS } from "./db.ts";
 import { runComment, withPrLock } from "./gate.ts";
@@ -161,6 +161,11 @@ function issuesOf(run: Run, judged: Judged | null) {
     if (c.result === "pass" || c.result === "not_applicable") continue;
     const kind = preExisting(c) ? "pre_existing" : c.result === "fail" ? "check_failed" : "check_blocked";
     issues.push({ kind, text: c.expect, observed: c.observed, ...(c.pre_existing ? { base: c.pre_existing } : {}), ...(c.fix ? { fix: c.fix } : {}), ...(c.proof?.length ? { proof: c.proof } : {}) });
+  }
+  // A flag never switched on, without a valid exception: what keeps the run BLOCKED (`untestedFlags` in verdict.ts).
+  for (const flag of judged?.verdict?.untestedFlags ?? []) {
+    const why = judged?.verdict?.flags?.find((f) => f.flag === flag)?.why;
+    issues.push({ kind: "flag_untested", text: `Feature flag ${flag} was never switched on in the test copy, and no exception quoting the diff applies`, ...(why ? { observed: why } : {}), fix: untestedFlagFix(flag) });
   }
   for (const g of judged?.verdict?.goals ?? []) {
     if (g.result === "met") continue;

@@ -1,5 +1,5 @@
 import { sizeFile, sizeOfFile } from "../verify/sizes.ts";
-import { isUntestedFlagCheck, preExisting, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
+import { preExisting, untestedFlagFix, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
 import type { TrackerIssueTitle } from "./tracker-policy.ts";
 import { VIEWPORTS, type Viewport } from "../verify/viewports.ts";
 
@@ -235,14 +235,17 @@ function stateMark(checks: Check[], flag: string, state: "off" | "on"): Status {
   return own.some((c) => c.result !== "not_applicable") ? MARK.pass : UNKNOWN;
 }
 
-/** One line per feature flag the PR touches: off (no user notices the PR) and on (the change works). */
+/**
+ * One line per feature flag the PR touches: off (no user notices the PR) and on (the change works). A flag the
+ * runner derived as untested (`untestedFlags`: never switched on, no valid exception) says so with its fix; a
+ * runner from before that rule writes no `untestedFlags`, and its flags read as it judged them.
+ */
 function flagLines(base: string, v: Verdict): string[] {
   return (v.flags ?? []).map((f) =>
     f.tested
       ? `- Feature flag \`${cell(f.flag, 60)}\`: off ${icon(base, stateMark(v.checks, f.flag, "off"))} behaves as before the PR · on ${icon(base, stateMark(v.checks, f.flag, "on"))} the change works`
-      // Blocked only where the runner blocked it: a runner from before the rule wrote no exception and no derived check.
-      : v.checks.some((c) => isUntestedFlagCheck(c) && c.flag === f.flag && c.result === "blocked")
-        ? `- Feature flag \`${cell(f.flag, 60)}\`: ${icon(base, MARK.blocked)} blocked, never switched on in the test copy: ${cell(f.why ?? "", 160)}`
+      : v.untestedFlags?.includes(f.flag)
+        ? `- Feature flag \`${cell(f.flag, 60)}\`: ${icon(base, MARK.blocked)} never switched on in the test copy, and no exception quoting the diff applies: ${cell(f.why ?? "", 160)}.<br>**Missing in the test copy:** ${untestedFlagFix(cell(f.flag, 60))}`
         : `- Feature flag \`${cell(f.flag, 60)}\`: not tested, ${cell(f.why ?? "", 160)}`,
   );
 }

@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { matchesAny } from "../glob.ts";
-import { FLAG_CHANGES } from "./flags.ts";
+import { DIFF_LINES, FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
 import { judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
@@ -1032,7 +1032,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
       flagKeys(ctx),
       images.map((i) => i.file),
       focusChecks(progress),
-      { progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work) },
+      { progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work), diff: diffLines(ctx) },
     );
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {
@@ -1134,19 +1134,26 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   log(ctx, `${ok ? "✓" : "✗"} flag ${key} ${state}${ok ? "" : ` (exit ${res.status ?? res.signal ?? res.error?.message})`}`);
   const running = groupsStillRunning(before);
   const stopped = [...new Set(before.filter((g) => !running.some((x) => x.pid === g.pid)).map((g) => g.name))];
-  writeJson(join(ctx.work, FLAG_SWITCHES), [...switches, { flag: key, state, stopped, running }]);
+  const done: FlagSwitch = { flag: key, state, ok, stopped, running };
+  writeJson(join(ctx.work, FLAG_SWITCHES), [...switches, done]);
   if (!stopped.length) return { ok, output };
-  const note = `Note: switching ${key} ${state} stopped or restarted ${stopped.join(", ")}, started by gespann. Say so in your report, naming them: the flag states may not have run against the same services.`;
+  const note = `Note: ${duringNote(done)} Say so in your report, naming them.`;
   log(ctx, note);
   return { ok, output: `${output.trimEnd()}${output.trim() ? "\n" : ""}${note}\n` };
 }
 
 const FLAG_SWITCHES = "flag-switches.json";
 /**
- * One `gespann verify flag` call: the services gespann started that the switch stopped or replaced, those still
- * running right after it, and those of them that went away before the next switch or the end of the test (`later`).
+ * One `gespann verify flag` call: whether its command succeeded, the services gespann started that exited while it
+ * ran, those still running right after it, and those of them that exited before the next switch or the end of the
+ * test (`later`). gespann sees only when a process exited, not why: the notes say when, never that the switch did it.
  */
-interface FlagSwitch { flag: string; state: "on" | "off"; stopped: string[]; running: ProcessGroup[]; later?: string[] }
+interface FlagSwitch { flag: string; state: "on" | "off"; ok?: boolean; stopped: string[]; running: ProcessGroup[]; later?: string[] }
+
+/** The command, as the notes name it: a failed one may not have switched the flag at all. */
+const switchCommand = (s: FlagSwitch) => s.ok === false ? `the failed command to switch the feature flag ${s.flag} ${s.state}` : `the command switching the feature flag ${s.flag} ${s.state}`;
+const duringNote = (s: FlagSwitch) => `While ${switchCommand(s)} ran, ${s.stopped.join(", ")} (started by gespann) exited or restarted, so the flag states may not have run against the same services.`;
+const laterNote = (s: FlagSwitch) => `After ${switchCommand(s)} returned, ${(s.later ?? []).join(", ")} (started by gespann) exited or restarted before the next switch or the end of the test, so the flag states may not have run against the same services.`;
 
 function readFlagSwitches(work: string): FlagSwitch[] {
   const list = readRunJson<unknown>(join(work, FLAG_SWITCHES));
@@ -1154,7 +1161,7 @@ function readFlagSwitches(work: string): FlagSwitch[] {
   const names = (v: unknown) => Array.isArray(v) && v.every((n) => typeof n === "string");
   return Array.isArray(list)
     ? list.filter((s): s is FlagSwitch => typeof s?.flag === "string" && (s.state === "on" || s.state === "off")
-      && names(s.stopped) && (s.later === undefined || names(s.later)) && Array.isArray(s.running) && s.running.every(group))
+      && (s.ok === undefined || typeof s.ok === "boolean") && names(s.stopped) && (s.later === undefined || names(s.later)) && Array.isArray(s.running) && s.running.every(group))
     : [];
 }
 
@@ -1171,15 +1178,13 @@ function afterLastSwitch(work: string): FlagSwitch[] {
 }
 
 /**
- * Neutral notes for the result: which flag switches stopped or replaced services gespann started, also after the
- * switch command returned. They change no outcome: a process does not tell which dependencies the app used before
- * and after a switch (a proxied or faked service, a real one), so gespann only says what it saw.
+ * Neutral notes for the result: services gespann started that exited while a flag switch command ran, or after it
+ * and before the next switch or the end of the test. One appears exactly when such an exit was seen, never
+ * otherwise, and it changes no outcome: a process does not tell which dependencies the app used before and after a
+ * switch (a proxied or faked service, a real one), nor whether the switch stopped it, so gespann only says when.
  */
 function flagSwitchNotes(work: string): string[] {
-  const notes = afterLastSwitch(work).flatMap((s) => [
-    ...(s.stopped.length ? [`Switching the feature flag ${s.flag} ${s.state} stopped or restarted ${s.stopped.join(", ")}, started by gespann, so the flag states may not have run against the same services.`] : []),
-    ...(s.later?.length ? [`After the feature flag ${s.flag} was switched ${s.state}, ${s.later.join(", ")}, started by gespann, stopped or restarted, so the flag states may not have run against the same services.`] : []),
-  ]);
+  const notes = afterLastSwitch(work).flatMap((s) => [...(s.stopped.length ? [duringNote(s)] : []), ...(s.later?.length ? [laterNote(s)] : [])]);
   return [...new Set(notes)];
 }
 
@@ -1197,6 +1202,12 @@ function focusChecks(progress: string | undefined): string[] {
   } catch {
     return [];
   }
+}
+
+/** The PR's added and deleted lines, as the prompt tool wrote them; undefined when git could not read the diff. */
+function diffLines(ctx: RunContext): string[] | undefined {
+  const lines = readRunJson<unknown>(join(ctx.work, DIFF_LINES));
+  return Array.isArray(lines) ? lines.filter((l): l is string => typeof l === "string") : undefined;
 }
 
 /** The prompt tool writes `null` to flag-changes.json when git could not read the PR's diff. */

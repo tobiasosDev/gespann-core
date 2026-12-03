@@ -141,8 +141,23 @@ export function flagChanges(diff: string): FlagChange[] {
   });
 }
 
-/** The candidates of the PR checked out in `repo`; null when git cannot read the diff. */
-export function flagChangesIn(repo: string, base: string, head: string): FlagChange[] | null {
+/** The PR's diff in `repo` (its base merged with its head), with three lines of context; null when git cannot read it. */
+export function prDiff(repo: string, base: string, head: string): string | null {
   const r = spawnSync("git", ["-C", repo, "diff", "--no-color", "--no-ext-diff", "-U3", `${base}...${head}`, "--"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 60_000 });
-  return r.status === 0 ? flagChanges(r.stdout) : null;
+  return r.status === 0 ? r.stdout : null;
+}
+
+/** The PR's added and deleted lines, in the work dir: what a flag exception has to quote (`exceptionHolds` in verdict.ts). */
+export const DIFF_LINES = "diff-lines.json";
+
+/** Every added or deleted line of a diff, without its sign, once each; file headers are no lines. */
+export function changedLines(diff: string): string[] {
+  const lines = new Set<string>();
+  let header = false;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) header = true;
+    else if (line.startsWith("@@")) header = false;
+    else if (!header && (line[0] === "+" || line[0] === "-") && line.slice(1).trim()) lines.add(line.slice(1).trim());
+  }
+  return [...lines];
 }

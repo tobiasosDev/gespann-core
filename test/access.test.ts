@@ -107,18 +107,31 @@ test("a PR that changes the service's code runs against the real service; the ke
   assert.deepEqual(f.judged.access, [{ name: "MAC_PROVIDER_TOKEN", about: "Mac sandbox provider", real: true, why: "the PR changes orchestrator/src/sandbox/macos.rs; a feature-flag switch ran without the key, so checks after it may have used the fake" }]);
 });
 
-for (const mode of ["leaves the services alone", "restarts a service", "stops a service after it returns"] as const) test(`a flag switch that ${mode} keeps the result; a note names what it stopped`, async () => {
+// The note says when a service gespann started exited (while the switch command ran, or after it), never that the
+// switch stopped it: gespann sees the exit, not its cause (batch-89 D4). It appears exactly when such an exit was seen.
+const MODES = ["leaves the services alone", "restarts a service", "stops a service after it returns", "fails while a service exits", "runs while something else stops a service"] as const;
+for (const mode of MODES) test(`a flag switch that ${mode} keeps the result; a note says only when a service exited`, async () => {
   const c = repo("orchestrator/src/sandbox/macos.rs");
   const r = parseRecipe(recipe(ACCESS));
   r.services.push({ name: "cache", run: "echo $$ > cache.pid; exec sleep 60", ready: "test -s cache.pid", readyTimeout: 5 });
   if (mode === "restarts a service") r.flags!.switch = 'kill "$(cat cache.pid)"';
   if (mode === "stops a service after it returns") r.flags!.switch = '(sleep 0.3; kill "$(cat cache.pid)") >/dev/null 2>&1 &';
+  if (mode === "fails while a service exits") r.flags!.switch = 'kill "$(cat cache.pid)"; exit 3';
+  if (mode === "runs while something else stops a service") r.flags!.switch = "sleep 1";
   assert.ok((await prepare(c, r, [], keysFile(c))).ok);
+  // batch-89 D4: the test harness, not the switch, stops the cache while the switch command sleeps.
+  const other = mode === "runs while something else stops a service" ? setTimeout(() => process.kill(Number(readFileSync(join(c.root, "cache.pid"), "utf8")), "SIGTERM"), 300) : undefined;
   const switched = await switchFlag(c, r, "new-cart", "on");
-  assert.ok(switched.ok);
-  const said = /Note: switching new-cart on stopped or restarted cache, started by gespann\. Say so in your report/;
-  if (mode === "restarts a service") assert.match(switched.output, said);
+  clearTimeout(other);
+  assert.equal(switched.ok, mode !== "fails while a service exits");
+  const during = {
+    "restarts a service": "While the command switching the feature flag new-cart on ran, cache (started by gespann) exited or restarted, so the flag states may not have run against the same services.",
+    "runs while something else stops a service": "While the command switching the feature flag new-cart on ran, cache (started by gespann) exited or restarted, so the flag states may not have run against the same services.",
+    "fails while a service exits": "While the failed command to switch the feature flag new-cart on ran, cache (started by gespann) exited or restarted, so the flag states may not have run against the same services.",
+  }[mode as string];
+  if (during) assert.ok(switched.output.includes(`Note: ${during} Say so in your report, naming them.`), switched.output);
   else assert.doesNotMatch(switched.output, /Note:/);
+  assert.doesNotMatch(switched.output, /switching new-cart on stopped|stopped or restarted cache/, "never says the switch stopped it");
   if (mode === "stops a service after it returns") await new Promise((done) => setTimeout(done, 800));
   const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
   for (const f of ["off.png", "on.png"]) writeFileSync(join(c.out, f), png);
@@ -129,11 +142,8 @@ for (const mode of ["leaves the services alone", "restarts a service", "stops a 
   assert.deepEqual(f.judged.problems, []);
   assert.equal(f.outcome, "PASS", "a note never changes the outcome");
   assert.deepEqual(f.judged.verdict?.checks.map((x) => x.result), ["pass", "pass"]);
-  const expected = {
-    "leaves the services alone": undefined,
-    "restarts a service": ["Switching the feature flag new-cart on stopped or restarted cache, started by gespann, so the flag states may not have run against the same services."],
-    "stops a service after it returns": ["After the feature flag new-cart was switched on, cache, started by gespann, stopped or restarted, so the flag states may not have run against the same services."],
-  }[mode];
+  const later = mode === "stops a service after it returns" ? "After the command switching the feature flag new-cart on returned, cache (started by gespann) exited or restarted before the next switch or the end of the test, so the flag states may not have run against the same services." : undefined;
+  const expected = during ? [during] : later ? [later] : undefined;
   assert.deepEqual(f.judged.flagNotes, expected);
   const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["off.png", "on.png"], fileUrl: (x) => x, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
   assert.equal(body.includes("- Note: "), !!expected);
