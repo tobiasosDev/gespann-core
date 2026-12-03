@@ -7,7 +7,9 @@ import { test } from "node:test";
 import { createApp, drainWebhooks } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import type { Github, PullRequest } from "../src/server/github.ts";
+import { GithubError, type Github, type PullRequest } from "../src/server/github.ts";
+
+import { publishRun } from "../src/server/jobs.ts";
 
 const RECIPE = `
 version: 1
@@ -41,6 +43,10 @@ class SlowGithub {
   current = pr();
   checks = 0;
   cancelled: number[] = [];
+  conclusions: string[] = [];
+  failUpdate = false;
+  recovered: number | null = null;
+  async findCheck() { return this.recovered; }
   private wait = () => new Promise((ok) => setTimeout(ok, 5));
   async pull() {
     await this.wait();
@@ -55,6 +61,8 @@ class SlowGithub {
     return ++this.checks;
   }
   async updateCheck(_i: number, _r: string, id: number, f: { conclusion?: string }) {
+    if (f.conclusion) this.conclusions.push(f.conclusion);
+    if (this.failUpdate) throw new GithubError(502, "temporary error");
     if (f.conclusion === "cancelled") this.cancelled.push(id);
   }
 }
@@ -164,9 +172,12 @@ test("a worker can claim a run while GitHub is still creating the check", async 
 test("startup restores a legacy queued run without duplicating its job", () => {
   const { config, db, id } = setup();
   const run = db.createRun({ project_id: id, pr: 7, title: null, head: HEAD, base: "b", base_ref: "main", token: "x" });
+  db.updateRun(run, { created: "2026-01-01T00:00:00.000Z" });
   const restarted = new Db(config.dbPath);
   restarted.recoverRunQueue();
   restarted.recoverRunQueue();
+  // A legacy server resumes after its GitHub request and uses its original INSERT.
+  db.sql.prepare("insert into jobs (project_id, kind, status, run_id, created) values (?, 'run', 'queued', ?, '')").run(id, run);
   assert.deepEqual(restarted.jobs(id).map((job) => job.run_id), [run]);
   assert.deepEqual(restarted.dueRunPublications(), [run]);
 });
@@ -208,4 +219,52 @@ test("an acknowledged delivery survives a failed PR lookup and a server restart"
   await drainWebhooks({ config, db: restarted, github: () => gh as unknown as Github, githubReady: () => true });
   assert.equal(restarted.jobs(id).length, 1);
   assert.equal(restarted.dueWebhooks().length, 0);
+});
+
+test("a recovered CI skip keeps its publication until GitHub accepts the skipped check", async () => {
+  const { config, db, gh, id } = setup();
+  const run = db.createRun({ project_id: id, pr: 7, title: null, head: HEAD, base: "b", base_ref: "main", token: "x" });
+  db.updateRun(run, { created: "2026-01-01T00:00:00.000Z" });
+  db.recoverRunQueue();
+  db.updateRun(run, { status: "done", outcome: "SKIP", error: "the PR's other checks failed first (lint)" });
+  gh.failUpdate = true;
+  const deps = { config, db, github: () => gh as unknown as Github };
+  await publishRun(deps, run);
+  assert.deepEqual(gh.conclusions, ["skipped"]);
+  assert.ok(db.sql.prepare("select 1 from run_publications where run_id = ?").get(run));
+  gh.failUpdate = false;
+  db.sql.exec("update run_publications set due = ''");
+  await publishRun(deps, run);
+  assert.deepEqual(gh.conclusions, ["skipped", "skipped"]);
+  assert.equal(db.sql.prepare("select 1 from run_publications where run_id = ?").get(run), undefined);
+});
+
+test("a delayed check response cannot replace a newer publication attempt", async () => {
+  const { config, db, gh, id } = setup();
+  const { run } = db.queueRun({ project_id: id, pr: 7, title: null, head: HEAD, base: "b", base_ref: "main", token: "x" });
+  gh.createCheck = async () => {
+    db.sql.exec("update run_publications set due = ''");
+    const attempt = db.takeRunPublication(run.id);
+    assert.ok(attempt);
+    db.updateRun(run.id, { check_run_id: 33 });
+    return 22;
+  };
+  await publishRun({ config, db, github: () => gh as unknown as Github }, run.id);
+  assert.equal(db.run_(run.id)?.check_run_id, 33);
+  assert.ok(db.sql.prepare("select 1 from run_publications where run_id = ?").get(run.id));
+});
+
+test("a superseded run retains a cancellation intent and cannot create an obsolete check", async () => {
+  const { config, db, gh, id, start } = setup();
+  const run = await start();
+  db.supersedeRuns(id, 7);
+  const deps = { config, db, github: () => gh as unknown as Github };
+  await publishRun(deps, run);
+  assert.deepEqual(gh.cancelled, [1]);
+
+  const input = { project_id: id, pr: 7, title: null, head: HEAD, base: "b", base_ref: "main", token: "x" };
+  const obsolete = db.queueRun(input).run;
+  db.queueRun({ ...input, base_ref: "release" });
+  await publishRun(deps, obsolete.id);
+  assert.equal(gh.checks, 1);
 });

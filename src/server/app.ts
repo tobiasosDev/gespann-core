@@ -259,7 +259,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       dataDir: config.dataDir,
       baseUrl: config.baseUrl,
       orchestratorUp: () => orchestratorPresent(db),
-      ...(d.githubReady() ? { pull: (p: Project, pr: number) => d.github().pull(p.installation_id, p.repo, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr), installUrl: () => d.github().installUrl() } : {}),
+      ...(d.githubReady() ? { pull: (p: Project, pr: number) => d.github().pull(p.installation_id, p.repo, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr, true), installUrl: () => d.github().installUrl() } : {}),
       ...(liteUser ? { lite: { root: config.liteRoot, ownerId: liteUser.id, codexReady: agentReady } } : {}),
     };
     const out = await mcpRespond(body, viewer, deps);
@@ -1171,13 +1171,11 @@ export async function drainWebhooks(d: AppDeps): Promise<void> {
   await Promise.all(d.db.dueWebhooks().map((id) => processWebhook(d, id)));
 }
 
-const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
-  for (const old of runs) {
-    if (old.check_run_id) await d.github().updateCheck(p.installation_id, p.repo, old.check_run_id, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." }).catch((err: Error) => logError("cancel-check", err));
-  }
+const cancelChecks = async (d: AppDeps, runs: Run[], locked: boolean) => {
+  for (const old of runs) await publishRun(d, old.id, locked);
 };
 
-async function queueRun(d: AppDeps, p: Project, pr: PullRequest, delivery?: string): Promise<number> {
+async function queueRun(d: AppDeps, p: Project, pr: PullRequest, locked = false, delivery?: string): Promise<number> {
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
   if (!sameRepository(p, pr)) throw new HttpError(409, `${p.repo}#${pr.number} is not in the project's repository: it was renamed or replaced since gespann connected it`);
@@ -1190,8 +1188,8 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest, delivery?: stri
     base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork,
   }, delivery);
   if (!joined) {
-    await cancelChecks(d, p, superseded);
-    await publishRun(d, run.id);
+    await cancelChecks(d, superseded, locked);
+    await publishRun(d, run.id, locked);
   }
   return run.id;
 }
@@ -1277,7 +1275,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
     }
     const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
     // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
-    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr, delivery);
+    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr, true, delivery);
     await holdPr();
   });
 }
@@ -1290,7 +1288,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
 async function waitForMaintainer(d: AppDeps, p: Project, pr: PullRequest, fork: ForkGate, force: boolean): Promise<void> {
   const hold = d.db.hold(p.id, pr.number);
   if (!force && hold?.wait_head === pr.head.sha && hold.wait_check) return;
-  await cancelChecks(d, p, d.db.supersedeRuns(p.id, pr.number));
+  await cancelChecks(d, d.db.supersedeRuns(p.id, pr.number), true);
   const again = !!hold?.test_head && hold.test_head !== pr.head.sha;
   const gh = d.github();
   const existing = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
@@ -1389,7 +1387,7 @@ async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: str
       d.db.setHold(p.id, pr.number, { test_head: sha, test_by: login });
     }
   }
-  await queueRun(d, p, pr, delivery);
+  await queueRun(d, p, pr, true, delivery);
 }
 
 /** The team's choices of building blocks, from the project's `kits` column; anything unreadable counts as none. */
