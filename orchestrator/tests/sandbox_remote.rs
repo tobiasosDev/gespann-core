@@ -24,6 +24,7 @@ struct Seen {
     /// Disconnect after sending successful headers and a truncated body.
     truncate: usize,
     recoverable_creates: bool,
+    advertises_rooted_downloads: bool,
 }
 
 /// A sandbox service with one sandbox `sbx-1`, as a raw HTTP server.
@@ -71,6 +72,8 @@ async fn service(busy: usize) -> (String, Arc<Mutex<Seen>>) {
                     } else if st.gateway > 0 {
                         st.gateway -= 1;
                         (502, b"{}".to_vec(), false)
+                    } else if st.advertises_rooted_downloads && line == "GET /info" {
+                        (200, json!({"kind": "cloud", "home": "/home/user", "downloads": ["rooted"]}).to_string().into_bytes(), false)
                     } else if st.recoverable_creates && line == "GET /info" {
                         (200, json!({"kind": "cloud", "home": "/home/user", "recoverableCreates": true}).to_string().into_bytes(), false)
                     } else {
@@ -105,6 +108,19 @@ fn answer(line: &str) -> (u16, Vec<u8>) {
         "GET /sandboxes/sbx-1/download?path=%2Fv.mp4" => (200, vec![0, 1, 2, 255]),
         "POST /sandboxes/sbx-1/stop" => (500, br#"{"error":"the sandbox could not stop"}"#.to_vec()),
         _ => j(json!({})),
+    }
+}
+
+#[tokio::test]
+async fn download_capability_advertisement_preserves_legacy_worker_protocol() {
+    for advertises in [false, true] {
+        let (base, seen) = service(0).await;
+        seen.lock().unwrap().advertises_rooted_downloads = advertises;
+        let remote = Remote::connect(&base, TOKEN).await.expect("sandbox /info capability contract");
+        assert_eq!(
+            remote.download("sbx-1", "/v.mp4").await.expect("sandbox absolute download contract"),
+            vec![0, 1, 2, 255]
+        );
     }
 }
 
