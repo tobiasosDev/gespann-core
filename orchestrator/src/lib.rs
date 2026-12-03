@@ -31,8 +31,7 @@ pub struct Ctx {
 impl Ctx {
     /// The sandboxes of this user's projects on `platform`; None when no provider serves them.
     pub fn provider_for(&self, user_id: i64, platform: sandbox::Platform) -> anyhow::Result<Option<&sandbox::pool::Provider>> {
-        let login = self.db.user_login(user_id)?;
-        Ok(self.pool.for_login(login.as_deref(), platform))
+        Ok(self.pool.index_for_owner(&self.cfg, &self.db, user_id, platform)?.map(|index| self.pool.get(index)))
     }
 
     /// The sandboxes of this project (its owner's provider for its platform), as an error when none serves it.
@@ -47,11 +46,11 @@ impl Ctx {
     /// Where a Codex, Copilot or Grok sign-in runs: the user's Linux provider, else the macOS one, as an
     /// error when the instance serves the user with neither.
     pub fn sign_in_sandboxes(&self, user_id: i64) -> anyhow::Result<Arc<dyn sandbox::Sandboxes>> {
-        let login = self.db.user_login(user_id)?;
-        let l = login.as_deref();
-        self.pool
-            .for_login(l, sandbox::Platform::Linux)
-            .or_else(|| self.pool.for_login(l, sandbox::Platform::Macos))
+        let provider = match self.provider_for(user_id, sandbox::Platform::Linux)? {
+            Some(provider) => Some(provider),
+            None => self.provider_for(user_id, sandbox::Platform::Macos)?,
+        };
+        provider
             .map(|p| p.sb.clone())
             .ok_or_else(|| anyhow::anyhow!("no sandbox provider serves this user on this instance (SANDBOX_PROVIDER, SANDBOX_PROVIDER_BY_USER)"))
     }

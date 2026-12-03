@@ -6,9 +6,11 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
+use rusqlite::OptionalExtension;
 
 use super::{from_spec, Platform, Sandboxes};
 use crate::config::Config;
+use crate::db::Db;
 use crate::worker::{parallel_jobs, Parallel};
 
 pub struct Provider {
@@ -144,6 +146,38 @@ impl Pool {
             }
         }
         self.providers.iter().position(|p| on(&p) && p.default)
+    }
+
+    /// The queue, job dispatch and sign-ins all recheck the shared provider's account binding.
+    pub fn index_for_owner(&self, cfg: &Config, db: &Db, user_id: i64, platform: Platform) -> Result<Option<usize>> {
+        let login = db.user_login(user_id)?;
+        let Some(index) = self.index_for(login.as_deref(), platform) else { return Ok(None) };
+        let Some(owner) = cfg.shared_owner(&self.get(index).spec) else { return Ok(Some(index)) };
+        let allowed = db.with(|c| {
+            let account: Option<i64> = c.query_row(
+                "select github_id from users where id = ? and lower(login) = ?",
+                rusqlite::params![user_id, owner], |row| row.get(0),
+            ).optional()?;
+            let Some(account) = account else { return Ok(false) };
+            if cfg.lite {
+                return Ok(account == 0);
+            }
+            let key = format!("sandbox_trusted_account:{owner}");
+            let binding = || c.query_row("select value from settings where key = ?", [&key], |row| row.get::<_, String>(0)).optional();
+            let account = account.to_string();
+            if let Some(saved) = binding()? {
+                return Ok(saved == account);
+            }
+            // Bind once, only while the login identifies one account. Another process cannot overwrite it.
+            c.execute(
+                "insert into settings (key, value)
+                 select ?1, cast(github_id as text) from users where id = ?2 and lower(login) = ?3
+                 and (select count(*) from users where lower(login) = ?3) = 1 on conflict(key) do nothing",
+                rusqlite::params![key, user_id, owner],
+            )?;
+            Ok(binding()?.as_deref() == Some(account.as_str()))
+        })?;
+        Ok(allowed.then_some(index))
     }
 
     pub fn get(&self, i: usize) -> &Provider {
