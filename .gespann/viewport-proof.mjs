@@ -55,9 +55,12 @@ async function* devtoolsMessages(stream) {
 }
 
 async function capturePage(url, file, { width, height }, expression, onDisplay = false) {
+  // Kiosk mode hides Chrome's toolbar on Xvfb but does not size its window.
+  // Use the real display and let the mirror fit its frames to the visible viewport.
+  const window = onDisplay ? displayWindow() : ["--headless"];
   const profile = mkdtempSync(join(tmpdir(), "acceptance-viewport-chrome-"));
   const browser = spawn("chromium", [
-    ...(onDisplay ? ["--kiosk"] : ["--headless"]), "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking",
+    ...window, "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking",
     "--no-first-run", `--user-data-dir=${profile}`, "--remote-debugging-pipe", "about:blank",
   ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], timeout: 15_000, killSignal: "SIGKILL" });
   const closed = once(browser, "close");
@@ -92,7 +95,9 @@ async function capturePage(url, file, { width, height }, expression, onDisplay =
     ({ sessionId } = await send("Target.attachToTarget", { targetId, flatten: true }));
     await send("Page.enable");
     await send("Page.setLifecycleEventsEnabled", { enabled: true });
-    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    if (!onDisplay) {
+      await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    }
     const { loaderId, errorText } = await send("Page.navigate", { url });
     if (errorText) throw new Error(`Chromium could not load ${url}: ${errorText}`);
     if (!loaded.has(loaderId)) {
@@ -103,7 +108,7 @@ async function capturePage(url, file, { width, height }, expression, onDisplay =
       returnByValue: true,
     });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-    if (result.value.width !== width || result.value.height !== height) {
+    if (!onDisplay && (result.value.width !== width || result.value.height !== height)) {
       throw new Error(`Chromium reported ${result.value.width}x${result.value.height}, expected ${width}x${height}.`);
     }
     if (onDisplay) {
@@ -126,4 +131,11 @@ async function capturePage(url, file, { width, height }, expression, onDisplay =
       rmSync(profile, { force: true, recursive: true });
     }
   }
+}
+
+function displayWindow() {
+  const info = execFileSync("xdpyinfo", [], { encoding: "utf8", timeout: 5000 });
+  const dimensions = /dimensions:\s+(\d+)x(\d+) pixels/.exec(info);
+  if (!dimensions) throw new Error("Could not read the sandbox display dimensions.");
+  return ["--kiosk", "--window-position=0,0", `--window-size=${dimensions[1]},${dimensions[2]}`];
 }
