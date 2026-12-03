@@ -88,6 +88,8 @@ cargo test --manifest-path orchestrator/Cargo.toml   # the orchestrator (Rust), 
 DATA_DIR=.data SANDBOX_PROVIDER=docker SANDBOX_IMAGE=… cargo run --manifest-path orchestrator/Cargo.toml
 ```
 
+Development listens on loopback by default. On first start, the UI or orchestrator creates `.session-secret` beside the database and both reuse it. Keep this file with the database. If you upgrade a local checkout that used the old default, reconnect any accounts or keys it previously stored. To use a public URL or bind the UI to another interface, set `BIND_HOST` as needed and give both processes the same unique `SESSION_SECRET` of at least 32 characters.
+
 The UI (TypeScript) serves the web app, MCP and the GitHub webhook; the orchestrator (Rust, `orchestrator/`) runs every job in the sandboxes. Both share the database under `DATA_DIR`. One orchestrator at a time holds the queue for that database. Jobs can start in free sandbox slots while other jobs await recovery. See [docs/orchestrator.md](docs/orchestrator.md).
 
 Each GitHub checkout uses a fresh read-only token for the repository under test. Gespann requests revocation before running the recipe. [Checkout access](docs/access.md#github-checkout)
