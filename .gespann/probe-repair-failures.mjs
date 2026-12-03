@@ -3,9 +3,10 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { armWriteFailure, observeWriteFailure } from "./fixture-write-failure.mjs";
+import { armWriteFailure, clearWriteFailure, isWriteFailure } from "./fixture-write-failure.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "fixture-repair-"));
 const checkout = fileURLToPath(new URL("./fixture-restore-git.sh", import.meta.url));
@@ -26,20 +27,48 @@ try {
     create table jobs(id integer, kind text, status text, run_id integer);
     create table runs(id integer, project_id integer, pr integer);
     create table projects(id integer, repo_id integer);
-    insert into jobs values (3, 'run', 'running', 1), (4, 'run', 'running', 2);
-    insert into runs values (1, 1, 42), (2, 1, 47);
+    insert into jobs values (3, 'run', 'running', 1), (4, 'run', 'running', 2), (5, 'run', 'running', 3);
+    insert into runs values (1, 1, 42), (2, 1, 47), (3, 1, 42);
     insert into projects values (1, 2001);
   `);
   armWriteFailure(dbPath);
   worker.exec("update jobs set status = 'done' where id = 4");
   worker.exec("begin");
+  let failureLog;
   assert.throws(() => worker.exec("update jobs set status = 'done' where id = 3"), (error) => {
-    worker.exec("rollback");
-    assert.equal(worker.prepare("select status from jobs where id = 3").get().status, "running");
-    return observeWriteFailure(dbPath, JSON.stringify({ level: "error", message: `job 3: could not end it: ${error.message}` }));
+    failureLog = JSON.stringify({ level: "error", message: `job 3: could not end it: ${error.message}` });
+    return isWriteFailure(failureLog);
   });
+  worker.exec("rollback");
+  assert.equal(worker.prepare("select status from jobs where id = 3").get().status, "running");
+  worker.exec("update jobs set status = 'done' where id = 5");
+
+  // Keep a write lock past the first SQLite timeout. Cleanup must retry.
+  worker.exec("begin immediate");
+  const clearing = clearWriteFailure(dbPath);
+  await setTimeout(120);
+  worker.exec("rollback");
+  await clearing;
   worker.exec("begin; update jobs set status = 'done' where id = 3; commit");
   assert.equal(worker.prepare("select status from jobs where id = 3").get().status, "done");
+
+  // Arm before launching a run, as on the restart page.
+  armWriteFailure(dbPath);
+  worker.exec(`
+    insert into jobs values (6, 'run', 'queued', 1), (7, 'run', 'queued', 3);
+    update jobs set status = 'running' where id in (6, 7);
+  `);
+  assert.throws(() => worker.exec("update jobs set status = 'done' where id = 6"), /fixture rejected/);
+  worker.exec("update jobs set status = 'done' where id = 7");
+
+  // Restart the supervisor's database initialization before it could receive the failure log.
+  const restart = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { initializeWriteFailure } from ${JSON.stringify(new URL("./fixture-write-failure.mjs", import.meta.url).href)};
+    await initializeWriteFailure(process.argv[1]);
+  `, dbPath], { encoding: "utf8" });
+  assert.equal(restart.status, 0, restart.stderr);
+  worker.exec("update jobs set status = 'done' where id = 6");
+  assert.equal(worker.prepare("select status from jobs where id = 6").get().status, "done");
 } finally {
   worker.close();
   process.chdir(tmpdir());

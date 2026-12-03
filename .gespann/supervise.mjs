@@ -10,7 +10,7 @@ import { startOpenRouterFixture } from "./openrouter-fixture.mjs";
 import { quoteProxySupported, startQuoteProvider } from "./fixture-quote.mjs";
 import { startSandboxFixture } from "./sandbox-fixture.mjs";
 import { isMixedRetry, mixedRetryPrefix, mixedRetrySupported, retryArmed, retryHold, retryPaused } from "./fixture-retry.mjs";
-import { armWriteFailure, clearWriteFailure, observeWriteFailure } from "./fixture-write-failure.mjs";
+import { armWriteFailure, clearWriteFailure, initializeWriteFailure, isWriteFailure } from "./fixture-write-failure.mjs";
 import { decideValidation, mixedRepairSupported, pausedValidations, restoreFailureFile, setupRepairSupported } from "./fixture-repair.mjs";
 import { generationFile, pausedJobFile, readOptional, releaseFile, sharedDisplayOnlyFile } from "./restart-state.mjs";
 
@@ -133,12 +133,14 @@ function startOrchestrator() {
   const child = spawn("/usr/local/bin/gespann-orchestrator", [], { env, stdio: ["inherit", "pipe", "inherit"] });
   child.stdout.pipe(process.stdout, { end: false });
   createInterface({ input: child.stdout }).on("line", (line) => {
-    if (writeFailure !== "armed") return;
-    try {
-      if (observeWriteFailure(fixtureDb, line)) writeFailure = "failed once; writes restored";
-    } catch (error) {
+    if (writeFailure !== "armed" || !isWriteFailure(line)) return;
+    writeFailure = "restoring writes";
+    void clearWriteFailure(fixtureDb).then(() => {
+      writeFailure = "failed once; writes restored";
+    }).catch((error) => {
+      writeFailure = "armed";
       console.error("Could not clear the fixture write failure", error);
-    }
+    });
   });
   orchestrator = child;
   child.on("error", (error) => console.error(error));
@@ -266,6 +268,8 @@ function controls(response) {
 }
 
 rmSync(controlSocket, { force: true });
+if (external) await initializeWriteFailure(fixtureDb);
+
 createServer(async (request, response) => {
   const url = new URL(request.url, origin);
   const action = url.searchParams.get("action");
@@ -288,15 +292,21 @@ createServer(async (request, response) => {
       response.writeHead(409).end("Fixture database failures are unavailable.");
       return;
     }
+    if (writeFailure === "restoring writes") {
+      response.writeHead(409).end("The fixture is restoring database writes.");
+      return;
+    }
     try {
       if (action === "arm-write-failure") {
         armWriteFailure(fixtureDb);
         writeFailure = "armed";
       } else {
-        clearWriteFailure(fixtureDb);
+        writeFailure = "restoring writes";
+        await clearWriteFailure(fixtureDb);
         writeFailure = "off";
       }
     } catch (error) {
+      if (writeFailure === "restoring writes") writeFailure = "armed";
       console.error("Could not set the fixture write failure", error);
       response.writeHead(500).end("Could not set the fixture database write failure.");
       return;

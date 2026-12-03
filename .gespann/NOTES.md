@@ -257,7 +257,7 @@ Open the completed run and inspect **Log** for `the second test runs the 1 block
 
 In the external worker profile with fixture Codex, select **Fail the next PR #51 repair restore** at `/fixture/restart`. The data repair still succeeds, but the next merged checkout fails once. Check the restore error, the first verdict and its proof, and the absence of a second tester attempt.
 
-For database recovery in the external worker profile, use an idle copy. Select **Fail the next PR #42 job completion write**, then test demo PR #42. The fixture rejects the completion transaction and removes the SQLite trigger when the worker logs the failure. The restart page shows **failed once; writes restored**. Give the same orchestrator time to pick up the expired job lease and check that the next run can start without restarting it.
+For database recovery in the external worker profile, use an idle copy. Select **Fail the next PR #42 job completion write**, then test demo PR #42. The fixture selects one demo job and rejects its completion transaction. It removes the SQLite triggers when the worker logs the failure, retrying cleanup if SQLite is busy. Restarting the fixture supervisor clears an armed fault before the worker starts. The restart page shows **failed once; writes restored**. Give the same orchestrator time to pick up the expired job lease and check that the next run can start without restarting it.
 
 ## Deferred base validation of a setup repair
 
