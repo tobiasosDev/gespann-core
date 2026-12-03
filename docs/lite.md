@@ -50,7 +50,7 @@ The agent calls the tool `verify`:
 
 Only commits are tested. `verify` says when the work tree has uncommitted or untracked files, and refuses a branch that has no commits its base lacks. It answers a `run_id`; the agent follows it with `get_run`, reads the review with `get_review`, screenshots and the recording with `get_run_file` and the log with `get_run_log`. A call for a commit that is already queued or running joins that run; a newer commit replaces an older run of the same branch. `rerun` tests a run's branch again as it is now. `verify` and `rerun` stop after 3 runs of the same commit.
 
-The first `verify` of a repository creates its project (`local/<folder>`) and prepares the environment before the first test: Codex writes the recipe, which can take an hour. The web app at `http://localhost:3737` shows projects, runs, screenshots and recordings, and lets you set checks and screen sizes per project.
+The first `verify` of a repository creates its project (`local/<folder>`). If the merged branch contains a committed `.gespann/verify.yml`, lite validates it and uses it immediately. An invalid recipe fails the run with the validation error. Without a committed or saved recipe, the agent writes one before testing. The web app at `http://localhost:3737` shows projects, runs, screenshots and recordings, and lets you set checks and screen sizes per project.
 
 ## Model
 

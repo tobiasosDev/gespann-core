@@ -18,6 +18,7 @@ use tokio::net::TcpListener;
 const SECRET: &str = "test-session-secret-of-some-length-0123";
 const TOKEN: &str = "0123456789abcdef01234567";
 const SB: &str = "/sb/1";
+const RECIPE_ERROR: &str = "invalid recipe:\n  - version: must be 1";
 
 #[derive(Default)]
 struct State {
@@ -44,6 +45,9 @@ struct State {
     mixed: bool,
     /// The repository keeps its own recipe in `.gespann/verify.yml`.
     repo_recipe: bool,
+    default_recipe_only: bool,
+    invalid_repo_recipe: bool,
+    missing_saved_recipe: bool,
     /// The provider fails to delete sandboxes.
     fail_remove: bool,
     /// The test puts a failed check down to the base branch; on the base it fails the same way (true) or passes (false).
@@ -125,13 +129,21 @@ impl Sandboxes for FakeSandboxes {
             s.exec_ids.push(id.into());
         });
         Ok(if command.contains("gespann verify recipe") {
-            ok("{\"ok\":true,\"timeout\":30,\"prompt\":null}\n")
+            if command.contains("/repo-recipe/verify.yml") && self.state(|s| s.invalid_repo_recipe) {
+                CommandResult { exit_code: Some(1), ..ok(&serde_json::json!({ "ok": false, "error": RECIPE_ERROR }).to_string()) }
+            } else {
+                ok("{\"ok\":true,\"timeout\":30,\"prompt\":null}\n")
+            }
         } else if command.contains("curl -s -o /dev/null") {
             ok("200")
-        } else if command.contains("test -f .gespann/verify.yml") {
+        } else if command.contains("git cat-file -e HEAD:.gespann/verify.yml") {
             // Exit 3: the repository keeps no recipe of its own, so the project's saved one applies.
-            if self.state(|s| s.repo_recipe) { ok("") } else { CommandResult { exit_code: Some(3), ..ok("") } }
-        } else if command.contains("test -f") && command.contains("state.json") {
+            if self.state(|s| s.repo_recipe && (!s.default_recipe_only || s.execs.iter().any(|c| c.contains("--detach FETCH_HEAD")))) {
+                ok("")
+            } else {
+                CommandResult { exit_code: Some(3), ..ok("") }
+            }
+        } else if command.contains("test -f") && (command.contains("state.json") || (command.contains("/project/verify.yml") && self.state(|s| s.missing_saved_recipe))) {
             CommandResult { exit_code: Some(1), ..ok("") }
         } else if command.contains("rev-parse --verify") {
             // main moved on since GitHub's base commit of the PR.
@@ -255,7 +267,7 @@ impl Sandboxes for FakeSandboxes {
 }
 
 /// The UI's internal API with canned answers; records each path it was asked.
-async fn ui_stub(refuse: Option<&'static str>) -> (String, Arc<Mutex<Vec<String>>>) {
+async fn ui_stub(refuse: Option<&'static str>, bundle: String) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(vec![]));
@@ -264,6 +276,7 @@ async fn ui_stub(refuse: Option<&'static str>) -> (String, Arc<Mutex<Vec<String>
         loop {
             let Ok((mut sock, _)) = listener.accept().await else { return };
             let log = log.clone();
+            let bundle = bundle.clone();
             tokio::spawn(async move {
                 let mut buf = vec![];
                 let mut chunk = [0u8; 4096];
@@ -296,6 +309,8 @@ async fn ui_stub(refuse: Option<&'static str>) -> (String, Arc<Mutex<Vec<String>
                     r#"{"step":"go"}"#.to_string()
                 } else if path.ends_with("/git-token") {
                     r#"{"token":"ghs_test"}"#.to_string()
+                } else if path.ends_with("/bundle") {
+                    serde_json::json!({ "file": bundle }).to_string()
                 } else if path.ends_with("/context") {
                     r##"{"prText":"# Title\n\nBody\n","issues":[],"issuesMd":"","unread":null}"##.to_string()
                 } else {
@@ -318,7 +333,10 @@ struct World {
 }
 
 async fn world(kind: &str, refuse: Option<&'static str>) -> World {
-    let (url, seen) = ui_stub(refuse).await;
+    let data = tempfile::tempdir().unwrap();
+    let bundle = data.path().join("source.bundle");
+    std::fs::write(&bundle, b"bundle").unwrap();
+    let (url, seen) = ui_stub(refuse, bundle.to_string_lossy().into_owned()).await;
     let db = Db::memory().unwrap();
     // Fresh, with an access token valid for days: a fork run needs no refresh first.
     let access = {
@@ -340,7 +358,6 @@ async fn world(kind: &str, refuse: Option<&'static str>) -> World {
         Ok(())
     })
     .unwrap();
-    let data = tempfile::tempdir().unwrap();
     let sb = Arc::new(FakeSandboxes::default());
     let cfg = Config { base_url: "https://gespann.test".into(), ui_url: url.clone(), data_dir: data.path().to_string_lossy().into(), session_secret: SECRET.into(), gespann_ref: "main".into(), ..Default::default() };
     let pool = gespann_orchestrator::sandbox::pool::Pool::single(sb.clone(), gespann_orchestrator::worker::Parallel { jobs: 1, why: "test".into() });
@@ -714,11 +731,90 @@ async fn a_repository_recipe_is_used_as_the_pr_has_it_and_the_repair_leaves_it_a
     assert!(log.contains("so a PR fixes the copy there"), "{log}");
     assert!(!log.contains("the videos wait until the copy is fixed"), "no repair follows, so the videos are made right away: {log}");
     assert_eq!(w.sb.started("gespann-replay"), 1, "{log}");
-    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 1, "no repair saved a new version (the repair test ends at 2)");
+    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 0, "the run does not save the PR recipe for the project");
     let (outcome, verdict) = result_of(&w);
     assert_eq!(outcome.as_deref(), Some("FAIL"));
     let results: Vec<&str> = verdict["verdict"]["checks"].as_array().unwrap().iter().map(|c| c["result"].as_str().unwrap()).collect();
     assert_eq!(results, ["pass", "fail", "blocked"]);
+}
+
+async fn cold_world(kind: &str, lite: bool, fork: bool) -> World {
+    let w = world(kind, None).await;
+    w.ctx.db.with(|c| {
+        c.execute("update projects set setup = 'none', recipe = null, source = ?1 where id = 1", [lite.then_some("/repo")])?;
+        c.execute("update runs set fork = ?1 where id = 1", [fork])?;
+        Ok(())
+    }).unwrap();
+    w.sb.state(|s| {
+        s.missing_saved_recipe = true;
+        s.repo_recipe = true;
+        s.tester_done = true;
+    });
+    w
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_run_uses_its_committed_recipe_without_agent_setup() {
+    for (lite, fork) in [(false, false), (true, false), (false, true)] {
+        let w = cold_world("run", lite, fork).await;
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(20), jobs::process(w.ctx.clone(), job)).await.unwrap();
+        let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+        assert_eq!(w.sb.started("setup-prompt.txt"), 0, "{log}");
+        assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("PASS"), "{log}");
+        assert_eq!(w.sb.started("verify prepare --recipe /sb/1/gespann/repo-recipe/verify.yml "), 1);
+        assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 0);
+        if lite {
+            assert_eq!(w.ctx.db.project(1).unwrap().unwrap().setup, "ready");
+        }
+        if fork {
+            assert_eq!(w.sb.started("--fork --keys"), 1);
+            assert_eq!(w.sb.state(|s| s.removes.clone()), vec![SB.to_string()]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_committed_recipe_fails_the_run_and_queues_the_pr_report() {
+    let w = cold_world("run", false, false).await;
+    w.sb.state(|s| s.invalid_repo_recipe = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    jobs::process(w.ctx.clone(), job).await;
+    let run = w.ctx.db.run(1).unwrap().unwrap();
+    assert_eq!(run.status, "failed");
+    assert_eq!(run.error.as_deref(), Some(RECIPE_ERROR));
+    assert_eq!(w.sb.started("setup-prompt.txt"), 0);
+    assert_eq!(w.sb.started("verify prepare"), 0);
+    assert!(w.ctx.db.outbox_due().unwrap().iter().any(|item| item.kind == "report"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_accepts_the_default_branch_recipe_without_running_an_agent() {
+    let w = cold_world("setup", false, false).await;
+    w.sb.state(|s| s.files.insert(format!("{SB}/gespann/repo-recipe/verify.yml"), b"version: 1".to_vec()));
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    jobs::process(w.ctx.clone(), job).await;
+    let p = w.ctx.db.project(1).unwrap().unwrap();
+    assert_eq!(p.setup, "ready");
+    assert_eq!(p.recipe.as_deref(), Some("version: 1"));
+    assert_eq!(w.sb.started("setup-prompt.txt"), 0);
+    assert_eq!(w.sb.started("verify prepare"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_restores_the_merge_after_reading_the_default_branch_recipe() {
+    let w = cold_world("run", false, false).await;
+    w.sb.state(|s| {
+        s.default_recipe_only = true;
+        s.files.insert(format!("{SB}/gespann/repo-recipe/verify.yml"), b"version: 1".to_vec());
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    jobs::process(w.ctx.clone(), job).await;
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("PASS"), "{log}");
+    assert_eq!(w.sb.executed(&format!("--detach '{}'", "c".repeat(40))), 1);
+    assert_eq!(w.sb.started("setup-prompt.txt"), 0);
+    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

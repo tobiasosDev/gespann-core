@@ -250,7 +250,9 @@ export function renderComment(c: CommentInput): string {
     const n = conflictNote(c.baseRef, c.conflict);
     lines.push(title(base, OUTCOME.BLOCKED, "Not tested: merge conflict", buttons), "", `**[Not tested]** ${n.title}.`, "", n.fix);
   } else if (!v) {
-    lines.push(title(base, OUTCOME.FAIL, "gespann could not test this PR", buttons), "", `**[Error]** ${cell(c.error ?? "The run produced no verdict.", 300)}`);
+    const error = c.error ?? "The run produced no verdict.";
+    const fence = "`".repeat(1 + Math.max(2, ...(error.match(/`+/g) ?? []).map((run) => run.length)));
+    lines.push(title(base, OUTCOME.FAIL, "gespann could not test this PR", buttons), "", "**[Error]**", "", fence, error, fence);
   } else {
     const status = OUTCOME[c.outcome];
     const count = checks.length ? ` · ${passed.length}/${checks.length} checks passed${onBase.length ? ` · ${onBase.length} already on <code>${esc(c.baseRef)}</code>` : ""}` : "";
