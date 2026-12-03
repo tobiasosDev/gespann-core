@@ -57,3 +57,11 @@ The same as any provider ([self-host.md](self-host.md#sandboxes)): `bash`, `git`
 ## Scale
 
 Each running job polls one process about every `pollSeconds` and makes a few other calls per minute. At 200 jobs and `pollSeconds: 5` that is about 40 status calls a second; answer them from your own state where you can instead of asking the vendor each time.
+
+The create and running responses (including errors) may add a `timings` array.
+Each entry has a `phase` of `Sandbox provision`, `Sandbox fork` or
+`Sandbox resume`, UTC Unix millisecond `started` and `ended`, and an `outcome`
+of `ok` or `error`. A phase with the suffix ` request` measures request acceptance;
+resume without that suffix includes readiness. These optional entries describe operations inside that
+request. The orchestrator also times the whole request locally. An older
+service can keep returning the original response.

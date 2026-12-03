@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -33,8 +33,8 @@ const blocked = { verdict: { verdict: "BLOCKED", summary: "", checks: [{ expect:
 const broken = { verdict: null, outcome: "FAIL", problems: ["the tester wrote no verdict.json"] };
 const preExisting = { verdict: { verdict: "FAIL", summary: "", checks: [{ expect: "x", observed: "y", result: "fail", pre_existing: "main too" }, { expect: "z", observed: "z", result: "blocked", fix: "seed data" }], proof: [] }, outcome: "BLOCKED", problems: [] };
 
-function world() {
-  const db = new Db(":memory:");
+function world(path = ":memory:") {
+  const db = new Db(path);
   // The orchestrator's journal table, as orchestrator/src/db.rs creates it.
   db.sql.exec("create table if not exists job_steps (job_id integer not null, key text not null, result text not null, primary key (job_id, key))");
   const u = db.upsertUser({ github_id: 1, login: "tobi", name: "Tobi", avatar: null });
@@ -209,4 +209,80 @@ test("GET /api/projects/:id/report: the project's report for a week, only for th
   assert.equal((await get(`/api/projects/${w.p}/report?week=nope`)).status, 400);
   assert.equal((await get(`/api/projects/${w.p}/report`, "e")).status, 404, "another user's project");
   assert.equal((await server.request(`/api/projects/${w.p}/report`)).status, 401);
+});
+
+test("push latency counts the first published verdict across retries; incomplete phases do not rank", () => {
+  const { db, p, run } = world();
+  const push = Date.parse(IN(1));
+  const clock = (pr: number, sha: string, published: number | null, pushed: number | null = push) => {
+    const id = run(pr, sha, IN(1, 14), { judged: pass });
+    db.sql.prepare("insert into run_clocks(run_id,pushed,published) values(?,?,?)").run(id, pushed, published);
+    return id;
+  };
+  const measured = clock(1, "a", push + 600_000);
+  clock(1, "a", push + 900_000);
+  clock(2, "b", push + 200_000);
+  clock(3, "c", null);
+  clock(4, "d", push + 50, null);
+  const phase = db.sql.prepare("insert into run_spans(run_id,attempt,phase,started,ended) values(?,2,?,?,?)");
+  phase.run(measured, "Repair", push, push + 50_000);
+  phase.run(measured, "Repair", push, push + 10_000);
+  phase.run(measured, "Upload", push, push + 20_000);
+  phase.run(measured, "Check", push, null);
+  const t = weeklyReport(db, { id: p, repo: "acme/shop" }, WEEK).timing;
+  assert.deepEqual([t.samples,t.median_ms,t.p90_ms], [2,400_000,600_000]);
+  assert.deepEqual(t.slowest.slice(0,2).map(s => ({...s})), [{phase:"Repair",ms:60_000},{phase:"Upload",ms:20_000}]);
+  assert.ok(!t.slowest.some(s => s.phase === "Check"));
+});
+
+test("a failed publication stays visible and does not end push-to-verdict time", async () => {
+  const { publishPhase, runSpans, recordPush } = await import("../src/server/timings.ts");
+  const w = world();
+  const id = w.run(3, "abc", IN(1), { judged: pass });
+  const at = Date.parse(w.db.run_(id)!.created);
+  const gh = {asInstallation: async () => [
+    {ref:"refs/heads/unrelated",after:"abc",activity_type:"push",timestamp:new Date(at-10).toISOString()},
+    {ref:"refs/heads/topic",after:"abc",activity_type:"push",timestamp:new Date(at-1000).toISOString()},
+  ]} as unknown as Github;
+  await recordPush(w.db, gh, 1, {head:{ref:"topic",sha:"abc",repo:{full_name:"example/shop"}}} as import("../src/server/github.ts").PullRequest,id);
+  await assert.rejects(publishPhase(w.db,id,"Publish check",async () => { throw new Error("offline"); }, true), /offline/);
+  assert.equal(runSpans(w.db,id).at(-1)?.outcome,"error");
+  const clock = () => w.db.sql.prepare("select pushed,published from run_clocks where run_id=?").get(id);
+  assert.equal(clock()?.pushed,at-1000);
+  assert.equal(clock()?.published,null);
+  await publishPhase(w.db,id,"Publish check",async () => {},true);
+  const published = clock()?.published;
+  assert.ok(published);
+  await publishPhase(w.db,id,"Publish check",async () => {},true);
+  assert.equal(clock()?.published,published);
+});
+
+test("publishing a verdict never waits for an unavailable SQLite writer", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { publishPhase, runSpans } = await import("../src/server/timings.ts");
+  const dir = mkdtempSync(join(tmpdir(), "gespann-timing-"));
+  const path = join(dir, "db.sqlite");
+  const w = world(path);
+  const run = w.run(1, "head", IN(1));
+  const lock = new DatabaseSync(path);
+  try {
+    lock.exec("begin immediate");
+    const start = performance.now();
+    assert.equal(await publishPhase(w.db,run,"Publish check",async () => "published",true), "published");
+    assert.ok(performance.now() - start < 1000, "the 5 s database busy timeout must stay off the verdict path");
+    for (const until = Date.now()+3000; !runSpans(w.db,run).some(s => s.phase === "Timing incomplete"); ) {
+      assert.ok(Date.now()<until,"a dropped timing write is visible");
+      await new Promise(resolve => setTimeout(resolve,10));
+    }
+    lock.exec("rollback");
+    await publishPhase(w.db,run,"Publish comment",async () => {});
+    for (const until = Date.now()+3000; !runSpans(w.db,run).some(s => s.phase === "Publish comment" && s.outcome === "ok"); ) {
+      assert.ok(Date.now()<until,"the real writer resumes after contention");
+      await new Promise(resolve => setTimeout(resolve,10));
+    }
+  } finally {
+    lock.close();
+    w.db.sql.close();
+    rmSync(dir,{recursive:true,force:true});
+  }
 });

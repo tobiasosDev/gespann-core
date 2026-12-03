@@ -35,7 +35,7 @@ impl Ctx {
             return Ok(id.clone());
         }
         opts.labels.push(("gespann_create".into(), create.key.clone()));
-        let id = sb.create_as(&create.key, opts).await.with_context(|| format!("could not confirm sandbox allocation {}", create.key))?;
+        let id = crate::timing::measured(1, "Sandbox create", sb.create_as(&create.key, opts)).await.with_context(|| format!("could not confirm sandbox allocation {}", create.key))?;
         self.db.record_created(&create.key, &id)?;
         Ok(id)
     }

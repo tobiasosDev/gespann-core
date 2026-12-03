@@ -32,6 +32,7 @@ export type Cause = "real_bug" | "environment_gap" | "false_alarm" | "other" | "
 
 /** A project's weekly report (src/server/report.ts). */
 export interface WeeklyReport {
+  timing: { samples:number; median_ms:number | null; p90_ms:number | null; slowest:{ phase:string; ms:number }[] };
   project: { id: number; repo: string };
   week: string;
   end: string;
@@ -418,9 +419,15 @@ export interface Progress {
   now: { at: string; text: string }[];
 }
 
+export interface RunSpan {
+  id:number; attempt:number; phase:string; detail:string | null; started:number | null; ended:number | null;
+  elapsed_ms:number | null; outcome:string | null; cache:string | null;
+}
 export interface RunDetail extends RunRow {
   sizeVideoNotices?: string[];
   tracker_notice: string | null;
+  spans: RunSpan[];
+  timingPending: boolean;
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string; source?: string | null };

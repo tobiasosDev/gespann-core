@@ -169,8 +169,10 @@ async function assertVerdict(w, run, outcome) {
   assert.equal(run.status, "done");
   assert.equal(run.comment_id, 1);
   assert.deepEqual(w.gh.writes, ["POST"]);
+  const seconds = Math.round((Date.parse(run.finished) - Date.parse(run.started)) / 1000);
+  assert.ok(seconds >= 0);
   const expected = readFileSync(new URL(`fixtures/${outcome.toLowerCase()}-comment.md`, import.meta.url), "utf8").trimEnd()
-    .replaceAll("{{token}}", run.token).replaceAll("{{run}}", String(run.id)).replaceAll("{{head}}", run.head.slice(0, 7));
+    .replaceAll("{{token}}", run.token).replaceAll("{{run}}", String(run.id)).replaceAll("{{head}}", run.head.slice(0, 7)) + `\n\nTest duration: ${seconds} s.`;
   assert.deepEqual(w.gh.comments, [expected]);
   assert.deepEqual(JSON.parse(run.files).sort(), ["cart.png", "verdict.json"]);
   const proofUrl = `${w.origin}/proof/${run.token}`;

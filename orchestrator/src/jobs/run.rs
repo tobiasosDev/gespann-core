@@ -350,8 +350,11 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
             // One repair at a time per project, each on the recipe saved before it. Held for the repair only:
             // the fix is kept apart (`repair.snapshot`) and saved after the report, and only when no other
             // run saved a newer recipe meanwhile (`keep_fixed`).
+            let lock_wait = crate::timing::Span::start(2, "Repair lock wait");
             let fixed = {
                 let _held = ctx.locks.lock("repairing", p.id).await;
+                lock_wait.end("ok");
+                crate::timing::boundary(2, "Repair", None);
                 match cx.jr.step("repair.sync", || sync_recipe(cx, p, b)).await {
                     Err(e) => {
                         cx.log(&format!("✗ could not take over the project's current recipe before the fix: {e:#}. The result of the first test stands."));
@@ -365,10 +368,11 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                                 Ok(())
                             })
                             .await;
-                        repair(cx, p, run, b, &gaps).await?
+                        repair(cx, p, run, b, &gaps).await.inspect_err(|_| crate::timing::boundary(2, "Repair", Some("error")))?
                     }
                 }
             };
+            crate::timing::boundary(2, "Repair", Some(if fixed.is_some() { "ok" } else { "error" }));
             keep = fixed.as_ref().filter(|f| f.keep).map(|f| f.base);
             if fixed.is_some() {
                 check(cx, run, "check.again", "Testing the change again", "The copy was fixed; the agent tests this PR again.").await;
@@ -392,7 +396,10 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     let n = s.retest["checks"].as_array().map_or(0, Vec::len);
                     cx.note("a2.log.retest", &format!("the second test runs the {n} blocked {} again; the first test's other {} stand", if n == 1 { "check" } else { "checks" }, s.retest["settled"].as_array().map_or(0, Vec::len))).await;
                 }
-                let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str()))).await?;
+                crate::timing::boundary(2, "Retest", None);
+                let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str()))).await;
+                crate::timing::boundary(2, "Retest", Some(second.as_ref().map_or("error", |a| a.outcome.as_str())));
+                let second = second?;
                 if has_verdict(second.judged.as_ref()) {
                     match (settled.as_ref().filter(|_| second.retest), second.judged.as_ref()) {
                         // The second test ran only what the copy blocked: the result is both tests' together.
@@ -521,36 +528,46 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let claims = if a.outcome == "FAIL" { vec![] } else { base_claims(a.judged.as_ref()) };
     let Some(judged) = a.judged.as_ref().filter(|_| !claims.is_empty()) else { return Ok(a) };
     let sb = cx.sb();
+    crate::timing::boundary(ON_BASE, "Base comparison", None);
     let on = format!("{} at {}", run.base_ref, cut(&run.base, 12));
     let on = &on;
-    let unavailable = if a.clean {
-        cx.note(
-            "base.log",
-            &format!("{} failed {} put down to {on}: running {} there, without this PR", claims.len(), if claims.len() == 1 { "check is" } else { "checks are" }, if claims.len() == 1 { "it" } else { "them" }),
-        )
-        .await;
-        check(cx, run, "check.base", "Testing on the base branch", &format!("A failed check looks like it is already on {}. The agent runs it there, without this PR, before it believes that.", run.base_ref)).await;
-        // The checkout holds the PR merged onto the base: back to the base alone. Once: after a takeover it holds the base copy's build.
-        cx.jr
-            .step("base.checkout", || async move {
-                let r = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {} 2>&1 && git clean -fdq 2>&1", b.repo, q(&run.base)), 120).await?;
-                Ok(if r.exit_code == Some(0) { None } else { Some(format!("the checkout of {on} failed: {}", tail(&r.stdout, 300))) })
-            })
-            .await?
-    } else {
-        Some("a clean teardown was not confirmed".into())
-    };
     let (gid, bdir) = (base_id(run), format!("{}/runs/{}", b.gespann, base_id(run)));
-    // prepare and finish see the base as head too: nothing in the copy is the PR's.
-    let base_run = Run { head: run.base.clone(), ..run.clone() };
-    let tested = match &unavailable {
-        None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some(&claims), None).await?),
-        Some(_) => None,
-    };
+    let compared = async {
+        let unavailable = if a.clean {
+            cx.note(
+                "base.log",
+                &format!("{} failed {} put down to {on}: running {} there, without this PR", claims.len(), if claims.len() == 1 { "check is" } else { "checks are" }, if claims.len() == 1 { "it" } else { "them" }),
+            )
+            .await;
+            check(cx, run, "check.base", "Testing on the base branch", &format!("A failed check looks like it is already on {}. The agent runs it there, without this PR, before it believes that.", run.base_ref)).await;
+            // The checkout holds the PR merged onto the base: back to the base alone. Once: after a takeover it holds the base copy's build.
+            cx.jr
+                .step("base.checkout", || async move {
+                    let span = crate::timing::Span::start(ON_BASE, "Base checkout");
+                    let r = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {} 2>&1 && git clean -fdq 2>&1", b.repo, q(&run.base)), 120).await;
+                    span.end(if r.as_ref().is_ok_and(|r| r.exit_code == Some(0)) { "ok" } else { "error" });
+                    let r = r?;
+                    Ok(if r.exit_code == Some(0) { None } else { Some(format!("the checkout of {on} failed: {}", tail(&r.stdout, 300))) })
+                })
+                .await?
+        } else {
+            Some("a clean teardown was not confirmed".into())
+        };
+        // prepare and finish see the base as head too: nothing in the copy is the PR's.
+        let base_run = Run { head: run.base.clone(), ..run.clone() };
+        let tested = match &unavailable {
+            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some(&claims), None).await?),
+            Some(_) => None,
+        };
+        Ok::<_, anyhow::Error>((unavailable, tested))
+    }.await;
+    let (unavailable, tested) = compared.inspect_err(|_| crate::timing::boundary(ON_BASE, "Base comparison", Some("error")))?;
     if cx.stopped() {
+        crate::timing::boundary(ON_BASE, "Base comparison", Some("cancelled"));
         return Ok(a);
     }
     let base = tested.as_ref().and_then(|t| t.judged.as_ref()).filter(|j| has_verdict(Some(j)));
+    crate::timing::boundary(ON_BASE, "Base comparison", Some(if base.is_some() { "ok" } else { "error" }));
     let why = unavailable.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
     let (judged, carried) = confirm_on_base(judged, base, on, &why);
     let outcome = judged["outcome"].as_str().unwrap_or("FAIL").to_string();
@@ -790,7 +807,7 @@ fn plan_snapshot(raw: &str) -> Option<Value> {
 }
 
 /// Keep observed plans in the job journal so a takeover or a missing final file cannot erase them.
-async fn read_tester(cx: &Cx<'_>, b: &Sbx, live_run: Option<i64>, file: &str, key: &str) -> Result<()> {
+async fn read_tester(cx: &Cx<'_>, b: &Sbx, live_run: Option<i64>, file: &str, key: &str, attempt: u32) -> Result<()> {
     let raw = cx.sb().read_file(&b.id, file).await.ok().flatten();
     if let Some(plan) = raw.as_deref().and_then(plan_snapshot) {
         let (db, job_id) = (&cx.ctx.db, cx.jr.job_id);
@@ -798,6 +815,7 @@ async fn read_tester(cx: &Cx<'_>, b: &Sbx, live_run: Option<i64>, file: &str, ke
         if observed.last() != Some(&plan) {
             observed.push(plan);
             db.step_put(job_id, key, &serde_json::to_string(&observed)?)?;
+            crate::timing::checks(attempt, raw.as_deref());
         }
     }
     if let Some(run_id) = live_run {
@@ -885,7 +903,15 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         return Ok(Attempt { error: Some(error.into()), ..Attempt::failed(clean) });
     }
     let parsed: Option<Result<Value>> = result.map(|r| Ok(serde_json::from_str(&r)?));
+    let timing = parsed.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r.get("timing"));
+    if let Some(raw) = timing.and_then(|t| t["events"].as_str()) {
+        crate::timing::sandbox_events(raw, n);
+    }
+    if !timing.is_some_and(|t| t["complete"] == true) {
+        crate::timing::incomplete();
+    }
     let judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
+    crate::timing::verdict_checks(n, judged.as_ref());
     let mut videos = None;
     // A job taken over from an orchestrator that still made them alongside finish: made already.
     if first && recording && !cx.jr.step_done(&k("record.videos"))? {
@@ -1121,7 +1147,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     } else {
         String::new()
     };
-    let prepare = with_env(b, &format!("cd {} && gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data}{previous} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
+    let prepare = with_env(b, &format!("cd {} && GESPANN_STREAM_TIMINGS=1 gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data}{previous} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
     let prep = long_prepare(cx, b, &k("prepare"), &prepare, gid, &cancelled).await;
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
@@ -1243,7 +1269,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let plan_key = &plan_key;
     let live_run = claims.is_none().then_some(run.id);
     let tick = |_tail: String| async move {
-        if let Err(e) = read_tester(cx, b, live_run, progress_file, plan_key).await {
+        if let Err(e) = read_tester(cx, b, live_run, progress_file, plan_key, n).await {
             cx.log(&format!("✗ could not record the tester's plan: {e:#}"));
         }
     }.boxed();
@@ -1251,6 +1277,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let command = agent_exec(b, &format!("{dir}/work/prompt.txt"), &format!("{dir}/work/last.txt"), &format!("{dir}/work/codex.jsonl"), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
     let tester_key = k("tester");
     // The tester's limit grows with the screen sizes: in a fork run its access-only sign-in has to outlast it.
+    if claims.is_none() { crate::timing::planning(n); }
     let tester = with_agent_for(cx.ctx, &cx.jr, &k("signin"), p.owner_id, cx.sb(), &b.id, &agent, (minutes * 60_000.0).ceil() as i64, &tester_key, || {
         cx.jr.long(sb, &b.id, &tester_key, &command, Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: Some(&tick), done: None })
     })
