@@ -37,6 +37,10 @@ next to the shared database through shutdown, including while paused. During a r
 waits for the previous process to drain. Stop any older orchestrator that predates the lock before starting
 the first version with the lock. Recovery uses the same per-provider limits as new jobs.
 
+Outbox delivery uses up to eight concurrent requests with a ten-second deadline each. Retries are
+ordered within each job's billing events or each run's reports. A confirmed missing job or run leaves
+a parked row with its last error for operators to inspect. Sandbox cleanup runs independently.
+
 Leases: `jobs.owner` is the orchestrator instance, `jobs.heartbeat` its last beat (every 2 s). A job
 whose owner has not beaten for 60 s is eligible for takeover. Until then, each job awaiting takeover
 reserves one slot on its provider. Other jobs can start in the free slots. A running job left without
@@ -49,8 +53,9 @@ takes them over at once, and exits.
 
 All under `/internal/`, `Authorization: Bearer <token>` with
 `token = hex(sha256("gespann-internal:" + SESSION_SECRET))`. Any other request gets 401. JSON in and out.
-The orchestrator calls `UI_URL` (default `BASE_URL`) and retries with backoff while the UI is down
-(a deploy), up to 20 minutes per call.
+The orchestrator calls `UI_URL` (default `BASE_URL`). Ordinary calls retry with backoff while the UI
+is down, up to 20 minutes per call. Each outbox delivery for an ended job or run report makes one
+request with a ten-second deadline. The durable outbox row schedules later attempts.
 
 | Call | Body | Answer | Does |
 |---|---|---|---|
