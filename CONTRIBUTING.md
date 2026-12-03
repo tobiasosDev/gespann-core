@@ -14,7 +14,11 @@ cargo test --manifest-path orchestrator/Cargo.toml   # the orchestrator (Rust)
 cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets -- -D warnings
 ```
 
-Buildkite runs these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/check.sh) and [.buildkite/jobs/orchestrator.sh](.buildkite/jobs/orchestrator.sh), plus `npm audit` for runtime dependencies. Run them before you push. [README.md](README.md#develop) shows how to start the UI and the orchestrator locally.
+Buildkite runs these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/check.sh) and [.buildkite/jobs/orchestrator.sh](.buildkite/jobs/orchestrator.sh), plus a secret scan of new commits and `npm audit` for runtime dependencies. Run them before you push. [README.md](README.md#develop) shows how to start the UI and the orchestrator locally.
+
+The secret scan uses the pinned base branch's detection policy and ignore rules. It checks
+new commits, merge resolutions and the final CI merge for changes introduced by the PR.
+
 
 ## Browser checks
 
@@ -83,5 +87,7 @@ When the checks are green, a maintainer reads the change and merges it or asks f
 ## Never post secrets or customer data
 
 Issues, PRs, commits, logs and screenshots in this repository are public. Do not put API keys, tokens, passwords, customer names, customer data or anything from a private repository in them. Replace such values with placeholders before you paste a log. If you posted a secret by mistake, revoke it first, then tell us.
+
+For synthetic values in test code, use an unmistakable placeholder. If a test needs a key-like value, prefix it with `GESPANN_FIXTURE_` and use only letters, digits, underscores or hyphens after the prefix. The scan allows this marker for generic API-key findings under `test/`, `tests/`, `orchestrator/tests/`, `.gespann/fakes/` and `.gespann/fixtures/`. Provider-specific secret formats are still scanned there. If a fixture must match a provider's exact format, generate it at test runtime.
 
 Found a security problem? Do not open an issue: see [SECURITY.md](SECURITY.md).
