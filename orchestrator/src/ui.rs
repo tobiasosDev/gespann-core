@@ -18,12 +18,16 @@ pub enum Admission {
     Refused(String),
 }
 
+/// Tells the server this worker saves BLOCKED and the failed checks from a CI skip. Without it the
+/// server answers those skips with a wait, because an older worker would save them as a plain SKIP.
+pub const CI_DECISION_PROTOCOL: u32 = 2;
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CiDecision {
     Go { note: Option<String> },
     Wait { ms: i64, line: String },
-    Skip { reason: String },
+    Skip { reason: String, #[serde(default)] blocked: bool, #[serde(default)] failed: Option<Vec<serde_json::Value>> },
     /// The previous UI already deferred the job and left journal cleanup to the worker.
     #[serde(skip)]
     LegacyWait,
@@ -235,7 +239,8 @@ impl Ui {
     pub async fn await_checks(&self, run_id: i64, job_id: i64) -> Result<CiDecision> {
         let path = format!("/internal/runs/{run_id}/ci-decision");
         let legacy = format!("/internal/runs/{run_id}/await-checks");
-        let value = self.call_with_fallback(true, &path, json!({ "jobId": job_id }), None, Some(&legacy)).await?;
+        let body = json!({ "jobId": job_id, "protocol": CI_DECISION_PROTOCOL });
+        let value = self.call_with_fallback(true, &path, body, None, Some(&legacy)).await?;
         match value.get("step").and_then(Value::as_str) {
             Some("go") => Ok(CiDecision::Go { note: None }),
             Some("later") => Ok(CiDecision::LegacyWait),
