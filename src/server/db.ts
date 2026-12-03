@@ -96,6 +96,10 @@ export interface Project {
   gate: number;
   /** 1: images of the intended result in the PR text or its issues are compared with the copy (references.ts); 0: images are not read. */
   target_images: number;
+  /** Project owner’s tracker allow rules as JSON. */
+  tracker_policy: string | null;
+  /** Exact Jira issues this repository had already tested at the time of the tracker-access upgrade. */
+  jira_legacy_scope: string | null;
   /** Screen sizes the tester checks every PR at, preset ids joined with commas (`phone-s,desktop`); empty: the browser's own size. */
   viewports: string;
   /** What the project's sandboxes run on: `linux` (web apps, servers) or `macos` (iOS apps, built with Xcode). */
@@ -167,6 +171,10 @@ export interface Run {
   outcome: "PASS" | "FAIL" | "BLOCKED" | "SKIP" | null;
   /** JSON: the judged verdict (verdict, problems). */
   verdict: string | null;
+  /** Issue keys and titles of external tracker context that reached this run. */
+  tracker_context: string | null;
+  /** Safe to show on GitHub: how to restore issue goals omitted by tracker access rules. */
+  tracker_notice: string | null;
   check_run_id: number | null;
   comment_id: number | null;
   /** Unguessable part of the public proof URLs. */
@@ -446,6 +454,7 @@ export class Db {
       this.sql.exec("update projects set gate = 1");
     }
     if (!pcols.has("target_images")) this.sql.exec("alter table projects add column target_images integer not null default 1");
+    if (!pcols.has("tracker_policy")) this.sql.exec("alter table projects add column tracker_policy text");
     if (!pcols.has("kits")) this.sql.exec("alter table projects add column kits text not null default ''");
     const tcols = new Set((this.sql.prepare("pragma table_info(api_tokens)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
@@ -462,12 +471,15 @@ export class Db {
     }
     this.sql.exec("create unique index if not exists api_tokens_refresh on api_tokens(refresh_hash)");
     const rcols = new Set((this.sql.prepare("pragma table_info(runs)").all() as { name: string }[]).map((c) => c.name));
+    if (!rcols.has("tracker_context")) this.sql.exec("alter table runs add column tracker_context text");
+    if (!rcols.has("tracker_notice")) this.sql.exec("alter table runs add column tracker_notice text");
     if (!rcols.has("progress")) this.sql.exec("alter table runs add column progress text");
     if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
     if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
     if (!rcols.has("automatic")) this.sql.exec("alter table runs add column automatic integer not null default 0");
     if (!rcols.has("obsolete")) this.sql.exec("alter table runs add column obsolete integer not null default 0");
     if (!rcols.has("fork")) this.sql.exec("alter table runs add column fork integer not null default 0");
+    if (!pcols.has("jira_legacy_scope")) this.migrateJiraScope();
     const scols = new Set((this.sql.prepare("pragma table_info(slots)").all() as { name: string }[]).map((c) => c.name));
     if (!scols.has("fork")) this.sql.exec("alter table slots add column fork integer not null default 0");
     const ucols = new Set((this.sql.prepare("pragma table_info(pulls)").all() as { name: string }[]).map((c) => c.name));
@@ -500,6 +512,31 @@ export class Db {
       ["waiting_priority", "integer"],
     ] as const) {
       if (!jcols.has(name)) this.sql.exec(`alter table jobs add column ${name} ${def}`);
+    }
+  }
+
+  private migrateJiraScope(): void {
+    this.sql.exec("alter table projects add column jira_legacy_scope text");
+    const histories = this.all<{ id: number; site: string; goal: string }>(
+      `select p.id, u.jira_url as site, goal.value as goal
+       from projects p join users u on u.id = p.owner_id join runs r on r.project_id = p.id
+       join json_each(case when json_valid(r.verdict) then r.verdict else '{}' end, '$.verdict.goals') goal
+       where p.source is null and p.tracker_policy is null and u.jira_url is not null and u.jira_token is not null
+         and r.created >= ? and r.status = 'done' and r.fork = 0 and r.tracker_context is null and goal.type = 'object'`,
+      new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString(),
+    );
+    const scopes = new Map<number, { site: string; projects: Set<string> }>();
+    for (const { id, site, goal } of histories) {
+      const { issue, url } = JSON.parse(goal) as { issue?: unknown; url?: unknown };
+      const key = typeof issue === "string" ? issue.trim().toUpperCase() : "";
+      const project = /^([A-Z][A-Z0-9]{0,9})-\d{1,7}$/.exec(key)?.[1];
+      if (!project || url !== `${site}/browse/${key}`) continue;
+      const scope = scopes.get(id) ?? { site, projects: new Set<string>() };
+      scope.projects.add(project);
+      scopes.set(id, scope);
+    }
+    for (const [id, { site, projects }] of scopes) {
+      this.updateProject(id, { jira_legacy_scope: JSON.stringify({ site, projects: [...projects].sort() }) });
     }
   }
 

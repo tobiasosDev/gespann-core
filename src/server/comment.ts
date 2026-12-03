@@ -1,5 +1,6 @@
 import { sizeFile, sizeOfFile } from "../verify/sizes.ts";
 import { preExisting, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
+import type { TrackerIssueTitle } from "./tracker-policy.ts";
 import { VIEWPORTS, type Viewport } from "../verify/viewports.ts";
 
 export interface CommentInput {
@@ -22,6 +23,10 @@ export interface CommentInput {
   conflict?: string[] | null;
   /** The PR comes from a fork: every outside service ran as a fake. */
   fork?: boolean;
+  /** Details of public tracker-backed runs stay on the signed-in run page unless the owner opts in. */
+  trackerTitles?: TrackerIssueTitle[] | null;
+  /** A server-generated tracker access notice safe to post on GitHub. */
+  trackerNotice?: string | null;
 }
 
 /**
@@ -434,6 +439,18 @@ function fit(parts: Part[], limit: number): string {
  */
 export function renderComment(c: CommentInput): string {
   const base = badges(c);
+  const trackerNotice = c.trackerNotice ? ["", esc(c.trackerNotice)] : [];
+  if (c.trackerTitles) {
+    const buttons = button(base, "view", "View in gespann", c.runUrl);
+    return [
+      ...heading(c, buttons),
+      ...(c.gate ? ["", c.gate] : []),
+      ...trackerNotice,
+      "",
+      "Sign in to gespann to see the test details and proof.",
+      ...(c.trackerTitles.length ? ["", ...c.trackerTitles.map(({ ref, title }) => `- <code>${esc(cell(ref, 40))}</code> <code>${esc(cell(title, 160))}</code>`)] : []),
+    ].join("\n");
+  }
   const v = c.judged?.verdict ?? null;
   const checks = v?.checks ?? [];
   const passed = checks.filter((x) => x.result === "pass");
@@ -470,6 +487,7 @@ export function renderComment(c: CommentInput): string {
     top.push("", sentences(v.summary, 260));
   }
   if (c.gate) top.push("", c.gate);
+  top.push(...trackerNotice);
   // GitHub plays no video in a comment but shows a GIF: the tester's path at the top, linked to the video it was made from.
   const full = [CLIP, FLAG_CLIP.on, "recording.mp4"].find((f) => videos.includes(f)) ?? whole;
   if (c.files.includes(GIF) && !c.conflict?.length) top.push("", `<a href="${esc(full ? c.fileUrl(full) : c.runUrl)}"><img src="${esc(c.fileUrl(GIF))}" alt="The tester's path, sped up"></a>`);

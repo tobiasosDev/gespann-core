@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -472,4 +472,71 @@ test("internal API: dispatch skips a retarget or an automatic run on an author d
     assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId })).body, { step });
     assert.equal(db.run_(run)?.status, step === "go" ? "queued" : "cancelled");
   }
+});
+
+test("tracker-backed GitHub reports show only the issue key and title unless the owner allows details", async () => {
+  const { db, u, p, run, config, gh, server, call } = setup();
+  const peer = db.upsertUser({ github_id: 2, login: "peer", name: null, avatar: null });
+  const repo = { repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: false, default_branch: "main" };
+  db.setRepos(u.id, [repo]);
+  db.setRepos(peer.id, [repo]);
+  db.createSession("s".repeat(64), u.id);
+  db.createSession("p".repeat(64), peer.id);
+  const publish = (sid: string) => server.request(`/api/projects/${p}/tracker-policy`, {
+    method: "POST", headers: { Cookie: `gs=${sid.repeat(64)}`, "x-gespann": "1", "Content-Type": "application/json" },
+    body: JSON.stringify({ linearTeams: ["eng"], jiraProjects: [], confluenceSpaces: [], publishDetails: true }),
+  });
+
+  const job = db.enqueue(p, "run", run);
+  const judged = judge(JSON.stringify({
+    verdict: "PASS", summary: "Private tracker description",
+    checks: [{ expect: "Pay", observed: "Private tracker observation", result: "pass", proof: ["a.png"] }], proof: ["a.png"],
+  }), () => true);
+  db.updateRun(run, {
+    check_run_id: 31, status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(["a.png"]),
+    tracker_context: JSON.stringify([{ ref: "ENG-12", title: "Checkout" }]),
+  });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "a.png"), "image");
+  const proof = `/proof/${"0".repeat(32)}/a.png`;
+  await call("POST", `/internal/runs/${run}/report`, { jobId: job, judged, files: ["a.png"] });
+  assert.match(gh.comments[0] ?? "", /ENG-12.*Checkout/);
+  assert.doesNotMatch(JSON.stringify([gh.comments, gh.checks]), /Private tracker|\/proof\//);
+  assert.equal((await server.request(proof)).status, 404);
+  assert.equal((await server.request(proof, { headers: { Cookie: `gs=${"s".repeat(64)}` } })).status, 200);
+
+  assert.equal((await publish("p")).status, 403);
+  assert.equal((await publish("s")).status, 200);
+  assert.equal((JSON.parse(db.project(p)!.tracker_policy!) as { linearTeams: string[] }).linearTeams[0], "ENG");
+  await call("POST", `/internal/runs/${run}/report`, { jobId: job, judged, files: ["a.png"] });
+  assert.match(gh.checks.at(-1)?.summary ?? "", /Private tracker description/);
+  assert.equal((await server.request(proof)).status, 200);
+});
+
+test("a private repository's tracker-backed GitHub report includes details and proof by default", async () => {
+  const { db, p, run, config, gh, server, call } = setup();
+  db.setRepoPrivate(db.project(p)!.repo_id, true);
+  const judged = judge(JSON.stringify({
+    verdict: "PASS", summary: "The order was exported",
+    checks: [{ expect: "Export", observed: "Downloaded a CSV", result: "pass", proof: ["a.png"] }], proof: ["a.png"],
+  }), () => true);
+  const files = ["a.png", "recording.mp4"];
+  db.updateRun(run, {
+    check_run_id: 31, status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(files),
+    tracker_context: JSON.stringify([{ ref: "ENG-12", title: "Export" }]),
+  });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "a.png"), "image");
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, { judged, files })).status, 200);
+  for (const body of [gh.comments[0], gh.checks[0]?.summary]) {
+    assert.match(body ?? "", /The order was exported/);
+    assert.match(body ?? "", /Downloaded a CSV/);
+    assert.match(body ?? "", /\/proof\/[a-f0-9]+\/a\.png/);
+    assert.match(body ?? "", /\/proof\/[a-f0-9]+\/recording\.mp4/);
+  }
+  assert.equal((await server.request(`/proof/${"0".repeat(32)}/a.png`)).status, 200);
+  db.setRepoPrivate(db.project(p)!.repo_id, false);
+  assert.equal((await server.request(`/proof/${"0".repeat(32)}/a.png`)).status, 404);
 });

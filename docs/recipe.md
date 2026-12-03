@@ -108,7 +108,7 @@ Then a run executes the recipe in this order. Steps marked *always* run even whe
 5. gespann checks that the copy is ready, then starts the `alongside` checks in the background
 6. the tester works against `env.url`
 7. the run waits for the `alongside` checks
-8. `verdict.json` is validated. When the PR resolves GitHub issues (`Fixes #12`, or linked in the PR sidebar) or, with Linear or Jira connected in Settings, Linear or Jira issues (`ENG-123` in the branch or title, `Fixes ENG-123` in the description, or for Linear the PR attached in Linear), the server writes their title and description to `$GESPANN_WORK/issues.md` (for a Jira Cloud issue also the text of up to 3 Confluence pages it links, in its description or as a Jira link, read with the Jira credentials) and their refs to `issues.json`; the tester then judges each issue's goal (`goals` in `verdict.json`: met, missed or blocked), and a missed goal fails the run
+8. `verdict.json` is validated. Eligible linked issues are written to `$GESPANN_WORK/issues.md` and their refs to `issues.json`. The tester judges each issue's goal in `verdict.json` (`met`, `missed` or `blocked`). A missed goal fails the run. See [Issue goals and tracker access](#issue-goals-and-tracker-access).
    Images in the PR text and in those issues' descriptions (PNG, JPEG, GIF or WebP, at most 8 per run, 5 MB each) are saved to `$GESPANN_WORK/references/` and listed in `references.json`. GitHub's come from its rendered text, so uploads to a private repository are readable; a Linear upload in a Linear issue is read with the Linear key and a Jira attachment of a Jira issue with the Jira credentials (never an image from the PR text or after a redirect to another host); any other image only anonymously, over https from a public address. On a public repository, images of Linear and Jira issues reach the tester as temporary inputs. They stay out of the published proof and are deleted when the job ends. The tester decides for each image whether it shows the intended result and judges it in `references` (`target`, `why`, and for a target `result`: met, missed or blocked, with the screenshot it compared in `proof`); a missed target fails the run like a missed goal. *Target images* on the project page (on by default) turns this off: then no image is read and the tester gets none.
 9. *always:* `env.down`, the services stop, the building blocks' containers are removed, `cleanup` in order. Setup saves a generated recipe only after `finish` confirms teardown for that run. If a clean teardown cannot be confirmed, the run skips repair and counts any failed check attributed to the base branch against the PR.
 
@@ -202,3 +202,18 @@ Unknown fields are errors, so a typo never drops a setting silently.
 ## What stays out of a recipe
 
 Secrets. Commands get credentials from the CI environment or a secret manager at run time, never from the recipe. On app.gespann.app a project stores keys for its outside services on its Setup page ([access.md](access.md)).
+
+
+## Issue goals and tracker access
+
+GitHub issues in the PR's repository set a test goal when the PR closes them with a reference like `Fixes #12` or links them as closing issues in GitHub.
+
+Connect Linear or Jira in Settings. Use a Linear personal API key, a Jira Cloud email and API token, or a Jira Server/Data Center personal access token. The external trackers are only consulted for PRs from the repository itself.
+
+- **Linear** reads issues with an attachment for the PR. It also reads issues the PR names in its branch or title, or after a closing word in its description such as `Fixes ENG-123`, when the issue is attached to the repository or its team key is allowed in **Setup → Tracker access**.
+- **Jira** checks candidate keys named in the branch, title or description after a closing word. It reads the goal when the Jira issue has a remote link to the PR or repository, or its project key is allowed under **Tracker access**.
+- **Confluence Cloud** reads up to three pages linked from an eligible Jira issue when their space keys are allowed under **Tracker access**. Add the space key shown in Confluence. The same Atlassian account needs access to those pages.
+
+An upgrade carries over Jira project keys from this repository’s completed, non-fork runs in the previous 90 days on the connected Jira site. New issues in those projects work immediately, and Setup prefills the keys so owners can keep or remove them when saving. Add other project keys under **Setup → Tracker access** to read issues without a Jira remote link. Older runs did not record which Confluence spaces they used, so add the appropriate space keys there as well. The run page and GitHub report flag skipped Jira references. Check the run log for the specific goals or linked pages that could not be read.
+
+Allow only keys whose contents are suitable for people and code with access to the project. On private repositories, GitHub checks and comments include generated summaries, observations and proof. On public repositories, tracker-backed reports show the outcome, issue keys and titles by default. The project owner can allow full reports on GitHub under **Tracker access**.

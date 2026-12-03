@@ -45,6 +45,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
   const [editing, setEditing] = useState(false);
   const [pr, setPr] = useState("");
   const [busy, setBusy] = useState(false);
+  const [trackerError, setTrackerError] = useState<string | null>(null);
   /** Why the server did not start the PR typed into Test PR, e.g. a fork that waits for a maintainer. */
   const [refused, setRefused] = useState<{ pr: string; why: string } | null>(null);
   /** Shown at once on a click; the server's list takes over again after the save. */
@@ -104,6 +105,10 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           {p.sandbox_id && <span>sandbox {p.sandbox_id}</span>}
         </span>
       </div>
+
+      {p.trackerNotice && (
+        <Card className="mb-4 px-4 py-3 text-body">{p.trackerNotice}</Card>
+      )}
 
       {tab === "setup" ? (
         <>
@@ -385,6 +390,43 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           </>
         )}
       </Card>
+
+      {!local && p.trackerPolicy && (
+        <Card className="mb-6">
+          <CardHeader title="Tracker access" description="Connect Linear or Jira in Settings. Add team, project or space keys to let this project read more issue context." />
+          <form
+            key={JSON.stringify(p.trackerPolicy)}
+            className="grid gap-3 p-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              setTrackerError(null);
+              const data = new FormData(event.currentTarget);
+              const keys = (name: string) => String(data.get(name) ?? "").trim().split(/[\s,]+/).filter(Boolean);
+              void post("/tracker-policy", {
+                linearTeams: keys("linearTeams"),
+                jiraProjects: keys("jiraProjects"),
+                confluenceSpaces: keys("confluenceSpaces"),
+                publishDetails: data.has("publishDetails"),
+              }).catch((err: Error) => setTrackerError(err.message));
+            }}
+          >
+            {p.hasLegacyJiraProjects && (
+              <p className="text-body text-muted-foreground">Jira project keys from recent runs before the upgrade are prefilled. Saving applies the keys listed below.</p>
+            )}
+            <div className="grid gap-3 sm:grid-cols-3">
+              <label className="grid gap-1 text-small">Linear team keys<Input name="linearTeams" defaultValue={p.trackerPolicy.linearTeams.join(", ")} /></label>
+              <label className="grid gap-1 text-small">Jira project keys<Input name="jiraProjects" defaultValue={p.trackerPolicy.jiraProjects.join(", ")} /></label>
+              <label className="grid gap-1 text-small">Confluence space keys<Input name="confluenceSpaces" defaultValue={p.trackerPolicy.confluenceSpaces.join(", ")} /></label>
+            </div>
+            <label className="flex items-start gap-2 text-small">
+              <input type="checkbox" name="publishDetails" className="mt-0.5" defaultChecked={p.trackerPolicy.publishDetails} />
+              Publish tracker-based test details and proof on GitHub when the repository is public
+            </label>
+            {trackerError && <p role="alert" className="text-small text-bad">{trackerError}</p>}
+            <Button type="submit" size="sm" variant="outline" className="justify-self-start" disabled={busy}>Save tracker access</Button>
+          </form>
+        </Card>
+      )}
 
       {p.platform === "linux" && <KitsCard projectId={p.id} kits={p.kits} own={p.own} onChange={reload} />}
 
