@@ -204,6 +204,14 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
                         ctx.db.skip_ci(job, &cx.public(&reason))?;
                         false
                     }
+                    CiDecision::LegacyWait => {
+                        ctx.db.finish_legacy_ci_wait(job)?;
+                        false
+                    }
+                    CiDecision::LegacySkip => {
+                        ctx.db.finish_legacy_ci_skip(job)?;
+                        false
+                    }
                 };
                 if !go {
                     if ctx.db.run(run.id)?.is_some_and(|r| r.status == "cancelled") {

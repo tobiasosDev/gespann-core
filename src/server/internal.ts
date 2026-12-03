@@ -220,14 +220,37 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     return c.json({ skipped: skipped.some((r) => r.id === run.id) });
   });
 
-  app.post("/internal/runs/:id/ci-decision", async (c) => {
+  const ci = (legacy: boolean) => async (c: Context<Env>) => {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
+    const { p, run } = found;
     const { jobId } = await c.req.json<{ jobId?: number }>();
-    if (db.job(Number(jobId))?.run_id !== found.run.id) return notFound(c, "job for this run");
-    if (found.p.source) return c.json({ kind: "go" });
-    return c.json(await awaitChecks(d, found.p, found.run));
-  });
+    const job = db.job(Number(jobId));
+    if (!job || job.run_id !== run.id) return notFound(c, "job for this run");
+    if (p.source) return c.json(legacy ? { step: "go" } : { kind: "go" });
+    const step = await awaitChecks(d, p, run);
+    const last = db.job(job.id)?.log.trimEnd().split("\n").at(-1);
+    if (step.kind === "wait" && !last?.endsWith(step.line)) {
+      await pendingCheck(d, p, run, {
+        status: "queued",
+        title: "Waiting for the other checks",
+        summary: `gespann tests this PR once its other checks pass. ${step.line[0]?.toUpperCase()}${step.line.slice(1)}.`,
+      });
+    }
+    if (!legacy) return c.json(step);
+    if (step.kind === "go") {
+      if (step.note) db.appendLog(job.id, step.note);
+      return c.json({ step: "go" });
+    }
+    if (!db.applyLegacyCi(job, step)) return c.json({ step: "go" });
+    if (step.kind === "wait") return c.json({ step: "later" });
+    await publishRun(d, run.id, false, (line) => db.appendLog(job.id, line));
+    return c.json({ step: "skipped" });
+  };
+
+  app.post("/internal/runs/:id/ci-decision", ci(false));
+  // Keep the previous worker's protocol for one release so both deploy orders work.
+  app.post("/internal/runs/:id/await-checks", ci(true));
 
   app.post("/internal/runs/:id/check", async (c) => {
     const found = runOf(c);

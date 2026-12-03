@@ -145,10 +145,13 @@ test("internal API: CI returns a decision without changing the job or verdict", 
   const { db, p, run, gh, call } = setup();
   const jobId = db.enqueue(p, "run", run);
   startJob(db, jobId);
+  db.updateRun(run, { check_run_id: 31 });
   const path = `/internal/runs/${run}/ci-decision`;
   assert.deepEqual((await call("POST", path, { jobId })).body, { kind: "go" });
   gh.other = { pending: ["ci"], failed: [], passed: [], statuses: true };
   assert.deepEqual((await call("POST", path, { jobId })).body, { kind: "wait", ms: 10000, line: "waiting for the PR's other checks: ci" });
+  assert.equal(gh.checks.at(-1)?.title, "Waiting for the other checks");
+  assert.match(gh.checks.at(-1)?.summary ?? "", /Waiting for the PR's other checks: ci/);
   gh.other = { pending: [], failed: ["ci"], passed: [], statuses: true };
   assert.deepEqual((await call("POST", path, { jobId })).body, { kind: "skip", reason: "the PR's other checks failed first (ci); gespann tests once they pass" });
   assert.equal(db.job(jobId)?.status, "running");
@@ -450,4 +453,38 @@ test("comment recovery starts with the latest GitHub page", async () => {
   const gh = new Github({ appId: "1", slug: "fixture", privateKey, webhookSecret: "w", clientId: "c", clientSecret: "s" }, request);
   assert.equal(await gh.comment(9, "acme/shop", 4, "final verdict", true), 754);
   assert.deepEqual(pages, [1, 8]);
+});
+
+test("internal API: an older worker can still wait for CI and skip a run", async () => {
+  const { db, p, run, gh, call } = setup();
+  const jobId = db.enqueue(p, "run", run);
+  db.updateRun(run, { check_run_id: 31 });
+  startJob(db, jobId);
+  const path = `/internal/runs/${run}/await-checks`;
+  assert.deepEqual((await call("POST", path, { jobId })).body, { step: "go" });
+  gh.other = { pending: ["ci"], failed: [], passed: [], statuses: true };
+  assert.deepEqual((await call("POST", path, { jobId })).body, { step: "later" });
+  assert.equal(db.job(jobId)?.status, "queued");
+  assert.ok(db.job(jobId)?.not_before);
+  assert.equal(gh.checks.at(-1)?.title, "Waiting for the other checks");
+
+  startJob(db, jobId);
+  gh.other = { pending: [], failed: ["ci"], passed: [], statuses: true };
+  assert.deepEqual((await call("POST", path, { jobId })).body, { step: "skipped" });
+  assert.equal(db.run_(run)?.outcome, "SKIP");
+  assert.equal(gh.checks.at(-1)?.conclusion, "skipped");
+});
+
+test("a legacy CI response cannot defer a job adopted while GitHub answered", async () => {
+  const { db, p, run, gh, call } = setup();
+  const jobId = db.enqueue(p, "run", run);
+  startJob(db, jobId);
+  gh.otherChecks = async () => {
+    db.sql.prepare("update jobs set restarts = restarts + 1 where id = ?").run(jobId);
+    return { pending: ["ci"], failed: [], passed: [], statuses: true };
+  };
+  const result = await call("POST", `/internal/runs/${run}/await-checks`, { jobId });
+  assert.deepEqual(result.body, { step: "go" });
+  assert.equal(db.job(jobId)?.status, "running");
+  assert.equal(db.job(jobId)?.not_before, null);
 });

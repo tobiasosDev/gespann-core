@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gespann_orchestrator::ui::{internal_token, Admission, Ui};
+use gespann_orchestrator::ui::{internal_token, Admission, CiDecision, Ui};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -117,4 +117,30 @@ async fn bundle_answers_the_file_and_gives_up_on_git_errors() {
     let err = Ui::new(&base, "s").bundle(3).await.unwrap_err();
     assert!(format!("{err:#}").contains("not a git repository"), "{err:#}");
     assert_eq!(n.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn ci_falls_back_to_legacy_server_only_when_the_new_endpoint_is_missing() {
+    for (step, answer) in [
+        ("go", r#"{"step":"go"}"#),
+        ("later", r#"{"step":"later"}"#),
+        ("skipped", r#"{"step":"skipped"}"#),
+    ] {
+        let (base, n, seen) = server(vec![(404, "not found"), (200, answer)]).await;
+        let ui = Ui::new(&base, "s");
+        let decision = ui.await_checks(9, 4).await.unwrap();
+        match step {
+            "go" => assert!(matches!(decision, CiDecision::Go { .. })),
+            "later" => assert!(matches!(decision, CiDecision::LegacyWait)),
+            _ => assert!(matches!(decision, CiDecision::LegacySkip)),
+        }
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].starts_with("POST /internal/runs/9/ci-decision "));
+        assert!(seen[1].starts_with("POST /internal/runs/9/await-checks "));
+        assert!(seen[1].contains(r#""jobId":4"#));
+    }
+    let (base, n, _) = server(vec![(403, "forbidden")]).await;
+    assert!(Ui::new(&base, "s").await_checks(9, 4).await.is_err());
+    assert_eq!(n.load(Ordering::SeqCst), 1);
 }

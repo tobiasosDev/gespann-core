@@ -638,6 +638,32 @@ impl Db {
             rows.collect()
         })
     }
+    /// An older UI released the job but left its journal and owner in place.
+    pub fn finish_legacy_ci_wait(&self, job: &Job) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let released = tx.execute(
+            "update jobs set owner = null where id = ? and status = 'queued' and owner is ? and restarts = ? and not_before is not null",
+            rusqlite::params![job.id, job.owner, job.restarts],
+        )?;
+        if released == 1 {
+            tx.execute("delete from job_steps where job_id = ?", [job.id])?;
+            tx.execute("delete from job_procs where job_id = ?", [job.id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// An older UI saved SKIP. End the job only if we still own it.
+    pub fn finish_legacy_ci_skip(&self, job: &Job) -> Result<()> {
+        self.with_job_lease(job, |tx| tx.execute(
+            "update jobs set status = 'done', started = null, heartbeat = null, owner = null, finished = ? where id = ?
+               and exists (select 1 from runs where id = ? and status = 'done' and outcome = 'SKIP')",
+            rusqlite::params![now(), job.id, job.run_id],
+        ))?;
+        Ok(())
+    }
+
     /// Saves CI's green decision with the claim that read it.
     pub fn ci_go(&self, job: &Job, note: Option<&str>) -> Result<bool> {
         Ok(self.with_job_lease(job, |tx| {
@@ -1218,6 +1244,32 @@ mod tests {
         assert_eq!(ended.status, "done");
         assert!(ended.started.is_none(), "no sandbox time for a CI skip");
         assert_eq!(db.run(1).unwrap().unwrap().outcome.as_deref(), Some("SKIP"));
+    }
+
+    #[test]
+    fn legacy_ci_cleanup_leaves_a_new_claim_alone() {
+        let db = Db::memory().unwrap();
+        let (_, a, _) = owner(&db, 1, "t");
+        set(&db, "insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) values (1, ?, 7, 'h', 'b', 'main', 'queued', 't', '2026')", [a]);
+        let j = db.enqueue(a, "run", Some(1)).unwrap();
+        assert!(db.claim_job(j, "one").unwrap());
+        let old = db.job(j).unwrap().unwrap();
+        db.step_put(j, "pull", "null").unwrap();
+        // The older server releases the job without clearing its journal.
+        set(&db, "update jobs set status = 'queued', started = null, not_before = '2000-01-01T00:00:00.000Z' where id = ?", [j]);
+        db.finish_legacy_ci_wait(&old).unwrap();
+        assert_eq!(db.step_count(j).unwrap(), 0);
+        assert_eq!(db.job(j).unwrap().unwrap().owner, None);
+        assert!(db.claim_job(j, "two").unwrap());
+        let new = db.job(j).unwrap().unwrap();
+        db.step_put(j, "pull", "null").unwrap();
+        db.finish_legacy_ci_wait(&old).unwrap();
+        assert_eq!(db.step_count(j).unwrap(), 1);
+        set(&db, "update runs set status = 'done', outcome = 'SKIP' where id = ?", [1]);
+        db.finish_legacy_ci_skip(&old).unwrap();
+        assert_eq!(db.job(j).unwrap().unwrap().status, "running");
+        db.finish_legacy_ci_skip(&new).unwrap();
+        assert_eq!(db.job(j).unwrap().unwrap().status, "done");
     }
 
     #[test]

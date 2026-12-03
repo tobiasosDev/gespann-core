@@ -973,6 +973,26 @@ export class Db {
     return new Set(this.all<{ run_id: number }>("select run_id from jobs where project_id = ? and status = 'queued' and run_id is not null and not_before is not null and waiting is null", projectId).map((j) => j.run_id));
   }
 
+  /** The previous worker expects the server to apply CI waits and skips. Fence that write to its claim. */
+  applyLegacyCi(job: Job, step: { kind: "wait"; ms: number; line: string } | { kind: "skip"; reason: string }): boolean {
+    return this.write(() => {
+      const current = this.job(job.id);
+      if (!current || current.status !== "running" || current.started !== job.started || current.restarts !== job.restarts || job.run_id === null) return false;
+      const run = this.run_(job.run_id);
+      if (step.kind === "skip" && run?.status === "done" && run.outcome === "SKIP") return true;
+      if (run?.status !== "queued") return false;
+      if (step.kind === "wait") {
+        if (!current.log.trimEnd().split("\n").at(-1)?.endsWith(step.line)) this.appendLog(job.id, step.line);
+        this.run("update jobs set status = 'queued', started = null, heartbeat = null, not_before = ?, waiting = null where id = ?",
+          new Date(Date.now() + step.ms).toISOString(), job.id);
+      } else {
+        this.updateRun(run.id, { status: "done", outcome: "SKIP", error: step.reason, finished: now() });
+        this.appendLog(job.id, `skipped: ${step.reason}`);
+      }
+      return true;
+    });
+  }
+
   /** Marks the job's end as told to the server module; false when it already was. */
   noteEnded(id: number): boolean {
     return Number(this.sql.prepare("update jobs set ended_noted = ? where id = ? and ended_noted is null").run(now(), id).changes) > 0;

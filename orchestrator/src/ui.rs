@@ -24,6 +24,12 @@ pub enum CiDecision {
     Go { note: Option<String> },
     Wait { ms: i64, line: String },
     Skip { reason: String },
+    /// The previous UI already deferred the job and left journal cleanup to the worker.
+    #[serde(skip)]
+    LegacyWait,
+    /// The previous UI already saved SKIP and left job completion to the worker.
+    #[serde(skip)]
+    LegacySkip,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +88,7 @@ pub fn internal_token(session_secret: &str) -> String {
 enum Failure {
     Retry(anyhow::Error),
     Fatal(anyhow::Error),
+    NotFound(anyhow::Error),
 }
 
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
@@ -114,7 +121,9 @@ impl Ui {
             return serde_json::from_str(&text).map_err(|e| Failure::Fatal(anyhow!("{path}: the UI answered no JSON ({e}): {}", clip(&text))));
         }
         let err = anyhow!("{path}: the UI answered {}: {}", status.as_u16(), clip(&text));
-        if status.is_server_error() || status.as_u16() == 429 {
+        if status == reqwest::StatusCode::NOT_FOUND {
+            Err(Failure::NotFound(err))
+        } else if status.is_server_error() || status.as_u16() == 429 {
             Err(Failure::Retry(err))
         } else {
             Err(Failure::Fatal(err))
@@ -124,6 +133,11 @@ impl Ui {
     /// Calls the UI, retrying connection errors, 5xx and 429 with backoff (1 s doubling to 30 s) while
     /// `patience` lasts, or at most `tries` times when given.
     async fn call(&self, post: bool, path: &str, body: Value, tries: Option<u32>) -> Result<Value> {
+        self.call_with_fallback(post, path, body, tries, None).await
+    }
+
+    async fn call_with_fallback(&self, post: bool, path: &str, body: Value, tries: Option<u32>, mut fallback: Option<&str>) -> Result<Value> {
+        let mut path = path;
         let start = Instant::now();
         let mut wait = FIRST_BACKOFF;
         let mut n = 0u32;
@@ -132,6 +146,14 @@ impl Ui {
             match self.attempt(post, path, &body).await {
                 Ok(v) => return Ok(v),
                 Err(Failure::Fatal(e)) => return Err(e),
+                Err(Failure::NotFound(e)) => match fallback.take() {
+                    Some(legacy) => {
+                        path = legacy;
+                        n = 0;
+                        wait = FIRST_BACKOFF;
+                    }
+                    None => return Err(e),
+                },
                 Err(Failure::Retry(e)) => {
                     let out_of_tries = tries.is_some_and(|t| n >= t);
                     if out_of_tries || start.elapsed() + wait > self.patience {
@@ -190,8 +212,15 @@ impl Ui {
     }
     /// Read the PR's other checks. Only the job owner can apply the decision.
     pub async fn await_checks(&self, run_id: i64, job_id: i64) -> Result<CiDecision> {
-        let v = self.post(&format!("/internal/runs/{run_id}/ci-decision"), json!({ "jobId": job_id })).await?;
-        Ok(serde_json::from_value(v)?)
+        let path = format!("/internal/runs/{run_id}/ci-decision");
+        let legacy = format!("/internal/runs/{run_id}/await-checks");
+        let value = self.call_with_fallback(true, &path, json!({ "jobId": job_id }), None, Some(&legacy)).await?;
+        match value.get("step").and_then(Value::as_str) {
+            Some("go") => Ok(CiDecision::Go { note: None }),
+            Some("later") => Ok(CiDecision::LegacyWait),
+            Some("skipped") => Ok(CiDecision::LegacySkip),
+            _ => Ok(serde_json::from_value(value)?),
+        }
     }
     pub async fn git_token(&self, project_id: i64) -> Result<String> {
         let v = self.post(&format!("/internal/projects/{project_id}/git-token"), json!({})).await?;
