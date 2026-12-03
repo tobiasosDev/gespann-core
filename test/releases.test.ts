@@ -6,7 +6,8 @@ import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import { recordPrState } from "../src/server/pulls.ts";
+import type { Github } from "../src/server/github.ts";
+import { recordPrState, syncClosedPrs } from "../src/server/pulls.ts";
 import { applyEdit, featureTitle, planRelease, rangeOf, releaseMarkdown, releasePage, validDate, type ReleaseContent } from "../src/server/releases.ts";
 import { promptFor } from "../src/verify/prompt.ts";
 
@@ -68,6 +69,41 @@ function recordMerge(db: Db, project: number, head: string, target: string): voi
     closed_at: "2026-11-20T10:00:00Z",
     head: { sha: head },
     base: { ref: target },
+  });
+}
+
+for (const sameHead of [false, true]) {
+  test(`release notes ignore a merge from a different repository with the same PR number (${sameHead ? "same" : "different"} head)`, async (t) => {
+    const s = setup();
+    t.after(s.done);
+    const local = s.db.run_(s.passed)!;
+    s.db.setPrClosed(s.p, local.pr, null);
+    const otherRepo = "acme/storefront";
+    const otherProject = s.db.createProject({ owner_id: s.u.id, installation_id: 9, repo: otherRepo, repo_id: 2, default_branch: "main" });
+    const otherHead = sameHead ? local.head : "d".repeat(40);
+    s.db.createRun({
+      project_id: otherProject, pr: local.pr, title: "Add a storefront", head: otherHead, base: local.base, base_ref: "main", token: "other-run",
+    });
+
+    // GitHub returns the replacement repository under the old project's stored name.
+    const github = { pull: async (_installationId: number, repo: string, pr: number) => ({
+      number: pr,
+      state: "closed",
+      merged: true,
+      closed_at: "2026-11-20T10:00:00Z",
+      title: "Add a storefront",
+      head: { sha: otherHead },
+      base: { ref: "main", repo: { id: 2, full_name: repo } },
+    }) } as unknown as Github;
+
+    const marked = await syncClosedPrs({ db: s.db, github: () => github });
+    const localRelease = planRelease(s.db, s.p, "acme/shop", "2026-11-20", "2026-11-20");
+    assert.deepEqual(localRelease.content.others, []);
+    assert.deepEqual(localRelease.content.features, []);
+    assert.deepEqual(localRelease.copies, []);
+    const otherRelease = planRelease(s.db, otherProject, otherRepo, "2026-11-20", "2026-11-20");
+    assert.deepEqual(otherRelease.content.others, [{ pr: local.pr, title: "Add a storefront" }]);
+    assert.equal(marked, 1);
   });
 }
 

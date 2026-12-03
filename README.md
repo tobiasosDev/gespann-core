@@ -16,7 +16,7 @@ Acceptance testing for pull requests. For every PR, gespann starts a production-
 - Every run comes with a video of the tester's screen, a tab next to the screenshots on the run page and behind the *Watch* button at the top of the PR comment. It opens and ends with a short gespann card. The PR comment also plays the tester's path as a short sped-up GIF (about 16 s, at most 720 pixels wide and 4 MB), so a reviewer sees it without a click.
 - Several screen sizes are tested at once, side by side; the run page and the PR comment then show each size on its own: one video per size, and every screenshot cut to its sizes next to each other.
 - Weekly report: a project's Weekly report page, and a mail to its owner every Monday, show what gespann did in a week: PRs tested, verdicts, and why each FAIL and BLOCKED happened (real bug, environment gap, false alarm), counted from the runs as [docs/measure.md](docs/measure.md) says.
-- Release notes: pick a period on a project's Release notes page, to list merged PRs. Screenshots and short videos come from tests of the head commit and target branch that merged. When no such test was recorded, the notes list the PR by title. Your agent rewrites the tester's notes for your users and picks the screenshots that show each change; you edit, then publish a public page or copy it as Markdown. The media are copied into the notes, so they stay after the runs' media are deleted.
+- Release notes: pick a period on a project's Release notes page, and every PR merged in it becomes a feature with the screenshots and the short video of its test. Your agent rewrites the tester's notes for your users and picks the screenshots that show each change; you edit, then publish a public page or copy it as Markdown. The media are copied into the notes, so they stay after the runs' media are deleted.
 - Agents read results over MCP: status, issues, the review, screenshots and the recording of each run. They can also rerun a PR, for example after a run failed on something outside the PR (at most 3 runs of the same commit); they cannot cancel or approve anything. The server also hands agents the skill `gespann` (over the MCP skills extension, and as the resource `skill://gespann/SKILL.md` for other clients): after a PR the agent waits for the result, fixes what the tester found, and then shows you the result in the chat with the tester's screenshots, so you do not have to open GitHub. Sign in once in the browser (OAuth) or use a token from Settings → Agent access:
 
   ```bash
@@ -27,6 +27,10 @@ Acceptance testing for pull requests. For every PR, gespann starts a production-
 - How pilots count results: [docs/measure.md](docs/measure.md).
 
 All of gespann's source is public under the Functional Source License (FSL-1.1-ALv2): use, change and self-host it freely, but don't offer it as a competing service. Each version becomes Apache-2.0 two years after its release. Versions up to v0.2.0 remain Apache-2.0.
+
+## Release notes
+
+Release notes only include merges from the project's connected GitHub repository. Screenshots and video come from a test of the merged PR's head commit and target branch. If there is no verified test evidence for that merge, the notes list the PR by title.
 
 ## Lite: local, for individuals
 

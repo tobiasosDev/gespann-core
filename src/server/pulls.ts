@@ -1,5 +1,6 @@
 import type { Db } from "./db.ts";
 import { now } from "./db.ts";
+import { sameRepository } from "./fork.ts";
 import type { Github, PullRequest } from "./github.ts";
 
 /** Often enough to catch a missed webhook the same day, rare enough to cost one GitHub call per open PR. */
@@ -34,7 +35,7 @@ export async function syncClosedPrs(d: { db: Db; github: () => Github }): Promis
       .github()
       .pull(p.installation_id, p.repo, p.pr)
       .catch((err: Error) => (logError(`pr sync ${p.repo}#${p.pr}`, err), null));
-    if (!pr || pr.state === "open") continue;
+    if (!pr || !sameRepository(p, pr) || pr.state === "open") continue;
     recordPrState(d.db, p.project_id, pr);
     marked++;
   }

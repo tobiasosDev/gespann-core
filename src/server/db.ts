@@ -1153,9 +1153,9 @@ export class Db {
   }
 
   /** PRs with runs that gespann still counts as open, with their project's repo. Lite branches have no PR to ask about. */
-  openPrsWithRuns(): { project_id: number; pr: number; repo: string; installation_id: number }[] {
+  openPrsWithRuns(): { project_id: number; pr: number; repo: string; repo_id: number; installation_id: number }[] {
     return this.all(
-      "select distinct r.project_id, r.pr, p.repo, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and not exists (select 1 from pulls u where u.project_id = r.project_id and u.pr = r.pr) order by r.project_id, r.pr",
+      "select distinct r.project_id, r.pr, p.repo, p.repo_id, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and not exists (select 1 from pulls u where u.project_id = r.project_id and u.pr = r.pr) order by r.project_id, r.pr",
     );
   }
 
