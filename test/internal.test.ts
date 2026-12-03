@@ -317,6 +317,11 @@ test("job end distinguishes a legacy sandbox process from a start that never got
   const ends: ModuleJobEnd[] = [];
   const ready: number[] = [];
   const { db, p, call } = setup({ module: { name: "fixture", jobEnded: e => void ends.push(e), sandboxReady: (_, at) => void ready.push(at) } });
+  const unknown = db.enqueue(p, "suggest");
+  startJob(db, unknown);
+  endJob(db, unknown, "done");
+  await call("POST", `/internal/jobs/${unknown}/ended`);
+  assert.equal("sandboxIntervals" in ends.at(-1)!, false, "no worker journal or announcement: unknown");
   db.sql.exec("create table job_procs (job_id integer, started text); create table job_steps (job_id integer, key text, result text)");
   for (const mode of ["legacy", "allocation failed", "interval worker"]) {
     const job = db.enqueue(p, "suggest");

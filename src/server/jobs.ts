@@ -545,13 +545,13 @@ async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project)
         && d.db.sql.prepare("select 1 from job_steps where job_id = ? and key = 'admit' and result = ?").get(job.id, '{"sandboxIntervals":true}');
       // Legacy workers journal the first install process after the provider confirmed
       // readiness. Its timestamp proves use, but cannot measure the interval to stop.
-      const started = !sandboxIntervals.length && !announced && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_procs'").get()
-        ? d.db.sql.prepare("select started from job_procs where job_id = ? order by started limit 1").get(job.id)?.started
-        : undefined;
+      const journal = !sandboxIntervals.length && !announced && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_procs'").get();
+      const started = journal ? d.db.sql.prepare("select started from job_procs where job_id = ? order by started limit 1").get(job.id)?.started : undefined;
+      const measured = sandboxIntervals.length > 0 || announced || (journal && !started);
       if (started) await d.module.sandboxReady?.(job.id, Date.parse(String(started)));
       await d.module.jobEnded({
         ...moduleJob(d, job, p), status: j.status, started: j.started, finished: j.finished, seconds,
-        ...(!started && { sandboxIntervals }), ...(announced && { sandboxIntervalsKnown: true }),
+        ...(measured && { sandboxIntervals }), ...(announced && { sandboxIntervalsKnown: true }),
       });
     } catch (err) {
       console.error(JSON.stringify({ level: "error", at: `${d.module.name} jobEnded`, job: job.id, message: errText(err) }));
