@@ -11,6 +11,9 @@ import { setupPrompt } from "../src/verify/prompt.ts";
 import { callKey, PLACEHOLDER, startProxy, type ProxyConfig } from "../src/verify/proxy.ts";
 import { parseRecipe, RecipeError } from "../src/verify/recipe.ts";
 import { finish, prepare, type RunContext } from "../src/verify/run.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 const KEY = "sk-test-proxy-key-0123456789";
 
@@ -193,7 +196,7 @@ env:
     echo "$AI_URL $AI_KEY" > "$GESPANN_WORK/seen"
     curl -s -X POST -H "x-api-key: $AI_KEY" -d '{"q":1}' "$AI_URL/v1/ask" > "$GESPANN_WORK/answer"
   down: "true"
-  url: http://127.0.0.1:4321/
+  url: $TEST_COPY_URL
 access:
   - name: AI_KEY
     about: AI provider
