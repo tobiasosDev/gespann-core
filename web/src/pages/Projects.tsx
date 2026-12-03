@@ -1,7 +1,7 @@
 import { GitPullRequest, Plus, Search } from "lucide-react";
 import { useState } from "react";
 import { ago, changeLabel, type ProjectRow } from "../api.ts";
-import { Button, Card, EmptyState, ErrorState, Input, Loading, Mono, Notice, PageHeader, Select, Toolbar } from "../components/ui.tsx";
+import { Button, Card, EmptyState, ErrorState, Input, Loading, Mono, PageHeader, Select, Toolbar } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { landing, Link, projectsBusy, ProjectStatus, RunStatus } from "../nav.tsx";
 import { blocks, LABEL, owner, type Sort, STANDING, type Standing, standing } from "../projects.ts";
@@ -14,7 +14,7 @@ const row = "col-span-full grid grid-cols-subgrid items-center gap-y-1.5 px-4";
 const TOOLS_FROM = 6;
 
 export function Projects() {
-  const { data, error, reload } = useResource<{ projects: ProjectRow[] }>("/projects", projectsBusy);
+  const { data, error, status, reload } = useResource<{ projects: ProjectRow[] }>("/projects", projectsBusy);
   const [q, setQ] = useState("");
   const [only, setOnly] = useState<Standing | null>(null);
   const [sort, setSort] = useState<Sort>("attention");
@@ -41,20 +41,7 @@ export function Projects() {
           </Button>
         }
       />
-      {/* A refresh failed while the list is on screen: the list stays, the failure says so. */}
-      {error && data && (
-        <Notice
-          tone="bad"
-          className="mb-3"
-          action={
-            <Button variant="outline" size="sm" onClick={() => void reload()}>
-              Try again
-            </Button>
-          }
-        >
-          The list did not refresh: {error}
-        </Notice>
-      )}
+      {/* A refresh that fails while the list is on screen keeps the list; the banner above the page says so (StaleBanner). */}
       {all.length >= TOOLS_FROM && (
         <div className="mb-3 flex flex-col gap-3">
           <Toolbar>
@@ -84,7 +71,7 @@ export function Projects() {
           </div>
         </div>
       )}
-      {!data && error && <ErrorState title="The projects did not load." detail={error} onRetry={() => void reload()} />}
+      {!data && error && <ErrorState status={status} detail={error} what="the projects" onRetry={reload} />}
       <Card className={!data && error ? "hidden" : undefined}>
         {!data && !error && <Loading lines={6} label="Loading projects" className="p-4" />}
         {data && all.length === 0 && <EmptyState title="No projects yet" action={<Button onClick={() => navigate("/projects/new")}>Add project</Button>}>Add a repository, and gespann tests each of its pull requests in a copy of your app.</EmptyState>}

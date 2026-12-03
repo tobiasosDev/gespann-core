@@ -4,7 +4,8 @@ import { type AgentProvider, ago, api, type Boxes, type CodexModel, type KeyAgen
 import { ModuleSection } from "../components/ModuleSection.tsx";
 import { Block, Connected, Radio, Rows, SettingsPane } from "../components/settings.tsx";
 import { setHash, useHash, useResource } from "../live.ts";
-import { Badge, Button, cn, Input, LinkButton, Log, Mono } from "../components/ui.tsx";
+import { PageState } from "../components/states.tsx";
+import { Badge, Button, cn, Input, LinkButton, Loading, Log, Mono } from "../components/ui.tsx";
 import { MailSection } from "./Mail.tsx";
 import { boxesLive, Sandboxes } from "./Sandboxes.tsx";
 
@@ -593,13 +594,12 @@ function AgentSection({ d, reload }: { d: Settings; reload: () => Promise<void> 
 
 /** Agent sign-ins and personal tokens for the MCP endpoint, and how to connect Claude Code or Codex. */
 function AgentAccess() {
-  const { data, error, reload } = useResource<Tokens>("/tokens");
+  const { data, reload } = useResource<Tokens>("/tokens");
   const [name, setName] = useState("");
   const [fresh, setFresh] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
-  if (error) return <p className="text-bad">{error}</p>;
-  if (!data) return <p className="text-muted-foreground">Loading…</p>;
+  if (!data) return <PageState path="/tokens" what="your access tokens" inline />;
   const act = async (f: () => Promise<void>) => {
     setBusy(true);
     setFailed(null);
@@ -878,13 +878,12 @@ const Dot = ({ tone }: { tone: "info" | "warn" }) => <span className={cn("size-1
 /** Settings: a list of sections, one open at a time. `/settings#<id>` opens one (`#plan`, `#sandboxes`, `#mail`, …); the agent opens by default. */
 export function SettingsPage() {
   const hash = useHash();
-  const { data, error, reload } = useResource<Settings>("/settings", codexPending, 3000);
+  const { data, reload } = useResource<Settings>("/settings", codexPending, 3000);
   const modules = useResource<{ sections: SettingsSection[]; error?: string }>("/settings/sections");
   const boxes = useResource<Boxes>("/boxes", boxesLive, 5000).data;
   const tokens = useResource<Tokens>("/tokens").data;
   const mail = useResource<MailSettings>("/settings/mail").data;
-  if (error) return <p className="text-bad">{error}</p>;
-  if (!data) return <p className="text-muted-foreground">Loading…</p>;
+  if (!data) return <PageState path="/settings" what="your settings" />;
   const sections = modules.data?.sections ?? [];
   const problem = modules.error ?? modules.data?.error;
   const agent = AGENTS.find((a) => a.id === data.agent);
@@ -945,7 +944,7 @@ export function SettingsPage() {
         <div className="max-w-[45rem] min-w-0 md:pt-1">
           {problem && <p className="mb-6 text-body text-bad">{problem}</p>}
           {waiting ? (
-            <p className="text-muted-foreground">Loading…</p>
+            <Loading label="Loading this section" />
           ) : current === "sandboxes" ? (
             <Sandboxes />
           ) : current === "access" ? (

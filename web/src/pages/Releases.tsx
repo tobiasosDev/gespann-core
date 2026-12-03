@@ -1,6 +1,7 @@
 import { ArrowDown, ArrowUp, Copy, ExternalLink, Loader2, Sparkles, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import { ago, api, type ReleaseContent, type ReleaseDetail, type ReleaseRow } from "../api.ts";
+import { PageState } from "../components/states.tsx";
 import { Badge, Button, Card, CardHeader, Empty, Input, Textarea } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { Link } from "../nav.tsx";
@@ -19,15 +20,14 @@ function State({ r }: { r: Pick<ReleaseRow, "writing" | "published" | "error"> }
 
 /** A project's release notes: make new ones for a date range, open the ones made before. */
 export function Releases({ id }: { id: number }) {
-  const { data, error, reload } = useResource<{ releases: ReleaseRow[]; agentReady: boolean }>(`/projects/${id}/releases`, listBusy);
+  const { data, reload } = useResource<{ releases: ReleaseRow[]; agentReady: boolean }>(`/projects/${id}/releases`, listBusy);
   const [start, setStart] = useState(() => day(new Date(Date.now() - 13 * 86_400_000)));
   const [end, setEnd] = useState(() => day(new Date()));
   const [instructions, setInstructions] = useState("");
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
 
-  if (error) return <p className="text-bad">{error}</p>;
-  if (!data) return <p className="text-muted-foreground">Loading…</p>;
+  if (!data) return <PageState path={`/projects/${id}/releases`} what="the release notes" />;
 
   const create = async () => {
     setBusy(true);
@@ -108,15 +108,14 @@ const move = <T,>(list: T[], i: number, by: number): T[] => {
 
 /** One release: review and edit the text, drop what should not be published, publish. */
 export function Release({ id }: { id: number }) {
-  const { data: r, error, reload } = useResource<ReleaseDetail>(`/releases/${id}`, detailBusy);
+  const { data: r, reload } = useResource<ReleaseDetail>(`/releases/${id}`, detailBusy);
   /** The user's unsaved edit; null shows the stored notes. */
   const [draft, setDraft] = useState<ReleaseContent | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  if (error) return <p className="text-bad">{error}</p>;
-  if (!r) return <p className="text-muted-foreground">Loading…</p>;
+  if (!r) return <PageState path={`/releases/${id}`} what="the release notes" />;
 
   const c = draft ?? r.content;
   const locked = r.writing || busy;

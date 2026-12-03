@@ -1,5 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
-import { api } from "./api.ts";
+import { api, ApiError } from "./api.ts";
 
 /**
  * Everything the web app reads from outside React: API resources, the address bar and a clock.
@@ -9,8 +9,12 @@ import { api } from "./api.ts";
 export interface Snapshot<T> {
   data: T | null;
   error: string | null;
+  /** With `error`: the HTTP status of the failed answer, 0 when the server was not reached (offline, DNS, CORS). */
+  status: number | null;
   /** When the last answer arrived (ms since epoch), 0 before the first. */
   at: number;
+  /** When `data` arrived, 0 before the first good answer: with `error` set, what is on screen dates from then. */
+  okAt: number;
 }
 
 interface Subscriber {
@@ -27,14 +31,23 @@ interface Entry {
   timer: ReturnType<typeof setTimeout> | undefined;
   /** Cancels the request on its way, when a newer one replaces it or nobody shows the path any more. */
   ctl: AbortController | undefined;
+  /** Failed loads in a row that are worth retrying (offline, 5xx): spaces the retries out. */
+  failures: number;
 }
 
-const EMPTY: Snapshot<never> = { data: null, error: null, at: 0 };
+const EMPTY: Snapshot<never> = { data: null, error: null, status: null, at: 0, okAt: 0 };
 const entries = new Map<string, Entry>();
+
+/** Offline and server errors pass; a 4xx (not found, no access) stays until something changes. */
+const retryable = (status: number | null) => status === 0 || (status !== null && status >= 500);
+
+/** 2, 4, 8, 16, then every 30 seconds. */
+export const retryDelay = (failures: number) => Math.min(30_000, 2000 * 2 ** Math.max(0, failures - 1));
 
 function schedule(e: Entry): void {
   const data = e.snap.data;
   const waits = data === null ? [] : [...e.subs.values()].filter((s) => s.live?.(data)).map((s) => s.pollMs);
+  if (e.subs.size && e.snap.error !== null && retryable(e.snap.status)) waits.push(retryDelay(e.failures));
   if (!waits.length) {
     clearTimeout(e.timer);
     e.timer = undefined;
@@ -53,25 +66,29 @@ function load(e: Entry): Promise<void> {
   e.ctl?.abort();
   const ctl = (e.ctl = new AbortController());
   return api<unknown>(e.path, undefined, ctl.signal).then(
-    (data) => settle(e, gen, { data, error: null }),
-    (err: Error) => settle(e, gen, { data: e.snap.data, error: err.message }),
+    (data) => settle(e, gen, data, null),
+    (err: Error) => settle(e, gen, e.snap.data, err),
   );
 }
 
-function settle(e: Entry, gen: number, next: Omit<Snapshot<unknown>, "at">): void {
+function settle(e: Entry, gen: number, data: unknown, err: Error | null): void {
   if (gen !== e.gen || entries.get(e.path) !== e) return;
   e.pending = false;
   e.ctl = undefined;
-  e.snap = { ...next, at: Date.now() };
+  const now = Date.now();
+  const status = err ? (err instanceof ApiError ? err.status : 0) : null;
+  e.failures = err && retryable(status) ? e.failures + 1 : 0;
+  e.snap = { data, error: err ? err.message || "Request failed" : null, status, at: now, okAt: err ? e.snap.okAt : now };
   for (const notify of e.subs.keys()) notify();
   schedule(e);
+  checkStale();
 }
 
 function subscribe(path: string, sub: Subscriber, notify: () => void): () => void {
   let e = entries.get(path);
   const fresh = !e;
   if (!e) {
-    e = { path, snap: EMPTY, subs: new Map(), gen: 0, pending: false, timer: undefined, ctl: undefined };
+    e = { path, snap: EMPTY, subs: new Map(), gen: 0, pending: false, timer: undefined, ctl: undefined, failures: 0 };
     entries.set(path, e);
   }
   e.subs.set(notify, sub);
@@ -88,13 +105,80 @@ function subscribe(path: string, sub: Subscriber, notify: () => void): () => voi
       // A search typed further, or a page left: its answer would land nowhere.
       entry.ctl?.abort();
       entries.delete(path);
+      checkStale();
     });
   };
+}
+
+/** The store without React (tests): `notify` runs on every answer for `path`; returns the unsubscribe. */
+export function watch(path: string, notify: () => void, live?: (d: unknown) => boolean, pollMs = 4000): () => void {
+  return subscribe(path, { live, pollMs }, notify);
+}
+
+/** What the store holds for `path` right now. */
+export function peek<T>(path: string): Snapshot<T> {
+  return (entries.get(path)?.snap ?? EMPTY) as Snapshot<T>;
 }
 
 /** Fetches every resource on screen again, except those already on their way. */
 function refreshAll(): void {
   for (const e of entries.values()) if (e.subs.size && !e.pending) void load(e);
+}
+
+/** Fetches again what failed, now: the Retry buttons and the browser coming back online. */
+export function retryFailed(): Promise<void> {
+  const failed = [...entries.values()].filter((e) => e.subs.size && e.snap.error !== null);
+  for (const e of failed) {
+    clearTimeout(e.timer);
+    e.timer = undefined;
+  }
+  return Promise.all(failed.map((e) => load(e))).then(() => undefined);
+}
+
+/**
+ * What is on screen while a reload fails: `since` is when the oldest of it loaded, `offline` whether the server
+ * was not reached at all. Null while everything on screen is current.
+ */
+export interface Stale {
+  since: number;
+  offline: boolean;
+}
+
+let stale: Stale | null = null;
+const staleSubs = new Set<() => void>();
+
+function checkStale(): void {
+  let next: Stale | null = null;
+  const shown = [...entries.values()].filter((e) => e.subs.size && e.snap.error !== null);
+  // Something on screen has nothing to show but its error card, which already says what failed and offers Try again.
+  const failedOutright = shown.some((e) => e.snap.data === null);
+  for (const e of failedOutright ? [] : shown) {
+    const offline = e.snap.status === 0;
+    next = next ? { since: Math.min(next.since, e.snap.okAt), offline: next.offline || offline } : { since: e.snap.okAt, offline };
+  }
+  if (next?.since === stale?.since && next?.offline === stale?.offline) return;
+  stale = next;
+  for (const n of staleSubs) n();
+}
+
+function onStale(notify: () => void): () => void {
+  staleSubs.add(notify);
+  return () => staleSubs.delete(notify);
+}
+
+/** Whether the page shows data a reload could not refresh, for the banner that says so. */
+export function useStale(): Stale | null {
+  return useSyncExternalStore(onStale, staleNow, staleNow);
+}
+
+export const staleNow = (): Stale | null => stale;
+
+if (typeof window !== "undefined") {
+  window.addEventListener("online", () => void retryFailed());
+  // A tab in the background for a while (laptop asleep) comes back with fresh data.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void retryFailed();
+  });
 }
 
 /**
@@ -104,7 +188,9 @@ function refreshAll(): void {
  */
 export function useResource<T>(path: string | null, live?: (d: T) => boolean, pollMs = 4000) {
   const sub = useCallback((notify: () => void) => (path === null ? () => undefined : subscribe(path, { live: live as Subscriber["live"], pollMs }, notify)), [path, live, pollMs]);
-  const snap = useSyncExternalStore(sub, () => (path === null ? EMPTY : (entries.get(path)?.snap ?? EMPTY))) as Snapshot<T>;
+  const read = () => (path === null ? EMPTY : (entries.get(path)?.snap ?? EMPTY));
+  // The same read on the server, so a test can render a page from what the store holds.
+  const snap = useSyncExternalStore(sub, read, read) as Snapshot<T>;
   const reload = useCallback(async () => {
     const e = path === null ? undefined : entries.get(path);
     if (e) await load(e);
@@ -118,12 +204,14 @@ function onPathChange(notify: () => void): () => void {
 }
 
 export function usePath(): string {
-  return useSyncExternalStore(onPathChange, () => location.pathname);
+  const read = () => location.pathname;
+  return useSyncExternalStore(onPathChange, read, read);
 }
 
 /** The query string, which navigate() changes as it changes the path. */
 export function useSearch(): string {
-  return useSyncExternalStore(onPathChange, () => location.search);
+  const read = () => location.search;
+  return useSyncExternalStore(onPathChange, read, read);
 }
 
 /** The fragment changes on a hash link (hashchange) and on navigate() or Back to another path (popstate). */
@@ -149,8 +237,48 @@ export function setHash(hash: string): void {
   window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: old, newURL: location.href }));
 }
 
+/**
+ * After a move to another page, focus goes to the new page's heading (or the page while it loads), so the keyboard
+ * starts there and a screen reader reads the new page instead of staying on the old link.
+ */
+export function focusPage(): void {
+  watching?.disconnect();
+  watching = undefined;
+  const main = document.getElementById("main");
+  if (!main) return;
+  if (focusHeading(main)) return;
+  main.focus({ preventScroll: true });
+  // The page is still loading: hand focus on to its heading once it shows, unless the user moved on.
+  const watch = new MutationObserver(() => {
+    if (document.activeElement !== main) watch.disconnect();
+    else if (focusHeading(main)) watch.disconnect();
+  });
+  watch.observe(main, { childList: true, subtree: true });
+  setTimeout(() => watch.disconnect(), 10_000);
+  watching = watch;
+}
+
+let watching: MutationObserver | undefined;
+
+function focusHeading(main: HTMLElement): boolean {
+  const heading = main.querySelector<HTMLElement>("h1");
+  if (!heading) return false;
+  if (!heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
+  heading.focus({ preventScroll: true });
+  return true;
+}
+
+let shownPath = typeof window === "undefined" ? "" : location.pathname;
+
 /** Every move inside the app (link, back, forward) refreshes what stays on screen, such as the sidebar's projects. */
-if (typeof window !== "undefined") window.addEventListener("popstate", () => setTimeout(refreshAll, 0));
+if (typeof window !== "undefined")
+  window.addEventListener("popstate", () => {
+    setTimeout(refreshAll, 0);
+    if (location.pathname === shownPath) return;
+    shownPath = location.pathname;
+    // After React rendered the new page.
+    requestAnimationFrame(() => requestAnimationFrame(focusPage));
+  });
 
 export function navigate(to: string, replace = false): void {
   if (replace) history.replaceState(null, "", to);
