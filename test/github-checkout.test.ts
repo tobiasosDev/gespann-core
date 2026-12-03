@@ -40,3 +40,13 @@ test("checkout refuses a token whose response does not prove the requested scope
     await assert.rejects(async () => gh.checkoutToken(9, 21), /did not confirm repository-scoped read access/);
   }
 });
+
+test("revocation authenticates as the checkout token itself", async () => {
+  const gh = new Github(app, async (url, init) => {
+    assert.equal(String(url), "https://api.github.com/installation/token");
+    assert.equal(init?.method, "DELETE");
+    assert.equal(new Headers(init.headers).get("authorization"), "Bearer fixture-checkout-token");
+    return new Response(null, { status: 204 });
+  });
+  await gh.revokeCheckoutToken("fixture-checkout-token");
+});

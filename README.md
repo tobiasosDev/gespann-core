@@ -74,6 +74,8 @@ DATA_DIR=.data SANDBOX_PROVIDER=docker SANDBOX_IMAGE=… cargo run --manifest-pa
 
 The UI (TypeScript) serves the web app, MCP and the GitHub webhook; the orchestrator (Rust, `orchestrator/`) runs every job in the sandboxes. Both share the database under `DATA_DIR`: [docs/orchestrator.md](docs/orchestrator.md).
 
+Each GitHub checkout uses a fresh read-only token for the repository under test. Gespann requests revocation before running the recipe. [Checkout access](docs/access.md#github-checkout)
+
 Contributions are welcome, also from forks: [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately: [SECURITY.md](SECURITY.md).
 
 ## Run your own instance

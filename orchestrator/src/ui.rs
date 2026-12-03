@@ -196,6 +196,17 @@ impl Ui {
             _ => bail!("/internal/projects/{project_id}/git-token answered no token"),
         }
     }
+    /// One bounded attempt, so a UI or GitHub outage does not stall the sandbox after its fetch.
+    pub async fn revoke_git_token(&self, token: &str) -> bool {
+        matches!(
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                self.attempt(true, "/internal/git-token/revoke", &json!({ "token": token })),
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    }
     /// A lite project's repository as a git bundle of all its branches, made by the UI from the host's
     /// checkout; the absolute path of the file under DATA_DIR. Three tries only: the UI answers 502 when
     /// git fails there, and waiting does not fix a broken repository.

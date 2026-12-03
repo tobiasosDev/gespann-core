@@ -192,6 +192,11 @@ export class Github {
     return r.token;
   }
 
+  /** GitHub revokes the installation token used to authenticate this request. */
+  async revokeCheckoutToken(token: string): Promise<void> {
+    await request(token, "DELETE", "/installation/token", undefined, this.fetchImpl, AbortSignal.timeout(5_000));
+  }
+
   async asInstallation<T>(installationId: number, method: string, path: string, body?: unknown): Promise<T> {
     return request<T>(await this.installationToken(installationId), method, path, body, this.fetchImpl);
   }

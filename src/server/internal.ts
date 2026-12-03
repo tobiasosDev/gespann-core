@@ -255,6 +255,17 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }
   });
 
+  app.post("/internal/git-token/revoke", async (c) => {
+    const { token } = await c.req.json<{ token?: unknown }>();
+    if (typeof token !== "string" || !token) return c.json({ error: "Missing checkout token" }, 400);
+    try {
+      await d.github().revokeCheckoutToken(token);
+      return c.body(null, 204);
+    } catch {
+      return c.json({ error: "GitHub did not revoke the checkout token" }, 502);
+    }
+  });
+
   app.get("/internal/runs/:id/context", async (c) => {
     const found = runOf(c);
     if (!found) return notFound(c, "run");

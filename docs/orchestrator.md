@@ -52,7 +52,8 @@ The orchestrator calls `UI_URL` (default `BASE_URL`) and retries with backoff wh
 | `POST /internal/runs/:id/skip-closed` | – | `{ "skipped": bool }` | Under the PR lock: `skipClosedRuns` for this run when the PR is still merged or closed; `false` when it reopened or GitHub did not answer (the run goes ahead). |
 | `POST /internal/runs/:id/await-checks` | `{ "jobId" }` | `{ "step": "go"\|"later"\|"skipped" }` | The PR's other checks first (`awaitChecks`): `later` put the job back into the queue until `not_before`, `skipped` ended the run as SKIP (the orchestrator then ends the job unstarted). |
 | `POST /internal/runs/:id/check` | `{ "title", "summary" }` | `{}` | Moves the run's GitHub check to in progress with this text (nothing without a check). |
-| `POST /internal/projects/:id/git-token` | – | `{ "token" }` | A short-lived installation token that may read the repo. |
+| `POST /internal/projects/:id/git-token` | – | `{ "token" }` | A fresh installation token scoped to read the project's repository. |
+| `POST /internal/git-token/revoke` | `{ "token" }` | 204 | Revoke the checkout token after its Git command. |
 | `GET /internal/runs/:id/context` | – | `{ "prText", "issues": [{ref,title,url,body}], "issuesMd", "unread": string \| null }` | PR title and body as the tester reads them (`# title\n\nbody\n`), the issues it resolves, `issuesText(issues)`, and the note when GitHub did not list them. |
 | `POST /internal/runs/:id/report` | `{ "jobId", "judged": Judged \| null, "files": string[] }` | `{}` | Gate, check and PR comment for the run as the database has it now (outcome, error, conflict). Lines for the job log go into `jobId`'s log. |
 | `POST /internal/projects/:id/bundle` | – | `{ "file" }` | Lite only: `git -C <source> bundle create <DATA_DIR>/projects/<id>/source.bundle --branches` (written under a temporary name, then renamed), the file's absolute path. 409 for a GitHub project, 502 `{ "error" }` when git fails. |

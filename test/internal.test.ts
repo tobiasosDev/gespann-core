@@ -44,6 +44,7 @@ class FakeGithub {
   checks: { id: number; status: string; conclusion?: string; title?: string; summary?: string }[] = [];
   comments: string[] = [];
   tokens: [number, number][] = [];
+  revoked: string[] = [];
   other = { pending: [] as string[], failed: [] as string[], passed: ["ci"], statuses: true };
   async otherChecks() {
     return this.other;
@@ -69,6 +70,9 @@ class FakeGithub {
     this.tokens.push([installationId, repoId]);
     return "ghs_token";
   }
+  async revokeCheckoutToken(token: string) {
+    this.revoked.push(token);
+  }
 }
 
 function setup(over: { module?: ServerModule; env?: NodeJS.ProcessEnv } = {}) {
@@ -92,7 +96,18 @@ test("internal API: 401 without the token or with a wrong one", async () => {
   assert.equal((await server.request(`/internal/runs/${run}/pull`, { headers: { Authorization: `Bearer ${internalToken("other")}` } })).status, 401);
   assert.equal((await server.request(`/internal/jobs/1/admit`, { method: "POST", headers: { Authorization: internalToken(SECRET) } })).status, 401, "the Bearer prefix is part of it");
   assert.equal((await server.request(`/internal/runs/${run}/pull`, { headers: AUTH })).status, 200);
+  assert.equal((await server.request("/internal/git-token/revoke", { method: "POST" })).status, 401);
   assert.equal(internalToken("s"), createHash("sha256").update("gespann-internal:s").digest("hex"));
+});
+
+test("internal API hands the checkout credential back to GitHub for revocation", async () => {
+  const { gh, server } = setup();
+  const response = await server.request("/internal/git-token/revoke", {
+    method: "POST", headers: { ...AUTH, "Content-Type": "application/json" },
+    body: JSON.stringify({ token: "fixture-checkout-token" }),
+  });
+  assert.equal(response.status, 204);
+  assert.deepEqual(gh.revoked, ["fixture-checkout-token"]);
 });
 
 test("internal API: pull, skip-closed, check, git-token and context ask GitHub", async () => {
