@@ -17,7 +17,7 @@ import { DEFAULT_CHECKS } from "../verify/prompt.ts";
 import { catalog, KITS } from "../verify/kits.ts";
 import { ACCESS_NAME_RE, parseRecipe, type Access, type Trigger } from "../verify/recipe.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
-import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches } from "./branches.ts";
+import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches, targetsBase } from "./branches.ts";
 import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
@@ -25,7 +25,7 @@ import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintaine
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
 import { APPROVE, applyGate, approve, GATE_LABEL, gated, MAY_APPROVE, matchesPull, neutralizeObsoleteCheck, offTarget, refreshComment, releaseAll, skipClosedRuns, trackerTitles, withPrLock } from "./gate.ts";
 import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tracker-policy.ts";
-import { appManifest, CHECK_NAME, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
+import { appManifest, CHECK_NAME, convertManifest, Github, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
@@ -1659,6 +1659,87 @@ async function testOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, login: str
     }
   }
   await queueRun(d, p, pr, false, true, delivery);
+}
+
+async function matchesAutomaticTrigger(d: AppDeps, p: Project, pr: PullRequest, trigger: Trigger): Promise<boolean> {
+  const decision = triggerByMetadata(trigger, { base: pr.base.ref, labels: pr.labels.map((l) => l.name) });
+  if (decision) return decision.run;
+  return (await d.github().matchChangedFiles(p.installation_id, p.repo, pr, (path) => matchesTriggerPath(trigger, path))) !== "no-match";
+}
+
+function failedCiChecks(run: Run): (string | CheckIdentity)[] {
+  if (run.ci_failed !== null) {
+    const parsed: unknown = JSON.parse(run.ci_failed);
+    return Array.isArray(parsed) && parsed.every((c) => typeof c === "string" ? c.length > 0 : c && (c.source === "status" || c.source === "check") && typeof c.name === "string" && (c.producer === null || typeof c.producer === "string")) ? parsed : [];
+  }
+  const legacy = /^the PR's other checks failed first \((.+)\); gespann tests once they pass$/.exec(run.error ?? "")?.[1];
+  // The legacy summary joined names without escaping. A comma may be part of a name.
+  if (!legacy || legacy.includes(", ") || / and \d+ more$/.test(legacy)) return [];
+  return [legacy];
+}
+
+function recovered(checks: OtherChecks, failed: string | CheckIdentity): boolean {
+  if (typeof failed === "string" && !(checks.complete ?? checks.statuses)) return false;
+  if (!checks.observations) return typeof failed === "string" && checks.successful?.includes(failed) === true;
+  const matches = checks.observations.filter(({ check }) => typeof failed === "string" ? check.name === failed
+    : check.source === failed.source && check.name === failed.name && (failed.producer === null || check.producer === failed.producer));
+  return matches.length === 1 && matches[0]?.result === "success";
+}
+
+const CI_RECOVERY_BATCH = 10;
+const CI_RECOVERY_INTERVAL_MS = 60_000;
+
+/** Revisit a bounded batch per tick. The cursor wraps so persistent red CI cannot starve newer skips. */
+export async function recoverCiSkippedRuns(d: AppDeps, after: number): Promise<number> {
+  const candidates = d.db.ciRecoveryCandidates(after, CI_RECOVERY_BATCH);
+  for (const run of candidates) {
+    const p = d.db.project(run.project_id);
+    if (!p) continue;
+    await withPrLock(p, run.pr, () => retryRunSnapshot(async () => {
+      const before = await readRunSnapshot(d, p, run.pr);
+      const checks = await d.github().otherChecks(p.installation_id, p.repo, run.head, d.db, run.base_ref, d.db.ciRevision(p.repo_id, run.head));
+      if (checks.pending.length || checks.failed.length) return;
+      const failed = failedCiChecks(run);
+      if (!failed.length || !failed.every((check) => recovered(checks, check))) return;
+      if (!sameRepository(p, before) || before.state !== "open") return;
+      const project = d.db.project(p.id);
+      if (!project?.active || project.setup !== "ready" || !project.recipe) return;
+      const fromRecipe = recipeTrigger(project.recipe);
+      if (!fromRecipe) return;
+      const trigger = { ...fromRecipe, branches: targetBranches(project, fromRecipe.branches) };
+      if (!targetsBase(trigger.branches, before.base.ref) || before.head.sha !== run.head || before.base.ref !== run.base_ref) return;
+      if (!gated(project, before) && !await matchesAutomaticTrigger(d, project, before, trigger)) return;
+
+      checkRunSnapshot(d.db, p.id, before);
+      const pr = await readRunSnapshot(d, p, run.pr);
+      const hasLabel = (pull: PullRequest, name: string | undefined) => pull.labels.some((label) => label.name === name);
+      if (!sameRepository(project, pr) || pr.state !== "open" || pr.head.sha !== run.head || pr.base.ref !== run.base_ref
+        || pr.base.sha !== before.base.sha || (pr.draft && !d.db.hold(p.id, pr.number)?.held)
+        || hasLabel(pr, trigger.label) !== hasLabel(before, trigger.label) || hasLabel(pr, GATE_LABEL) !== hasLabel(before, GATE_LABEL)) return;
+      const fork = forkGate(d.db, project, pr);
+      if (fork.refused) return;
+      const queued = d.db.claimCiRecovery(run.id, project, { project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork, automatic: true }, () => checkRunSnapshot(d.db, p.id, pr));
+      if (queued) {
+        void recordPush(d.db, d.github(), project.installation_id, pr, queued.id).catch(() => {});
+        await publishRun(d, queued.id, true);
+      }
+    })).catch((err: Error) => logError("CI recovery", err));
+  }
+  return candidates.length === CI_RECOVERY_BATCH ? candidates.at(-1)!.id : 0;
+}
+
+export function startCiRecovery(d: AppDeps): void {
+  let after = 0;
+  const tick = async () => {
+    try {
+      if (d.githubReady()) after = await recoverCiSkippedRuns(d, after);
+    } catch (err) {
+      logError("CI recovery", err as Error);
+    } finally {
+      setTimeout(() => void tick(), CI_RECOVERY_INTERVAL_MS).unref();
+    }
+  };
+  setTimeout(() => void tick(), CI_RECOVERY_INTERVAL_MS).unref();
 }
 
 /** The team's choices of building blocks, from the project's `kits` column; anything unreadable counts as none. */

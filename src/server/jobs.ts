@@ -327,7 +327,7 @@ async function ciSkipCheck(d: ReportDeps, p: Project, run: Run): Promise<Paramet
   const failed = run.outcome === "SKIP" && reason.startsWith("the PR's other checks failed first");
   if (!blocked && !unread && !failed) return;
   const title = blocked ? "Blocked: incomplete CI results" : unread ? "Skipped: could not read CI results" : checkTitle({ outcome: "SKIP", judged: null, error: reason, conflict: null, baseRef: run.base_ref });
-  const action = blocked ? "Reduce the number of CI results on this commit, then start gespann again." : unread ? "Start gespann again once GitHub's CI results are available." : "Fix them, then push or start gespann again.";
+  const action = blocked ? "Reduce the number of CI results on this commit, then start gespann again." : unread ? "Start gespann again once GitHub's CI results are available." : "gespann retries automatically when those checks pass on this pull request.";
   return {
     status: "completed",
     conclusion: blocked ? (p.gate === 1 && !approvedHead(d.db, p, run.pr, run.head) ? "failure" : "neutral") : "skipped",
@@ -337,12 +337,12 @@ async function ciSkipCheck(d: ReportDeps, p: Project, run: Run): Promise<Paramet
 }
 
 /** A run whose PR failed its other checks ends as SKIP, without a sandbox; a held PR stays held for a person. */
-async function skipForChecks(d: ReportDeps, started: Project, run: Run, step: Extract<CiStep, { kind: "skip" }>, log: (s: string) => void): Promise<void> {
+async function skipForChecks(d: ReportDeps, started: Project, run: Run, step: Extract<CiStep, { kind: "skip" }>, checks: OtherChecks | null, log: (s: string) => void): Promise<void> {
   const { reason, unread, blocked } = step;
   const title = blocked ? "Blocked: incomplete CI results" : unread ? "Skipped: could not read CI results" : checkTitle({ outcome: "SKIP", judged: null, error: reason, conflict: null, baseRef: run.base_ref });
-  const action = blocked ? "Reduce the number of CI results on this commit, then start gespann again." : unread ? "Start gespann again once GitHub's CI results are available." : "Fix them, then push or start gespann again.";
+  const action = blocked ? "Reduce the number of CI results on this commit, then start gespann again." : unread ? "Start gespann again once GitHub's CI results are available." : "gespann retries automatically when those checks pass on this pull request.";
   const outcome = blocked ? "BLOCKED" : "SKIP";
-  d.db.updateRun(run.id, { status: "done", outcome, error: reason, finished: new Date().toISOString() });
+  d.db.updateRun(run.id, { status: "done", outcome, error: reason, ci_failed: checks?.failed.length ? JSON.stringify(checks.observations?.filter((o) => o.result === "failed").map((o) => o.check) ?? checks.failed) : null, finished: new Date().toISOString() });
   log(`${blocked ? "blocked" : "skipped"}: ${reason}`);
   const gate = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
   await withPrLock(started, run.pr, async () => {
@@ -434,7 +434,7 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
     return "go";
   }
   if (step.kind === "skip") {
-    await skipForChecks(d, p, run, step, log);
+    await skipForChecks(d, p, run, step, checks, log);
     logTimings(d.db, run.id);
     return "skipped";
   }

@@ -170,6 +170,8 @@ export interface Run {
   obsolete: number;
   status: "queued" | "running" | "done" | "failed" | "cancelled";
   outcome: "PASS" | "FAIL" | "BLOCKED" | "SKIP" | null;
+  /** JSON check names when CI failed before a test could start. */
+  ci_failed: string | null;
   /** JSON: the judged verdict (verdict, problems). */
   verdict: string | null;
   /** Issue keys and titles of external tracker context that reached this run. */
@@ -519,6 +521,7 @@ export class Db {
     const rcols = new Set((this.sql.prepare("pragma table_info(runs)").all() as { name: string }[]).map((c) => c.name));
     if (!rcols.has("tracker_context")) this.sql.exec("alter table runs add column tracker_context text");
     if (!rcols.has("tracker_notice")) this.sql.exec("alter table runs add column tracker_notice text");
+    if (!rcols.has("ci_failed")) this.sql.exec("alter table runs add column ci_failed text");
     if (!rcols.has("progress")) this.sql.exec("alter table runs add column progress text");
     if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
     if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
@@ -1316,6 +1319,33 @@ export class Db {
   /** A new push cancels queued and running runs. Running jobs keep their sandbox through teardown. */
   supersedeRuns(projectId: number, pr: number, reason = "superseded by a newer push"): Run[] {
     return this.write(() => this.cancelRuns(projectId, pr, reason, true));
+  }
+
+  /** The replacement is the claim. A competing recovery sees it before it can create its own. */
+  claimCiRecovery(skippedId: number, project: Project, run: Parameters<Db["createRun"]>[0], validate: () => void): Run | undefined {
+    return this.write(() => {
+      validate();
+      const skipped = this.runsOfPr(run.project_id, run.pr, 1)[0];
+      const current = this.project(run.project_id);
+      if (skipped?.id !== skippedId || skipped.status !== "done" || skipped.outcome !== "SKIP"
+        || !current?.active || current.setup !== "ready" || current.recipe !== project.recipe || current.gate !== project.gate || current.branches !== project.branches) return;
+      return this.queueRun({ ...run, branch: null }).run;
+    });
+  }
+
+  /** Only the latest run of a PR can restart on CI recovery. Older CI skips used a fixed error message. */
+  ciRecoveryCandidates(after: number, limit: number): Run[] {
+    return this.all<Run>(
+      `select r.* from runs r join projects p on p.id = r.project_id
+       where r.id > ? and r.status = 'done' and r.outcome = 'SKIP'
+       and (r.ci_failed is not null or (r.verdict is null and r.error glob 'the PR''s other checks failed first (*); gespann tests once they pass'))
+       and p.source is null and p.active = 1 and p.setup = 'ready' and p.recipe is not null
+       and not exists (select 1 from pulls c where c.project_id = r.project_id and c.pr = r.pr)
+       and not exists (select 1 from runs n where n.project_id = r.project_id and n.pr = r.pr and n.id > r.id)
+       order by r.id limit ?`,
+      after,
+      limit,
+    );
   }
 
   run_(id: number): Run | undefined {
