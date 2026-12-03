@@ -10,7 +10,7 @@ use async_trait::async_trait;
 
 use super::scripts::{prelude, q, safe_path, screen_script};
 use super::shell::{head, sandbox_name, spawn_collect, Ran, ShellSandboxes};
-use super::{CommandResult, CreateOpts, ProcessStatus, Sandboxes};
+use super::{CommandResult, CreateOpts, ProcessStatus, Sandboxes, SharedCleanup};
 
 #[derive(Debug, Clone, Default)]
 pub struct SshOptions {
@@ -126,13 +126,17 @@ exit "$status""#,
 fn checked_stop(id: &str) -> String {
     format!(
         r#"home={}
+processes="$(ps -A -o pid=,pgid=,stat=)" || exit 1
+running() {{
+    awk -v p="$1" '($1 == p || $2 == p) && $3 !~ /^Z/ {{ found = 1 }} END {{ exit !found }}' <<< "$processes"
+}}
 for f in "$home"/.gespann-foreground/*; do
     [ -e "$f" ] || continue
     p="$(cat "$f")" || {{ [ ! -e "$f" ] && continue; exit 1; }}
     case "$p" in
         ''|0*|*[!0-9]*) echo "foreground command ${{f##*/}} has no recorded process group" >&2; exit 1 ;;
     esac
-    if kill -0 "$p" 2>/dev/null || kill -0 -- "-$p" 2>/dev/null; then
+    if running "$p"; then
         echo "foreground command ${{f##*/}} is still running" >&2; exit 1
     fi
     rm -f "$f" || exit 1
@@ -141,7 +145,7 @@ for f in "$home"/.gespann-proc/*.pid; do
     [ -s "$f" ] && [ ! -e "${{f%.pid}}.exit" ] || continue
     p="$(cat "$f")" || exit 1
     case "$p" in ''|*[!0-9]*) exit 1;; esac
-    if kill -0 "$p" 2>/dev/null || kill -0 -- "-$p" 2>/dev/null; then
+    if running "$p"; then
         echo "a background command is still running" >&2; exit 1
     fi
 done
@@ -161,6 +165,15 @@ fi
 rm -f "$f" "$f.pid" "$f.size" "$home/.gespann-screen""#,
         q(id)
     )
+}
+
+fn cleanup_script(id: &str, run: Option<&str>, phase: SharedCleanup) -> String {
+    let action = match phase {
+        SharedCleanup::Record => "record",
+        SharedCleanup::Terminate => "terminate",
+        SharedCleanup::Verify => "verify",
+    };
+    format!("node -e {} -- {} {} {action}", q(include_str!("ssh_cleanup.cjs")), q(id), q(run.unwrap_or_default()))
 }
 
 /// Only directories this provider made: absolute, named gespann-… (`/^\/.+\/gespann-[A-Za-z0-9_.-]+$/`).
@@ -245,6 +258,15 @@ impl Sandboxes for Ssh {
         let r = self.raw(&checked_stop(id), None, Duration::from_secs(60)).await?;
         if r.timed_out || r.code != Some(0) {
             bail!("could not confirm SSH sandbox stop: {}", head(r.err().trim(), 300));
+        }
+        Ok(())
+    }
+
+    async fn reconcile_shared_host(&self, id: &str, run: Option<&str>, phase: SharedCleanup) -> Result<()> {
+        let script = cleanup_script(id, run, phase);
+        let r = self.raw(&script, None, Duration::from_secs(30)).await?;
+        if r.code != Some(0) {
+            bail!("could not verify SSH cleanup: {}", head(r.err().trim(), 300));
         }
         Ok(())
     }
@@ -432,6 +454,60 @@ mod public_tests {
 mod cleanup_tests {
     use super::{checked_stop, tracked_exec};
     use std::{fs, process::Command, time::Duration};
+
+    #[test]
+    fn ssh_cleanup_terminates_a_service_group_and_checks_the_copy_port() {
+        use super::{cleanup_script, SharedCleanup};
+        use std::net::TcpListener;
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let home = canonical.to_str().unwrap();
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let run = "123456789abc";
+        let work = dir.path().join("gespann/runs").join(run).join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("state.json"), serde_json::json!({
+            "url": format!("http://{}", held.local_addr().unwrap()),
+        }).to_string()).unwrap();
+
+        let mut service = Command::new("node")
+            .args(["-e", r#"const fs = require('node:fs');
+                const server = require('node:net').createServer();
+                process.on('SIGTERM', () => {});
+                server.listen(0, '127.0.0.1', () => fs.writeFileSync('service-port', String(server.address().port)));"#])
+            .current_dir(home).env("HOME", home).process_group(0)
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let ready = dir.path().join("service-port");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let port = loop {
+            if let Some(port) = fs::read_to_string(&ready).ok().and_then(|s| s.parse::<u16>().ok()) {
+                break Some(port);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let cleanup = |phase| Command::new("bash").args(["-c", &cleanup_script(home, Some(run), phase)]).output().unwrap();
+        let terminated = cleanup(SharedCleanup::Terminate);
+        let stopped = service.try_wait().unwrap().is_some();
+        if !stopped {
+            service.kill().unwrap();
+            service.wait().unwrap();
+        }
+        assert!(terminated.status.success(), "{}", String::from_utf8_lossy(&terminated.stderr));
+        assert!(stopped, "the orphan ignored TERM and the cleanup stopped its process group");
+        assert!(fs::read_to_string(dir.path().join(".gespann-cleanup-ports")).unwrap().contains(&format!("tcp:{}", port.unwrap())));
+        let occupied = cleanup(SharedCleanup::Verify);
+        assert!(!occupied.status.success());
+        assert!(String::from_utf8_lossy(&occupied.stderr).contains("is not free"));
+        drop(held);
+        let released = cleanup(SharedCleanup::Verify);
+        assert!(released.status.success(), "{}", String::from_utf8_lossy(&released.stderr));
+    }
 
     #[test]
     fn ssh_stop_requires_confirmation_of_foreground_exit() {

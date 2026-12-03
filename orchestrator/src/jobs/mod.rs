@@ -319,33 +319,28 @@ async fn release_slots(cx: &Cx<'_>) {
     }
 }
 
-/// Retry retired slots outside the queue and report failures to the operator.
+pub(crate) const SLOT_CLEANUP_ATTEMPTS: u32 = 3;
+
+/// Retry quarantined sandboxes outside the queue, even if their slot is gone.
 pub async fn sweep_sandboxes(ctx: &Ctx) {
     use futures::{stream, StreamExt};
     let work = match ctx.db.claim_slot_cleanups() {
         Ok(work) => work,
         Err(e) => return crate::log("error", &format!("could not list sandboxes awaiting cleanup: {e:#}")),
     };
-    const MAX_ATTEMPTS: u32 = 3;
-    stream::iter(work).for_each_concurrent(4, |(mut work, attempts)| async move {
-        let final_attempt = attempts >= MAX_ATTEMPTS;
-        // Isolated providers can delete a sandbox even if stopping it failed.
-        if final_attempt && work.teardown.is_none() && !work.provider.ends_with(":ssh") {
-            work.remove = true;
-        }
-        if let Err(e) = boxes::retry_slot_cleanup(ctx, &work).await {
-            if final_attempt {
-                work.remove = true;
-                match ctx.db.slot_cleanup_done(&work) {
-                    Ok(()) => crate::log("error", &format!(
-                        "retired sandbox {} on {} after {attempts} unconfirmed cleanup attempts: {e:#}. Check the original provider for leftover processes and files.",
-                        work.sandbox_id, work.provider,
-                    )),
-                    Err(e) => crate::log("error", &format!("could not retire sandbox {}: {e:#}", work.sandbox_id)),
-                }
-            } else {
-                crate::log("warn", &format!("sandbox {} on {} remains quarantined: {e:#}", work.sandbox_id, work.provider));
+    stream::iter(work).for_each_concurrent(4, |(work, attempts)| async move {
+        if let Err(e) = boxes::retry_slot_cleanup(ctx, &work, attempts >= SLOT_CLEANUP_ATTEMPTS).await {
+            if let Err(e) = ctx.db.retry_slot_cleanup_later(&work, attempts) {
+                crate::log("error", &format!("could not reschedule cleanup of {}: {e:#}", work.sandbox_id));
             }
+            let (level, action) = if attempts < SLOT_CLEANUP_ATTEMPTS {
+                ("warn", "Sandbox remains quarantined. Cleanup will retry.")
+            } else if work.provider.ends_with(":ssh") {
+                ("error", "SSH host degraded. Jobs for this project must wait. Check the sandbox's leftover processes, containers and ports.")
+            } else {
+                ("error", "Sandbox remains quarantined. Deletion will retry with the original provider.")
+            };
+            crate::log(level, &format!("sandbox {} on {}: {e:#}. {action}", work.sandbox_id, work.provider));
         }
     }).await;
 }

@@ -16,7 +16,7 @@ use crate::config::{CodexApi, CODEX_KEY_VAR};
 use crate::db::{AgentRow, Db, Project, Slot, SlotCleanup};
 use crate::journal::Long;
 use crate::sandbox::scripts::{install_script, q};
-use crate::sandbox::{CreateOpts, LongResult, Purpose};
+use crate::sandbox::{CreateOpts, LongResult, Purpose, SharedCleanup};
 
 /// A project's sandbox and the places in it: the repo checkout, gespann's files, the recipe.
 #[derive(Debug, Clone)]
@@ -363,10 +363,13 @@ pub(crate) async fn stop_sandbox(cx: &Cx<'_>, b: &Sbx) {
 pub(crate) async fn retire_fork(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
     let work = cleanup_work(cx, slot, true, None)?;
     cx.ctx.db.quarantine_slot(&work)?;
+    if work.provider.ends_with(":ssh") {
+        return Ok(()); // The sweep checks shared processes and ports before deleting the directory.
+    }
     stop_slot(cx, slot).await?;
     match tokio::time::timeout(CLEANUP_BUDGET, cx.sb().remove(&slot.sandbox_id)).await.context("sandbox deletion timed out").and_then(|r| r) {
         Ok(()) => {
-            cx.ctx.db.slot_cleanup_done(&work)?;
+            cx.ctx.db.slot_cleanup_done(&work, true)?;
             cx.log(&format!("deleted sandbox {}: it was this fork run's alone", slot.sandbox_id));
         }
         Err(e) => cx.log(&format!("✗ could not delete sandbox {} of this fork run yet; cleanup will retry: {e:#}", slot.sandbox_id)),
@@ -381,26 +384,39 @@ pub(crate) fn quarantine_teardown(cx: &Cx<'_>, b: &Sbx, command: &str, run: Opti
     cx.ctx.db.quarantine_slot(&cleanup_work(cx, &b.slot, true, teardown)?)
 }
 
-pub(crate) async fn retry_slot_cleanup(ctx: &crate::Ctx, work: &SlotCleanup) -> Result<()> {
+pub(crate) async fn retry_slot_cleanup(ctx: &crate::Ctx, work: &SlotCleanup, escalate: bool) -> Result<()> {
     let provider = ctx.pool.providers().iter().find(|p| p.key() == work.provider).context("the original cleanup provider is unavailable")?;
     let sb = provider.sb.as_ref();
     let id = &work.sandbox_id;
+    let ssh = provider.spec == "ssh";
+    let remove = work.remove || (escalate && !ssh);
     tokio::time::timeout(CLEANUP_BUDGET, async {
-        if let Some(raw) = &work.teardown {
-            // A previous timed-out SSH client may still have a command on the host.
+        if ssh {
+            let teardown: Option<(String, Option<String>)> = work.teardown.as_deref().map(serde_json::from_str).transpose()?;
+            let run = teardown.as_ref().and_then(|(_, run)| run.as_deref());
+            let phase = if escalate { SharedCleanup::Terminate } else { SharedCleanup::Record };
+            sb.reconcile_shared_host(id, run, phase).await?;
+            if let Some((command, _)) = &teardown {
+                // A previous timed-out SSH client may still have a command on the host.
+                sb.stop(id).await?;
+                sb.ensure_running(id).await?;
+                let r = sb.exec(id, command, CLEANUP_BUDGET.as_secs()).await?;
+                super::setup::confirm_teardown(&LongResult { exit_code: r.exit_code, tail: r.stdout, timed_out: r.timed_out }, run)?;
+            }
             sb.stop(id).await?;
-            sb.ensure_running(id).await?;
-            let (command, run): (String, Option<String>) = serde_json::from_str(raw)?;
-            let r = sb.exec(id, &command, CLEANUP_BUDGET.as_secs()).await?;
-            super::setup::confirm_teardown(&LongResult { exit_code: r.exit_code, tail: r.stdout, timed_out: r.timed_out }, run.as_deref())?;
-        }
-        if work.remove {
-            sb.remove(id).await
+            sb.reconcile_shared_host(id, run, SharedCleanup::Verify).await?;
+            if remove {
+                sb.remove(id).await?;
+            }
+        } else if remove {
+            // Docker and remote delete are idempotent, including if the sandbox is already gone.
+            sb.remove(id).await?;
         } else {
-            sb.stop(id).await
+            sb.stop(id).await?;
         }
+        Ok::<_, anyhow::Error>(())
     }).await.context("sandbox cleanup timed out")??;
-    ctx.db.slot_cleanup_done(work)
+    ctx.db.slot_cleanup_done(work, remove)
 }
 
 /// The folder of the project's recipe bundles on the server.

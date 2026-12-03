@@ -220,7 +220,8 @@ create index if not exists outbox_due on outbox(done, next_try);
 drop table if exists doomed_sandboxes;
 create table if not exists slot_cleanup (
   slot_id integer not null, sandbox_id text not null, provider text not null, remove integer not null,
-  teardown text, next_try text not null, attempts integer not null default 0, primary key (slot_id, sandbox_id));
+  teardown text, next_try text not null, attempts integer not null default 0, project_id integer,
+  primary key (slot_id, sandbox_id));
 create index if not exists slot_cleanup_due on slot_cleanup(next_try);
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
@@ -360,6 +361,18 @@ fn ensure_own(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             return Err(e);
         }
     }
+    // Store the project independently so clearing a slot cannot silently lift an SSH fence.
+    if let Err(e) = conn.execute_batch("alter table slot_cleanup add column project_id integer") {
+        if !e.to_string().contains("duplicate column") {
+            return Err(e);
+        }
+    }
+    conn.execute_batch(
+        "update slot_cleanup set project_id = (
+           select s.project_id from slots s where s.id = slot_cleanup.slot_id and s.sandbox_id = slot_cleanup.sandbox_id
+         ) where project_id is null;
+         create index if not exists slot_cleanup_project on slot_cleanup(project_id);",
+    )?;
     // job_procs from before `acked`: every process in it was started and confirmed.
     if let Err(e) = conn.execute_batch("alter table job_procs add column acked integer not null default 1") {
         if !e.to_string().contains("duplicate column") {
@@ -601,6 +614,7 @@ impl Db {
             let mut st = c.prepare(
                 "select j.*, p.owner_id as gespann_owner from jobs j join projects p on p.id = j.project_id join users u on u.id = p.owner_id where j.status = 'queued'
          and (j.not_before is null or j.not_before <= ?1)
+         and not exists (select 1 from slot_cleanup q where q.project_id = j.project_id and q.provider like '%:ssh')
          and not exists (select 1 from jobs r where r.project_id = j.project_id and r.status = 'running' and (r.kind = 'setup' or j.kind = 'setup'))
          and not exists (select 1 from jobs s where s.project_id = j.project_id and s.kind = 'setup' and s.status = 'queued' and s.id < j.id)
          and (u.max_jobs is null or (select count(*) from jobs o join projects op on op.id = o.project_id where o.status = 'running' and op.owner_id = u.id) < u.max_jobs)
@@ -652,11 +666,13 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
-    /// Takes a queued job for `owner`; false when someone else took it first.
+    /// Takes a queued job if it is still eligible. An SSH quarantine may have appeared since paging.
     pub fn claim_job(&self, id: i64, owner: &str) -> Result<bool> {
         let at = now();
         self.with(|c| {
-            c.execute("update jobs set status = 'running', started = coalesce(started, ?), heartbeat = ?, owner = ? where id = ? and status = 'queued'", rusqlite::params![at, at, owner, id])
+            c.execute("update jobs set status = 'running', started = coalesce(started, ?), heartbeat = ?, owner = ? where id = ? and status = 'queued'
+                and not exists (select 1 from slot_cleanup q where q.project_id = jobs.project_id and q.provider like '%:ssh')",
+                rusqlite::params![at, at, owner, id])
                 .map(|n| n == 1)
         })
     }
@@ -837,7 +853,8 @@ impl Db {
 
     pub fn quarantine_slot(&self, work: &SlotCleanup) -> Result<()> {
         self.with(|c| c.execute(
-            "insert into slot_cleanup (slot_id, sandbox_id, provider, remove, teardown, next_try) values (?, ?, ?, ?, ?, ?)
+            "insert into slot_cleanup (slot_id, sandbox_id, provider, remove, teardown, next_try, project_id)
+             values (?1, ?2, ?3, ?4, ?5, ?6, (select project_id from slots where id = ?1 and sandbox_id = ?2))
              on conflict (slot_id, sandbox_id) do update set
                remove = max(slot_cleanup.remove, excluded.remove),
                teardown = coalesce(slot_cleanup.teardown, excluded.teardown)",
@@ -845,23 +862,19 @@ impl Db {
         ).map(|_| ()))
     }
 
-    /// Startup and every sweep, independently of whether the project has another job.
+    /// Lease due cleanup at startup and on each sweep, even if the project has no other job.
     pub fn claim_slot_cleanups(&self) -> Result<Vec<(SlotCleanup, u32)>> {
         let due = now();
         let retry = (chrono::Utc::now() + chrono::Duration::minutes(5)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         self.with(|c| {
-            c.execute(
-                "delete from slot_cleanup where not exists (select 1 from slots s where s.id = slot_cleanup.slot_id and s.sandbox_id = slot_cleanup.sandbox_id)",
-                [],
-            )?;
             let mut st = c.prepare(
-                "update slot_cleanup set next_try = ?, attempts = attempts + 1 where (slot_id, sandbox_id) in (
+                "update slot_cleanup set next_try = ? where (slot_id, sandbox_id) in (
                    select q.slot_id, q.sandbox_id from slot_cleanup q
-                   join slots s on s.id = q.slot_id and s.sandbox_id = q.sandbox_id
+                   left join slots s on s.id = q.slot_id and s.sandbox_id = q.sandbox_id
                    where q.next_try <= ? and not exists (
                      select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running')
                    ) order by q.next_try limit 8
-                 ) returning slot_id, sandbox_id, provider, remove, teardown, attempts",
+                 ) returning slot_id, sandbox_id, provider, remove, teardown, attempts + 1",
             )?;
             let work = st.query_map([retry, due], |r| Ok((SlotCleanup {
                 slot_id: r.get(0)?,
@@ -874,11 +887,29 @@ impl Db {
         })
     }
 
-    pub fn slot_cleanup_done(&self, work: &SlotCleanup) -> Result<()> {
+    pub fn retry_slot_cleanup_later(&self, work: &SlotCleanup, attempts: u32) -> Result<()> {
+        let delay = (60_i64 << attempts.saturating_sub(1).min(3)).min(300);
+        let retry = ts(chrono::Utc::now() + chrono::Duration::seconds(delay));
+        self.with(|c| c.execute(
+            "update slot_cleanup set next_try = ?1, attempts = ?2
+             where slot_id = ?3 and sandbox_id = ?4 and attempts = ?2 - 1",
+            rusqlite::params![retry, attempts, work.slot_id, work.sandbox_id],
+        ).map(|_| ()))
+    }
+
+    pub fn degraded_ssh_providers(&self, attempts: u32) -> Result<Vec<String>> {
+        self.with(|c| {
+            let mut st = c.prepare("select distinct provider from slot_cleanup where provider like '%:ssh' and attempts >= ?")?;
+            let providers = st.query_map([attempts], |r| r.get(0))?.collect();
+            providers
+        })
+    }
+
+    pub fn slot_cleanup_done(&self, work: &SlotCleanup, remove: bool) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             let slot = rusqlite::params![work.slot_id, work.sandbox_id];
-            if work.remove {
+            if remove {
                 if tx.execute("delete from slots where id = ? and sandbox_id = ?", slot)? > 0 {
                     tx.execute("update projects set sandbox_id = null where sandbox_id = ?", [&work.sandbox_id])?;
                 }

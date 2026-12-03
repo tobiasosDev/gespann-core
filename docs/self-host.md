@@ -325,7 +325,9 @@ Open `https://<BASE_URL>/setup?token=<ADMIN_TOKEN>` and click **Create GitHub Ap
 
 The project sandbox stops after every job, and the Codex sign-in or agent key is only inside it while a job runs. Keys for a project's outside services (Setup → Outside services) are sealed the same way and reach only `gespann verify prepare` of PRs that change that service's code, never of a PR from a fork ([access.md](access.md)).
 
-A sandbox whose stop fails stays out of the pool while cleanup retries with the original provider. Other slots can still run jobs, including on the same SSH host. On SSH, foreground commands are tracked by process group so the worker can clear a stale marker once the group is gone. If teardown was unconfirmed, the worker retries it before deleting the SSH sandbox. After three unsuccessful cleanup attempts, the worker removes the slot from the pool and logs an error identifying the sandbox for operator cleanup. Check the original provider for any remaining processes and files. On a shared SSH host, leftover services may still hold ports.
+A sandbox whose cleanup fails stays out of the pool. On Docker and remote providers, the third cleanup attempt deletes a sandbox that still could not stop. Failed deletion stays recorded and retries with the original provider, with at most five minutes of backoff. Once deletion is confirmed, the next job can allocate a replacement.
+
+On SSH, jobs for the affected project wait while the worker retries cleanup. Other projects on the host keep running. On the third attempt, the worker terminates the sandbox's remaining process groups, retries any unconfirmed recipe teardown, and checks that the recorded service ports and the copy's local HTTP port are free. If cleanup still fails, the orchestrator logs that the host is degraded and keeps the project queued while it retries. Check the logged sandbox for leftover processes, containers and occupied ports, and fix any failing recipe teardown. The project resumes when cleanup is confirmed.
 
 ### Pull requests from forks
 

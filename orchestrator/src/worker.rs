@@ -288,10 +288,20 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
     let all = ctx.pool.providers();
     let linux = |p: &&crate::sandbox::pool::Provider| p.platform == crate::sandbox::Platform::Linux;
     let main = all.iter().find(|p| linux(p) && p.default).or(all.iter().find(linux)).or(all.first());
+    let degraded = ctx.db.degraded_ssh_providers(crate::jobs::SLOT_CLEANUP_ATTEMPTS).unwrap_or_else(|e| {
+        crate::log("error", &format!("could not read SSH cleanup health: {e:#}"));
+        Vec::new()
+    });
     let providers: Vec<serde_json::Value> = all
         .iter()
         // `forks`: whether the UI may start pull requests from forks on it (`Config::forks_on`).
-        .map(|p| serde_json::json!({ "spec": p.spec, "platform": p.platform.as_str(), "kind": p.sb.kind(), "parallel": p.parallel.jobs, "why": p.parallel.why, "logins": p.logins, "default": p.default, "forks": ctx.cfg.forks_on(&p.spec) }))
+        .map(|p| {
+            let mut provider = serde_json::json!({ "spec": p.spec, "platform": p.platform.as_str(), "kind": p.sb.kind(), "parallel": p.parallel.jobs, "why": p.parallel.why, "logins": p.logins, "default": p.default, "forks": ctx.cfg.forks_on(&p.spec) });
+            if degraded.contains(&p.key()) {
+                provider["degraded"] = "SSH cleanup is unconfirmed. Check leftover processes, containers and ports on this host.".into();
+            }
+            provider
+        })
         .collect();
     serde_json::json!({
         "kind": main.map(|p| p.sb.kind().to_string()),

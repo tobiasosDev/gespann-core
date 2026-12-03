@@ -9,7 +9,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use gespann_orchestrator::config::Config;
 use gespann_orchestrator::db::{now, Db};
-use gespann_orchestrator::sandbox::{CommandResult, CreateOpts, ProcState, ProcessStatus, Sandboxes};
+use gespann_orchestrator::sandbox::{CommandResult, CreateOpts, ProcState, ProcessStatus, Sandboxes, SharedCleanup};
 use gespann_orchestrator::ui::Ui;
 use gespann_orchestrator::{codex, jobs, Ctx, Locks};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -48,6 +48,9 @@ struct State {
     /// The provider fails to delete sandboxes.
     fail_remove: bool,
     fail_stop: bool,
+    quota_one: bool,
+    occupied: bool,
+    service_port: Option<std::net::SocketAddr>,
     /// The test puts a failed check down to the base branch; on the base it fails the same way (true) or passes (false).
     claim: Option<bool>,
     /// The second test's tester runs until this is unset.
@@ -95,8 +98,12 @@ impl Sandboxes for FakeSandboxes {
         "fake"
     }
     async fn create(&self, _opts: CreateOpts) -> Result<String> {
-        self.state(|s| s.creates += 1);
-        Ok(SB.into())
+        self.state(|s| {
+            anyhow::ensure!(!s.quota_one || !s.occupied, "sandbox provider is at quota");
+            s.occupied = true;
+            s.creates += 1;
+            Ok(SB.into())
+        })
     }
     async fn exists(&self, _id: &str) -> Result<bool> {
         Ok(true)
@@ -120,10 +127,19 @@ impl Sandboxes for FakeSandboxes {
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
-        if self.state(|s| s.fail_remove) {
-            anyhow::bail!("the provider did not answer");
+        self.state(|s| {
+            anyhow::ensure!(!s.fail_remove, "the provider did not answer");
+            s.removes.push(id.into());
+            s.occupied = false;
+            Ok(())
+        })
+    }
+    async fn reconcile_shared_host(&self, _id: &str, _run: Option<&str>, phase: SharedCleanup) -> Result<()> {
+        if matches!(phase, SharedCleanup::Verify) {
+            if let Some(address) = self.state(|s| s.service_port) {
+                std::net::TcpListener::bind(address)?;
+            }
         }
-        self.state(|s| s.removes.push(id.into()));
         Ok(())
     }
     async fn exec(&self, id: &str, command: &str, _timeout: u64) -> Result<CommandResult> {
@@ -361,7 +377,7 @@ async fn world_on(kind: &str, refuse: Option<&'static str>, provider: &str) -> W
         spec: provider.into(),
         platform: gespann_orchestrator::sandbox::Platform::Linux,
         sb: sb.clone(),
-        parallel: gespann_orchestrator::worker::Parallel { jobs: 1, why: "test".into() },
+        parallel: gespann_orchestrator::worker::Parallel { jobs: if provider == "ssh" { 2 } else { 1 }, why: "test".into() },
         logins: Vec::new(),
         default: true,
     }]);
@@ -895,11 +911,59 @@ async fn a_sandbox_that_cannot_stop_does_not_go_back_to_the_pool() {
 }
 
 
+async fn retry_cleanup(w: &World) {
+    w.ctx.db.with(|c| c.execute("update slot_cleanup set next_try = ?", [now()])).unwrap();
+    jobs::sweep_sandboxes(&w.ctx).await;
+}
+
+#[tokio::test]
+async fn failed_cleanup_does_not_permanently_consume_the_providers_only_allocation() {
+    use gespann_orchestrator::db::SlotCleanup;
+
+    let w = world_on("run", None, "remote").await;
+    w.ctx.db.end_job(1, "failed", None).unwrap();
+    w.sb.state(|s| s.quota_one = true);
+    let opts = CreateOpts { name: "test".into(), purpose: gespann_orchestrator::sandbox::Purpose::Project, labels: vec![], ttl_seconds: None };
+
+    for cycle in 0..3 {
+        let id = w.sb.create(opts.clone()).await.expect("the previous sandbox returned its allocation");
+        let slot = w.ctx.db.add_slot(1, &id, 1).unwrap();
+        w.ctx.db.quarantine_slot(&SlotCleanup {
+            slot_id: slot.id,
+            sandbox_id: id,
+            provider: w.ctx.pool.get(0).key(),
+            remove: false,
+            teardown: None,
+        }).unwrap();
+        w.sb.state(|s| {
+            s.fail_stop = true;
+            s.fail_remove = true;
+        });
+        for _ in 0..5 {
+            retry_cleanup(&w).await;
+            assert!(w.ctx.db.take_slot(1, 99).unwrap().is_none(), "the dirty sandbox cannot be reused");
+        }
+        assert!(w.sb.create(opts.clone()).await.is_err(), "the provider still owns the quarantined allocation");
+        if cycle == 1 {
+            w.ctx.db.drop_slot(slot.id).unwrap();
+        }
+        w.sb.state(|s| s.fail_remove = false);
+        retry_cleanup(&w).await;
+        assert!(w.ctx.db.slot(slot.id).unwrap().is_none());
+    }
+    assert!(w.sb.create(opts).await.is_ok(), "the provider still has its one allocation");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_ssh_teardown_that_never_confirms_does_not_block_other_jobs() {
+async fn ssh_waits_for_the_old_port_and_keeps_other_projects_running() {
     use gespann_orchestrator::{db::SlotCleanup, worker};
 
     let w = world_on("run", None, "ssh").await;
+    let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    w.sb.state(|s| {
+        s.service_port = Some(service.local_addr().unwrap());
+        s.tester_done = true;
+    });
     w.ctx.db.end_job(1, "failed", None).unwrap();
     let slot = w.ctx.db.add_slot(1, "dirty", 1).unwrap();
     w.ctx.db.quarantine_slot(&SlotCleanup {
@@ -907,38 +971,32 @@ async fn an_ssh_teardown_that_never_confirms_does_not_block_other_jobs() {
         sandbox_id: slot.sandbox_id,
         provider: w.ctx.pool.get(0).key(),
         remove: true,
-        teardown: Some(serde_json::json!(["gespann verify finish", "never confirmed"]).to_string()),
+        teardown: None,
     }).unwrap();
-    w.ctx.db.with(|c| {
-        c.execute("update slot_cleanup set next_try = '2999-01-01T00:00:00.000Z'", [])?;
-        c.execute(
-            "insert into projects (id, owner_id, installation_id, repo, repo_id, default_branch, setup, created)
-             values (2, 1, 9, 'acme/other', 12, 'main', 'ready', ?)",
-            [now()],
-        )
-    }).unwrap();
-    let next = w.ctx.db.enqueue(2, "run", None).unwrap();
-    w.ctx.db.enqueue(1, "run", Some(1)).unwrap();
+    w.ctx.db.with(|c| c.execute(
+        "insert into projects (id, owner_id, installation_id, repo, repo_id, default_branch, setup, created)
+         values (2, 1, 9, 'acme/other', 12, 'main', 'ready', ?)",
+        [now()],
+    )).unwrap();
+    for _ in 0..3 {
+        retry_cleanup(&w).await;
+    }
+    let replacement = w.ctx.db.enqueue(1, "run", Some(1)).unwrap();
+    let other = w.ctx.db.enqueue(2, "run", None).unwrap();
+    assert!(!w.ctx.db.claim_job(replacement, "stale-queue-reader").unwrap());
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker = tokio::spawn(worker::run(w.ctx.clone(), "test".into(), shutdown.clone()));
-    let started = tokio::time::timeout(Duration::from_secs(10), async {
-        while w.ctx.db.job(next).unwrap().unwrap().started.is_none()
-            || !w.ctx.db.slots(1).unwrap().iter().any(|s| s.sandbox_id == SB)
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    until("the worker checks queue and starts the other project", 10, || {
+        w.ctx.db.job(other).unwrap().unwrap().started.is_some() && w.ctx.db.setting("orchestrator").unwrap().is_some()
     }).await;
+    let started_with_port_held = w.ctx.db.job(replacement).unwrap().unwrap().started.is_some();
+    let state = w.ctx.db.setting("orchestrator").unwrap().unwrap();
+    drop(service);
+    retry_cleanup(&w).await;
+    until("the replacement starts after the port is free", 10, || w.ctx.db.job(replacement).unwrap().unwrap().started.is_some()).await;
     shutdown.cancel();
     worker.await.unwrap();
-    assert!(w.ctx.db.job(next).unwrap().unwrap().started.is_some(), "another project on the same SSH provider still starts");
-    assert!(started.is_ok(), "the quarantined project's next run gets a replacement");
-    assert_eq!(w.sb.state(|s| s.creates), 1);
-    assert!(w.ctx.db.slot(slot.id).unwrap().is_some(), "the unconfirmed sandbox is still quarantined");
-
-    for _ in 0..3 {
-        assert!(w.ctx.db.slot(slot.id).unwrap().is_some(), "the slot remains quarantined before the last retry");
-        w.ctx.db.with(|c| c.execute("update slot_cleanup set next_try = ?", [now()])).unwrap();
-        jobs::sweep_sandboxes(&w.ctx).await;
-    }
-    assert!(w.ctx.db.slot(slot.id).unwrap().is_none(), "repeatedly unconfirmed cleanup retires the slot");
+    assert!(!started_with_port_held, "the project cannot get a replacement while its old port is held");
+    assert!(state.contains("degraded"), "{state}");
+    assert!(w.ctx.db.slots(1).unwrap().iter().all(|slot| slot.sandbox_id != "dirty"));
 }

@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -423,7 +423,10 @@ function killGroup(pid: number): void {
 const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
 
 function save(ctx: RunContext, s: State): void {
-  writeFileSync(stateFile(ctx), `${JSON.stringify(s, null, 2)}\n`);
+  const file = stateFile(ctx);
+  const temporary = `${file}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(s, null, 2)}\n`);
+  renameSync(temporary, file);
 }
 
 function load(ctx: RunContext): State {
@@ -545,11 +548,14 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   }
 
   state.upDone = true;
+  // A copy can bind its port and time out before env.up returns.
+  if (!r.env.url.includes("$") && isCopyUrl(r.env.url)) state.url = r.env.url;
   save(ctx, state);
   if (!(await runStep(ctx, { name: "environment up", run: r.env.up }, left())).ok) return fail("env.up failed");
   const url = expand(r.env.url, env(ctx));
   if (!isCopyUrl(url)) return fail(`env.url resolved to ${JSON.stringify(url)}, not a URL (http(s)://… or ios-simulator://<bundle id>)`);
   state.url = url;
+  save(ctx, state);
   if (data) {
     const loaded = await loadData(ctx, r, data, left());
     if (loaded) return fail(loaded);
