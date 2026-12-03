@@ -547,7 +547,7 @@ test("a private repository's tracker-backed GitHub report includes details and p
   assert.equal((await server.request(`/proof/${"0".repeat(32)}/a.png`)).status, 404);
 });
 
-test("internal credentials are split by purpose and legacy access is opt-in during upgrade", async () => {
+test("internal credentials are split by purpose and legacy retirement is explicit during upgrade", async () => {
   const control = "c".repeat(40);
   const checkout = "x".repeat(40);
   for (const legacy of [false, true]) {
@@ -623,4 +623,11 @@ test("old proof names containing an issued value have a stable downloadable alia
   const answer = await server.request(`${proof}/${alias}`);
   assert.equal(answer.status, 200);
   assert.doesNotMatch(await answer.text(), /synthetic-filename-value/);
+});
+
+test("provisioning scoped keys leaves a running legacy worker connected until retirement", async () => {
+  const credentials = { GESPANN_CONTROL_TOKEN: "control-".repeat(5), GESPANN_CHECKOUT_TOKEN: "checkout-".repeat(5) };
+  const t = setup({ env: credentials });
+  assert.equal((await t.call("GET", `/internal/runs/${t.run}/pull`)).status, 200);
+  assert.throws(() => loadConfig({ SESSION_SECRET: SECRET, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: "0" }), /Keep both scoped/);
 });
