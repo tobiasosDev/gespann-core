@@ -76,6 +76,8 @@ struct State {
     db: Option<Db>,
     /// The bundle of each of the project's sandboxes when the repair agent started.
     agent_bundles: Vec<i64>,
+    /// The fetched target branch does not contain the target commit the server recorded for the run.
+    target_rewritten: bool,
 }
 
 #[derive(Default)]
@@ -197,7 +199,9 @@ impl Sandboxes for FakeSandboxes {
             } else {
                 CommandResult { exit_code: Some(3), ..ok("") }
             }
-        } else if command.contains("test -f") && (command.contains("state.json") || (command.contains("/project/verify.yml") && self.state(|s| s.missing_saved_recipe))) {
+        } else if (command.contains("test -f") && (command.contains("state.json") || (command.contains("/project/verify.yml") && self.state(|s| s.missing_saved_recipe))))
+            || (command.contains("merge-base --is-ancestor") && self.state(|s| s.target_rewritten))
+        {
             CommandResult { exit_code: Some(1), ..ok("") }
         } else if command.contains("rev-parse --verify") {
             // main moved on since GitHub's base commit of the PR.
@@ -909,6 +913,40 @@ async fn a_run_job_that_cannot_tell_whether_its_pr_comes_from_a_fork_fails_witho
 fn verdict_of(w: &World) -> serde_json::Value {
     let raw: String = w.ctx.db.with(|c| c.query_row("select verdict from runs where id = 1", [], |r| r.get(0))).unwrap();
     serde_json::from_str(&raw).unwrap()
+}
+
+/// The server decides the run's keys from the files changed since the target commit it recorded when it queued
+/// the run. The worker tests on a newer tip of the target only when that tip contains the recorded commit.
+async fn recorded_target_run(rewritten: bool) -> World {
+    let w = world("run", None).await;
+    w.ctx.db.with(|c| c.execute_batch(&format!("alter table runs add column access_base text; update runs set access_base = '{}' where id = 1", "e".repeat(40)))).unwrap();
+    w.sb.state(|s| {
+        s.target_rewritten = rewritten;
+        s.tester_done = true;
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    w
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_target_that_contains_the_recorded_commit_is_tested_as_it_is_now() {
+    let w = recorded_target_run(false).await;
+    let (recorded, tip) = ("e".repeat(40), "d".repeat(40));
+    assert_eq!(w.sb.executed(&format!("git merge-base --is-ancestor '{recorded}' '{tip}'")), 1, "the worker checked the fetched target");
+    assert_eq!(w.sb.executed(&format!("git checkout --quiet --force --detach {tip} && git clean -fdq && {{ git -c user.name=gespann")), 1, "merged onto the newer tip");
+    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().base, tip);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_target_without_the_commit_the_server_recorded_is_never_what_the_pr_is_merged_onto() {
+    let w = recorded_target_run(true).await;
+    let (recorded, tip) = ("e".repeat(40), "d".repeat(40));
+    assert_eq!(w.sb.executed(&format!("git checkout --quiet --force --detach {tip} && git clean -fdq && {{ git -c user.name=gespann")), 0, "not merged onto the tip the sandbox reported");
+    assert_eq!(w.sb.executed(&format!("git checkout --quiet --force --detach {recorded} && git clean -fdq && {{ git -c user.name=gespann")), 1, "merged onto the recorded target");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("main at dddddddddddd does not contain eeeeeeeeeeee, the target gespann recorded for this run: testing on eeeeeeeeeeee"), "{log}");
+    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().base, recorded, "the run records the target it was tested on");
 }
 
 /// A failed check the tester put down to main runs on a copy of main without the PR; `same`: it fails there the same way.

@@ -98,19 +98,14 @@ export interface Project {
   access_recipe: string | null;
   /** Where `access_recipe` came from (AccessOrigin); null while none is approved. */
   access_origin: AccessOrigin | null;
-  /** The manager who approved it, or who started the first setup whose list counts as approved. */
+  /** The manager who approved it, or who asked for the first setup whose list counts as approved. */
   access_by: number | null;
   access_at: string | null;
-  /** The setup job whose result becomes the approved list when it ends (`settleFirstSetup`). */
-  access_setup_job: number | null;
   /**
-   * Why the project's first setup will count as approved, until a list is: "manager" when a manager's explicit
-   * action asked for it (adding the project, the Setup page, `setup_project`; `access_by` is that manager),
-   * "carried" when the upgrade carried a pending first setup over. Null: setups only propose.
+   * "carried": the upgrade that added the approved key policy found the project without a recipe, so its first
+   * setup was asked for before anyone recorded who asked; that setup's list is carried over, not reviewed.
    */
-  access_request: "manager" | "carried" | null;
-  /** The recipe `access_setup_job` itself saved, written as it saved it (trigger `access_setup_snapshot`). */
-  access_setup_recipe: string | null;
+  access_request: "carried" | null;
   notes: string | null;
   /** Checks Codex proposed on request, until the user takes or dismisses them. */
   suggestion: string | null;
@@ -164,6 +159,14 @@ export interface Job {
   waiting: string | null;
   /** When the server module heard that the job ended; set once, so a job is never billed twice. */
   ended_noted: string | null;
+  /**
+   * A setup a person started explicitly on a server with the approved key policy: "manager" when a project
+   * manager did (`access_by`), so its list counts as their approval if no list is approved yet; "proposal" when
+   * anyone else did. Null: not recorded (adding the project, an older server, the worker's own start after a
+   * device login): only the project's very first setup then counts, as asked for by its owner adding the project.
+   */
+  access_request: "manager" | "proposal" | null;
+  access_by: number | null;
 }
 
 /** One of a project's sandboxes. A job holds one at a time, so parallel jobs never share a checkout. */
@@ -228,8 +231,18 @@ export interface Run {
   conflict: string | null;
   /** 1 when the PR comes from a fork: the run never gets the project's keys for outside services (docs/access.md). */
   fork: number;
-  /** "legacy-worker": a worker from before the approved key policy ran it, so the PR's recipe decided its keys (worker-protocol.ts). */
+  /**
+   * "legacy-worker": a worker from before the approved key policy ran it, so the PR's recipe decided its keys
+   * (worker-protocol.ts). "withheld": the server did not answer the policy within the worker's wait, so the run
+   * got no key; "withheld-retried": the server queued the automatic rerun of such a blocked run.
+   */
   access_mode: string | null;
+  /**
+   * The target branch's commit the server recorded when it queued the run (GitHub's base of the PR, or the
+   * local branch in Lite): the base of the changed files that decide which keys the run gets. Only the server
+   * writes it; the worker may test on a newer target tip (`base`), never on one without this commit.
+   */
+  access_base: string | null;
   /** Lite: the branch this run tests (its `pr` is a stable number per branch); null for a pull request. */
   branch: string | null;
   /** Lite: the calling agent's summary of the change, which the tester reads as the PR text. */
@@ -537,25 +550,22 @@ export class Db {
     // Existing projects start private: stored repository lists may be old. The next job's live check, sign-in or webhook sets the real value.
     if (!pcols.has("private")) this.sql.exec("alter table projects add column private integer not null default 1");
     if (!pcols.has("branches")) this.sql.exec("alter table projects add column branches text");
+    // Which jobs are setups a person started explicitly, and who (Job.access_request). Before the projects' columns:
+    // the upgrade below reads them.
+    const setupCols = new Set((this.sql.prepare("pragma table_info(jobs)").all() as { name: string }[]).map((c) => c.name));
+    if (!setupCols.has("access_request")) this.sql.exec("alter table jobs add column access_request text");
+    if (!setupCols.has("access_by")) this.sql.exec("alter table jobs add column access_by integer");
     if (!pcols.has("access_recipe")) {
       this.sql.exec("alter table projects add column access_recipe text");
       this.sql.exec("alter table projects add column access_origin text");
       this.sql.exec("alter table projects add column access_by integer");
       this.sql.exec("alter table projects add column access_at text");
-      this.sql.exec("alter table projects add column access_setup_job integer");
       this.sql.exec("alter table projects add column access_request text");
-      this.sql.exec("alter table projects add column access_setup_recipe text");
       this.carryAccessOver();
     }
     if (!pcols.has("access_request") && pcols.has("access_recipe")) this.sql.exec("alter table projects add column access_request text");
-    if (!pcols.has("access_setup_recipe") && pcols.has("access_recipe")) this.sql.exec("alter table projects add column access_setup_recipe text");
-    // The first setup's own result, bound to that job when it saves it: the worker (of any version) marks its
-    // setup done by writing the recipe together with setup = 'ready', and only one setup of a project runs at a
-    // time. A recipe written later (another setup, a repair) never replaces it.
-    this.sql.exec(`create trigger if not exists access_setup_snapshot after update of recipe on projects
-      when new.setup = 'ready' and old.setup is not 'ready' and new.recipe is not null and new.access_setup_job is not null and new.access_recipe is null and new.access_origin is null
-        and exists (select 1 from jobs j where j.id = new.access_setup_job and j.kind = 'setup' and j.status = 'running')
-      begin update projects set access_setup_recipe = new.recipe where id = new.id; end`);
+    // An earlier draft of the policy recorded a first setup's result with a trigger; the server settles it now.
+    this.sql.exec("drop trigger if exists access_setup_snapshot");
     if (!pcols.has("gate")) {
       // New projects start with the gate off; projects from before the setting keep the gate they had.
       this.sql.exec("alter table projects add column gate integer not null default 0");
@@ -589,6 +599,7 @@ export class Db {
     if (!rcols.has("obsolete")) this.sql.exec("alter table runs add column obsolete integer not null default 0");
     if (!rcols.has("fork")) this.sql.exec("alter table runs add column fork integer not null default 0");
     if (!rcols.has("access_mode")) this.sql.exec("alter table runs add column access_mode text");
+    if (!rcols.has("access_base")) this.sql.exec("alter table runs add column access_base text");
     if (!pcols.has("jira_legacy_scope")) this.migrateJiraScope();
     const scols = new Set((this.sql.prepare("pragma table_info(slots)").all() as { name: string }[]).map((c) => c.name));
     if (!scols.has("fork")) this.sql.exec("alter table slots add column fork integer not null default 0");
@@ -1104,10 +1115,9 @@ export class Db {
     // Lite projects prepare their environment in their first run (no separate setup job).
     for (const p of this.all<Project>("select * from projects where owner_id = ? and setup = 'none' and source is null", ownerId)) {
       this.updateProject(p.id, { setup: "queued", setup_error: null });
-      const job = this.enqueue(p.id, "setup");
-      // Only a first setup someone asked for counts as approved: the recorded request of a manager (adding the
-      // project) or one the upgrade carried over. Any other setup started in the background only proposes.
-      if (p.access_request !== null && p.access_recipe === null && p.access_origin === null) this.run("update projects set access_setup_job = ?, access_setup_recipe = null where id = ?", job, p.id);
+      // Not recorded on the job, like an older server's or the worker's own start: only a project's very first
+      // setup counts as its owner's approval (settleFirstSetup).
+      this.enqueue(p.id, "setup");
     }
   }
 
@@ -1206,46 +1216,104 @@ export class Db {
    */
   approveAccess(projectId: number, list: "proposed" | "approved", recipe: string, userId: number): boolean {
     const sql = list === "proposed"
-      ? "update projects set access_recipe = recipe, access_origin = 'manager', access_by = ?, access_at = ?, access_setup_job = null where id = ? and recipe = ?"
+      ? "update projects set access_recipe = recipe, access_origin = 'manager', access_by = ?, access_at = ?, access_request = null where id = ? and recipe = ?"
       : "update projects set access_origin = 'manager', access_by = ?, access_at = ? where id = ? and access_recipe = ?";
     return Number(this.sql.prepare(sql).run(userId, now(), projectId, recipe).changes) > 0;
   }
 
   /**
-   * A manager's explicit action asks for the project's first setup: adding the project, which sets it up once
-   * an agent is ready, possibly after a restart. Recorded on the project, so the setup that follows counts as
-   * that manager's approval whenever it starts (`autoSetup`). Nothing once a list was ever approved.
+   * A person starts a setup explicitly (the Setup page, `connect_tester`), recorded on the job in the same
+   * transaction that queues it: `manager` is the project manager who did, whose setup counts as their approval
+   * of its access list while none is approved yet; null for anyone else, whose setup only proposes. A first
+   * setup that already ended is settled before, so this one never takes its place.
    */
-  requestFirstSetup(projectId: number, userId: number): void {
-    this.run("update projects set access_request = 'manager', access_by = ? where id = ? and access_origin is null and access_recipe is null", userId, projectId);
+  startSetup(projectId: number, manager: number | null): number {
+    return this.write(() => {
+      this.settleFirstSetup(projectId);
+      this.updateProject(projectId, { setup: "queued", setup_error: null });
+      const job = this.enqueue(projectId, "setup");
+      this.run("update jobs set access_request = ?, access_by = ? where id = ?", manager !== null ? "manager" : "proposal", manager, job);
+      return job;
+    });
   }
 
   /**
-   * A manager starts the project's first setup through gespann (the Setup page, `setup_project`): the recipe
-   * this job saves counts as their approval of the access list (`settleFirstSetup`). Nothing once a list was
-   * ever approved: a later setup only proposes.
+   * Whether a setup of the project would count as approving its access list: while no list is approved, one a
+   * manager started (recorded on the job), or the project's very first setup, which its owner asked for by adding
+   * the project (also through an older server or the worker's own start, which record nothing). A setup that
+   * an upgrade carried over counts too, marked not reviewed. Every other setup only proposes.
    */
-  markFirstSetup(projectId: number, jobId: number, userId: number): void {
-    this.run("update projects set access_setup_job = ?, access_setup_recipe = null, access_request = 'manager', access_by = ? where id = ? and access_origin is null and access_recipe is null", jobId, userId, projectId);
+  private setupCounts(p: Project, job: Job, first: number | undefined): { origin: "first-setup" | "carried-setup"; by: number | null } | null {
+    if (job.access_request === "manager") return { origin: "first-setup", by: job.access_by };
+    if (job.access_request !== null) return null;
+    if (p.access_request === "carried") return { origin: "carried-setup", by: null };
+    return job.id === first ? { origin: "first-setup", by: p.owner_id } : null;
+  }
+
+  /** A setup that will count as approving the list is queued or running (the Setup page says so). */
+  firstSetupPending(projectId: number): boolean {
+    const p = this.project(projectId);
+    if (!p || p.source || p.access_recipe !== null || p.access_origin !== null) return false;
+    const setups = this.all<Job>("select * from jobs where project_id = ? and kind = 'setup' order by id", projectId);
+    return setups.some((j) => (j.status === "queued" || j.status === "running") && this.setupCounts(p, j, setups[0]?.id) !== null);
   }
 
   /**
-   * The first setup's own recipe (`access_setup_recipe`, saved by that job) becomes the approved list once the
-   * job is done, whatever wrote the project's recipe since: another setup or a repair only proposes. Lite: the
-   * only user's first saved recipe counts as approved by them. Idempotent; true when it approved a list now.
+   * The recipe a setup job saved. A current worker records it with the job in the same transaction as the
+   * project's recipe (journal step `saved-recipe`). An older worker records nothing: then it is the project's
+   * recipe as long as nothing could have rewritten it since that job started (another setup, a repair, or a run
+   * that prepared the environment again); otherwise null, and that setup's list is lost: it only proposed.
+   */
+  private savedRecipe(p: Project, job: Job): string | null {
+    if (this.one("select 1 from sqlite_master where type = 'table' and name = 'job_steps'")) {
+      const step = this.one<{ result: string }>("select result from job_steps where job_id = ? and key = 'saved-recipe'", job.id);
+      if (step) {
+        const recipe = JSON.parse(step.result) as unknown;
+        return typeof recipe === "string" ? recipe : null;
+      }
+    }
+    const since = job.started ?? job.created;
+    const rewritten = this.one(
+      `select 1 from jobs where project_id = ? and id != ? and started is not null and (finished is null or finished > ?) and (
+         kind = 'setup' or (kind = 'run' and (log like '%is kept for the project%' or log like '%preparing the environment again before the test%')))`,
+      p.id, job.id, since,
+    );
+    return rewritten ? null : p.recipe;
+  }
+
+  /**
+   * The first setup that counts (`setupCounts`) becomes the approved list once it ended, with the recipe that
+   * setup itself saved, whatever wrote the project's recipe since. The server decides this from what it recorded
+   * when a person acted, whichever worker ran the setup and whichever server version queued it; nothing the
+   * worker or the sandbox reports chooses who approved. Called when a setup ends, before a new one is queued,
+   * and before every key decision. Lite: the only user's first saved recipe counts as approved by them.
+   * Idempotent; true when it approved a list now.
    */
   settleFirstSetup(projectId: number): boolean {
-    const settled = this.sql.prepare(
-      `update projects set access_recipe = access_setup_recipe, access_origin = case when access_request = 'manager' then 'first-setup' else 'carried-setup' end,
-         access_by = case when access_request = 'manager' then access_by else null end, access_at = ?, access_setup_job = null, access_setup_recipe = null, access_request = null
-       where id = ? and access_recipe is null and access_origin is null and access_setup_recipe is not null and access_request is not null
-         and exists (select 1 from jobs j where j.id = projects.access_setup_job and j.kind = 'setup' and j.status = 'done' and j.finished is not null)`,
-    ).run(now(), projectId);
-    if (Number(settled.changes) > 0) return true;
-    const lite = this.sql.prepare(
-      "update projects set access_recipe = recipe, access_origin = 'first-setup', access_by = owner_id, access_at = ? where id = ? and source is not null and access_recipe is null and access_origin is null and recipe is not null",
-    ).run(now(), projectId);
-    return Number(lite.changes) > 0;
+    return this.write(() => {
+      const p = this.project(projectId);
+      if (!p || p.access_recipe !== null || p.access_origin !== null) return false;
+      if (p.source) {
+        const lite = this.sql.prepare(
+          "update projects set access_recipe = recipe, access_origin = 'first-setup', access_by = owner_id, access_at = ? where id = ? and access_recipe is null and access_origin is null and recipe is not null",
+        ).run(now(), projectId);
+        return Number(lite.changes) > 0;
+      }
+      const setups = this.all<Job>("select * from jobs where project_id = ? and kind = 'setup' order by id", projectId);
+      for (const job of setups) {
+        if (job.status !== "done" || !job.finished) continue;
+        const counts = this.setupCounts(p, job, setups[0]?.id);
+        if (!counts) continue;
+        const recipe = this.savedRecipe(p, job);
+        if (recipe === null) continue;
+        this.run(
+          "update projects set access_recipe = ?, access_origin = ?, access_by = ?, access_at = ?, access_request = null where id = ? and access_recipe is null and access_origin is null",
+          recipe, counts.origin, counts.by, now(), projectId,
+        );
+        return true;
+      }
+      return false;
+    });
   }
 
   /**
@@ -1259,9 +1327,8 @@ export class Db {
     for (const p of projects) {
       if (p.recipe === null) {
         // The first setup was asked for before the upgrade, which recorded no one: its result is carried over
-        // like any saved list, not reviewed. One still queued or running when the server restarts is that setup.
-        const pending = this.one<{ id: number }>("select id from jobs where project_id = ? and kind = 'setup' and status in ('queued', 'running') order by id desc limit 1", p.id);
-        this.run("update projects set access_request = 'carried', access_setup_job = ? where id = ?", pending?.id ?? null, p.id);
+        // like any saved list, not reviewed (setupCounts).
+        this.run("update projects set access_request = 'carried' where id = ?", p.id);
         continue;
       }
       const last = this.one<{ kind: string; log: string }>(
@@ -1478,13 +1545,33 @@ export class Db {
     this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ?", new Date(Date.now() + delay).toISOString(), error.slice(0, 400), id, tries);
   }
 
+  /**
+   * Claims the one automatic rerun of a head whose run the server's silence blocked (internal.ts
+   * `retryWithheld`): only the first such run of a head, and only once.
+   */
+  claimWithheldRetry(run: Pick<Run, "id" | "project_id" | "pr" | "head">): boolean {
+    return this.write(() => {
+      const earlier = this.one<{ n: number }>("select count(*) as n from runs where project_id = ? and pr = ? and head = ? and id != ? and access_mode like 'withheld%'", run.project_id, run.pr, run.head, run.id);
+      if ((earlier?.n ?? 0) > 0) return false;
+      return Number(this.sql.prepare("update runs set access_mode = 'withheld-retried' where id = ? and access_mode = 'withheld'").run(run.id).changes) > 0;
+    });
+  }
+
+  /** Records the target commit of a run an older server queued without one; the first recorded value stays. */
+  pinAccessBase(runId: number, target: string): string {
+    this.run("update runs set access_base = ? where id = ? and access_base is null", target, runId);
+    return this.run_(runId)?.access_base ?? target;
+  }
+
   createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null }): number {
     const id = this.run(
-      "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork, automatic, branch, summary) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+      // `access_base` is the server's own record of the target the keys are decided against; the worker may move `base` on.
+      "insert into runs (project_id, pr, title, head, base, access_base, base_ref, status, token, created, fork, automatic, branch, summary) values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
       r.project_id,
       r.pr,
       r.title,
       r.head,
+      r.base,
       r.base,
       r.base_ref,
       r.token,

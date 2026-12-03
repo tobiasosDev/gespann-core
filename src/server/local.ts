@@ -213,8 +213,10 @@ export async function writeBundle(dataDir: string, root: string, p: Project): Pr
 /**
  * Read committed objects on the trusted host, independently of the sandbox's checkout. `recipe()` reads the
  * local default branch (the branch `origin/HEAD` names, otherwise `main` or `master`), `recipe(sha)` one commit.
+ * `base` is the target commit the server recorded when it queued the run; without one (an older server queued
+ * it), the target branch's tip on this host now, recorded once through `pin`.
  */
-export async function localPolicySource(root: string, source: string, base: string, head: string) {
+export async function localPolicySource(root: string, source: string, baseRef: string, base: string | null, head: string, pin: (target: string) => string = (t) => t) {
   const dir = realpathSync(source);
   if (!under(realpathSync(root), dir)) throw new LiteError("Repository outside the lite root");
   worktreeMountError(realpathSync(root), dir);
@@ -229,10 +231,14 @@ export async function localPolicySource(root: string, source: string, base: stri
       if (!await git(dir, ["ls-tree", commit, "--", path])) return null;
       return git(dir, ["cat-file", "blob", `${commit}:${path}`]);
     },
-    // `base` is the target branch's commit the worker merged the PR onto, never a value the PR chooses. The
-    // diff of two fixed commits stays the same when the target branch moves on during the run.
+    // Never the commit the worker merged onto, which a sandbox could have chosen. The diff of two fixed commits
+    // stays the same when the target branch moves on during the run.
     async changed() {
-      return (await git(dir, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", `${base}...${head}`, "--"])).split("\0").filter(Boolean);
+      const target = base ?? await branchSha(dir, baseRef).then((sha) => {
+        if (!sha) throw new LiteError(`No branch ${baseRef} in the repository`);
+        return pin(sha);
+      });
+      return (await git(dir, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", `${target}...${head}`, "--"])).split("\0").filter(Boolean);
     },
   };
 }

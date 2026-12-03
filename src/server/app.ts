@@ -211,7 +211,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   const agentReady = (userId: number) => (config.codexEndpoint && (db.agent(userId)?.agent ?? "codex") === "codex") || db.agentReady(userId);
 
   // The orchestrator's API comes first: it has its own token and needs no session.
-  mountInternal(app, d);
+  mountInternal(app, d, { queueCurrentRun: (p, pr) => queueCurrentRun(d, p, pr) });
 
   app.use("*", async (c, next) => {
     // Without sign-in, the Host header is what keeps other web pages out (DNS rebinding).
@@ -678,11 +678,9 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!repo) throw new HttpError(404, "you have no access to that repository through the app");
     const existing = db.projectByRepoId(repo.repo_id);
     const id = existing?.id ?? db.createProject({ owner_id: me(c).id, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
-    if (!existing) {
-      // Adding the project asks for its first setup: its list counts as this manager's approval (docs/access.md).
-      db.requestFirstSetup(id, me(c).id);
-      db.autoSetup(me(c).id);
-    }
+    // Adding the project asks for its first setup: its list counts as the approval of the owner, who added it
+    // (db.settleFirstSetup, docs/access.md#who-approves-the-list).
+    if (!existing) db.autoSetup(me(c).id);
     return c.json({ id });
   });
 
@@ -731,7 +729,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       entries: p.access_recipe ? approvedSaved(p).map(entry) : null,
       confirm: carried && p.access_recipe ? { token: recipeToken(p.access_recipe) } : null,
       proposed: accessPending(p) && p.recipe ? { token: recipeToken(p.recipe), entries: (savedAccess(p) ?? []).map(entry) } : null,
-      first_setup: p.access_origin === null && p.access_setup_job !== null,
+      first_setup: db.firstSetupPending(p.id),
       legacy_worker: legacyWorker(db) ? LEGACY_WORKER : null,
     };
   };
@@ -937,12 +935,9 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/api/projects/:id/setup", (c) => {
     const p = project(c);
     if (!agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
-    if (p.setup !== "running" && p.setup !== "queued") {
-      db.updateProject(p.id, { setup: "queued", setup_error: null });
-      const job = db.enqueue(p.id, "setup");
-      // A manager's first setup approves its list (docs/access.md#who-approves-the-list); any later one proposes.
-      if (managesAccess(db, p, me(c).id)) db.markFirstSetup(p.id, job, me(c).id);
-    }
+    // A manager's setup approves its list while none is approved yet (docs/access.md#who-approves-the-list); any
+    // other setup proposes.
+    if (p.setup !== "running" && p.setup !== "queued") db.startSetup(p.id, managesAccess(db, p, me(c).id) ? me(c).id : null);
     return c.json({ ok: true });
   });
 

@@ -20,8 +20,8 @@ const ACCESS_FILE: &str = "src/verify/access.ts";
 /// A file every runner has: it tells an older runner (this file, no access.ts) from a commit that is missing.
 const CLI_FILE: &str = "src/cli.ts";
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// A branch or tag may move; a commit never does.
-const REF_TTL: Duration = Duration::from_secs(60);
+/// A branch or tag may move; a commit never does. A moving ref is read again at most this often per worker.
+const REF_TTL: Duration = Duration::from_secs(300);
 
 /// What this job installs into its sandbox, as the worker established it. Kept in the job's journal, so a
 /// resumed job decides the same way without asking anyone again.
@@ -156,17 +156,32 @@ fn cache() -> &'static Cache {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The runner `git_ref` installs from `source`, read on the worker. On any failure the runner is unknown
-/// (`unknown` says why) and gets the approved policy.
+/// One read of the runner's source at a time: jobs that start together wait for it and use its answer.
+fn reading() -> &'static tokio::sync::Mutex<()> {
+    static READING: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    READING.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn cached(key: &(String, String), fresh: bool) -> Option<Runner> {
+    let (at, r) = cache().lock().ok()?.get(key).cloned()?;
+    (!fresh || is_commit(&key.1) || at.elapsed() < REF_TTL).then_some(r)
+}
+
+/// The runner `git_ref` installs from `source`, read on the worker: a commit once per worker, a branch or tag
+/// at most every `REF_TTL`. When the source does not answer, the runner this worker verified last for the same
+/// ref, its commit and format together: the sandbox installs exactly that commit, so its format stays true.
+/// Without one the runner is unknown (`unknown` says why) and gets the approved policy.
 pub async fn establish(source: &str, git_ref: &str) -> Runner {
     if source.is_empty() {
         return Runner { git_ref: git_ref.into(), commit: None, access_format: None, bundled: false, unknown: Some("no runner source is configured".into()) };
     }
     let key = (source.to_string(), git_ref.to_string());
-    if let Some((at, r)) = cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
-        if is_commit(git_ref) || at.elapsed() < REF_TTL {
-            return r;
-        }
+    if let Some(r) = cached(&key, true) {
+        return r;
+    }
+    let _one = reading().lock().await;
+    if let Some(r) = cached(&key, true) {
+        return r;
     }
     match read(source, git_ref).await {
         Ok(r) => {
@@ -175,7 +190,17 @@ pub async fn establish(source: &str, git_ref: &str) -> Runner {
             }
             r
         }
-        Err(e) => Runner { git_ref: git_ref.into(), commit: None, access_format: None, bundled: false, unknown: Some(format!("{e:#}")) },
+        Err(e) => cached(&key, false).unwrap_or_else(|| Runner { git_ref: git_ref.into(), commit: None, access_format: None, bundled: false, unknown: Some(format!("{e:#}")) }),
+    }
+}
+
+/// For tests: makes every cached answer older than `REF_TTL`.
+#[doc(hidden)]
+pub fn expire_cache() {
+    if let Ok(mut c) = cache().lock() {
+        for (at, _) in c.values_mut() {
+            *at = Instant::now().checked_sub(REF_TTL + Duration::from_secs(1)).unwrap_or(*at);
+        }
     }
 }
 
@@ -253,6 +278,61 @@ mod tests {
         assert_eq!(raw_url("http://127.0.0.1:9/core", "abc", "x"), "http://127.0.0.1:9/core/raw/abc/x");
         assert_eq!(git_url("https://github.com/o/r"), "https://github.com/o/r.git");
         assert_eq!(git_url("https://github.com/o/r.git"), "https://github.com/o/r.git");
+    }
+
+    /// A runner source on loopback: the ref advertisement and raw files, counting each request.
+    async fn source(commit: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/core", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, commit) = (hits.clone(), commit.to_string());
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let commit = commit.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                    let body = if path.starts_with("/core.git/info/refs") {
+                        [pkt("# service=git-upload-pack\n"), "0000".into(), pkt(&format!("{commit} refs/heads/main\n")), "0000".into()].concat()
+                    } else if path == format!("/core/raw/{commit}/src/verify/access.ts") {
+                        "export const ACCESS_FORMAT = 2;\n".into()
+                    } else {
+                        String::new()
+                    };
+                    let status = if body.is_empty() { "404 Not Found" } else { "200 OK" };
+                    let _ = sock.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                });
+            }
+        });
+        (url, hits, task)
+    }
+
+    #[tokio::test]
+    async fn jobs_that_start_together_read_the_source_once_and_an_outage_keeps_the_verified_runner() {
+        let commit = "e".repeat(40);
+        let (url, hits, server) = source(&commit).await;
+        let runners = futures::future::join_all((0..5).map(|_| establish(&url, "main"))).await;
+        for r in &runners {
+            assert_eq!((r.commit.as_deref(), r.access_format, r.unknown.as_deref()), (Some(commit.as_str()), Some(ACCESS_FORMAT_NUMBER), None));
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "one ref advertisement and one file for five jobs");
+        // Within REF_TTL nothing is read again.
+        establish(&url, "main").await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // The source goes away after the cached answer expired: the runner verified last, commit and format together.
+        server.abort();
+        let _ = server.await;
+        expire_cache();
+        let offline = establish(&url, "main").await;
+        assert_eq!((offline.commit.as_deref(), offline.access_format, offline.unknown), (Some(commit.as_str()), Some(ACCESS_FORMAT_NUMBER), None));
+        // A ref this worker never verified stays unknown: no format is borrowed from another ref.
+        let other = establish(&url, "release").await;
+        assert!(other.unknown.is_some() && other.commit.is_none() && other.access_format.is_none(), "{other:?}");
     }
 
     #[test]

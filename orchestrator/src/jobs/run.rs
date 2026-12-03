@@ -769,6 +769,27 @@ async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<
         if read.exit_code != Some(0) || tip.len() != 40 || !tip.chars().all(|c| c.is_ascii_hexdigit()) {
             bail!("could not read {} after fetching it: {}", run.base_ref, tail(&read.stdout, 300));
         }
+        // The server decides the run's keys from the files changed since the target commit it recorded when it
+        // queued the run, never from the commit read here, which the sandbox reports. The checkout must contain
+        // that commit, so the code tested is the code the keys were decided for: a newer target tip does; one
+        // without it (the target branch was rewritten, or the checkout does not answer truthfully) does not, and
+        // the PR is merged onto the recorded commit instead.
+        let tip = match run.access_base.as_deref().filter(|pin| *pin != tip) {
+            Some(pin) => {
+                let contains = sb.exec(&b.id, &format!("cd {} && git merge-base --is-ancestor {} {}", b.repo, q(pin), q(&tip)), 30).await?;
+                if contains.exit_code == Some(0) {
+                    tip
+                } else {
+                    let found = sb.exec(&b.id, &format!("git -C {} cat-file -e {}", b.repo, q(&format!("{pin}^{{commit}}"))), 30).await?;
+                    if found.exit_code != Some(0) && p.source.is_none() {
+                        git(cx, b, p, &format!("-C {} fetch --quiet origin {}", q(&b.repo), q(pin)), 600).await?;
+                    }
+                    cx.log(&format!("{} at {} does not contain {}, the target gespann recorded for this run: testing on {}", run.base_ref, cut(&tip, 12), cut(pin, 12), cut(pin, 12)));
+                    pin.to_string()
+                }
+            }
+            None => tip,
+        };
         if tip != run.base {
             cx.log(&format!("testing on {} at {}, newer than {} from GitHub", run.base_ref, &tip[..12], cut(&run.base, 12)));
             cx.ctx.db.update_run(run.id, &[("base", text(tip.clone()))])?;
@@ -1177,12 +1198,17 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                             let (keys, unopened) = run_keys(Some(&grant), stored, open);
                             (json!({ "policy": policy, "keys": keys }), unopened)
                         }
-                        // The server announced the policy but does not answer it now (it went down, or was rolled back
-                        // meanwhile): no project key, and the runner marks the services this PR changes as withheld, so a
-                        // check that needed one is blocked until a rerun instead of passing on the fake.
+                        // The server announced the policy but did not answer it within `ui::POLICY_WAIT` (it is down
+                        // for longer than a restart, or was rolled back meanwhile): no project key, and the runner marks
+                        // the services this PR changes as withheld, so a check that needed one is blocked instead of
+                        // passing on the fake. The run is marked, so the server tests the PR again by itself once it
+                        // answers (internal.ts, `retryWithheld`).
                         Err(e) => {
-                            let reason = format!("gespann's server did not answer the approved key policy ({e:#})");
-                            cx.log(&format!("✗ {reason}: this run gets no project keys, every outside service runs as a fake, and a check that needs a real one is blocked. Rerun once the server answers."));
+                            let reason = format!("gespann's server did not answer the approved key policy within {} s ({e:#})", crate::ui::POLICY_WAIT.as_secs());
+                            cx.log(&format!("✗ {reason}: this run gets no project keys, every outside service runs as a fake, and a check that needs a real one is blocked. gespann tests the pull request again by itself once the server answers."));
+                            if let Err(e) = db.update_run(run.id, &[("access_mode", text("withheld"))]) {
+                                cx.log(&format!("could not mark the run for an automatic rerun ({e:#}); rerun it once the server answers"));
+                            }
                             let stored: Vec<String> = db.access_keys(p.id)?.into_iter().map(|(name, _)| name).collect();
                             (json!({ "withheld": reason, "stored": stored }), vec![])
                         }

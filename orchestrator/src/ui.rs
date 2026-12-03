@@ -115,6 +115,10 @@ pub const ACCESS_FORMAT: &str = "2";
 pub const ACCESS_FORMAT_NUMBER: u32 = 2;
 const ACCESS_FORMAT_HEADER: &str = "x-gespann-access-format";
 
+/// How long a run waits for the approved key policy before it goes on without keys (`Ui::access_policy`). The
+/// hosted server restarts on every deploy, by rolling update: for about a minute old and new servers answer side
+/// by side, and the old one has no policy route. Three minutes cover an ordinary restart and that overlap.
+pub const POLICY_WAIT: Duration = Duration::from_secs(180);
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// One request; the UI answers within this or the attempt counts as a connection error.
@@ -284,9 +288,35 @@ impl Ui {
             _ => bail!("{path} answered no file: {v}"),
         }
     }
-    /// The run's approved key policy. Asked only of a server whose context announced `ACCESS_FORMAT`.
+    /// The run's approved key policy. Asked only of a server whose context announced `ACCESS_FORMAT`; waits up
+    /// to `POLICY_WAIT` for an answer (`access_policy_within`).
     pub async fn access_policy(&self, run_id: i64) -> Result<Value> {
-        self.call(false, &format!("/internal/runs/{run_id}/access-policy"), Value::Null, Some(2)).await
+        self.access_policy_within(run_id, POLICY_WAIT).await
+    }
+
+    /// Asks for the policy again with backoff (1 s doubling to 30 s) until an answer that is one arrives or
+    /// `limit` has passed: the server restarting (no connection, 5xx), a server of the previous release during a
+    /// rolling update (404, no route), the policy's own sources not answering (503), or anything that is not a
+    /// policy. Only then does the run go on without keys. A run the server no longer knows ends at once.
+    pub async fn access_policy_within(&self, run_id: i64, limit: Duration) -> Result<Value> {
+        let path = format!("/internal/runs/{run_id}/access-policy");
+        let start = Instant::now();
+        let mut wait = FIRST_BACKOFF;
+        let mut n = 0u32;
+        loop {
+            n += 1;
+            let err = match self.attempt(false, &path, &Value::Null).await {
+                Ok(v) if v.get("pr").is_some_and(Value::is_object) && v.get("base").is_some_and(Value::is_object) => return Ok(v),
+                Ok(v) => anyhow!("{path}: the answer is no key policy: {}", clip(&v.to_string())),
+                Err(Failure::Fatal(e)) if e.is::<MissingTarget>() => return Err(e),
+                Err(Failure::Fatal(e) | Failure::NotFound(e) | Failure::Retry(e)) => e,
+            };
+            if start.elapsed() + wait > limit {
+                return Err(err.context(format!("no key policy after {n} tries in {} s", start.elapsed().as_secs())));
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(MAX_BACKOFF);
+        }
     }
 
     pub async fn context(&self, run_id: i64) -> Result<Context> {

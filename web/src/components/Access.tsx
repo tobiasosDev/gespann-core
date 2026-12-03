@@ -48,7 +48,7 @@ function PolicyEntries({ entries, compare }: { entries: AccessPolicyEntry[]; com
               {mark && <Chip>{mark}</Chip>}
             </span>
             <span className="block break-words text-muted-foreground">
-              {e.hosts.length ? `key goes to ${e.hosts.join(", ")}` : "the app uses the key itself"} · for PRs that change {e.paths.join(", ")}
+              {e.hosts.length ? `gespann's proxy sends the key only to ${e.hosts.join(", ")}` : "the app uses the key itself"} · for PRs that change {e.paths.join(", ")}
               {e.proxy && ` · sent as ${e.proxy.auth}, ${e.proxy.live === "never" ? "no live calls on other PRs" : `up to ${e.proxy.budget} live calls on other PRs`}${e.proxy.ready ? `, readiness check: ${e.proxy.ready}` : ""}`}
             </span>
           </li>
@@ -89,6 +89,9 @@ function KeyPolicy({ projectId, policy, branch, own, onChange }: { projectId: nu
   return (
     <div className="grid min-w-0 gap-3 border-b border-border px-4 py-3">
       {policy.legacy_worker && <p className="rounded-md border border-warn/40 px-3 py-2 text-body">{policy.legacy_worker}</p>}
+      <p className="text-small text-muted-foreground">
+        This list decides which keys enter a pull request's test: a key it does not grant never does. Where a key goes is limited only for well-behaved code: the pull request's code runs next to the key and its proxy, and code that attacks them can send the key anywhere. Use test keys with small budgets.
+      </p>
       {carried ? (
         <div className="grid min-w-0 gap-2 rounded-md border border-warn/40 px-3 py-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -114,9 +117,9 @@ function KeyPolicy({ projectId, policy, branch, own, onChange }: { projectId: nu
           </div>
           <p className="text-body text-muted-foreground">
             {policy.origin === "manager" && <>Approved by {policy.by ? `@${policy.by}` : "a project manager"}{date && ` on ${date}`}. </>}
-            {policy.origin === "first-setup" && <>Approved by {policy.by ? `@${policy.by}` : "a project manager"}{date && ` on ${date}`}: the project's first setup through gespann counts as approval by the manager who started it. </>}
+            {policy.origin === "first-setup" && <>Approved by {policy.by ? `@${policy.by}` : "a project manager"}{date && ` on ${date}`}: the project's first setup counts as approval by the manager who asked for it. </>}
             {!policy.origin && (policy.first_setup
-              ? "The first setup is under way: when it ends, its list counts as approved by the project manager who started it. "
+              ? "The first setup is under way: when it ends, its list counts as approved by the project manager who asked for it. "
               : "No list is approved yet: runs get no project keys until a project manager approves one. ")}
             {committed}
           </p>

@@ -1,4 +1,4 @@
-import { managesAccess, projectAccessPolicy } from "./access-policy.ts";
+import { managesAccess, PolicyUnavailable, projectAccessPolicy } from "./access-policy.ts";
 import { noteWorker } from "./worker-protocol.ts";
 import { ACCESS_FORMAT, ACCESS_FORMAT_HEADER } from "../verify/access.ts";
 import { checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
@@ -9,7 +9,7 @@ import type { Context, Hono } from "hono";
 import type { Judged } from "../verify/verdict.ts";
 import type { AppDeps, Env } from "./app.ts";
 import { isLoopbackHostname } from "./config.ts";
-import type { Db, Project, Run } from "./db.ts";
+import type { Db, Job, Project, Run } from "./db.ts";
 import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, withPrLock } from "./gate.ts";
 import { sameRepository } from "./fork.ts";
 import { GithubError } from "./github.ts";
@@ -156,8 +156,32 @@ function isOwnProof(baseUrl: string, u: URL): boolean {
   }
 }
 
-export function mountInternal(app: Hono<Env>, d: AppDeps): void {
+/** What the internal routes start through the app: a run of a PR's current head, as Rerun does. */
+export interface InternalHooks {
+  queueCurrentRun?: (p: Project, pr: number) => Promise<number>;
+}
+
+export function mountInternal(app: Hono<Env>, d: AppDeps, hooks: InternalHooks = {}): void {
   const { db, config } = d;
+  /**
+   * A run that got no keys because this server did not answer the approved key policy in time (the worker marks
+   * it "withheld") and was blocked for it is tested again once the server answers: the worker reports the job's
+   * end to the server, so that report is the first sign it answers. Once per head; a FAIL stays a FAIL, and a
+   * newer run of the PR makes it unnecessary.
+   */
+  const retryWithheld = async (job: Job, p: Project): Promise<void> => {
+    if (job.kind !== "run" || job.run_id === null || p.source || !hooks.queueCurrentRun) return;
+    const run = db.run_(job.run_id);
+    if (!run || run.access_mode !== "withheld" || run.status !== "done" || run.outcome !== "BLOCKED" || run.obsolete) return;
+    if (!db.claimWithheldRetry(run)) return;
+    if (db.runsOfPr(p.id, run.pr, 1)[0]?.id !== run.id) return;
+    try {
+      const id = await hooks.queueCurrentRun(p, run.pr);
+      db.appendLog(job.id, `gespann's server answers again: run ${id} tests the pull request again, with the keys the approved policy grants`);
+    } catch (err) {
+      db.appendLog(job.id, `✗ could not start the automatic rerun (${err instanceof Error ? err.message : String(err)}): rerun the pull request by hand`);
+    }
+  };
   if (config.usesGeneratedSessionSecret) {
     app.use("/internal/*", async (c, next) => {
       // Check Host itself: the request URL and forwarded headers can come from a proxy.
@@ -217,6 +241,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     try {
       if (found.job.finished && found.job.run_id !== null) removeTrackerInputs(config.dataDir, found.job.run_id);
       await ended(d, found.job, found.p);
+      await retryWithheld(found.job, found.p);
     } catch (err) {
       // Not taken: the orchestrator keeps the end in its outbox and sends it again.
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 503);
@@ -347,7 +372,13 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const head = !p.source && !run.fork && hold?.test_head === run.head && hold.access_owner !== null && managesAccess(db, p, hold.access_owner)
       ? { by: db.user(hold.access_owner)?.login ?? hold.test_by ?? "a project manager" }
       : null;
-    return c.json(await projectAccessPolicy(p, run, db.accessKeys(p.id).map((k) => k.name), head, d.github, config.liteRoot, (id) => db.user(id)?.login));
+    try {
+      return c.json(await projectAccessPolicy(p, run, db.accessKeys(p.id).map((k) => k.name), head, d.github, config.liteRoot, (id) => db.user(id)?.login, (target) => db.pinAccessBase(run.id, target)));
+    } catch (err) {
+      // Not a decision: the worker asks again for a while, then runs without keys (docs/access.md).
+      if (err instanceof PolicyUnavailable) return c.json({ error: `the approved key policy could not be read now: ${err.message}` }, 503);
+      throw err;
+    }
   });
 
   app.get("/internal/runs/:id/context", async (c) => {

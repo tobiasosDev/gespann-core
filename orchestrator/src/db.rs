@@ -58,6 +58,9 @@ pub struct Run {
     pub conflict: Option<String>,
     /// The PR comes from a fork: the run never gets the project's keys for outside services (docs/access.md).
     pub fork: bool,
+    /// The target commit the server recorded when it queued the run: the server decides the run's keys from
+    /// the files changed since it. None from a server older than the approved key policy.
+    pub access_base: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -307,6 +310,8 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
         conflict: r.get("conflict")?,
         // The UI adds the column; before it, no run came from a fork (the UI refused them).
         fork: r.get::<_, Option<i64>>("fork").ok().flatten().unwrap_or(0) != 0,
+        // The server adds the column with the approved key policy.
+        access_base: r.get::<_, Option<String>>("access_base").ok().flatten(),
     })
 }
 
@@ -480,6 +485,17 @@ impl Db {
     }
     pub fn update_project(&self, id: i64, fields: Fields) -> Result<()> {
         self.with(|c| update(c, "projects", id, fields))
+    }
+    /// A setup's result: the project's fields with its recipe, and the recipe once more under the job
+    /// (journal step `saved-recipe`), in one transaction. The server reads the job's own copy to approve a first
+    /// setup's list, whatever wrote the project's recipe since (db.ts `settleFirstSetup`).
+    pub fn save_setup_recipe(&self, project_id: i64, job_id: i64, recipe: &str, fields: Fields) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        update(&tx, "projects", project_id, fields)?;
+        tx.execute("insert or replace into job_steps (job_id, key, result) values (?, 'saved-recipe', ?)", rusqlite::params![job_id, serde_json::Value::String(recipe.into()).to_string()])?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn run(&self, id: i64) -> Result<Option<Run>> {
         self.with(|c| c.query_row("select * from runs where id = ?", [id], run_row).optional())

@@ -295,9 +295,14 @@ test("lite reads the local default branch policy even when the first run targets
   git(c.root, "add", ".gespann");
   git(c.root, "commit", "-qm", "proposed policy");
   const sha = git(c.root, "rev-parse", "HEAD");
-  const source = () => localPolicySource(c.root, c.root, c.base, sha);
+  const source = () => localPolicySource(c.root, c.root, "release", c.base, sha);
   assert.equal(await (await source()).recipe(), null);
   assert.deepEqual(await (await source()).changed(), [".gespann/verify.yml", "lib/file.ts"]);
+  // A run an older server queued has no recorded target: the target branch's tip on the host, recorded once.
+  const pinned: string[] = [];
+  const unpinned = await localPolicySource(c.root, c.root, "release", null, sha, (t) => (pinned.push(t), t));
+  assert.deepEqual(await unpinned.changed(), [".gespann/verify.yml", "lib/file.ts"]);
+  assert.deepEqual(pinned, [c.base]);
   git(c.root, "switch", "-q", "main");
   git(c.root, "merge", "--ff-only", "feature");
   assert.deepEqual(parseRecipe((await (await source()).recipe())!).access, parseRecipe(recipe(ACCESS)).access);

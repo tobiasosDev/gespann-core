@@ -93,16 +93,33 @@ export async function world(t, scenario) {
   });
   let port = 0;
   let origin;
-  async function server() {
-    const child = startServer(t, data.dir, { port, githubUrl: gh.url, ...(scenario.serverRoot && { root: scenario.serverRoot }) });
+  /**
+   * A server process on the shared database. `root`: another checkout's server (the previous release's).
+   * `beside`: another process next to the first, on its own port (a rolling update); the worker keeps its origin.
+   */
+  async function server({ root: serverRoot = scenario.serverRoot, beside = false } = {}) {
+    const child = startServer(t, data.dir, { port: beside ? 0 : port, githubUrl: gh.url, ...(serverRoot && { root: serverRoot }) });
     children.push(child);
     const [, bound] = await child.wait(/gespann listening on (\d+)/);
-    port = Number(bound);
-    origin = `http://127.0.0.1:${port}`;
+    child.origin = `http://127.0.0.1:${bound}`;
+    if (!beside) {
+      port = Number(bound);
+      origin = child.origin;
+    }
     return child;
   }
-  async function worker() {
-    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, source: source.url, ref: scenario.runnerRef ?? "main", ...(scenario.workerBinary && { binary: scenario.workerBinary }) });
+  /** Writes to the shared database, as an operator or a test would. */
+  function write(fn) {
+    const writer = new DatabaseSync(data.path);
+    writer.exec("pragma busy_timeout = 5000");
+    try {
+      return fn(writer);
+    } finally {
+      writer.close();
+    }
+  }
+  async function worker({ binary = scenario.workerBinary, at = origin } = {}) {
+    const child = startWorker(t, data.dir, { origin: at, sandboxUrl: sb.url, source: source.url, ref: scenario.runnerRef ?? "main", ...(binary && { binary }) });
     children.push(child);
     await child.wait(/orchestrator \w+ started/);
     await until(() => sql.prepare("select value from settings where key = 'orchestrator'").get(), "worker to advertise sandbox capabilities");
@@ -122,5 +139,5 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  return { gh, sb, source, run, job, sql, server, worker, expirePublication, project, get origin() { return origin; } };
+  return { gh, sb, source, run, job, sql, server, worker, write, expirePublication, project, get origin() { return origin; } };
 }

@@ -144,3 +144,37 @@ async fn ci_falls_back_to_legacy_server_only_when_the_new_endpoint_is_missing() 
     assert!(Ui::new(&base, "s").await_checks(9, 4).await.is_err());
     assert_eq!(n.load(Ordering::SeqCst), 1);
 }
+
+const POLICY: &str = r#"{"pr":{"access":[],"uses":[],"grant":["SHOP_KEY"],"instruction":""},"base":{"access":[],"uses":[],"grant":[],"instruction":""}}"#;
+
+/// The server restarts (a deploy): no answer, 503s, an older server's 404 during a rolling update, a page that
+/// is no policy. The worker keeps asking within its wait and gets the policy once the server answers.
+#[tokio::test]
+async fn the_key_policy_survives_a_server_restart() {
+    let (base, n, seen) = server(vec![(503, "down"), (503, r#"{"error":"the approved key policy could not be read now"}"#), (404, "404 Not Found"), (200, "<html>starting</html>"), (200, POLICY)]).await;
+    let ui = Ui::new(&base, "dev-only-session-secret");
+    let started = std::time::Instant::now();
+    let policy = ui.access_policy_within(9, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(policy["pr"]["grant"], serde_json::json!(["SHOP_KEY"]));
+    assert_eq!(n.load(Ordering::SeqCst), 5);
+    assert!(seen.lock().unwrap()[4].starts_with("GET /internal/runs/9/access-policy "));
+    // Backoff 1 + 2 + 4 + 8 s between the five tries.
+    assert!(started.elapsed() >= Duration::from_secs(15), "{:?}", started.elapsed());
+}
+
+/// Within the wait and no answer: the caller runs without keys. The wait covers an ordinary restart.
+#[tokio::test]
+async fn the_key_policy_wait_is_bounded() {
+    assert!(gespann_orchestrator::ui::POLICY_WAIT >= Duration::from_secs(120), "covers a restart and a rolling update's minute");
+    let (base, n, _) = server(vec![(503, "down")]).await;
+    let ui = Ui::new(&base, "dev-only-session-secret");
+    let started = std::time::Instant::now();
+    let err = ui.access_policy_within(9, Duration::from_secs(4)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("no key policy after 3 tries"), "{err:#}");
+    assert_eq!(n.load(Ordering::SeqCst), 3);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // A run the server no longer knows ends at once.
+    let (base, n, _) = server(vec![(404, r#"{"error":"run not found"}"#)]).await;
+    assert!(Ui::new(&base, "dev-only-session-secret").access_policy_within(9, Duration::from_secs(60)).await.is_err());
+    assert_eq!(n.load(Ordering::SeqCst), 1);
+}

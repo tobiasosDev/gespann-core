@@ -16,6 +16,21 @@ export interface HeadApproval {
 }
 
 /**
+ * The approved list or the changed files could not be read now (GitHub or the local repository did not
+ * answer). Not the same as a decision that grants nothing: the worker waits for an answer, then runs without
+ * keys and marks what that withheld (docs/access.md#when-the-server-does-not-answer).
+ */
+export class PolicyUnavailable extends Error {}
+
+const read = async <T>(what: string, fn: () => Promise<T>): Promise<T> => {
+  try {
+    return await fn();
+  } catch (err) {
+    throw new PolicyUnavailable(`${what}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+};
+
+/**
  * Whether this person may change which stored keys runs get and where they go: the project's manager role,
  * the same role every other project setting needs. Until project roles exist, the manager is the project's
  * owner (the person who added it); with them this is `permits(db.projectRole(userId, p), "manage")`.
@@ -30,9 +45,17 @@ export function managesAccess(_db: Pick<Db, "user">, p: Pick<Project, "owner_id"
  * approved that exact head, the default branch's committed `.gespann/verify.yml`, the approved saved list
  * (`access_recipe`). Never the PR's own tree and never a list setup or a repair only proposed. The source
  * that decides must be read; the PR head is read only to explain a difference and may fail.
+ *
+ * Every input is the server's own: the project and run as it recorded them, the head approval, the stored key
+ * names, and the changed files between the target commit the server recorded when it queued the run
+ * (`access_base`) and the head, as GitHub or the local repository computes them. Nothing the worker or the
+ * sandbox reports, in particular not the target commit the worker merged onto (`run.base`). A run queued by an
+ * older server has no recorded target: the target branch's tip is read once and recorded (`pin`).
+ * Throws PolicyUnavailable when a source did not answer.
  */
 export async function projectAccessPolicy(
   p: Project, run: Run, stored: string[], head: HeadApproval | null, github: () => Github, liteRoot: string, who: (userId: number) => string | undefined,
+  pin: (target: string) => string = (target) => target,
 ): Promise<{ pr: AccessPolicy; base: AccessPolicy }> {
   const empty = (instruction: string, source: string) => ({ access: [], uses: [], grant: [], instruction, source });
   if (run.fork) {
@@ -40,15 +63,15 @@ export async function projectAccessPolicy(
     return { pr: fork, base: fork };
   }
   try {
-    const source = p.source ? await localPolicySource(liteRoot, p.source, run.base, run.head) : githubPolicySource(github(), p, run);
-    let headAccess = head ? accessOf(await source.recipe(run.head)) : null;
+    const source = p.source ? await localPolicySource(liteRoot, p.source, run.base_ref, run.access_base, run.head, pin) : githubPolicySource(github(), p, run, pin);
+    let headAccess = head ? accessOf(await read("the approved commit's recipe", () => source.recipe(run.head))) : null;
     let origin: PolicyOrigin;
     let access: Access[];
     if (head && headAccess) {
       origin = "approved-head";
       access = headAccess;
     } else {
-      const committed = await source.recipe();
+      const committed = await read("the default branch's recipe", () => source.recipe());
       origin = committed !== null ? "default-branch" : p.access_recipe ? "saved" : "none";
       access = (committed !== null ? parseRecipe(committed).access : accessOf(p.access_recipe)) ?? [];
       // Advice only: what the PR proposes. Unreadable, it explains nothing and changes nothing.
@@ -57,9 +80,12 @@ export async function projectAccessPolicy(
     const label = sourceLabel(p, run, origin, head, who);
     const instruction = instructionFor(p, run, origin, access, headAccess, label);
     const keys = Object.fromEntries(stored.map((name) => [name, "stored"]));
-    const changed = access.some((a) => keys[a.name]) ? await source.changed() : [];
+    const changed = access.some((a) => keys[a.name]) ? await read("the pull request's changed files", () => source.changed()) : [];
     return { pr: plan(access, keys, changed, instruction, label), base: plan(access, keys, [], instruction, label) };
-  } catch {
+  } catch (err) {
+    if (err instanceof PolicyUnavailable) throw err;
+    // A source that answered with something unusable (an unreadable committed recipe, a misplaced Lite
+    // repository): a decision that grants nothing until it is fixed, and the run says so.
     const unavailable = {
       ...empty("Check that gespann can read the repository, then rerun.", "none: the approved access list could not be read"),
       notice: "The approved access policy or changed files could not be read. This run receives no project keys. Check the approved recipe and repository access, then rerun.",
@@ -89,7 +115,7 @@ function savedLabel(p: Project, person: string): string {
     case "manager":
       return `the access list ${person} approved on the Setup page`;
     case "first-setup":
-      return `the access list of the project's first setup, approved by ${person}, who started it`;
+      return `the access list of the project's first setup, approved by ${person}, who asked for it`;
     case "carried-repair":
       return "the access list carried over at the upgrade, not reviewed (it applied before the upgrade too; a repair on a pull request last wrote it)";
     default:
@@ -103,12 +129,12 @@ function savedLabel(p: Project, person: string): string {
  */
 function instructionFor(p: Project, run: Run, origin: PolicyOrigin, access: Access[], headAccess: Access[] | null, label: string): string {
   const branch = p.default_branch;
-  if (origin === "approved-head") return "This commit's approved access list applies. To change it, update the PR and have a project manager approve its new head.";
+  if (origin === "approved-head") return "This commit's approved access list applies: its code receives the keys that list grants, and where it sends them is not limited. To change it, update the PR and have a project manager approve its new head.";
   const uses = `This run uses ${label}.`;
   // The PR's committed recipe proposes the change: a manager can approve that exact commit.
   if (headAccess && !isDeepStrictEqual(headAccess, access)) {
     if (p.source) return `${uses} Review and merge the access change into the local default branch, then rerun.`;
-    return `${uses} A project manager can comment /gespann test ${run.head} with access on the PR, then rerun this commit, or merge the change into ${branch}.`;
+    return `${uses} A project manager who read this commit can comment /gespann test ${run.head} with access on the PR, which hands this commit's code the keys its list grants, then rerun it; or merge the change into ${branch}.`;
   }
   // No committed change: the run's recipe is the saved one, which setup or a repair proposed.
   if (origin === "default-branch") return `${uses} The saved recipe's list does not apply; change the list there.`;
@@ -144,8 +170,10 @@ function plan(access: Access[], keys: Record<string, string>, changed: string[],
   return { access, uses, grant, instruction, source };
 }
 
-function githubPolicySource(gh: Github, p: Project, run: Run) {
+function githubPolicySource(gh: Github, p: Project, run: Run, pin: (target: string) => string) {
   const get = <T>(path: string) => gh.asInstallation<T>(p.installation_id, "GET", `/repositories/${p.repo_id}/${path}`);
+  /** The target commit the server recorded for this run; for a run an older server queued, the branch's tip now, recorded once. */
+  const target = async () => run.access_base ?? pin((await get<{ object: { sha: string } }>(`git/ref/heads/${encodeURIComponent(run.base_ref)}`)).object.sha);
   return {
     async recipe(ref?: string) {
       // Without ref GitHub reads the repository's current default branch, including after a rename.
@@ -160,9 +188,9 @@ function githubPolicySource(gh: Github, p: Project, run: Run) {
     },
     async changed() {
       type Comparison = { files: { filename: string; previous_filename?: string }[]; merge_base_commit: { sha: string } };
-      // `run.base` is the target branch's commit the worker merged the PR onto, never a value the PR chooses.
-      // The comparison of two fixed commits stays the same when the target branch moves on during the run.
-      const diff = await get<Comparison>(`compare/${run.base}...${run.head}?per_page=1`);
+      // The server's own target commit, never the one the worker merged onto (`run.base`). The comparison of two
+      // fixed commits stays the same when the target branch moves on during the run.
+      const diff = await get<Comparison>(`compare/${await target()}...${run.head}?per_page=1`);
       if (diff.files.length < 300) return diff.files.flatMap((f) => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
       // The comparison caps its file list at 300. Compare immutable trees for larger PRs.
       type Entry = { path: string; type: string; sha: string; mode: string };

@@ -585,11 +585,8 @@ const TOOLS: Tool[] = [
       if (!repo) throw new ToolError(`the gespann GitHub App cannot reach ${JSON.stringify(String(a.repo ?? ""))} for you. ${installOf(d) ? `Install it on the repository: ${installOf(d)}. ` : ""}${REPOS_NOTE}`);
       const existing = d.db.projectByRepoId(repo.repo_id);
       const id = existing?.id ?? d.db.createProject({ owner_id: user, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch });
-      if (!existing) {
-        // Adding the project asks for its first setup: its list counts as this manager's approval (docs/access.md).
-        d.db.requestFirstSetup(id, user);
-        d.db.autoSetup(user);
-      }
+      // Adding the project asks for its first setup: its list counts as the owner's approval (docs/access.md).
+      if (!existing) d.db.autoSetup(user);
       const p = d.db.project(id) as Project;
       return json({ added: !existing, project_id: p.id, repo: p.repo, setup: p.setup, url: projectUrl(d, p), next: nextFor(d, user, p) });
     },
@@ -665,12 +662,8 @@ const TOOLS: Tool[] = [
       }
       if (p.setup === "ready") throw new ToolError(`${p.repo} is already prepared; a person starts a new setup on the project page (${projectUrl(d, p)})`);
       const busy = p.setup === "running" || p.setup === "queued";
-      if (!busy) {
-        d.db.updateProject(p.id, { setup: "queued", setup_error: null });
-        const job = d.db.enqueue(p.id, "setup");
-        // A manager's first setup approves its access list (docs/access.md#who-approves-the-list).
-        if (!("operator" in v) && managesAccess(d.db, p, v.userId)) d.db.markFirstSetup(p.id, job, v.userId);
-      }
+      // A manager's setup approves its access list while none is approved (docs/access.md#who-approves-the-list).
+      if (!busy) d.db.startSetup(p.id, !("operator" in v) && managesAccess(d.db, p, v.userId) ? v.userId : null);
       return json({ started: !busy, repo: p.repo, setup: busy ? p.setup : "queued", next: `the setup takes several minutes; follow it with setup_status and repo ${p.repo}` });
     },
   },

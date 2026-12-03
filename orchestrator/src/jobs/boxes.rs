@@ -185,7 +185,10 @@ async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<crate::runne
     if let Some(extra) = cx.sb().job_script(&home) {
         script.push(format!("(\n{extra}\n)"));
     }
-    let r = long(cx, b, key, &script.join("\n"), Duration::from_secs(600), &never).await?;
+    // Journaled under its own key next to `{key}.runner`, so the runner the job records is the one it installed:
+    // a job an older worker started journaled its install under `key` alone, without the runner it was, and is
+    // installed again when a current worker takes it over.
+    let r = long(cx, b, &format!("{key}.checked"), &script.join("\n"), Duration::from_secs(600), &never).await?;
     if r.exit_code != Some(0) {
         bail!("gespann install failed: {}", r.tail);
     }
@@ -936,6 +939,12 @@ mod tests {
         sh(root, &format!("chmod +x {}/npm", q(fake.to_str().unwrap())));
         let script = format!("PATH={}:$PATH\n{}", q(fake.to_str().unwrap()), install_script(&commit, core.to_str().unwrap(), upstream.to_str().unwrap(), &q(bin.to_str().unwrap())));
         assert!(sh(root, &script).contains("gespann real"));
+        // The same commit, untouched since: kept as it is, without the network or a checkout.
+        let away = root.join("upstream-away");
+        std::fs::rename(&upstream, &away).unwrap();
+        let kept = sh(root, &script);
+        assert!(!kept.contains("installing gespann"), "{kept}");
+        std::fs::rename(&away, &upstream).unwrap();
         // An earlier job's code changed the runner, added a file, planted a hook and kept the install marker.
         std::fs::write(core.join("src/bin.ts"), "console.log('old runner')\n").unwrap();
         std::fs::write(core.join("src/planted.ts"), "x\n").unwrap();
