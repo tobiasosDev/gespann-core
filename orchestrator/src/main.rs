@@ -86,7 +86,7 @@ async fn run() -> i32 {
         log("warn", "no SANDBOX_PROVIDER: web projects get Linux sandboxes only for the users in SANDBOX_PROVIDER_BY_USER; the jobs of everyone else's web projects stay queued");
     }
     let ui = Ui::new(&cfg.ui_url, &cfg.session_secret);
-    let ctx = Arc::new(Ctx { db, pool, ui, cfg, locks: Locks::default() });
+    let ctx = Arc::new(Ctx { db, pool, ui, cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     log("info", &format!("orchestrator {instance} started"));
     worker::run(ctx, instance, shutdown).await;
     0
