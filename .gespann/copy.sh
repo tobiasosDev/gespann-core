@@ -5,6 +5,20 @@ container="gespann-acceptance-${GESPANN_RUN:?}"
 transport=$(realpath -m "${GESPANN_WORK:?}/transport")
 image_file="$GESPANN_WORK/image"
 
+probe_config() {
+  local probe=$1
+  shift
+  # These probes only inspect capabilities. Keep config loading from writing a
+  # session secret to the image's app directory.
+  docker run --rm --network none "$@" "$(cat "$image_file")" node --input-type=module -e '
+    import { randomBytes } from "node:crypto";
+    import { loadConfig } from "./dist/server/config.js";
+    const probeConfig = (overrides = {}) => loadConfig({
+      SESSION_SECRET: randomBytes(32).toString("hex"), ...overrides,
+    });
+  '"$probe" >> "$GESPANN_ENV"
+}
+
 case "${1:?expected build, provider, server-module, allowlist, up or down}" in
   build)
     # Stable build input paths let file-backed Docker caches survive a new run directory.
@@ -64,39 +78,34 @@ case "${1:?expected build, provider, server-module, allowlist, up or down}" in
     ;;
   provider)
     # Ask the built config parser whether this revision supports module providers.
-    docker run --rm --network none --env SANDBOX_PROVIDER=module:/acceptance/sandboxes.mjs \
-      "$(cat "$image_file")" node --input-type=module -e '
-        import { loadConfig } from "./dist/server/config.js";
-        const provider = process.env.SANDBOX_PROVIDER;
-        let supported;
-        try {
-          supported = loadConfig({ SANDBOX_PROVIDER: provider }).sandboxProvider === provider;
-        } catch (error) {
-          if (!error.message.startsWith(`SANDBOX_PROVIDER ${provider} is not `)) throw error;
-        }
-        console.log(`SANDBOX_PROVIDER=${supported ? provider : ""}`);
-      ' >> "$GESPANN_ENV"
+    probe_config '
+      const provider = process.env.SANDBOX_PROVIDER;
+      let supported;
+      try {
+        supported = probeConfig({ SANDBOX_PROVIDER: provider }).sandboxProvider === provider;
+      } catch (error) {
+        if (!error.message.startsWith(`SANDBOX_PROVIDER ${provider} is not `)) throw error;
+      }
+      console.log(`SANDBOX_PROVIDER=${supported ? provider : ""}`);
+    ' --env SANDBOX_PROVIDER=module:/acceptance/sandboxes.mjs
     ;;
   server-module)
-    docker run --rm --network none --env SERVER_MODULE=/acceptance/server-module.mjs \
-      "$(cat "$image_file")" node --input-type=module -e '
-        import { existsSync } from "node:fs";
-        import { loadConfig } from "./dist/server/config.js";
-        const fixture = process.env.SERVER_MODULE;
-        const supported = loadConfig({ SERVER_MODULE: fixture }).serverModule === fixture &&
-          existsSync("./dist/server/extension.js");
-        console.log(`SERVER_MODULE=${supported ? fixture : ""}`);
-        const jobCap = supported && typeof (await import("./dist/server/extension.js")).capFor === "function";
-        console.log(`ACCEPTANCE_JOB_CAP=${jobCap ? 1 : 0}`);
-        const queue = supported && typeof (await import("./dist/server/extension.js")).priorityFor === "function" && typeof (await import("./dist/server/extension.js")).isWait === "function";
-        console.log(`ACCEPTANCE_MODULE_QUEUE=${queue ? 1 : 0}`);
-      ' >> "$GESPANN_ENV"
+    probe_config '
+      import { existsSync } from "node:fs";
+      const fixture = process.env.SERVER_MODULE;
+      const supported = probeConfig({ SERVER_MODULE: fixture }).serverModule === fixture &&
+        existsSync("./dist/server/extension.js");
+      console.log(`SERVER_MODULE=${supported ? fixture : ""}`);
+      const jobCap = supported && typeof (await import("./dist/server/extension.js")).capFor === "function";
+      console.log(`ACCEPTANCE_JOB_CAP=${jobCap ? 1 : 0}`);
+      const queue = supported && typeof (await import("./dist/server/extension.js")).priorityFor === "function" && typeof (await import("./dist/server/extension.js")).isWait === "function";
+      console.log(`ACCEPTANCE_MODULE_QUEUE=${queue ? 1 : 0}`);
+    ' --env SERVER_MODULE=/acceptance/server-module.mjs
     ;;
   allowlist)
-    docker run --rm --network none "$(cat "$image_file")" node --input-type=module -e '
-      import { loadConfig } from "./dist/server/config.js";
-      console.log(`ACCEPTANCE_ALLOWLIST=${Object.hasOwn(loadConfig({}), "allowedUsers") ? 1 : 0}`);
-    ' >> "$GESPANN_ENV"
+    probe_config '
+      console.log(`ACCEPTANCE_ALLOWLIST=${Object.hasOwn(probeConfig(), "allowedUsers") ? 1 : 0}`);
+    '
     ;;
   up)
     url=$(cat "$transport/url")
