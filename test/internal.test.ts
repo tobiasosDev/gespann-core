@@ -183,6 +183,28 @@ test("internal API: report publishes the saved verdict once", async () => {
   assert.equal(gh.checks.length, 1, "a repeated report does not publish the verdict again");
 });
 
+test("a superseded run with the same head never creates a check after its replacement", async () => {
+  const { config, db, p, run, gh, call } = setup();
+  const old = db.run_(run)!;
+  const { run: replacement } = db.queueRun({ ...old, fork: !!old.fork, base_ref: "release", token: "new" });
+  db.updateRun(replacement.id, { check_run_id: 42, status: "done", outcome: "BLOCKED" });
+  let lookedUp = 0;
+  Object.assign(gh, { findCheck: async () => { lookedUp++; return null; } });
+  await call("POST", `/internal/runs/${run}/report`, {});
+  await drainRunPublications({ config, db, github: () => gh as unknown as Github });
+  assert.equal(lookedUp, 1);
+  assert.deepEqual(gh.checks.map((check) => check.id), [42]);
+});
+
+test("late testing progress cannot reopen a superseded check", async () => {
+  const { db, p, run, gh, call } = setup();
+  db.updateRun(run, { check_run_id: 31 });
+  db.supersedeRuns(p, 4);
+  await call("POST", `/internal/runs/${run}/report`, {});
+  await call("POST", `/internal/runs/${run}/check`, { title: "Testing" });
+  assert.deepEqual(gh.checks.map((check) => [check.status, check.conclusion]), [["completed", "cancelled"]]);
+});
+
 test("a final check that fails once is retried from the saved verdict", async () => {
   const { config, db, run, gh, call } = setup();
   db.updateRun(run, { check_run_id: 31 });

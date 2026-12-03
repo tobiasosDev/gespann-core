@@ -128,8 +128,15 @@ async function publishOnce(d: ReportDeps, p: Project, run: Run, retry: boolean, 
   const gh = d.github();
   const detailsUrl = `${d.config.baseUrl}/runs/${run.id}`;
   const externalId = createHash("sha256").update(run.token).digest("hex");
-  const checkId = run.check_run_id ?? await gh.createCheck(p.installation_id, p.repo, run.head, detailsUrl, retry, externalId);
-  if (!run.check_run_id) d.db.updateRun(run.id, { check_run_id: checkId });
+  if (!run.check_run_id) {
+    const newer = d.db.runForHead(p.id, run.pr, run.head);
+    // An older run's late check creation could replace the current required check for this SHA.
+    const checkId = newer && newer.id > run.id
+      ? await gh.findCheck(p.installation_id, p.repo, run.head, detailsUrl, externalId)
+      : await gh.createCheck(p.installation_id, p.repo, run.head, detailsUrl, retry, externalId);
+    if (!checkId) return;
+    d.db.updateRun(run.id, { check_run_id: checkId });
+  }
   const latest = d.db.run_(run.id) ?? run;
   if (latest.status === "done" || latest.status === "failed") {
     await reportLocked(d, p, latest, JSON.parse(latest.verdict ?? "null") as Judged | null, JSON.parse(latest.files) as string[], log, retry);
@@ -257,7 +264,9 @@ export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: 
   if (p.source) return;
   // In the PR's lock, so an approval that lands at the same time is not undone.
   await withPrLock(p, run.pr, async () => {
-    if (run.check_run_id && !approvedHead(d.db, p, run.pr, run.head)) await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, fields);
+    const latest = d.db.run_(run.id);
+    if (!latest?.check_run_id || (latest.status !== "queued" && latest.status !== "running")) return;
+    if (!approvedHead(d.db, p, latest.pr, latest.head)) await d.github().updateCheck(p.installation_id, p.repo, latest.check_run_id, fields);
   }).catch(() => undefined);
 }
 

@@ -253,7 +253,9 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         .step("started", || async move {
             let started = now();
             let progress = serde_json::to_string(&start_stage(&empty_progress(), Stage::Sandbox, &started, None))?;
-            db.update_run(run.id, &[("status", text("running")), ("started", text(started)), ("progress", text(progress))])?;
+            if !db.update_live_run(cx.job, &[("status", text("running")), ("started", text(started)), ("progress", text(progress))])? {
+                bail!("run was cancelled or its job was taken over before it could start");
+            }
             Ok(())
         })
         .await?;
@@ -474,8 +476,8 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
             }
             let error = db.run(run.id)?.and_then(|r| r.error).filter(|e| !e.is_empty());
             let status = if error.is_some() && !has_verdict(judged.as_ref()) { "failed" } else { "done" };
-            db.update_run(
-                run.id,
+            let saved = db.update_live_run(
+                cx.job,
                 &[
                     ("status", text(status)),
                     ("outcome", opt_text(outcome)),
@@ -484,7 +486,12 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     ("finished", text(now())),
                 ],
             )?;
-            Ok(())
+            // The verdict may already be durable when a restart interrupts the journal write.
+            if saved || (db.owns_job(cx.job)? && db.run(run.id)?.is_some_and(|r| r.status == status)) {
+                Ok(())
+            } else {
+                bail!("run was cancelled or its job was taken over before its verdict could be saved");
+            }
         })
         .await?;
     // Without a recipe to keep, the sandbox goes before the report: the next job may want it.

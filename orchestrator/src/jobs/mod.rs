@@ -102,7 +102,7 @@ pub async fn process(ctx: Arc<Ctx>, job: Job) {
     let p = match ctx.db.project(job.project_id) {
         Ok(Some(p)) => p,
         Ok(None) => {
-            let _ = ctx.db.end_job(job.id, "failed", Some("project gone"));
+            let _ = ctx.db.finish_job(&job, "failed", Some("project gone"));
             return;
         }
         // The lease runs out and another pass picks the job up again.
@@ -175,7 +175,7 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             // A run whose test started goes on to its own stop, which ends what still runs of it.
             let started = ctx.db.step_get(job.id, "started")?.is_some();
             if run.status == "cancelled" && !started {
-                ctx.db.end_job(job.id, "cancelled", None)?;
+                ctx.db.cancel_unstarted(job)?;
                 return Ok(Flow::Ended);
             }
             // A PR merged or closed while its run waited (also before gespann heard of it) is not tested.
@@ -187,7 +187,7 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             if let Some(pr) = pull.filter(|pr| pr.state != "open" && !started) {
                 if ctx.ui.skip_closed(run.id).await? {
                     cx.log(&format!("skipped: the PR was {} before its test started", if pr.merged { "merged" } else { "closed" }));
-                    ctx.db.end_job(job.id, "cancelled", None)?;
+                    ctx.db.cancel_unstarted(job)?;
                     return Ok(Flow::Ended);
                 }
             }
@@ -223,7 +223,7 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             let admitted = admit(cx).await;
             // Closed or superseded while GitHub (or the server module) answered.
             if !started && ctx.db.run(run.id)?.is_some_and(|r| r.status == "cancelled") {
-                ctx.db.end_job(job.id, "cancelled", None)?;
+                ctx.db.cancel_unstarted(job)?;
                 return Ok(Flow::Ended);
             }
             if !admitted? {
@@ -242,6 +242,9 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
     // The error reaches the job log, the run page, the PR comment and MCP.
     let message = &cx.public(message);
     cx.log(&format!("✗ {message}"));
+    if !ctx.db.owns_job(job).unwrap_or(false) {
+        return;
+    }
     release_slots(cx).await;
     if job.kind == "run" && cx.stopped() {
         return finish(cx, "cancelled", None);
@@ -253,17 +256,18 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
     // The run's failure is stored before the job ends: an orchestrator that stops in between leaves no
     // run in progress. The report follows the end, as in TypeScript, so a UI that is down adds no
     // sandbox time.
-    let failed_run = match (job.kind == "run", job.run_id) {
-        (true, Some(run_id)) => ctx.db.run(run_id).ok().flatten().filter(|r| r.status != "done"),
-        _ => None,
+    let report = if job.kind == "run" && job.run_id.is_some_and(|id| ctx.db.run(id).ok().flatten().is_some()) {
+        let fields = [("status", db::text("failed")), ("outcome", db::text("FAIL")), ("error", db::text(error.clone())), ("finished", db::text(db::now()))];
+        match ctx.db.update_live_run(job, &fields) {
+            Ok(true) => Some(serde_json::json!({ "runId": job.run_id, "jobId": job.id }).to_string()),
+            Ok(false) if cx.stopped() => return finish(cx, "cancelled", None),
+            Ok(false) => None,
+            Err(e) => return crate::log("error", &format!("job {}: could not save its failure: {e:#}", job.id)),
+        }
+    } else {
+        None
     };
-    if let Some(run) = &failed_run {
-        let _ = ctx.db.update_run(run.id, &[("status", db::text("failed")), ("outcome", db::text("FAIL")), ("error", db::text(error.clone())), ("finished", db::text(db::now()))]);
-    }
-    // The report goes into the outbox with the job's end, so an orchestrator that stops right after
-    // still reports it, and a UI that is down adds no sandbox time.
-    let report = failed_run.map(|run| serde_json::json!({ "runId": run.id, "jobId": job.id }).to_string());
-    if let Err(e) = ctx.db.finish_job_and(job.id, "failed", Some(&error), report.as_deref().map(|r| ("report", r))) {
+    if let Err(e) = ctx.db.finish_job_and(job, "failed", Some(&error), report.as_deref().map(|r| ("report", r))) {
         crate::log("error", &format!("job {}: could not end it: {e:#}", job.id));
     }
 }
@@ -293,7 +297,7 @@ async fn admit(cx: &Cx<'_>) -> Result<bool> {
 /// Ends the job and queues "ended" for the UI in one transaction, so the server module hears of every
 /// job that held a sandbox, also when the UI is down right now or the orchestrator stops in between.
 fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
-    if let Err(e) = cx.ctx.db.finish_job(cx.job.id, status, error) {
+    if let Err(e) = cx.ctx.db.finish_job(cx.job, status, error) {
         crate::log("error", &format!("job {}: could not end it: {e:#}", cx.job.id));
     }
 }
@@ -302,6 +306,9 @@ fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
 /// deleted instead: on every way a job ends (done, failed, cancelled, after a takeover) it comes here,
 /// and a job that stopped before it is cleaned up by the project's next job (`ensure_sandbox`).
 async fn release_slots(cx: &Cx<'_>) {
+    if !cx.ctx.db.owns_job(cx.job).unwrap_or(false) {
+        return;
+    }
     let db = &cx.ctx.db;
     for s in db.slots(cx.job.project_id).unwrap_or_default().into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
         let _ = cx.sb().stop(&s.sandbox_id).await;
