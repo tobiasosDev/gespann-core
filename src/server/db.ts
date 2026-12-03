@@ -4,6 +4,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { KEY_AGENTS, type KeyAgent } from "./agentkeys.ts";
+import { partialChecks, unbackedPass } from "./acknowledged.ts";
 
 export type CodexState = "none" | "pending" | "connected" | "failed";
 /**
@@ -1414,7 +1415,33 @@ export class Db {
   }
 
   run_(id: number): Run | undefined {
-    return this.one<Run>("select * from runs where id = ?", id);
+    const run = this.one<Run>("select * from runs where id = ?", id);
+    return run ? this.settleUnbackedPass(run) : run;
+  }
+
+  /**
+   * A worker from before finish had to acknowledge its result may have stored a PASS its tester or
+   * finish never backed. The journal decides: such a run becomes BLOCKED with the cause (and is
+   * published again), before anything shows or reports it.
+   */
+  settleUnbackedPass(run: Run): Run {
+    if (run.outcome !== "PASS" || run.status !== "done") return run;
+    if (!this.one("select 1 from sqlite_master where type = 'table' and name = 'job_steps'")) return run;
+    const job = this.one<{ id: number }>("select id from jobs where run_id = ? order by id desc limit 1", run.id);
+    if (!job) return run;
+    const steps = new Map(this.all<{ key: string; result: string }>("select key, result from job_steps where job_id = ? and key like 'a%'", job.id).map((r) => [r.key, r.result]));
+    const reason = unbackedPass(run.token, steps);
+    if (!reason) return run;
+    const judged = { outcome: "BLOCKED", verdict: null, problems: [reason], complete: false, partialChecks: partialChecks(steps) };
+    const files = (JSON.parse(run.files || "[]") as string[]).filter((f) => f !== "verdict.json");
+    const error = [run.error, reason].filter(Boolean).join("\n");
+    this.write(() => {
+      const changed = this.sql.prepare("update runs set outcome = 'BLOCKED', verdict = ?, files = ?, error = ? where id = ? and outcome = 'PASS' and status = 'done'")
+        .run(JSON.stringify(judged), JSON.stringify(files), error, run.id).changes;
+      // A server may have reported the PASS already: the check and comment follow the result.
+      if (changed && run.check_run_id && !this.project(run.project_id)?.source) this.run("insert into run_publications (run_id) values (?) on conflict do nothing", run.id);
+    });
+    return this.one<Run>("select * from runs where id = ?", run.id) ?? run;
   }
 
   /** How often this PR head was tested or queued, superseded runs not counted. */

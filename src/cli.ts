@@ -2,7 +2,7 @@ import { writeProgress } from "./verify/timings.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { adapterFor, adapters } from "./adapters/index.ts";
 import type { Agent } from "./adapters/types.ts";
@@ -16,7 +16,7 @@ import { PROMPT_KINDS, type PromptKind, promptFor } from "./verify/prompt.ts";
 import { loadRecipe, RECIPE_PATH, recipeLine } from "./verify/recipe.ts";
 import { startMirror } from "./verify/mirror.ts";
 import { PRESETS, type ProxyConfig, startProxy } from "./verify/proxy.ts";
-import { contextOf, finish, prepare, type RunContext, screenshot, switchFlag } from "./verify/run.ts";
+import { contextOf, finish, prepare, type RunContext, screenshot, switchFlag, TESTER_STATUS } from "./verify/run.ts";
 import { VIEWPORTS, viewportsOf } from "./verify/viewports.ts";
 
 const VERSION = "0.3.2";
@@ -219,8 +219,9 @@ async function cmdVerify(root: string, args: Args) {
   if (sub === "finish") {
     const ctx = runContext(root, args, false);
     const wait = Number(str(args, "wait") ?? 600);
-    const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000);
-    say(JSON.stringify({ outcome: f.outcome, problems: f.judged.problems, notes: f.judged.notes, alongside: f.alongside, teardownErrors: f.teardownErrors, ...(f.prepareFailure ? { prepareFailure: f.prepareFailure } : {}), run: ctx.run }));
+    // The summary acknowledges this run's result; result.json takes the result only after it.
+    const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000, (f) =>
+      say(JSON.stringify({ outcome: f.outcome, problems: f.judged.problems, notes: f.judged.notes, alongside: f.alongside, teardownErrors: f.teardownErrors, ...(f.prepareFailure ? { prepareFailure: f.prepareFailure } : {}), run: ctx.run })));
     if (f.outcome === "FAIL" || f.teardownErrors.length) process.exitCode = 1;
     return;
   }
@@ -321,7 +322,11 @@ export async function main(argv: string[]): Promise<void> {
   if (cmd === "agent") {
     const agent = need(args._[1], `agent (${TESTER_AGENTS.join(", ")})`);
     if (!isTesterAgent(agent)) throw new Error(`unknown agent "${agent}" (${TESTER_AGENTS.join(", ")})`);
-    process.exitCode = await runAgent({
+    // Finish reads this: a tester that never recorded exit 0 did not finish, whatever it wrote.
+    const status = join(dirname(resolve(need(str(args, "last"), "--last"))), TESTER_STATUS);
+    const mark = (exit: number | null) => writeFileSync(status, `${JSON.stringify({ exit })}\n`);
+    mark(null);
+    const code = await runAgent({
       agent,
       model: str(args, "model"),
       effort: str(args, "effort"),
@@ -330,7 +335,12 @@ export async function main(argv: string[]): Promise<void> {
       logFile: need(str(args, "log"), "--log"),
       // Only Grok may run on its own sign-in (~/.grok/auth.json); the others need their key.
       keyFile: agent === "grok" ? str(args, "key-file") : need(str(args, "key-file"), "--key-file"),
+    }).catch((err: unknown) => {
+      mark(1);
+      throw err;
     });
+    mark(code);
+    process.exitCode = code;
     return;
   }
   if (!["init", "uninstall", "status", "recipe", "verify"].includes(cmd)) {

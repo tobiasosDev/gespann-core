@@ -759,7 +759,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   const names = r.access.map((a) => a.name);
   const stored = takeKeys(keysFile, names);
   const keys = fork ? {} : stored;
-  for (const file of [preparedFile(ctx), join(ctx.work, "result.json"), join(ctx.out, "verdict.json")]) rmSync(file, { force: true });
+  for (const file of [preparedFile(ctx), join(ctx.work, "result.json"), join(ctx.work, TESTER_STATUS), join(ctx.out, "verdict.json")]) rmSync(file, { force: true });
   if (existsSync(stateFile(ctx))) {
     useAccess(ctx, r, {});
     const errors = await teardown(ctx, r);
@@ -992,8 +992,21 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   return errors;
 }
 
-export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): Promise<Finished> {
+/**
+ * `acknowledge` reports the result (the CLI prints its summary). result.json holds the result only
+ * after that: until then it says finish did not complete. An older orchestrator reads the file even
+ * when finish exited without its summary, so a stale or unacknowledged PASS can never stand there.
+ */
+export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, acknowledge: (f: Finished) => void = () => {}): Promise<Finished> {
   mkdirSync(ctx.work, { recursive: true });
+  writeJson(join(ctx.work, "result.json"), unfinished());
+  const commit = (result: Finished, timing: unknown) => {
+    const pending = join(ctx.work, "result.pending.json");
+    writeJson(pending, { ...result, timing });
+    acknowledge(result);
+    renameSync(pending, join(ctx.work, "result.json"));
+    return result;
+  };
   const timing = snapshotTimings(ctx.work);
   useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
   const state = load(ctx);
@@ -1002,8 +1015,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
     const teardownErrors = await timing.during(() => teardown(ctx, r));
     const judged: Judged = { verdict: null, outcome: "BLOCKED", problems: [readinessMessage(prepareFailure)] };
     const result: Finished = { judged, outcome: "BLOCKED", alongside: [], teardownErrors, prepareFailure };
-    writeJson(join(ctx.work, "result.json"), { ...result, timing: timing.result() });
-    return result;
+    return commit(result, timing.result());
   }
   const checks = state?.alongside ?? [];
   const until = performance.now() + waitMs;
@@ -1043,7 +1055,16 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   } finally {
     teardownErrors = await timing.during(() => teardown(ctx, r));
   }
-  const failedRequired = alongside.filter((a) => a.required && a.exit !== 0);
+  // The tester stopped before it finished: what it wrote is not a verdict. A required alongside check
+  // that ran to its own exit still fails the run; one cut off with the tester proves nothing.
+  const interrupted = testerInterruption(ctx.work);
+  if (interrupted) {
+    const verdictFile = join(ctx.out, "verdict.json");
+    // Kept for diagnosis, out of the published proof.
+    if (existsSync(verdictFile)) renameSync(verdictFile, join(ctx.work, "interrupted-verdict.json"));
+    judged = { verdict: null, outcome: "BLOCKED", problems: [interrupted], complete: false, partialChecks: partialChecks(readIfPresent(join(ctx.work, "progress.json"))) };
+  }
+  const failedRequired = alongside.filter((a) => a.required && a.exit !== 0 && !(interrupted && a.exit === null));
   let outcome = judged.outcome;
   if (failedRequired.length) {
     outcome = "FAIL";
@@ -1055,8 +1076,81 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
   const result: Finished = { judged, alongside, outcome, teardownErrors };
-  writeJson(join(ctx.work, "result.json"), { ...result, timing: timing.result() });
-  return result;
+  return commit(result, timing.result());
+}
+
+/** What result.json says while finish has not acknowledged a result. */
+function unfinished(): Finished {
+  const reason = "Verification stopped while finishing, before it reported a result. Rerun verification.";
+  return { judged: { verdict: null, outcome: "BLOCKED", problems: [reason], complete: false }, outcome: "BLOCKED", alongside: [], teardownErrors: [] };
+}
+
+/** Written by `gespann agent` next to the tester's last message: `exit` stays null until the tester exits. */
+export const TESTER_STATUS = "tester-status.json";
+
+/**
+ * Why the tester did not finish, from what it left in `work`: the exit `gespann agent` recorded, or
+ * for Codex run directly, a turn its JSON log started and never completed. Without either signal
+ * (an unknown log format), nothing: a healthy run is never blocked on a guess.
+ */
+export function testerInterruption(work: string): string | undefined {
+  const status = readIfPresent(join(work, TESTER_STATUS));
+  if (status !== undefined) {
+    let exit: unknown;
+    try {
+      exit = (JSON.parse(status) as { exit?: unknown }).exit;
+    } catch {
+      exit = null;
+    }
+    if (exit === 0) return undefined;
+    return typeof exit === "number"
+      ? `The tester stopped (exit ${exit}) before it finished. Check the tester's provider settings and rerun verification.`
+      : "The tester stopped before it finished (it ran out of time or was ended). Review its progress and rerun verification.";
+  }
+  const log = readIfPresent(join(work, "codex.jsonl"));
+  if (log === undefined) return undefined;
+  let open = false;
+  let failed = false;
+  for (const line of log.split("\n")) {
+    if (!line.startsWith("{")) continue;
+    let type: unknown;
+    try {
+      type = (JSON.parse(line) as { type?: unknown }).type;
+    } catch {
+      continue;
+    }
+    if (type === "turn.started") [open, failed] = [true, false];
+    else if (type === "turn.completed") [open, failed] = [false, false];
+    else if (type === "turn.failed") [open, failed] = [false, true];
+  }
+  if (failed) return "The tester stopped: its provider reported an error before it finished. Check the tester's provider settings and rerun verification.";
+  if (open) return "The tester stopped before it finished (it ran out of time or was ended). Review its progress and rerun verification.";
+  return undefined;
+}
+
+/** The checks the tester completed before it stopped, from its plan: progress, never a verdict. */
+function partialChecks(raw: string | undefined): NonNullable<Judged["partialChecks"]> {
+  let plan: unknown;
+  try {
+    plan = raw === undefined ? undefined : JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  const checks = (plan as { checks?: unknown } | undefined)?.checks;
+  if (!Array.isArray(checks)) return [];
+  const out: NonNullable<Judged["partialChecks"]> = [];
+  for (const c of checks as Record<string, unknown>[]) {
+    if (!c || typeof c !== "object" || !["pass", "fail", "blocked", "not_applicable"].includes(c.result as string)) continue;
+    out.push({
+      expect: typeof c.expect === "string" ? c.expect : "",
+      result: c.result as "pass",
+      ...(typeof c.id === "string" || typeof c.id === "number" ? { id: c.id } : {}),
+      ...(typeof c.observed === "string" ? { observed: c.observed.slice(0, 500) } : {}),
+      ...(typeof c.flag === "string" ? { flag: c.flag } : {}),
+      ...(c.state === "on" || c.state === "off" ? { state: c.state } : {}),
+    });
+  }
+  return out;
 }
 
 function readIfPresent(file: string): string | undefined {

@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { listen } from "./child.mjs";
 import { b } from "./github.mjs";
 
@@ -20,7 +25,11 @@ function verdict(outcome) {
 
 // Same script and result protocol as jobs_takeover.rs, over the real remote provider.
 // Commands are matched as data. This fake never runs a shell or launches a model.
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 } = {}) {
+// `runner`: the checkout whose real `gespann verify prepare|finish` run for the sandbox's copy, in a local
+// mirror of the sandbox's run directories. `testerExits`: each tester's exit code (Codex run directly).
+// `loseSummary`: finish of the first test dies as it prints its summary, after the result is judged.
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, runner, testerExits = [], loseSummary = false } = {}) {
+  const local = runner && await realRunner(t, runner);
   const processes = new Map();
   const boxes = new Map();
   const latestRun = new Map();
@@ -30,7 +39,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
   const kills = [];
   const removed = [];
   let nextBox = 0;
-  const url = await listen(t, (method, { pathname: path, searchParams }, body, headers) => {
+  const url = await listen(t, async (method, { pathname: path, searchParams }, body, headers) => {
     assert.equal(headers.authorization, `Bearer ${sandboxToken}`);
     const ok = (body = {}) => ({ body });
     const missing = { status: 404, body: {} };
@@ -139,14 +148,25 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         const result = verdict(outcome);
         const out = `${process.work.slice(0, -"/work".length)}/out`;
         files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
-        files.set(`${process.work}/result.json`, Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
         if (outcome !== "BLOCKED") files.set(`${out}/cart.png`, png);
+        if (local) {
+          // Codex's JSON log: a turn that ended in an error never completes.
+          const exit = testerExits[testers.indexOf(process)] ?? 0;
+          const end = exit === 0 ? { type: "turn.completed", usage: {} } : { type: "turn.failed", error: { message: "stream disconnected" } };
+          files.set(`${process.work}/codex.jsonl`, Buffer.from(`${JSON.stringify({ type: "turn.started" })}\n${JSON.stringify(end)}\n`));
+          return exited("", exit);
+        }
+        files.set(`${process.work}/result.json`, Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
         return exited();
       }
       if (repairs.includes(process)) {
         files.set("/home/user/gespann/run-data/data.sh", Buffer.from("echo seeded"));
         files.set("/home/user/gespann/run-data/data.json", Buffer.from('{"states":[]}'));
         return exited();
+      }
+      if (local && (process.prepare || process.finish)) {
+        process.ran ??= await local.run(process, files, loseSummary && process.finish === prepares[0]?.prepare && !local.lost++);
+        return exited(process.ran.stdout, process.ran.code);
       }
       if (process.prepare) return exited(JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare }));
       if (process.finish) {
@@ -159,4 +179,56 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
     assert.fail(`Unexpected sandbox request ${method} ${path}`);
   });
   return { url, prepares, testers, repairs, kills, removed, boxes };
+}
+
+const RUNS = "/home/user/gespann/runs/";
+const LOSE_SUMMARY = new URL("fixtures/lose-finish-summary.mjs", import.meta.url).pathname;
+
+/** Runs `runner`'s real prepare and finish against a local copy of the sandbox's run directories. */
+async function realRunner(t, runner) {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-real-runner-"));
+  const copy = createServer((_, res) => res.writeHead(204).end()).listen(0, "127.0.0.1");
+  await new Promise((resolve) => copy.once("listening", resolve));
+  t.after(() => {
+    copy.closeAllConnections();
+    copy.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const repo = join(dir, "repo");
+  mkdirSync(repo);
+  await new Promise((resolve, reject) => execFile("git", ["init", "-q"], { cwd: repo }, (e) => (e ? reject(e) : resolve())));
+  const recipe = join(dir, "verify.yml");
+  writeFileSync(recipe, `version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://127.0.0.1:${copy.address().port}/\n`);
+  const flag = (command, name) => command.match(new RegExp(` --${name} '?([^' ]+)'?`))?.[1];
+  return {
+    lost: 0,
+    async run(process, files, lose) {
+      const command = process.command;
+      const run = flag(command, "run");
+      const sandboxDir = flag(command, "dir") ?? `${RUNS}${run}`;
+      assert.ok(sandboxDir.startsWith(RUNS), `run directory ${sandboxDir}`);
+      const mirror = join(dir, "runs", sandboxDir.slice(RUNS.length));
+      for (const [name, data] of files) {
+        if (!name.startsWith(`${sandboxDir}/`)) continue;
+        const to = join(mirror, name.slice(sandboxDir.length + 1));
+        mkdirSync(dirname(to), { recursive: true });
+        writeFileSync(to, data);
+      }
+      const sub = process.prepare ? "prepare" : "finish";
+      const args = [...(lose ? ["--import", LOSE_SUMMARY] : []), join(runner, "src/bin.ts"), "verify", sub, "--recipe", recipe,
+        "--pr", flag(command, "pr") ?? "7", "--head", flag(command, "head") ?? "h", "--base", flag(command, "base") ?? "b", "--run", run, "--dir", mirror,
+        ...(sub === "finish" ? ["--wait", "1"] : [])];
+      const result = await new Promise((resolve) => execFile(globalThis.process.execPath, args, { cwd: repo, env: { PATH: globalThis.process.env.PATH, HOME: dir } }, (error, stdout) =>
+        resolve({ code: error ? (typeof error.code === "number" ? error.code : 1) : 0, stdout })));
+      const copyBack = (from, to) => {
+        for (const name of readdirSync(from)) {
+          const path = join(from, name);
+          if (statSync(path).isDirectory()) copyBack(path, `${to}/${name}`);
+          else files.set(`${to}/${name}`, readFileSync(path));
+        }
+      };
+      copyBack(mirror, sandboxDir);
+      return result;
+    },
+  };
 }

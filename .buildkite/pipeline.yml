@@ -22,3 +22,8 @@ steps:
     label: Orchestrator (Rust)
     command: .buildkite/jobs/orchestrator.sh
     timeout_in_minutes: 20
+
+  - key: mixed-versions
+    label: Runner, worker and server across versions
+    command: .buildkite/jobs/mixed-versions.sh
+    timeout_in_minutes: 30

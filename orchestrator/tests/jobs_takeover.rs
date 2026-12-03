@@ -35,6 +35,8 @@ struct State {
     /// Status polls of the tester's process.
     tester_polls: usize,
     tester_exit: Option<i32>,
+    /// The alongside checks finish reports with a given result (`first`, `second`).
+    alongside: Option<serde_json::Value>,
     /// Sandboxes made, and removed.
     creates: usize,
     removes: Vec<String>,
@@ -269,7 +271,8 @@ impl Sandboxes for FakeSandboxes {
         let given = if path.ends_with("0123456789ab/work/result.json") { self.state(|s| s.first.clone()) } else if path.ends_with("cdef01234567/work/result.json") { self.state(|s| s.second.clone()) } else { None };
         if let Some(judged) = given {
             let outcome = judged["outcome"].clone();
-            return Ok(Some(serde_json::json!({ "judged": judged, "outcome": outcome }).to_string()));
+            let alongside = self.state(|s| s.alongside.clone()).unwrap_or_else(|| serde_json::json!([]));
+            return Ok(Some(serde_json::json!({ "judged": judged, "outcome": outcome, "alongside": alongside }).to_string()));
         }
         if path.ends_with("0123456789ab/work/result.json") && self.state(|s| s.gap && s.mixed) {
             let judged = serde_json::json!({
@@ -1357,4 +1360,42 @@ async fn interrupted_retest_keeps_first_verdict_and_reports_its_own_observations
     assert_eq!(outcome.as_deref(), Some("FAIL"));
     assert_eq!(judged["interruptedRetest"]["partialChecks"][0]["id"], "mail");
     assert!(judged["interruptedRetest"]["reason"].as_str().unwrap().contains("17"));
+}
+
+fn run_status(w: &World) -> String {
+    w.ctx.db.with(|c| c.query_row("select status from runs where id=1", [], |r| r.get(0))).unwrap()
+}
+
+/// Decision table #205, row "tester stopped, required alongside check exited nonzero": FAIL, named.
+#[tokio::test]
+async fn an_interrupted_tester_keeps_a_required_check_that_failed_on_its_own() {
+    for (exit, outcome) in [(serde_json::json!(7), "FAIL"), (serde_json::Value::Null, "BLOCKED")] {
+        let w = world("run", None).await;
+        let verdict = serde_json::json!({"verdict":"PASS","summary":"works","checks":[{"expect":"e","observed":"o","result":"pass","proof":["a.png"]}],"proof":["a.png"]});
+        let problem = if exit.is_null() { "alongside check \"arithmetic\" did not finish" } else { "alongside check \"arithmetic\" exited 7" };
+        w.sb.state(|s| {
+            s.tester_done = true;
+            s.tester_exit = Some(17);
+            s.first = Some(serde_json::json!({"verdict":verdict,"outcome":"FAIL","problems":[problem]}));
+            s.alongside = Some(serde_json::json!([{"name":"arithmetic","exit":exit,"required":true}]));
+        });
+        process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+        let (got, judged) = result_of(&w);
+        assert_eq!(got.as_deref(), Some(outcome), "{judged}");
+        let problems = judged["problems"].to_string();
+        assert!(problems.contains("exit 17"), "{problems}");
+        assert_eq!(problems.contains("\\\"arithmetic\\\" exited 7"), outcome == "FAIL", "{problems}");
+        assert!(judged["verdict"].is_null(), "an interrupted tester's verdict is not published");
+        assert_eq!(run_status(&w), "done", "the run reached a result: it counts in the history as {outcome}");
+    }
+}
+
+/// Decision table #205, row "tester stopped": BLOCKED counts as blocked, not as a broken-off run.
+#[tokio::test]
+async fn an_interrupted_test_is_a_blocked_result_in_the_history() {
+    let w = world("run", None).await;
+    w.sb.state(|s| { s.tester_done = true; s.tester_exit = Some(17); });
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    assert_eq!(result_of(&w).0.as_deref(), Some("BLOCKED"));
+    assert_eq!(run_status(&w), "done");
 }

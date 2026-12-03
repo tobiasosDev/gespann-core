@@ -443,6 +443,13 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                             if let Some(first) = &mut a.judged {
                                 first["interruptedRetest"] = json!({"attempt":2, "reason":reason,
                                     "partialChecks":second.judged.as_ref().and_then(|j| j.get("partialChecks")).cloned().unwrap_or_else(|| json!([]))});
+                                // A required check the retest ran to its own nonzero exit still fails the run.
+                                if second.outcome == "FAIL" {
+                                    let failed = second.judged.as_ref().and_then(|j| j["problems"].as_array()).map(|p| p.iter().skip(1).cloned().collect::<Vec<_>>()).unwrap_or_default();
+                                    first["outcome"] = json!("FAIL");
+                                    if let Some(problems) = first["problems"].as_array_mut() { problems.extend(failed); }
+                                    a.outcome = "FAIL".into();
+                                }
                             }
                         }
                         db.update_run(run.id, &[("error", opt_text((!reasons.is_empty()).then(|| reasons.join("\n"))))])?;
@@ -496,7 +503,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                 db.update_run(run.id, &[("error", text(before.map_or_else(|| unread.clone(), |b| format!("{b}\n{unread}"))))])?;
             }
             let error = db.run(run.id)?.and_then(|r| r.error).filter(|e| !e.is_empty());
-            let status = if error.is_some() && !has_verdict(judged.as_ref()) { "failed" } else { "done" };
+            let status = if error.is_some() && !has_verdict(judged.as_ref()) && !explicit_judgment(judged.as_ref()) { "failed" } else { "done" };
             db.update_run(
                 run.id,
                 &[
@@ -823,6 +830,20 @@ fn plan_snapshot(raw: &str) -> Option<Value> {
     Some(json!({ "checks": checks }))
 }
 
+/// Required alongside checks finish reported with their own nonzero exit. One that did not finish
+/// (no exit) proves nothing about the change.
+fn required_failures(result: Option<&Value>) -> Vec<String> {
+    result.and_then(|r| r["alongside"].as_array()).into_iter().flatten()
+        .filter(|a| a["required"] == true)
+        .filter_map(|a| a["exit"].as_u64().filter(|e| *e != 0).map(|e| format!("alongside check \"{}\" exited {e}", cut(a["name"].as_str().unwrap_or("?"), 200))))
+        .collect()
+}
+
+/// A judgment gespann made itself (an interrupted test): the run reached a result, it did not break off.
+fn explicit_judgment(judged: Option<&Value>) -> bool {
+    judged.is_some_and(|j| j["complete"] == false && matches!(j["outcome"].as_str(), Some("BLOCKED" | "FAIL")))
+}
+
 fn completed_check(result: Option<&Value>) -> bool {
     matches!(result.and_then(Value::as_str), Some("pass" | "fail" | "blocked" | "not_applicable"))
 }
@@ -884,6 +905,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         // The test on the base branch only says why it could not confirm a mark; the run's error stays the PR's.
         error = Some(e);
     }
+    let tester_error = error.is_some();
 
     if claims.is_none() {
         stage(cx, run.id, n, Stage::Verdict).await;
@@ -967,7 +989,12 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         }
         let plans = cx.ctx.db.step_get(cx.jr.job_id, &k("tester.plans"))?
             .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok()).unwrap_or_default();
-        Some(json!({"outcome":"BLOCKED", "verdict":null, "problems":[reason], "complete":false,
+        // A required alongside check that ran to its own nonzero exit fails the run, even when the
+        // tester stopped: finish acknowledged that FAIL for this run.
+        let required = if tester_error && acknowledged(&fin, gid, "FAIL") { required_failures(parsed.as_ref()) } else { vec![] };
+        let outcome = if required.is_empty() { "BLOCKED" } else { "FAIL" };
+        let problems: Vec<String> = std::iter::once(reason.clone()).chain(required).collect();
+        Some(json!({"outcome":outcome, "verdict":null, "problems":problems, "complete":false,
             "partialChecks": partial_checks(&plans) }))
     } else { judged };
     crate::timing::verdict_checks(n, judged.as_ref());
@@ -987,7 +1014,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
             cx.log(&format!("verdict judged and copy down after {verdict_secs} s; the videos took {} s after it", t.elapsed().as_secs()));
         }
     }
-    let outcome = if error.is_some() { "BLOCKED" } else {
+    let outcome = if error.is_some() { judged.as_ref().and_then(|j| j["outcome"].as_str()).filter(|o| *o == "FAIL").unwrap_or("BLOCKED") } else {
         parsed.as_ref().and_then(|r| r["outcome"].as_str()).unwrap_or("BLOCKED")
     }.to_string();
     cx.note(&k("log.verdict"), &format!("verdict: {outcome}")).await;

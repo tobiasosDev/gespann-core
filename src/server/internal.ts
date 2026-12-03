@@ -357,6 +357,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
   });
 
   app.post("/internal/runs/:id/report", async (c) => {
+    // Reading the run settles a PASS its journal does not back (`settleUnbackedPass`), for Lite too.
     const found = runOf(c);
     if (!found) return notFound(c, "run");
     // No check, no comment, no gate: the calling agent reads the result over MCP.
@@ -364,7 +365,12 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const body = await c.req.json<{ jobId?: number; judged?: Judged | null; files?: string[] }>();
     const jobId = Number(body.jobId);
     const log = (s: string) => (Number.isInteger(jobId) && jobId > 0 ? db.appendLog(jobId, s) : undefined);
-    await report(d, found.p, found.run, body.judged ?? null, Array.isArray(body.files) ? body.files : [], log);
+    // The stored result replaces what an older worker sent when the server had to settle it.
+    const settled = found.run.outcome === "BLOCKED" && body.judged?.outcome === "PASS" && body.judged?.complete !== false;
+    const judged = settled ? (JSON.parse(found.run.verdict ?? "null") as Judged | null) : (body.judged ?? null);
+    const files = settled ? (JSON.parse(found.run.files) as string[]) : Array.isArray(body.files) ? body.files : [];
+    if (settled) log("the worker reported a PASS its tester or finish did not back: reported as BLOCKED");
+    await report(d, found.p, found.run, judged, files, log);
     return c.json({});
   });
 

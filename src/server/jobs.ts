@@ -239,7 +239,9 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   const titles = trackerTitles(p, currentRun, judged);
   const body = runComment(d.config.baseUrl, currentRun, judged, files, gateText, d.db.jobOfRun(run.id)?.log, titles, d.db);
   const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
-  const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
+  // A required check that failed on its own is a tested FAIL, even when the tester stopped before a verdict.
+  const tested = !conflict && (!!judged?.verdict || (outcome === "FAIL" && judged?.complete === false));
+  const conclusion = checkConclusion({ outcome, tested, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
   const checkId = stored?.check_run_id ?? run.check_run_id;
   const skip = checkId && !obsolete ? await ciSkipCheck(d, p, currentRun) : undefined;
   const summary = checkId && !obsolete && !skip ? (body + await earlierCiFailures(d, p, run)).slice(0, 60_000) : "";
