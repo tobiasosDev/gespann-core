@@ -21,9 +21,10 @@ export function recordCapture(work: string, file: string): void {
     const progress = JSON.parse(readFileSync(join(work, "progress.json"), "utf8"));
     const active = (progress.checks as Observation[]).filter((c) => c.result === "running");
     if (active.length !== 1 || !active[0]?.expect) return;
-    if (active[0].flag) {
+    if (active[0].flag && existsSync(join(work, "capture-flags.jsonl"))) {
       const switches = readFileSync(join(work, "capture-flags.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
-      if (switches.reverse().find((entry) => entry.key === active[0]?.flag)?.state !== active[0].state) return;
+      const last = switches.reverse().find((entry) => entry.key === active[0]?.flag);
+      if (last && last.state !== active[0].state) return;
     }
     const bytes = digest(file);
     if (!bytes) return;
