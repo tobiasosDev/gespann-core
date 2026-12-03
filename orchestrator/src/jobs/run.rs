@@ -456,7 +456,8 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     let sizes = viewports_of(&web_viewports(&db.project(p.id)?.unwrap_or_else(|| p.clone()))).len();
     let out = format!("{dir}/out");
     let dedupe = sizes < 2 && !tests_a_flag(a.judged.as_ref());
-    let col: Collected = cx.jr.step("collect", || collect(cx, b, run, &out, dedupe)).await?;
+    let first_out = format!("{first_dir}/out");
+    let col: Collected = cx.jr.step("collect", || collect(cx, b, run, &out, &first_out, dedupe)).await?;
     if cancelled() {
         return stop(cx, b, run).await;
     }
@@ -997,7 +998,12 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         .await?;
     let fork = if run.fork { " --fork" } else { "" };
     let data = data.map(|d| format!(" --data {}", q(d))).unwrap_or_default();
-    let prepare = with_env(b, &format!("cd {} && gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
+    let previous = if n == 2 {
+        format!(" --previous-attempt {}", q(&format!("{}/runs/{}", b.gespann, gespann_ids(run).0)))
+    } else {
+        String::new()
+    };
+    let prepare = with_env(b, &format!("cd {} && gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data}{previous} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
     let prep = long_prepare(cx, b, &k("prepare"), &prepare, gid, &cancelled).await;
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
@@ -1195,7 +1201,9 @@ struct Collected {
 
 /// Copies the run's proof to the server. Screenshots of the same screen are copied once; `alias`
 /// maps each skipped one to the screenshot that was kept.
-async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, dedupe: bool) -> Result<Collected> {
+async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, dedupe: bool) -> Result<Collected> {
+    const PROXY_EVENTS: &str = "proxy-events.jsonl";
+    const FIRST_PROXY_EVENTS: &str = "first-proxy-events.jsonl";
     let sb = cx.sb();
     // Names and sizes with POSIX tools only: a Mac's BSD find has no -printf.
     let ls = sb.exec(&b.id, &list_command(out), 30).await?;
@@ -1206,7 +1214,7 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, dedupe: bool) -> Re
     }
     let valid = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     // A tester's file must not replace an image of the PR or its issues on the server.
-    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json")).collect();
+    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json" || f == PROXY_EVENTS)).collect();
     // The GIF of the tester's path is no screenshot: it never stands in for one.
     let images: Vec<String> = all.iter().filter(|f| is_image(f) && *f != GIF).cloned().collect();
     let thumbs = if dedupe && !images.is_empty() { sb.exec(&b.id, &format!("cd {} && {{ {}; }}", q(out), thumb_command(&images)), 120).await.ok() } else { None };
@@ -1216,12 +1224,23 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, dedupe: bool) -> Re
     }
     // The recording first, then its GIF: the run's main proof must not fall behind a long list of screenshots.
     let mut names: Vec<String> = all.into_iter().filter(|f| !alias.contains_key(f)).collect();
+    // The repaired verdict may still report checks from the first attempt.
+    if out != first_out {
+        let first_events = format!("{first_out}/{PROXY_EVENTS}");
+        let file = q(&first_events);
+        let cmd = format!(r#"if [ -f {file} ] && [ ! -L {file} ]; then wc -c < {file}; fi"#);
+        let ls = sb.exec(&b.id, &cmd, 30).await?;
+        if ls.stdout.trim().parse::<u64>().is_ok_and(|size| size <= MAX_FILE) {
+            names.push(FIRST_PROXY_EVENTS.to_string());
+        }
+    }
     names.sort_by_key(|f| (!is_video(f), f != GIF));
     let dir = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
     std::fs::create_dir_all(&dir)?;
     let downloads: Vec<(String, Result<Vec<u8>>)> = stream::iter(names.iter().take(MAX_FILES).cloned())
         .map(|f| async move {
-            let data = sb.download(&b.id, &format!("{out}/{f}")).await;
+            let path = if f == FIRST_PROXY_EVENTS { format!("{first_out}/{PROXY_EVENTS}") } else { format!("{out}/{f}") };
+            let data = sb.download(&b.id, &path).await;
             (f, data)
         })
         .buffered(4)

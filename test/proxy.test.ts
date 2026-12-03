@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type RequestListener } from "node:http";
 import { connect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -79,8 +79,8 @@ test("recipe: a proxy is a preset or a mapping, checked like every other field",
   const base = (access: string) => `version: 1\ntrigger: { paths: ["**"] }\nenv: { up: "true", down: "true", url: "http://127.0.0.1:1/" }\naccess:\n${access}`;
   const r = parseRecipe(base(`  - { name: ANTHROPIC_API_KEY, about: Anthropic, paths: ["lib/ai/**"], proxy: anthropic }\n`));
   assert.deepEqual(r.access[0]?.proxy, { upstream: "https://api.anthropic.com", url: "ANTHROPIC_BASE_URL", auth: "x-api-key", live: "miss", budget: 50, ignore: [] });
-  const m = parseRecipe(base(`  - name: OPENAI_API_KEY\n    about: OpenAI\n    paths: ["lib/**"]\n    proxy: { preset: openai, url: AI_URL, recordings: .gespann/recordings/openai, budget: 5, live: never, ignore: [user] }\n`));
-  assert.deepEqual(m.access[0]?.proxy, { upstream: "https://api.openai.com/v1", url: "AI_URL", auth: "bearer", recordings: ".gespann/recordings/openai", live: "never", budget: 5, ignore: ["user"] });
+  const m = parseRecipe(base(`  - name: OPENAI_API_KEY\n    about: OpenAI\n    paths: ["lib/**"]\n    proxy: { preset: openai, url: AI_URL, recordings: .gespann/recordings/openai, ready: check-provider, budget: 5, live: never, ignore: [user] }\n`));
+  assert.deepEqual(m.access[0]?.proxy, { upstream: "https://api.openai.com/v1", url: "AI_URL", auth: "bearer", recordings: ".gespann/recordings/openai", ready: "check-provider", live: "never", budget: 5, ignore: ["user"] });
   const problems = (access: string) => {
     try {
       parseRecipe(base(access));
@@ -181,6 +181,77 @@ test("legacy corpus entries still replay with reordered queries and modern heade
     assert.equal(r.status, 200);
     assert.equal(r.headers.get("transfer-encoding"), "chunked");
     assert.equal(await r.text(), `data: ${text}\n\n`);
+  }
+});
+
+test("responses with untracked Vary dimensions or Vary: * cannot replay", async (t) => {
+  const url = await serve(t, (req, res) => {
+    res.setHeader("Vary", req.url === "/wild" ? "*" : "Accept, X-Region");
+    res.end(String(req.headers["x-region"]));
+  });
+  const d = dir();
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  const capture = await startProxy(config(url, d), KEY);
+  try {
+    for (const path of ["/region", "/wild"]) {
+      for (const region of ["east", "west"]) {
+        assert.equal(await (await fetch(capture.url + path, { headers: { "x-region": region } })).text(), region);
+      }
+    }
+    assert.deepEqual(readdirSync(join(d, "rec")), []);
+  } finally {
+    await capture.close();
+  }
+});
+
+test("old cassettes with auth failures or unknown Vary dimensions cannot replay", async (t) => {
+  const d = dir();
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  const corpus = join(d, "rec");
+  mkdirSync(corpus);
+  const entries = [
+    { status: 401, headers: {} },
+    { status: 403, headers: {} },
+    { status: 407, headers: {} },
+    { status: 200, headers: { Vary: "X-Region" } },
+    { status: 200, headers: { Vary: "Accept" } },
+    { status: 200, headers: { vary: "*" } },
+  ];
+  for (const [i, answer] of entries.entries()) {
+    writeFileSync(join(corpus, `${i}.json`), JSON.stringify({
+      request: { method: "GET", path: `/${i}`, body: "" },
+      responses: [{ ...answer, text: "do not replay" }],
+    }));
+  }
+  const proxy = await startProxy(config("http://127.0.0.1:1", d, { live: "none" }), "");
+  try {
+    for (const [i, answer] of entries.entries()) {
+      const r = await fetch(proxy.url + "/" + i, { headers: { "x-region": "west" } });
+      assert.equal(r.status, 400, JSON.stringify(answer));
+      assert.match(await r.text(), /gespann_replay_miss/);
+    }
+    assert.equal(proxy.stats.replayed, 0);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("a declared Vary header that is tracked replays only for its recorded value", async (t) => {
+  const url = await serve(t, (req, res) => {
+    res.setHeader("Vary", "aCcEpT-LaNgUaGe");
+    res.end(String(req.headers["accept-language"]));
+  });
+  const d = dir();
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  const capture = await startProxy(config(url, d), KEY);
+  try {
+    for (const language of ["en", "fr", "en"]) {
+      assert.equal(await (await fetch(capture.url, { headers: { "accept-language": language } })).text(), language);
+    }
+    assert.equal(capture.stats.live, 2);
+    assert.equal(capture.stats.replayed, 1);
+  } finally {
+    await capture.close();
   }
 });
 
@@ -446,7 +517,7 @@ test("prepare: a PR from a fork gets recordings only, whatever key is stored", a
     writeFileSync(keys, JSON.stringify({ AI_KEY: KEY }));
     assert.ok((await prepare(c, r, [], keys, true)).ok);
     assert.equal(p.calls().length, 0, "a fork's call never reaches the provider");
-    const [event] = readFileSync(join(c.out, "proxy-events", "AI_KEY.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const [event] = readFileSync(join(c.out, "proxy-events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
     assert.equal(event.type, "replay_miss");
     assert.match(readFileSync(join(c.work, "answer"), "utf8"), /gespann_replay_miss/);
     writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
@@ -459,6 +530,77 @@ test("prepare: a PR from a fork gets recordings only, whatever key is stored", a
     assert.doesNotMatch(comment, /Tested against a fake/);
   } finally {
     await p.close();
+  }
+});
+
+test("prepare: a repair replays the first attempt's recordings even for changed provider code", async (t) => {
+  const p = await providerProcess();
+  t.after(p.close);
+  const first = repo("lib/ai/client.ts");
+  t.after(() => rmSync(first.root, { recursive: true, force: true }));
+  const r = parseRecipe(recipe(p.url));
+  const keys = join(first.root, "keys.json");
+  const run = async (c: RunContext) => {
+    writeFileSync(keys, JSON.stringify({ AI_KEY: KEY }));
+    try {
+      const prepared = await prepare(c, r, [], keys);
+      assert.ok(prepared.ok, prepared.error);
+      return JSON.parse(readFileSync(join(c.work, "answer"), "utf8"));
+    } finally {
+      writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
+      await finish(c, r, 1000);
+    }
+  };
+  assert.equal((await run(first)).answer, "call 1");
+  const next = join(first.root, "repair");
+  const second = { ...first, run: "abcdef012345", work: join(next, "work"), out: join(next, "out"), previousAttempt: join(first.root, "run") };
+  assert.equal((await run(second)).answer, "call 1");
+  assert.equal(p.calls().length, 1);
+});
+
+test("prepare: a configured consumer probe must reach the proxy before testing", async (t) => {
+  for (const reachable of [false, true]) {
+    const c = repo("web/page.tsx");
+    t.after(() => rmSync(c.root, { recursive: true, force: true }));
+    const r = parseRecipe(recipe("http://127.0.0.1:1/v1"));
+    // Use the advertised URL in a separate process, after env.up gave it to the consumer.
+    const host = reachable ? '$(cut -d" " -f1 "$GESPANN_WORK/seen")' : "http://127.0.0.1:1";
+    r.access[0]!.proxy = { ...r.access[0]!.proxy!, ready: `address="${host}"; curl -fsS "${"$"}{address%/v1}/__gespann/health"` };
+    try {
+      const prepared = await prepare(c, r, [], undefined, true);
+      assert.equal(prepared.ok, reachable, prepared.error);
+      if (!reachable) assert.match(prepared.error ?? "", /consumer of AI provider could not reach its recording proxy/);
+    } finally {
+      await finish(c, r, 1000);
+    }
+  }
+});
+
+test("proxy faults identify the check active when the request started", { timeout: 5000 }, async (t) => {
+  const d = dir();
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  const progress = join(d, "progress.json");
+  let received: (release: () => void) => void;
+  const inFlight = new Promise<() => void>((resolve) => { received = resolve; });
+  const url = await serve(t, (req, res) => {
+    res.writeHead(403);
+    if (req.url === "/slow") received(() => res.end());
+    else res.end();
+  });
+  const cfg = { ...config(url, d, { live: "all" }), progress };
+  const proxy = await startProxy(cfg, KEY);
+  try {
+    await (await fetch(proxy.url + "/fast")).text();
+    writeFileSync(progress, JSON.stringify({ checks: [{ result: "pass" }, { id: "check-b", result: "running" }] }));
+    const pending = fetch(proxy.url + "/slow");
+    const release = await inFlight;
+    writeFileSync(progress, JSON.stringify({ checks: [{ result: "pass" }, { result: "fail" }, { result: "running" }] }));
+    release();
+    await (await pending).text();
+    assert.deepEqual(events(d).map((e) => e.check), [null, { position: 2, id: "check-b" }]);
+    assert.ok(events(d).every((e) => e.type === "auth_failure"));
+  } finally {
+    await proxy.close();
   }
 });
 

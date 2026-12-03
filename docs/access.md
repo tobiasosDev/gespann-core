@@ -36,7 +36,7 @@ A fake is easy for a payment or mail provider: the app needs an answer of the ri
 2. A call without one goes to the real provider with the project's key, while the run's `budget` lasts. The run keeps replayable answers in `$GESPANN_OUT/recordings/<name>/`. Review these before adding them to the repo corpus for future runs.
 3. Without a key, past the budget, or for a PR from a fork, the call fails with an error of type `gespann_replay_miss` or `gespann_budget` (HTTP 400, so no SDK retries it). Its request is left in `$GESPANN_WORK/misses/<name>/`, and the tester marks a check that depends on it blocked, not failed.
 
-A PR that changes the service's code (`paths`) sends every call to the real provider when it has a key and budget, including with `live: never`.
+A PR that changes the service's code (`paths`) sends every call on its first attempt to the real provider when it has a key and budget, including with `live: never`. A retry after a recipe repair can replay eligible answers captured in the first attempt, if the provider address, authentication header and request matching rules still agree. These answers stay within the run.
 
 ```yaml
 access:
@@ -64,14 +64,21 @@ Two calls match by method, path, query, body and selected headers. Query paramet
 
 Header matching includes `Accept`, `Accept-Charset`, `Accept-Language` and `Content-Type`, as well as `API-Version`, `X-API-Version`, `Anthropic-Version`, `Anthropic-Beta`, `Anthropic-Workspace-Id`, `OpenAI-Beta`, `OpenAI-Organization` and `OpenAI-Project`. These can select a media type, feature set or account scope. Credential headers, including the configured `auth` header, are excluded. The proxy also removes recognized credential fields from recorded queries, JSON requests and URL-encoded forms and redacts known keys from recordings. [HTTP content negotiation](https://www.rfc-editor.org/rfc/rfc9110.html#section-12), [Anthropic beta headers](https://platform.claude.com/docs/en/api/beta-headers), [OpenAI API errors](https://developers.openai.com/api/docs/guides/agents-api/errors).
 
-Calls have a 60-second deadline and a 16 MiB limit on each request and decoded response body. Server-sent events (SSE) are forwarded as they arrive and replay as a stream. If a stream hits a limit after it starts, the proxy closes it and discards the partial recording. The proxy reports upstream 401 and 403 responses and recognized authentication errors in JSON or SSE as auth failures and leaves them out of the recordings.
+The proxy records responses with `Vary` only when it can match every named header. Responses with `Vary: *` or an untracked header can be served live within the configured budget. Older recordings with `Vary` must be recaptured to verify their header matching.
 
-For each service, `$GESPANN_OUT/proxy-events/<name>.jsonl` contains timestamped `replay_miss`, `auth_failure`, `timeout` and `oversize` events. A replay miss is logged even when a live fallback succeeds. Each event gives the reason, the request method and path, and the closest recording if one exists. It identifies differing query and header names and whether the method, path or body differed.
+Calls have a 60-second deadline and a 16 MiB limit on each request and decoded response body. Server-sent events (SSE) are forwarded as they arrive and replay as a stream. If a stream hits a limit after it starts, the proxy closes it and discards the partial recording. Responses with status 401, 403 or 407 and recognized authentication errors in JSON or SSE are ineligible for replay, including from older recordings.
+
+`proxy-events.jsonl` is a run artifact with timestamped `replay_miss`, `auth_failure`, `timeout` and `oversize` events. If the repaired attempt's result stands, `first-proxy-events.jsonl` keeps events from the first attempt. Each event gives the service, reason, request method and path, the active check's position in `progress.json` when the request began, and the closest recording if one exists. A replay miss with a successful live fallback or a fault unrelated to the check is informational.
 
 ### Setting it up (for agents)
 
 1. Find the HTTP APIs the app calls whose answers shape what a user sees. Check that the app reads each one's base address from an environment variable; most SDKs do (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`). If not, make the address configurable, with the provider's address as the default, so production does not change.
-2. Add the `access` entry with a `proxy` as above, and pass `url` and `name` through to the app in `env.up` (for Docker Compose, in the service's `environment`). The proxy listens on 127.0.0.1; a container reaches it with `network_mode: host`.
+2. Add the `access` entry with a `proxy` as above, and pass `url` and `name` through to the app in `env.up` (for Docker Compose, in the service's `environment`). The proxy listens on 127.0.0.1. For a container on Linux, use `network_mode: host` or arrange a route to that loopback listener. Set `proxy.ready` to a command that runs after `env.up` and only succeeds if the consumer can reach `/__gespann/health` on the proxy origin. For example, for a Compose service with Node and `SEARCH_BASE_URL` in its environment:
+
+   ```sh
+   docker compose -p "verify-$GESPANN_RUN" exec -T web node -e 'fetch(new URL("/__gespann/health", process.env.SEARCH_BASE_URL)).then(async r => { if (!r.ok || !(await r.json()).ok) process.exitCode = 1 })'
+   ```
+
 3. Record a starting set: run the app locally against `gespann proxy anthropic --recordings .gespann/recordings/anthropic --key-env ANTHROPIC_API_KEY`, click through the main flows, and commit the directory. Check it first: a recording holds the request and the answer, so leave out any call with personal data.
 4. Store a test key with a small budget on the project's Setup page. Without one, the run replays and misses.
 

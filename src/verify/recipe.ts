@@ -246,7 +246,7 @@ function step(r: Reader, extra: string[] = []): Step {
 
 /**
  * `proxy: anthropic` (a preset) or a mapping: `upstream`, `url` and `auth`, or a `preset` that fills
- * them, plus `recordings`, `live`, `budget`, `ignore`.
+ * them, plus `recordings`, `ready`, `live`, `budget`, `ignore`.
  */
 function proxySpec(a: Reader, problems: string[]): ProxySpec | undefined {
   const at = a.path("proxy");
@@ -264,7 +264,7 @@ function proxySpec(a: Reader, problems: string[]): ProxySpec | undefined {
   }
   const r = a.obj("proxy");
   if (!r) return undefined;
-  r.fields(["preset", "upstream", "url", "auth", "recordings", "live", "budget", "ignore"]);
+  r.fields(["preset", "upstream", "url", "auth", "recordings", "ready", "live", "budget", "ignore"]);
   const presetName = r.str("preset");
   const preset = presetName ? PRESETS[presetName] : undefined;
   if (presetName && !preset) problems.push(`${at}.preset: unknown preset "${presetName}"; known: ${known}`);
@@ -278,6 +278,7 @@ function proxySpec(a: Reader, problems: string[]): ProxySpec | undefined {
   if (!auth) problems.push(`${at}.auth: required (bearer, or the header that carries the key), or a preset`);
   else if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(auth)) problems.push(`${at}.auth: bearer, or a header name such as x-api-key`);
   const recordings = r.str("recordings");
+  const ready = r.str("ready");
   if (recordings && (recordings.startsWith("/") || recordings.split("/").includes(".."))) problems.push(`${at}.recordings: a repo-relative directory`);
   const live = r.str("live") ?? "miss";
   if (live !== "miss" && live !== "never") problems.push(`${at}.live: miss or never`);
@@ -286,6 +287,7 @@ function proxySpec(a: Reader, problems: string[]): ProxySpec | undefined {
     url: url ?? "",
     auth: auth ?? "",
     ...(recordings ? { recordings } : {}),
+    ...(ready ? { ready } : {}),
     live: live === "never" ? "never" : "miss",
     budget: Math.floor(r.num("budget", 50)),
     ignore: r.strings("ignore"),

@@ -24,6 +24,8 @@ export interface ProxySpec {
   auth: string;
   /** Repo-relative directory of recorded answers, replayed first. */
   recordings?: string;
+  /** Command that checks the proxy from the service using it, after env.up. */
+  ready?: string;
   /**
    * When the real provider answers on a PR that does not change the service's code: `miss` (the
    * default), a call without a recording, while the budget lasts; `never`, no call at all. A PR that
@@ -55,6 +57,8 @@ export interface ProxyConfig {
   ignore: string[];
   /** Directories with recordings, read in order; the first holds the repo's. */
   read: string[];
+  /** Recordings from the first attempt, also eligible in live-all mode. */
+  carry?: string;
   /** Where new recordings go. */
   write?: string;
   /** Where a call without a recording leaves its request. */
@@ -63,6 +67,8 @@ export interface ProxyConfig {
   stats?: string;
   /** JSONL file for faults in this run. */
   events?: string;
+  /** Tester progress used to identify the active check at request start. */
+  progress?: string;
   timeoutMs?: number;
   maxBytes?: number;
   port?: number;
@@ -96,6 +102,8 @@ interface RecordedRequest {
 interface Recording {
   request: RecordedRequest;
   responses: Recorded[];
+  /** The recorded request headers describe what the proxy forwarded to the provider. */
+  varyChecked?: true;
 }
 
 export type ProxyEventType = "replay_miss" | "auth_failure" | "timeout" | "oversize";
@@ -200,11 +208,54 @@ function readRecording(file: string): Recording | undefined {
     const r = JSON.parse(readFileSync(file, "utf8")) as Recording;
     if (typeof r.request?.method === "string" && typeof r.request.path === "string" && typeof r.request.body === "string"
       && Array.isArray(r.responses) && r.responses.length && r.responses.every((response) =>
-        response && Number.isInteger(response.status) && response.status >= 200 && response.status <= 599 && response.headers
+        response && Number.isInteger(response.status) && response.status >= 200 && response.status <= 599
+        && response.headers && typeof response.headers === "object" && !Array.isArray(response.headers)
+        && Object.values(response.headers).every((value) => typeof value === "string")
         && (response.frames === undefined || (Array.isArray(response.frames) && response.frames.every((frame) => typeof frame === "string"))),
       )) return r;
   } catch {
     // A missing or broken recording counts as none.
+  }
+}
+
+const authStatus = (status: number) => status === 401 || status === 403 || status === 407;
+
+/** A response that varies on an untracked header cannot be replayed safely. */
+function tracksVary(vary: string | null, tracked: Set<string>): boolean {
+  return !vary || vary.toLowerCase().split(",").every((name) => {
+    const field = name.trim();
+    return !field || tracked.has(field);
+  });
+}
+
+function replayable(rec: Recording, tracked: Set<string>, credentialField: (name: string) => boolean): boolean {
+  return rec.responses.every((answer) => {
+    if (authStatus(answer.status)) return false;
+    const vary = Object.entries(answer.headers).filter(([name]) => name.toLowerCase() === "vary").map(([, value]) => value).join(",");
+    if (vary && (!rec.varyChecked || !rec.request.headers || !tracksVary(vary, tracked))) return false;
+    // Released cassettes may also contain provider-specific errors with a non-auth HTTP status.
+    if (rec.varyChecked) return true;
+    const body = recordedBody(answer).toString("utf8");
+    const frames = answer.frames ?? (isSse(answer.headers["content-type"]) ? body.split(/(?:\r?\n){2}/) : undefined);
+    return frames
+      ? !frames.some((frame) => inspectAnswer(sseData(frame), credentialField).auth)
+      : !inspectAnswer(body, credentialField).auth;
+  });
+}
+
+function activeCheck(progress: string | undefined): { position: number; id?: string } | null {
+  if (!progress) return null;
+  try {
+    const p = JSON.parse(readFileSync(progress, "utf8")) as { checks?: { result?: unknown; id?: unknown }[] };
+    if (!Array.isArray(p.checks)) return null;
+    const running = p.checks.flatMap((check, index) => check?.result === "running" ? [index] : []);
+    if (running.length !== 1) return null;
+    const index = running[0] as number;
+    const id = p.checks[index]?.id;
+    return { position: index + 1, ...(typeof id === "string" && /^[\w.-]{1,128}$/.test(id) ? { id } : {}) };
+  } catch {
+    // Progress might not exist yet, or the tester may be writing it.
+    return null;
   }
 }
 
@@ -418,6 +469,8 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
   const authHeader = cfg.auth.toLowerCase() === "bearer" ? "authorization" : cfg.auth.toLowerCase();
   const credentialHeaders = new Set([...CREDENTIALS, authHeader]);
   const credentialField = (name: string) => credentialHeaders.has(name.toLowerCase()) || CREDENTIAL_FIELDS.test(name);
+  const tracked = new Set(VARIANT_HEADERS.filter((name) => !credentialHeaders.has(name)));
+  const eligible = (rec: Recording) => replayable(rec, tracked, credentialField);
   const stats: ProxyStats = { replayed: 0, live: 0, missed: 0, overBudget: 0 };
   const seen = new Map<string, number>();
   const saveStats = () => {
@@ -427,17 +480,18 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
   for (const d of [cfg.write, cfg.misses, cfg.events && dirname(cfg.events)]) if (d) mkdirSync(d, { recursive: true });
 
   const variants = new Map<string, string>();
+  const carried = new Map<string, string>();
   const variantBases = new Set<string>();
   const legacy = new Map<string, string>();
   const legacyFiles = new Map<string, string>();
   const candidates = new Map<string, RecordedRequest>();
-  for (const dir of cfg.read) {
+  for (const dir of new Set([...(cfg.carry ? [cfg.carry] : []), ...cfg.read])) {
     if (!existsSync(dir)) continue;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       const file = join(dir, entry.name);
       const rec = readRecording(file);
-      if (!rec) continue;
+      if (!rec || !eligible(rec)) continue;
       const r = rec.request;
       const request = r.headers === undefined
         ? describeRequest(r.method, r.path, Buffer.from(r.body), cfg.ignore, undefined, credentialField, new Set([secret]))
@@ -451,6 +505,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
         const id = variantKey(request);
         variantBases.add(base);
         if (!variants.has(id)) variants.set(id, file);
+        if (dir === cfg.carry && !carried.has(id)) carried.set(id, file);
       }
       candidates.set(file, { ...request, body: "" });
     }
@@ -461,7 +516,9 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
   function record(id: string, nth: number, request: RecordedRequest, answer: Recorded) {
     if (!cfg.write) return;
     const file = fileOf(cfg.write, id);
-    const rec = readRecording(file) ?? { request, responses: [] };
+    const previous = readRecording(file);
+    const rec: Recording = previous?.varyChecked && variantKey(previous.request) === id && eligible(previous)
+      ? previous : { request, responses: [], varyChecked: true };
     const orders = written.get(id) ?? [];
     const later = orders.findIndex((order) => order > nth);
     const at = later < 0 ? orders.length : later;
@@ -486,6 +543,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
     if (target?.origin !== upstream.origin) return refuse(res, "gespann_proxy", "the request target must be a path on the provider");
 
     const startedAt = new Date().toISOString();
+    const check = activeCheck(cfg.progress);
     const deadline = AbortSignal.timeout(timeoutMs);
     const disconnected = new AbortController();
     res.once("close", () => disconnected.abort());
@@ -495,23 +553,26 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
       const value = headerValue(req.headers, name);
       if (value) secrets.add(value.replace(/^(?:Bearer|Basic) /i, ""));
     }
+    const drop = new Set(["host", "accept-encoding", ...TRANSFER, ...credentialHeaders, ...connectionHeaders(headerValue(req.headers, "connection"))]);
     const dimensions: Record<string, string> = {};
-    for (const name of VARIANT_HEADERS) {
+    for (const name of tracked) {
       const value = headerValue(req.headers, name);
-      if (value !== undefined && !credentialHeaders.has(name)) dimensions[name] = value;
+      if (value !== undefined && !drop.has(name)) dimensions[name] = value;
     }
     let request = describeRequest(method, path, Buffer.alloc(0), cfg.ignore, dimensions, credentialField, secrets);
     let id = variantKey(request);
     const event = (type: ProxyEventType, reason: string, status?: number) => {
       if (!cfg.events) return;
       appendFileSync(cfg.events, `${JSON.stringify({
-        timestamp: new Date().toISOString(), startedAt, service: cfg.name, type, reason, status,
+        timestamp: new Date().toISOString(), startedAt, service: cfg.name, type, reason, status, check,
         call: id.slice(0, 16), request: eventRequest(request), nearest: nearest(request, candidates.values()),
       })}\n`, { mode: 0o600 });
     };
     try {
       const body = await readBody(req, maxBytes, signal);
       request = describeRequest(method, path, body, cfg.ignore, dimensions, credentialField, secrets);
+      const matchable = Object.entries(dimensions).every(([name, value]) => !value.includes("[key]") && request.headers?.[name] === value)
+        && ![...tracked].some((name) => drop.has(name));
       const base = baseKey(request);
       id = variantKey(request);
       const oldFile = cfg.live !== "all" && !variantBases.has(base)
@@ -521,9 +582,9 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
       const nth = seen.get(sequence) ?? 0;
       seen.set(sequence, nth + 1);
 
-      const file = cfg.live === "all" ? undefined : variants.get(id) ?? oldFile;
+      const file = matchable ? (cfg.live === "all" ? carried.get(id) : variants.get(id) ?? oldFile) : undefined;
       const recorded = file && readRecording(file);
-      if (recorded) {
+      if (recorded && eligible(recorded) && (file === oldFile || variantKey(recorded.request) === id)) {
         stats.replayed++;
         saveStats();
         // The n-th identical call gets the n-th recorded answer, or the last one (a retry after it).
@@ -553,7 +614,6 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
 
       stats.live++;
       saveStats();
-      const drop = new Set(["host", "accept-encoding", ...TRANSFER, ...credentialHeaders, ...connectionHeaders(headerValue(req.headers, "connection"))]);
       const headers: Record<string, string> = {};
       for (const name of Object.keys(req.headers)) {
         const value = headerValue(req.headers, name);
@@ -567,7 +627,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
         const status = r.status >= 400 ? r.status : 502;
         refuse(res, "gespann_upstream_auth", `${cfg.name} rejected the proxy's credentials. Check the service key and its permissions.`, status);
       };
-      if (r.status === 401 || r.status === 403 || r.status === 407) {
+      if (authStatus(r.status)) {
         authFailure();
         await r.body?.cancel();
         return;
@@ -579,7 +639,7 @@ export async function startProxy(cfg: ProxyConfig, secret: string): Promise<Runn
         if (!responseDrop.has(k) && !credentialField(k)) kept[k] = redact(v, safeSecrets);
       });
       const chunks = responseChunks(r.body, maxBytes);
-      const canRecord = cfg.write !== undefined && r.status < 500 && r.status !== 429;
+      const canRecord = cfg.write !== undefined && r.status < 500 && r.status !== 429 && matchable && tracksVary(r.headers.get("vary"), tracked);
       if (isSse(r.headers.get("content-type"))) {
         const frames: string[] = [];
         let save = canRecord;

@@ -199,6 +199,8 @@ async function cmdVerify(root: string, args: Args) {
   const sub = args._[1];
   if (sub === "prepare") {
     const ctx = runContext(root, args, true);
+    const previous = str(args, "previous-attempt");
+    if (previous) ctx.previousAttempt = resolve(previous);
     const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true, str(args, "data"));
     say(JSON.stringify({ ...p, run: ctx.run, work: ctx.work, out: ctx.out }));
     // The copy runs on without this process: a handle a recipe's daemon left open must not keep the
