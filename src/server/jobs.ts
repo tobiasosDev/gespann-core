@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { alertJobEnded } from "./alerts.ts";
 import { conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
-import type { Db, Job, Project, Run } from "./db.ts";
+import { type Db, type Job, MAX_PUBLICATION_ATTEMPTS, type Project, type Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
 import { applyGate, approvedCheck, approvedHead, gated, gateLine, gateState, type GateState, runComment, upsertComment, withPrLock } from "./gate.ts";
 import { type Github, GithubError, type LinkedIssue, type OtherChecks } from "./github.ts";
@@ -111,12 +111,15 @@ export async function publishRun(d: ReportDeps, id: number, locked = false, log:
     const attempt = d.db.takeRunPublication(id);
     if (!attempt) return;
     try {
-      await publishOnce(d, p, d.db.run_(id) ?? run, attempt.tries > 1, log);
+      await publishOnce(d, p, d.db.run_(id) ?? run, attempt.tries, log);
       d.db.finishRunPublication(id, attempt);
     } catch (err) {
-      const blocked = err instanceof GithubError && (err.status === 401 || err.status === 422 || (err.status === 403 && /permission|resource not accessible/i.test(err.message)));
-      const message = blocked ? `GitHub rejected the check or PR update (${err.status}). Check the GitHub App's access and permissions, then rerun the test.` : errText(err).slice(0, 400);
-      d.db.retryRunPublication(id, attempt.tries, message, blocked);
+      const permanent = permanentPublicationError(err);
+      const exhausted = attempt.tries >= MAX_PUBLICATION_ATTEMPTS;
+      const message = permanent ?? (exhausted
+        ? `GitHub publication stopped after ${MAX_PUBLICATION_ATTEMPTS} attempts. Last error: ${errText(err).slice(0, 220)}. Rerun the test to try again.`
+        : errText(err).slice(0, 400));
+      d.db.retryRunPublication(id, attempt.tries, message, !!permanent || exhausted);
       log(message);
     }
   };
@@ -124,22 +127,32 @@ export async function publishRun(d: ReportDeps, id: number, locked = false, log:
   else await withPrLock(p, run.pr, publish);
 }
 
-async function publishOnce(d: ReportDeps, p: Project, run: Run, retry: boolean, log: (s: string) => void): Promise<void> {
+function permanentPublicationError(err: unknown): string | null {
+  if (!(err instanceof GithubError)) return null;
+  if (err.status === 404 || err.status === 410) return `GitHub could not find the resource (${err.status}). Check that the repository and PR are accessible, then rerun the test.`;
+  if (err.status === 403 && /locked/i.test(err.message)) return "GitHub rejected the PR comment (403). Unlock the conversation, then rerun the test.";
+  if (err.status === 401 || err.status === 422 || (err.status === 403 && /permission|resource not accessible/i.test(err.message))) {
+    return `GitHub rejected the check or PR update (${err.status}). Check the GitHub App's access and permissions, then rerun the test.`;
+  }
+  return null;
+}
+
+async function publishOnce(d: ReportDeps, p: Project, run: Run, tries: number, log: (s: string) => void): Promise<void> {
+  const owns = () => d.db.ownsRunPublication(run.id, tries);
+  const retry = tries > 1;
   const gh = d.github();
   const detailsUrl = `${d.config.baseUrl}/runs/${run.id}`;
   const externalId = createHash("sha256").update(run.token).digest("hex");
   if (!run.check_run_id) {
-    const newer = d.db.runForHead(p.id, run.pr, run.head);
-    // An older run's late check creation could replace the current required check for this SHA.
-    const checkId = newer && newer.id > run.id
-      ? await gh.findCheck(p.installation_id, p.repo, run.head, detailsUrl, externalId)
-      : await gh.createCheck(p.installation_id, p.repo, run.head, detailsUrl, retry, externalId);
-    if (!checkId) return;
-    d.db.updateRun(run.id, { check_run_id: checkId });
+    const check = retry || !d.db.canCreateRunCheck(run) ? await gh.findCheck(p.installation_id, p.repo, run.head, detailsUrl, externalId) : null;
+    if (!owns()) return;
+    const checkId = check ?? (d.db.canCreateRunCheck(run) ? await gh.createCheck(p.installation_id, p.repo, run.head, detailsUrl, false, externalId) : null);
+    if (!checkId || !owns()) return;
+    d.db.setPublicationCheck(run.id, tries, null, checkId);
   }
   const latest = d.db.run_(run.id) ?? run;
   if (latest.status === "done" || latest.status === "failed") {
-    await reportLocked(d, p, latest, JSON.parse(latest.verdict ?? "null") as Judged | null, JSON.parse(latest.files) as string[], log, retry);
+    await reportLocked(d, p, latest, JSON.parse(latest.verdict ?? "null") as Judged | null, JSON.parse(latest.files) as string[], log, retry, owns);
   } else if (latest.status === "cancelled") {
     const closed = /the PR was (closed|merged) before its test started/.exec(latest.error ?? "")?.[1];
     await updateRunCheck(d, p, latest, closed
@@ -157,12 +170,7 @@ async function publishOnce(d: ReportDeps, p: Project, run: Run, retry: boolean, 
 
 async function updateRunCheck(d: ReportDeps, p: Project, run: Run, fields: Parameters<Github["updateCheck"]>[3]): Promise<void> {
   if (!run.check_run_id) return;
-  try {
-    await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, fields);
-  } catch (err) {
-    if (err instanceof GithubError && err.status === 404) d.db.updateRun(run.id, { check_run_id: null });
-    throw err;
-  }
+  await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, fields);
 }
 
 export async function drainRunPublications(d: ReportDeps): Promise<void> {
@@ -174,7 +182,7 @@ export async function report(d: ReportDeps, p: Project, run: Run, judged: Judged
   await withPrLock(p, run.pr, () => reportLocked(d, p, run, judged, files, log));
 }
 
-async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: Judged | null, files: string[], log: (s: string) => void, retry = false): Promise<void> {
+async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: Judged | null, files: string[], log: (s: string) => void, retry = false, owns = () => true): Promise<void> {
   const p = d.db.project(started.id) ?? started;
   const outcome = run.outcome ?? "FAIL";
   const gate = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
@@ -188,6 +196,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   });
   const current = () => pull?.state === "open" && pull.head.sha === run.head && pull.base.ref === run.base_ref
     && d.db.runForHead(p.id, run.pr, run.head)?.id === run.id;
+  if (!owns()) return;
   if (pull && current() && gated(p, pull)) {
     try {
       state = await applyGate(gate, p, pull);
@@ -202,6 +211,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   const body = runComment(d.config.baseUrl, run, judged, files, gateText);
   const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
   const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
+  if (!owns()) return;
   await updateRunCheck(d, p, run, ciSkip && run.error
     ? { status: "completed", conclusion: "skipped", title: "Skipped: other checks failed first", summary: `${run.error[0]?.toUpperCase()}${run.error.slice(1)}. Fix them, then push or start gespann again.` }
     : {
@@ -211,8 +221,9 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
       summary: body.slice(0, 60_000),
     });
   if (followupError) throw followupError;
-  if (current() && ((outcome !== "SKIP" && judged?.verdict) || conflict || state === "failed" || state === "skipped")) {
-    d.db.updateRun(run.id, { comment_id: await upsertComment(gate, p, run.pr, body, retry) });
+  if (owns() && current() && ((outcome !== "SKIP" && judged?.verdict) || conflict || state === "failed" || state === "skipped")) {
+    const commentId = await upsertComment(gate, p, run.pr, body, retry);
+    if (owns()) d.db.updateRun(run.id, { comment_id: commentId });
   }
 }
 

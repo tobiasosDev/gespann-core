@@ -132,10 +132,8 @@ It reads `DATA_DIR`, `SESSION_SECRET` and `BASE_URL` like `gespann serve`, the s
 `SANDBOX_PROVIDER_MACOS` with the same variables prefixed `MACOS_`), plus
 `UI_URL` and `HEALTH_PORT` (default 3001, `GET /healthz`). With Docker: [self-host.md](self-host.md#run).
 
-The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions and retries check creation against the same run URL.
+The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions. For fresh legacy runs, GitHub check recovery gives the previous server two minutes to finish its request. Recovery finds checks by the run URL, then publishes any verdict or cancellation already saved.
 
-GitHub webhook deliveries are stored before acknowledgement. The web service retries failed deliveries after a restart and a redelivered test command keeps its original run.
+Webhook deliveries for connected projects are stored before acknowledgement. Ordinary PR comments are ignored. Failed deliveries are retried after a restart. The server discards payloads when a delivery succeeds or runs out of retries, and keeps IDs for up to seven days to recognize redeliveries.
 
-A saved verdict queues publication to GitHub in the same SQLite transaction. The web service retries a failed check or PR update without holding a sandbox. The run page shows permission errors that need an operator to act.
-
-Update the UI and orchestrator together when upgrading across the CI decision endpoint change. It keeps the check lookup read-only. The orchestrator records the decision, requeues a wait or ends a skip under the current job lease.
+A saved verdict queues publication to GitHub in the same SQLite transaction. The web service retries a failed check or PR update without holding a sandbox. The web service stops after 12 attempts or when GitHub permanently rejects the update. The run page shows the error so an operator can resolve it and rerun the test.

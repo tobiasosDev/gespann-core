@@ -1114,8 +1114,8 @@ export function createApp(d: AppDeps): Hono<Env> {
     // Every event that names the repository says whether it is private; it can switch either way.
     const repository = payload.repository as { id?: unknown; private?: unknown } | undefined;
     if (typeof repository?.id === "number" && typeof repository.private === "boolean") db.setRepoPrivate(repository.id, repository.private);
-    const handler = event === "pull_request" ? onPullRequest : event === "issue_comment" ? onIssueComment : null;
-    if (handler && event) {
+    if (typeof repository?.id === "number" && db.projectByRepoId(repository.id)
+      && (event === "pull_request" || (event === "issue_comment" && issueCommentCommand(payload)))) {
       const id = c.req.header("x-github-delivery") ?? randomBytes(16).toString("hex");
       db.storeWebhook(id, event, body);
       void processWebhook(d, id).catch((err: Error) => logError("webhook delivery", err));
@@ -1162,12 +1162,16 @@ async function processWebhook(d: AppDeps, id: string): Promise<void> {
     }
     d.db.finishWebhook(id, delivery.tries);
   } catch (err) {
-    d.db.retryWebhook(id, delivery.tries, (err as Error).message);
-    logError(`webhook ${delivery.event}`, err as Error);
+    if (d.db.retryWebhook(id, delivery.tries, (err as Error).message)) {
+      console.error(JSON.stringify({ level: "error", at: "webhook retries exhausted", id, event: delivery.event }));
+    } else {
+      logError(`webhook ${delivery.event}`, err as Error);
+    }
   }
 }
 
 export async function drainWebhooks(d: AppDeps): Promise<void> {
+  d.db.pruneWebhooks();
   await Promise.all(d.db.dueWebhooks().map((id) => processWebhook(d, id)));
 }
 
@@ -1329,6 +1333,12 @@ async function scanFork(d: AppDeps, p: Project, pr: PullRequest): Promise<ScanNo
   }
 }
 
+function issueCommentCommand(payload: Record<string, unknown>): "approve" | "test" | null {
+  const comment = payload.comment as { body?: unknown } | undefined;
+  const body = comment?.body;
+  return typeof body !== "string" ? null : APPROVE.test(body) ? "approve" : TEST.test(body) ? "test" : null;
+}
+
 async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, delivery: string): Promise<void> {
   const issue = payload.issue as { number: number; pull_request?: unknown } | undefined;
   const comment = payload.comment as { body?: string; author_association?: string } | undefined;
@@ -1336,7 +1346,7 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, deli
   const repo = payload.repository as { id: number };
   if (payload.action !== "created" || !issue?.pull_request || !comment || !sender || sender.type === "Bot") return;
   const body = comment.body ?? "";
-  const command = APPROVE.test(body) ? "approve" : TEST.test(body) ? "test" : null;
+  const command = issueCommentCommand(payload);
   if (!command || !MAY_APPROVE.has(comment.author_association ?? "")) return;
   const p = d.db.projectByRepoId(repo.id);
   if (!p) return;

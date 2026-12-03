@@ -130,11 +130,10 @@ export function liteProject(db: Db, ownerId: number, t: Pick<Target, "source" | 
 /**
  * Queues a run of the branch tip merged onto its base, like a push to a pull request: a call for a
  * head that is already queued or running joins that run, otherwise the branch's older runs are
- * superseded. Synchronous, so two calls cannot interleave.
+ * superseded. The branch number and run are chosen in the same database transaction.
  */
 export function queueLite(db: Db, p: Project, t: Pick<Target, "branch" | "head" | "base" | "baseRef">, summary: string): { run: Run; joined: boolean } {
-  const pr = db.prForBranch(p.id, t.branch);
-  const { run, joined } = db.queueRun({ project_id: p.id, pr, title: titleOf(summary), summary, head: t.head, base: t.base, base_ref: t.baseRef, token: randomBytes(16).toString("hex"), branch: t.branch });
+  const { run, joined } = db.queueRun({ project_id: p.id, title: titleOf(summary), summary, head: t.head, base: t.base, base_ref: t.baseRef, token: randomBytes(16).toString("hex"), branch: t.branch });
   return { run, joined };
 }
 
