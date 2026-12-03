@@ -1466,7 +1466,7 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
 /// The server now has the proof: the sandbox's copy of it goes, of both attempts, and a recording a
 /// video script moved to `work` and left there (cut off, or clips only). The work folders stay; their
 /// state.json says what may still be up.
-async fn drop_proof(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
+pub(super) async fn drop_proof(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
     cx.jr
         .step("drop", || async move {
             let (first, again) = gespann_ids(run);

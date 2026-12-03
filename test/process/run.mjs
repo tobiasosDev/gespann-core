@@ -48,7 +48,7 @@ const cases = [
     },
   },
   {
-    name: "PASS", outcomes: ["PASS"], conclusion: "success",
+    name: "PASS", realRunner: true, outcomes: ["PASS"], conclusion: "success",
     assertPublished(w) {
       const log = w.job().log;
       assert.doesNotMatch(log, /finish did not confirm teardown|the copy did not go down cleanly/);
@@ -178,8 +178,9 @@ async function assertVerdict(w, run, outcome) {
   assert.deepEqual(w.gh.writes, ["POST"]);
   const seconds = Math.round((Date.parse(run.finished) - Date.parse(run.started)) / 1000);
   assert.ok(seconds >= 0);
-  const expected = readFileSync(new URL(`fixtures/${outcome.toLowerCase()}-comment.md`, import.meta.url), "utf8").trimEnd()
+  let expected = readFileSync(new URL(`fixtures/${outcome.toLowerCase()}-comment.md`, import.meta.url), "utf8").trimEnd()
     .replaceAll("{{token}}", run.token).replaceAll("{{run}}", String(run.id)).replaceAll("{{head}}", run.head.slice(0, 7)) + `\n\nTest duration: ${seconds} s.`;
+  if (w.realRunner) expected = expected.replace("<details><summary>1 screenshot", "<details><summary>How the test copy was set up: fakes stood in for fixture</summary>\n\n**Tested against a fake:** fixture. What the app does with this service was tested, not the real one; a key on the project's Setup page tests the real one on PRs that change its code.\n\n</details>\n\n<details><summary>1 screenshot");
   assert.deepEqual(w.gh.comments, [expected]);
   assert.deepEqual(JSON.parse(run.files).sort(), ["cart.png", "verdict.json"]);
   const proofUrl = `${w.origin}/proof/${run.token}`;

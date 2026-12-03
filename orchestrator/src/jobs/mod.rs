@@ -377,6 +377,11 @@ async fn release_slots(cx: &Cx<'_>) {
         if s.provider.is_some() && s.provider != scope {
             continue;
         }
+        if let Some(run) = cx.job.run_id.and_then(|id| db.run(id).ok().flatten()) {
+            if let Err(err) = run::drop_proof(cx, &boxes::sbx(cx, s.clone()), &run).await {
+                cx.log(&format!("could not clean private run files: {err:#}"));
+            }
+        }
         boxes::stop_id(cx, &s.sandbox_id).await;
         if s.fork {
             match cx.sb().remove(&s.sandbox_id).await {
