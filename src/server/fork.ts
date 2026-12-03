@@ -94,10 +94,12 @@ export function waitingCheck(g: Pick<ForkGate, "refused" | "waits">, again: bool
   }
   const push = again ? "The approval held for an earlier commit only: this push needs a new `/gespann test` naming it. " : "";
   const scanned = note?.scan ? `\n\n${renderScan(note.scan, note.fileUrl, note.command)}` : note?.error ? `\n\ngespann could not scan this commit (${note.error}). Read the change yourself.` : "";
+  // What to do comes first, ready to copy; a commit the scan calls malicious gets its own command from the scan.
+  const command = note?.command && note.scan?.level !== "malicious" ? `**To test this commit, a maintainer comments on the PR:**\n\n\`\`\`\n${note.command}\n\`\`\`\n\n` : "";
   return {
     status: "queued" as const,
     title: note?.scan?.level === "malicious" ? "Waiting for a maintainer: the scan says this commit looks malicious" : "Waiting for a maintainer: comment /gespann test <commit>",
-    summary: `${push}${cap(g.refused ?? "")}. Approve only code you have read: it runs in a fresh sandbox of the project, next to the agent's sign-in, and against fakes of every outside service. A new push from the fork needs a new \`/gespann test\` with its commit.${scanned}`,
+    summary: `${command}${push}${cap(g.refused ?? "")}. Approve only code you have read: it runs in a fresh sandbox of the project, next to the agent's sign-in, and against fakes of every outside service. A new push from the fork needs a new \`/gespann test\` with its commit.${scanned}`,
   };
 }
 

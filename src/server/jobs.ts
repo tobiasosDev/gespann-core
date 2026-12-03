@@ -1,5 +1,5 @@
 import { alertJobEnded } from "./alerts.ts";
-import { conflictNote } from "./comment.ts";
+import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import type { Db, Job, Project, Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
@@ -135,7 +135,8 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
         .updateCheck(p.installation_id, p.repo, checkId, {
           status: "completed",
           conclusion,
-          title: conflict ? conflict.title.slice(0, 200) : !judged?.verdict ? `gespann could not test this PR: ${(run.error ?? "no verdict").slice(0, 160)}` : `${outcome}${judged.verdict.summary ? `: ${judged.verdict.summary.slice(0, 200)}` : ""}`,
+          // The same words as the comment's title; a run gespann could not finish says so, never as the PR's failure.
+          title: checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref }),
           summary: body.slice(0, 60_000),
         })
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));

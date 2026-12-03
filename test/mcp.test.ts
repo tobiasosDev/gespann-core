@@ -168,7 +168,7 @@ test("MCP: an agent reads the newest run of its PR: status, issues, review, scre
   assert.match((await call(token, "get_review", { run_id: run })).content[0].text, /^Not posted on the pull request/, "no comment id: an ungated SKIP or a failed post");
   db.updateRun(run, { comment_id: 99 });
   const review = (await call(token, "get_review", { run_id: run })).content[0].text as string;
-  assert.match(review, /^<h2>.*alt="Failed"> Failed · 1\/3 checks passed · 1 already on <code>main<\/code><\/h2>/);
+  assert.match(review, /^<h2>.*alt="Failed"> Failed: 1 of 3 checks<\/h2>/);
   assert.match(review, /Pay opens the payment page/);
 
   const shot = await call(token, "get_run_file", { run_id: run, file: "pay.png" });
