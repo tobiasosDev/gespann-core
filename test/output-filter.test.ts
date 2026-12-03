@@ -57,3 +57,13 @@ test("the runner keeps proof basenames until collection sees the manifest", () =
   assert.deepEqual(result.judged.verdict.proof, proof);
   assert.deepEqual(result.judged.verdict.checks[0]?.proof, proof);
 });
+
+test("a planned check keeps its identity in the worker protocol", () => {
+  const check = { id: "c1", expect: "visible", result: "pass" };
+  const filter = outputFilter(["c1", "pass"]);
+  const result = filterEvidence({ judged: { verdict: { checks: [check] } } }, filter, "finish");
+  assert.equal(result.judged.verdict.checks[0]?.id, check.id);
+  const progress = filterEvidence({ checks: [check], metadata: { checks: [check] } }, filter, "progress");
+  assert.equal(progress.checks[0]?.result, check.result);
+  assert.notEqual(progress.metadata.checks[0]?.id, check.id);
+});
