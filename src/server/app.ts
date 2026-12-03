@@ -32,6 +32,7 @@ import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INF
 import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, open, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
 import { recordPrState } from "./pulls.ts";
+import { bodyTooLarge, boundedBody, readBoundedBody } from "./request-body.ts";
 import { validWeek, weekOf, weeklyReport } from "./report.ts";
 import { applyEdit, copyMedia, LIMITS, mediaOf, periodOf, planRelease, releaseDir, releaseMarkdown, releasePage, removeMedia, type ReleaseContent, validDate } from "./releases.ts";
 import { afterGithub, landingAfterSignIn, linkTag, mountSignIn, signInMethods, syncRepos } from "./signin.ts";
@@ -171,6 +172,10 @@ class HttpError extends Error {
   }
 }
 
+const apiBody = boundedBody(256 * 1024);
+const MCP_BODY_BYTES = 256 * 1024;
+const WEBHOOK_BODY_BYTES = 4 * 1024 * 1024;
+
 export function createApp(d: AppDeps): Hono<Env> {
   const { config, db } = d;
   const app = new Hono<Env>();
@@ -257,7 +262,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       if (result === "relink") throw new HttpError(401, "Sign in with GitHub again to check repository access.");
       if (result !== "ok") return c.json({ error: "GitHub access could not be checked. Try again shortly." }, 503);
     }
-    return next();
+    return apiBody(c, next);
   });
   const me = (c: Context<Env>) => c.get("user") as User;
   const project = (c: Context<Env>, id = c.req.param("id")): Project => {
@@ -285,13 +290,15 @@ export function createApp(d: AppDeps): Hono<Env> {
         const result = await access(user);
         if (result === "failed") return c.json({ error: "GitHub access could not be checked. Try again shortly." }, 503);
         if (result !== "ok") return mcpDenied(c, config.baseUrl, `sign in to gespann again (${config.baseUrl}) to check repository access`, true);
-        viewer = { userId: user.id, setup: user.token_setup === 1 };
+        viewer = { userId: user.id, setup: user.token_setup === 1, write: user.token_scope !== "read" };
       }
     }
     if (!viewer) return mcpDenied(c, config.baseUrl, "sign in with OAuth (your agent opens the browser) or send a token from Settings → Agent access", !!raw);
+    const bytes = await readBoundedBody(c.req.raw, MCP_BODY_BYTES);
+    if (!bytes) return c.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "request body too large" } }, 413);
     let body: unknown;
     try {
-      body = await c.req.json();
+      body = JSON.parse(new TextDecoder().decode(bytes));
     } catch {
       return c.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }, 400);
     }
@@ -325,7 +332,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const want = Buffer.from(`Bearer ${config.adminToken}`);
     const got = Buffer.from(auth);
     if (!config.adminToken || want.length !== got.length || !timingSafeEqual(want, got)) return c.json({ error: "not found" }, 404);
-    return next();
+    return apiBody(c, next);
   });
   app.post("/ops/users/:githubId/revoke", (c) => {
     const id = Number(c.req.param("githubId"));
@@ -1160,10 +1167,19 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/github/webhook", async (c) => {
     const gapp = githubApp(config, db);
     if (!gapp) return c.text("not configured", 503);
-    const body = await c.req.text();
-    if (!verifySignature(gapp.webhookSecret, body, c.req.header("x-hub-signature-256"))) return c.text("bad signature", 401);
+    const signature = c.req.header("x-hub-signature-256");
+    if (!signature || !/^sha256=[0-9a-f]{64}$/.test(signature)) return c.text("bad signature", 401);
+    const bytes = await readBoundedBody(c.req.raw, WEBHOOK_BODY_BYTES);
+    if (!bytes) return bodyTooLarge(c);
+    if (!verifySignature(gapp.webhookSecret, bytes, signature)) return c.text("bad signature", 401);
     const event = c.req.header("x-github-event");
-    const payload = JSON.parse(body) as Record<string, unknown>;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) return c.text("expected a JSON object", 400);
+    } catch {
+      return c.text("bad JSON", 400);
+    }
     // Every event that names the repository says whether it is private; it can switch either way.
     const repository = payload.repository as { id?: unknown; private?: unknown } | undefined;
     if (typeof repository?.id === "number" && typeof repository.private === "boolean") db.setRepoPrivate(repository.id, repository.private);

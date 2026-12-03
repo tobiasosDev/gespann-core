@@ -252,23 +252,26 @@ test("API: tokens are created, listed without the secret, and revoked only by th
   assert.equal(db.tokens(tobi.id).length, 0);
 });
 
-test("MCP OAuth: an agent discovers the sign-in, registers, gets the user's consent and reads runs; refresh rotates", async () => {
-  const { db, server, tobi, rpc, call } = setup();
+test("MCP OAuth: Claude Code-style discovery, registration with advertised scopes, consent, write and refresh", async () => {
+  const { db, server, tobi, shop, rpc, call } = setup();
+  db.updateProject(shop, { active: 0, setup: "ready" });
   const base = "http://localhost:3000";
   // 1. The 401 points at the protected-resource metadata, which names gespann as authorization server.
   const denied = await server.request("/mcp", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   assert.equal(denied.status, 401);
   assert.match(denied.headers.get("www-authenticate") ?? "", /resource_metadata="http:\/\/localhost:3000\/\.well-known\/oauth-protected-resource\/mcp"/);
-  const prm = (await (await server.request("/.well-known/oauth-protected-resource/mcp")).json()) as { resource: string; authorization_servers: string[] };
+  const prm = (await (await server.request("/.well-known/oauth-protected-resource/mcp")).json()) as { resource: string; authorization_servers: string[]; scopes_supported: string[] };
   assert.deepEqual(prm, { ...prm, resource: `${base}/mcp`, authorization_servers: [base] });
   const asm = (await (await server.request("/.well-known/oauth-authorization-server")).json()) as Record<string, string & string[]>;
   assert.equal(asm.issuer, base);
   assert.deepEqual(asm.code_challenge_methods_supported, ["S256"]);
+  assert.deepEqual(asm.scopes_supported, ["read", "write"]);
 
   // 2. Dynamic client registration: loopback http is fine, plain http elsewhere is not.
   const reg = async (body: unknown) => server.request("/oauth/register", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   assert.equal((await reg({ redirect_uris: ["http://evil.example/cb"] })).status, 400);
-  const registered = await reg({ client_name: "Claude Code (gespann)", redirect_uris: ["http://localhost:61234/callback"], token_endpoint_auth_method: "none" });
+  const scope = prm.scopes_supported.join(" ");
+  const registered = await reg({ client_name: "Claude Code (gespann)", redirect_uris: ["http://localhost:61234/callback"], token_endpoint_auth_method: "none", scope });
   assert.equal(registered.status, 201);
   const client = (await registered.json()) as { client_id: string };
   const forged = client.client_id.replace(/\.[^.]+$/, ".AAAAAAAAAAAAAAAAAAAAAA");
@@ -276,7 +279,7 @@ test("MCP OAuth: an agent discovers the sign-in, registers, gets the user's cons
   const verifier = "v".repeat(50);
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   const redirect = "http://localhost:50000/callback"; // loopback: any port
-  const q = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: redirect, code_challenge: challenge, code_challenge_method: "S256", state: "st8", resource: `${base}/mcp`, scope: "read" });
+  const q = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: redirect, code_challenge: challenge, code_challenge_method: "S256", state: "st8", resource: `${base}/mcp`, scope });
 
   // 3. Not signed in: off to GitHub, and back here afterwards.
   const anon = await server.request(`/oauth/authorize?${q}`);
@@ -313,7 +316,7 @@ test("MCP OAuth: an agent discovers the sign-in, registers, gets the user's cons
   // 5. Code for tokens: PKCE is checked, a code works once.
   const token = async (fields: Record<string, string>) => {
     const res = await server.request("/oauth/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: client.client_id, resource: `${base}/mcp`, ...fields }).toString() });
-    return { status: res.status, body: (await res.json()) as { access_token: string; refresh_token: string; expires_in: number; error?: string } };
+    return { status: res.status, body: (await res.json()) as { access_token: string; refresh_token: string; expires_in: number; scope: string; error?: string } };
   };
   assert.equal((await token({ grant_type: "authorization_code", code, redirect_uri: redirect, code_verifier: "w".repeat(50) })).body.error, "invalid_grant");
   // The wrong verifier burnt the code: the client has to start over, as with a stolen code.
@@ -324,11 +327,14 @@ test("MCP OAuth: an agent discovers the sign-in, registers, gets the user's cons
   const t1 = await token({ grant_type: "authorization_code", code: code2, redirect_uri: redirect, code_verifier: verifier });
   assert.equal(t1.status, 200);
   assert.equal(t1.body.expires_in, 3600);
+  assert.equal(t1.body.scope, "read write");
   assert.equal((await token({ grant_type: "authorization_code", code: code2, redirect_uri: redirect, code_verifier: verifier })).body.error, "invalid_grant", "a code works once");
 
   // 6. The access token reads only the user's projects; the sign-in shows up under Agent access.
   const projects = await call(t1.body.access_token, "list_projects");
   assert.deepEqual(projects.structuredContent.projects.map((p: { repo: string }) => p.repo), ["acme/shop"]);
+  assert.equal((await call(t1.body.access_token, "start_pr_testing", { project: shop })).structuredContent.testing_prs, true);
+  assert.equal(db.project(shop)?.active, 1);
   const listed = db.tokens(tobi.id);
   assert.deepEqual(listed.map((t) => [t.name, t.client]), [["Claude Code (gespann)", client.client_id]]);
 
@@ -634,4 +640,118 @@ test("MCP setup: a sign-in or token from before the setup tools reads and reruns
   const { token: fresh } = db.createToken(tobi.id, "new");
   db.setCodex(tobi.id, { codex_state: "connected" });
   assert.equal((await call(fresh, "prepare_project", { project: "acme/shop" })).structuredContent.started, true);
+});
+
+test("OAuth scopes restrict discovery and calls, survive refresh, and preserve legacy grants", async () => {
+  const { db, server, tobi, shop, run, rpc, call } = setup(new FakeGithub());
+  const base = "http://localhost:3000";
+  const cookie = { Cookie: "gs=scope-session" };
+  db.createSession("scope-session", tobi.id);
+  db.updateProject(shop, { active: 0, setup: "ready" });
+  const redirect = "http://localhost:50000/callback";
+  const register = async (client_name: string, scope?: string) => {
+    const res = await server.request("/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_name, redirect_uris: [redirect], token_endpoint_auth_method: "none", scope }),
+    });
+    assert.equal(res.status, 201);
+    return await res.json() as { client_id: string; scope: string };
+  };
+  const { client_id } = await register("Codex");
+  const verifier = "v".repeat(50);
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const fields = { client_id, redirect_uri: redirect, response_type: "code", code_challenge: challenge, code_challenge_method: "S256" };
+  const ask = (extra: Record<string, string> = {}) => server.request(`/oauth/authorize?${new URLSearchParams({ ...fields, ...extra })}`, { headers: cookie });
+  const form = (path: string, data: Record<string, string>) => server.request(path, { method: "POST", headers: cookie, body: new URLSearchParams(data) });
+  const approve = (csrf: string, extra: Record<string, string> = {}) => form("/oauth/authorize", { ...fields, ...extra, csrf, decision: "allow" });
+  const exchange = async (data: Record<string, string>) => {
+    const res = await form("/oauth/token", { client_id, resource: `${base}/mcp`, ...data });
+    return { status: res.status, body: await res.json() as { access_token: string; refresh_token: string; scope: string; error?: string } };
+  };
+  const grant = async (consent: Response, extra: Record<string, string> = {}, tokenScope?: string) => {
+    assert.equal(consent.status, 200);
+    const page = await consent.text();
+    const csrf = /name="csrf" value="([^"]+)"/.exec(page)?.[1] ?? "";
+    const yes = await approve(csrf, extra);
+    assert.equal(yes.status, 302);
+    const code = new URL(yes.headers.get("location") ?? "").searchParams.get("code") ?? "";
+    const result = await exchange({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: extra.client_id ?? client_id, ...(tokenScope ? { scope: tokenScope } : {}) });
+    assert.equal(result.status, 200);
+    return result;
+  };
+  const refresh = (token: string, scope?: string) => exchange({ grant_type: "refresh_token", refresh_token: token, ...(scope ? { scope } : {}) });
+
+  assert.equal((await ask({ scope: "read delete" })).status, 400);
+  const defaultPage = await ask();
+  assert.match(await defaultPage.clone().text(), /Read and write access/);
+  const defaultGrant = await grant(defaultPage);
+  assert.equal(defaultGrant.body.scope, "read write");
+  assert.equal((await call(defaultGrant.body.access_token, "start_pr_testing", { project: shop })).structuredContent.testing_prs, true);
+  assert.equal(db.project(shop)?.active, 1);
+
+  const restricted = await register("Codex read-only", "read");
+  const restrictedAsk = { client_id: restricted.client_id };
+  assert.equal(restricted.scope, "read");
+  assert.equal((await ask({ ...restrictedAsk, scope: "read write" })).status, 400);
+  assert.equal((await grant(await ask(restrictedAsk), restrictedAsk)).body.scope, "read", "default to the client's registered scope");
+  const readAsk = { scope: "read" };
+  const readPage = await ask(readAsk);
+  const readConsent = await readPage.clone().text();
+  assert.match(readConsent, /Read-only access/);
+  assert.doesNotMatch(readConsent, /Rerun a pull request|Set gespann up:/);
+  const readCsrf = /name="csrf" value="([^"]+)"/.exec(readConsent)?.[1] ?? "";
+  assert.equal((await approve(readCsrf, { scope: "read write" })).status, 400, "a read consent cannot be used to grant write");
+  const read = await grant(readPage, readAsk);
+  assert.equal(read.body.scope, "read");
+  assert.equal((await call(read.body.access_token, "list_projects")).structuredContent.projects.length, 1);
+  const writeCalls = {
+    rerun: { run_id: run },
+    add_project: { repo: "acme/shop" },
+    connect_tester: {},
+    prepare_project: { project: shop },
+    start_pr_testing: { project: shop },
+  };
+  const allTools = (await rpc(defaultGrant.body.access_token, "tools/list")).body?.result.tools as { name: string; annotations: { readOnlyHint: boolean } }[];
+  assert.deepEqual(allTools.filter((tool) => !tool.annotations.readOnlyHint).map((tool) => tool.name).sort(), Object.keys(writeCalls).sort());
+  const readTools = (await rpc(read.body.access_token, "tools/list")).body?.result.tools as { name: string }[];
+  for (const [name, args] of Object.entries(writeCalls)) {
+    const refused = await call(read.body.access_token, name, args);
+    assert.equal(refused.isError, true, name);
+    assert.match(refused.content[0].text, /write scope/, name);
+    assert.ok(!readTools.some((tool) => tool.name === name), name);
+  }
+  assert.equal((await refresh(read.body.refresh_token, "read write")).body.error, "invalid_scope");
+  const readRenewed = await refresh(read.body.refresh_token);
+  assert.equal(readRenewed.body.scope, "read");
+  assert.match((await call(readRenewed.body.access_token, "rerun", { run_id: run })).content[0].text, /write scope/);
+
+  const writeOnly = await register("Codex write scope", "write");
+  assert.equal(writeOnly.scope, "read write");
+  const aliasAsk = { client_id: writeOnly.client_id, scope: "write" };
+  const aliasGrant = await grant(await ask(aliasAsk), aliasAsk, "write");
+  assert.equal(aliasGrant.body.scope, "read write");
+  assert.equal((await call(aliasGrant.body.access_token, "start_pr_testing", { project: shop })).structuredContent.testing_prs, true);
+
+  const writeAsk = { scope: "read write" };
+  const writePage = await ask(writeAsk);
+  assert.match(await writePage.clone().text(), /Rerun a pull request/);
+  const write = await grant(writePage, writeAsk);
+  assert.equal(write.body.scope, "read write");
+  assert.equal((await call(write.body.access_token, "start_pr_testing", { project: shop })).structuredContent.testing_prs, true);
+  assert.equal((await call(write.body.access_token, "rerun", { run_id: run })).structuredContent.started, true);
+  const narrowed = await refresh(write.body.refresh_token, "read");
+  assert.equal(narrowed.body.scope, "read");
+  assert.match((await call(narrowed.body.access_token, "rerun", { run_id: run })).content[0].text, /write scope/);
+
+  const legacy = await grant(await ask(writeAsk), writeAsk);
+  db.sql.prepare("update api_tokens set oauth_scope = null where id = (select max(id) from api_tokens)").run();
+  assert.equal((await call(legacy.body.access_token, "start_pr_testing", { project: shop })).structuredContent.testing_prs, true);
+  const legacyRenewed = await refresh(legacy.body.refresh_token);
+  assert.equal(legacyRenewed.body.scope, "read write");
+  assert.equal((await call(legacyRenewed.body.access_token, "start_pr_testing", { project: shop })).structuredContent.testing_prs, true);
+  db.sql.prepare("update api_tokens set setup = 0 where id = (select max(id) from api_tokens)").run();
+  const legacyBeforeSetup = await refresh(legacyRenewed.body.refresh_token);
+  assert.equal((await call(legacyBeforeSetup.body.access_token, "start_pr_testing", { project: shop })).isError, true);
+  assert.equal((await call(legacyBeforeSetup.body.access_token, "rerun", { run_id: run })).structuredContent.started, false, "legacy rerun access still follows the queued run");
 });
