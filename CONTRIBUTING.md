@@ -18,10 +18,13 @@ cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets -- -D warning
 Buildkite runs these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/check.sh) and [.buildkite/jobs/orchestrator.sh](.buildkite/jobs/orchestrator.sh), plus a secret scan of new commits and `npm audit` for runtime dependencies. Run them before you push. [README.md](README.md#develop) shows how to start the UI and the orchestrator locally.
 
 The orchestrator suite includes a 15-PR burst through the real webhook and
-worker, with local GitHub and sandbox fakes. Run this case on its own with
-`cargo test --manifest-path orchestrator/Cargo.toml --test process_integration github_burst -- --nocapture`.
-It takes about two minutes and prints upstream CI wait, sandbox queue wait,
-execution time, rate-limit requests and terminal result counts.
+worker, with local GitHub and sandbox fakes. Run the burst and the independent
+owner-limit checks with
+`cargo test --manifest-path orchestrator/Cargo.toml --locked github_burst -- --nocapture`.
+The database tests check that the candidate query skips an owner at capacity
+and that two connections competing for the last slot can claim only one job.
+The process test takes about 90 seconds and prints upstream CI wait, sandbox
+queue wait, execution time, rate-limit requests and terminal result counts.
 
 The secret scan uses the pinned base branch's detection policy and ignore rules. It checks
 new commits, merge resolutions and the final CI merge for changes introduced by the PR.

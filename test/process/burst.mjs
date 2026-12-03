@@ -110,6 +110,9 @@ test("15 signed pushes on one installation finish through rate limits and a full
 
   await until(() => gh.history.filter(event => event.status === "completed").length >= count, "one terminal GitHub check for every PR");
   await until(() => gh.comments.length === count - 1, "all verdict comments");
+  // GitHub can acknowledge the check before the worker marks its job finished.
+  const finishedJobs = sql.prepare("select count(*) as n from jobs where kind = 'run' and finished is not null");
+  await until(() => finishedJobs.get().n >= count, "the worker to finish every run job", 5_000);
   const runs = sql.prepare("select * from runs").all();
   assert.equal(runs.length, count);
   assert.equal(new Set(sb.testers.map(tester => tester.work)).size, count, "each run starts its tester once");
