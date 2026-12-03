@@ -493,21 +493,23 @@ Subscribe the GitHub App to the Repository event (Metadata: read). Installation 
 
 ## Rotate the instance secret
 
-1. Keep a database backup and its matching secret. Stop all old server and
-   orchestrator processes so they cannot write credentials with the old secret.
-2. Set `SESSION_SECRET` to a new random value and `SESSION_SECRET_PREVIOUS` to
-   the old value on both services. For an installation that used the generated
-   secret, the previous value is in `.session-secret` beside the database.
-   To sign everyone out of the browser, set `BROWSER_SESSION_REVOCATION_ID`
-   on the server to a new identifier. Each identifier ends sessions once.
-3. Start the server. It validates stored credentials before accepting requests.
-   It reads both keys and re-encrypts existing credentials in batches. Wait
-   for “Stored credential rotation complete” in its log, then start the
-   orchestrator. If interrupted, restart with the same two keys to resume.
-4. Remove `SESSION_SECRET_PREVIOUS` from both services and restart them.
-   Keep the old secret securely with pre-rotation backups. Those backups
-   still need the key they were made with.
-
-Existing browser sessions continue unless you change the revocation identifier.
-MCP OAuth clients register again after a change to `SESSION_SECRET`. Personal
-API tokens use independent credentials.
+1. Upgrade every server and worker on the existing key. A rolling deploy keeps
+   the existing session format. Rotation and revocation require an operator command.
+2. Back up the database with its key. Stop all servers, workers and other SQLite
+   clients. Keep them stopped until maintenance succeeds. The command needs
+   exclusive database access across every batch. Do not roll back to an older
+   binary after migration without restoring its matching backup.
+3. Give the maintenance process the normal database path, the new `SESSION_SECRET`
+   and the old `SESSION_SECRET_PREVIOUS`. A generated secret lives in
+   `.session-secret` beside the database. Run `gespann rotate-secrets`.
+   A normal restart respects GitHub App environment overrides. If maintenance
+   identifies a dormant unreadable field, restore its matching key or replace
+   that stored field from the working GitHub App configuration before retrying.
+4. If interrupted, rerun with the same two keys. Keep both with any intermediate
+   backup. The command checks every encrypted row with the active key before
+   reporting completion. Restart the upgraded server and workers with the new
+   key and remove the previous key. Check a stored tester login and GitHub App.
+5. Migration hashes existing and future browser session identifiers. To also
+   revoke all browser sessions, OAuth codes, access tokens and refresh grants,
+   set a fresh `BROWSER_SESSION_REVOCATION_ID` for the maintenance command.
+   Personal API tokens remain valid and can be revoked individually in Settings.

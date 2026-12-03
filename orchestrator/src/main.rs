@@ -66,6 +66,10 @@ async fn run() -> i32 {
             }
         }
     };
+    if !matches!(db.setting("secret_rotation_in_progress"), Ok(None)) {
+        log("error", "A credential migration is incomplete or its state could not be read. Finish offline migration before restarting.");
+        return 1;
+    }
     match db.setting("session_secret_check") {
         Ok(Some(sealed)) if cfg.open_stored_secret(&sealed).is_err() => {
             log("error", "Could not open stored credentials. Set the worker's SESSION_SECRET and SESSION_SECRET_PREVIOUS to match the server, then restart.");
