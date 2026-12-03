@@ -617,7 +617,16 @@ async fn a_fork_run_gets_a_fresh_sandbox_of_its_own_keeps_its_repair_local_and_d
     assert_eq!((recipe.as_str(), version), ("version: 1", 1), "the project's recipe and bundle are unchanged");
     assert_eq!(std::fs::read(&bundle).unwrap(), b"tgz");
     // No key, and prepare knows it is a fork.
-    assert_eq!(w.sb.started("--fork --keys"), 2, "both attempts");
+    w.sb.state(|s| {
+        let prepares: Vec<_> = s.starts.iter().filter(|(_, command)| command.contains("gespann verify prepare ")).collect();
+        assert_eq!(prepares.len(), 2, "both attempts");
+        for (_, command) in &prepares {
+            assert!(command.split_whitespace().any(|arg| arg == "--fork"), "{command}");
+            assert!(command.split_whitespace().any(|arg| arg == "--keys"), "{command}");
+        }
+        assert!(!prepares[0].1.split_whitespace().any(|arg| arg == "--previous-attempt"), "{}", prepares[0].1);
+        assert!(prepares[1].1.split_whitespace().any(|arg| arg == "--previous-attempt"), "{}", prepares[1].1);
+    });
     let keys: Vec<Vec<u8>> = w.sb.state(|s| s.files.iter().filter(|(k, _)| k.ends_with("/keys.json")).map(|(_, v)| v.clone()).collect());
     assert!(!keys.is_empty() && keys.iter().all(|k| k == b"{}"), "every keys file is empty");
     // Deleted at the end, and gone from the slots; the pool's sandbox is untouched and free.

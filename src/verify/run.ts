@@ -31,6 +31,8 @@ export interface RunContext {
   work: string;
   /** The tester's output dir. */
   out: string;
+  /** First attempt's run directory, supplied only when retrying after a repair. */
+  previousAttempt?: string;
 }
 
 interface ProcessGroup { name: string; pid: number }
@@ -166,15 +168,39 @@ export function proxyMode(a: Access, use: AccessUse, keys: Record<string, string
 }
 
 /** Why a proxied service ran as it did, before any call. */
-function proxyWhy(a: Access, use: AccessUse, mode: ProxyConfig["live"]): AccessUse {
+function proxyWhy(a: Access, use: AccessUse, mode: ProxyConfig["live"], repair: boolean): AccessUse {
   const budget = a.proxy?.budget ?? 0;
   // `recorded` on every proxied service: a run whose calls all replayed stays "recorded", not a fake.
+  if (mode === "all" && repair) return { ...use, real: true, recorded: true, why: `${use.why}; first-attempt answers replay when available, other calls go to the real service (up to ${budget})` };
   if (mode === "all") return { ...use, real: true, recorded: true, why: `${use.why}; every call went to the real service (up to ${budget})` };
   if (mode === "miss") return { ...use, real: true, recorded: true, why: `recorded answers first; a call without one may go to the real service (up to ${budget})` };
   return { ...use, real: false, recorded: true, why: `recorded answers only: ${use.why}` };
 }
 
 const proxyFile = (ctx: RunContext, a: Access, ext: string) => join(ctx.work, `proxy-${a.name}.${ext}`);
+
+function carryRecordings(ctx: RunContext, a: Access, cfg: ProxyConfig): string | undefined {
+  if (!ctx.previousAttempt) return undefined;
+  const dir = join(ctx.previousAttempt, "out", "recordings", a.name);
+  try {
+    const previous = JSON.parse(readFileSync(join(ctx.previousAttempt, "work", `proxy-${a.name}.config.json`), "utf8")) as ProxyConfig;
+    // A repaired recipe may point the same variable at a different provider or change how it matches requests.
+    if (previous.upstream === cfg.upstream && previous.auth === cfg.auth && previous.write === dir
+      && JSON.stringify(previous.ignore) === JSON.stringify(cfg.ignore) && existsSync(dir)) return dir;
+  } catch {
+    // The first attempt may have stopped before starting this proxy.
+  }
+  return undefined;
+}
+
+async function proxyHealthy(url: string): Promise<boolean> {
+  try {
+    const response = await fetch(new URL("/__gespann/health", url), { signal: AbortSignal.timeout(1000) });
+    return response.ok && (await response.json() as { ok?: boolean }).ok === true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Starts gespann's recording proxy for each service that has one (`gespann verify proxy`), hands it
@@ -197,7 +223,11 @@ async function proxiesUp(ctx: RunContext, r: Recipe, state: State, watched: Watc
       write: join(ctx.out, "recordings", a.name),
       misses: join(ctx.work, "misses", a.name),
       stats: proxyFile(ctx, a, "stats.json"),
+      events: join(ctx.out, "proxy-events.jsonl"),
+      progress: join(ctx.work, "progress.json"),
     };
+    const carry = carryRecordings(ctx, a, cfg);
+    if (carry) cfg.carry = carry;
     const config = proxyFile(ctx, a, "config.json");
     const urlFile = proxyFile(ctx, a, "url");
     writeFileSync(config, `${JSON.stringify(cfg, null, 2)}\n`);
@@ -222,9 +252,9 @@ async function proxiesUp(ctx: RunContext, r: Recipe, state: State, watched: Watc
       if (existsSync(urlFile)) url = readFileSync(urlFile, "utf8").trim();
       if (!url) await sleep(Math.min(100, left(until)));
     }
-    if (!url) return `the recording proxy for ${a.about} did not start (log: ${proxyFile(ctx, a, "log")})`;
+    if (!url || !(await proxyHealthy(url))) return `the recording proxy for ${a.about} did not start (log: ${proxyFile(ctx, a, "log")})`;
     appendFileSync(envFile(ctx), `${a.proxy.url}=${url}\n`);
-    log(ctx, `✓ recording proxy for ${a.about} at ${url} (${mode === "none" ? "recordings only" : mode === "all" ? "every call real" : "real on a miss"})`);
+    log(ctx, `✓ recording proxy for ${a.about} at ${url} (${mode === "none" ? "recordings only" : mode === "all" && !carry ? "every call real" : "real on a miss"})`);
   }
   return undefined;
 }
@@ -737,7 +767,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   writeJson(join(ctx.work, "context.json"), ctx);
   const plain = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
   const modes = new Map(r.access.map((a, i) => [a.name, proxyMode(a, plain[i] as AccessUse, keys, fork)]));
-  const uses = plain.map((u, i) => (r.access[i]?.proxy ? proxyWhy(r.access[i] as Access, u, modes.get(u.name) ?? "none") : u));
+  const uses = plain.map((u, i) => (r.access[i]?.proxy ? proxyWhy(r.access[i] as Access, u, modes.get(u.name) ?? "none", !!ctx.previousAttempt) : u));
   writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(uses, null, 2)}\n`);
   for (const u of uses) log(ctx, `${u.real ? "real" : "fake"} ${u.about} (${u.name}): ${u.why}`);
   useAccess(ctx, r, keys);
@@ -802,6 +832,11 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   save(ctx, state);
   const upError = await stepError({ name: "environment up", run: r.env.up }, "env.up");
   if (upError) return fail(upError);
+  for (const a of r.access) {
+    if (!a.proxy?.ready) continue;
+    const probe = await runStep(ctx, { name: `${a.about} consumer proxy check`, run: a.proxy.ready }, Math.min(stepTime(), 30_000), state);
+    if (!probe.ok) return fail(`the consumer of ${a.about} could not reach its recording proxy. Check access.${a.name}.proxy.ready and the service's network (log: ${logFile(ctx)})`);
+  }
   const url = expand(r.env.url, env(ctx));
   state.url = url;
   if (!isCopyUrl(url)) return failReadiness({ stage: "readiness", name: "env.url", code: "invalid-url", reason: "expected a valid copy URL after env.up" });
