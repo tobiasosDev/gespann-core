@@ -6,7 +6,8 @@ import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import { applyEdit, featureTitle, rangeOf, releaseMarkdown, releasePage, validDate, type ReleaseContent } from "../src/server/releases.ts";
+import { recordPrState } from "../src/server/pulls.ts";
+import { applyEdit, featureTitle, planRelease, rangeOf, releaseMarkdown, releasePage, validDate, type ReleaseContent } from "../src/server/releases.ts";
 import { promptFor } from "../src/verify/prompt.ts";
 
 /** `runs.verdict` as the orchestrator stores it: the judged verdict. */
@@ -47,7 +48,7 @@ function setup() {
   run(12, "feat: old", { outcome: "PASS", verdict: verdict("old", [{ expect: "x", result: "pass" }]) });
   // PR 13: closed without merge.
   run(13, "feat: abandoned", { outcome: "PASS", verdict: verdict("no", [{ expect: "x", result: "pass" }]) });
-  db.setPrClosed(p, 10, { at: "2026-11-20T10:00:00Z", merged: true });
+  recordMerge(db, p, db.run_(passed)!.head, "main");
   db.setPrClosed(p, 11, { at: "2026-11-30T23:59:00Z", merged: true });
   db.setPrClosed(p, 12, { at: "2026-10-31T23:59:59Z", merged: true });
   db.setPrClosed(p, 13, { at: "2026-11-21T00:00:00Z", merged: false });
@@ -58,6 +59,36 @@ function setup() {
   const post = (path: string, body: unknown) => server.request(path, { method: "POST", headers: { ...h, "Content-Type": "application/json" }, body: JSON.stringify(body) });
   return { dataDir, db, server, u, p, passed, get, post, done: () => rmSync(dataDir, { recursive: true, force: true }) };
 }
+
+function recordMerge(db: Db, project: number, head: string, target: string): void {
+  recordPrState(db, project, {
+    number: 10,
+    state: "closed",
+    merged: true,
+    closed_at: "2026-11-20T10:00:00Z",
+    head: { sha: head },
+    base: { ref: target },
+  });
+}
+
+test("a prior head, a prior target, and missing merge identity all leave a title-only release entry", (t) => {
+  const s = setup();
+  t.after(s.done);
+  const head = s.db.run_(s.passed)!.head;
+  const check = () => {
+    const { content, copies } = planRelease(s.db, s.p, "acme/shop", "2026-11-20", "2026-11-20");
+    assert.deepEqual(content.features, []);
+    assert.deepEqual(content.others, [{ pr: 10, title: "Checkout with PayPal" }]);
+    assert.deepEqual(copies, []);
+  };
+  recordMerge(s.db, s.p, "c".repeat(40), "main");
+  check();
+  recordMerge(s.db, s.p, head, "develop");
+  check();
+  s.db.setPrClosed(s.p, 10, null);
+  s.db.setPrClosed(s.p, 10, { at: "2026-11-20T10:00:00Z", merged: true });
+  check();
+});
 
 test("dates and titles: real days only, the end day included, no commit prefixes", () => {
   assert.ok(validDate("2026-11-28"));

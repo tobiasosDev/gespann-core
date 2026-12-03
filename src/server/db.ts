@@ -446,6 +446,8 @@ export class Db {
     }
     const ucols = new Set((this.sql.prepare("pragma table_info(pulls)").all() as { name: string }[]).map((c) => c.name));
     if (!ucols.has("title")) this.sql.exec("alter table pulls add column title text");
+    if (!ucols.has("merged_head")) this.sql.exec("alter table pulls add column merged_head text");
+    if (!ucols.has("merged_base_ref")) this.sql.exec("alter table pulls add column merged_base_ref text");
     if (!rcols.has("branch")) this.sql.exec("alter table runs add column branch text");
     if (!rcols.has("summary")) this.sql.exec("alter table runs add column summary text");
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
@@ -1130,16 +1132,18 @@ export class Db {
   }
 
   /** Marks the PR merged or closed (at `closed`), or open again with null. */
-  setPrClosed(projectId: number, pr: number, closed: { at: string; merged: boolean; title?: string | null } | null): void {
+  setPrClosed(projectId: number, pr: number, closed: { at: string; merged: boolean; title?: string | null; head?: string; baseRef?: string } | null): void {
     if (!closed) this.run("delete from pulls where project_id = ? and pr = ?", projectId, pr);
     else
       this.run(
-        "insert into pulls (project_id, pr, closed, merged, title) values (?, ?, ?, ?, ?) on conflict (project_id, pr) do update set closed = excluded.closed, merged = excluded.merged, title = coalesce(excluded.title, pulls.title)",
+        "insert into pulls (project_id, pr, closed, merged, title, merged_head, merged_base_ref) values (?, ?, ?, ?, ?, ?, ?) on conflict (project_id, pr) do update set closed = excluded.closed, merged = excluded.merged, title = coalesce(excluded.title, pulls.title), merged_head = excluded.merged_head, merged_base_ref = excluded.merged_base_ref",
         projectId,
         pr,
         closed.at,
         closed.merged ? 1 : 0,
         closed.title ?? null,
+        closed.merged ? closed.head ?? null : null,
+        closed.merged ? closed.baseRef ?? null : null,
       );
   }
 
@@ -1176,8 +1180,8 @@ export class Db {
   }
 
   /** The project's PRs merged in [from, to), oldest first, as far as gespann heard. */
-  mergedPrs(projectId: number, from: string, to: string): { pr: number; closed: string; title: string | null }[] {
-    return this.all("select pr, closed, title from pulls where project_id = ? and merged = 1 and closed >= ? and closed < ? order by closed, pr", projectId, from, to);
+  mergedPrs(projectId: number, from: string, to: string): { pr: number; closed: string; title: string | null; merged_head: string | null; merged_base_ref: string | null }[] {
+    return this.all("select pr, closed, title, merged_head, merged_base_ref from pulls where project_id = ? and merged = 1 and closed >= ? and closed < ? order by closed, pr", projectId, from, to);
   }
 
   /** Runs of the project that ended (with a verdict or without) in [from, to), oldest first. */
