@@ -103,6 +103,10 @@ pub struct Config {
     pub ssh_allow_forks: bool,
     /// `XAI_TOKEN_URL`: where Grok sign-ins are refreshed; empty means xAI's own endpoint. For test copies.
     pub xai_token_url: String,
+    /// Operator override for offline acceptance fixtures.
+    pub codex_token_url: Option<String>,
+    /// Test installations may supply their own CLI executable.
+    pub codex_binary: Option<String>,
 }
 
 impl Config {
@@ -249,6 +253,8 @@ impl Config {
             sandbox_allow_unsafe_sharing,
             lite,
             ssh_allow_forks: matches!(get("SSH_ALLOW_FORKS").trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+            codex_binary: None,
+            codex_token_url: nonempty("CODEX_REFRESH_TOKEN_URL_OVERRIDE"),
             xai_token_url: get("XAI_TOKEN_URL").trim().to_string(),
         })
     }

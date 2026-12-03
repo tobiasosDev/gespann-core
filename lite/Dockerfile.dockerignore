@@ -3,6 +3,7 @@
 *
 !LICENSE
 !licenses/docker-cli
+!licenses/codex
 !package.json
 !package-lock.json
 !tsconfig.json

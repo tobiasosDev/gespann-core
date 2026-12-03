@@ -3,6 +3,7 @@
 
 pub mod agent_auth;
 pub mod codex;
+pub mod codex_refresh;
 pub mod config;
 pub mod db;
 pub mod jobs;
