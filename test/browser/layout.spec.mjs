@@ -1,6 +1,6 @@
+import { readFileSync } from "node:fs";
 import { expect, test as base } from "@playwright/test";
 import axe from "axe-core";
-import allowlist from "./allowlist.json" with { type: "json" };
 import { mergedDay, releaseTitle, releaseToken, runTitle, startDemoServer } from "./demo-server.mjs";
 
 const test = base.extend({
@@ -32,6 +32,18 @@ const screens = [
   { name: "public-notes", path: () => `/notes/${releaseToken}`, ready: releaseTitle, public: true },
 ];
 
+const allowlist = readFileSync(new URL("allowlist.tsv", import.meta.url), "utf8").trimEnd().split("\n").filter(Boolean);
+const cases = new Set(screens.flatMap(({ name }) => widths.flatMap((width) => themes.map((theme) => `${name}\t${width}\t${theme}`))));
+for (const [index, entry] of allowlist.entries()) {
+  const [page, width, theme, rule, target, ...extra] = entry.split("\t");
+  if (!cases.has(`${page}\t${width}\t${theme}`) || !rule?.startsWith("axe/") || !target || extra.length) {
+    throw new Error(`Invalid browser exemption at allowlist.tsv:${index + 1}: ${entry}`);
+  }
+  if (index > 0 && allowlist[index - 1] >= entry) {
+    throw new Error(`Sort the browser exemptions and remove duplicates at allowlist.tsv:${index + 1}`);
+  }
+}
+
 for (const screen of screens) {
   for (const width of widths) {
     for (const theme of themes) {
@@ -60,7 +72,6 @@ for (const screen of screens) {
         try {
           const ready = page.getByRole(screen.role ?? "heading", { name: screen.ready, exact: true });
           await expect(ready.first()).toBeVisible();
-          await page.waitForLoadState("networkidle");
           await page.evaluate(() => document.fonts.ready);
         } finally {
           await page.screenshot({ path: info.outputPath(`${screen.name}-${width}-${theme}.png`), fullPage: true, animations: "disabled" });
@@ -97,31 +108,84 @@ for (const screen of screens) {
         for (const target of layout.overflow) record("viewport-overflow", target);
 
         await page.evaluate(axe.source);
-        const { violations } = await page.evaluate(() => window.axe.run());
-        for (const violation of violations) {
-          for (const node of violation.nodes) {
-            if (["serious", "critical"].includes(node.impact ?? violation.impact)) record(`axe/${violation.id}`, node.target.join(" > "));
-          }
-        }
+        const axeFailures = await page.evaluate(findAxeFailures);
+        failures.push(...axeFailures);
 
         for (const target of await unreachableByTab(page)) record("keyboard-unreachable", target);
-        const known = allowlist.filter((entry) => entry.page === screen.name && entry.width === width && entry.theme === theme);
-        const unexpected = failures.filter(({ rule, target }) => {
-          const index = known.findIndex((entry) => entry.rule === rule && entry.target === target);
-          if (index < 0) return true;
-          known.splice(index, 1);
-          return false;
-        });
+        if (screen.name === "run") {
+          await test.step("Open the recording and load a frame", async () => {
+            const tab = page.getByRole("tab", { name: /^Recording\b/ });
+            await expect(tab).toBeVisible();
+            await tab.click();
+            await expect(tab).toHaveAttribute("aria-selected", "true");
+            const player = page.locator("video[controls]");
+            await expect(player).toBeVisible();
+            await expect.poll(() => player.evaluate((video) => ({
+              error: video.error?.message ?? null,
+              decoded: video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA,
+              width: video.videoWidth,
+              height: video.videoHeight,
+              duration: video.duration,
+            })), { message: "The recording should load the seeded video" }).toEqual({
+              error: null, decoded: true, width: 96, height: 54, duration: 2,
+            });
+            const bounds = await player.boundingBox();
+            expect(bounds.x).toBeGreaterThanOrEqual(0);
+            expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
+            await page.screenshot({ path: info.outputPath(`run-video-${width}-${theme}.png`), fullPage: true, animations: "disabled" });
+          });
+        }
+        const scope = `${screen.name}\t${width}\t${theme}\t`;
+        const unused = new Set(allowlist.filter((entry) => entry.startsWith(scope)));
+        const unexpected = failures.filter(({ rule, target, allowlistable }) =>
+          !allowlistable || !unused.delete(`${scope}${rule}\t${target}`));
         if (failures.length) {
           await info.attach("findings", {
             body: JSON.stringify(failures.map((failure) => ({ page: screen.name, width, theme, ...failure })), null, 2),
             contentType: "application/json",
           });
         }
-        expect(unexpected, "New browser regressions").toEqual([]);
+        expect.soft(unexpected, "New browser regressions").toEqual([]);
+        expect([...unused], "Remove these unused exemptions from test/browser/allowlist.tsv").toEqual([]);
       });
     }
   }
+}
+
+async function findAxeFailures() {
+  const { violations } = await window.axe.run({ elementRef: true });
+  const describe = (element) => {
+    const label = element.id ? `#${element.id}` :
+      element.getAttribute("aria-label") || element.getAttribute("name") ||
+      element.getAttribute("href")?.replace(location.origin, "") ||
+      element.textContent.replace(/\s+/g, " ").trim();
+    return label ? `${element.localName} ${JSON.stringify(label)}` : element.localName;
+  };
+
+  // Use the actual axe node. Qualify duplicate labels with their semantic
+  // ancestors until this path identifies one element in the whole document.
+  const identify = (element) => {
+    if (!element || !document.contains(element)) return null;
+    let candidates = [...document.getElementsByTagName(element.localName)];
+    const path = [];
+    let hasLabel = false;
+    for (let node = element; node && node !== document.body; node = node.parentElement) {
+      const part = describe(node);
+      path.unshift(part);
+      hasLabel ||= part !== node.localName;
+      candidates = candidates.filter((candidate) => describe(candidate) === part);
+      if (candidates.length === 1 && hasLabel) return path.join(" > ");
+      candidates = candidates.map((candidate) => candidate.parentElement).filter(Boolean);
+    }
+    return null;
+  };
+
+  return violations.flatMap(({ id, impact, nodes }) => nodes
+    .filter((node) => ["serious", "critical"].includes(node.impact ?? impact))
+    .map((node) => {
+      const identity = identify(node.element);
+      return { rule: `axe/${id}`, target: identity ?? node.target.join(" > "), allowlistable: identity !== null };
+    }));
 }
 
 async function unreachableByTab(page) {

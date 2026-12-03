@@ -99,13 +99,15 @@ export async function startDemoServer() {
       verdict: { verdict: "PASS", summary, checks: [{ expect: "The demo page shows its welcome heading.", observed: summary, result: "pass", proof: ["welcome.png"] }], proof: ["welcome.png"] },
       outcome: "PASS", problems: [],
     };
+    const proofToken = randomUUID().replaceAll("-", "");
     const { lastInsertRowid: runId } = db.sql.prepare(
       "insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 41, ?, ?, ?, 'main', 'done', 'PASS', ?, ?, ?, ?, ?, ?)",
-    ).run(projectId, runTitle, head, base, JSON.stringify(verdict), randomUUID(), JSON.stringify(["welcome.png"]), at, at, at);
+    ).run(projectId, runTitle, head, base, JSON.stringify(verdict), proofToken, JSON.stringify(["welcome.png", "recording.webm"]), at, at, at);
     db.setPrClosed(projectId, 41, { at, merged: true, title: runTitle });
     const proofDir = join(dataDir, "runs", String(runId));
     mkdirSync(proofDir, { recursive: true });
     copyFileSync(new URL("reference-target.png", fixtureDir), join(proofDir, "welcome.png"));
+    copyFileSync(new URL("recording.webm", import.meta.url), join(proofDir, "recording.webm"));
     const plan = planRelease(db, projectId, repo.full_name, mergedDay, mergedDay);
     const releaseId = db.createRelease({
       project_id: projectId, token: releaseToken, start_day: mergedDay, end_day: mergedDay,

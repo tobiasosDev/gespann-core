@@ -36,12 +36,15 @@ GitHub fixture, seeded demo data and a disposable SQLite database. It checks
 rendering, horizontal overflow, Tab reachability and serious or critical axe
 violations at 375, 768, 1280 and 1920 px in both themes. Each screenshot goes
 to `test-results/browser/` and Buildkite uploads the PNGs as build artifacts.
-The suite has a 110-second time limit.
+The run page also opens the seeded recording and checks that Chromium decodes
+a frame and the player fits inside the viewport. The suite has a 110-second
+time limit.
 
-[The allowlist](test/browser/allowlist.json) records existing main failures by
-page, width, theme, rule and target. Remove entries as the UI is fixed. Keep
-entries specific to the affected DOM elements, so a second element failing
-the same rule still fails CI.
+[The allowlist](test/browser/allowlist.tsv) records one existing axe failure
+per line, with tab-separated page, width, theme, rule and element identity.
+The identity uses the element's label or text and adds ancestors when needed
+to identify it uniquely. Keep the lines sorted. CI reports both new failures
+and unused exemptions. When you fix a violation, delete its line.
 
 ## Commits and pull requests
 
