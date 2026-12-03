@@ -62,13 +62,24 @@ try {
   worker.exec("update jobs set status = 'done' where id = 7");
 
   // Restart the supervisor's database initialization before it could receive the failure log.
-  const restart = spawnSync(process.execPath, ["--input-type=module", "-e", `
+  const restartSupervisorStorage = () => spawnSync(process.execPath, ["--input-type=module", "-e", `
     import { initializeWriteFailure } from ${JSON.stringify(new URL("./fixture-write-failure.mjs", import.meta.url).href)};
     await initializeWriteFailure(process.argv[1]);
   `, dbPath], { encoding: "utf8" });
+  const restart = restartSupervisorStorage();
   assert.equal(restart.status, 0, restart.stderr);
   worker.exec("update jobs set status = 'done' where id = 6");
   assert.equal(worker.prepare("select status from jobs where id = 6").get().status, "done");
+
+  // A fresh supervisor also clears an armed switch that never selected a job.
+  armWriteFailure(dbPath);
+  const pendingRestart = restartSupervisorStorage();
+  assert.equal(pendingRestart.status, 0, pendingRestart.stderr);
+  worker.exec(`
+    insert into jobs values (8, 'run', 'queued', 1);
+    update jobs set status = 'running' where id = 8;
+    update jobs set status = 'done' where id = 8;
+  `);
 } finally {
   worker.close();
   process.chdir(tmpdir());

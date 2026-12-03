@@ -23,7 +23,7 @@ ARG COPILOT_REAL=0
 ARG CODEX_REAL=0
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates chromium curl ffmpeg git \
-       openssh-client openssh-server xvfb x11-utils \
+       openssl openssh-client openssh-server xvfb x11-utils \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o node -g node /data \
     && passwd -d node \
