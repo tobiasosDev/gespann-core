@@ -138,8 +138,6 @@ struct Prepared {
     url: Option<String>,
     #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
-    run: Option<String>,
 }
 
 /// Independent check that the copy comes up from the recipe without Codex, answers, and goes down
@@ -170,7 +168,7 @@ pub(crate) async fn check_copy(cx: &Cx<'_>, b: &Sbx, pre: &str, cancellable: boo
     }
     .await;
     // As `finally` in TypeScript: a failed teardown is the error, else the error from before it.
-    tear_down(cx, b, &k("finish"), line.as_ref().and_then(|l| l.run.as_deref())).await?;
+    tear_down(cx, b, &k("finish"), Some(&id)).await?;
     let (url, http) = up?;
     if let Some(bundle) = url.strip_prefix(SIMULATOR) {
         if http != "running" {
@@ -239,12 +237,41 @@ mod probe_tests {
 
     #[test]
     fn a_copy_that_did_not_come_up_always_says_why() {
-        let failed = Prepared { ok: false, url: None, error: Some("env.up failed".into()), run: None };
+        let failed = Prepared { ok: false, url: None, error: Some("env.up failed".into()) };
         assert_eq!(not_up(Some(&failed), &prep("noise", Some(1))), "env.up failed");
-        let blank = Prepared { ok: false, url: None, error: Some("  ".into()), run: None };
+        let blank = Prepared { ok: false, url: None, error: Some("  ".into()) };
         assert_eq!(not_up(Some(&blank), &prep("  boom\n", Some(1))), "boom");
         assert_eq!(not_up(None, &prep("", Some(137))), "prepare printed nothing and exited with code 137");
         assert!(not_up(None, &prep("\n", None)).contains("process was lost"));
+    }
+
+    #[test]
+    fn finish_must_confirm_the_expected_run_and_report_teardown_errors() {
+        use super::confirm_teardown;
+        let id = "0123456789ab";
+        let valid = r#"{"run":"0123456789ab","outcome":"FAIL","teardownErrors":[]}"#;
+        assert!(confirm_teardown(&prep(valid, Some(1)), Some(id)).is_ok());
+        assert!(confirm_teardown(&prep(valid, Some(1)), Some("abcdef012345")).is_err());
+        assert!(confirm_teardown(&prep(valid, None), Some(id)).is_err());
+        assert!(confirm_teardown(&prep(valid, Some(137)), Some(id)).is_err());
+        assert!(confirm_teardown(&LongResult { timed_out: true, ..prep(valid, Some(1)) }, Some(id)).is_err());
+        assert!(confirm_teardown(&prep(r#"{"run":"0123456789ab","outcome":"FAIL"}"#, Some(1)), Some(id)).is_err());
+        let dirty = valid.replace("[]", r#"["env.down failed"]"#);
+        assert!(confirm_teardown(&prep(&dirty, Some(1)), Some(id)).unwrap_err().to_string().contains("env.down failed"));
+    }
+
+    #[test]
+    fn finish_exit_one_preserves_teardown_errors_for_non_failing_verdicts() {
+        use super::confirm_teardown;
+        let id = "0123456789ab";
+        for outcome in ["PASS", "BLOCKED", "SKIP"] {
+            let summary = serde_json::json!({"run": id, "outcome": outcome, "teardownErrors": ["env.down failed"]});
+            let error = confirm_teardown(&prep(&summary.to_string(), Some(1)), Some(id)).unwrap_err();
+            assert_eq!(error.to_string(), "the copy did not go down cleanly: env.down failed", "{outcome}");
+
+            let clean = serde_json::json!({"run": id, "outcome": outcome, "teardownErrors": []});
+            assert!(confirm_teardown(&prep(&clean.to_string(), Some(1)), Some(id)).unwrap_err().to_string().contains("did not confirm teardown"), "{outcome}");
+        }
     }
 
     #[test]
@@ -254,20 +281,42 @@ mod probe_tests {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Finished {
-    #[serde(default)]
-    pub teardown_errors: Vec<String>,
+struct Finished {
+    run: String,
+    outcome: String,
+    teardown_errors: Vec<String>,
 }
 
-/// Tears a copy down (the newest one without `run`) and errors when its teardown reported errors.
-pub(crate) async fn tear_down(cx: &Cx<'_>, b: &Sbx, key: &str, run: Option<&str>) -> Result<()> {
-    let run = run.map(|r| format!(" --run {}", q(r))).unwrap_or_default();
-    let fin = long(cx, b, key, &with_env(b, &format!("cd {} && gespann verify finish --recipe {}{run} --wait 5", b.repo, b.recipe)), Duration::from_secs(20 * 60), &super::never).await?;
-    let out = last_json::<Finished>(&fin.tail).unwrap_or_default();
+/// Finish exits 1 for a FAIL verdict, including a recipe check with no tester, or for teardown
+/// errors. The exit and the matching CLI summary together distinguish these from a lost process.
+pub(crate) fn confirm_teardown(fin: &LongResult, expected: Option<&str>) -> Result<()> {
+    if fin.timed_out {
+        bail!("finish timed out and did not confirm teardown");
+    }
+    let summary = last_json::<Finished>(&fin.tail).filter(|s| {
+        s.run.len() == 12
+            && s.run.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            && expected.is_none_or(|run| s.run == run)
+            && match (s.outcome.as_str(), fin.exit_code) {
+                ("FAIL", Some(1)) | ("PASS" | "BLOCKED" | "SKIP", Some(0)) => true,
+                ("PASS" | "BLOCKED" | "SKIP", Some(1)) => !s.teardown_errors.is_empty(),
+                _ => false,
+            }
+    });
+    let Some(out) = summary else {
+        bail!("finish did not confirm teardown (exit {}): {}", super::boxes::js_code(fin.exit_code), tail(&fin.tail, 400));
+    };
     if !out.teardown_errors.is_empty() {
         bail!("the copy did not go down cleanly: {}", cut(&out.teardown_errors.join("; "), 800));
     }
     Ok(())
+}
+
+/// Tears a copy down (the newest one without `run`) and requires its teardown acknowledgment.
+pub(crate) async fn tear_down(cx: &Cx<'_>, b: &Sbx, key: &str, run: Option<&str>) -> Result<()> {
+    let arg = run.map(|r| format!(" --run {}", q(r))).unwrap_or_default();
+    let fin = long(cx, b, key, &with_env(b, &format!("cd {} && gespann verify finish --recipe {}{arg} --wait 5", b.repo, b.recipe)), Duration::from_secs(20 * 60), &super::never).await?;
+    confirm_teardown(&fin, run)
 }

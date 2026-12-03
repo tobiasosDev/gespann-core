@@ -42,6 +42,7 @@ struct State {
     /// The first test is blocked by a gap in the copy, so the run repairs it.
     gap: bool,
     checkout_fault: Option<&'static str>,
+    finish_without_summary: bool,
     /// With `gap`: the first test also passed one check and failed another.
     mixed: bool,
     /// The repository keeps its own recipe in `.gespann/verify.yml`.
@@ -179,6 +180,7 @@ impl Sandboxes for FakeSandboxes {
         self.state(|s| {
             let exited = |stdout: &str| ProcessStatus { state: ProcState::Exited, exit_code: Some(0), stdout: stdout.into(), stderr: String::new() };
             let command = s.starts.iter().find(|(p, _)| *p == pid).map(|(_, c)| c.clone()).unwrap_or_default();
+            let run = command.split_whitespace().skip_while(|word| *word != "--run").nth(1).map(|r| r.trim_matches('\'')).unwrap_or("abcdef012345");
             Ok(if is_tester(&command) {
                 s.tester_polls += 1;
                 if s.tester_done && !(s.hold_second && command.contains("cdef01234567")) {
@@ -187,9 +189,11 @@ impl Sandboxes for FakeSandboxes {
                     ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
                 }
             } else if command.contains("verify prepare") {
-                exited("copy coming up\n{\"ok\":true,\"url\":\"http://127.0.0.1:4000/\",\"run\":\"r\"}\n")
+                exited(&format!("copy coming up\n{{\"ok\":true,\"url\":\"http://127.0.0.1:4000/\",\"run\":\"{run}\"}}\n"))
             } else if command.contains("verify finish") {
-                exited("{\"outcome\":\"PASS\",\"teardownErrors\":[]}\n")
+                let missing = s.finish_without_summary && (command.contains("--wait 5") || run == "0123456789ab");
+                let summary = format!("{{\"outcome\":\"FAIL\",\"teardownErrors\":[],\"run\":\"{run}\"}}\n");
+                ProcessStatus { exit_code: Some(1), ..exited(if missing { "" } else { &summary }) }
             } else if command.contains("npm prefix -g") {
                 exited("gespann: installing gespann main in the sandbox\n")
             } else {
@@ -481,6 +485,43 @@ async fn a_run_superseded_while_no_orchestrator_watched_stops_its_tester_and_cop
     assert!(w.ctx.db.step_get(1, "a1.signin.done").unwrap().is_some());
 }
 
+async fn check_setup_teardown(missing: bool) {
+    let w = world("setup", None).await;
+    w.sb.state(|s| {
+        s.finish_without_summary = missing;
+        s.files.insert(format!("{SB}/gespann/project/verify.yml"), b"version: 1".to_vec());
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("setup ends");
+    let p = w.ctx.db.project(1).unwrap().unwrap();
+    assert_eq!(w.sb.executed("curl -s -o /dev/null"), 1, "the copy answered");
+    if missing {
+        assert_eq!(p.setup, "failed");
+        assert!(p.setup_error.unwrap_or_default().contains("did not confirm teardown"));
+        assert!(w.ctx.db.step_get(1, "bundle").unwrap().is_none());
+    } else {
+        assert_eq!(p.setup, "ready", "finish exit 1 is expected without a test verdict");
+        assert!(w.ctx.db.step_get(1, "bundle").unwrap().is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_requires_a_teardown_summary_even_when_the_copy_answers() {
+    tokio::join!(check_setup_teardown(true), check_setup_teardown(false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_with_unconfirmed_teardown_does_not_start_a_repair() {
+    let w = repaired_world(None).await;
+    w.sb.state(|s| s.finish_without_summary = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert_eq!(w.sb.started("repair-prompt.txt"), 0, "{log}");
+    assert!(log.contains("did not confirm teardown"), "{log}");
+    assert_eq!(result_of(&w).0.as_deref(), Some("FAIL"), "{log}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_job_the_server_module_refuses_fails_without_a_sandbox() {
     let w = world("setup", Some("the plan allows 2 jobs at once")).await;
@@ -680,6 +721,27 @@ async fn a_check_put_down_to_main_that_passes_there_fails_the_run() {
     assert_eq!(c["observed"], "off by one Not confirmed on main at dddddddddddd without this PR: it passed there: the total is right");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(log.matches("verdict: FAIL, a failed check did not fail the same way on main at dddddddddddd").count(), 1, "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconfirmed_teardown_leaves_base_claims_as_failures() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.claim = Some(false);
+        s.tester_done = true;
+        s.finish_without_summary = true;
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("FAIL"));
+    assert_eq!(judged["verdict"]["verdict"], "FAIL");
+    let check = &judged["verdict"]["checks"][1];
+    assert!(check.get("pre_existing").is_none(), "{check}");
+    assert!(check["observed"].as_str().unwrap().contains("teardown was not confirmed"), "{check}");
+    assert_eq!(w.sb.started("codex exec"), 1, "the base tester does not run over an unconfirmed copy");
+    let published = w.sb.read_file(SB, &format!("{SB}/gespann/runs/0123456789ab/out/verdict.json")).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&published).unwrap(), judged["verdict"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
