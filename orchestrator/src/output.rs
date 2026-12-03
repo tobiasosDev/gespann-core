@@ -160,6 +160,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn issued_grok_values_share_a_run_marker_across_transports() {
+        let auth = r#"{"account":{"key":"opaque value","refresh_token":"renewal","label":"ordinary"}}"#;
+        let values = auth_values(auth);
+        let filter = Output::new(values.clone(), Some("first-run"));
+        let marker = filter.text("opaque value");
+        assert_ne!(marker, "opaque value");
+        assert_eq!(filter.text("ordinary"), "ordinary");
+        assert_eq!(filter.text("opaque\n value"), marker);
+        assert_eq!(filter.text("opaque\x1b[31m value"), marker);
+        assert_eq!(filter.text(&base64::engine::general_purpose::STANDARD.encode("opaque value")), marker);
+        assert_ne!(Output::new(values, Some("second-run")).text("opaque value"), marker);
+        let mut verdict = serde_json::json!({"verdict":"PASS","summary":"PASS"});
+        Output::new(vec!["PASS".into()], Some("run")).json(&mut verdict);
+        assert_eq!(verdict["verdict"], "PASS");
+        assert_ne!(verdict["summary"], "PASS");
+    }
+
+    #[test]
     fn run_credentials_and_provider_formats_are_filtered() {
         let github = format!("ghp_{}", "A".repeat(36));
         let secret = "GESPANN_FIXTURE_two words";

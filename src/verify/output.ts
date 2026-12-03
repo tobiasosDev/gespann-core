@@ -61,3 +61,13 @@ export function filterEvidence<T>(value: T, filter: (text: string) => string): T
     return filter(field);
   })) as T;
 }
+
+export function filterArtifact(file: string, text: string, filter: (s: string) => string): string {
+  const json = (line: string) => {
+    try { return JSON.stringify(filterEvidence(JSON.parse(line), filter)); }
+    catch { return filter(line); }
+  };
+  if (file.endsWith(".json")) return json(text);
+  if (file.endsWith(".jsonl")) return text.split("\n").map(json).join("\n");
+  return filter(text);
+}

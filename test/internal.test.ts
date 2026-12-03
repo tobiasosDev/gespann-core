@@ -565,3 +565,21 @@ test("an old worker's stored evidence uses the owning project's current secret a
   assert.match(text.summary, /redacted run credential/);
   assert.equal((await server.request(`${proof}/private.png`)).status, 404);
 });
+
+test("old proof names containing an issued value have a stable downloadable alias", async () => {
+  const { db, p, run, config, server } = setup();
+  const value = "synthetic-filename-value";
+  const file = value + ".json";
+  db.setAccessKey(p, "TEST_SERVICE", seal(config.sessionSecret, value), "test");
+  db.updateRun(run, { files: JSON.stringify([file]) });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, file), JSON.stringify({ summary: value }));
+  const alias = db.evidence(run)(file);
+  assert.match(alias, /^proof-[0-9a-f]{24}\.json$/);
+  const proof = `/proof/${"0".repeat(32)}`;
+  assert.equal((await server.request(`${proof}/${file}`)).status, 404);
+  const answer = await server.request(`${proof}/${alias}`);
+  assert.equal(answer.status, 200);
+  assert.doesNotMatch(await answer.text(), /synthetic-filename-value/);
+});
