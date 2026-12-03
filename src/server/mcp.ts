@@ -21,7 +21,7 @@ import { LiteError, liteProject, queueLite, readTarget, rereadTarget } from "./l
 
 /** Who asks: a user sees the projects of repositories they can access; the operator sees all. */
 /** `setup`: the person agreed that this sign-in or token sets gespann up; older ones only read and rerun. */
-export type Viewer = { userId: number; setup?: boolean } | { operator: true };
+export type Viewer = { userId: number; setup?: boolean; write?: boolean } | { operator: true };
 
 export interface McpDeps {
   db: Db;
@@ -780,6 +780,7 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
   if (typeof msg !== "object" || msg === null || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") return fail(msg?.id, -32600, "invalid request");
   // Notifications (no id) get no answer.
   if (msg.id === undefined) return undefined;
+  const canWrite = "operator" in v || v.write !== false;
   switch (msg.method) {
     case "initialize": {
       const asked = String(msg.params?.protocolVersion ?? "");
@@ -787,14 +788,14 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
         protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
         capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, extensions: { "io.modelcontextprotocol/skills": {} } },
         serverInfo: { name: "gespann", title: "gespann", version: VERSION },
-        instructions: d.lite ? LITE_INSTRUCTIONS : INSTRUCTIONS,
+        instructions: d.lite ? LITE_INSTRUCTIONS : canWrite ? INSTRUCTIONS : "Read pull request test results with get_run, get_review, get_run_file and get_run_log. This sign-in only has read access.",
       });
     }
     case "ping":
       return reply(msg.id, {});
     case "tools/list":
       return reply(msg.id, {
-        tools: offered(d).map((t) => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: { title: t.title, readOnlyHint: !t.writes, destructiveHint: false, idempotentHint: !t.writes, openWorldHint: !!t.writes } })),
+        tools: offered(d).filter((t) => canWrite || !t.writes).map((t) => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: { title: t.title, readOnlyHint: !t.writes, destructiveHint: false, idempotentHint: !t.writes, openWorldHint: !!t.writes } })),
       });
     // The agent skill, as the MCP skills extension serves it and as a plain resource for other clients.
     case "resources/list":
@@ -815,6 +816,7 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
       if (!tool) return fail(msg.id, -32602, `unknown tool ${JSON.stringify(msg.params?.name)}`);
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       try {
+        if (tool.writes && !canWrite) throw new ToolError("This tool requires the write scope. Reconnect your agent and approve write access.");
         return reply(msg.id, await tool.call(typeof args === "object" && args !== null ? args : {}, v, d));
       } catch (err) {
         if (err instanceof ToolError) return reply(msg.id, { content: [{ type: "text", text: err.message }], isError: true });

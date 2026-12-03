@@ -381,6 +381,8 @@ With a token: `--header "Authorization: Bearer gsp_..."` for Claude Code; for Co
 
 The OAuth side follows the MCP authorization spec: `401` with `resource_metadata`, protected-resource metadata (RFC 9728) and authorization-server metadata (RFC 8414) under `/.well-known/`, dynamic client registration (RFC 7591) at `/oauth/register`, and the authorization-code flow with PKCE S256 for public clients at `/oauth/authorize` and `/oauth/token`. A client id carries the client's name and redirect URIs, signed with `SESSION_SECRET`, so registration stores nothing; changing `SESSION_SECRET` makes agents register again. Access tokens last an hour; refresh tokens rotate on every use and lapse after 30 days without one. Authorization codes are stored as hashes. They are valid for 5 minutes and can be exchanged once, including after a UI restart with the same database and session secret.
 
+OAuth clients that omit scope use their registered scope, which defaults to `read write`. A client can request `read` to limit access to projects, runs and setup status. Requests for `write` or `read write` also allow reruns and project setup. The browser shows the requested access before you approve it. The account's repository permissions still apply. Existing connections retain their permissions when they refresh unless the client explicitly narrows them.
+
 Request bodies are limited to 16 KiB for OAuth, 256 KiB for the web, operator and MCP APIs, and 4 MiB for GitHub webhooks. Requests over these limits receive HTTP 413.
 
 ## Merge gate
