@@ -102,7 +102,8 @@ const cases = [
       await w.worker();
 
       // On the original schema, restart leaves the run queued with no worker job.
-      if (!hasPublicationQueue(w) && !w.job()) {
+      const queuesRuns = w.sql.prepare("select 1 from sqlite_schema where type = 'table' and name = 'run_publications'").get();
+      if (!queuesRuns && !w.job()) {
         await t.test("restart preserves the queued job", { todo: "CS-1 / OR-1: the run is stranded without a job" }, () => {
           assert.ok(w.job(), "the saved run has a worker job after restart");
         });
