@@ -15,7 +15,7 @@ The web app and personal MCP tokens use the same project roles. Sign in again to
 | Run | Anyone with GitHub push access | Also start and rerun tests, draft, edit and publish release notes. |
 | Manage | GitHub repository admins and the person who added the project, while they retain repository access | Also change setup, automatic testing, merge gates and project keys, and delete release notes. |
 
-Account settings, including tester and tracker connections and sandbox limits, belong to the signed-in person. The local lite user manages their local projects. When a grant has no permission level, gespann asks GitHub when it needs the role, including for sessions and tokens created before an upgrade. It caches the answer until the next sign-in. If GitHub is unavailable, retry the action.
+Account settings, including tester and tracker connections and sandbox limits, belong to the signed-in person. The local lite user manages their local projects. When a grant has no permission level, gespann asks GitHub when it needs the role, including for sessions and tokens created before an upgrade. It caches the answer until the next repository sync. If GitHub is unavailable, retry the action. On GitHub-only installations upgraded from a version that did not retain the GitHub credential, sign in with GitHub once when prompted. Existing personal and OAuth tokens then use the refreshed membership.
 
 ## How a fake comes about
 

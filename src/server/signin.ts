@@ -6,7 +6,7 @@ import type { Env } from "./app.ts";
 import type { Config } from "./config.ts";
 import type { Db } from "./db.ts";
 import type { SignInMethod } from "./extension.ts";
-import { type Github, GithubError, type UserToken } from "./github.ts";
+import { type Github, GithubError, githubUnavailable, type UserToken } from "./github.ts";
 import { afterSignIn } from "./oauth.ts";
 import { open, seal } from "./openrouter.ts";
 
@@ -46,12 +46,24 @@ export function signInMethods(methods: SignInMethod[] | undefined): SignInMethod
 export async function syncRepos(db: Db, gh: Github, token: string, userId: number, signal?: AbortSignal): Promise<void> {
   const revision = db.setting("access_revision");
   const user = db.user(userId);
+  let dirty = user?.repos_dirty;
   const started = Date.now();
   const repos = [];
   for (const i of await gh.userInstallations(token, signal)) {
-    for (const r of await gh.userRepos(token, i.id, signal)) repos.push({ repo_id: r.id, role: githubRole(r.permissions), installation_id: i.id, account: i.account, full_name: r.full_name, private: r.private, default_branch: r.default_branch });
+    let visible;
+    try {
+      visible = await gh.userRepos(token, i.id, signal);
+    } catch (err) {
+      if (!(err instanceof GithubError) || err.throttled || (err.status !== 403 && err.status !== 404)) throw err;
+      if (db.user(userId)?.repos_dirty !== dirty || !user) throw new Error("Repository access changed during the check. Try again.");
+      // A later installation may time out. Its grace must never restore this denied grant.
+      db.removeMember(user.github_id, { installation: i.id });
+      dirty = db.user(userId)?.repos_dirty;
+      continue;
+    }
+    for (const r of visible) repos.push({ repo_id: r.id, role: githubRole(r.permissions), installation_id: i.id, account: i.account, full_name: r.full_name, private: r.private, default_branch: r.default_branch });
   }
-  db.setRepos(userId, repos, { revision, previous: user?.repos_synced, dirty: user?.repos_dirty, started });
+  db.setRepos(userId, repos, { revision, previous: user?.repos_synced, dirty, started });
 }
 
 const mac = (config: Config, s: string) => createHmac("sha256", config.sessionSecret).update(`signin:${s}`).digest("base64url");
@@ -141,9 +153,10 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
       const refused = err instanceof GithubError && (err.status === 400 || err.status === 401);
       console.error(JSON.stringify({ level: "warn", at: "sign-in github token", userId, refused, message: err instanceof Error ? err.message : String(err) }));
       // A refusal of a token a GitHub sign-in has since replaced: the newer one may work, try again.
-      const unavailable = err instanceof GithubError ? err.status >= 500 || err.status === 429 :
-        err instanceof TypeError || (err instanceof Error && err.name === "TimeoutError");
-      if (unavailable && db.githubToken(userId) === sealed) return "unavailable";
+      if (githubUnavailable(err) && db.githubToken(userId) === sealed) return "unavailable";
+      if (err instanceof GithubError && (err.status === 403 || err.status === 404)) {
+        db.sql.prepare("update users set repos_synced = null, repos_outage = 0 where id = ? and github_token = ?").run(userId, sealed);
+      }
       if (!refused || !db.swapGithubToken(userId, sealed, null)) return "failed";
       db.removeMember(githubId);
       return "relink";

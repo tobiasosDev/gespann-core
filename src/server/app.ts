@@ -21,7 +21,7 @@ import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REP
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
 import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
-import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
+import { githubUnavailable, appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
@@ -269,7 +269,14 @@ export function createApp(d: AppDeps): Hono<Env> {
   const resolveGrant = grantResolver(db, d.github);
   const project = async (c: Context<Env>, required: ProjectRole = "read", id = c.req.param("id")): Promise<Project> => {
     const repoId = db.project(Number(id))?.repo_id;
-    if (repoId && (required !== "read" || !db.user(me(c).id)?.repos_outage)) await resolveGrant(me(c).id, repoId);
+    if (repoId && (required !== "read" || !db.user(me(c).id)?.repos_outage)) {
+      try {
+        await resolveGrant(me(c).id, repoId);
+      } catch (err) {
+        // A confirmed repository membership suffices to view results while the role lookup is down.
+        if (required !== "read" || !(err instanceof GrantCheckError && githubUnavailable(err.cause))) throw err;
+      }
+    }
     const p = db.project(Number(id));
     const role = p && db.projectRole(me(c).id, p);
     if (!p || !role) throw new HttpError(404, "project not found");

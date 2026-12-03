@@ -13,7 +13,8 @@ export async function installationEvent(db: Db, github: () => Github, event: str
   if ((event === "membership" && action === "removed") || (event === "organization" && action === "member_removed")) {
     const userId = event === "membership" ? member : (payload.membership as { user?: { id?: number } } | undefined)?.user?.id;
     const account = (payload.organization as { login?: string } | undefined)?.login;
-    if (userId && (installation || account)) db.removeMember(userId, installation ? { installation } : { account });
+    if (userId && event === "membership" && repo?.id) db.removeMember(userId, { repoId: repo.id, installation });
+    else if (userId && (installation || account)) db.removeMember(userId, installation ? { installation } : { account });
   }
   if (event === "repository" && action === "privatized" && repo?.id) db.privatizeRepo(repo.id);
   if (!installation) return;

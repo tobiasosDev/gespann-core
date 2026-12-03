@@ -66,7 +66,7 @@ export interface AlertStreak {
 export const REPO_MAX_AGE = 5 * 60_000;
 export const REPO_READ_GRACE = 4 * 3_600_000;
 
-// Called inside the grant queries as well as the HTTP check, so expiry applies on every path.
+// Check expiry inside grant queries as well, including callers outside HTTP middleware.
 function readableGrants(alias: string) {
   return `${alias}.repos_synced > ? and (${alias}.repos_outage = 1 or ${alias}.repos_synced > ?)`;
 }

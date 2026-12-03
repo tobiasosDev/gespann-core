@@ -68,3 +68,21 @@ test("access events invalidate only the affected grants, even during a repositor
     assert.deepEqual(db.repos(u.id).map((r) => r.repo_id), [43], event);
   }
 });
+
+test("an organization delivery without installation targets only the named account and user", async () => {
+  const db = new Db(":memory:");
+  const member = db.upsertUser({ github_id: 7, login: "dev", avatar: null, name: null });
+  const peer = db.upsertUser({ github_id: 8, login: "peer", avatar: null, name: null });
+  const repo = { role: "read" as const, repo_id: 1, installation_id: 9, account: "Org", full_name: "Org/app", private: true, default_branch: "main" };
+  const grants = [repo, { ...repo, repo_id: 2, installation_id: 10, account: "elsewhere", full_name: "elsewhere/app" }];
+  db.setRepos(member.id, grants);
+  db.setRepos(peer.id, grants);
+  const removed = { action: "member_removed", membership: { user: { id: 7 } } };
+  const github = () => { throw new Error("unexpected GitHub call"); };
+  await installationEvent(db, github, "organization", removed);
+  assert.equal(db.repos(member.id).length, 2);
+  await installationEvent(db, github, "organization", { ...removed, organization: { login: "org" } });
+  assert.deepEqual(db.repos(member.id).map(r => r.repo_id), [2]);
+  assert.equal(db.repos(peer.id).length, 2);
+  assert.equal(db.user(peer.id)?.repos_dirty, null);
+});

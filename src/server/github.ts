@@ -14,10 +14,17 @@ export interface UserToken {
 
 export class GithubError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly throttled: boolean;
+  constructor(status: number, message: string, throttled = false) {
     super(`GitHub ${status}: ${message}`);
     this.status = status;
+    this.throttled = throttled;
   }
+}
+
+export function githubUnavailable(err: unknown): boolean {
+  return err instanceof GithubError ? err.status >= 500 || err.status === 429 || err.throttled :
+    err instanceof TypeError || (err instanceof Error && err.name === "TimeoutError");
 }
 
 async function request<T>(token: string, method: string, path: string, body?: unknown, fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<T> {
@@ -28,7 +35,10 @@ async function request<T>(token: string, method: string, path: string, body?: un
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const text = await res.text();
-  if (!res.ok) throw new GithubError(res.status, `${method} ${path}: ${text.slice(0, 300)}`);
+  if (!res.ok) {
+    const throttled = res.status === 403 && (res.headers.get("x-ratelimit-remaining") === "0" || res.headers.has("retry-after"));
+    throw new GithubError(res.status, `${method} ${path}: ${text.slice(0, 300)}`, throttled);
+  }
   return (text ? JSON.parse(text) : {}) as T;
 }
 
@@ -260,9 +270,9 @@ export class Github {
   }
 
   /** Effective base permission and immutable account ID, read with the installation token. */
-  collaboratorPermission(installationId: number, repo: string, login: string) {
+  collaboratorPermission(installationId: number, repo: string, login: string, signal?: AbortSignal) {
     return this.asInstallation<{ permission: string; user: { id: number } | null }>(
-      installationId, "GET", `/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`,
+      installationId, "GET", `/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`, undefined, signal,
     );
   }
 

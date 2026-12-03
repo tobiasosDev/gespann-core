@@ -324,3 +324,35 @@ test("a member event preserves other grants and the next request restores confir
   await remove();
   assert.equal(db.repos(1).length, 1, "a delivery without a repository cannot remove a grant");
 });
+
+test("background retry replaces outage grants without waiting for another request", async (t) => {
+  const { db, gh, server, viaGithub } = setup();
+  const headers = { Cookie: `gs=${cookies(await viaGithub("", false)).gs}` };
+  const original = gh.userRepos;
+  let calls = 0;
+  gh.userRepos = async () => { calls++; throw new TypeError("fetch failed"); };
+  db.sql.prepare("update users set repos_synced = ?").run(new Date(Date.now() - 600_000).toISOString());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  assert.equal((await server.request("/api/repos", { headers })).status, 200);
+  assert.equal((await server.request("/api/repos", { headers })).status, 200);
+  assert.equal(calls, 1);
+  gh.userRepos = async () => { calls++; return original(); };
+  t.mock.timers.tick(60_000);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.equal(db.user(1)?.repos_outage, 0);
+  assert.ok(Date.parse(db.user(1)?.repos_synced ?? "") > Date.now() - 5_000);
+});
+
+test("an installation denial stays removed during a later outage", async () => {
+  const { db, gh, server, viaGithub } = setup();
+  const headers = { Cookie: `gs=${cookies(await viaGithub("", false)).gs}` };
+  const shop = db.repos(1)[0]!;
+  db.setRepos(1, [shop, { ...shop, repo_id: 2, installation_id: 10, full_name: "other/app" }]);
+  db.sql.prepare("update users set repos_synced = ?").run(new Date(Date.now() - 600_000).toISOString());
+  gh.userInstallations = async () => [{ id: 9, account: "acme" }, { id: 10, account: "other" }];
+  let listed = 0;
+  gh.userRepos = async () => { throw new GithubError(++listed === 1 ? 404 : 502, "listing unavailable"); };
+  assert.equal((await server.request("/api/repos", { headers })).status, 200);
+  assert.deepEqual(db.repos(1).map(r => r.repo_id), [2]);
+});

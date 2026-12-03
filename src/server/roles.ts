@@ -22,8 +22,8 @@ export const roleNeeded = {
 export const GRANT_CHECK_MESSAGE = "Could not check your GitHub access. Try again.";
 
 export class GrantCheckError extends Error {
-  constructor() {
-    super(GRANT_CHECK_MESSAGE);
+  constructor(cause?: unknown) {
+    super(GRANT_CHECK_MESSAGE, { cause });
   }
 }
 
@@ -36,14 +36,15 @@ export function grantResolver(db: Db, github: () => Github) {
     let permission;
     try {
       const gh = github();
+      const signal = AbortSignal.timeout(5_000);
       // A renamed repository's old name may now belong to another repository.
-      const current = await gh.asInstallation<{ id: number; full_name: string }>(repo.installation_id, "GET", `/repositories/${repo.repo_id}`);
+      const current = await gh.asInstallation<{ id: number; full_name: string }>(repo.installation_id, "GET", `/repositories/${repo.repo_id}`, undefined, signal);
       if (current.id !== repo.repo_id) throw new GrantCheckError();
-      const grant = await gh.collaboratorPermission(repo.installation_id, current.full_name, user.login);
+      const grant = await gh.collaboratorPermission(repo.installation_id, current.full_name, user.login, signal);
       if (grant.user?.id !== user.github_id) throw new GrantCheckError();
       permission = grant.permission;
-    } catch {
-      throw new GrantCheckError();
+    } catch (err) {
+      throw new GrantCheckError(err);
     }
     switch (permission) {
       case "admin": return db.cacheGrant(userId, repo, "manage");
