@@ -486,12 +486,16 @@ async function runStep(ctx: RunContext, step: Step, timeoutMs: number, state?: S
   return { ok, timedOut: expired, stdout: scrub(r.stdout), status };
 }
 
+const SERVICE_LOG_BYTES = 16 * 1024 * 1024;
+
 /** Starts a long-running command in its own process group so teardown can stop all of it. */
 function background(ctx: RunContext, name: string, command: string): ChildProcess {
   const up = localSpan(ctx.work, "Prepare step", scrub(name));
   const file = join(ctx.work, `${stepFileName(name)}.log`);
   const fd = openSync(file, "a");
-  const child = spawn("bash", ["-c", command], { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
+  // Keep draining output after the log fills, so a noisy service can keep running.
+  const bounded = 'exec bash -c "$1" > >({ head -c "$2"; cat >/dev/null; } >&2) 2>&1';
+  const child = spawn("bash", ["-c", bounded, "gespann-log", command, String(Math.max(0, SERVICE_LOG_BYTES - fstatSync(fd).size))], { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
   closeSync(fd);
   child.on("error", (error) => log(ctx, `✗ ${name}: ${error.message}`));
   child.unref();

@@ -1296,3 +1296,16 @@ async fn a_failed_base_checkout_and_a_superseded_comparison_have_distinct_outcom
         }
     }
 }
+
+#[tokio::test]
+async fn a_completed_test_reclaims_its_bulky_work_after_collecting_proof() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.tester_done = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    process(w.ctx.clone(), job).await;
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+    let commands = w.sb.state(|s| s.execs.clone());
+    let cleanup = commands.iter().find(|cmd| cmd.contains("rm -rf") && cmd.contains("recording.raw.mp4")).unwrap();
+    assert!(cleanup.contains("work/codex.jsonl") && cleanup.contains("work/*.log"), "{cleanup}");
+    assert!(!cleanup.contains("work/state.json"), "state is needed after a worker takeover");
+}

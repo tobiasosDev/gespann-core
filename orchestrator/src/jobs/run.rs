@@ -324,6 +324,10 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         }
         None => &b,
     };
+    if !cancelled() {
+        let base = base_id(run);
+        cx.jr.step("prune.runs", || prune_runs(cx, b, [&first, &again, &base])).await?;
+    }
     let first_dir = format!("{}/runs/{first}", b.gespann);
     let mut dir = first_dir.clone();
     let mut a = Attempt::failed(true);
@@ -470,8 +474,10 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     if cancelled() {
         return stop(cx, b, run).await;
     }
-    if col.complete {
-        drop_proof(cx, b, run).await?;
+    if col.complete && a.clean {
+        if let Err(e) = drop_proof(cx, b, run).await {
+            cx.log(&format!("could not reclaim sandbox run data; the next run will retry: {e:#}"));
+        }
     }
     let judged = a.judged.map(|j| with_aliases(&j, &col.alias));
     let (judged, files, unread) = (&judged, &col.files, pr.as_ref().and_then(|c| c.unread.as_ref()));
@@ -1424,17 +1430,38 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     Ok(Collected { complete, files: saved, alias })
 }
 
-/// The server now has the proof: the sandbox's copy of it goes, of both attempts, and a recording a
-/// video script moved to `work` and left there (cut off, or clips only). The work folders stay; their
-/// state.json says what may still be up.
+/// Before using the slot for a new run, reclaim old, torn-down run directories. The
+/// current attempt directories stay intact even when recovering after a worker restart.
+async fn prune_runs(cx: &Cx<'_>, b: &Sbx, active: [&str; 3]) -> Result<()> {
+    let [first, again, base] = active.map(q);
+    let command = format!("node -e {} {} {first} {again} {base}", q(include_str!("prune-runs.cjs")), q(&b.gespann));
+    let r = cx.sb().exec(&b.id, &with_env(b, &command), 30).await?;
+    if r.exit_code != Some(0) {
+        bail!("Could not reclaim space for this run. Check the sandbox disk and start a new run. {}", tail(&r.stderr, 400));
+    }
+    Ok(())
+}
+
+/// The server has the proof and teardown finished. Drop bulky data while retaining
+/// control files such as result.json for a worker that takes over before publication.
 async fn drop_proof(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
     cx.jr
         .step("drop", || async move {
             let (first, again) = gespann_ids(run);
-            let ids = [first, again, base_id(run)];
-            let outs = ids.iter().map(|id| format!("{}/runs/{id}/out", b.gespann)).collect::<Vec<_>>().join(" ");
-            let raws = ids.iter().map(|id| format!("{}/runs/{id}/work/recording.raw.mp4", b.gespann)).collect::<Vec<_>>().join(" ");
-            let _ = cx.sb().exec(&b.id, &format!("rm -rf {outs} {raws}"), 120).await;
+            let root = q(&format!("{}/runs", b.gespann));
+            let dirs = [first, again, base_id(run)].iter().map(|id| q(id)).collect::<Vec<_>>().join(" ");
+            let command = format!(r#"set -e
+if [ -L {root} ] || [ ! -d {root} ]; then exit 0; fi
+cd {root}
+for d in {dirs}; do
+    if [ -L "$d" ] || [ -L "$d/work" ] || [ ! -d "$d" ]; then continue; fi
+    rm -rf -- "$d/out"
+    rm -f -- "$d/work/codex.jsonl" "$d/work/recording.raw.mp4" "$d"/work/*.log
+done"#);
+            let r = cx.sb().exec(&b.id, &command, 30).await?;
+            if r.exit_code != Some(0) {
+                bail!("sandbox cleanup did not finish");
+            }
             Ok(())
         })
         .await
