@@ -12,7 +12,8 @@ export interface TabItem<V extends string> {
 /**
  * Switches what one area shows (the proof: screenshots, video, log). The panel below is the
  * caller's; give it `id={tabPanelId(idBase)}` and `role="tabpanel"`. Arrow keys move between tabs.
- * For moving between pages use links, not tabs.
+ * For moving between pages use links, not tabs. 44 px high on phones (the list scrolls sideways,
+ * so an invisible hit area would be clipped).
  */
 export function Tabs<V extends string>({ label, items, value, onChange, idBase, className }: { label: string; items: TabItem<V>[]; value: V; onChange: (v: V) => void; idBase: string; className?: string }) {
   return (
@@ -38,7 +39,7 @@ export function Tabs<V extends string>({ label, items, value, onChange, idBase, 
             data-value={t.value}
             tabIndex={on ? 0 : -1}
             onClick={() => onChange(t.value)}
-            className={cn("inline-flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-md px-3 text-body whitespace-nowrap transition-colors", on ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:text-foreground")}
+            className={cn("inline-flex h-11 sm:h-8 shrink-0 cursor-pointer items-center gap-2 rounded-md px-3 text-body whitespace-nowrap transition-colors", on ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:text-foreground")}
           >
             {t.label}
             {t.extra}

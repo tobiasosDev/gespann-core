@@ -12,3 +12,25 @@
     visibility: visible;
   }
 }
+
+/*
+ * At least 44 × 44 px to touch on phones and touch screens, without changing how a small control
+ * looks: an invisible box around it that only grows the axes shorter than 44 px. The control needs
+ * `relative` (a Tailwind class, so a caller's `absolute` still wins). The box sits behind the
+ * control's own content, so the control itself stays the element under the pointer (browser tests
+ * that click it, including gespann's own tester, see no overlay). In the components layer, so
+ * utilities override it.
+ */
+@layer components {
+  @media (pointer: coarse), (max-width: 39.99rem) {
+    .ui-hit {
+      isolation: isolate;
+    }
+    .ui-hit::after {
+      content: "";
+      position: absolute;
+      z-index: -1;
+      inset: min(0px, calc((100% - 2.75rem) / 2));
+    }
+  }
+}

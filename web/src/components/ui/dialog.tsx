@@ -2,21 +2,19 @@ import { X } from "lucide-react";
 import { type ReactNode, useId } from "react";
 import { cn } from "../../cn.ts";
 import { Button } from "./button.tsx";
-
-function open(d: HTMLDialogElement | null): void {
-  if (d && !d.open) d.showModal();
-}
+import { openModal } from "./focus.ts";
 
 /**
  * A modal question that blocks the page until answered. Render it only while it is open; closing
  * means the parent stops rendering it (`onClose`). The browser traps focus and Escape calls `onClose`,
- * unless `required` is set (then only the buttons close it). Actions go right, the main one last.
+ * unless `required` is set (then only the buttons close it). When it closes, focus goes back to the
+ * element that opened it. Actions go right, the main one last.
  */
 export function Dialog({ title, description, children, actions, onClose, required, className }: { title: ReactNode; description?: ReactNode; children?: ReactNode; actions?: ReactNode; onClose: () => void; required?: boolean; className?: string }) {
   const id = useId();
   return (
     <dialog
-      ref={open}
+      ref={openModal /* a ref with a cleanup: opens on mount, closes and returns focus on unmount */}
       aria-labelledby={`${id}-t`}
       aria-describedby={description ? `${id}-d` : undefined}
       onCancel={(e) => {

@@ -100,6 +100,7 @@ function Gallery() {
   const [tab, setTab] = useState<"shots" | "video" | "log">("shots");
   const [dialog, setDialog] = useState(false);
   const [filter, setFilter] = useState("");
+  const [submitted, setSubmitted] = useState("");
   const light = theme === "light";
   return (
     <div className="min-h-screen px-4 py-8 md:px-8">
@@ -283,6 +284,21 @@ function Gallery() {
               <Checkbox label="Also test draft PRs" description="Drafts are skipped unless this is on." checked={tick} onChange={setTick} />
             </li>
           </List>
+          <Card className="mt-4 p-4">
+            <form
+              className="space-y-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setSubmitted([...new FormData(e.currentTarget)].map(([k, v]) => `${k}=${String(v)}`).join("&") || "(nothing)");
+              }}
+            >
+              <p className="text-small text-muted-foreground">In a plain form, without state: name and a default, read with FormData on submit.</p>
+              <Checkbox name="publishDetails" defaultChecked label="Publish the details" description="The PR comment links to the full report." />
+              <Switch name="gate" label="Merge gate" description="Saved with the form, not at once." />
+              <Segmented name="platform" defaultValue="linux" label="Platform" options={[{ value: "linux", label: "Web app" }, { value: "macos", label: "iOS app" }]} />
+              <Toolbar actions={<Button type="submit" size="sm">Submit</Button>}>{submitted && <Mono>{submitted}</Mono>}</Toolbar>
+            </form>
+          </Card>
         </Spec>
 
         <Spec id="layout" name="PageHeader, Section, Toolbar" use="PageHeader tops every page (its only h1); Section titles its parts; Toolbar sits above a list.">
