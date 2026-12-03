@@ -392,9 +392,12 @@ export class Github {
   async matchChangedFiles(installationId: number, repo: string, pr: Pick<PullRequest, "number" | "changed_files">, matches: (path: string) => boolean): Promise<"match" | "no-match" | "incomplete"> {
     const pageSize = 100;
     const maxFiles = 3_000;
+    if (pr.changed_files !== undefined && pr.changed_files > maxFiles) return "incomplete";
     let seen = 0;
     for (let page = 1; page <= maxFiles / pageSize; page++) {
-      const files = await this.asInstallation<{ filename: string; previous_filename?: string }[]>(installationId, "GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=${pageSize}&page=${page}`);
+      const files = await this.asInstallation<{ filename: string; previous_filename?: string }[]>(installationId, "GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=${pageSize}&page=${page}`).catch(() => null);
+      // A failed page, including a GitHub request timeout, leaves the path decision incomplete.
+      if (!Array.isArray(files)) return "incomplete";
       if (files.some((f) => matches(f.filename) || (f.previous_filename !== undefined && matches(f.previous_filename)))) return "match";
       seen += files.length;
       if (files.length < pageSize) break;

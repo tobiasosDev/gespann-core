@@ -1400,7 +1400,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
       const runId = await queueRun(d, p, pr, true);
       if (incompleteFiles) {
         const job = d.db.jobOfRun(runId);
-        if (job) d.db.appendLog(job.id, "GitHub did not list all changed files (it lists up to 3,000). Testing because an unlisted file may match trigger.paths.");
+        if (job) d.db.appendLog(job.id, "GitHub did not list all changed files. Testing because an unlisted file may match trigger.paths.");
       }
     }
     await holdPr();

@@ -87,7 +87,7 @@ Jobs on the same commit share a short-lived CI result, and long-running CI is po
 
 ## Order
 
-For an eligible target branch, a forcing label starts a run without reading changed files. For path triggers, gespann reads as many pages as it needs to find a match. GitHub lists up to 3,000 changed files. If the list is incomplete and no listed file matches, gespann tests the PR and explains why in the run log.
+For an eligible target branch, a forcing label starts a run without reading changed files. For path triggers, gespann reads as many pages as it needs to find a match. GitHub lists up to 3,000 changed files. If the PR reports more than 3,000 changed files or the listing cannot be completed, gespann treats the path trigger as a match and explains why in the run log. Fork approval still applies.
 
 gespann is the last stage of a PR's checks. Before it takes a sandbox, a run waits until the PR head's other checks (GitHub check runs and commit statuses, for example CI's types, lint, tests and build) have passed. If one fails, the run ends as SKIP and its check says which; push a fix or start gespann again once they pass. A PR whose CI has not reported anything gets a minute for it to start; checks that still run after an hour no longer hold the test back.
 
