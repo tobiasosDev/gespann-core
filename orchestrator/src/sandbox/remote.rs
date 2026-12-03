@@ -72,27 +72,38 @@ impl Remote {
         format!("{}{path}", self.base)
     }
 
-    /// One call. Retries while the service is unreachable (connection refused) or says nothing ran
-    /// (503), which no request can have started. 429, 502 and 504 may come after a POST already created
-    /// a sandbox or started a command, so only reads and deletes, which are safe to repeat, retry on them.
-    async fn send(&self, method: Method, path: &str, body: Option<&Value>) -> Result<reqwest::Response> {
+    /// Reads can recover from a deploy that cuts an in-flight response, including its body.
+    /// Ambiguous transport failures are never replayed for mutations.
+    async fn send(&self, method: Method, path: &str, body: Option<&Value>) -> Result<(StatusCode, Vec<u8>)> {
         let started = Instant::now();
         let mut wait = Duration::from_millis(500);
-        let repeatable = method == Method::GET || method == Method::DELETE;
+        let read = method == Method::GET;
+        let retry_status = read || method == Method::DELETE;
         loop {
             let mut req = self.http.request(method.clone(), self.url(path)).bearer_auth(&self.token);
             if let Some(b) = body {
                 req = req.json(b);
             }
+            if read {
+                let attempt_limit = if path.contains("/download?") { 240 } else { 90 };
+                req = req.timeout(self.patience.saturating_sub(started.elapsed()).min(Duration::from_secs(attempt_limit)));
+            }
             let retry_why = match req.send().await {
-                Ok(res)
-                    if res.status() == StatusCode::SERVICE_UNAVAILABLE
-                        || (repeatable && matches!(res.status(), StatusCode::TOO_MANY_REQUESTS | StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT)) =>
-                {
-                    format!("{}", res.status())
+                Ok(res) => {
+                    let status = res.status();
+                    if status == StatusCode::SERVICE_UNAVAILABLE
+                        || (retry_status && matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT))
+                    {
+                        status.to_string()
+                    } else {
+                        match res.bytes().await {
+                            Ok(bytes) => return Ok((status, bytes.to_vec())),
+                            Err(e) if read => format!("{e}"),
+                            Err(e) => return Err(anyhow!("sandbox service {method} {path}: {e}")),
+                        }
+                    }
                 }
-                Ok(res) => return Ok(res),
-                Err(e) if e.is_connect() => format!("{e}"),
+                Err(e) if e.is_connect() || (read && (e.is_request() || e.is_timeout())) => format!("{e}"),
                 Err(e) => return Err(anyhow!("sandbox service {method} {path}: {e}")),
             };
             if started.elapsed() + wait > self.patience {
@@ -105,9 +116,8 @@ impl Remote {
 
     /// A JSON call; a non-2xx answer is an error with the service's message.
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
-        let res = self.send(method.clone(), path, body.as_ref()).await?;
-        let status = res.status();
-        let text = res.text().await.unwrap_or_default();
+        let (status, bytes) = self.send(method.clone(), path, body.as_ref()).await?;
+        let text = String::from_utf8_lossy(&bytes);
         if !status.is_success() {
             bail!("sandbox service {method} {path}: {status} {}", error_text(&text));
         }
@@ -119,16 +129,14 @@ impl Remote {
 
     /// `call`, but a 404 is None.
     async fn call_opt(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<Value>> {
-        let res = self.send(method.clone(), path, body.as_ref()).await?;
-        let status = res.status();
+        let (status, bytes) = self.send(method.clone(), path, body.as_ref()).await?;
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let text = res.text().await.unwrap_or_default();
         if !status.is_success() {
-            bail!("sandbox service {method} {path}: {status} {}", error_text(&text));
+            bail!("sandbox service {method} {path}: {status} {}", error_text(&String::from_utf8_lossy(&bytes)));
         }
-        Ok(Some(serde_json::from_str(&text).unwrap_or(Value::Null)))
+        Ok(Some(serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
     }
 
     fn sandbox(id: &str) -> String {
@@ -254,13 +262,11 @@ impl Sandboxes for Remote {
 
     async fn download(&self, id: &str, path: &str) -> Result<Vec<u8>> {
         let p = format!("{}/download?path={}", Self::sandbox(id), enc(path));
-        let res = self.send(Method::GET, &p, None).await?;
-        let status = res.status();
+        let (status, bytes) = self.send(Method::GET, &p, None).await?;
         if !status.is_success() {
-            let text = res.text().await.unwrap_or_default();
-            bail!("sandbox service GET {p}: {status} {}", error_text(&text));
+            bail!("sandbox service GET {p}: {status} {}", error_text(&String::from_utf8_lossy(&bytes)));
         }
-        Ok(res.bytes().await?.to_vec())
+        Ok(bytes)
     }
 
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
