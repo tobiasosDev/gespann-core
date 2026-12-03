@@ -182,6 +182,19 @@ test("internal API: report completes the check and comments from the run as the 
   assert.match(db.job(job)?.log ?? "", /this result is no longer current/);
 });
 
+test("internal API: the PR check includes the full recipe validation error", async () => {
+  const { config, db, p, run, gh, call } = setup();
+  const file = join(config.dataDir, "verify.yml");
+  writeFileSync(file, "version: 2\nenv:\n  up: echo up\n  url: http://localhost\n");
+  const validated = JSON.parse(recipeLine(file)) as { ok: false; error: string };
+  assert.equal(validated.ok, false);
+  const job = db.enqueue(p, "run", run);
+  db.updateRun(run, { check_run_id: 31, status: "failed", outcome: "FAIL", error: validated.error });
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, { jobId: job })).status, 200);
+  assert.equal(gh.checks[0]?.status, "completed");
+  assert.ok(gh.checks[0]?.summary?.includes(validated.error));
+});
+
 test("internal API: a module's wait goes to the orchestrator; a job waiting for the module counts as waiting for a sandbox, not for CI", async () => {
   const module: ServerModule = { name: "billing", admit: () => ({ waitMs: 60_000.4, reason: "the free tier's sandbox starts are used for this hour" }) };
   const { db, p, call } = setup({ module });

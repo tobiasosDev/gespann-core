@@ -131,7 +131,7 @@ test("MCP verify: creates the project, keeps one pr per branch, joins a live run
   assert.equal(r1.project.repo, "local/shop");
   assert.equal(r1.project.source, realpathSync(dir));
   assert.match(r1.next, /get_run with run_id \d+/);
-  assert.match(r1.next, /prepares the environment first/);
+  assert.match(r1.next, /uses the committed recipe if present/);
   const run = db.run_(r1.run.run_id);
   assert.deepEqual([run?.pr, run?.branch, run?.head, run?.base, run?.base_ref, run?.title, run?.check_run_id, run?.status], [1, "feature", head, base, "main", "Add pay button", null, "queued"]);
   assert.equal(run?.summary, "Add pay button\n\nThe cart shows Pay.");

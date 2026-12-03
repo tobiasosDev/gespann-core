@@ -259,35 +259,14 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         .await?;
     check(cx, run, "check.testing", "Testing the change", "An agent is testing this PR on a production-near copy.").await;
     let mut b = ensure_sandbox(cx, p, "install").await?;
-    // A new sandbox, or one with an older recipe, takes over the project's current one; a replaced
-    // sandbox of a project without a saved recipe needs the setup again.
-    let has = match cx.jr.step("recipe.sync", || sync_recipe(cx, p, &b)).await {
-        Ok(has) => has,
-        Err(e) => {
-            stop_sandbox(cx, &b).await;
-            return Err(e);
-        }
-    };
-    if !has {
-        // One run at a time prepares it; runs waiting meanwhile take over the recipe it saved.
-        let _held = ctx.locks.lock("recovering", p.id).await;
-        if !cx.jr.step("recover.sync", || sync_recipe(cx, p, &b)).await? {
-            // A setup saves its recipe for the project: never from a fork run's sandbox.
-            if run.fork {
-                bail!("the project has no saved recipe yet; a PR from a fork is tested once a branch of the repository or the setup saved one");
-            }
-            cx.note("recover.log", "the sandbox has no recipe yet: preparing the environment again before the test").await;
-            let current = db.project(p.id)?.unwrap_or_else(|| p.clone());
-            setup(cx, &current, "setup.", true).await?;
-            let latest = db.project(p.id)?.unwrap_or(current);
-            b = ensure_sandbox(cx, &latest, "recover.install").await?;
-        }
+    // A recovery already under way on the old job order still owns the checkout.
+    if db.step_get(cx.job.id, "recover.sync")?.as_deref() == Some("false") && db.step_get(cx.job.id, "merge")?.is_none() {
+        recover_recipe(cx, p, run, &mut b, false).await?;
     }
-    let b = &b;
     let cancelled = || cx.stopped();
     let mut pr: Option<Context> = None;
     let mut base = run.base.clone();
-    match merge_and_read(cx, p, run, b).await {
+    match merge_and_read(cx, p, run, &b).await {
         Ok((c, tip)) => {
             pr = Some(c);
             base = tip;
@@ -313,18 +292,37 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     // A repository that keeps its recipe in `.gespann/verify.yml` tests each PR with the recipe as that PR
     // has it, so a PR that changes the copy tests itself on the changed copy. Copied once, before anything
     // else changes the checkout: the base test checks the base out later.
-    let from_repo = match pr.as_ref() {
-        Some(_) => cx.jr.step("recipe.repo", || repo_recipe(cx, b)).await?,
-        None => None,
+    let from_repo = if pr.is_some() && !cancelled() {
+        match cx.jr.step("recipe.repo", || repo_recipe(cx, &b)).await? {
+            Some(dir) => {
+                let recipe = format!("{dir}/verify.yml");
+                cx.jr.step("recipe.repo.validate", || async {
+                    recipe_check(cx, &b, &recipe).await?;
+                    if p.source.is_some() && p.setup != "ready" {
+                        db.update_project(p.id, &[("setup", text("ready")), ("setup_error", Sql::Null)])?;
+                    }
+                    Ok(())
+                }).await?;
+                cx.note("recipe.repo.log", "recipe: .gespann/verify.yml of this PR").await;
+                Some(dir)
+            }
+            None => recover_recipe(cx, p, run, &mut b, true).await?,
+        }
+    } else {
+        // A takeover of a cancelled run still tears down with the recipe that started its copy.
+        let copied = db.step_get(cx.job.id, "recipe.repo")?.unwrap_or_else(|| "null".into());
+        match serde_json::from_str::<Option<String>>(&copied)? {
+            Some(dir) => Some(dir),
+            None => serde_json::from_str(&db.step_get(cx.job.id, "setup.repo")?.unwrap_or_else(|| "null".into()))?,
+        }
     };
     let own;
-    let b: &Sbx = match &from_repo {
+    let b = match &from_repo {
         Some(dir) => {
-            cx.note("recipe.repo.log", "recipe: .gespann/verify.yml of this PR").await;
-            own = Sbx { project: dir.clone(), recipe: format!("{dir}/verify.yml"), ..b.clone() };
+            own = Sbx { project: dir.clone(), recipe: format!("{dir}/verify.yml"), ..b };
             &own
         }
-        None => b,
+        None => &b,
     };
     let first_dir = format!("{}/runs/{first}", b.gespann);
     let mut dir = first_dir.clone();
@@ -626,10 +624,52 @@ fn run_keys(fork: bool, stored: Vec<(String, String)>, open: impl Fn(&str) -> Re
     (keys, unopened)
 }
 
+/// Use the saved recipe only when the merged checkout has none. One run at a time recovers a
+/// missing saved recipe; a fork may use a saved recipe but may never create one.
+async fn recover_recipe(cx: &Cx<'_>, p: &Project, run: &Run, b: &mut Sbx, after_merge: bool) -> Result<Option<String>> {
+    if cx.jr.step("recipe.sync", || sync_recipe(cx, p, b)).await? {
+        return Ok(None);
+    }
+    let _held = cx.ctx.locks.lock("recovering", p.id).await;
+    if cx.jr.step("recover.sync", || sync_recipe(cx, p, b)).await? {
+        return Ok(None);
+    }
+    if run.fork {
+        bail!("the project has no saved recipe yet; a PR from a fork is tested once a branch of the repository or the setup saved one");
+    }
+    // Older jobs recovered the recipe before their merge. On takeover their checkout may already
+    // have a running copy, so only restore the merge if this job started recovery after it.
+    let restore: Option<String> = cx.jr.step("recover.merged_head", || async {
+        if !after_merge || cx.ctx.db.step_get(cx.job.id, "recover.install")?.is_some() {
+            return Ok(None);
+        }
+        let r = cx.sb().exec(&b.id, &format!("git -C {} rev-parse HEAD", b.repo), 30).await?;
+        if r.exit_code != Some(0) {
+            bail!("could not save the merged checkout before setup: {}", tail(&r.stdout, 300));
+        }
+        Ok(Some(r.stdout.trim().to_string()))
+    }).await?;
+    cx.note("recover.log", "the sandbox has no recipe yet: preparing the environment again before the test").await;
+    let current = cx.ctx.db.project(p.id)?.unwrap_or_else(|| p.clone());
+    let from_default = setup(cx, &current, "setup.", true).await?;
+    let latest = cx.ctx.db.project(p.id)?.unwrap_or(current);
+    *b = ensure_sandbox(cx, &latest, "recover.install").await?;
+    if let Some(head) = restore {
+        cx.jr.step("recover.restore", || async {
+            let co = cx.sb().exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {} && git clean -fdq", b.repo, q(&head)), 120).await?;
+            if co.exit_code != Some(0) {
+                bail!("could not restore the merged checkout after setup: {}", tail(&co.stdout, 500));
+            }
+            Ok(())
+        }).await?;
+    }
+    Ok(from_default)
+}
+
 /// The repository's own recipe (`.gespann/` with `verify.yml`), copied from the checkout next to the runs
 /// (each attempt empties its own run dir); None when the repository has none and the project's saved
 /// recipe applies. One sandbox runs one job at a time, so one copy per sandbox is enough.
-async fn repo_recipe(cx: &Cx<'_>, b: &Sbx) -> Result<Option<String>> {
+pub(crate) async fn repo_recipe(cx: &Cx<'_>, b: &Sbx) -> Result<Option<String>> {
     let dir = repo_recipe_dir(b);
     let r = cx.sb().exec(&b.id, &repo_recipe_script(&b.repo, &dir), 120).await?;
     match r.exit_code {
@@ -644,9 +684,9 @@ fn repo_recipe_dir(b: &Sbx) -> String {
     format!("{}/repo-recipe", b.gespann)
 }
 
-/// Exits 3 when the checkout has no `.gespann/verify.yml`, else copies `.gespann/` to `dir`.
+/// Exits 3 when HEAD has no `.gespann/verify.yml`, else copies `.gespann/` to `dir`.
 pub(crate) fn repo_recipe_script(repo: &str, dir: &str) -> String {
-    format!("cd {} && {{ test -f .gespann/verify.yml || exit 3; }} && rm -rf {d} && mkdir -p {d} && cp -a .gespann/. {d}/ 2>&1", q(repo), d = q(dir))
+    format!("cd {} && {{ git cat-file -e HEAD:.gespann/verify.yml 2>/dev/null || exit 3; }} && rm -rf {d} && mkdir -p {d} && cp -a .gespann/. {d}/ 2>&1", q(repo), d = q(dir))
 }
 
 /// The PR merged onto its base in the checkout, and its text and issues in parallel. Both once:
@@ -1410,7 +1450,18 @@ mod tests {
 #[cfg(test)]
 mod repo_recipe_tests {
     use super::repo_recipe_script;
+    use std::path::Path;
     use std::process::Command;
+
+    fn commit(repo: &Path) {
+        for args in [
+            &["init", "--quiet"][..],
+            &["add", "."],
+            &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "Fixture"],
+        ] {
+            assert!(Command::new("git").args(args).current_dir(repo).status().unwrap().success());
+        }
+    }
 
     fn run(repo: &std::path::Path, dir: &std::path::Path) -> i32 {
         Command::new("sh").arg("-c").arg(repo_recipe_script(repo.to_str().unwrap(), dir.to_str().unwrap())).status().unwrap().code().unwrap()
@@ -1422,6 +1473,8 @@ mod repo_recipe_tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(repo.join(".gespann")).unwrap();
         std::fs::write(repo.join(".gespann/config.json"), "{}").unwrap();
+        commit(&repo);
+        std::fs::write(repo.join(".gespann/verify.yml"), "version: 1\n").unwrap();
         assert_eq!(run(&repo, &tmp.path().join("repo-recipe")), 3);
         assert!(!tmp.path().join("repo-recipe").exists());
     }
@@ -1433,6 +1486,7 @@ mod repo_recipe_tests {
         std::fs::create_dir_all(repo.join(".gespann/sub")).unwrap();
         std::fs::write(repo.join(".gespann/verify.yml"), "version: 1\n").unwrap();
         std::fs::write(repo.join(".gespann/sub/up.sh"), "echo up\n").unwrap();
+        commit(&repo);
         let dir = tmp.path().join("repo-recipe");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("stale.sh"), "old").unwrap();

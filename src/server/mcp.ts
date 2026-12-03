@@ -638,7 +638,7 @@ const TOOLS: Tool[] = [
     title: "Prepare project",
     github: true,
     description:
-      "Prepares a project's copy of the app: the tester agent reads the repository, writes the recipe (.gespann/verify.yml) and checks the copy starts. For a project that was never prepared, or whose setup failed (once its cause is fixed). Takes several minutes; does nothing while one runs. A prepared project is set up again only by a person, on the project page.",
+      "Prepares a project's copy of the app: validates a recipe committed in .gespann/verify.yml or asks the agent to write one and check that the copy starts. For a project that was never prepared, or whose setup failed (once its cause is fixed). Takes several minutes; does nothing while one runs. A prepared project is set up again only by a person, on the project page.",
     inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
     writes: true,
     call: (a, v, d) => {
@@ -736,7 +736,7 @@ function uncommittedNote(t: { uncommitted: number; checkedOut: string | null; br
 }
 
 function nextSteps(d: McpDeps, p: Project, run: Run): string {
-  const first = p.setup !== "ready" ? " This is the first run of the repository: it prepares the environment first, which can take an hour." : "";
+  const first = p.setup !== "ready" ? " On a first run, gespann uses the committed recipe if present. Generating a missing recipe can take up to two hours." : "";
   const waiting = d.orchestratorUp && !d.orchestratorUp() ? " The orchestrator is not running right now: the run waits in the queue until it is (gespann lite status)." : "";
   return `Call get_run with run_id ${run.id} every few minutes until status is done or failed, then act on its issues.${first}${waiting} Run page: ${runUrl(d, run)}`;
 }
