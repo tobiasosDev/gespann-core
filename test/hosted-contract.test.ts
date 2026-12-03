@@ -39,6 +39,11 @@ test("server module, worker API and metering contract", async t => {
   assert.ok(job);
   const modulePath = process.env.GESPANN_CONTRACT_MODULE;
   const real = modulePath ? await loadServerModule(modulePath, { ...process.env, DATA_DIR: dataDir, DATABASE_PATH: config.dbPath }) : null;
+  if (real) {
+    assert.equal(typeof real.admit, "function", "consumer provides admit");
+    assert.equal(typeof real.sandboxReady, "function", "consumer provides sandboxReady");
+    assert.equal(typeof real.jobEnded, "function", "consumer provides jobEnded");
+  }
   let admission: unknown;
   const ready: unknown[] = [];
   const metering: ModuleJobEnd[] = [];
@@ -69,6 +74,12 @@ test("server module, worker API and metering contract", async t => {
   const worker = { Authorization: `Bearer ${internalToken(secret)}` };
   const call = (route: string, headers = worker) => app.request(route, { method: "POST", headers });
   const jobRoute = `/internal/jobs/${job.id}`;
+  const fixture = { app, dataDir, ownerId: owner.id, jobId: job.id, runId, readyMs };
+  const consumerPath = process.env.GESPANN_CONTRACT_ASSERTIONS;
+  const consumer = consumerPath ? await import(pathToFileURL(resolve(consumerPath)).href) as {
+    afterReady: (context: typeof fixture) => void;
+    default: (context: typeof fixture) => Promise<void>;
+  } : null;
 
   await t.test("module routes and settings see the signed-in user", async () => {
     if (!real) assert.equal(await (await app.request("/fixture/owner", { headers: browser })).text(), owner.login);
@@ -93,16 +104,11 @@ test("server module, worker API and metering contract", async t => {
     db.sql.prepare("insert into sandbox_intervals (job_id, ready_ms, elapsed_ms) values (?, ?, ?)").run(job.id, readyMs, 21_000);
     assert.equal((await call(jobRoute + "/sandbox-ready")).status, 200);
     assert.deepEqual(ready, [{ id: job.id, timestamp: readyMs }]);
+    consumer?.afterReady(fixture);
     assert.equal((await call(jobRoute + "/ended")).status, 200);
     assert.equal((await call(jobRoute + "/ended")).status, 200);
     assert.deepEqual(metering.map(end => ({ ...end, sandboxIntervals: end.sandboxIntervals.map(interval => ({ ...interval })) })), [{ ...admission as object, status: "done", started, finished, seconds: 60, sandboxIntervals: [{ readyMs, elapsedMs: 21_000 }] }]);
   });
 
-  const consumer = process.env.GESPANN_CONTRACT_ASSERTIONS;
-  if (consumer) {
-    const { default: verify } = await import(pathToFileURL(resolve(consumer)).href) as {
-      default: (fixture: { app: typeof app; dataDir: string; ownerId: number; jobId: number }) => Promise<void>;
-    };
-    await verify({ app, dataDir, ownerId: owner.id, jobId: job.id });
-  }
+  if (consumer) await consumer.default(fixture);
 });
