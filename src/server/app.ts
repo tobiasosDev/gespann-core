@@ -258,7 +258,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       dataDir: config.dataDir,
       baseUrl: config.baseUrl,
       orchestratorUp: () => orchestratorPresent(db),
-      ...(d.githubReady() ? { pull: (p: Project, pr: number) => d.github().pull(p.installation_id, p.repo, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr), installUrl: () => d.github().installUrl() } : {}),
+      ...(d.githubReady() ? { pull: (p: Project, pr: number) => readRunSnapshot(d, p, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr), installUrl: () => d.github().installUrl() } : {}),
       ...(liteUser ? { lite: { root: config.liteRoot, ownerId: liteUser.id, codexReady: agentReady } } : {}),
     };
     const out = await mcpRespond(body, viewer, deps);
@@ -1145,13 +1145,40 @@ export function createApp(d: AppDeps): Hono<Env> {
 
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
 
+type RunSnapshot = PullRequest & { runGeneration: number };
+
+class StaleRunSnapshot extends HttpError {
+  constructor() {
+    super(409, "The pull request changed while gespann was starting a test. Try again.");
+  }
+}
+
+async function readRunSnapshot(d: AppDeps, p: Project, number: number): Promise<RunSnapshot> {
+  const runGeneration = d.db.runGeneration(p.id, number);
+  return { ...await d.github().pull(p.installation_id, p.repo, number), runGeneration };
+}
+
+async function retryRunSnapshot<T>(attempt: () => Promise<T>): Promise<T> {
+  for (let retries = 0; ; retries++) {
+    try {
+      return await attempt();
+    } catch (err) {
+      if (!(err instanceof StaleRunSnapshot) || retries === 2) throw err;
+    }
+  }
+}
+
+function checkRunSnapshot(db: Db, projectId: number, pr: PullRequest): void {
+  if ("runGeneration" in pr && db.runGeneration(projectId, pr.number) !== pr.runGeneration) throw new StaleRunSnapshot();
+}
+
 async function queueCurrentRun(d: AppDeps, p: Project, number: number): Promise<number> {
-  return withPrLock(p, number, async () => {
+  return withPrLock(p, number, () => retryRunSnapshot(async () => {
     const project = d.db.project(p.id) ?? p;
-    const pr = await d.github().pull(project.installation_id, project.repo, number);
+    const pr = await readRunSnapshot(d, project, number);
     if (pr.state !== "open") throw new HttpError(409, `${project.repo}#${number} is ${pr.state}; gespann tests open pull requests only`);
     return queueRun(d, project, pr);
-  });
+  }));
 }
 
 const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
@@ -1168,7 +1195,9 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number
   // has access to the repository or a maintainer approved exactly this head (fork.ts).
   const fork = forkGate(d.db, p, pr);
   if (fork.refused) throw new HttpError(409, fork.refused);
-  // All database changes happen before the first await, so a newer push cannot interleave.
+  using change = d.db.beginRunChange(() => checkRunSnapshot(d.db, p.id, pr));
+  const currentRun = d.db.liveRunForHead(p.id, pr.number, pr.head.sha);
+  if (currentRun?.base_ref === pr.base.ref) change.commitOnDispose();
   // A start for the head that is already queued or running joins that run: one test per head. A PR
   // retargeted since keeps its head, but a test against the old branch is replaced.
   const live = d.db.liveRunForHead(p.id, pr.number, pr.head.sha);
@@ -1180,6 +1209,7 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number
   const hold = d.db.hold(p.id, pr.number);
   const waiting = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
   if (waiting) d.db.setHold(p.id, pr.number, { wait_head: null, wait_check: null });
+  change.commit();
   await cancelChecks(d, p, superseded);
   const details = `${d.config.baseUrl}/runs/${runId}`;
   const check = waiting
@@ -1250,9 +1280,9 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
   const label = (payload.label as { name?: string } | undefined)?.name;
   if ((action === "labeled" || action === "unlabeled") && label !== trigger.label && label !== GATE_LABEL) return;
   const deps = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
-  await withPrLock(p, event.number, async () => {
+  await withPrLock(p, event.number, () => retryRunSnapshot(async () => {
     // Events arrive out of order: act on the PR as it is now, not on the event's snapshot.
-    let pr = await d.github().pull(p.installation_id, p.repo, event.number);
+    let pr = await readRunSnapshot(d, p, event.number);
     // Found by the repository's id, fetched by its stored name: only the same repository counts.
     if (!sameRepository(p, pr)) return logError("webhook", new Error(`${p.repo}#${event.number} is in another repository than the event`));
     if (pr.state !== "open") return;
@@ -1285,7 +1315,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     }
     // Changed files or the draft mutation can take time. Never supersede a run using the snapshot
     // from before those calls. A new push, retarget, or eligibility change has its own delivery.
-    const current = await d.github().pull(p.installation_id, p.repo, pr.number);
+    const current = await readRunSnapshot(d, p, pr.number);
     const usesLabel = (pull: PullRequest, name: string | undefined) => pull.labels.some((label) => label.name === name);
     if (!sameRepository(p, current) || current.state !== "open" || current.head.sha !== pr.head.sha || current.base.ref !== pr.base.ref || current.draft !== pr.draft
       || usesLabel(current, trigger.label) !== usesLabel(pr, trigger.label) || usesLabel(current, GATE_LABEL) !== usesLabel(pr, GATE_LABEL)) return;
@@ -1302,7 +1332,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
     if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr);
     await holdPr();
-  });
+  }));
 }
 
 /**
@@ -1313,12 +1343,21 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
 async function waitForMaintainer(d: AppDeps, p: Project, pr: PullRequest, fork: ForkGate, force: boolean): Promise<void> {
   const hold = d.db.hold(p.id, pr.number);
   if (!force && hold?.wait_head === pr.head.sha && hold.wait_check) return;
-  await cancelChecks(d, p, d.db.supersedeRuns(p.id, pr.number));
+  const { superseded, generation } = d.db.writeRunChange(() => {
+    checkRunSnapshot(d.db, p.id, pr);
+    d.db.advanceRunGeneration(p.id, pr.number);
+    return { superseded: d.db.supersedeRuns(p.id, pr.number), generation: d.db.runGeneration(p.id, pr.number) };
+  });
+  await cancelChecks(d, p, superseded);
   const again = !!hold?.test_head && hold.test_head !== pr.head.sha;
   const gh = d.github();
   const existing = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
   const check = existing ?? (await gh.createCheck(p.installation_id, p.repo, pr.head.sha, `${d.config.baseUrl}/projects/${p.id}`).catch((err: Error) => (logError("wait-check", err), null)));
-  d.db.setHold(p.id, pr.number, { wait_head: pr.head.sha, wait_check: check });
+  d.db.writeRunChange(() => {
+    if (d.db.runGeneration(p.id, pr.number) === generation) {
+      d.db.setHold(p.id, pr.number, { wait_head: pr.head.sha, wait_check: check });
+    }
+  });
   // A head that waits for a maintainer is scanned first, so the maintainer sees what to read closely.
   const note = fork.waits === "maintainer" ? await scanFork(d, p, pr) : undefined;
   if (check) await gh.updateCheck(p.installation_id, p.repo, check, waitingCheck(fork, again, note)).catch((err: Error) => logError("wait-check", err));
@@ -1361,15 +1400,15 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>): Pro
   if (!command || !MAY_APPROVE.has(comment.author_association ?? "")) return;
   const p = d.db.projectByRepoId(repo.id);
   if (!p) return;
-  await withPrLock(p, issue.number, async () => {
-    const pr = await d.github().pull(p.installation_id, p.repo, issue.number);
+  await withPrLock(p, issue.number, () => retryRunSnapshot(async () => {
+    const pr = await readRunSnapshot(d, p, issue.number);
     // The project is found by the repository's id, the PR by its stored name: both must be the same repository.
     if (!sameRepository(p, pr)) return logError("comment", new Error(`${p.repo}#${issue.number} is in another repository than the comment`));
     // Any open PR: the approval ends its gespann check, so a required check lets it merge.
     if (pr.state !== "open") return;
     if (command === "approve") return approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
     await testOnRequest(d, p, pr, sender.login, testedSha(body), TEST_ANYWAY.test(body));
-  });
+  }));
 }
 
 /**
@@ -1379,7 +1418,7 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>): Pro
  * commit (a late or repeated delivery), approves nothing and gets the command to copy. A commit the scan
  * calls malicious needs the command with ` anyway` appended. Call inside withPrLock.
  */
-async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: string, sha: string | null, anyway: boolean): Promise<void> {
+async function testOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, login: string, sha: string | null, anyway: boolean): Promise<void> {
   if (p.setup !== "ready" || !p.recipe) return;
   const reply = (text: string) => d.github().comment(p.installation_id, p.repo, pr.number, `@${login} ${text}`).catch((err: Error) => logError("test-reply", err));
   if (isFork(pr)) {
@@ -1409,10 +1448,25 @@ async function testOnRequest(d: AppDeps, p: Project, pr: PullRequest, login: str
           return;
         }
       }
-      d.db.setHold(p.id, pr.number, { test_head: sha, test_by: login });
+      const current = await readRunSnapshot(d, p, pr.number);
+      const project = d.db.project(p.id);
+      if (!project?.recipe || project.setup !== "ready" || !sameRepository(project, current) || current.state !== "open" || current.head.sha !== pr.head.sha || current.base.ref !== pr.base.ref || current.base.sha !== pr.base.sha
+        || !isFork(current) || current.head.repo?.full_name !== pr.head.repo?.full_name || hostRefusal(d.db, project)) {
+        await reply("gespann did not start: the pull request changed. Review its current state and comment again to test it.");
+        return;
+      }
+      d.db.writeRunChange(() => {
+        checkRunSnapshot(d.db, p.id, current);
+        d.db.setHold(p.id, pr.number, { test_head: sha, test_by: login });
+      });
+      p = project;
+      pr = current;
     }
   }
-  await queueRun(d, p, pr).catch((err: Error) => logError("test", err));
+  await queueRun(d, p, pr).catch((err: Error) => {
+    if (err instanceof StaleRunSnapshot) throw err;
+    logError("test", err);
+  });
 }
 
 /** The team's choices of building blocks, from the project's `kits` column; anything unreadable counts as none. */

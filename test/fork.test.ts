@@ -435,3 +435,24 @@ test("a scan GitHub does not answer for leaves the head waiting, and the check s
   await say(`/gespann test ${HEAD}`, "MEMBER");
   assert.equal(runs()[0]?.status, "queued", "without a scan the maintainer's word decides, as before");
 });
+
+for (const changed of ["pushed", "retargeted"] as const) {
+  test(`a ${changed} fork must be read again after scanning before a maintainer's test starts`, async () => {
+    const { gh, say, runs, hold } = setup();
+    let entered!: () => void;
+    let release!: (files: FakeGithub["files"]) => void;
+    const scanning = new Promise<void>((resolve) => { entered = resolve; });
+    const files = new Promise<FakeGithub["files"]>((resolve) => { release = resolve; });
+    gh.compareFiles = () => {
+      entered();
+      return files;
+    };
+    const command = say(`/gespann test ${HEAD}`, "MEMBER");
+    await scanning;
+    gh.current = changed === "pushed" ? forkPr("CONTRIBUTOR", NEWER) : { ...gh.current, base: { ...gh.current.base, ref: "develop" } };
+    release(gh.files);
+    await command;
+    assert.deepEqual(runs(), []);
+    assert.equal(hold()?.test_head, null);
+  });
+}

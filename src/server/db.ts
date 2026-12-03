@@ -243,6 +243,15 @@ create table if not exists jobs (
   status text not null, run_id integer references runs(id),
   created text not null, started text, finished text, error text, log text not null default '');
 create index if not exists jobs_status on jobs(status, id);
+create table if not exists pr_run_generations (
+  project_id integer not null references projects(id) on delete cascade,
+  pr integer not null, generation integer not null,
+  primary key (project_id, pr)
+);
+create trigger if not exists advance_pr_run_generation after insert on runs begin
+  insert into pr_run_generations (project_id, pr, generation) values (new.project_id, new.pr, 1)
+  on conflict (project_id, pr) do update set generation = generation + 1;
+end;
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
@@ -1264,6 +1273,43 @@ export class Db {
     if (!keys.length) return;
     const values = keys.map((k) => (fields as Record<string, string | number | null>)[k] ?? null);
     this.run(`update releases set ${keys.map((k) => `${k} = ?`).join(", ")}, updated = ? where id = ?`, ...values, now(), id);
+  }
+
+  runGeneration(projectId: number, pr: number): number {
+    return this.one<{ generation: number }>("select generation from pr_run_generations where project_id = ? and pr = ?", projectId, pr)?.generation ?? 0;
+  }
+
+  advanceRunGeneration(projectId: number, pr: number): void {
+    this.run("insert into pr_run_generations (project_id, pr, generation) values (?, ?, 1) on conflict (project_id, pr) do update set generation = generation + 1", projectId, pr);
+  }
+
+  beginRunChange(validate: () => void): { commit: () => void; commitOnDispose: () => void; [Symbol.dispose]: () => void } {
+    this.sql.exec("begin immediate");
+    let committed = false;
+    let joining = false;
+    try {
+      validate();
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+    return {
+      commit: () => {
+        this.sql.exec("commit");
+        committed = true;
+      },
+      commitOnDispose: () => { joining = true; },
+      [Symbol.dispose]: () => {
+        if (!committed) this.sql.exec(joining ? "commit" : "rollback");
+      },
+    };
+  }
+
+  writeRunChange<T>(fn: () => T): T {
+    using change = this.beginRunChange(() => undefined);
+    const result = fn();
+    change.commit();
+    return result;
   }
 
   /** Queues the agent that writes the notes and links it to them in one step, so the orchestrator never takes a job without its notes. */
