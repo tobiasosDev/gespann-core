@@ -22,26 +22,13 @@ For a local tarball, start with `npm ci`, then run `npm pack`. Packing builds th
 
 Merge the changes and the version bump to `main` first. Update `package.json` and the lockfile with `npm version <version> --no-git-tag-version` and set the same version in `src/cli.ts` and `src/server/mcp.ts`. Build releases only from merged source on `main`. Keep the active GitHub branch ruleset for `cli-v*` that restricts updates and deletions with no bypass actors. This still allows creating a branch for a new version.
 
-In a clean checkout with Node 24, build from the merged commit for that version. The commands below use the current tip of `main`. If `main` has moved on, use the commit that merged the release instead and keep the ancestry check.
+With Node 24, check out the merged commit for that version in a clean working tree. Run:
 
 ```bash
-git fetch origin main
-git switch --detach origin/main
-source_sha=$(git rev-parse HEAD)
-git merge-base --is-ancestor "$source_sha" origin/main || exit 1
-version=$(node -p "require('./package.json').version")
-npm ci
-npm run build
-package_dir="$(mktemp -d)/package"
-bash scripts/package-cli.sh "$package_dir"
-ref="refs/heads/cli-v$version"
-remote=https://github.com/tobiasosDev/gespann-core.git
-bash scripts/verify-cli-release.sh "$source_sha" "$package_dir" "$ref"
-git -C "$package_dir" push --force-with-lease="$ref:" "$remote" "$ref:$ref"
-bash scripts/verify-cli-release.sh "$source_sha" "$remote" "$ref"
+bash scripts/release-cli.sh <version>
 ```
 
-Open a follow-up PR that changes the README install line to `npm i -g github:tobiasosDev/gespann-core#cli-v<version>`. CI checks the published version named there and tests the Git package and tarball built from the PR's own source.
+Open a follow-up PR with the README install line printed by the script. CI runs the documented install and tests the Git package and tarball built from the PR's own source.
 
 ## Commits and pull requests
 

@@ -28,6 +28,15 @@ version=$(node -p "require('./package.json').version")
 repo="$package_test_dir/package"
 bash scripts/package-cli.sh "$repo"
 
+check_installed_cli() {
+  local prefix=$1
+  local expected_version=$2
+  "$prefix/bin/gespann" --help
+  test "$("$prefix/bin/gespann" --version)" = "$expected_version"
+  "$prefix/bin/gespann" lite start --help
+  test -s "$prefix/lib/node_modules/gespann/dist/web/index.html"
+}
+
 check_install() {
   local spec=$1
   local prefix=$2
@@ -39,20 +48,31 @@ check_install() {
   (
     cd "$package_test_dir"
     npm i -g "$spec" "${options[@]}"
-    test "$("$prefix/bin/gespann" --version)" = "$expected_version"
-    "$prefix/bin/gespann" --help
-    "$prefix/bin/gespann" lite start --help
-    test -s "$prefix/lib/node_modules/gespann/dist/web/index.html"
+    check_installed_cli "$prefix" "$expected_version"
   )
 }
 
 check_install "git+file://$repo#cli-v$version" "$package_test_dir/from-build" "$version"
-published_version=$(node scripts/read-cli-release.mjs < README.md)
-if [[ -n "$published_version" ]]; then
-  check_install "github:tobiasosDev/gespann-core#cli-v$published_version" "$package_test_dir/from-github" "$published_version"
-else
-  echo "README.md documents a source install. The tarball check below covers that path."
-fi
+
+echo "+++ the README install command works"
+install=$(node scripts/read-cli-release.mjs < README.md)
+(
+  export npm_config_prefix="$package_test_dir/from-readme"
+  export npm_config_cache="$package_test_dir/from-readme-cache"
+  expected_version=$version
+  if [[ "$install" == "git clone "* ]]; then
+    # Exercise the documented clone and install against the commit under test.
+    export GIT_CONFIG_COUNT=1
+    export GIT_CONFIG_KEY_0="url.file://$PWD.insteadOf"
+    export GIT_CONFIG_VALUE_0=https://github.com/tobiasosDev/gespann-core.git
+  else
+    expected_version=${install#*#cli-v}
+    expected_version=${expected_version%% *}
+  fi
+  cd "$package_test_dir"
+  bash -euo pipefail -c "$install"
+  check_installed_cli "$npm_config_prefix" "$expected_version"
+)
 
 echo "+++ npm pack builds an installable tarball from clean source"
 source_dir="$package_test_dir/source"
