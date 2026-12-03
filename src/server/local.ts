@@ -134,13 +134,8 @@ export function liteProject(db: Db, ownerId: number, t: Pick<Target, "source" | 
  */
 export function queueLite(db: Db, p: Project, t: Pick<Target, "branch" | "head" | "base" | "baseRef">, summary: string): { run: Run; joined: boolean } {
   const pr = db.prForBranch(p.id, t.branch);
-  // Only a run of the same merge: the same head onto another base is another test.
-  const live = db.liveRunForHead(p.id, pr, t.head);
-  if (live && live.base_ref === t.baseRef) return { run: live, joined: true };
-  db.supersedeRuns(p.id, pr);
-  const id = db.createRun({ project_id: p.id, pr, title: titleOf(summary), summary, head: t.head, base: t.base, base_ref: t.baseRef, token: randomBytes(16).toString("hex"), branch: t.branch });
-  db.enqueue(p.id, "run", id);
-  return { run: db.run_(id) as Run, joined: false };
+  const { run, joined } = db.queueRun({ project_id: p.id, pr, title: titleOf(summary), summary, head: t.head, base: t.base, base_ref: t.baseRef, token: randomBytes(16).toString("hex"), branch: t.branch });
+  return { run, joined };
 }
 
 /** The branch and base of an earlier lite run, as they are in the repository now. */

@@ -243,6 +243,10 @@ create table if not exists jobs (
   status text not null, run_id integer references runs(id),
   created text not null, started text, finished text, error text, log text not null default '');
 create index if not exists jobs_status on jobs(status, id);
+create index if not exists jobs_run on jobs(run_id);
+create table if not exists run_publications (
+  run_id integer primary key references runs(id) on delete cascade,
+  tries integer not null default 0, due text not null default '', error text);
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
@@ -945,6 +949,69 @@ export class Db {
     this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${line}\n`, id);
   }
 
+  private write<T>(fn: () => T): T {
+    this.sql.exec("begin immediate");
+    try {
+      const result = fn();
+      this.sql.exec("commit");
+      return result;
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  /** The run, worker job, supersession and check intent commit together. */
+  queueRun(r: Parameters<Db["createRun"]>[0]): { run: Run; joined: boolean; superseded: Run[] } {
+    return this.write(() => {
+      const live = this.liveRunForHead(r.project_id, r.pr, r.head);
+      if (live?.base_ref === r.base_ref) return { run: live, joined: true, superseded: [] };
+      const superseded = this.cancelRuns(r.project_id, r.pr, "superseded by a newer push", true);
+      const id = this.createRun(r);
+      this.enqueue(r.project_id, "run", id);
+      if (!r.branch) {
+        const hold = this.hold(r.project_id, r.pr);
+        if (hold?.wait_head === r.head && hold.wait_check) {
+          this.updateRun(id, { check_run_id: hold.wait_check });
+          this.setHold(r.project_id, r.pr, { wait_head: null, wait_check: null });
+        }
+        this.run("insert into run_publications (run_id) values (?)", id);
+      }
+      return { run: this.run_(id) as Run, joined: false, superseded };
+    });
+  }
+
+  /** Restore queued rows left by versions that stored the run and job separately. */
+  recoverRunQueue(): void {
+    this.write(() => {
+      this.sql.exec(`insert into run_publications (run_id, tries)
+        select r.id, 1 from runs r join projects p on p.id = r.project_id
+        where r.status = 'queued' and p.source is null and r.check_run_id is null
+          and not exists (select 1 from jobs where run_id = r.id)
+        on conflict do nothing`);
+      this.run(`insert into jobs (project_id, run_id, kind, status, created)
+        select project_id, id, 'run', 'queued', created from runs r
+        where status = 'queued' and not exists (select 1 from jobs where run_id = r.id)`);
+    });
+  }
+
+  dueRunPublications(): number[] {
+    return this.all<{ run_id: number }>("select run_id from run_publications where due <= ? order by due, run_id limit 20", now()).map((row) => row.run_id);
+  }
+
+  takeRunPublication(id: number): { tries: number } | undefined {
+    return this.one<{ tries: number }>("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? returning tries", new Date(Date.now() + 120_000).toISOString(), id, now());
+  }
+
+  finishRunPublication(id: number): void {
+    this.run("delete from run_publications where run_id = ?", id);
+  }
+
+  retryRunPublication(id: number, tries: number, error: string): void {
+    const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
+    this.run("update run_publications set due = ?, error = ? where run_id = ?", new Date(Date.now() + delay).toISOString(), error.slice(0, 400), id);
+  }
+
   createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; branch?: string | null; summary?: string | null }): number {
     return this.run(
       "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork, branch, summary) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
@@ -962,25 +1029,26 @@ export class Db {
     );
   }
 
-  /** Cancels the PR's queued runs: a newer push supersedes them, or the PR was merged or closed. */
-  cancelQueuedRuns(projectId: number, pr: number, reason = "superseded by a newer push", only?: number): Run[] {
-    const runs = this.all<Run>("select * from runs where project_id = ? and pr = ? and status = 'queued'", projectId, pr).filter((r) => only === undefined || r.id === only);
-    for (const r of runs) {
-      this.run("update runs set status = 'cancelled', finished = ?, error = ? where id = ?", now(), reason, r.id);
-      this.run("update jobs set status = 'cancelled', finished = ? where run_id = ? and status = 'queued'", now(), r.id);
-    }
+  private cancelRuns(projectId: number, pr: number, reason: string, running: boolean, only?: number): Run[] {
+    const at = now();
+    const runs = this.all<Run>(
+      `update runs set status = 'cancelled', finished = ?, error = ?
+       where project_id = ? and pr = ? and (status = 'queued' or (? and status = 'running'))
+         and (? is null or id = ?) returning *`,
+      at, reason, projectId, pr, Number(running), only ?? null, only ?? null,
+    );
+    for (const r of runs) this.run("update jobs set status = 'cancelled', finished = ? where run_id = ? and status = 'queued'", at, r.id);
     return runs;
   }
 
-  /**
-   * A newer push supersedes the PR's queued and running runs: one test per PR at a time, the newest.
-   * A running run's job keeps its sandbox until the worker sees the cancel and has torn the copy down.
-   */
+  /** Cancels queued runs for a closed PR. A job already claimed is left to the worker to clean up. */
+  cancelQueuedRuns(projectId: number, pr: number, reason = "superseded by a newer push", only?: number): Run[] {
+    return this.write(() => this.cancelRuns(projectId, pr, reason, false, only));
+  }
+
+  /** A new push cancels queued and running runs. Running jobs keep their sandbox through teardown. */
   supersedeRuns(projectId: number, pr: number): Run[] {
-    const reason = "superseded by a newer push";
-    const running = this.all<Run>("select * from runs where project_id = ? and pr = ? and status = 'running'", projectId, pr);
-    for (const r of running) this.run("update runs set status = 'cancelled', finished = ?, error = ? where id = ?", now(), reason, r.id);
-    return [...this.cancelQueuedRuns(projectId, pr, reason), ...running];
+    return this.write(() => this.cancelRuns(projectId, pr, "superseded by a newer push", true));
   }
 
   run_(id: number): Run | undefined {

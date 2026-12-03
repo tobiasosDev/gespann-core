@@ -18,11 +18,12 @@ import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
-import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
+import { APPROVE, applyGate, approve, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
 import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
+import { publishRun } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
 import { mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
@@ -1159,48 +1160,15 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number
   // has access to the repository or a maintainer approved exactly this head (fork.ts).
   const fork = forkGate(d.db, p, pr);
   if (fork.refused) throw new HttpError(409, fork.refused);
-  // All database changes happen before the first await, so a newer push cannot interleave.
-  // A start for the head that is already queued or running joins that run: one test per head. A PR
-  // retargeted since keeps its head, but a test against the old branch is replaced.
-  const live = d.db.liveRunForHead(p.id, pr.number, pr.head.sha);
-  if (live && live.base_ref === pr.base.ref) return live.id;
-  const superseded = d.db.supersedeRuns(p.id, pr.number);
-  const token = randomBytes(16).toString("hex");
-  const runId = d.db.createRun({ project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token, fork: fork.fork });
-  // The check that said this head waits for a maintainer becomes the run's check.
-  const hold = d.db.hold(p.id, pr.number);
-  const waiting = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
-  if (waiting) d.db.setHold(p.id, pr.number, { wait_head: null, wait_check: null });
-  await cancelChecks(d, p, superseded);
-  const details = `${d.config.baseUrl}/runs/${runId}`;
-  const check = waiting
-    ? await d
-        .github()
-        .updateCheck(p.installation_id, p.repo, waiting, { status: "queued", detailsUrl: details, title: "Queued", summary: `A maintainer let gespann test this head. Follow it at ${details}.` })
-        .then(() => waiting)
-        .catch((err: Error) => {
-          logError("reuse-check", err);
-          return d.github().createCheck(p.installation_id, p.repo, pr.head.sha, details);
-        })
-        .catch((err: Error) => {
-          logError("create-check", err);
-          return null;
-        })
-    : await d.github().createCheck(p.installation_id, p.repo, pr.head.sha, details).catch((err: Error) => {
-        logError("create-check", err);
-        return null;
-      });
-  if (check) d.db.updateRun(runId, { check_run_id: check });
-  // A head a person already approved keeps a neutral check; the test still runs and may turn it green.
-  const approvedBy = d.db.hold(p.id, pr.number)?.approved_head === pr.head.sha ? d.db.hold(p.id, pr.number)?.approved_by : null;
-  if (check && approvedBy) await d.github().updateCheck(p.installation_id, p.repo, check, approvedCheck(approvedBy)).catch((err: Error) => logError("approved-check", err));
-  if (d.db.run_(runId)?.status === "cancelled") {
-    // A newer push arrived while the check was created.
-    if (check) await d.github().updateCheck(p.installation_id, p.repo, check, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." }).catch((err: Error) => logError("cancel-check", err));
-    return runId;
+  const { run, joined, superseded } = d.db.queueRun({
+    project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha,
+    base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork,
+  });
+  if (!joined) {
+    await cancelChecks(d, p, superseded);
+    await publishRun(d, run.id);
   }
-  d.db.enqueue(p.id, "run", runId);
-  return runId;
+  return run.id;
 }
 
 const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled", "edited"]);

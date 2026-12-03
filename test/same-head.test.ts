@@ -61,7 +61,7 @@ class SlowGithub {
 
 function setup() {
   const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-same-head-")), ADMIN_TOKEN: "adm" });
-  const db = new Db(":memory:");
+  const db = new Db(config.dbPath);
   db.setSetting("github_app", JSON.stringify({ appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" }));
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
@@ -79,7 +79,7 @@ function setup() {
     assert.equal(res.status, 200);
     return ((await res.json()) as { runId: number }).runId;
   };
-  return { db, gh, webhook, start, runs: () => db.runsOfPr(id, 7, 50) };
+  return { config, db, gh, webhook, start, id, runs: () => db.runsOfPr(id, 7, 50) };
 }
 
 test("a second start for the PR head that is already being tested joins that run instead of starting another", async () => {
@@ -129,4 +129,46 @@ test("a finished head can be tested again, and a newer head still replaces the r
       [first, "done"],
     ],
   );
+});
+
+test("a worker can claim a run while GitHub is still creating the check", async () => {
+  const { db, gh, start, id, runs } = setup();
+  const create = gh.createCheck.bind(gh);
+  let entered!: () => void;
+  let resume!: () => void;
+  const waiting = new Promise<void>((resolve) => { entered = resolve; });
+  const paused = new Promise<void>((resolve) => { resume = resolve; });
+  gh.createCheck = async () => {
+    entered();
+    await paused;
+    return create();
+  };
+  const request = start();
+  await waiting;
+  try {
+    assert.equal(db.jobs(id)[0]?.run_id, runs()[0]?.id);
+  } finally {
+    resume();
+    await request;
+  }
+});
+
+test("startup restores a legacy queued run without duplicating its job", () => {
+  const { config, db, id } = setup();
+  const run = db.createRun({ project_id: id, pr: 7, title: null, head: HEAD, base: "b", base_ref: "main", token: "x" });
+  const restarted = new Db(config.dbPath);
+  restarted.recoverRunQueue();
+  restarted.recoverRunQueue();
+  assert.deepEqual(restarted.jobs(id).map((job) => job.run_id), [run]);
+  assert.deepEqual(restarted.dueRunPublications(), [run]);
+});
+
+test("a failed enqueue leaves the previous run live", async () => {
+  const { db, start, gh, id, runs } = setup();
+  const previous = await start();
+  gh.current = pr("d".repeat(40));
+  db.sql.exec("create trigger break_enqueue before insert on jobs begin select raise(abort, 'disk full'); end");
+  await assert.rejects(start());
+  assert.deepEqual(runs().map((r) => [r.id, r.status]), [[previous, "queued"]]);
+  assert.deepEqual(db.jobs(id).map((j) => [j.run_id, j.status]), [[previous, "queued"]]);
 });

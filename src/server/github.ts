@@ -377,7 +377,17 @@ export class Github {
     return otherChecks(runs, statuses, this.app.slug);
   }
 
-  async createCheck(installationId: number, repo: string, headSha: string, detailsUrl: string): Promise<number> {
+  async createCheck(installationId: number, repo: string, headSha: string, detailsUrl: string, retry = false): Promise<number> {
+    // A POST can succeed even if its response never reaches us. The run URL is stable across retries.
+    if (retry) {
+      for (let page = 1; ; page++) {
+        type Existing = { id: number; details_url: string; app: { slug: string } | null };
+        const { check_runs } = await this.asInstallation<{ check_runs: Existing[] }>(installationId, "GET", `/repos/${repo}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(CHECK_NAME)}&filter=all&per_page=100&page=${page}`);
+        const match = check_runs.find((check) => check.app?.slug === this.app.slug && check.details_url === detailsUrl);
+        if (match) return match.id;
+        if (check_runs.length < 100) break;
+      }
+    }
     const r = await this.asInstallation<{ id: number }>(installationId, "POST", `/repos/${repo}/check-runs`, {
       name: CHECK_NAME,
       head_sha: headSha,

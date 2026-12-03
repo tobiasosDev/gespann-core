@@ -4,6 +4,7 @@ import { loadConfig } from "./config.ts";
 import { AGENT_READY, Db } from "./db.ts";
 import { capFor, loadServerModule, priorityFor } from "./extension.ts";
 import { Github } from "./github.ts";
+import { drainRunPublications } from "./jobs.ts";
 import { createMailer } from "./mail.ts";
 import { startPrSync } from "./pulls.ts";
 import { startWeeklyReports } from "./report.ts";
@@ -32,7 +33,13 @@ export async function serve(): Promise<void> {
   console.log(JSON.stringify({ level: "info", message: config.mail.smtpUrl ? `mail: over ${new URL(config.mail.smtpUrl).hostname} from ${config.mail.from}` : "mail: off (no SMTP_URL), mails only go to this log" }));
   const app = createApp({ config, db, github, githubReady: () => !!githubApp(config, db), module: serverModule, mailer });
   // Lite has no GitHub App: no PR closes, so there is nothing to sync and no media to sweep by PR.
-  if (!config.lite) startPrSync({ db, github });
+  db.recoverRunQueue();
+  if (!config.lite) {
+    startPrSync({ db, github });
+    const retry = () => void drainRunPublications({ db, github, config }).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "publish runs", message: err.message })));
+    retry();
+    setInterval(retry, 5000).unref();
+  }
   // The orchestrator cannot ask the server module: caps and priorities go into the database (every 10 s, plans change rarely).
   const publish = () => db.publishJobCaps((owner) => capFor(serverModule, owner)?.jobs ?? null, (owner) => priorityFor(serverModule, owner));
   publish();

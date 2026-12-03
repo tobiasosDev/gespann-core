@@ -3,8 +3,8 @@ import { conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import type { Db, Job, Project, Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
-import { applyGate, approvedHead, gated, gateLine, gateState, type GateState, runComment, upsertComment, withPrLock } from "./gate.ts";
-import type { Github, LinkedIssue, OtherChecks } from "./github.ts";
+import { applyGate, approvedCheck, approvedHead, gated, gateLine, gateState, type GateState, runComment, upsertComment, withPrLock } from "./gate.ts";
+import { type Github, GithubError, type LinkedIssue, type OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
 import { linearIssues } from "./linear.ts";
@@ -100,6 +100,48 @@ export function issuesText(issues: LinkedIssue[]): string {
 
 /** What reporting a run needs. */
 export type ReportDeps = Pick<JobDeps, "db" | "github" | "config">;
+
+/** Retry check creation from SQLite, including when GitHub accepted a POST before the UI stopped. */
+export async function publishRun(d: ReportDeps, id: number): Promise<void> {
+  const attempt = d.db.takeRunPublication(id);
+  if (!attempt) return;
+  const run = d.db.run_(id);
+  const p = run && d.db.project(run.project_id);
+  if (!run || !p) return d.db.finishRunPublication(id);
+  const details = `${d.config.baseUrl}/runs/${id}`;
+  try {
+    const gh = d.github();
+    const checkId = run.check_run_id ?? await gh.createCheck(p.installation_id, p.repo, run.head, details, attempt.tries > 1);
+    d.db.updateRun(id, { check_run_id: checkId });
+    const latest = d.db.run_(id);
+    if (latest?.status === "cancelled") {
+      await gh.updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: "cancelled", title: "Test cancelled", summary: latest.error ?? "This run was cancelled." });
+    } else if (latest?.status === "done" || latest?.status === "failed") {
+      // The job may have finished before GitHub accepted its check. Report after the caller's PR lock.
+      void report(d, p, latest, JSON.parse(latest.verdict ?? "null") as Judged | null, JSON.parse(latest.files) as string[], (message) => console.error(message))
+        .catch((err: Error) => console.error(err.message));
+    } else {
+      const hold = d.db.hold(p.id, run.pr);
+      if (hold?.approved_head === run.head && hold.approved_by) {
+        await gh.updateCheck(p.installation_id, p.repo, checkId, { ...approvedCheck(hold.approved_by), detailsUrl: details });
+      } else if (run.check_run_id) {
+        try {
+          await gh.updateCheck(p.installation_id, p.repo, checkId, { status: "queued", detailsUrl: details, title: "Queued", summary: `Follow the test at ${details}.` });
+        } catch (err) {
+          if (err instanceof GithubError && err.status === 404) d.db.updateRun(id, { check_run_id: null });
+          throw err;
+        }
+      }
+    }
+    d.db.finishRunPublication(id);
+  } catch (err) {
+    d.db.retryRunPublication(id, attempt.tries, errText(err));
+  }
+}
+
+export async function drainRunPublications(d: ReportDeps): Promise<void> {
+  await Promise.all(d.db.dueRunPublications().map((id) => publishRun(d, id)));
+}
 
 /** Gate, check and PR comment for a finished run. */
 export async function report(d: ReportDeps, started: Project, run: Run, judged: Judged | null, files: string[], log: (s: string) => void): Promise<void> {
