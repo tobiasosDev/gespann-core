@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, test as base } from "@playwright/test";
 import axe from "axe-core";
+import { parseAllowlist } from "./allowlist.mjs";
 import { mergedDay, releaseTitle, releaseToken, runTitle, startDemoServer } from "./demo-server.mjs";
 
 const test = base.extend({
@@ -32,15 +33,16 @@ const screens = [
   { name: "public-notes", path: () => `/notes/${releaseToken}`, ready: releaseTitle, public: true },
 ];
 
-const allowlist = readFileSync(new URL("allowlist.tsv", import.meta.url), "utf8").trimEnd().split("\n").filter(Boolean);
+const { entries: allowlist, marker } = parseAllowlist(readFileSync(new URL("allowlist.tsv", import.meta.url), "utf8"));
 const cases = new Set(screens.flatMap(({ name }) => widths.flatMap((width) => themes.map((theme) => `${name}\t${width}\t${theme}`))));
 for (const [index, entry] of allowlist.entries()) {
+  const line = index + (marker ? 2 : 1);
   const [page, width, theme, rule, target, ...extra] = entry.split("\t");
   if (!cases.has(`${page}\t${width}\t${theme}`) || !rule?.startsWith("axe/") || !target || extra.length) {
-    throw new Error(`Invalid browser exemption at allowlist.tsv:${index + 1}: ${entry}`);
+    throw new Error(`Invalid browser exemption at allowlist.tsv:${line}: ${entry}`);
   }
   if (index > 0 && allowlist[index - 1] >= entry) {
-    throw new Error(`Sort the browser exemptions and remove duplicates at allowlist.tsv:${index + 1}`);
+    throw new Error(`Sort the browser exemptions and remove duplicates at allowlist.tsv:${line}`);
   }
 }
 

@@ -46,6 +46,8 @@ The identity uses the element's label or text and adds ancestors when needed
 to identify it uniquely. Keep the lines sorted. CI reports both new failures
 and unused exemptions. When you fix a violation, delete its line.
 
+See [how CI reviews allowlist changes](test/browser/README.md).
+
 ## Commits and pull requests
 
 - One topic per PR. Add or change tests with the code.

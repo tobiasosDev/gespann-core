@@ -1,3 +1,4 @@
+# allow-a11y-exemption: Record existing contrast violations when introducing browser CI.
 mail	1280	light	axe/color-contrast	span "confirmed"
 mail	1920	light	axe/color-contrast	span "confirmed"
 mail	375	light	axe/color-contrast	span "confirmed"
