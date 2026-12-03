@@ -112,9 +112,12 @@ test("merge gate: the label holds the PR as a draft until its head passes", asyn
   assert.deepEqual(gh.calls, ["draft", "check"]);
 
   // A failed or skipped test keeps it held; only a pass releases it.
-  db.updateRun(run.id, { status: "done", outcome: "FAIL" });
+  const skip = { verdict: "SKIP", summary: "Only docs changed." };
+  const rejected = judge(JSON.stringify({ ...skip, checks: [{ expect: "Open the invoice", observed: "Server error", result: "fail" }] }), () => true);
+  assert.match(rejected.problems.join("\n"), /SKIP with a failed check/);
+  db.updateRun(run.id, { status: "done", outcome: rejected.outcome });
   assert.equal(await applyGate(deps, project(), gh.current), "failed");
-  db.updateRun(run.id, { status: "done", outcome: "SKIP" });
+  db.updateRun(run.id, { status: "done", outcome: judge(JSON.stringify(skip), () => true).outcome });
   assert.equal(await applyGate(deps, project(), gh.current), "skipped");
   assert.deepEqual(gh.calls, ["draft", "check"]);
 
