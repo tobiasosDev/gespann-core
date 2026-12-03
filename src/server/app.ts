@@ -18,7 +18,7 @@ import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
-import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
+import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, matchesPull, neutralizeObsoleteCheck, offTarget, refreshComment, releaseAll, skipClosedRuns, withPrLock } from "./gate.ts";
 import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
@@ -1187,7 +1187,7 @@ const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
   }
 };
 
-async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number> {
+async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = false): Promise<number> {
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
   if (!sameRepository(p, pr)) throw new HttpError(409, `${p.repo}#${pr.number} is not in the project's repository: it was renamed or replaced since gespann connected it`);
@@ -1201,10 +1201,13 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number
   // A start for the head that is already queued or running joins that run: one test per head. A PR
   // retargeted since keeps its head, but a test against the old branch is replaced.
   const live = d.db.liveRunForHead(p.id, pr.number, pr.head.sha);
-  if (live && live.base_ref === pr.base.ref) return live.id;
+  if (live && matchesPull(live, pr)) {
+    if (!automatic && live.automatic) d.db.updateRun(live.id, { automatic: 0 });
+    return live.id;
+  }
   const superseded = d.db.supersedeRuns(p.id, pr.number);
   const token = randomBytes(16).toString("hex");
-  const runId = d.db.createRun({ project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token, fork: fork.fork });
+  const runId = d.db.createRun({ project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token, fork: fork.fork, automatic });
   // The check that said this head waits for a maintainer becomes the run's check.
   const hold = d.db.hold(p.id, pr.number);
   const waiting = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
@@ -1242,7 +1245,7 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number
   return runId;
 }
 
-const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled", "edited"]);
+const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled", "edited", "converted_to_draft"]);
 
 
 interface Sender {
@@ -1293,15 +1296,34 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
       await approve(deps, p, pr, sender.login);
       return;
     }
-    // The gate no longer applies (the label came off, or the PR now goes into a branch gespann does
-    // not test): release a held PR and say so, before any trigger logic can fail.
-    if (hold?.held && !gated(p, pr)) {
-      await applyGate(deps, p, pr);
+    const latest = d.db.runsOfPr(p.id, pr.number, 1)[0];
+    const previousTarget = hold?.target_branch ?? latest?.base_ref;
+    const retargeted = previousTarget !== undefined && previousTarget !== pr.base.ref;
+    if ((retargeted && latest?.base_ref !== pr.base.ref) || (pr.draft && !hold?.held && latest?.automatic)) {
+      const reason = retargeted ? "the pull request changed target branch" : "the pull request became a draft";
+      for (const run of d.db.supersedeRuns(p.id, pr.number, reason)) {
+        await neutralizeObsoleteCheck(d, p, run, reason).catch((err: Error) => logError("obsolete-check", err));
+      }
+    }
+    if (retargeted) {
+      const old = d.db.runForHead(p.id, pr.number, pr.head.sha);
+      d.db.invalidateTestsAgainstOtherBranches(p.id, pr.number, pr.base.ref);
+      if (old?.status === "done" && old.base_ref !== pr.base.ref) {
+        await neutralizeObsoleteCheck(d, p, old, "the pull request changed target branch").catch((err: Error) => logError("obsolete-check", err));
+      }
+    }
+    // Release a draft made by the gate before checking whether to queue a test.
+    const releasing = hold?.held && !gated(p, pr);
+    if (releasing) await applyGate(deps, p, pr);
+    if (retargeted) {
+      await refreshComment(deps, p, pr, { retargeted: true });
+      d.db.recordRetarget(p.id, pr.number, pr.base.ref);
+    } else if (releasing) {
       await refreshComment(deps, p, pr);
     }
     if (action === "unlabeled" && label === GATE_LABEL && !gated(p, pr)) return;
     // Drafts are not tested, except the ones the gate holds: those wait for exactly this test.
-    if (pr.draft && !hold?.held) return;
+    if ((pr.draft && !hold?.held) || offTarget(p, pr)) return;
     // A hold GitHub refuses (e.g. the app lacks a permission) must not stop the test itself.
     const holdPr = () => applyGate(deps, p, pr).catch((err: Error) => logError("gate", err));
     if (gated(p, pr)) {
@@ -1330,7 +1352,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     }
     const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
     // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
-    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr);
+    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr, true);
     await holdPr();
   }));
 }

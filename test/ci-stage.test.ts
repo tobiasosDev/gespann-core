@@ -50,8 +50,17 @@ function setup(checks: OtherChecks | Error) {
   const id = db.createRun({ project_id: p, pr: 4, title: "t", head: "h", base: "b", base_ref: "main", token: "0".repeat(32) });
   db.updateRun(id, { check_run_id: 11 });
   const updates: { status?: string; conclusion?: string; title?: string }[] = [];
+  const pull = {
+    number: 4,
+    title: "t",
+    state: "open",
+    draft: false,
+    head: { sha: "h", repo: { full_name: "acme/shop" } },
+    base: { sha: "b", ref: "main", repo: { id: 1, full_name: "acme/shop" } },
+    labels: [],
+  };
   const github = {
-    pull: async () => ({ number: 4, state: "open", draft: false, head: { sha: "h" }, labels: [] }),
+    pull: async () => pull,
     otherChecks: async () => {
       if (checks instanceof Error) throw checks;
       return checks;

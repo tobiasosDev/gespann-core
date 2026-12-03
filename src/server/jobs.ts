@@ -3,7 +3,7 @@ import { conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import type { Db, Job, Project, Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
-import { applyGate, approvedHead, gated, gateLine, gateState, type GateState, runComment, upsertComment, withPrLock } from "./gate.ts";
+import { applyGate, approvedHead, automaticTestAllowed, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, runComment, upsertComment, withPrLock } from "./gate.ts";
 import type { Github, LinkedIssue, OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
@@ -116,7 +116,12 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
     let state = "off" as GateState;
     let gateText = "";
     const pull = await gh.pull(p.installation_id, p.repo, run.pr).catch(() => null);
-    if (pull && pull.state === "open" && gated(p, pull) && pull.head.sha === run.head) {
+    const latest = d.db.runsOfPr(p.id, run.pr, 1)[0];
+    const stored = d.db.run_(run.id);
+    if (stored?.status === "cancelled" || stored?.obsolete) return;
+    const obsolete = pull?.head.sha === run.head && (!matchesPull(run, pull) || (run.automatic && !automaticTestAllowed(d.db, p, pull)));
+    const current = pull?.state === "open" && matchesPull(run, pull) && !obsolete && latest?.id === run.id;
+    if (pull && current && gated(p, pull)) {
       try {
         state = await applyGate(gate, p, pull);
         gateText = gateLine(state, d.db.hold(p.id, run.pr)?.approved_by);
@@ -129,8 +134,11 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
     const body = runComment(d.config.baseUrl, run, judged, files, gateText);
     const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
     const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
-    const checkId = d.db.run_(run.id)?.check_run_id ?? run.check_run_id;
-    if (checkId) {
+    const checkId = stored?.check_run_id ?? run.check_run_id;
+    if (checkId && obsolete) {
+      const reason = matchesPull(run, pull) ? "the pull request is outside automatic testing" : "the pull request changed target branch";
+      await neutralizeObsoleteCheck(gate, p, { ...run, check_run_id: checkId }, reason).catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
+    } else if (checkId) {
       await gh
         .updateCheck(p.installation_id, p.repo, checkId, {
           status: "completed",
@@ -142,8 +150,7 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
     }
     // A comment when there is something to read: a verdict, or a held PR that needs a person. Runs of
     // one PR run side by side; one of an older push that ends last must not replace the newer result.
-    const current = pull?.head.sha === run.head;
-    if (!current) log(pull ? "the PR has a newer push: its comment stays with the newer run" : "could not read the PR: its comment stays as it is");
+    if (!current) log(pull ? "this result is no longer current: it does not update the PR comment" : "could not read the PR: its comment stays as it is");
     // A PR with merge conflicts gets the comment too: it tells the PR's agent to update the branch.
     else if ((outcome !== "SKIP" && judged?.verdict) || conflict || state === "failed" || state === "skipped") {
       const commentId = await upsertComment(gate, p, run.pr, body).catch((err: Error) => {
@@ -205,7 +212,7 @@ async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: 
         .updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: "skipped", title: "Skipped: other checks failed first", summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. Fix them, then push or start gespann again.` })
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     const pull = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
-    if (pull && pull.state === "open" && gated(p, pull) && pull.head.sha === run.head) {
+    if (pull && pull.state === "open" && gated(p, pull) && matchesPull(run, pull) && d.db.runsOfPr(p.id, run.pr, 1)[0]?.id === run.id) {
       const state = await applyGate(gate, p, pull).catch((err: Error) => {
         log(`merge gate: ${err.message}`);
         return null;
@@ -226,7 +233,7 @@ export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: 
   if (p.source) return;
   // In the PR's lock, so an approval that lands at the same time is not undone.
   await withPrLock(p, run.pr, async () => {
-    if (run.check_run_id && !approvedHead(d.db, p, run.pr, run.head)) await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, fields);
+    if (run.check_run_id && d.db.run_(run.id)?.status !== "cancelled" && !approvedHead(d.db, p, run.pr, run.head)) await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, fields);
   }).catch(() => undefined);
 }
 
