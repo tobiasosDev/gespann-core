@@ -9,7 +9,7 @@ import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
 import { linearIssues } from "./linear.ts";
 import { isFork } from "./fork.ts";
-import { readTrackerPolicy, type TrackerIssueTitle } from "./tracker-policy.ts";
+import { legacyJiraIssues, readTrackerPolicy, type TrackerIssueTitle } from "./tracker-policy.ts";
 import { type ImageLink, imagesInHtml, imagesInMarkdown } from "./references.ts";
 import type { Judged } from "../verify/verdict.ts";
 
@@ -46,9 +46,10 @@ export interface Trackers {
  */
 export async function prContext(
   gh: Github, p: Project, pr: number, trackers: Trackers = {}, net: JiraNet = {}, run?: Pick<Run, "fork" | "head">,
-): Promise<{ prText: string; issues: LinkedIssue[]; trackerIssues: TrackerIssueTitle[]; images: ImageLink[]; unread: string | null }> {
+): Promise<{ prText: string; issues: LinkedIssue[]; trackerIssues: TrackerIssueTitle[]; trackerNotice: string | null; images: ImageLink[]; unread: string | null }> {
   const pull = await gh.pull(p.installation_id, p.repo, pr);
   const unread: string[] = [];
+  let jiraProjectNotAllowed = false;
   const from = <T>(name: string, access: T | Error | null | undefined, read: (a: T) => Promise<LinkedIssue[]>): Promise<LinkedIssue[]> =>
     access
       ? (access instanceof Error ? Promise.reject(access) : read(access)).catch((err: Error) => {
@@ -77,7 +78,11 @@ export async function prContext(
     from("Linear", mayRead ? trackers.linear : null, (key) =>
       linearIssues(key, { ...pull, html_url: `https://github.com/${pull.base.repo.full_name}/pull/${pr}` }, net.fetchImpl ?? fetch, { teams: policy.linearTeams, repoUrl: `https://github.com/${pull.base.repo.full_name}`, unread })),
     from("Jira", mayRead ? trackers.jira : null, (a) =>
-      jiraIssues(a, pull, net, { projects: policy.jiraProjects, spaces: policy.confluenceSpaces, githubPaths: [repoPath, pullPath], unread })),
+      jiraIssues(a, pull, net, {
+        projects: policy.jiraProjects, legacyIssues: legacyJiraIssues(p.jira_legacy_scope, a.url),
+        spaces: policy.confluenceSpaces, githubPaths: [repoPath, pullPath], unread,
+        onProjectNotAllowed: () => { jiraProjectNotAllowed = true; },
+      })),
   ]);
   const seen = new Set<string>();
   const issues = lists.flat().filter((i) => {
@@ -109,7 +114,10 @@ export async function prContext(
     pictured(pull.body ?? "") ? html(pr, "PR") : Promise.resolve([]),
   ]);
   const trackerIssues = issues.filter((i) => !github.has(i.ref)).map(({ ref, title }) => ({ ref, title }));
-  return { trackerIssues, prText: `# ${pull.title}\n\n${pull.body ?? ""}\n`, issues: issues.map(({ images: _, ...i }) => i), images: found.flat(), unread: unread.join("; ") || null };
+  const trackerNotice = jiraProjectNotAllowed
+    ? "Jira issue goals were skipped. Ask the project owner to add the Jira project keys in Setup → Tracker access → Jira project keys, then rerun."
+    : null;
+  return { trackerIssues, trackerNotice, prText: `# ${pull.title}\n\n${pull.body ?? ""}\n`, issues: issues.map(({ images: _, ...i }) => i), images: found.flat(), unread: unread.join("; ") || null };
 }
 
 /** Title and description of each linked issue, for the tester. */
@@ -148,7 +156,7 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
     }
     const currentRun = d.db.run_(run.id) ?? run;
     const titles = trackerTitles(p, currentRun, judged);
-    const body = runComment(d.config.baseUrl, run, judged, files, gateText, titles);
+    const body = runComment(d.config.baseUrl, currentRun, judged, files, gateText, titles);
     const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
     const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
     const checkId = d.db.run_(run.id)?.check_run_id ?? run.check_run_id;
@@ -162,12 +170,12 @@ export async function report(d: ReportDeps, started: Project, run: Run, judged: 
         })
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     }
-    // A comment when there is something to read: a verdict, or a held PR that needs a person. Runs of
+    // A comment when there is something to read: a verdict, a tracker notice or a held PR that needs a person. Runs of
     // one PR run side by side; one of an older push that ends last must not replace the newer result.
     const current = pull?.head.sha === run.head;
     if (!current) log(pull ? "the PR has a newer push: its comment stays with the newer run" : "could not read the PR: its comment stays as it is");
     // A PR with merge conflicts gets the comment too: it tells the PR's agent to update the branch.
-    else if ((outcome !== "SKIP" && judged?.verdict) || conflict || state === "failed" || state === "skipped") {
+    else if ((outcome !== "SKIP" && (judged?.verdict || currentRun.tracker_notice)) || conflict || state === "failed" || state === "skipped") {
       const commentId = await upsertComment(gate, p, run.pr, body).catch((err: Error) => {
         log(`could not comment on the PR: ${err.message}`);
         return null;

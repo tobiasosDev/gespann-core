@@ -36,9 +36,16 @@ export function parseTrackerPolicy(raw: unknown): TrackerPolicy {
 
 export type TrackerIssueTitle = { ref: string; title: string };
 
+/** A legacy goal only permits the same issue on the same Jira site. */
+export function legacyJiraIssues(raw: string | null, site: string): string[] {
+  if (!raw) return [];
+  const saved = JSON.parse(raw) as { site: string; issues: string[] };
+  return saved.site === site ? saved.issues : [];
+}
+
 /** The public report can show issue titles, but every generated detail may incorporate tracker context. */
-export function restrictedTrackerReport(raw: string | null, policy: string | null, oldRunHasTrackerGoals: boolean): TrackerIssueTitle[] | null {
-  if (readTrackerPolicy(policy).publishDetails) return null;
+export function restrictedTrackerReport(raw: string | null, policy: string | null, isPrivate: boolean, oldRunHasTrackerGoals: boolean): TrackerIssueTitle[] | null {
+  if (isPrivate || readTrackerPolicy(policy).publishDetails) return null;
   if (raw) return JSON.parse(raw) as TrackerIssueTitle[];
   // Earlier runs have no context marker. A tracker goal is enough to withhold their generated text.
   return oldRunHasTrackerGoals ? [] : null;

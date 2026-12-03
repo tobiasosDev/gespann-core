@@ -750,6 +750,9 @@ export function Run({ id }: { id: number }) {
           </p>
         </Card>
       )}
+      {r.tracker_notice && (
+        <Card className="mb-4 px-4 py-3 text-body">{r.tracker_notice}</Card>
+      )}
       {r.error && <Log text={r.error} className="mb-4 border-bad/40 text-bad" />}
       {r.verdict?.problems.length ? (
         <Card className="mb-4 border-bad/40">

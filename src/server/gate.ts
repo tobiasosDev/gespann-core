@@ -154,7 +154,7 @@ export function gateLine(state: GateState, approvedBy?: string | null): string {
 /** The result comment for a finished run, with the gate as it is now. */
 export function trackerTitles(p: Project, run: Run, judged: Judged | null): TrackerIssueTitle[] | null {
   const oldRunHasTrackerGoals = !!judged?.verdict?.goals?.some((g) => !/^#\d+$/.test(g.issue));
-  return restrictedTrackerReport(run.tracker_context, p.tracker_policy, oldRunHasTrackerGoals);
+  return restrictedTrackerReport(run.tracker_context, p.tracker_policy, p.private === 1, oldRunHasTrackerGoals);
 }
 
 export function runComment(baseUrl: string, run: Run, judged: Judged | null, files: string[], gate: string, titles?: TrackerIssueTitle[] | null): string {
@@ -172,6 +172,7 @@ export function runComment(baseUrl: string, run: Run, judged: Judged | null, fil
     conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null,
     fork: run.fork === 1,
     trackerTitles: titles,
+    trackerNotice: run.tracker_notice,
   });
 }
 

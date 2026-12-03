@@ -305,6 +305,8 @@ export interface ProjectDetail extends ProjectRow {
   /** Target images: images of the intended result in the PR or its issues are compared with the copy. */
   target_images: number;
   trackerPolicy: { linearTeams: string[]; jiraProjects: string[]; confluenceSpaces: string[]; publishDetails: boolean } | null;
+  trackerNotice: string | null;
+  hasLegacyJiraIssues: boolean;
   /** Codex sign-in of the project's owner (Settings). */
   codex: CodexState;
   codex_account: string | null;
@@ -403,6 +405,7 @@ export interface Progress {
 }
 
 export interface RunDetail extends RunRow {
+  tracker_notice: string | null;
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string; source?: string | null };

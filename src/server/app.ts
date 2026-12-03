@@ -20,7 +20,7 @@ import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
 import { APPROVE, applyGate, approve, approvedCheck, GATE_LABEL, gated, MAY_APPROVE, refreshComment, releaseAll, skipClosedRuns, trackerTitles, withPrLock } from "./gate.ts";
-import { parseTrackerPolicy, readTrackerPolicy } from "./tracker-policy.ts";
+import { legacyJiraIssues, parseTrackerPolicy, readTrackerPolicy } from "./tracker-policy.ts";
 import { appManifest, convertManifest, Github, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
@@ -693,10 +693,13 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.get("/api/projects/:id", (c) => {
     const p = project(c);
-    const { codex_login: _unused, codex: _old, tracker_policy: policy, ...rest } = p;
+    const { codex_login: _unused, codex: _old, tracker_policy: policy, jira_legacy_scope: legacyScope, ...rest } = p;
     const owner = db.codex(p.owner_id);
     const agent = db.agent(p.owner_id);
     const ciWait = db.runsWaitingForChecks(p.id);
+    const trackerPolicy = readTrackerPolicy(policy);
+    const jira = !p.source && db.jira(p.owner_id);
+    const hasLegacyJiraIssues = !!(jira && jira.jira_url && legacyJiraIssues(legacyScope, jira.jira_url).length);
     return c.json({
       ...rest,
       codex: config.codexEndpoint ? "connected" : (owner?.codex_state ?? "none"),
@@ -719,7 +722,11 @@ export function createApp(d: AppDeps): Hono<Env> {
       proof: existsSync(join(config.dataDir, "projects", String(p.id), "setup-proof.png")),
       access: accessOf(p),
       kits: kitsOf(p),
-      trackerPolicy: p.owner_id === me(c).id ? readTrackerPolicy(policy) : null,
+      trackerPolicy: p.owner_id === me(c).id ? trackerPolicy : null,
+      trackerNotice: jira && jira.jira_url && jira.jira_token && !trackerPolicy.jiraProjects.length
+        ? `Jira is connected. ${hasLegacyJiraIssues ? "Issues tested in the 90 days before the upgrade still work. " : ""}To read other issues without a Jira remote link, add their project keys in Setup → Tracker access → Jira project keys.`
+        : null,
+      hasLegacyJiraIssues,
       // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
       runs: db.runs(p.id).map((r) => ({ ...r, waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") })),
       closed: db.closedPrs(p.id),
@@ -869,7 +876,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (p.source) throw new HttpError(409, "Local projects do not read external trackers.");
     try {
       const policy = parseTrackerPolicy(await c.req.json());
-      db.updateProject(p.id, { tracker_policy: JSON.stringify(policy) });
+      db.updateProject(p.id, { tracker_policy: JSON.stringify(policy), jira_legacy_scope: null });
     } catch (err) {
       throw new HttpError(400, (err as Error).message);
     }

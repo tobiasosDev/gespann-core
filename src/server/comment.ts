@@ -22,8 +22,10 @@ export interface CommentInput {
   conflict?: string[] | null;
   /** The PR comes from a fork: every outside service ran as a fake. */
   fork?: boolean;
-  /** Details of tracker-backed runs stay on the signed-in run page unless the owner opts in. */
+  /** Details of public tracker-backed runs stay on the signed-in run page unless the owner opts in. */
   trackerTitles?: TrackerIssueTitle[] | null;
+  /** A server-generated tracker access notice safe to post on GitHub. */
+  trackerNotice?: string | null;
 }
 
 /** A status icon: the badge's name and its alt text, which mail notifications show instead. */
@@ -230,12 +232,14 @@ function title(base: string, status: Status, text: string, buttons: string): str
  */
 export function renderComment(c: CommentInput): string {
   const base = badges(c);
+  const trackerNotice = c.trackerNotice ? ["", esc(c.trackerNotice)] : [];
   if (c.trackerTitles) {
     const status = OUTCOME[c.outcome];
     const buttons = button(base, "view", "View in gespann", c.runUrl);
     return [
       title(base, status, status[1], buttons),
       ...(c.gate ? ["", c.gate] : []),
+      ...trackerNotice,
       "",
       "Sign in to gespann to see the test details and proof.",
       ...(c.trackerTitles.length ? ["", ...c.trackerTitles.map(({ ref, title }) => `- <code>${esc(cell(ref, 40))}</code> <code>${esc(cell(title, 160))}</code>`)] : []),
@@ -272,6 +276,7 @@ export function renderComment(c: CommentInput): string {
     if (v.summary.trim()) lines.push("", `**[${status[1]}]** ${sentences(v.summary, 260)}`);
   }
   if (c.gate) lines.push("", c.gate);
+  lines.push(...trackerNotice);
   // GitHub plays no video in a comment but shows a GIF: the tester's path at the top, linked to the video it was made from.
   const full = [CLIP, FLAG_CLIP.on, "recording.mp4"].find((f) => videos.includes(f)) ?? whole;
   if (c.files.includes(GIF) && !c.conflict?.length) lines.push("", `<a href="${esc(full ? c.fileUrl(full) : c.runUrl)}"><img src="${esc(c.fileUrl(GIF))}" alt="The tester's path, sped up"></a>`);

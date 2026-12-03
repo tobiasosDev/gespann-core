@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,12 +7,14 @@ import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github, LinkedIssue, PullRequest } from "../src/server/github.ts";
+import { internalToken } from "../src/server/internal.ts";
 import { type JiraAccess, jiraBaseUrl, jiraIssues as scopedJiraIssues, jiraRefs, jiraSite, type JiraNet, type Lookup } from "../src/server/jira.ts";
 import { issuesText, prContext } from "../src/server/jobs.ts";
 import { renderComment } from "../src/server/comment.ts";
-import { open as openKey } from "../src/server/openrouter.ts";
+import { open as openKey, seal as sealKey } from "../src/server/openrouter.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { finish, prepare } from "../src/verify/run.ts";
+import { judge } from "../src/verify/verdict.ts";
 
 const CLOUD: JiraAccess = { url: "https://acme.atlassian.net", user: "tobi@acme.com", token: "ATATT3xFfGF0abc" };
 const DC: JiraAccess = { url: "https://jira.acme.com/jira", user: "", token: "NjQ2Mzk4OTc0NTY3OkPAT" };
@@ -321,4 +323,69 @@ test("Jira requires an exact tracker link or project allow rule, and Confluence 
   assert.ok(!j.calls.some((c) => c.url.includes("issue/OPS-5?") || c.url.includes("body-format")));
   assert.match(unread.join(" "), /OPS-5 not read/);
   assert.match(unread.join(" "), /Confluence page 111 not read/);
+});
+
+test("upgrading a connected Jira project shows how to restore goals on the project, run and PR", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-jira-upgrade-"));
+  const config = loadConfig({ DATA_DIR: dir, SESSION_SECRET: "upgrade-secret" });
+  const path = join(dir, "upgrade.sqlite");
+  const old = new Db(path);
+  const u = old.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null });
+  const repo = { repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: false, default_branch: "main" };
+  old.setRepos(u.id, [repo]);
+  old.createSession("s".repeat(64), u.id);
+  old.setJira(u.id, { ...CLOUD, token: sealKey(config.sessionSecret, CLOUD.token), site: "{}" });
+  const p = old.createProject({ owner_id: u.id, ...repo, repo: repo.full_name });
+  const current = pull({ body: "Fixes ENG-13", base: { ...pull().base, repo: { ...pull().base.repo, id: repo.repo_id } } });
+  const makeRun = (db: Db, pr: number, token = String(pr).repeat(32)) =>
+    db.createRun({ project_id: p, pr, title: current.title, head: current.head.sha, base: current.base.sha, base_ref: current.base.ref, token });
+  const legacy = makeRun(old, 3);
+  const judged = judge(JSON.stringify({
+    verdict: "PASS", summary: "Export works", checks: [{ expect: "Export", observed: "CSV saved", result: "pass", proof: ["a.png"] }], proof: ["a.png"],
+  }), () => true);
+  old.updateRun(legacy, { status: "done", outcome: "PASS", verdict: JSON.stringify({ ...judged, verdict: { ...judged.verdict, goals: [{ issue: "ENG-12", url: `${CLOUD.url}/browse/ENG-12`, goal: "Export", observed: "CSV saved", result: "met", proof: ["a.png"] }] } }) });
+  old.sql.exec(`alter table projects drop column tracker_policy; alter table projects drop column jira_legacy_scope;
+    alter table runs drop column tracker_context; alter table runs drop column tracker_notice`);
+  old.sql.close();
+
+  const db = new Db(path);
+  t.after(() => {
+    db.sql.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const run = makeRun(db, current.number);
+  const comments: string[] = [];
+  const gh = {
+    pull: async () => current, linkedIssues: async () => [],
+    comment: async (_i: number, _r: string, _pr: number, body: string) => { comments.push(body); return 77; },
+  } as unknown as Github;
+  const jira = fakeJira(CLOUD.url, { "ENG-12": { summary: "Export orders", description: "Export to CSV" }, "ENG-13": { summary: "New goal" } });
+  const server = createApp({ config, db, github: () => gh, githubReady: () => true, fetch: jira.fetchImpl, lookup: PUBLIC });
+  const headers = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1", "Content-Type": "application/json" };
+  const internal = { Authorization: `Bearer ${internalToken(config.sessionSecret)}`, "Content-Type": "application/json" };
+  const project = async () => (await server.request(`/api/projects/${p}`, { headers })).json();
+  const ctx = async (id: number) => (await server.request(`/internal/runs/${id}/context`, { headers: internal })).json();
+  const detail = async (id: number) => (await server.request(`/api/runs/${id}`, { headers })).json();
+  const setting = /Setup.+Tracker access.+Jira project keys/;
+
+  const issueKeys = (result: { issues: LinkedIssue[] }) => result.issues.map((issue) => issue.ref);
+  const notice = (await project()).trackerNotice ?? "";
+  assert.match(notice, /Issues tested in the 90 days before the upgrade still work/);
+  assert.match(notice, setting);
+  assert.deepEqual(issueKeys(await ctx(run)), ["ENG-12"]);
+  assert.ok(!jira.calls.some((c) => c.url.includes("issue/2?fields=")), "historical access does not allow new issues in the same Jira project");
+  assert.match((await detail(run)).tracker_notice ?? "", setting);
+  db.updateRun(run, { status: "done", outcome: "PASS" });
+  assert.equal((await server.request(`/internal/runs/${run}/report`, { method: "POST", headers: internal, body: JSON.stringify({ judged }) })).status, 200);
+  assert.match(comments[0] ?? "", setting);
+
+  assert.equal((await server.request(`/api/projects/${p}/tracker-policy`, {
+    method: "POST", headers,
+    body: JSON.stringify({ jiraProjects: ["ENG"], linearTeams: [], confluenceSpaces: [], publishDetails: false }),
+  })).status, 200);
+  assert.equal((await project()).trackerNotice, null);
+  assert.equal(db.project(p)?.jira_legacy_scope, null);
+  const rerun = makeRun(db, current.number, "f".repeat(32));
+  assert.deepEqual(issueKeys(await ctx(rerun)), ["ENG-12", "ENG-13"]);
+  assert.equal((await detail(rerun)).tracker_notice, null);
 });

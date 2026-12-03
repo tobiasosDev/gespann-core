@@ -37,7 +37,7 @@ function pull(over: Partial<PullRequest> = {}): PullRequest {
 const issue = (id: string, title: string, description: string | null = "") => ({ identifier: id, title, description, url: `https://linear.app/acme/issue/${id}/x` });
 
 /** A fake Linear: answers the ids it knows and the issues attached to the PR, and records each request. */
-function fakeLinear(known: ReturnType<typeof issue>[], attached: ReturnType<typeof issue>[] = []) {
+function fakeLinear(known: ReturnType<typeof issue>[], attached: ReturnType<typeof issue>[] = [], repoAttached: ReturnType<typeof issue>[] = []) {
   const calls: { auth: string | null; query: string; variables: Record<string, unknown> }[] = [];
   let fail: { status: number; body: unknown } | null = null;
   const fetchImpl = (async (url: string, init: RequestInit) => {
@@ -52,6 +52,7 @@ function fakeLinear(known: ReturnType<typeof issue>[], attached: ReturnType<type
     return json({
       data: {
         attachmentsForURL: { nodes: body.variables.url === "https://github.com/acme/shop/pull/4" ? attached.map((i) => ({ issue: i })) : [] },
+        ...(body.variables.repoUrl === "https://github.com/acme/shop" && body.variables.byRepo !== false ? { repo: { nodes: repoAttached.map((i) => ({ issue: i })) } } : {}),
         ...(body.variables.byId ? { issues: { nodes: known.filter((i) => wanted.has(i.identifier)) } } : {}),
       },
     });
@@ -203,6 +204,19 @@ test("a named tracker issue needs a matching tracker link or a project allow rul
   const got = await linearIssues(KEY, pull(), l.fetchImpl);
   assert.deepEqual(got.map((i) => i.ref), ["OPS-5"]);
   assert.equal(l.calls[0]?.variables.byId, false, "no request for unapproved issue contents");
+});
+
+test("repository attachments only qualify issues the PR names", async () => {
+  const l = fakeLinear([], [issue("OPS-5", "Attached to the PR")], [
+    issue("ENG-12", "Named in the branch"),
+    issue("ENG-20", "Mentioned only in the description"),
+    issue("ENG-30", "Named via a different workspace"),
+  ]);
+  const scope = { repoUrl: "https://github.com/acme/shop" };
+  const named = pull({ body: "See ENG-20. Fixes https://linear.app/other/issue/ENG-30/x" });
+  assert.deepEqual((await linearIssues(KEY, named, l.fetchImpl, scope)).map((i) => i.ref), ["ENG-12", "OPS-5"]);
+  const unrelated = pull({ head: { ...named.head, ref: "feature/unrelated" } });
+  assert.deepEqual((await linearIssues(KEY, unrelated, l.fetchImpl, scope)).map((i) => i.ref), ["OPS-5"]);
 });
 
 test("forks and stale runs do not query either external tracker", async () => {

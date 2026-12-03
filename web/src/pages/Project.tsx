@@ -106,6 +106,10 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
         </span>
       </div>
 
+      {p.trackerNotice && (
+        <Card className="mb-4 px-4 py-3 text-body">{p.trackerNotice}</Card>
+      )}
+
       {tab === "setup" ? (
         <>
       <Card className="mb-6">
@@ -398,7 +402,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
 
       {!local && p.trackerPolicy && (
         <Card className="mb-6">
-          <CardHeader title="Tracker access" description="Connect Linear or Jira in Settings. Linked issues are eligible for this repository. Add team, project or space keys to allow more context." />
+          <CardHeader title="Tracker access" description="Connect Linear or Jira in Settings. Add team, project or space keys to let this project read more issue context." />
           <form
             key={JSON.stringify(p.trackerPolicy)}
             className="grid gap-3 p-4"
@@ -415,6 +419,9 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               }).catch((err: Error) => setTrackerError(err.message));
             }}
           >
+            {p.hasLegacyJiraIssues && (
+              <p className="text-body text-muted-foreground">Saving replaces the Jira access carried over from before the upgrade. Add the Jira project keys you want to keep using.</p>
+            )}
             <div className="grid gap-3 sm:grid-cols-3">
               <label className="grid gap-1 text-small">Linear team keys<Input name="linearTeams" defaultValue={p.trackerPolicy.linearTeams.join(", ")} /></label>
               <label className="grid gap-1 text-small">Jira project keys<Input name="jiraProjects" defaultValue={p.trackerPolicy.jiraProjects.join(", ")} /></label>
@@ -422,7 +429,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
             </div>
             <label className="flex items-start gap-2 text-small">
               <input type="checkbox" name="publishDetails" className="mt-0.5" defaultChecked={p.trackerPolicy.publishDetails} />
-              Publish tracker-based test details and proof on GitHub, including on public repositories
+              Publish tracker-based test details and proof on GitHub when the repository is public
             </label>
             {trackerError && <p role="alert" className="text-small text-bad">{trackerError}</p>}
             <Button type="submit" size="sm" variant="outline" className="justify-self-start" disabled={busy}>Save tracker access</Button>

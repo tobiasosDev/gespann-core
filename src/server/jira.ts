@@ -458,26 +458,32 @@ async function issuePages(a: JiraAccess, description: string, links: RemoteLink[
  */
 export async function jiraIssues(
   a: JiraAccess, pull: Pick<PullRequest, "title" | "body" | "head">, net: JiraNet = {},
-  scope: { projects?: string[]; spaces?: string[]; githubPaths?: string[]; unread?: string[] } = {},
+  scope: { projects?: string[]; legacyIssues?: string[]; spaces?: string[]; githubPaths?: string[]; unread?: string[]; onProjectNotAllowed?: () => void } = {},
 ): Promise<LinkedIssue[]> {
   const paths = new Set(scope.githubPaths);
   const issuePath = (id: string) => `/rest/api/2/issue/${encodeURIComponent(id)}`;
   const candidates = await Promise.all(jiraRefs(pull, a.url).map(async (ref) => {
     const allowedKey = scope.projects?.includes(ref.split("-")[0]!);
+    const legacy = scope.legacyIssues?.includes(ref);
     const links = await remoteLinks(a, ref, net);
     const linked = linkedToGithub(links, paths);
     const skip = () => {
       scope.unread?.push(`Jira issue goal ${ref} not read. Link the issue to this PR or repository in Jira, or allow its project in project Setup.`);
       return null;
     };
-    if (!linked && !allowedKey) return skip();
+    const notAllowed = () => {
+      scope.onProjectNotAllowed?.();
+      return skip();
+    };
+    if (!linked && !allowedKey && !legacy) return notAllowed();
     const meta = await call<JiraIssue>(a, `${issuePath(ref)}?fields=project`, net);
     if (meta.status === 404 || meta.status === 400) return skip();
     if (meta.status !== 200 || !meta.json) throw failure(meta);
     const { id, key, fields } = meta.json;
     if (!id || !/^\d+$/.test(id) || !key) return skip();
     const project = fields?.project?.key;
-    if (!linked && !scope.projects?.includes(project?.toUpperCase() ?? "")) return skip();
+    const allowedProject = allowedKey && scope.projects?.includes(project?.toUpperCase() ?? "");
+    if (!linked && !allowedProject && !(legacy && key === ref)) return notAllowed();
     return { id, key, project, links };
   }));
   const found = new Map(candidates.filter((c) => c !== null).map((c) => [c.id, c]));

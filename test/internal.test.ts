@@ -416,3 +416,30 @@ test("tracker-backed GitHub reports show only the issue key and title unless the
   assert.match(gh.checks.at(-1)?.summary ?? "", /Private tracker description/);
   assert.equal((await server.request(proof)).status, 200);
 });
+
+test("a private repository's tracker-backed GitHub report includes details and proof by default", async () => {
+  const { db, p, run, config, gh, server, call } = setup();
+  db.setRepoPrivate(db.project(p)!.repo_id, true);
+  const judged = judge(JSON.stringify({
+    verdict: "PASS", summary: "The order was exported",
+    checks: [{ expect: "Export", observed: "Downloaded a CSV", result: "pass", proof: ["a.png"] }], proof: ["a.png"],
+  }), () => true);
+  const files = ["a.png", "recording.mp4"];
+  db.updateRun(run, {
+    check_run_id: 31, status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(files),
+    tracker_context: JSON.stringify([{ ref: "ENG-12", title: "Export" }]),
+  });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "a.png"), "image");
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, { judged, files })).status, 200);
+  for (const body of [gh.comments[0], gh.checks[0]?.summary]) {
+    assert.match(body ?? "", /The order was exported/);
+    assert.match(body ?? "", /Downloaded a CSV/);
+    assert.match(body ?? "", /\/proof\/[a-f0-9]+\/a\.png/);
+    assert.match(body ?? "", /\/proof\/[a-f0-9]+\/recording\.mp4/);
+  }
+  assert.equal((await server.request(`/proof/${"0".repeat(32)}/a.png`)).status, 200);
+  db.setRepoPrivate(db.project(p)!.repo_id, false);
+  assert.equal((await server.request(`/proof/${"0".repeat(32)}/a.png`)).status, 404);
+});

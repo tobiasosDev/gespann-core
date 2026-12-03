@@ -104,24 +104,23 @@ export async function linearIssues(
     const [team, num] = r.id.split("-");
     return { team: { key: { eqIgnoreCase: team } }, number: { eq: Number(num) } };
   });
-  const query = `query($url: String!, $repoUrl: String!, $filter: IssueFilter!, $byId: Boolean!) {
+  const query = `query($url: String!, $repoUrl: String!, $filter: IssueFilter!, $byId: Boolean!, $byRepo: Boolean!) {
     attachmentsForURL(url: $url, first: 10) { nodes { issue { ${FIELDS} } } }
-    repo: attachmentsForURL(url: $repoUrl, first: 10) { nodes { issue { ${FIELDS} } } }
+    repo: attachmentsForURL(url: $repoUrl, first: 10) @include(if: $byRepo) { nodes { issue { ${FIELDS} } } }
     issues(filter: $filter, first: ${MAX_REFS}) @include(if: $byId) { nodes { ${FIELDS} } }
   }`;
   const d = await gql<{ attachmentsForURL: { nodes: { issue: Node | null }[] }; repo?: { nodes: { issue: Node | null }[] }; issues?: { nodes: Node[] } }>(
     key,
     query,
-    { url: pull.html_url, repoUrl: scope.repoUrl ?? pull.html_url, filter: { or: filter }, byId: filter.length > 0 },
+    { url: pull.html_url, repoUrl: scope.repoUrl ?? pull.html_url, filter: { or: filter }, byId: filter.length > 0, byRepo: !!scope.repoUrl && refs.length > 0 },
     fetchImpl,
   );
   const found = new Map<string, LinkedIssue>();
-  const byRef = new Map((d.issues?.nodes ?? []).map((n) => [n.identifier.toUpperCase(), n]));
-  // The order the PR names them in, then what Linear attached.
-  // An id named by the URL of another workspace is not this workspace's issue of the same id.
-  const named = allowed.map((r) => byRef.get(r.id)).filter((n, i) => n && (!allowed[i]?.workspaces || allowed[i].workspaces.includes(workspaceOf(n.url) ?? "")));
-  const attached = [...d.attachmentsForURL.nodes, ...(d.repo?.nodes ?? [])].map((a) => a.issue);
-  const nodes = [...named, ...attached];
+  const eligible = [...(d.issues?.nodes ?? []), ...(d.repo?.nodes ?? []).map((a) => a.issue)];
+  // A repository attachment authorizes a named reference but is not a goal on its own.
+  const named = refs.map((r) => eligible.find((n) => n?.identifier.toUpperCase() === r.id
+    && (!r.workspaces || r.workspaces.includes(workspaceOf(n.url) ?? ""))));
+  const nodes = [...named, ...d.attachmentsForURL.nodes.map((a) => a.issue)];
   const skipped = refs.filter((r) => !nodes.some((n) => n?.identifier.toUpperCase() === r.id));
   if (skipped.length) scope.unread?.push(`Linear issue goals not read: ${skipped.map((r) => r.id).join(", ")}. Link the issue to this PR or repository in Linear, or allow its team in project Setup.`);
   for (const n of nodes) {
