@@ -298,25 +298,40 @@ fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
     }
 }
 
-/// Frees the job's sandboxes, stopped first, also when the job failed halfway. A fork run's sandbox is
-/// deleted instead: on every way a job ends (done, failed, cancelled, after a takeover) it comes here,
-/// and a job that stopped before it is cleaned up by the project's next job (`ensure_sandbox`).
+/// Only a confirmed stop returns a slot to the pool. A fork slot must be deleted.
 async fn release_slots(cx: &Cx<'_>) {
-    let db = &cx.ctx.db;
-    for s in db.slots(cx.job.project_id).unwrap_or_default().into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
-        let _ = cx.sb().stop(&s.sandbox_id).await;
-        if s.fork {
-            match cx.sb().remove(&s.sandbox_id).await {
-                Ok(()) => {
-                    let _ = db.drop_slot_if(s.id, &s.sandbox_id);
-                    cx.log(&format!("deleted sandbox {}: it was this fork run's alone", s.sandbox_id));
+    let result = async {
+        let db = &cx.ctx.db;
+        for s in db.slots(cx.job.project_id)?.into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
+            if s.fork {
+                // Preserve any recorded SSH teardown prerequisite for the retry worker.
+                if !db.slot_needs_teardown(s.id, &s.sandbox_id)? {
+                    boxes::retire_fork(cx, &s).await?;
                 }
-                // Kept, marked as a fork's: never handed to another job, and deleted at the project's next job.
-                Err(e) => cx.log(&format!("✗ could not delete sandbox {} of this fork run yet; it is never reused and deleted at the project's next job: {e:#}", s.sandbox_id)),
+            } else {
+                boxes::stop_slot(cx, &s).await?;
             }
         }
+        db.release_slots(cx.job.id)
+    }.await;
+    if let Err(e) = result {
+        cx.log(&format!("✗ could not release the job's sandboxes: {e:#}"));
     }
-    let _ = db.release_slots(cx.job.id);
+}
+
+/// Retry retired slots outside the queue and report failures to the operator.
+pub async fn sweep_sandboxes(ctx: &Ctx) {
+    use futures::{stream, StreamExt};
+    let work = match ctx.db.claim_slot_cleanups() {
+        Ok(work) => work,
+        Err(e) => return crate::log("error", &format!("could not list sandboxes awaiting cleanup: {e:#}")),
+    };
+    stream::iter(work).for_each_concurrent(4, |work| async move {
+        let (id, provider) = (work.sandbox_id.clone(), work.provider.clone());
+        if let Err(e) = boxes::retry_slot_cleanup(ctx, work).await {
+            crate::log("warn", &format!("sandbox {id} on {provider} remains quarantined: {e:#}"));
+        }
+    }).await;
 }
 
 /// The worker spawns `process` on the runtime, so its future has to be Send.

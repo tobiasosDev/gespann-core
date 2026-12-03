@@ -85,6 +85,17 @@ pub struct Slot {
     pub fork: bool,
 }
 
+/// Work a provider must confirm before a slot can return to the pool.
+#[derive(Debug)]
+pub struct SlotCleanup {
+    pub slot_id: i64,
+    pub sandbox_id: String,
+    pub provider: String,
+    pub remove: bool,
+    /// An SSH copy's finish command and expected run, when teardown was unconfirmed.
+    pub teardown: Option<String>,
+}
+
 /// A background command a job started under a journal key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proc {
@@ -207,6 +218,10 @@ create table if not exists outbox (id integer primary key, kind text not null, p
 create index if not exists outbox_due on outbox(done, next_try);
 -- doomed_sandboxes had other shapes on unmerged heads of the fork PR: never read, dropped.
 drop table if exists doomed_sandboxes;
+create table if not exists slot_cleanup (
+  slot_id integer not null, sandbox_id text not null, provider text not null, remove integer not null,
+  teardown text, next_try text not null, primary key (slot_id, sandbox_id));
+create index if not exists slot_cleanup_due on slot_cleanup(next_try);
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
 
@@ -698,7 +713,8 @@ impl Db {
             }
             let free = {
                 let mut st = c.prepare(
-                    "select s.* from slots s where s.project_id = ? and s.fork = 0 and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))) order by s.id",
+                    "select s.* from slots s where s.project_id = ? and s.fork = 0 and s.job_id is null
+                     and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id) order by s.id",
                 )?;
                 let free = st.query_map([project_id], slot_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
                 free
@@ -729,7 +745,8 @@ impl Db {
     /// Fork sandboxes whose job ended without deleting them (it stopped in between): deleted at the next chance.
     pub fn orphan_fork_slots(&self, project_id: i64) -> Result<Vec<Slot>> {
         self.with(|c| {
-            let mut st = c.prepare("select s.* from slots s where s.project_id = ? and s.fork = 1 and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))) order by s.id")?;
+            let mut st = c.prepare("select s.* from slots s where s.project_id = ? and s.fork = 1 and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running')))
+                 and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id) order by s.id")?;
             let all = st.query_map([project_id], slot_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(all)
         })
@@ -798,8 +815,83 @@ impl Db {
             Ok(n > 0)
         })
     }
+    pub fn sandbox_cleanup_pending(&self, provider: &str) -> Result<bool> {
+        self.with(|c| c.query_row(
+            "select exists (select 1 from slot_cleanup where provider = ?)",
+            [provider],
+            |r| r.get(0),
+        ))
+    }
+
+    pub fn slot_needs_teardown(&self, slot: i64, sandbox: &str) -> Result<bool> {
+        self.with(|c| c.query_row(
+            "select exists (select 1 from slot_cleanup where slot_id = ? and sandbox_id = ? and teardown is not null)",
+            rusqlite::params![slot, sandbox],
+            |r| r.get(0),
+        ))
+    }
+
+    pub fn quarantine_slot(&self, work: &SlotCleanup) -> Result<()> {
+        self.with(|c| c.execute(
+            "insert into slot_cleanup (slot_id, sandbox_id, provider, remove, teardown, next_try) values (?, ?, ?, ?, ?, ?)
+             on conflict (slot_id, sandbox_id) do update set
+               remove = max(slot_cleanup.remove, excluded.remove),
+               teardown = coalesce(slot_cleanup.teardown, excluded.teardown)",
+            rusqlite::params![work.slot_id, work.sandbox_id, work.provider, work.remove, work.teardown, now()],
+        ).map(|_| ()))
+    }
+
+    /// Startup and every sweep, independently of whether the project has another job.
+    pub fn claim_slot_cleanups(&self) -> Result<Vec<SlotCleanup>> {
+        let due = now();
+        let retry = (chrono::Utc::now() + chrono::Duration::minutes(5)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        self.with(|c| {
+            c.execute(
+                "delete from slot_cleanup where not exists (select 1 from slots s where s.id = slot_cleanup.slot_id and s.sandbox_id = slot_cleanup.sandbox_id)",
+                [],
+            )?;
+            let mut st = c.prepare(
+                "update slot_cleanup set next_try = ? where (slot_id, sandbox_id) in (
+                   select q.slot_id, q.sandbox_id from slot_cleanup q
+                   join slots s on s.id = q.slot_id and s.sandbox_id = q.sandbox_id
+                   where q.next_try <= ? and not exists (
+                     select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running')
+                   ) order by q.next_try limit 8
+                 ) returning slot_id, sandbox_id, provider, remove, teardown",
+            )?;
+            let work = st.query_map([retry, due], |r| Ok(SlotCleanup {
+                slot_id: r.get(0)?,
+                sandbox_id: r.get(1)?,
+                provider: r.get(2)?,
+                remove: r.get(3)?,
+                teardown: r.get(4)?,
+            }))?.collect::<rusqlite::Result<_>>()?;
+            Ok(work)
+        })
+    }
+
+    pub fn slot_cleanup_done(&self, work: &SlotCleanup) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let slot = rusqlite::params![work.slot_id, work.sandbox_id];
+            if work.remove {
+                if tx.execute("delete from slots where id = ? and sandbox_id = ?", slot)? > 0 {
+                    tx.execute("update projects set sandbox_id = null where sandbox_id = ?", [&work.sandbox_id])?;
+                }
+            } else {
+                tx.execute("update slots set job_id = null where id = ? and sandbox_id = ?", slot)?;
+            }
+            tx.execute("delete from slot_cleanup where slot_id = ? and sandbox_id = ?", slot)?;
+            tx.commit()
+        })
+    }
+
     pub fn release_slots(&self, job_id: i64) -> Result<()> {
-        self.with(|c| c.execute("update slots set job_id = null where job_id = ?", [job_id]).map(|_| ()))
+        self.with(|c| c.execute(
+            "update slots set job_id = null where job_id = ? and fork = 0
+             and not exists (select 1 from slot_cleanup q where q.slot_id = slots.id and q.sandbox_id = slots.sandbox_id)",
+            [job_id],
+        ).map(|_| ()))
     }
     /// Status of the job a slot holds, for "is this sandbox busy".
     pub fn job_status(&self, id: i64) -> Result<Option<String>> {

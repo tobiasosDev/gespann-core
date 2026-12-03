@@ -47,6 +47,7 @@ struct State {
     repo_recipe: bool,
     /// The provider fails to delete sandboxes.
     fail_remove: bool,
+    fail_stop: bool,
     /// The test puts a failed check down to the base branch; on the base it fails the same way (true) or passes (false).
     claim: Option<bool>,
     /// The second test's tester runs until this is unset.
@@ -110,7 +111,12 @@ impl Sandboxes for FakeSandboxes {
         Ok(())
     }
     async fn stop(&self, _id: &str) -> Result<()> {
-        self.state(|s| s.stops += 1);
+        if self.state(|s| {
+            s.stops += 1;
+            s.fail_stop
+        }) {
+            anyhow::bail!("stop could not be confirmed");
+        }
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
@@ -492,6 +498,9 @@ async fn a_run_with_unconfirmed_teardown_does_not_start_a_repair() {
     assert_eq!(w.sb.started("repair-prompt.txt"), 0, "{log}");
     assert!(log.contains("did not confirm teardown"), "{log}");
     assert_eq!(result_of(&w).0.as_deref(), Some("FAIL"), "{log}");
+    assert!(w.ctx.db.take_slot(1, 99).unwrap().is_none(), "a dirty copy never hands its slot out");
+    jobs::sweep_sandboxes(&w.ctx).await;
+    assert_eq!(w.sb.state(|s| s.removes.clone()), [SB], "a dirty isolated sandbox is retired");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -584,7 +593,7 @@ async fn a_cancelled_fork_run_still_deletes_its_sandbox_and_a_left_over_one_is_n
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_and_is_deleted_by_the_next_job() {
+async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_until_cleanup_retries() {
     let w = world("run", None).await;
     w.sb.state(|s| {
         s.tester_done = true;
@@ -600,17 +609,9 @@ async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_and_is_deleted
     assert!(w.ctx.db.take_slot(1, 99).unwrap().is_none(), "and never handed to another job");
     assert!(!w.ctx.db.drop_slot_if(1, "/sb/other").unwrap(), "a record is only forgotten for the sandbox it names");
 
-    // The project's next job (a branch run) deletes it first.
+    // Retry independently, even when no other job ever queues for the project.
     w.sb.state(|s| s.fail_remove = false);
-    w.ctx
-        .db
-        .with(|c| {
-            c.execute("insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) values (2, 1, 5, ?1, ?2, 'main', 'queued', 'abcdefabcdefabcdefabcdef', 'x')", [&"a".repeat(40), &"b".repeat(40)])?;
-            c.execute("insert into jobs (id, project_id, kind, status, run_id, created, started) values (2, 1, 'run', 'running', 2, 'x', 'x')", [])
-        })
-        .unwrap();
-    let job = w.ctx.db.job(2).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the next job ends");
+    jobs::sweep_sandboxes(&w.ctx).await;
     assert_eq!(w.sb.state(|s| s.removes.first().cloned()), Some(SB.to_string()), "the left-over fork sandbox is deleted");
     assert_eq!(fork_slots(), 0);
 }
@@ -864,4 +865,20 @@ async fn a_repair_marks_its_sandbox_unsaved_first_holds_no_lock_while_testing_an
     assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 7, "the newer recipe stays the project's");
     assert_eq!(w.sb.executed("-C /sb/1/gespann/project.repaired project"), 0, "nothing was packed over it");
     assert_eq!(w.ctx.db.slots(1).unwrap().iter().map(|s| s.bundle).collect::<Vec<_>>(), [0], "this sandbox takes the newer recipe over in its next job");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandbox_that_cannot_stop_does_not_go_back_to_the_pool() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.fail_stop = true;
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    assert!(w.ctx.db.take_slot(1, 99).unwrap().is_none(), "the next job cannot take a sandbox that still might be running");
+    w.sb.state(|s| s.fail_stop = false);
+    jobs::sweep_sandboxes(&w.ctx).await;
+    let recovered = w.ctx.db.take_slot(1, 99).unwrap().unwrap();
+    assert_eq!(recovered.sandbox_id, SB, "only the confirmed stop makes the slot reusable");
 }

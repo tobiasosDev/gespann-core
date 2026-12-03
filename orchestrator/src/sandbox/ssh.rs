@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 
-use super::scripts::{prelude, q, safe_path, screen_script, stop_screen_script};
+use super::scripts::{prelude, q, safe_path, screen_script};
 use super::shell::{head, sandbox_name, spawn_collect, Ran, ShellSandboxes};
 use super::{CommandResult, CreateOpts, ProcessStatus, Sandboxes};
 
@@ -99,6 +99,49 @@ impl Ssh {
     }
 }
 
+/// Keep the marker until the remote shell has a foreground command's exit status. Closing an
+/// SSH client says nothing about what is still running on the host.
+fn tracked_exec(command: &str, handle: u64) -> String {
+    format!(
+        r#"dir="$HOME/.gespann-foreground"; marker="$dir/{handle}"; mkdir -p "$dir" && : > "$marker" || exit 1
+bash -c {}
+status=$?; rm -f "$marker" || exit 1; exit "$status""#,
+        q(command)
+    )
+}
+
+fn checked_stop(id: &str) -> String {
+    format!(
+        r#"home={}
+for f in "$home"/.gespann-foreground/*; do
+    if [ -e "$f" ]; then echo "foreground command ${{f##*/}} has no confirmed exit" >&2; exit 1; fi
+done
+for f in "$home"/.gespann-proc/*.pid; do
+    [ -s "$f" ] && [ ! -e "${{f%.pid}}.exit" ] || continue
+    p="$(cat "$f")" || exit 1
+    case "$p" in ''|*[!0-9]*) exit 1;; esac
+    if kill -0 "$p" 2>/dev/null || kill -0 -- "-$p" 2>/dev/null; then
+        echo "a background command is still running" >&2; exit 1
+    fi
+done
+f="$home/.gespann-display"
+if [ -e "$f.pid" ]; then
+    p="$(cat "$f.pid")" || exit 1
+    case "$p" in ''|0|*[!0-9]*) exit 1;; esac
+    if kill -0 "$p" 2>/dev/null; then
+        kill "$p" || exit 1
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$p" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 "$p" 2>/dev/null; then echo "Xvfb did not stop" >&2; exit 1; fi
+    fi
+fi
+rm -f "$f" "$f.pid" "$f.size" "$home/.gespann-screen""#,
+        q(id)
+    )
+}
+
 /// Only directories this provider made: absolute, named gespann-… (`/^\/.+\/gespann-[A-Za-z0-9_.-]+$/`).
 fn removable(id: &str) -> bool {
     let Some(i) = id.rfind('/') else { return false };
@@ -178,7 +221,10 @@ impl Sandboxes for Ssh {
 
     /// The machine keeps running; the copy is already down when a job ends. The sandbox's screen goes.
     async fn stop(&self, id: &str) -> Result<()> {
-        self.raw(&stop_screen_script(id), None, Duration::from_secs(60)).await?;
+        let r = self.raw(&checked_stop(id), None, Duration::from_secs(60)).await?;
+        if r.timed_out || r.code != Some(0) {
+            bail!("could not confirm SSH sandbox stop: {}", head(r.err().trim(), 300));
+        }
         Ok(())
     }
 
@@ -186,7 +232,7 @@ impl Sandboxes for Ssh {
         if !removable(id) {
             bail!("refusing to delete {id}: not a gespann sandbox directory");
         }
-        let _ = self.stop(id).await;
+        self.stop(id).await?;
         let r = self.raw(&format!("chmod -R u+w {p} 2>/dev/null; rm -rf -- {p}", p = q(id)), None, Duration::from_secs(10 * 60)).await?;
         if r.code != Some(0) {
             bail!("could not delete {id}: {}", head(&r.err(), 300));
@@ -195,7 +241,7 @@ impl Sandboxes for Ssh {
     }
 
     async fn exec(&self, id: &str, command: &str, timeout_secs: u64) -> Result<CommandResult> {
-        ShellSandboxes::exec(self, id, command, timeout_secs).await
+        ShellSandboxes::exec(self, id, &tracked_exec(command, super::new_handle()), timeout_secs).await
     }
 
     async fn start(&self, id: &str, command: &str) -> Result<u64> {
@@ -356,5 +402,26 @@ mod public_tests {
         assert_eq!(d("ci.example.com,ci.example.com"), "the sandbox host,the sandbox host");
         assert_eq!(d("sandbox directory /mnt/ci.example.com/sbx/gespann-login-7 is gone"), "sandbox directory gespann-login-7 is gone");
         assert_eq!(p("PATH=/usr/bin:/mnt/disk2/sbx/gespann-login-7/bin"), "PATH=/usr/bin:gespann-login-7/bin");
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::{checked_stop, tracked_exec};
+    use std::{fs, process::Command};
+
+    #[test]
+    fn ssh_stop_requires_confirmation_of_foreground_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let run = |script: &str| Command::new("bash").env("HOME", home).args(["-c", script]).output().unwrap();
+        assert_eq!(run(&tracked_exec("exit 42", 1)).status.code(), Some(42));
+        assert!(run(&checked_stop(home)).status.success());
+        let marker = dir.path().join(".gespann-foreground/2");
+        fs::write(&marker, "").unwrap();
+        assert!(!run(&checked_stop(home)).status.success());
+        assert!(marker.is_file(), "an unknown exit stays recorded for cleanup");
+        fs::remove_file(marker).unwrap();
+        assert!(run(&checked_stop(home)).status.success());
     }
 }
