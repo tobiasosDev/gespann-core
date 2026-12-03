@@ -14,6 +14,10 @@ notify:
       context: "ci/core"
     if: build.pull_request.repository.fork != true
 
+  - github_check:
+      name: Buildkite result
+    if: build.pull_request.id != null && build.pull_request.repository.fork != true
+
 steps:
   - key: check
     label: Audit, lint, typecheck, tests, build

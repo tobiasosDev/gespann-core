@@ -32,6 +32,8 @@ Every PR gets two checks:
 - `ci/core`: the build, lint, typecheck and tests above.
 - `gespann/verify`: gespann's own acceptance test. It starts a copy of gespann in a sandbox, and an agent clicks through your change and posts its verdict with screenshots on the PR. The copy is defined in [.gespann/](.gespann/) (recipe, fakes, demo projects, [NOTES.md](.gespann/NOTES.md)). When your change needs something the copy does not have, change `.gespann/` in the same PR: the test runs with the `.gespann/` of your PR.
 
+On a branch PR, **Buildkite result** explains when the head conflicts with the pinned base. Rebase onto the target branch and push the result. A retry still uses the same base. The conflict also fails `ci/core`.
+
 ## Pull requests from forks
 
 You do not need write access. Fork the repository, push a branch to your fork and open a PR against `main`. Three things happen that do not happen for branches of this repository:
