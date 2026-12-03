@@ -55,21 +55,25 @@ pub(crate) struct Route {
     pub logins: Vec<String>,
     pub default: bool,
     provider: OnceLock<Provider>,
+    provisional: OnceLock<Provider>,
 }
 
 impl Route {
     pub fn provider(&self) -> Option<&Provider> {
-        self.provider.get()
+        self.provider.get().or_else(|| self.provisional.get())
     }
 }
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
-const PROBE_RETRY: Duration = Duration::from_secs(5);
+const FIRST_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+const FIRST_PROBE_RETRY: Duration = Duration::from_secs(5);
+const MAX_PROBE_RETRY: Duration = Duration::from_secs(180);
+const CAPACITY_WAIT: Duration = Duration::from_secs(8);
 
 impl Pool {
     pub fn new(providers: Vec<Provider>) -> Pool {
         let routes = providers.into_iter().map(|p| Route {
-            spec: p.spec.clone(), platform: p.platform, logins: p.logins.clone(), default: p.default, provider: OnceLock::from(p),
+            spec: p.spec.clone(), platform: p.platform, logins: p.logins.clone(), default: p.default, provider: OnceLock::from(p), provisional: OnceLock::new(),
         }).collect();
         Pool { routes }
     }
@@ -91,10 +95,10 @@ impl Pool {
         let mut routes = Vec::new();
         for spec in specs {
             let logins = cfg.sandbox_provider_by_user.iter().filter(|(_, s)| s == spec).map(|(l, _)| l.clone()).collect();
-            routes.push(Route { spec: spec.to_owned(), platform: Platform::Linux, logins, default: spec == cfg.sandbox_provider, provider: OnceLock::new() });
+            routes.push(Route { spec: spec.to_owned(), platform: Platform::Linux, logins, default: spec == cfg.sandbox_provider, provider: OnceLock::new(), provisional: OnceLock::new() });
         }
         if !cfg.macos.provider.is_empty() {
-            routes.push(Route { spec: cfg.macos.provider.clone(), platform: Platform::Macos, logins: Vec::new(), default: true, provider: OnceLock::new() });
+            routes.push(Route { spec: cfg.macos.provider.clone(), platform: Platform::Macos, logins: Vec::new(), default: true, provider: OnceLock::new(), provisional: OnceLock::new() });
         }
         Pool { routes }
     }
@@ -111,18 +115,53 @@ impl Pool {
 
     async fn connect_route(&self, route: &Route, cfg: &Config) {
         let mut sandbox = None;
-        loop {
-            match tokio::time::timeout(PROBE_TIMEOUT, probe(route, cfg, &mut sandbox)).await {
-                Ok(Ok(provider)) => {
-                    crate::log("info", &format!("sandboxes: {} ({}), parallel jobs: {} ({})", provider.sb.kind(), provider.serves(self.named()), provider.parallel.jobs, provider.parallel.why));
-                    let _ = route.provider.set(provider);
-                    return;
-                }
-                Ok(Err(e)) => crate::log("warn", &format!("{} sandboxes ({}): {e:#}; retrying", route.platform.as_str(), route.spec)),
-                Err(_) => crate::log("warn", &format!("{} sandboxes ({}): probe timed out; retrying", route.platform.as_str(), route.spec)),
+        let mut deadline = FIRST_PROBE_TIMEOUT;
+        let mut retry = FIRST_PROBE_RETRY;
+        let sb = loop {
+            let result = tokio::time::timeout(deadline, probe(route, cfg, &mut sandbox)).await;
+            let error = match result {
+                Ok(Ok(sb)) => break sb,
+                Ok(Err(error)) => error,
+                Err(_) => anyhow!("connection probe timed out"),
+            };
+            if retry == FIRST_PROBE_RETRY {
+                crate::log("warn", &format!("{} sandboxes ({}): {error:#}; retrying with backoff", route.platform.as_str(), route.spec));
             }
-            tokio::time::sleep(PROBE_RETRY).await;
+            tokio::time::sleep(retry).await;
+            retry = (retry * 2).min(MAX_PROBE_RETRY);
+            deadline = (deadline * 2).min(MAX_PROBE_TIMEOUT);
+        };
+
+        let max = if route.platform == Platform::Macos { cfg.macos.max_parallel } else { cfg.max_parallel };
+        let quota = sb.max_jobs();
+        let publish = |slot: &OnceLock<Provider>, parallel: Parallel| {
+            let provider = Provider {
+                spec: route.spec.clone(),
+                platform: route.platform,
+                sb: sb.clone(),
+                parallel,
+                logins: route.logins.clone(),
+                default: route.default,
+            };
+            crate::log("info", &format!("sandboxes: {} ({}), parallel jobs: {} ({})", provider.sb.kind(), provider.serves(self.named()), provider.parallel.jobs, provider.parallel.why));
+            let _ = slot.set(provider);
+        };
+        if max.is_some() || quota.is_some() {
+            publish(&route.provider, parallel_from_capacity(max, quota, Ok(None)));
+            return;
         }
+        // Keep the in-flight size query alive after starting the queue at the old default.
+        let mut capacity = sb.capacity();
+        let result = match tokio::time::timeout(CAPACITY_WAIT, &mut capacity).await {
+            Ok(result) => result,
+            Err(_) => {
+                let pending = anyhow!("still waiting for the sandbox host's size");
+                publish(&route.provisional, parallel_from_capacity(None, None, Err(pending)));
+                capacity.await
+            }
+        };
+        let result = result.map_err(|error| anyhow!("{}", sb.public(&format!("{error:#}"))));
+        publish(&route.provider, parallel_from_capacity(None, None, result));
     }
 
     pub fn providers(&self) -> impl Iterator<Item = &Provider> {
@@ -176,14 +215,12 @@ impl Pool {
 }
 
 
-async fn probe(route: &Route, cfg: &Config, sandbox: &mut Option<Arc<dyn Sandboxes>>) -> Result<Provider> {
-    // Reuse SSH's connection options and control directory between failed capacity probes.
+async fn probe(route: &Route, cfg: &Config, sandbox: &mut Option<Arc<dyn Sandboxes>>) -> Result<Arc<dyn Sandboxes>> {
+    // Reuse SSH's connection options and control directory between failed connection probes.
     if sandbox.is_none() {
         *sandbox = from_spec(cfg, route.platform, &route.spec).await?;
     }
-    let sb = sandbox.as_ref().ok_or_else(|| anyhow!("no sandbox provider {}", route.spec))?.clone();
-    let max = if route.platform == Platform::Macos { cfg.macos.max_parallel } else { cfg.max_parallel };
-    let capacity = sb.capacity().await?;
-    let parallel = parallel_from_capacity(max, sb.max_jobs(), Ok(capacity));
-    Ok(Provider { spec: route.spec.clone(), platform: route.platform, sb, parallel, logins: route.logins.clone(), default: route.default })
+    let sb = sandbox.as_ref().ok_or_else(|| anyhow!("no sandbox provider {}", route.spec))?;
+    sb.check_connection().await?;
+    Ok(sb.clone())
 }

@@ -142,17 +142,7 @@ async fn a_second_worker_cannot_take_over_while_the_first_still_holds_the_queue(
     let ui = silent_ui().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db.sqlite");
-    let seed = Db::memory().unwrap();
-    let schema: Vec<String> = seed.with(|c| {
-        c.prepare("select sql from sqlite_master where type = 'table' and sql is not null and name not like 'sqlite_%'")?
-            .query_map([], |r| r.get(0))?.collect()
-    }).unwrap();
-    let connection = rusqlite::Connection::open(&path).unwrap();
-    for sql in schema {
-        connection.execute_batch(&sql).unwrap();
-    }
-    drop(connection);
-    let db = Db::open(path.to_str().unwrap()).unwrap();
+    let db = file_db(&path);
     user_with_setups(&db, 1, "owner", 2);
     db.claim_job(1, "paused").unwrap();
     db.with(|c| c.execute("update jobs set heartbeat = '2000-01-01T00:00:00.000Z' where id = 1", [])).unwrap();
@@ -334,4 +324,123 @@ async fn a_stalled_provider_does_not_hold_the_healthy_queue_and_can_recover() {
     }).await.expect("macOS starts after reconnecting, without a restart");
     stop.cancel();
     task.await.unwrap().unwrap();
+}
+
+
+fn file_db(path: &std::path::Path) -> Db {
+    let seed = Db::memory().unwrap();
+    let schema: Vec<String> = seed.with(|c| {
+        c.prepare("select sql from sqlite_master where type = 'table' and sql is not null and name not like 'sqlite_%'")?
+            .query_map([], |r| r.get(0))?.collect()
+    }).unwrap();
+    let connection = rusqlite::Connection::open(path).unwrap();
+    for sql in schema {
+        connection.execute_batch(&sql).unwrap();
+    }
+    drop(connection);
+    Db::open(path.to_str().unwrap()).unwrap()
+}
+
+async fn start_with_stub(
+    dir: &tempfile::TempDir,
+    provider: &str,
+    script: &str,
+) -> (Db, tokio::process::Child) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir(&bin_dir).unwrap();
+    let bin = bin_dir.join(provider);
+    std::fs::write(&bin, format!("#!/bin/sh\n{script}")).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let db = file_db(&dir.path().join("gespann.sqlite"));
+    user_with_setups(&db, 1, "owner", 4);
+    let log = std::fs::File::create(dir.path().join("orchestrator.log")).unwrap();
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_gespann-orchestrator"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .env("DATA_DIR", dir.path())
+        .env("HEALTH_PORT", "0")
+        .env("UI_URL", silent_ui().await)
+        .env("SANDBOX_PROVIDER", provider)
+        .env("SANDBOX_IMAGE", "fixture")
+        .env("SSH_HOST", "fixture")
+        .stdout(log)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    (db, child)
+}
+
+async fn wait_for_running(db: &Db, jobs: i64, deadline: Duration) {
+    tokio::time::timeout(deadline, async {
+        while running_of(db, 1) != jobs {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("expected {jobs} running jobs, got {}", running_of(db, 1)));
+}
+
+#[tokio::test]
+async fn slow_docker_info_starts_two_jobs_then_uses_the_reported_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, mut child) = start_with_stub(&dir, "docker", r#"
+case "$1" in
+    version) echo 27 ;;
+    info)
+        while [ ! -f release-info ]; do sleep 0.1; done
+        echo '16 34359738368'
+        ;;
+    *) exit 1 ;;
+esac
+"#).await;
+    let initial = tokio::time::timeout(Duration::from_secs(13), async {
+        while running_of(&db, 1) < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        running_of(&db, 1)
+    }).await;
+    // Release even on failure so the test stub can finish.
+    std::fs::write(dir.path().join("release-info"), "").unwrap();
+    assert_eq!(initial.expect("starts while docker info is still blocked"), 2);
+    wait_for_running(&db, 4, Duration::from_secs(6)).await;
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reachable_ssh_host_with_a_failed_capacity_script_runs_two_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, mut child) = start_with_stub(&dir, "ssh", r#"
+for arg in "$@"; do
+    case "$arg" in ControlPath=*/%C) control=${arg#ControlPath=}; rmdir "${control%/%C}" 2>/dev/null ;; esac
+    last="$arg"
+done
+case "$last" in
+    "bash -c 'true'") exit 0 ;;
+    *) echo "could not read memory size" >&2; exit 1 ;;
+esac
+"#).await;
+    wait_for_running(&db, 2, Duration::from_secs(8)).await;
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unavailable_provider_backs_off_after_the_first_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, mut child) = start_with_stub(&dir, "docker", r#"
+echo probe >> attempts
+echo 'engine unavailable' >&2
+exit 1
+"#).await;
+    let attempts = || std::fs::read_to_string(dir.path().join("attempts")).unwrap_or_default().lines().count();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while attempts() < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("retries the unreachable provider");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    child.kill().await.unwrap();
+    assert_eq!(attempts(), 2, "the second retry waits longer than five seconds");
+    assert_eq!(running_of(&db, 1), 0);
+    let log = std::fs::read_to_string(dir.path().join("orchestrator.log")).unwrap();
+    assert_eq!(log.matches("engine unavailable").count(), 1, "{log}");
 }

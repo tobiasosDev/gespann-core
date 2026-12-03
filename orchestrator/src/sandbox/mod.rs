@@ -125,6 +125,11 @@ pub trait Sandboxes: Send + Sync {
     async fn read_file(&self, id: &str, path: &str) -> Result<Option<String>>;
     async fn write_file(&self, id: &str, path: &str, content: &[u8]) -> Result<()>;
     async fn download(&self, id: &str, path: &str) -> Result<Vec<u8>>;
+    /// Checks reachability without asking for the machine's size.
+    /// Remote providers have already checked their connection when reading /info.
+    async fn check_connection(&self) -> Result<()> {
+        Ok(())
+    }
     /// CPUs and memory in GB of the machine sandboxes run on, when the provider can tell.
     async fn capacity(&self) -> Result<Option<(u32, f64)>>;
     /// Records the sandbox's screen to an mp4 at `file`; an error says why there is no recording.

@@ -226,6 +226,14 @@ impl Sandboxes for Ssh {
         ShellSandboxes::download(self, id, path).await
     }
 
+    async fn check_connection(&self) -> Result<()> {
+        let r = self.raw("true", None, Duration::from_secs(60)).await?;
+        if r.code != Some(0) {
+            bail!("ssh {}: connection probe did not finish successfully", self.o.host);
+        }
+        Ok(())
+    }
+
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
         let r = self.raw("case $(uname -s) in Darwin) sysctl -n hw.ncpu; echo $(( $(sysctl -n hw.memsize) / 1024 ));; Linux) getconf _NPROCESSORS_ONLN; awk '/^MemTotal:/ { print $2 }' /proc/meminfo;; esac", None, Duration::from_secs(60)).await?;
         if r.code != Some(0) {
