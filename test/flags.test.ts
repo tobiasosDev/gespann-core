@@ -223,8 +223,8 @@ test("a tested flag needs a screenshot in each state the copy reached", () => {
   const tested = [{ flag: "new-cart", tested: true, how: "admin page" }];
   const off = judged("PASS", [{ ...offCheck, proof: [] }, onCheck], tested);
   assert.equal(off.outcome, "BLOCKED");
-  assert.match(off.problems.join(), /flag new-cart tested off without a screenshot/);
-  assert.match(judged("PASS", [offCheck, { ...onCheck, proof: ["on.mp4"] }], tested).problems.join(), /flag new-cart tested on without a screenshot/);
+  assert.match((off.unshown ?? []).join(), /flag new-cart tested off without a screenshot/);
+  assert.match(judged("PASS", [offCheck, { ...onCheck, proof: ["on.mp4"] }], tested).unshown?.join() ?? "", /flag new-cart tested on without a screenshot/);
   // A state the copy could not reach has nothing to show.
   const unreachable = { ...onCheck, result: "blocked", proof: [], fix: "a flags.switch command in the recipe" };
   assert.equal(judged("BLOCKED", [offCheck, unreachable], tested).proofWarnings, undefined);

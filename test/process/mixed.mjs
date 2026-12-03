@@ -2,7 +2,7 @@
 // runner meets the previous worker and server until both are deployed. Every combination of old and new
 // worker and server runs here with the real runner. "Old" means real binaries of the previous release:
 //   TEST_OLD_ORCHESTRATOR=<orchestrator built from origin/main>  TEST_OLD_SERVER=<origin/main checkout, npm ci>
-// Without them only the new worker and server run.
+// Without them only the current components run. An optional TEST_MANIFEST_RUNNER points to a runner that predates blocked proof checks.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { until } from "./child.mjs";
@@ -10,17 +10,13 @@ import { previousServer, previousWorker, world } from "./world.mjs";
 
 const conclusions = { PASS: "success", BLOCKED: "neutral", FAIL: "neutral", SKIP: "skipped" };
 
-// `old` is what the runner decides for a worker that did not announce manifest collection.
 const proofCases = [
-  { name: "top-level proof", cites: ["cart.png", "file-0.png"], outcome: { new: "PASS", old: "PASS" } },
-  { name: "nested proof", cites: ["nested/cart.png", "file-0.png"], outcome: { new: "PASS", old: "FAIL" } },
-  { name: "proof missing at finish", cites: ["cart.png", "file-0.png"], missing: ["file-0.png"], outcome: { new: "BLOCKED", old: "FAIL" } },
-  {
-    name: "proof lost after finish", cites: ["cart.png", "file-0.png"], lost: ["file-0.png"],
-    outcome: { new: "BLOCKED", old: "BLOCKED" },
-    // Nothing of this release runs after the runner when worker and server are both old.
-    todo: "an old worker with an old server publishes what it copied, as before this release",
-  },
+  { name: "top-level proof", cites: ["cart.png", "file-0.png"] },
+  { name: "nested proof", cites: ["nested/cart.png", "file-0.png"] },
+  { name: "missing at judging after repair", missing: ["file-0.png"] },
+  { name: "lost after judging after repair", lost: ["file-0.png"] },
+  { name: "no screenshot after repair", cites: [] },
+  { name: "first failure survives missing proof on repair", missing: ["file-0.png"], firstFail: true },
 ];
 
 const combinations = [
@@ -68,24 +64,36 @@ async function unreachable(w, run) {
   return { cited, missing };
 }
 
-test("mixed worker and server versions with the new runner", { concurrency: 4 }, async (t) => {
+test("mixed runner, worker and server versions", { concurrency: 4 }, async (t) => {
   const cases = [];
   for (const combo of combinations) {
     const label = `worker ${combo.worker}, server ${combo.server}`;
-    for (const c of proofCases) {
-      const todo = combo.worker === "old" && combo.server === "old" && c.todo;
-      cases.push(t.test(`${label}: ${c.name}`, { skip: skipReason(combo), timeout: 120_000, ...(todo && { todo }) }, async (t) => {
-        const runner = { cites: c.cites, missing: c.missing, lost: c.lost };
-        const { w, run, check } = await started(t, { outcomes: ["PASS"], runner, previousWorker: combo.worker === "old", previousServer: combo.server === "old" });
-        assert.deepEqual(runner.announced, [combo.worker === "new"], "only this release's worker announces manifest collection");
-        const expected = c.outcome[combo.worker];
+    for (const version of ["new", "old"]) for (const c of proofCases) {
+      if (version === "old" && ["nested proof", "top-level proof"].includes(c.name)) continue;
+      const skip = skipReason(combo) || (version === "old" && !previousServer && "set TEST_OLD_SERVER for the main runner");
+      cases.push(t.test(`runner ${version}, ${label}: ${c.name}`, { skip, timeout: 120_000 }, async (t) => {
+        const repair = !["top-level proof", "nested proof"].includes(c.name);
+        const runner = { ...c, cites: c.cites ?? ["cart.png", "file-0.png"], repair, oldRunner: version === "old" && previousServer };
+        const { w, run, check } = await started(t, { outcomes: repair ? ["BLOCKED", "PASS"] : ["PASS", "PASS"], runner,
+          previousWorker: combo.worker === "old", previousServer: combo.server === "old" });
+        if (repair) {
+          assert.equal(w.sb.testers.length, 2);
+          assert.match(w.job().log, /both tests together/);
+        }
+        assert.ok(runner.announced.every(v => v === (combo.worker === "new")));
+        const oldPair = version === "old" && combo.worker === "old";
+        const gap = c.missing || !runner.cites.length || (c.name === "nested proof" && (version === "old" || combo.worker === "old"));
+        const expected = c.firstFail || (gap && oldPair) ? "FAIL" : gap ? "BLOCKED" : "PASS";
         assert.equal(run.outcome, expected, w.job().log);
         assert.equal(check.conclusion, conclusions[expected]);
-        const { cited, missing } = await unreachable(w, run);
-        if (check.conclusion === "success") {
-          assert.deepEqual(missing, [], "a passing check links only proof the server serves");
-          assert.equal(cited.length, c.cites.length);
+        if (c.lost) {
+          const { missing } = await unreachable(w, run);
+          const canWarn = combo.worker === "new" || (combo.server === "new" && version === "new");
+          assert.equal(JSON.parse(run.verdict).proofWarnings?.length > 0, canWarn);
+          if (canWarn) assert.match(w.gh.comments[0], /Could not show all proof/);
+          assert.deepEqual(missing, canWarn ? [] : c.lost);
         }
+        if (expected === "BLOCKED") assert.ok(JSON.parse(run.verdict).verdict.checks.some(c => c.result === "blocked" && c.fix));
       }));
     }
     cases.push(t.test(`${label}: failed CI ends the run without a sandbox`, { skip: skipReason(combo), timeout: 120_000 }, async (t) => {
@@ -98,4 +106,14 @@ test("mixed worker and server versions with the new runner", { concurrency: 4 },
     }));
   }
   await Promise.all(cases);
+});
+
+
+test("repair with an unmarked manifest from an earlier runner", { skip: !process.env.TEST_MANIFEST_RUNNER }, async t => {
+  const runner = { oldRunner: process.env.TEST_MANIFEST_RUNNER, repair: true, cites: ["cart.png", "gone.png"], missing: ["gone.png"] };
+  const { w, run, check } = await started(t, { outcomes: ["BLOCKED", "PASS"], runner });
+  assert.match(w.job().log, /both tests together/);
+  assert.equal(run.outcome, "BLOCKED");
+  assert.equal(check.conclusion, "neutral");
+  assert.ok(JSON.parse(run.verdict).verdict.checks.some(c => c.result === "blocked" && c.fix.includes("Capture")));
 });

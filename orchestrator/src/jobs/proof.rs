@@ -304,7 +304,14 @@ fn add_proof_warnings(judged: &mut Value, warnings: impl IntoIterator<Item = Str
     let mut seen = HashSet::new();
     let previous = judged["proofWarnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
     let all: Vec<_> = previous.map(str::to_string).chain(warnings).filter(|w| seen.insert(w.clone())).collect();
-    if !all.is_empty() { judged["proofWarnings"] = serde_json::json!(all); }
+    if !all.is_empty() {
+        // A server without the proof judge renders the verdict summary, but does not read proofWarnings.
+        let summary = judged["verdict"]["summary"].as_str().unwrap_or("");
+        if !summary.starts_with("Could not show all proof. ") {
+            judged["verdict"]["summary"] = format!("Could not show all proof. {summary}").into();
+        }
+        judged["proofWarnings"] = serde_json::json!(all);
+    }
 }
 
 #[cfg(test)]

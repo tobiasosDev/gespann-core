@@ -476,6 +476,8 @@ export function renderComment(c: CommentInput): string {
     button(base, "view", "View in gespann", c.runUrl) +
     (lead ? ` ${button(base, "change", "Watch the change", c.fileUrl(lead))}` : whole ? ` ${button(base, "recording", "Watch recording", c.fileUrl(whole))}` : "");
 
+  const missingProof = c.judged?.proofWarnings ?? [];
+  const summary = missingProof.length ? v?.summary.replace(/^Could not show all proof\. /, "") : v?.summary;
   const top: string[] = heading(c, buttons);
   if (c.conflict?.length) {
     const n = conflictNote(c.baseRef, c.conflict);
@@ -486,15 +488,14 @@ export function renderComment(c: CommentInput): string {
     top.push("", `**This is not a verdict on the PR:** gespann could not finish its test. ${stopCause(c.error ?? "").what}`);
   } else if (c.outcome === "BLOCKED" && c.judged?.problems.length) {
     top.push("", `**Proof incomplete:** ${c.judged.problems.map((p) => cell(p, 200)).join(" ")}`);
-    if (v.summary.trim()) top.push("", sentences(v.summary, 260));
+    if (summary?.trim()) top.push("", sentences(summary, 260));
   } else if (c.judged?.problems.length) {
     // The tester's own words may say it passed: they come after why the report does not count.
     top.push("", `**Why it counts as failed:** gespann rejected the tester's report: ${c.judged.problems.map((p) => cell(p, 200).replace(/[.!?]+$/, "")).join("; ")}. Use Rerun on the run page for a new report.`);
-    if (v.summary.trim()) top.push("", `The tester wrote: ${sentences(v.summary, 200)}`);
-  } else if (v.summary.trim()) {
-    top.push("", sentences(v.summary, 260));
+    if (summary?.trim()) top.push("", `The tester wrote: ${sentences(summary, 200)}`);
+  } else if (summary?.trim()) {
+    top.push("", sentences(summary, 260));
   }
-  const missingProof = c.judged?.proofWarnings ?? [];
   if (missingProof.length) {
     const summary = missingProof.slice(0, 3).map((warning) => sentences(warning, 200)).join(" ");
     top.push("", `**Could not show all proof.** ${summary}${missingProof.length > 3 ? " See the run page for the other missing files." : ""}`);

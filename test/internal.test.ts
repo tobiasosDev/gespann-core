@@ -323,22 +323,23 @@ test("internal API: report publishes the saved verdict once", async () => {
   assert.match(db.job(job)?.log ?? "", /this result is no longer current/);
 });
 
-test("internal API: a manifest PASS from an older worker is published only with every cited file on the server", async () => {
+test("internal API: a manifest PASS from an older worker keeps its outcome for proof lost after judging", async () => {
   const png = Buffer.from("89504e470d0a1a0a0000000d", "hex");
   const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
   const entry = (path: string, bytes: Buffer, role: "proof" | "artifact" | "control" = "proof") => ({ path, role, size: bytes.length, sha256: sha(bytes) });
   const cases = [
     { name: "complete", proof: ["cart.png"], disk: { "cart.png": png }, outcome: "PASS", conclusion: "success" },
-    { name: "nested citation an older worker never copies", proof: ["shots/cart.png"], disk: {}, outcome: "BLOCKED", conclusion: "neutral" },
-    { name: "file lost after the manifest", proof: ["cart.png", "gone.png"], disk: { "cart.png": png }, outcome: "BLOCKED", conclusion: "neutral" },
-    { name: "different bytes on the server", proof: ["cart.png"], disk: { "cart.png": Buffer.from("not the tested file") }, outcome: "BLOCKED", conclusion: "neutral" },
+    { name: "nested citation an older worker never copies", proof: ["shots/cart.png"], disk: {}, outcome: "PASS", conclusion: "success" },
+    { name: "file lost after the manifest", proof: ["cart.png", "gone.png"], disk: { "cart.png": png }, outcome: "PASS", conclusion: "success" },
+    { name: "different bytes on the server", proof: ["cart.png"], disk: { "cart.png": Buffer.from("not the tested file") }, outcome: "PASS", conclusion: "success" },
+    { name: "missing in sandbox", proof: ["gone.png"], disk: {}, outcome: "BLOCKED", conclusion: "neutral" },
   ] as const;
   for (const c of cases) {
     const { config, db, p, run, gh, call } = setup();
     const job = db.enqueue(p, "run", run);
     db.updateRun(run, { check_run_id: 31 });
     const judged = judge(JSON.stringify({ verdict: "PASS", summary: "Checkout works.", checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: c.proof }], proof: c.proof }), null);
-    judged.proofManifest = { version: 1, entries: c.proof.map((path) => entry(path, png)) };
+    judged.proofManifest = { version: 1, entries: c.proof.map((path) => c.name === "missing in sandbox" ? { path, role: "proof", reason: "file is missing" } : entry(path, png)) };
     const dir = join(config.dataDir, "runs", String(run));
     mkdirSync(dir, { recursive: true });
     for (const [file, bytes] of Object.entries(c.disk)) writeFileSync(join(dir, file), bytes);
@@ -354,7 +355,8 @@ test("internal API: a manifest PASS from an older worker is published only with 
     assert.equal(after.verdict.verdict, c.outcome);
     assert.equal(after.proofPending, undefined);
     assert.equal(gh.checks.at(-1)?.conclusion, c.conclusion, c.name);
-    if (c.outcome === "BLOCKED") assert.match(after.problems.join("\n"), /Missing proof/);
+    if (c.outcome === "BLOCKED") assert.match(after.verdict.checks[0].fix, /Capture/);
+    else if (c.name !== "complete") assert.match(after.proofWarnings.join("\n"), /Missing proof/);
     // Saving the settled result again does not hold it a second time.
     db.updateRun(run, { status: "done" });
     assert.equal(db.run_(run)?.outcome, c.outcome);

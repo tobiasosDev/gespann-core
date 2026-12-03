@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,7 +31,7 @@ function verdict(outcome) {
  * The real runner's finish on the tester's files: proof judging and the manifest come from src/verify, with the
  * worker's announcement taken from the finish command, as `gespann verify finish` takes it from its environment.
  */
-async function realFinish(t, files, dir, recipe, announced) {
+async function realFinish(t, files, dir, recipe, announced, oldRunner) {
   const tmp = mkdtempSync(join(tmpdir(), "gespann-runner-"));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
   for (const [name, bytes] of files) {
@@ -42,7 +43,18 @@ async function realFinish(t, files, dir, recipe, announced) {
   mkdirSync(join(tmp, "work"), { recursive: true });
   writeFileSync(join(tmp, "verify.yml"), recipe);
   const ctx = { root: tmp, recipeFile: join(tmp, "verify.yml"), pr: "7", head: "a".repeat(40), base: b, run: "0123456789ab", work: join(tmp, "work"), out: join(tmp, "out") };
-  const finished = await finish(ctx, parseRecipe(recipe), 0, announced);
+  writeFileSync(join(ctx.work, "state.json"), JSON.stringify({ services: [], alongside: [] }));
+  const settled = files.get(`${dir}/work/settled.json`);
+  if (settled) writeFileSync(join(ctx.work, "settled.json"), settled);
+  let finished;
+  if (oldRunner) {
+    const cli = spawnSync(process.execPath, [join(oldRunner, "src/bin.ts"), "verify", "finish", "--recipe", ctx.recipeFile,
+      "--dir", tmp, "--run", ctx.run, "--head", ctx.head, "--base", b, "--wait", "0"], {
+        cwd: oldRunner, encoding: "utf8", env: { PATH: process.env.PATH, TMPDIR: tmpdir(), GESPANN_PROOF_MANIFEST: announced ? "1" : "" },
+      });
+    assert.ok(cli.status === 0 || cli.status === 1, cli.stderr);
+    finished = JSON.parse(cli.stdout);
+  } else finished = await finish(ctx, parseRecipe(recipe), 0, announced);
   for (const entry of readdirSync(join(tmp, "out"), { recursive: true, withFileTypes: true })) {
     if (!entry.isFile()) continue;
     const file = join(entry.parentPath, entry.name);
@@ -194,6 +206,14 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
           // The real runner judges at finish. The tester only leaves its files and verdict.
           const bytes = [png, Buffer.concat([png, Buffer.from("second")])];
           result.proof = result.checks[0].proof = [...runner.cites];
+          if (runner.repair && process === testers[0]) {
+            const first = verdict("BLOCKED");
+            const settled = { expect: "The cart opens", observed: "Initial check", result: runner.firstFail ? "fail" : "pass" };
+            first.checks.unshift(settled);
+            if (runner.firstFail) first.verdict = "FAIL";
+            files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(first)));
+            return exited();
+          }
           for (const [i, path] of runner.cites.entries()) if (!runner.missing?.includes(path)) files.set(`${out}/${path}`, bytes[i]);
           files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
           return exited();
@@ -223,12 +243,12 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         const dir = process.command.match(/ --dir '?([^' ]+)'?/)?.[1];
         if (dir && files.has(`${dir}/out/verdict.json`)) {
           process.judged = true;
-          const outcome = await realFinish(t, files, dir, recipe, process.command.includes("GESPANN_PROOF_MANIFEST=1 gespann verify finish"));
+          const outcome = await realFinish(t, files, dir, recipe, process.command.includes("GESPANN_PROOF_MANIFEST=1 gespann verify finish"), runner.oldRunner);
           runner.announced ??= [];
           runner.announced.push(process.command.includes("GESPANN_PROOF_MANIFEST=1"));
           // Lost after the runner listed it, before the worker copies it.
           for (const path of runner.lost ?? []) files.delete(`${dir}/out/${path}`);
-          return exited(JSON.stringify({ outcome, teardownErrors: [], run: process.finish }));
+          return exited(JSON.stringify({ outcome, teardownErrors: [], run: process.finish }), outcome === "FAIL" ? 1 : 0);
         }
       }
       if (process.finish) return exited(JSON.stringify({ outcome: "PASS", teardownErrors: [], run: process.finish }));

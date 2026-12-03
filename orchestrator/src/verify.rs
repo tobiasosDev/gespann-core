@@ -691,6 +691,72 @@ fn merge_by(first: &[Value], next: &[Value], id: &str, open: fn(&Value) -> bool,
     out
 }
 
+/// Older runners placed evidence gaps among hard problems. Translate only diagnostics the runner
+/// produces for this verdict's citations. An alongside failure or rejected tester report stays hard.
+fn legacy_proof_problem(j: &Value, problem: &str) -> bool {
+    let v = &j["verdict"];
+    if problem == "PASS without a screenshot in proof" { return true; }
+    if let Some(files) = problem.strip_prefix("proof files missing: ") {
+        let cited: Vec<_> = std::iter::once(v).chain(["checks", "goals", "references"].iter().flat_map(|key| v[key].as_array().into_iter().flatten()))
+            .flat_map(|g| g["proof"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
+        // Filenames may themselves contain commas; preserve the runner's original list order.
+        let mut rest = files;
+        for path in cited {
+            if rest == path { return true; }
+            if let Some(tail) = rest.strip_prefix(path).and_then(|s| s.strip_prefix(", ")) { rest = tail; }
+        }
+        return false;
+    }
+    v["flags"].as_array().into_iter().flatten().filter_map(|f| f["flag"].as_str())
+        .any(|flag| ["on", "off"].iter().any(|state| problem == format!("flag {flag} tested {state} without a screenshot")))
+        || v["references"].as_array().into_iter().flatten().filter_map(|r| r["image"].as_str())
+            .any(|image| problem == format!("image {image} compared without a screenshot of the copy"))
+        || j["proofManifest"]["entries"].as_array().into_iter().flatten().any(|e|
+            e["role"] == "proof" && e["path"].as_str().zip(e["reason"].as_str())
+                .is_some_and(|(path, why)| problem == format!("Missing proof \"{path}\": {why}.")))
+}
+
+const CAPTURE_FIX: &str = "Capture the missing screenshot in the run output and rerun this check.";
+
+pub fn normalize_proof(j: &mut Value) {
+    let Some(problems) = j["problems"].as_array().filter(|p| !p.is_empty()) else { return; };
+    let marked = j["unshown"].as_array();
+    let (missing, hard): (Vec<_>, Vec<_>) = problems.iter().cloned().partition(|p|
+        marked.is_some_and(|m| m.contains(p)) || p.as_str().is_some_and(|s| legacy_proof_problem(j, s)));
+    if missing.is_empty() { return; }
+    j["problems"] = Value::Array(hard);
+    if !j["problems"].as_array().unwrap().is_empty() || !matches!(j["verdict"]["verdict"].as_str(), Some("PASS" | "BLOCKED")) {
+        let mut warnings = j["proofWarnings"].as_array().cloned().unwrap_or_default();
+        warnings.extend(missing);
+        j["proofWarnings"] = Value::Array(warnings);
+        return;
+    }
+    let reason = missing.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+    let missing_path = |path: &str| missing.iter().filter_map(Value::as_str).any(|m|
+        m.starts_with(&format!("Missing proof \"{path}\":")) || m.strip_prefix("proof files missing: ").is_some_and(|l| l == path || l.split(", ").any(|f| f == path)));
+    if let Some(checks) = j["verdict"]["checks"].as_array_mut() {
+        let cited = |c: &Value| c["proof"].as_array().into_iter().flatten().filter_map(Value::as_str).any(missing_path);
+        let attributable = checks.iter().any(&cited);
+        for c in checks.iter_mut().filter(|c| c["result"] == "pass" && (!attributable || cited(c))) {
+            c["observed"] = serde_json::json!(format!("{} Seen: {}", reason, c["observed"].as_str().unwrap_or("")));
+            c["result"] = "blocked".into();
+            c["fix"] = CAPTURE_FIX.into();
+        }
+    }
+    let drop_missing = |group: &mut Value| {
+        if let Some(paths) = group.get_mut("proof").and_then(Value::as_array_mut) {
+            paths.retain(|p| !p.as_str().is_some_and(missing_path));
+        }
+    };
+    drop_missing(&mut j["verdict"]);
+    for key in ["checks", "goals", "references"] {
+        for group in j["verdict"].get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() { drop_missing(group); }
+    }
+    j["outcome"] = "BLOCKED".into();
+    j["verdict"]["verdict"] = "BLOCKED".into();
+    j["unshown"] = Value::Array(missing);
+}
+
 /// The run's result after a second test of only what the copy blocked: the first test's settled verdict
 /// (`Settled::verdict`) with the second test's judged result (`second`) added. Every check that passed or
 /// failed stays as it was, a failure included: the second test never replaces it; one it ran again with the
@@ -701,6 +767,9 @@ fn merge_by(first: &[Value], next: &[Value], id: &str, open: fn(&Value) -> bool,
 /// verdict.ts), and whatever the sandbox's CLI did: this is the result that counts.
 pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     let list = |v: &Value, key: &str| v.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut normalized = second.clone();
+    normalize_proof(&mut normalized);
+    let second = &normalized;
     let sv = &second["verdict"];
     let (first_checks, next_checks) = (list(settled, "checks"), list(sv, "checks"));
     let mut used = vec![false; next_checks.len()];
@@ -775,33 +844,21 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     let written = if missed || checks.iter().any(|c| c["result"] == "fail") { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
     // A failure marked as already on the base branch is not the PR's (`judge` in verdict.ts); the base test checks the mark later.
     let failed = checks.iter().any(|c| c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()));
-    // Only sandbox-identified proof gaps are recoverable. Required project checks
-    // can fail alongside a blocked tester verdict, including on older runners.
-    let marked = list(second, "unshown");
-    let (mut unshown, mut problems): (Vec<Value>, Vec<Value>) =
-        list(second, "problems").into_iter().partition(|p| marked.contains(p));
-    let mut outcome = if missed || failed { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
-    let mut warnings: Vec<Value> = list(second, "proofWarnings");
+    let mut problems = list(second, "problems");
+    let mut outcome = if missed || failed || !problems.is_empty() { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
     if outcome == "PASS" {
         let image = |f: &Value| f.as_str().is_some_and(|f| [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| f.to_ascii_lowercase().ends_with(e)));
-        if checks.is_empty() && !problems.iter().any(|p| p == "PASS without checks") {
-            problems.push(Value::String("PASS without checks".into()));
+        if checks.is_empty() {
+            outcome = "FAIL";
+            problems.push("PASS without checks".into());
+        } else if !proof.iter().any(image) {
+            outcome = "BLOCKED";
+            for c in checks.iter_mut().filter(|c| c["result"] == "pass") {
+                c["result"] = "blocked".into();
+                c["observed"] = "PASS without a screenshot in proof".into();
+                c["fix"] = CAPTURE_FIX.into();
+            }
         }
-        // Judged in the sandbox: a PASS without any screenshot was not shown (`judge` in verdict.ts).
-        if !proof.iter().any(image) && !unshown.iter().any(|p| p == "PASS without a screenshot in proof") {
-            unshown.push(Value::String("PASS without a screenshot in proof".into()));
-        }
-    }
-    let mut blocking_proof = vec![];
-    if !problems.is_empty() {
-        outcome = "FAIL";
-        warnings.extend(unshown);
-    } else if outcome == "PASS" && !unshown.is_empty() {
-        outcome = "BLOCKED";
-        blocking_proof = unshown.clone();
-        problems = unshown;
-    } else {
-        warnings.extend(unshown.into_iter().filter(|u| !list(second, "proofWarnings").contains(u)));
     }
     let s2 = sv["summary"].as_str().unwrap_or("").trim();
     let summary = if s2.contains(AFTER_FIX) {
@@ -809,7 +866,7 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     } else {
         [settled["summary"].as_str().unwrap_or("").trim().to_string(), if s2.is_empty() { format!("{AFTER_FIX}.") } else { format!("{AFTER_FIX}: {s2}") }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
     };
-    let mut verdict = serde_json::json!({ "verdict": written, "summary": summary, "checks": checks, "proof": proof });
+    let mut verdict = serde_json::json!({ "verdict": if outcome == "BLOCKED" { "BLOCKED" } else { written }, "summary": summary, "checks": checks, "proof": proof });
     if let Some(g) = goals {
         verdict["goals"] = Value::Array(g);
     }
@@ -823,10 +880,6 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     judged["verdict"] = verdict;
     judged["outcome"] = Value::String(outcome.into());
     judged["problems"] = Value::Array(problems);
-    judged["unshown"] = Value::Array(blocking_proof);
-    if !warnings.is_empty() {
-        judged["proofWarnings"] = Value::Array(warnings);
-    }
     judged
 }
 
@@ -1284,7 +1337,8 @@ mod tests {
         ], "proof": []}));
         let merged = merge_settled(&settled, &retest);
         assert_eq!(merged["outcome"], "BLOCKED");
-        assert_eq!(merged["problems"], json!(["PASS without a screenshot in proof"]));
+        assert_eq!(merged["problems"], json!([]));
+        assert_eq!(merged["verdict"]["checks"][1]["fix"], CAPTURE_FIX);
         // With a screenshot it passes.
         let mut shown = retest.clone();
         shown["verdict"]["proof"] = json!(["b.png"]);
@@ -1296,7 +1350,39 @@ mod tests {
         lacking["problems"] = json!(["Missing proof \"b.png\": file is missing."]);
         lacking["unshown"] = lacking["problems"].clone();
         let merged = merge_settled(&settled, &lacking);
-        assert_eq!((merged["outcome"].as_str(), merged["problems"].clone()), (Some("BLOCKED"), json!(["Missing proof \"b.png\": file is missing."])));
+        assert_eq!((merged["outcome"].as_str(), merged["problems"].clone()), (Some("BLOCKED"), json!([])));
+    }
+
+    #[test]
+    fn unmarked_manifest_gap_blocks_only_its_check_and_a_repair_can_replace_it() {
+        let mut initial = judged_of(json!({
+            "verdict":"PASS","checks":[
+                {"expect":"A","result":"pass","proof":["a.png"]},
+                {"expect":"B","result":"pass","proof":["b.png"]}
+            ],"proof":["a.png","b.png"]
+        }));
+        initial["outcome"] = "BLOCKED".into();
+        initial["proofManifest"] = json!({"entries":[{"path":"b.png","role":"proof","reason":"file is missing"}]});
+        initial["problems"] = json!(["Missing proof \"b.png\": file is missing."]);
+        normalize_proof(&mut initial);
+        assert_eq!(initial["problems"], json!([]));
+        assert_eq!(results(&initial), [("A".into(),"pass".into()), ("B".into(),"blocked".into())]);
+        let first = settle(&initial).unwrap();
+        assert_eq!(first.files, ["a.png"]);
+        let pass = judged_of(json!({"verdict":"PASS","checks":[{"expect":"B","result":"pass"}],"proof":["new.png"]}));
+        assert_eq!(merge_settled(&first.verdict, &pass)["outcome"], "PASS");
+    }
+
+    #[test]
+    fn a_failed_check_survives_three_proof_only_repairs() {
+        let mut v = json!({"checks":[{"expect":"A","result":"fail"},{"expect":"B","result":"blocked"}]});
+        for _ in 0..3 {
+            let mut repair = judged_of(json!({"verdict":"PASS","checks":[{"expect":"B","result":"pass","proof":["b.png"]}],"proof":["b.png"]}));
+            repair["problems"] = json!(["proof files missing: b.png"]);
+            let merged = merge_settled(&v, &repair);
+            assert_eq!(merged["outcome"], "FAIL");
+            v = merged["verdict"].clone();
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { matchesAny } from "../glob.ts";
 import { FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
-import { missingProofWarnings, judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
+import { blockMissingProof, missingProofPaths, judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
 import { httpUrl, probe, probeUrl, tcpUrl, READINESS_MS, type PrepareFailure, type ProbeMode } from "./readiness.ts";
 import { stepFileName, type Access, type Recipe, type Service, type Step } from "./recipe.ts";
@@ -1035,7 +1035,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, m
     const progress = readIfPresent(join(ctx.work, "progress.json"));
     judged = judge(
       readIfPresent(file) ?? null,
-      manifestCollector ? null : (f) => legacyCollected(ctx.out, f),
+      null,
       issues.map((i) => i.ref),
       flagKeys(ctx),
       images.map((i) => i.file),
@@ -1070,11 +1070,18 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, m
     // unchecked, and a newer server checks the files that worker copied against it.
     judged.proofManifest = await writeProofManifest(ctx.out, judged.verdict);
     if (judged.proofManifest.signatureOnly) log(ctx, "Image decoder unavailable; checked image signatures and sizes instead.");
-    outcome = unshownProof(judged, outcome, judged.proofManifest.entries.flatMap((e) => e.role === "proof" && e.reason ? [`Missing proof "${e.path}": ${e.reason}.`] : []));
+    const missing = judged.proofManifest.entries.filter(e => e.role === "proof" && e.reason);
+    blockMissingProof(judged, missing.map(e => `Missing proof "${e.path}": ${e.reason}.`), missing.map(e => e.path));
+    if (!manifestCollector && judged.verdict) {
+      const paths = missingProofPaths(judged.verdict, path => legacyCollected(ctx.out, path)).filter(path => !missing.some(e => e.path === path));
+      if (paths.length) blockMissingProof(judged, [`proof files missing: ${paths.join(", ")}`], paths);
+    }
   } catch (err) {
-    outcome = unshownProof(judged, outcome, judged.verdict ? missingProofWarnings(judged.verdict, path => !path.includes("/") && legacyProofOk(ctx.out, path)) : []);
+    const paths = judged.verdict ? missingProofPaths(judged.verdict, path => legacyCollected(ctx.out, path)) : [];
+    if (paths.length) blockMissingProof(judged, [`proof files missing: ${paths.join(", ")}`], paths);
     log(ctx, `Could not write the proof manifest. Using legacy collection: ${String(err)}`);
   }
+  outcome = judged.outcome;
   const result: Finished = { judged, alongside, outcome, teardownErrors };
   writeJson(join(ctx.work, "result.json"), { ...result, timing: timing.result() });
   return result;
@@ -1147,22 +1154,6 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   const ok = !res.error && res.status === 0;
   log(ctx, `${ok ? "✓" : "✗"} flag ${key} ${state}${ok ? "" : ` (exit ${res.status ?? res.signal ?? res.error?.message})`}`);
   return { ok, output };
-}
-
-/**
- * Cited proof that is missing, unreadable or broken in the sandbox when the verdict is judged: a PASS resting on
- * it was not shown, so it is BLOCKED with the reasons (`problems`). Any other outcome keeps its result and names
- * the gap. Proof lost later, in collection or transfer, only warns (`judgeProof`, `Manifest::legacy_judged`).
- */
-function unshownProof(judged: Judged, outcome: Judged["outcome"], missing: string[]): Judged["outcome"] {
-  if (!missing.length) return outcome;
-  if (outcome === "PASS") {
-    judged.unshown = [...(judged.unshown ?? []), ...missing];
-    judged.problems.push(...missing);
-    return (judged.outcome = "BLOCKED");
-  }
-  judged.proofWarnings = [...(judged.proofWarnings ?? []), ...missing];
-  return outcome;
 }
 
 /** The feature flags found in the PR's diff (`flag-changes.json` in the work dir, written with the tester's prompt). */

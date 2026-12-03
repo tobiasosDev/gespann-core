@@ -25,7 +25,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, normalize_proof, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -1004,7 +1004,9 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     if !timing.is_some_and(|t| t["complete"] == true) {
         crate::timing::incomplete();
     }
-    let judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
+    let mut judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
+    let before_proof = judged.as_ref().and_then(|j| j["outcome"].as_str()).map(str::to_owned);
+    if let Some(j) = judged.as_mut() { normalize_proof(j); }
     crate::timing::verdict_checks(n, judged.as_ref());
     let mut videos = None;
     // A job taken over from an orchestrator that still made them alongside finish: made already.
@@ -1027,7 +1029,10 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         return Ok(Attempt { error, ..Attempt::failed(clean) });
     };
     let r = r?;
-    let outcome = r["outcome"].as_str().unwrap_or("FAIL").to_string();
+    let mut outcome = r["outcome"].as_str().unwrap_or("FAIL").to_string();
+    if before_proof.as_deref() == Some(&outcome) {
+        if let Some(normalized) = judged.as_ref().and_then(|j| j["outcome"].as_str()) { outcome = normalized.to_owned(); }
+    }
     cx.note(&k("log.verdict"), &format!("verdict: {outcome}")).await;
     Ok(Attempt { judged, outcome, clean, error, retest, videos })
 }

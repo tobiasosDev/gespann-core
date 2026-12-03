@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
 import { proofGroups, type ProofEntry, type ProofManifest } from "../verify/proof.ts";
-import type { Judged } from "../verify/verdict.ts";
+import { blockMissingProof, type Judged } from "../verify/verdict.ts";
 import type { Db } from "./db.ts";
 
 /** Match original identities first. Only a successfully transferred entry can supply a URL. */
@@ -11,6 +11,9 @@ export function judgeProof(input: Judged, manifest: ProofManifest): Judged {
   const judged = structuredClone(input);
   judged.proofManifest = manifest;
   if (!judged.verdict) return judged;
+  const atFinish = new Map(input.proofManifest?.entries.filter(e => !e.first && e.role === "proof").map(e => [e.path, e]));
+  const unshown = [...new Set(proofGroups(judged.verdict).flatMap(g => g.proof ?? []))].filter(path => atFinish.get(path)?.reason);
+  if (judged.outcome === "PASS") blockMissingProof(judged, unshown.map(path => `Missing proof "${path}": ${atFinish.get(path)?.reason}.`), unshown);
   const entries = new Map(manifest.entries.filter((e) => !e.first).map((e) => [e.path, e]));
   judged.cuts = manifest.entries.flatMap((e) => {
     const cut = sizeOfFile(e.path);
@@ -27,16 +30,12 @@ export function judgeProof(input: Judged, manifest: ProofManifest): Judged {
         if (!/\.(png|jpe?g|gif|webp)$/i.test(entry.published)) attachments.set(path, entry.published);
         return [entry.published];
       }
-      if (path !== "verdict.json") missing.add(`Missing proof "${path}": ${entry?.reason ?? (entry ? "not collected as proof" : "absent from the collection manifest")}.`);
+      if (path !== "verdict.json" && !unshown.includes(path)) missing.add(`Missing proof "${path}": ${entry?.reason ?? (entry ? "not collected as proof" : "absent from the collection manifest")}.`);
       return [];
     });
   }
   if (attachments.size) judged.attachments = [...attachments].map(([path, file]) => ({ path, file }));
-  // Lost after the sandbox judged the verdict: the verdict stands, the gap is shown. Proof already missing then
-  // made a PASS BLOCKED in `finish` and is named in `problems`; it is not repeated.
-  const named = (w: string) => judged.problems.some((p) => p.startsWith(w.slice(0, w.indexOf(":") + 1)));
-  const warnings = [...missing].filter((w) => !named(w));
-  if (warnings.length) judged.proofWarnings = [...new Set([...(judged.proofWarnings ?? []), ...warnings])];
+  if (missing.size) judged.proofWarnings = [...new Set([...(judged.proofWarnings ?? []), ...missing])];
   return judged;
 }
 
@@ -54,7 +53,7 @@ function sameBytes(file: string, entry: ProofEntry): boolean {
 
 /**
  * A worker without manifest collection saved this PASS (the database trigger `hold_uncollected_proof` holds it as
- * BLOCKED). It stays PASS only when every cited file is one the server holds, with the bytes the runner listed.
+ * BLOCKED). The sandbox record decides the verdict. The server checks its own bytes before publishing a link.
  * Runs before anything reads the run for the gate, check, comment or API. Returns true when it saved a result.
  */
 export function settleProof(db: Db, dataDir: string, id: number): boolean {
@@ -65,27 +64,33 @@ export function settleProof(db: Db, dataDir: string, id: number): boolean {
   const files = new Set(JSON.parse(run.files) as string[]);
   const entries = new Map((judged.proofManifest?.entries ?? []).filter((e) => !e.first).map((e) => [e.path, e]));
   const dir = join(dataDir, "runs", String(run.id));
-  const missing = new Set<string>();
+  const planned = judged.proofManifest;
+  if (!planned) return false;
+  const checked = new Map<string, ProofEntry>();
   for (const group of proofGroups(judged.verdict)) {
     for (const path of group.proof ?? []) {
-      if (path === "verdict.json") continue;
+      if (checked.has(path) || path === "verdict.json") continue;
       const entry = entries.get(path);
-      const why = !entry ? "absent from the collection manifest"
-        : entry.reason ?? (!/^[A-Za-z0-9._-]+$/.test(path) || !files.has(path) ? "this orchestrator did not copy it to the server; upgrade the orchestrator"
-          : sameBytes(join(dir, path), entry) ? null : "the server's copy does not match the tested file");
-      if (why) missing.add(`Missing proof "${path}": ${why}.`);
+      if (!entry || entry.role !== "proof" || !/^[a-f0-9]{64}$/.test(entry.sha256 ?? "") || !Number.isSafeInteger(entry.size) || (entry.size ?? -1) < 0) {
+        checked.set(path, { path, role: "proof", reason: entry?.reason ?? "no sandbox record of this file" });
+      } else if (entry.reason) checked.set(path, entry);
+      else if (/^[A-Za-z0-9._-]+$/.test(path) && files.has(path) && sameBytes(join(dir, path), entry)) {
+        checked.set(path, { ...entry, published: path });
+      } else checked.set(path, { ...entry, reason: "the server did not receive the tested file" });
     }
   }
   delete judged.proofPending;
   judged.proofChecked = true;
-  const outcome = missing.size ? "BLOCKED" : "PASS";
-  // The hold saved BLOCKED in place of the tester's PASS.
-  judged.outcome = judged.verdict.verdict = outcome;
-  if (missing.size) judged.problems = [...new Set([...judged.problems, ...missing])];
-  const saved = db.settleProof(run.id, run.verdict, outcome, JSON.stringify(judged));
-  // The downloadable verdict.json says what the run says.
-  if (saved && missing.size && files.has("verdict.json")) {
-    try { writeFileSync(join(dir, "verdict.json"), JSON.stringify(judged.verdict, null, 2) + "\n"); } catch { /* the run's verdict is saved */ }
+  judged.outcome = judged.verdict.verdict = "PASS";
+  // Only a size and digest without a finish-time rejection attest that the sandbox had the file.
+  const unproven = [...checked.values()].filter(e => e.reason && (!e.sha256 || e.size === undefined || entries.get(e.path)?.reason));
+  blockMissingProof(judged, unproven.map(e => `Missing proof "${e.path}": ${e.reason}.`), unproven.map(e => e.path));
+  const checkedEntries = planned.entries.map(e => !e.first && checked.has(e.path) ? checked.get(e.path)! : e);
+  checkedEntries.push(...[...checked.values()].filter(e => !entries.has(e.path)));
+  const settled = judgeProof(judged, { ...planned, entries: checkedEntries });
+  const saved = db.settleProof(run.id, run.verdict, unproven.length ? "BLOCKED" : "PASS", JSON.stringify(settled));
+  if (saved && files.has("verdict.json")) {
+    try { writeFileSync(join(dir, "verdict.json"), JSON.stringify(settled.verdict, null, 2) + "\n"); } catch { /* the run's verdict is saved */ }
   }
   return saved;
 }

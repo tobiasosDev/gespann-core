@@ -136,10 +136,10 @@ export interface Judged {
    * Proof that existed in the sandbox when the verdict was judged but was lost later (collection, transfer
    * limits, publication). The verdict stands; the run page, comment and MCP say what could not be shown.
    * Proof already missing when the verdict is judged is no warning: a PASS citing it is BLOCKED, with the
-   * reasons in `problems`.
+   * reasons in its blocked checks.
    */
   proofWarnings?: string[];
-  /** Proof gaps that blocked a tester PASS, also listed in problems for display. */
+  /** Proof gaps that blocked a tester PASS, also named by the affected blocked checks. */
   unshown?: string[];
   cuts?: { from: string; id: string; file: string }[];
   attachments?: { path: string; file: string }[];
@@ -341,7 +341,6 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
   if (!object(v)) return { verdict: null, outcome: "FAIL", problems: ["verdict.json is not an object"] };
   const problems: string[] = [];
   const notes: string[] = [];
-  const proofWarnings: string[] = [];
   // Evidence the verdict claims but does not have now, in the sandbox: a PASS resting on it was not shown.
   const unshown: string[] = [];
   validateEntries(v, problems);
@@ -457,22 +456,50 @@ export function judge(raw: string | null, proofExists: ((file: string) => boolea
     if (issues.length && (!goals.length || goals.some((g) => g.result !== "met"))) problems.push("SKIP although the PR resolves an issue whose goal was not met");
     if (targets.some((r) => r.result !== "met")) problems.push("SKIP although a target image was not matched");
   }
-  if (proofExists) unshown.push(...missingProofWarnings(verdict, proofExists));
-  let outcome = problems.length ? "FAIL" : (kind as VerdictKind);
-  // A PASS whose proof is missing when it is judged claims what it did not show: BLOCKED with the reasons, never PASS
-  // and never FAIL (the copy, not the PR, lacks the picture). Other verdicts keep their outcome and name the gap.
-  const blockedByProof = outcome === "PASS" && unshown.length > 0;
-  if (blockedByProof) {
-    outcome = "BLOCKED";
-    problems.push(...unshown);
-  } else proofWarnings.push(...unshown);
-  return { verdict, outcome, problems, ...(blockedByProof ? { unshown } : {}), ...(notes.length ? { notes } : {}), ...(proofWarnings.length ? { proofWarnings } : {}) };
+  const judged: Judged = { verdict, outcome: problems.length ? "FAIL" : kind as VerdictKind, problems, ...(notes.length ? { notes } : {}) };
+  if (unshown.length) blockMissingProof(judged, unshown);
+  if (proofExists) {
+    const paths = missingProofPaths(verdict, proofExists);
+    if (paths.length) blockMissingProof(judged, [`proof files missing: ${paths.join(", ")}`], paths);
+  }
+  return judged;
 }
 
-export function missingProofWarnings(verdict: Verdict, exists: (file: string) => boolean): string[] {
+/** Older workers rebuild the outcome from checks and treat every problem as a hard failure. */
+export function blockMissingProof(judged: Judged, reasons: string[], paths: string[] = []): void {
+  const v = judged.verdict;
+  if (!v || !reasons.length) return;
+  if (judged.outcome !== "PASS" && judged.outcome !== "BLOCKED") {
+    judged.proofWarnings = [...new Set([...(judged.proofWarnings ?? []), ...reasons])];
+    return;
+  }
+  const candidates = v.checks.filter(c => c.result === "pass");
+  const affected = v.checks.filter(c => (c.result === "pass" || c.result === "blocked") && (c.proof?.some(p => paths.includes(p)) ||
+    reasons.includes(`flag ${c.flag} tested ${c.state} without a screenshot`)));
+  const checks = affected.length ? affected : candidates.filter(c => !c.proof?.length);
+  // A top-level citation can lack a check identity. In that case the passing verdict relied on it.
+  const blocked = checks.length ? checks : candidates;
+  if (!blocked.length && judged.outcome === "PASS") {
+    const check: Check = { expect: "Show the tested change", observed: "", result: "blocked" };
+    v.checks.push(check);
+    blocked.push(check);
+  }
+  for (const c of blocked) {
+    c.result = "blocked";
+    c.observed = `${reasons.join(" ")} Seen: ${c.observed}`.trim();
+    c.fix ??= "Capture the missing screenshot in the run output and rerun this check.";
+  }
+  // An older worker carries all remaining citations to the retest. A missing file cannot be carried.
+  for (const group of proofGroups(v)) {
+    if (group.proof && paths.length) group.proof = group.proof.filter(path => !paths.includes(path));
+  }
+  judged.unshown = [...new Set([...(judged.unshown ?? []), ...reasons])];
+  judged.outcome = v.verdict = "BLOCKED";
+}
+
+export function missingProofPaths(verdict: Verdict, exists: (file: string) => boolean): string[] {
   const paths = new Set(proofGroups(verdict).flatMap(group => group.proof ?? []));
-  const missing = [...paths].filter(path => !proofPath(path) || !exists(path));
-  return missing.length ? [`proof files missing: ${missing.join(", ")}`] : [];
+  return [...paths].filter(path => !proofPath(path) || !exists(path));
 }
 
 /** Where the orchestrator leaves what the first test settled, in the second test's work dir. */

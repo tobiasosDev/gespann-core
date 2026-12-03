@@ -217,7 +217,7 @@ test("judge: every image needs an entry, a target the copy does not match fails 
   assert.ok(judge(verdict("SKIP", [missed, other]), () => true, [], [], both).problems.includes("SKIP although a target image was not matched"));
   const unshown = judge(verdict("PASS", [{ ...target, proof: [] }, other]), () => true, [], [], both);
   assert.equal(unshown.outcome, "BLOCKED");
-  assert.ok(unshown.problems.includes("image reference-1.png compared without a screenshot of the copy"));
+  assert.ok(unshown.unshown?.includes("image reference-1.png compared without a screenshot of the copy"));
   assert.ok(judge(verdict("FAIL", [{ ...missed, proof: [] }, other]), () => true, [], [], both).proofWarnings?.includes("image reference-1.png compared without a screenshot of the copy"));
   const unclassified = judge(verdict("PASS", [target, { image: "reference-2.png", why: "something" }]), () => true, [], [], both);
   assert.ok(unclassified.problems.includes('image reference-2.png without "target": true or false'), "an image the tester did not classify cannot pass");
