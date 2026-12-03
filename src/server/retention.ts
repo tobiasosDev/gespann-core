@@ -1,7 +1,8 @@
-import { rmSync } from "node:fs";
+import { readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Db } from "./db.ts";
 import { now } from "./db.ts";
+import { sameRepository } from "./fork.ts";
 import type { Github } from "./github.ts";
 
 /** Screenshots and recordings; verdict.json and other data files stay. */
@@ -21,6 +22,17 @@ export interface MediaSweepDeps {
   now?: () => number;
 }
 
+function mediaIn(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && MEDIA.test(entry.name))
+      .map((entry) => entry.name);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+}
+
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
 
 /**
@@ -32,12 +44,22 @@ const logError = (at: string, err: Error) => console.error(JSON.stringify({ leve
  */
 export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
   const at = (d.now ?? Date.now)();
-  const byPr = new Map<string, (ReturnType<Db["runsWithMedia"]>[number] & { media: string[] })[]>();
-  for (const run of d.db.runsWithMedia()) {
-    const media = (JSON.parse(run.files) as string[]).filter((f) => MEDIA.test(f));
-    if (!media.length) continue;
+  const byPr = new Map<string, (ReturnType<Db["runsForMediaSweep"]>[number] & { dir: string; kept: string[] })[]>();
+  for (const run of d.db.runsForMediaSweep()) {
+    const dir = join(d.dataDir, "runs", String(run.id));
+    const files = JSON.parse(run.files) as string[];
+    const kept = files.filter((f) => !MEDIA.test(f));
+    try {
+      if (files.length === kept.length && !mediaIn(dir).length) continue;
+    } catch (err) {
+      logError(`media sweep run ${run.id}`, err as Error);
+      continue;
+    }
     const key = `${run.project_id}#${run.pr}`;
-    byPr.set(key, [...(byPr.get(key) ?? []), { ...run, media }]);
+    const candidate = { ...run, dir, kept };
+    const group = byPr.get(key);
+    if (group) group.push(candidate);
+    else byPr.set(key, [candidate]);
   }
   const cleared: number[] = [];
   for (const runs of byPr.values()) {
@@ -46,18 +68,19 @@ export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
       .github()
       .pull(first.installation_id, first.repo, first.pr)
       .catch((err: Error) => (logError(`media sweep ${first.repo}#${first.pr}`, err), null));
-    if (!pr || pr.state === "open" || !pr.closed_at) continue;
+    if (!pr || !sameRepository(first, pr) || pr.state !== "closed" || !pr.closed_at) continue;
     const days = pr.merged ? d.mergedDays : d.days;
-    if (days === null || Date.parse(pr.closed_at) > at - days * DAY) continue;
+    const closedAt = Date.parse(pr.closed_at);
+    if (days === null || !Number.isFinite(closedAt) || closedAt > at - days * DAY) continue;
     for (const run of runs) {
       // Files first: a run whose files could not all be removed is tried again by the next sweep.
       try {
-        for (const f of run.media) rmSync(join(d.dataDir, "runs", String(run.id), f), { force: true });
+        for (const f of mediaIn(run.dir)) rmSync(join(run.dir, f), { force: true });
       } catch (err) {
         logError(`media sweep run ${run.id}`, err as Error);
         continue;
       }
-      d.db.updateRun(run.id, { files: JSON.stringify((JSON.parse(run.files) as string[]).filter((f) => !MEDIA.test(f))), media_cleared: now() });
+      d.db.updateRun(run.id, { files: JSON.stringify(run.kept), media_cleared: now() });
       cleared.push(run.id);
     }
   }
