@@ -83,6 +83,16 @@ pub struct Slot {
     pub bundle: i64,
     /// Made for one run of a PR from a fork: never handed to another job, deleted when its job ends.
     pub fork: bool,
+    pub provider: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SandboxCreate {
+    pub key: String,
+    pub provider: String,
+    pub sandbox_id: Option<String>,
+    pub created: String,
+    cleanup_tries: i64,
 }
 
 /// A background command a job started under a journal key.
@@ -207,6 +217,10 @@ create table if not exists outbox (id integer primary key, kind text not null, p
 create index if not exists outbox_due on outbox(done, next_try);
 -- doomed_sandboxes had other shapes on unmerged heads of the fork PR: never read, dropped.
 drop table if exists doomed_sandboxes;
+create table if not exists sandbox_creates (
+    key text primary key, provider text not null, job_id integer, sandbox_id text, created text not null, retired integer not null default 0
+);
+create unique index if not exists sandbox_create_job on sandbox_creates (provider, job_id) where job_id is not null;
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
 
@@ -283,8 +297,12 @@ fn job_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     })
 }
 
+fn create_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SandboxCreate> {
+    Ok(SandboxCreate { key: r.get(0)?, provider: r.get(1)?, sandbox_id: r.get(2)?, created: r.get(3)?, cleanup_tries: r.get(4)? })
+}
+
 fn slot_row(r: &rusqlite::Row) -> rusqlite::Result<Slot> {
-    Ok(Slot { id: r.get("id")?, project_id: r.get("project_id")?, sandbox_id: r.get("sandbox_id")?, job_id: r.get("job_id")?, bundle: r.get("bundle")?, fork: r.get::<_, i64>("fork")? != 0 })
+    Ok(Slot { id: r.get("id")?, project_id: r.get("project_id")?, sandbox_id: r.get("sandbox_id")?, job_id: r.get("job_id")?, bundle: r.get("bundle")?, fork: r.get::<_, i64>("fork")? != 0, provider: r.get("provider")? })
 }
 
 /// `update <table> set a = ?, b = ? where id = ?`.
@@ -317,6 +335,18 @@ fn add_columns<'a>(
         let name = column.split_ascii_whitespace().next().expect("column name");
         if !names.contains(name) {
             conn.execute_batch(&format!("alter table {table} add column {column}"))?;
+        }
+    }
+    if let Err(e) = conn.execute_batch("alter table slots add column provider text") {
+        if !e.to_string().contains("duplicate column") {
+            return Err(e);
+        }
+    }
+    for column in ["cleanup_tries integer not null default 0", "cleanup_after text"] {
+        if let Err(e) = conn.execute_batch(&format!("alter table sandbox_creates add column {column}")) {
+            if !e.to_string().contains("duplicate column") {
+                return Err(e);
+            }
         }
     }
     Ok(())
@@ -725,6 +755,10 @@ impl Db {
     // ---- slots
 
     pub fn take_slot(&self, project_id: i64, job_id: i64) -> Result<Option<Slot>> {
+        self.take_slot_on(project_id, job_id, None)
+    }
+
+    pub(crate) fn take_slot_on(&self, project_id: i64, job_id: i64, provider: Option<&str>) -> Result<Option<Slot>> {
         self.with(|c| {
             // Projects from before slots: their one sandbox becomes the first slot.
             let old: Option<Option<String>> = c.query_row("select sandbox_id from projects where id = ?", [project_id], |r| r.get(0)).optional()?;
@@ -734,14 +768,15 @@ impl Db {
                     c.execute("insert into slots (project_id, sandbox_id) values (?, ?)", rusqlite::params![project_id, sandbox])?;
                 }
             }
-            if let Some(mine) = c.query_row("select * from slots where project_id = ? and job_id = ? order by id limit 1", [project_id, job_id], slot_row).optional()? {
+            if let Some(mine) = c.query_row("select * from slots where project_id = ? and job_id = ?
+                    and (?3 is null or provider is null or provider = ?3) order by id limit 1", rusqlite::params![project_id, job_id, provider], slot_row).optional()? {
                 return Ok(Some(mine));
             }
             let free = {
                 let mut st = c.prepare(
-                    "select s.* from slots s where s.project_id = ? and s.fork = 0 and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))) order by s.id",
+                    "select s.* from slots s where s.project_id = ? and s.fork = 0 and (?2 is null or s.provider is null or s.provider = ?2) and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))) order by s.id",
                 )?;
-                let free = st.query_map([project_id], slot_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let free = st.query_map(rusqlite::params![project_id, provider], slot_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
                 free
             };
             for s in free {
@@ -767,14 +802,120 @@ impl Db {
     pub fn own_fork_slot(&self, project_id: i64, job_id: i64) -> Result<Option<Slot>> {
         self.with(|c| c.query_row("select * from slots where project_id = ? and job_id = ? and fork = 1 order by id limit 1", [project_id, job_id], slot_row).optional())
     }
-    /// Fork sandboxes whose job ended without deleting them (it stopped in between): deleted at the next chance.
-    pub fn orphan_fork_slots(&self, project_id: i64) -> Result<Vec<Slot>> {
+    /// Fork sandboxes left by completed jobs before slots recorded their provider.
+    pub(crate) fn idle_legacy_fork_slots(&self) -> Result<Vec<Slot>> {
         self.with(|c| {
-            let mut st = c.prepare("select s.* from slots s where s.project_id = ? and s.fork = 1 and (s.job_id is null or not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))) order by s.id")?;
-            let all = st.query_map([project_id], slot_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(all)
+            let mut st = c.prepare("select * from slots s where s.fork = 1 and s.provider is null
+                and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running')) order by s.id")?;
+            let rows = st.query_map([], slot_row)?;
+            rows.collect()
         })
     }
+    /// Reserves the caller's create key before contacting the provider. Retrying a project job
+    /// recovers the existing reservation. Sign-in tasks each get a separate reservation.
+    pub(crate) fn reserve_create(&self, provider: &str, job: Option<i64>) -> Result<(SandboxCreate, bool)> {
+        self.with(|c| {
+            let key = format!("gsp-{}", hex::encode(rand::random::<[u8; 16]>()));
+            let created = now();
+            let inserted = c.execute("insert or ignore into sandbox_creates (key, provider, job_id, created) values (?, ?, ?, ?)", rusqlite::params![key, provider, job, created])?;
+            if inserted == 1 {
+                return Ok((SandboxCreate { key, provider: provider.to_owned(), sandbox_id: None, created, cleanup_tries: 0 }, true));
+            }
+            c.query_row("select key, provider, sandbox_id, created, cleanup_tries from sandbox_creates where provider = ? and job_id = ?", rusqlite::params![provider, job], create_row)
+                .map(|create| (create, false))
+        })
+    }
+
+    pub(crate) fn record_created(&self, key: &str, id: &str) -> Result<()> {
+        self.with(|c| c.execute("update sandbox_creates set sandbox_id = ? where key = ?", [id, key]).map(|_| ()))
+    }
+
+    /// The receipt and project slot change together. Until commit the create is discoverable.
+    pub(crate) fn attach_created(&self, create: &SandboxCreate, project: i64, job: i64, fork: bool) -> Result<Slot> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let slot = tx.query_row(
+            "insert into slots (project_id, sandbox_id, job_id, fork, provider) select ?, sandbox_id, ?, ?, provider from sandbox_creates where key = ? returning *",
+            rusqlite::params![project, job, fork as i64, create.key], slot_row,
+        )?;
+        tx.execute("delete from sandbox_creates where key = ?", [&create.key])?;
+        tx.commit()?;
+        Ok(slot)
+    }
+
+    pub(crate) fn bind_legacy_slot(&self, slot: i64, provider: &str) -> Result<()> {
+        self.with(|c| c.execute("update slots set provider = ? where id = ? and provider is null", rusqlite::params![provider, slot]).map(|_| ()))
+    }
+
+    /// Releases the job's claim on an allocation while retaining the key for cleanup.
+    pub(crate) fn retire_create(&self, key: &str) -> Result<()> {
+        self.with(|c| c.execute("update sandbox_creates set retired = 1, job_id = null where key = ?", [key]).map(|_| ()))
+    }
+
+    pub(crate) fn retire_abandoned_logins(&self) -> Result<()> {
+        self.with(|c| c.execute("update sandbox_creates set retired = 1 where job_id is null and retired = 0", []).map(|_| ()))
+    }
+
+    pub(crate) fn login_create(&self, provider: &str, id: &str) -> Result<Option<String>> {
+        self.with(|c| c.query_row("select key from sandbox_creates where provider = ? and sandbox_id = ? and job_id is null", [provider, id], |r| r.get(0)).optional())
+    }
+
+    pub(crate) fn forget_create(&self, key: &str) -> Result<()> {
+        self.with(|c| c.execute("delete from sandbox_creates where key = ?", [key]).map(|_| ()))
+    }
+
+    pub(crate) fn orphan_creates(&self, provider: &str) -> Result<Vec<SandboxCreate>> {
+        self.with(|c| {
+            let mut st = c.prepare("select key, provider, sandbox_id, created, cleanup_tries from sandbox_creates where provider = ?
+                and (retired = 1 or (job_id is not null and not exists (
+                    select 1 from jobs where id = sandbox_creates.job_id and status in ('queued','running')
+                ))) and (cleanup_after is null or cleanup_after <= ?)
+                order by coalesce(cleanup_after, created), sandbox_id is null, key")?;
+            let rows = st.query_map(rusqlite::params![provider, now()], create_row)?;
+            rows.collect()
+        })
+    }
+
+    pub(crate) fn defer_create_cleanup(&self, create: &SandboxCreate) -> Result<String> {
+        let delay = (120 * (1i64 << create.cleanup_tries.clamp(0, 5))).min(3600);
+        let retry = ts(chrono::Utc::now() + chrono::Duration::seconds(delay));
+        self.with(|c| c.execute(
+            "update sandbox_creates set cleanup_tries = cleanup_tries + 1, cleanup_after = ? where key = ?",
+            rusqlite::params![retry, create.key],
+        ))?;
+        Ok(retry)
+    }
+
+    pub(crate) fn idle_slots_on(&self, provider: &str) -> Result<Vec<Slot>> {
+        self.with(|c| {
+            let mut st = c.prepare("select * from slots s where provider = ?
+                and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running'))")?;
+            let rows = st.query_map([provider], slot_row)?;
+            rows.collect()
+        })
+    }
+
+    /// Moves an idle slot into the durable deletion queue without a window in which another job
+    /// can take it. For legacy forks, the caller has already confirmed the provider; the binding
+    /// is recorded in the deletion queue in the same transaction.
+    pub(crate) fn retire_slot(&self, slot: &Slot, provider: &str) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let deleted = tx.execute("delete from slots as s where id = ? and provider is ? and sandbox_id = ?
+            and (provider = ? or (provider is null and fork = 1))
+            and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running'))",
+            rusqlite::params![slot.id, slot.provider, slot.sandbox_id, provider],
+        )?;
+        if deleted == 1 {
+            let key = format!("gsp-{}", hex::encode(rand::random::<[u8; 16]>()));
+            tx.execute("insert into sandbox_creates (key, provider, sandbox_id, created, retired) values (?, ?, ?, ?, 1)",
+                rusqlite::params![key, provider, slot.sandbox_id, now()])?;
+            tx.execute("update projects set sandbox_id = null where id = ? and sandbox_id = ?", rusqlite::params![slot.project_id, slot.sandbox_id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn slot(&self, id: i64) -> Result<Option<Slot>> {
         self.with(|c| c.query_row("select * from slots where id = ?", [id], slot_row).optional())
     }
@@ -1210,6 +1351,32 @@ mod tests {
         assert_eq!(start(), None);
         db.end_job(sa, "done", None).unwrap();
         assert_eq!(start(), Some(r4));
+    }
+
+    #[test]
+    fn a_failed_slot_insert_preserves_the_create_receipt_for_that_provider() {
+        let db = Db::memory().unwrap();
+        let (_, project, _) = owner(&db, 1, "tester");
+        let job = db.enqueue(project, "run", None).unwrap();
+        db.claim_job(job, "worker").unwrap();
+        let (create, fresh) = db.reserve_create("provider-a", Some(job)).unwrap();
+        assert!(fresh);
+        db.record_created(&create.key, "sandbox-a").unwrap();
+        db.with(|c| c.execute_batch("create trigger reject_slot before insert on slots begin select raise(abort, 'slot write failed'); end;")).unwrap();
+        assert!(db.attach_created(&create, project, job, false).is_err());
+        let (receipt, fresh) = db.reserve_create("provider-a", Some(job)).unwrap();
+        assert!(!fresh);
+        assert_eq!(receipt.sandbox_id.as_deref(), Some("sandbox-a"));
+        db.with(|c| c.execute_batch("drop trigger reject_slot")).unwrap();
+        let slot = db.attach_created(&receipt, project, job, false).unwrap();
+        assert!(db.take_slot_on(project, job, Some("provider-b")).unwrap().is_none());
+        db.retire_slot(&slot, "provider-a").unwrap();
+        assert!(db.slot(slot.id).unwrap().is_some(), "active slots are not retired");
+        db.end_job(job, "done", None).unwrap();
+        db.retire_slot(&slot, "provider-a").unwrap();
+        assert!(db.slot(slot.id).unwrap().is_none());
+        assert!(db.orphan_creates("provider-b").unwrap().is_empty());
+        assert_eq!(db.orphan_creates("provider-a").unwrap()[0].sandbox_id.as_deref(), Some("sandbox-a"));
     }
 
     #[test]

@@ -29,12 +29,13 @@ pub struct SshOptions {
 
 pub struct Ssh {
     o: SshOptions,
+    bin: String,
     seq: AtomicU64,
 }
 
 impl Ssh {
     pub fn new(o: SshOptions) -> Ssh {
-        Ssh { o, seq: AtomicU64::new(0) }
+        Ssh { o, bin: "ssh".into(), seq: AtomicU64::new(0) }
     }
 
     fn args(&self) -> Vec<String> {
@@ -67,12 +68,28 @@ impl Ssh {
     async fn raw(&self, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
         let mut a = self.args();
         a.push(format!("bash -c {}", q(script)));
-        let r = spawn_collect("ssh", &a, input, timeout).await?;
+        let r = spawn_collect(&self.bin, &a, input, timeout).await?;
         // 255 is ssh's own failure (connection, key, host key); the command never ran.
         if r.code == Some(255) {
             bail!("ssh {}: {}", self.o.host, head(r.err().trim(), 300));
         }
         Ok(r)
+    }
+
+    async fn create_directory(&self, name: &str, create: bool) -> Result<Option<String>> {
+        let prepare = if create { r#"mkdir -p "$d""# } else { r#"[ -d "$d" ] || exit 0"# };
+        let r = self.raw(&format!(r#"set -e; d={}/{}; {prepare}; cd "$d"; pwd -P"#, self.root_expr(), q(name)), None, Duration::from_secs(60)).await?;
+        let dir = r.out().trim().to_owned();
+        if r.code == Some(0) && !create && dir.is_empty() {
+            return Ok(None);
+        }
+        if r.code != Some(0) || !dir.starts_with('/') {
+            bail!("could not read the sandbox directory on {}: {}", self.o.host, head(&r.err(), 300));
+        }
+        if !safe_path(&dir) {
+            bail!("sandbox directory {dir} has characters gespann does not quote; use a SANDBOX_ROOT of letters, digits, . _ - and /");
+        }
+        Ok(Some(dir))
     }
 
     fn root_expr(&self) -> String {
@@ -98,16 +115,17 @@ impl Ssh {
     }
 }
 
-/// Only directories this provider made: absolute, named gespann-… (`/^\/.+\/gespann-[A-Za-z0-9_.-]+$/`).
+/// Only directories this provider made: absolute, with a legacy name or a durable allocation key.
 fn removable(id: &str) -> bool {
     let Some(i) = id.rfind('/') else { return false };
     let (parent, last) = (&id[..i], &id[i + 1..]);
-    let Some(name) = last.strip_prefix("gespann-") else { return false };
+    let legacy_name = last.strip_prefix("gespann-").is_some_and(|name| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+    });
     parent.len() >= 2
         && parent.starts_with('/')
         && !parent[1..].contains(['\n', '\r', '\u{2028}', '\u{2029}'])
-        && !name.is_empty()
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        && (legacy_name || super::check_create_key(last).is_ok())
 }
 
 #[async_trait]
@@ -136,16 +154,21 @@ impl Sandboxes for Ssh {
     }
 
     async fn create(&self, opts: CreateOpts) -> Result<String> {
-        let name = sandbox_name(&opts.name);
-        let r = self.raw(&format!(r#"set -e; d={}/{}; mkdir -p "$d"; cd "$d"; pwd -P"#, self.root_expr(), q(&name)), None, Duration::from_secs(60)).await?;
-        let dir = r.out().trim().to_string();
-        if r.code != Some(0) || !dir.starts_with('/') {
-            bail!("could not create the sandbox directory on {}: {}", self.o.host, head(&r.err(), 300));
-        }
-        if !safe_path(&dir) {
-            bail!("sandbox directory {dir} has characters gespann does not quote; use a SANDBOX_ROOT of letters, digits, . _ - and /");
-        }
-        Ok(dir)
+        self.create_directory(&sandbox_name(&opts.name), true).await?.ok_or_else(|| anyhow::anyhow!("sandbox directory was not created"))
+    }
+
+    fn recoverable_creates(&self) -> bool {
+        true
+    }
+
+    async fn create_as(&self, key: &str, _opts: CreateOpts) -> Result<String> {
+        super::check_create_key(key)?;
+        self.create_directory(key, true).await?.ok_or_else(|| anyhow::anyhow!("sandbox directory was not created"))
+    }
+
+    async fn find_create(&self, key: &str) -> Result<Option<String>> {
+        super::check_create_key(key)?;
+        self.create_directory(key, false).await
     }
 
     async fn exists(&self, id: &str) -> Result<bool> {
@@ -267,6 +290,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn ssh_finds_and_removes_keyed_and_legacy_sandboxes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("ssh");
+        std::fs::write(&bin, "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\nexec /bin/sh -c \"$last\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut ssh = Ssh::new(SshOptions {
+            host: "fixture".into(),
+            port: String::new(),
+            key_file: String::new(),
+            known_hosts_file: String::new(),
+            strict_host_keys: true,
+            root: root.display().to_string(),
+            control_dir: root.display().to_string(),
+        });
+        ssh.bin = bin.display().to_string();
+        let opts = CreateOpts { name: "gespann-fixture".into(), purpose: super::super::Purpose::Project, labels: vec![], ttl_seconds: None };
+        let key = format!("gsp-{}", hex::encode(rand::random::<[u8; 16]>()));
+        let keyed = ssh.create_as(&key, opts.clone()).await.unwrap();
+        let legacy = ssh.create(opts).await.unwrap();
+        assert_eq!(ssh.find_create(&key).await.unwrap().as_deref(), Some(keyed.as_str()));
+        assert!(ssh.exists(&legacy).await.unwrap());
+        for id in [&keyed, &legacy] {
+            ssh.remove(id).await.unwrap();
+            assert!(!ssh.exists(id).await.unwrap());
+        }
+        assert_eq!(ssh.public(&format!("created sandbox {keyed}")), format!("created sandbox {key}"));
+        let unrelated = root.join("gsp-not-a-sandbox");
+        std::fs::create_dir(&unrelated).unwrap();
+        assert!(ssh.remove(unrelated.to_str().unwrap()).await.is_err());
+        assert!(unrelated.is_dir());
+    }
+
     #[test]
     fn args_follow_options() {
         let s = Ssh::new(SshOptions { host: "ci@h".into(), port: "2222".into(), key_file: "/k".into(), known_hosts_file: "/kh".into(), strict_host_keys: true, root: "~/r".into(), control_dir: "/tmp/gsp-x".into() });
@@ -279,13 +338,13 @@ mod tests {
 
 /// `Ssh::public`: the host becomes "the sandbox host" where it stands as a whole name (`user@host`
 /// always; the bare host only when it is an address or a domain, so an alias like `ci` never touches
-/// `npm ci`), and every sandbox directory only its name: gespann names each one `gespann-…`, under any
+/// `npm ci`), and every sandbox directory only its name (`gespann-…` or `gsp-…`), under any
 /// `SANDBOX_ROOT` (`/home/ci/gespann-sandboxes/gespann-acme-shop-x1` → `gespann-acme-shop-x1`).
 pub fn public_text(host: &str, text: &str) -> String {
     static DIR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    // A path that starts a word (not the `//github.com/…` of a URL), up to its last `gespann-…` part:
+    // A path that starts a word (not the `//github.com/…` of a URL), up to its last sandbox name:
     // the sandbox (a root named `gespann-sandboxes` comes before it).
-    let dir = DIR.get_or_init(|| regex::Regex::new(r#"(^|[\s'"(=:])~?(?:/[A-Za-z0-9._-]+)*/(gespann-[A-Za-z0-9._-]+)"#).expect("regex"));
+    let dir = DIR.get_or_init(|| regex::Regex::new(r#"(^|[\s'"(=:])~?(?:/[A-Za-z0-9._-]+)*/(gespann-[A-Za-z0-9._-]+|gsp-[A-Fa-f0-9]{32})"#).expect("regex"));
     // Directories first: a host name inside a path must not split it before it is shortened.
     let mut out = dir.replace_all(text, "${1}${2}").into_owned();
     let bare = host.rsplit_once('@').map_or(host, |(_, h)| h);

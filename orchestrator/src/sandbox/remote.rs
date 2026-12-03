@@ -25,6 +25,9 @@ pub struct Info {
     /// How many jobs the service allows at once.
     #[serde(default)]
     pub max_jobs: Option<u32>,
+    /// Supports caller-keyed allocation and the matching lookup endpoint.
+    #[serde(default)]
+    pub recoverable_creates: bool,
     /// Poll background processes no more often than this.
     #[serde(default)]
     pub poll_seconds: Option<u64>,
@@ -145,6 +148,25 @@ impl Remote {
         Ok(Some(serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
     }
 
+    async fn create_sandbox(&self, key: Option<&str>, opts: CreateOpts) -> Result<String> {
+        let labels: serde_json::Map<String, Value> = opts.labels.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+        let purpose = match opts.purpose {
+            Purpose::Project => "project",
+            Purpose::Login => "login",
+        };
+        let mut body = json!({ "name": opts.name, "purpose": purpose, "labels": labels, "ttlSeconds": opts.ttl_seconds });
+        if let Some(key) = key {
+            super::check_create_key(key)?;
+            body["createKey"] = json!(key);
+        }
+        let r = self.call(Method::POST, "/sandboxes", Some(body)).await?;
+        let id = str_of(&r, "id");
+        if id.is_empty() {
+            bail!("sandbox service: POST /sandboxes answered no id");
+        }
+        Ok(id)
+    }
+
     fn sandbox(id: &str) -> String {
         format!("/sandboxes/{}", enc(id))
     }
@@ -188,17 +210,28 @@ impl Sandboxes for Remote {
     }
 
     async fn create(&self, opts: CreateOpts) -> Result<String> {
-        let labels: serde_json::Map<String, Value> = opts.labels.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
-        let purpose = match opts.purpose {
-            Purpose::Project => "project",
-            Purpose::Login => "login",
-        };
-        let r = self.call(Method::POST, "/sandboxes", Some(json!({ "name": opts.name, "purpose": purpose, "labels": labels, "ttlSeconds": opts.ttl_seconds }))).await?;
+        self.create_sandbox(None, opts).await
+    }
+
+    fn recoverable_creates(&self) -> bool {
+        self.info.recoverable_creates
+    }
+
+    async fn create_as(&self, key: &str, opts: CreateOpts) -> Result<String> {
+        self.create_sandbox(self.recoverable_creates().then_some(key), opts).await
+    }
+
+    async fn find_create(&self, key: &str) -> Result<Option<String>> {
+        if !self.recoverable_creates() {
+            return Ok(None);
+        }
+        super::check_create_key(key)?;
+        let Some(r) = self.call_opt(Method::GET, &format!("/sandbox-creates/{}", enc(key)), None).await? else { return Ok(None) };
         let id = str_of(&r, "id");
         if id.is_empty() {
-            bail!("sandbox service: POST /sandboxes answered no id");
+            bail!("sandbox service: create lookup answered no id");
         }
-        Ok(id)
+        Ok(Some(id))
     }
 
     async fn exists(&self, id: &str) -> Result<bool> {

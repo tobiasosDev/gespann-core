@@ -158,6 +158,25 @@ pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio
     } else {
         None // Isolated in-memory database in tests.
     };
+    // Holding the queue lock means the previous worker can no longer use its sign-in sandboxes.
+    ctx.db.retire_abandoned_logins()?;
+    let sandbox_cleanup = tokio::spawn({
+        let (ctx, shutdown) = (ctx.clone(), shutdown.clone());
+        async move {
+            let mut every = tokio::time::interval(Duration::from_secs(60));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = every.tick() => {}
+                }
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = ctx.sweep_sandbox_creates() => {}
+                }
+            }
+        }
+    });
     let probes = tokio::spawn({
         let (ctx, shutdown) = (ctx.clone(), shutdown.clone());
         async move { ctx.pool.connect(&ctx.cfg, &shutdown).await }
@@ -266,6 +285,7 @@ pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio
     // sandbox host, and the next orchestrator attaches to them.
     ready.store(false, Ordering::Relaxed);
     let _ = probes.await;
+    let _ = sandbox_cleanup.await;
     let n = running.jobs.len();
     running.tasks.shutdown().await;
     logins.shutdown().await;

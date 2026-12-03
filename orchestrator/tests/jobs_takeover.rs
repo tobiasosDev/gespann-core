@@ -37,6 +37,10 @@ struct State {
     /// Sandboxes made, and removed.
     creates: usize,
     removes: Vec<String>,
+    /// Drop the create reply after the provider allocated the sandbox.
+    hold_create_reply: bool,
+    create_key: Option<String>,
+
     /// The sandbox of each `exec`, in order.
     exec_ids: Vec<String>,
     /// The first test is blocked by a gap in the copy, so the run repairs it.
@@ -100,8 +104,24 @@ impl Sandboxes for FakeSandboxes {
         "remote"
     }
     async fn create(&self, _opts: CreateOpts) -> Result<String> {
-        self.state(|s| s.creates += 1);
+        let hold = self.state(|s| {
+            s.creates += 1;
+            s.hold_create_reply
+        });
+        if hold {
+            std::future::pending::<()>().await;
+        }
         Ok(SB.into())
+    }
+    fn recoverable_creates(&self) -> bool {
+        true
+    }
+    async fn create_as(&self, key: &str, opts: CreateOpts) -> Result<String> {
+        let existing = self.state(|s| s.create_key.replace(key.to_owned()).as_deref() == Some(key));
+        if existing {
+            return Ok(SB.to_owned());
+        }
+        self.create(opts).await
     }
     async fn exists(&self, _id: &str) -> Result<bool> {
         Ok(true)
@@ -438,6 +458,24 @@ fn outbox_ended(w: &World) -> usize {
     w.ctx.db.outbox_due().unwrap().iter().filter(|o| o.kind == "ended" && o.payload.contains("\"jobId\":1")).count()
 }
 
+#[tokio::test]
+async fn takeover_recovers_the_sandbox_when_the_create_reply_is_lost() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.hold_create_reply = true);
+    let task = tokio::spawn(jobs::process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()));
+    until("the sandbox was created", 10, || w.sb.state(|s| s.creates == 1)).await;
+    assert!(w.ctx.db.slots(1).unwrap().is_empty());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    w.sb.state(|s| {
+        s.hold_create_reply = false;
+        s.tester_done = true;
+    });
+    jobs::process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    assert_eq!(w.sb.state(|s| s.creates), 1, "takeover attaches to the existing sandbox");
+    assert_eq!(w.ctx.db.slots(1).unwrap()[0].sandbox_id, SB);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() {
     let w = world("run", None).await;
@@ -689,13 +727,13 @@ async fn a_cancelled_fork_run_still_deletes_its_sandbox_and_a_left_over_one_is_n
     w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
     tokio::time::timeout(Duration::from_secs(60), running).await.expect("the job ends").unwrap();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
-    assert_eq!(w.sb.state(|s| s.removes.clone()), vec!["/sb/left".to_string(), SB.to_string()], "the left-over one first, then this run's own");
+    assert_eq!(w.sb.state(|s| s.removes.clone()), vec![SB.to_string()], "the job deletes its own sandbox");
     let left: i64 = w.ctx.db.with(|c| c.query_row("select count(*) from slots", [], |r| r.get(0))).unwrap();
-    assert_eq!(left, 0);
+    assert_eq!(left, 1, "the earlier fork remains for the sweep");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_and_is_deleted_by_the_next_job() {
+async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_for_the_sweep() {
     let w = world("run", None).await;
     w.sb.state(|s| {
         s.tester_done = true;
@@ -711,7 +749,7 @@ async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_and_is_deleted
     assert!(w.ctx.db.take_slot(1, 99).unwrap().is_none(), "and never handed to another job");
     assert!(!w.ctx.db.drop_slot_if(1, "/sb/other").unwrap(), "a record is only forgotten for the sandbox it names");
 
-    // The project's next job (a branch run) deletes it first.
+    // The next branch run can proceed while the previous fork still awaits the sweep.
     w.sb.state(|s| s.fail_remove = false);
     w.ctx
         .db
@@ -722,8 +760,8 @@ async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_and_is_deleted
         .unwrap();
     let job = w.ctx.db.job(2).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the next job ends");
-    assert_eq!(w.sb.state(|s| s.removes.first().cloned()), Some(SB.to_string()), "the left-over fork sandbox is deleted");
-    assert_eq!(fork_slots(), 0);
+    assert!(w.sb.state(|s| s.removes.is_empty()), "job startup does not race the cleanup sweep");
+    assert_eq!(fork_slots(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
