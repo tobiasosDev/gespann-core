@@ -23,7 +23,7 @@ pub enum Admission {
 pub enum CiDecision {
     Go { note: Option<String> },
     Wait { ms: i64, line: String },
-    Skip { reason: String },
+    Skip { reason: String, #[serde(default)] blocked: bool, #[serde(default)] failed: Option<Vec<serde_json::Value>> },
     /// The previous UI already deferred the job and left journal cleanup to the worker.
     #[serde(skip)]
     LegacyWait,

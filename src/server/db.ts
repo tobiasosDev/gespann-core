@@ -1,3 +1,4 @@
+import type { CiDecision } from "./jobs.ts";
 import { TIMING_SCHEMA, waitPhase } from "./timings.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -134,6 +135,7 @@ export interface Job {
   restarts: number;
   /** When the server running it last said it still does; a stale beat means that server is gone. */
   heartbeat: string | null;
+  owner?: string | null;
   /** JSON [[sandboxId, processId], ...]: the background commands it started, stopped when it starts again. */
   procs: string;
   /** Set while a run waits for its PR's other checks: not taken before then. Null: starts as soon as there is room. */
@@ -1185,9 +1187,29 @@ export class Db {
     return new Set(this.all<{ run_id: number }>("select run_id from jobs where project_id = ? and status = 'queued' and run_id is not null and not_before is not null and waiting is null", projectId).map((j) => j.run_id));
   }
 
-  /** Puts a running job that has not touched a sandbox back into the queue until `until`; the wait is no sandbox time. */
-  deferJob(id: number, until: string): void {
-    this.run("update jobs set status = 'queued', started = null, heartbeat = null, not_before = ?, waiting = null where id = ? and status = 'running'", until, id);
+  ownsCiJob(job: Job): boolean {
+    const current = this.job(job.id);
+    return !!current && current.status === "running" && current.run_id === job.run_id
+      && current.started === job.started && current.restarts === job.restarts && current.owner === job.owner;
+  }
+
+  /** The previous worker expects the server to apply decisions under its original claim. */
+  applyLegacyCi(job: Job, step: Exclude<CiDecision, { kind: "go" }>): boolean {
+    return this.write(() => {
+      if (!this.ownsCiJob(job) || job.run_id === null) return false;
+      const run = this.run_(job.run_id);
+      if (step.kind === "skip" && run?.status === "done" && (run.outcome === "SKIP" || run.outcome === "BLOCKED")) return true;
+      if (run?.status !== "queued") return false;
+      if (step.kind === "wait") {
+        if (!this.job(job.id)?.log.trimEnd().split("\n").at(-1)?.endsWith(step.line)) this.appendLog(job.id, step.line);
+        this.run("update jobs set status = 'queued', started = null, heartbeat = null, not_before = ?, waiting = null where id = ?",
+          new Date(Date.now() + step.ms).toISOString(), job.id);
+      } else {
+        this.updateRun(run.id, { status: "done", outcome: step.blocked ? "BLOCKED" : "SKIP", error: step.reason, ci_failed: step.failed ? JSON.stringify(step.failed) : null, finished: now() });
+        this.appendLog(job.id, `${step.blocked ? "blocked" : "skipped"}: ${step.reason}`);
+      }
+      return true;
+    });
   }
 
   ciRevision(repoId: number, head: string): number {

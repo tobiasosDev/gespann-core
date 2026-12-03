@@ -412,6 +412,7 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     }
     add_columns(&tx, "slots", ["fork integer not null default 0"])?;
     add_columns(&tx, "projects", ["source text"])?;
+    add_columns(&tx, "runs", ["ci_failed text"])?;
     // Jobs from before `acked` already confirmed every process they recorded.
     add_columns(&tx, "job_procs", ["acked integer not null default 1"])?;
     tx.commit()
@@ -852,17 +853,20 @@ impl Db {
     }
 
     /// Red CI ends the run and its unstarted job together under the same claim.
-    pub fn skip_ci(&self, job: &Job, reason: &str) -> Result<bool> {
+    pub fn skip_ci(&self, job: &Job, reason: &str, blocked: bool, failed: Option<&[serde_json::Value]>) -> Result<bool> {
+        let outcome = if blocked { "BLOCKED" } else { "SKIP" };
+        let label = if blocked { "blocked" } else { "skipped" };
+        let failed = failed.map(serde_json::to_string).transpose()?;
         Ok(self.with_job_lease(job, |tx| {
             let at = now();
             let changed = tx.execute(
-                "update runs set status = 'done', outcome = 'SKIP', finished = ?, error = ? where id = ? and status = 'queued'",
-                rusqlite::params![at, reason, job.run_id],
+                "update runs set status = 'done', outcome = ?, finished = ?, error = ?, ci_failed = ? where id = ? and status = 'queued'",
+                rusqlite::params![outcome, at, reason, failed, job.run_id],
             )?;
             if changed == 1 {
                 tx.execute(
                     "update jobs set status = 'done', started = null, heartbeat = null, owner = null, finished = ?, log = substr(log || ?, -200000) where id = ?",
-                    rusqlite::params![at, log_line(&format!("skipped: {reason}")), job.id],
+                    rusqlite::params![at, log_line(&format!("{label}: {reason}")), job.id],
                 )?;
             }
             Ok(changed == 1)
@@ -1772,11 +1776,14 @@ mod tests {
         let new = db.job(j).unwrap().unwrap();
         db.step_put(j, "pull", "null").unwrap();
         assert!(!db.defer_ci(&old, 60_000, "stale wait").unwrap());
-        assert!(!db.skip_ci(&old, "stale failure").unwrap());
+        assert!(!db.skip_ci(&old, "stale failure", false, None).unwrap());
         assert!(!db.ci_go(&old, None).unwrap());
         assert_eq!(db.step_count(j).unwrap(), 1, "a late response leaves the new journal alone");
         assert_eq!(db.run(1).unwrap().unwrap().status, "queued");
-        assert!(db.skip_ci(&new, "real failure").unwrap());
+        let failed = [serde_json::json!({ "source": "check", "name": "build", "producer": "ci" })];
+        assert!(db.skip_ci(&new, "real failure", false, Some(&failed)).unwrap());
+        let saved: String = db.with(|c| c.query_row("select ci_failed from runs where id = 1", [], |row| row.get(0))).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&saved).unwrap(), failed);
         let ended = db.job(j).unwrap().unwrap();
         assert_eq!(ended.status, "done");
         assert!(ended.started.is_none(), "no sandbox time for a CI skip");
