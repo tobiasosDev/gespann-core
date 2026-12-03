@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import { createHmac, randomUUID } from "node:crypto";
+import { listen, waitMs } from "./child.mjs";
+
+export const a = "a".repeat(40);
+export const b = "b".repeat(40);
+export const c = "c".repeat(40);
+export const webhookSecret = "local-test-webhook-secret";
+export const repo = { full_name: "example/shop", id: 42, private: false };
+const prefix = `/repos/${repo.full_name}`;
+
+export async function github(t, { fork = false, failPublication = false, beforeCreate, beforeRetry } = {}) {
+  const checks = new Map();
+  const history = [];
+  const comments = [];
+  const writes = [];
+  const pr = {
+    number: 7, node_id: "PR_7", title: "Show the cart total", body: "Open the cart.", draft: false,
+    state: "open", author_association: fork ? "NONE" : "MEMBER", labels: [],
+    head: { sha: a, ref: "cart", repo: fork ? { full_name: "outsider/shop", id: 43 } : repo },
+    base: { sha: b, ref: "main", repo }, html_url: "https://github.com/example/shop/pull/7",
+  };
+  let terminalAttempts = 0;
+  const url = await listen(t, async (method, { pathname: path }, body, headers) => {
+    const json = (body, status) => ({ body, status });
+    if (method === "POST" && path === "/app/installations/9/access_tokens") {
+      assert.match(headers.authorization, /^Bearer .+\..+\..+$/);
+      return json({ token: "fixture-installation-token", expires_at: "2099-01-01T00:00:00Z" }, 201);
+    }
+    assert.equal(headers.authorization, "Bearer fixture-installation-token");
+    if (method === "GET" && path === `${prefix}/pulls/7`) return json(pr);
+    if (method === "GET" && path === `${prefix}/pulls/7/files`) return json([{ filename: "cart.html" }]);
+    if (method === "GET" && path.startsWith(`${prefix}/compare/`)) {
+      return json({ files: [{ filename: "cart.html", status: "modified", patch: "+Cart total" }] });
+    }
+    if (method === "POST" && path === "/graphql" && body.query.includes("closingIssuesReferences")) {
+      return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [] } } } } });
+    }
+    if (method === "GET" && path === `/repositories/${repo.id}`) return json(repo);
+    if (method === "GET" && path.endsWith("/status")) return json({ statuses: [{ context: "fixture/ci", state: "success" }] });
+    if (method === "GET" && path.endsWith("/check-runs")) return json({ check_runs: [] });
+    if (method === "POST" && path === `${prefix}/check-runs`) {
+      if (beforeCreate) await beforeCreate();
+      const id = checks.size + 1;
+      assert.equal(body.name, "gespann/verify");
+      checks.set(id, body);
+      history.push({ head: body.head_sha, status: body.status });
+      return json({ id }, 201);
+    }
+    if (method === "PATCH" && path.startsWith(`${prefix}/check-runs/`)) {
+      const id = Number(path.split("/").at(-1));
+      const previous = checks.get(id);
+      assert.ok(previous, `check ${id} was created`);
+      if (failPublication && body.status === "completed") {
+        if (++terminalAttempts === 1) return json({ message: "temporary fixture failure" }, 503);
+        beforeRetry();
+      }
+      checks.set(id, { ...previous, ...body });
+      history.push({ head: previous.head_sha, status: body.status, ...(body.conclusion && { conclusion: body.conclusion }) });
+      return json({ id });
+    }
+    if (method === "GET" && path === `${prefix}/issues/7/comments`) {
+      return json(comments.map((body, i) => ({ id: i + 1, body, user: { login: "fixture[bot]" } })));
+    }
+    if (method === "POST" && path === `${prefix}/issues/7/comments`) {
+      writes.push(method);
+      return json({ id: comments.push(body.body) }, 201);
+    }
+    if (method === "PATCH" && path.startsWith(`${prefix}/issues/comments/`)) {
+      const id = Number(path.split("/").at(-1));
+      assert.ok(comments[id - 1]);
+      writes.push(method);
+      comments[id - 1] = body.body;
+      return json({ id });
+    }
+    assert.fail(`Unexpected GitHub request ${method} ${path}`);
+  });
+  return {
+    url, checks, history, comments, writes, pr,
+    get terminalAttempts() { return terminalAttempts; },
+    async send(origin, action = "opened", deliver = {}) {
+      const body = JSON.stringify({
+        action, number: pr.number, pull_request: pr, repository: repo,
+        installation: { id: 9 }, sender: { login: "contributor", type: "User" }, ...deliver.payload,
+      });
+      const sig = createHmac("sha256", webhookSecret).update(body).digest("hex");
+      const response = await fetch(`${origin}/github/webhook`, {
+        method: "POST", body, signal: AbortSignal.timeout(waitMs),
+        headers: {
+          "content-type": "application/json", "x-github-event": deliver.event ?? "pull_request",
+          "x-github-delivery": randomUUID(), "x-hub-signature-256": `sha256=${sig}`,
+        },
+      });
+      assert.equal(response.status, 202, await response.text());
+    },
+  };
+}
