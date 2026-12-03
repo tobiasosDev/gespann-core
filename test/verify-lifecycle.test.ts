@@ -5,6 +5,9 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { finish, prepare, runCaptured, type RunContext } from "../src/verify/run.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 function context(t: TestContext): RunContext {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gespann-lifecycle-")));
@@ -15,7 +18,7 @@ function context(t: TestContext): RunContext {
 const BASE = `
 version: 1
 trigger: { paths: ["**"] }
-env: { up: "true", down: "true", url: "ios-simulator://test.copy" }
+env: { up: "true", down: "true", url: $TEST_COPY_URL }
 `;
 
 test("a setup step that exits zero after the deadline still fails and cleanup runs", async (t) => {
@@ -63,10 +66,10 @@ test("the committed verify recipe keeps the one-second minimum per setup command
   r.services = r.services.map((service) => ({ ...service, run: "exec sleep 30", ready: "true" }));
   assert.ok(r.flags);
   r.flags.run = ":";
-  r.env.up = 'echo WEB_URL=http://localhost:3000 >> "$GESPANN_ENV"';
+  r.env.up = 'echo "WEB_URL=$TEST_COPY_URL" >> "$GESPANN_ENV"';
   r.env.down = ":";
   try {
-    assert.deepEqual(await prepare(c, r), { ok: true, url: "http://localhost:3000" });
+    assert.deepEqual(await prepare(c, r), { ok: true, url: process.env.TEST_COPY_URL });
     assert.equal(readFileSync(join(c.work, "order"), "utf8"), "setup\n".repeat(r.setup.length));
   } finally {
     assert.deepEqual((await finish(c, r, 0)).teardownErrors, []);
@@ -78,10 +81,10 @@ test("the fixture recipe can start its service and run flags and env.up after th
   const r = parseRecipe(readFileSync(new URL("../.gespann/fixture-recipe.yml", import.meta.url), "utf8"));
   r.timeout = 0.01;
   r.setup[0]!.run = ":";
-  r.services[0]!.run = 'sleep 0.8; echo DEMO_URL=http://localhost:3000 >> "$GESPANN_ENV"; exec sleep 30';
-  r.env.up = 'test "$DEMO_URL" = http://localhost:3000';
+  r.services[0]!.run = 'sleep 0.8; echo "DEMO_URL=$TEST_COPY_URL" >> "$GESPANN_ENV"; exec sleep 30';
+  r.env.up = 'test "$DEMO_URL" = "$TEST_COPY_URL"';
   try {
-    assert.deepEqual(await prepare(c, r), { ok: true, url: "http://localhost:3000" });
+    assert.deepEqual(await prepare(c, r), { ok: true, url: process.env.TEST_COPY_URL });
     assert.match(readFileSync(join(c.work, "flags.md"), "utf8"), /new-welcome starts off/);
   } finally {
     assert.deepEqual((await finish(c, r, 0)).teardownErrors, []);
@@ -103,12 +106,12 @@ test("the documented recipe can wait for multiple kits before setup", async (t) 
   r.services[0]!.run = "exec sleep 30";
   r.services[0]!.ready = "true";
   r.flags!.run = "true";
-  r.env.up = 'echo WEB_URL=http://localhost:3000 >> "$GESPANN_ENV"';
+  r.env.up = 'printf "WEB_URL=%s\\nWORKER_URL=%s\\n" "${TEST_COPY_URL%/}" "${TEST_COPY_URL%/}" >> "$GESPANN_ENV"';
   r.env.down = ":";
   r.alongside[0]!.run = "true";
   r.cleanup[0]!.run = "true";
   try {
-    assert.deepEqual(await prepare(c, r), { ok: true, url: "http://localhost:3000" });
+    assert.deepEqual(await prepare(c, r), { ok: true, url: process.env.TEST_COPY_URL?.replace(/\/$/, "") });
   } finally {
     assert.deepEqual((await finish(c, r, 2000)).teardownErrors, []);
   }

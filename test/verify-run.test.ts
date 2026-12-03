@@ -7,6 +7,9 @@ import { parseRecipe } from "../src/verify/recipe.ts";
 import { contextOf, expand, finish, prepare, readEnvFile, runCaptured, switchFlag, withSettled, type RunContext } from "../src/verify/run.ts";
 import { judge, mergeSettled } from "../src/verify/verdict.ts";
 import { DEFAULT_CHECKS, setupPrompt, suggestPrompt, testerPrompt } from "../src/verify/prompt.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 function ctx(): RunContext {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-run-")));
@@ -28,7 +31,7 @@ flags: { run: 'echo "flag-a: on"' }
 env:
   up: 'echo up >> "$GESPANN_WORK/order"'
   down: 'echo down >> "$GESPANN_WORK/order"'
-  url: http://127.0.0.1:$PORT/
+  url: $TEST_COPY_URL
 alongside:
   - { name: golden, run: 'echo "golden ok" > "$GESPANN_WORK/golden.md"', output: golden.md }
 cleanup:
@@ -57,7 +60,7 @@ test("prepare brings the copy up, passes values through GESPANN_ENV, finish tear
   const c = ctx();
   const r = parseRecipe(RECIPE);
   const p = await prepare(c, r);
-  assert.deepEqual(p, { ok: true, url: "http://127.0.0.1:4321/" });
+  assert.deepEqual(p, { ok: true, url: process.env.TEST_COPY_URL });
   assert.equal(readEnvFile(join(c.work, "env")).PR, "7");
   assert.equal(readFileSync(join(c.work, "flags.md"), "utf8").trim(), "flag-a: on");
   writeFileSync(join(c.out, "home.png"), Buffer.from("89504e470d0a1a0a0000000d", "hex"));

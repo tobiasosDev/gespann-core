@@ -179,8 +179,7 @@ pub(crate) fn prepared(tail: &str, run: &str) -> bool {
     last_json::<PreparedLine>(tail).is_some_and(|l| l.run == run)
 }
 
-/// How long a `prepare` may take: twice the recipe's time (its steps share that time, readiness checks
-/// come on top), at least 15 minutes and never more than an hour. A broken recipe no longer holds the
+/// How long a `prepare` may take: twice the recipe's time, at least 15 minutes and never more than an hour. A broken recipe no longer holds the
 /// project's sandbox for an hour.
 pub(crate) fn prepare_limit(recipe_minutes: f64) -> Duration {
     let minutes = if recipe_minutes.is_finite() && recipe_minutes > 0.0 { (2.0 * recipe_minutes).clamp(15.0, 60.0) } else { 60.0 };

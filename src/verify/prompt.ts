@@ -405,9 +405,11 @@ Write these files into ${s.projectDir} (not into the repository):
 3. ${s.projectDir}/NOTES.md: what the copy contains, what is faked, the login, which flows cannot work on the copy and why, and ${COVERED_NOTE}. The tester reads it.
 4. ${s.projectDir}/CHECKS.md: the checks above made concrete for this app, one per line, 2 to 6 lines, in plain words a tester can follow (name the real pages and flows, e.g. "Change the currency on /settings, the cart shows its prices in it"). Only flows that work on the copy. ${CHECKS_SCOPE}
 
+5. Set \`env.validate\` to a named command that exercises a representative flow against the running copy. If there is a seeded account, use it to sign in and check that the authenticated part of the flow works. Use only the copy and its fakes. The command gets \`$GESPANN_URL\` and the recipe environment. Exit nonzero and print which step failed if any part is broken. The independent setup check runs this command again on a fresh copy.
+
 Prove it works before you stop:
 - \`gespann recipe --file ${s.projectDir}/verify.yml\` validates.
-- \`gespann verify prepare --recipe ${s.projectDir}/verify.yml --pr 0 --head HEAD --base HEAD\` brings the copy up and prints its URL. Open that URL in Chrome with the computer tools, sign in with the seeded account and look at the main page.${s.testerNote ? ` ${s.testerNote}` : ""} Save a screenshot with \`gespann shot ${s.projectDir}/setup-proof.png\`.
+- \`gespann verify prepare --recipe ${s.projectDir}/verify.yml --pr 0 --head HEAD --base HEAD --validate-copy\` brings the copy up, runs your validation command, and prints its URL. Open that URL in Chrome with the computer tools, sign in with the seeded account and look at the main page.${s.testerNote ? ` ${s.testerNote}` : ""} Save a screenshot with \`gespann shot ${s.projectDir}/setup-proof.png\`.
 - \`gespann verify finish --recipe ${s.projectDir}/verify.yml\` tears it down cleanly. Leave nothing running: gespann starts the copy again on its own to check your recipe.
 
 Rules: do not commit, push or open pull requests. Do not use or ask for real production secrets; invent fixed fake ones. Docker is installed. When you are done, reply with the URL path of the login page, the seeded login, and what does not work on the copy.
@@ -428,9 +430,11 @@ Write these files into ${s.projectDir} (not into the repository):
 3. ${s.projectDir}/NOTES.md: what the copy contains, what is faked, the login, which flows cannot work in the simulator (camera, push, purchases) and why, and ${COVERED_NOTE}. The tester reads it.
 4. ${s.projectDir}/CHECKS.md: the checks above made concrete for this app, one per line, 2 to 6 lines, in plain words a tester can follow (name the real screens and flows, e.g. "Change the currency in Settings, the Cart tab shows prices in it"). Only flows that work in the simulator. ${CHECKS_SCOPE}
 
+5. Set \`env.validate\` to a named command that exercises a representative flow against the running copy. If there is a seeded account, use it to sign in and check that the authenticated part of the flow works. Use only the copy and its fakes. The command gets \`$GESPANN_URL\` and the recipe environment. Exit nonzero and print which step failed if any part is broken. The independent setup check runs this command again on a fresh copy.
+
 Prove it works before you stop:
 - \`gespann recipe --file ${s.projectDir}/verify.yml\` validates.
-- \`gespann verify prepare --recipe ${s.projectDir}/verify.yml --pr 0 --head HEAD --base HEAD\` builds and launches the app. Look at it in ${SIMULATOR}, sign in with the seeded account if it has one and look at the main screen.${s.testerNote ? ` ${s.testerNote}` : ""} Save a screenshot with \`gespann shot ${s.projectDir}/setup-proof.png\`.
+- \`gespann verify prepare --recipe ${s.projectDir}/verify.yml --pr 0 --head HEAD --base HEAD --validate-copy\` builds and launches the app and runs your validation command. Look at it in ${SIMULATOR}, sign in with the seeded account if it has one and look at the main screen.${s.testerNote ? ` ${s.testerNote}` : ""} Save a screenshot with \`gespann shot ${s.projectDir}/setup-proof.png\`.
 - \`gespann verify finish --recipe ${s.projectDir}/verify.yml\` tears it down cleanly. Leave nothing running: gespann starts the copy again on its own to check your recipe.
 
 Rules: do not commit, push or open pull requests. Do not use or ask for real production secrets, signing certificates or App Store accounts; simulator builds need no signing. Xcode and the iOS Simulator are installed; Docker may not be. When you are done, reply with how the app is launched, the seeded login if any, and what does not work in the simulator.

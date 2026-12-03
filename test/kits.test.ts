@@ -8,6 +8,9 @@ import { plan } from "../src/verify/plan.ts";
 import { setupPrompt, testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe, type RecipeError } from "../src/verify/recipe.ts";
 import { finish, prepare, type RunContext } from "../src/verify/run.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 const recipe = (uses: string, extra = "") => `
 version: 1
@@ -18,7 +21,7 @@ ${extra}
 env:
   up: 'echo "up $DATABASE_URL" >> "$GESPANN_WORK/order"'
   down: 'echo down >> "$GESPANN_WORK/order"'
-  url: http://127.0.0.1:3000/
+  url: $TEST_COPY_URL
 `;
 
 function problems(text: string): string[] {
