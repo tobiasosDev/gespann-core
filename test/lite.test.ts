@@ -351,3 +351,16 @@ test("launcher: start builds missing images and replaces an old container; stop 
   assert.match(out.at(-1)!, /volume gespann-lite-data\) and the sandboxes stay/);
   assert.throws(() => liteCommand("restart", {}, () => undefined, fake), /usage: gespann lite/);
 });
+
+test("MCP verify accepts Git branches and bases with non-ASCII names", async () => {
+  const { root, call } = setup();
+  const dir = repo(root);
+  git(dir, "branch", "-m", "docs/échantillon");
+  git(dir, "branch", "sortie/été", "main");
+  const result = await call("verify", { path: dir, base: "sortie/été", summary: "Pay button" });
+  assert.ok(!result.isError, result.content[0]?.text);
+  assert.equal(result.structuredContent.branch, "docs/échantillon");
+  assert.equal(result.structuredContent.base, "sortie/été");
+  const invalid = await call("verify", { path: dir, branch: "--help", summary: "Pay button" });
+  assert.match(invalid.content[0]!.text, /has no local branch/);
+});

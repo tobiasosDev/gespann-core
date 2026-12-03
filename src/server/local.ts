@@ -41,12 +41,10 @@ const under = (root: string, path: string) => {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 };
 
-/** Branch names as git allows them, minus a leading dash, so a name can never read as an option. */
-const BRANCH_RE = /^(?!-)[A-Za-z0-9._/@+-]{1,200}$/;
-
 async function branchSha(dir: string, branch: string): Promise<string | null> {
-  if (!BRANCH_RE.test(branch) || (await gitOr(dir, ["check-ref-format", `refs/heads/${branch}`])) === null) return null;
-  return gitOr(dir, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`]);
+  const ref = `refs/heads/${branch}`;
+  if (branch.startsWith("-") || (await gitOr(dir, ["check-ref-format", ref])) === null) return null;
+  return gitOr(dir, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`]);
 }
 
 /** What a verify call tests, read from the repository at the time of the call. */
@@ -85,7 +83,8 @@ export async function readTarget(root: string, input: { path?: unknown; branch?:
   })();
   if (!under(realRoot, source)) throw new LiteError(`${source} is outside ${root}, the folder gespann lite may read; restart it with gespann lite start --root <folder>`);
 
-  const checkedOut = await gitOr(source, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  const headRef = await gitOr(source, ["symbolic-ref", "--quiet", "HEAD"]);
+  const checkedOut = headRef?.startsWith("refs/heads/") ? headRef.slice("refs/heads/".length) : null;
   const branch = typeof input.branch === "string" && input.branch.trim() ? input.branch.trim() : checkedOut;
   if (!branch) throw new LiteError("HEAD is detached: give the branch to test");
   const head = await branchSha(source, branch);
