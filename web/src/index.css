@@ -35,8 +35,6 @@
 }
 
 @theme {
-  /* From here the sidebar shows project names; below it (down to md) it folds into a rail of icons. */
-  --breakpoint-sidebar: 90rem;
   /* From here the Runs page shows the side panel with the running run and the recent results. */
   --breakpoint-panel: 112.5rem;
   /* The type scale. Most of the app is text-body; secondary text, column headers and code are text-small;

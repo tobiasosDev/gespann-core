@@ -6,7 +6,7 @@ Read this before you change anything in `web/`. Pages compose the primitives bel
 
 The app wears the look of gespann.app, so the landing page and the product read as one system (cloud `docs/DESIGN.md` describes the landing side). By day cool paper, after dark indigo night; the sidebar is night indigo in both. Indigo is the one accent. Archivo carries the text, Geist Pixel only the page titles gespann names ("Projects", "Settings") and verdict words ("Failed" beside a run's title, the mark in `VerdictMark`), Fragment Mono what users copy. A user's own words (a PR title, a repository name) stay in Archivo.
 
-The theme follows the system. The switch at the foot of the sidebar (a single button in the rail) picks light or dark and is remembered in this browser (`localStorage` key `gespann-theme`, `web/src/theme.ts`). `web/public/theme.js` runs in the `<head>` before the first paint and sets the `dark` class, so a reload never flashes the other theme; it is a file, not inline, because the CSP allows no inline script. Changing the theme has no transition, so it also respects reduced motion.
+The theme follows the system. The switch at the foot of the sidebar (also in the phone's drawer) picks light or dark and is remembered in this browser (`localStorage` key `gespann-theme`, `web/src/theme.ts`). `web/public/theme.js` runs in the `<head>` before the first paint and sets the `dark` class, so a reload never flashes the other theme; it is a file, not inline, because the CSP allows no inline script. Changing the theme has no transition, so it also respects reduced motion.
 
 Customer media never sit straight on the tinted paper or night: every screenshot, recording, GIF, size cut, "all sizes" view, thumbnail and setup screenshot sits on a neutral `mat` (white by day, neutral grey by night) inside a `border-border` frame, and so does the gap before it loads, its letterbox bars and a broken file. One frame does this for all of them: `MediaImage`, `MediaVideo` and `MediaFrame` (`components/ui/media.tsx`); a new kind of media uses them and cannot land on the wrong ground. The public release notes page (`src/server/releases.ts`) uses the same mat. `test/browser/media.spec.mjs` walks every image and video of a completed run and of the notes page in both themes and checks the ground against the two mat values.
 
@@ -26,7 +26,7 @@ All in `web/src/index.css`. Use them by name; never write a colour or a font siz
 | Art | `art`, `art-ink`: the two colours of the dithered sign-in art and its credit line, the same in both themes. In dark the art itself swaps to `chariot-race-night.png` (paper turned night ink), so it is not the brightest thing on a dark screen. |
 | Type | `text-display` (gespann's page titles, with `font-display`), `text-title` (titles of a user's thing, dialog titles, parts of a page), `text-body` (almost everything), `text-small` (secondary text, column headers, code), `text-label` (badges, chart ticks) |
 | Fonts | `font-sans` (Archivo), `font-display` (Geist Pixel: page titles and verdict words only), `font-mono` (Fragment Mono: only what users copy, such as branches, ids, commands) |
-| Breakpoints | Tailwind's `sm` `md` `lg`, plus `sidebar` (90rem) and `panel` (112.5rem) |
+| Breakpoints | Tailwind's `sm` `md` `lg` (from `lg`, 1024 px, the sidebar shows), plus `panel` (112.5rem) |
 
 Light and dark use the same token names (`:root` and `.dark`), so a component never says which theme it is in. A scope can give its subtree other values under the same names: `.night` (the sidebar and the mobile drawer) does, so the sidebar's rows use `text-foreground`, `bg-accent` and `bg-primary` like any other. This works because the colours are declared `@theme inline`.
 
@@ -60,6 +60,19 @@ Pages never set colours: no hex, no `rgb()`, no palette colours (`bg-black`, `te
 - The PR comment's buttons (`web/public/badges/`, drawn by `commentBadges()` in `web/src/brand.ts`, rendered with `node scripts/render-brand.ts`) are indigo: filled "View in gespann", outlined video buttons, each with a `-dark` twin for GitHub's dark theme. The status icons keep GitHub's colours, which read on both of GitHub's backgrounds.
 - Mails are plain text.
 
+## Sidebar
+
+From 1024 px (`lg`) the sidebar is always there, 248 px wide, with names. Below that a top bar holds the menu (the same sidebar as a `Drawer`), the project switcher and "Needs a look" with its count, each one tap away. What the project area shows grows with the user:
+
+| Projects | Project area |
+|---|---|
+| none | "Add your first repository" |
+| 1 | the project's name and its four pages, no switcher |
+| 2 to 12 | every project, folding its pages in and out; a block per GitHub owner when there is more than one |
+| 13 and more | the switcher (search, recent projects first, `⌘K` or `Ctrl K`), the open project's pages, "All N projects" |
+
+"Needs a look" lists what wants a person now across projects, newest first, from `GET /api/attention` (`src/server/attention.ts`): pull requests whose latest run failed, was blocked or could not test, fork PRs that wait for a maintainer, failed setups. Paused projects and closed PRs are left out. Its heading sticks to the sidebar's edge while the list is out of view. A project shows a dot only when something is not as usual. The theme switch and the account stay at the foot.
+
 ## Primitives
 
 Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<file>.tsx`.
@@ -85,6 +98,8 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `Switch` | On or off, applied at once (a mail, the merge gate). Never a "Turn on" button. A native checkbox with `role="switch"`, so it also works in a form. |
 | `Checkbox` | A box saved with its form. Takes every native input attribute (`name`, `value`, `defaultChecked`, `required`, `form`). |
 | `Tabs` | Switches what one area shows (screenshots, video, log). For moving between pages use links. |
+| `Picker` | Find one of many by typing and jump to it: a search field over a list of options in a modal (the project switcher). The caller filters and says how many match in `status`. |
+| `Drawer` | Navigation over the page below 1024 px, from the left. Every link inside closes it; `focus` names what takes focus first. |
 | `Dialog` | A modal question. Render it only while open; `required` stops Escape from closing it. On close, focus goes back to the element that opened it. |
 | `Notice` | One sentence about what happened or what is in the way, inline: replaces `<p className="text-bad">`. |
 | `EmptyState` | Nothing here yet, and the one action that fills it. |

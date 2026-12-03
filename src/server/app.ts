@@ -26,6 +26,7 @@ import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches,
 import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
+import { attention } from "./attention.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
 import { APPROVE, applyGate, approve, GATE_LABEL, gated, matchesPull, neutralizeObsoleteCheck, offTarget, reconcileGateReleases, refreshComment, releaseAll, trackerTitles, withPrLock } from "./gate.ts";
@@ -756,6 +757,9 @@ export function createApp(d: AppDeps): Hono<Env> {
     });
     return c.json({ projects });
   });
+
+  // The sidebar's "Needs a look": what wants a person now, across the user's projects (attention.ts).
+  app.get("/api/attention", (c) => c.json(attention(db, me(c).id)));
 
   // Repositories come from what GitHub reported for this user at sign-in; installing the app on more
   // repositories sends the user through sign-in again (the app's setup URL), which refreshes the list.

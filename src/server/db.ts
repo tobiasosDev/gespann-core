@@ -2330,6 +2330,54 @@ export class Db {
     return Object.fromEntries(this.all<{ result: string; n: number }>(`select ${RUN_RESULT} as result, count(*) as n from runs where project_id = ?${match} group by 1`, ...args).map((r) => [r.result, r.n]));
   }
 
+  /**
+   * Of these projects, each open pull request (or lite branch) whose latest run that was not cancelled
+   * failed, was blocked, or broke off before a verdict: what the runs list puts under "Needs a look" and
+   * "Could not test" (web/src/runs.ts groupByPr), across projects, newest first. A PR that is merged or
+   * closed, or whose newest head waits for a maintainer, is not here.
+   */
+  attentionRuns(projectIds: number[]): Pick<Run, "id" | "project_id" | "pr" | "title" | "branch" | "status" | "outcome" | "conflict" | "created" | "finished">[] {
+    if (!projectIds.length) return [];
+    return this.all(
+      `select r.id, r.project_id, r.pr, r.title, r.branch, r.status, r.outcome, r.conflict, r.created, r.finished
+       from runs r
+       join (select max(id) as id from runs where project_id in (select value from json_each(?)) and status != 'cancelled' group by project_id, pr) l on l.id = r.id
+       where ${RUN_RESULT} in ('fail', 'blocked', 'error')
+         and not exists (select 1 from pulls u where u.project_id = r.project_id and u.pr = r.pr)
+         and not exists (select 1 from holds h where h.project_id = r.project_id and h.pr = r.pr and ${WAITING})
+       order by coalesce(r.finished, r.created) desc, r.id desc`,
+      JSON.stringify(projectIds),
+    );
+  }
+
+  /**
+   * Of these projects, the open pull requests whose newest head waits for a maintainer's `/gespann test`
+   * (fork.ts), with the newest title gespann knows for each. A head that has a run already does not wait.
+   */
+  approvalWaits(projectIds: number[]): { project_id: number; pr: number; title: string | null; at: string }[] {
+    if (!projectIds.length) return [];
+    return this.all(
+      `select h.project_id, h.pr, h.updated as at,
+         (select title from runs t where t.project_id = h.project_id and t.pr = h.pr and t.title is not null order by t.id desc limit 1) as title
+       from holds h
+       where h.project_id in (select value from json_each(?)) and ${WAITING}
+         and not exists (select 1 from pulls u where u.project_id = h.project_id and u.pr = h.pr)
+       order by h.updated desc`,
+      JSON.stringify(projectIds),
+    );
+  }
+
+  /** A run of these projects is queued or running. */
+  anyRunActive(projectIds: number[]): boolean {
+    if (!projectIds.length) return false;
+    return !!this.one("select 1 from runs where project_id in (select value from json_each(?)) and status in ('queued', 'running') limit 1", JSON.stringify(projectIds));
+  }
+
+  /** When the project's newest setup job ended (or was queued, if it has not ended). */
+  setupEnded(projectId: number): string | null {
+    return this.one<{ at: string | null }>("select coalesce(finished, created) as at from jobs where project_id = ? and kind = 'setup' order by id desc limit 1", projectId)?.at ?? null;
+  }
+
   updateRun(id: number, fields: Partial<Omit<Run, "id">>): void {
     const keys = Object.keys(fields);
     if (!keys.length) return;
@@ -2337,6 +2385,12 @@ export class Db {
     this.run(`update runs set ${keys.map((k) => `${k} = ?`).join(", ")} where id = ?`, ...values, id);
   }
 }
+
+/**
+ * The hold `h` waits for a maintainer: its head has a waiting check (app.ts waitForMaintainer) and no run yet.
+ * The run check matters because the wait is cleared only when the waiting check was created.
+ */
+const WAITING = "h.wait_head is not null and not exists (select 1 from runs w where w.project_id = h.project_id and w.pr = h.pr and w.head = h.wait_head)";
 
 /** What a run ended as, in SQL: the same order of rules as web/src/runs.ts `result`. */
 const RUN_RESULT = "(case when status in ('running', 'queued', 'cancelled') then status when coalesce(conflict, '') != '' then 'conflict' when status = 'failed' then 'error' when outcome = 'PASS' then 'pass' when outcome = 'BLOCKED' then 'blocked' when outcome = 'SKIP' then 'skip' else 'fail' end)";

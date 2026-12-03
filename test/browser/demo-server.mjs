@@ -46,7 +46,11 @@ export const runTitle = "Show a welcome heading";
 export const blockedTitle = "Greet signed-in users by name";
 export const releaseTitle = "What's new in gespann-demo";
 
-export async function startDemoServer({ role = "manage" } = {}) {
+/**
+ * `role`: the demo user's access to the repository. `extraProjects`: that many more repositories and projects for the same user (`acme/service-01` …, every
+ * third one under `labs`), each with one run; every fourth failed. For the sidebar's switcher.
+ */
+export async function startDemoServer({ role = "manage", extraProjects = 0 } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), "gespann-browser-"));
   const server = createServer();
   const config = loadConfig({ DATA_DIR: dataDir });
@@ -81,6 +85,19 @@ export async function startDemoServer({ role = "manage" } = {}) {
     db.confirmEmail(owner.id, "acceptance-tester@example.test");
     const session = randomUUID();
     db.createSession(session, owner.id);
+
+    const extraRepos = Array.from({ length: extraProjects }, (_, i) => {
+      const n = String(i + 1).padStart(2, "0");
+      return { repo_id: 90_000 + i, installation_id: repoAccess[0].installation_id, account: i % 3 === 2 ? "labs" : "acme", full_name: `${i % 3 === 2 ? "labs" : "acme"}/service-${n}`, private: true, default_branch: "main" };
+    });
+    if (extraRepos.length) db.setRepos(owner.id, [...repoAccess, ...extraRepos].map((repo) => ({ ...repo, role })));
+    for (const [i, r] of extraRepos.entries()) {
+      const id = db.createProject({ owner_id: owner.id, installation_id: r.installation_id, repo: r.full_name, repo_id: r.repo_id, default_branch: "main" });
+      db.updateProject(id, { active: 1, setup: "ready" });
+      const when = `${mergedDay}T${String(10 + (i % 10)).padStart(2, "0")}:00:00.000Z`;
+      db.sql.prepare("insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, token, files, created, started, finished) values (?, ?, ?, ?, ?, 'main', 'done', ?, ?, '[]', ?, ?, ?)")
+        .run(id, 100 + i, `Change ${i + 1}`, head, base, i % 4 === 0 ? "FAIL" : "PASS", randomUUID().replaceAll("-", ""), when, when, when);
+    }
 
     const [repo] = repoAccess;
     // The GitHub fake detects branch support under /app in the acceptance container.

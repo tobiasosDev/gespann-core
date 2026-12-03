@@ -12,6 +12,7 @@ import {
   Chip,
   DataTable,
   Dialog,
+  Drawer,
   EmptyState,
   ErrorState,
   Field,
@@ -28,6 +29,7 @@ import {
   OutcomeBadge,
   OutcomeIcon,
   PageHeader,
+  Picker,
   RadioList,
   Section,
   Segmented,
@@ -61,6 +63,8 @@ const PRS: Pr[] = [
   { pr: 404, title: "Retry webhooks", outcome: "running", took: "1 min 10 s" },
 ];
 
+const PICKS = ["acme/admin-console", "acme/checkout-web", "acme/payments-api", "labs/checkout-web", "labs/search-service"];
+
 function Spec({ id, name, use, children }: { id: string; name: string; use: string; children: React.ReactNode }) {
   return (
     <section id={id} aria-labelledby={`${id}-h`} className="scroll-mt-6 border-t border-border pt-6 pb-10">
@@ -88,6 +92,8 @@ const SECTIONS = [
   ["tabs", "Tabs"],
   ["states", "States"],
   ["dialog", "Dialog"],
+  ["picker", "Picker"],
+  ["drawer", "Drawer"],
   ["text", "Mono, Log"],
   ["media", "MediaImage, MediaFrame"],
 ] as const;
@@ -102,6 +108,10 @@ function Gallery() {
   const [tick, setTick] = useState(true);
   const [tab, setTab] = useState<"shots" | "video" | "log">("shots");
   const [dialog, setDialog] = useState(false);
+  const [picker, setPicker] = useState(false);
+  const [pick, setPick] = useState("");
+  const [picked, setPicked] = useState("");
+  const [drawer, setDrawer] = useState(false);
   const [filter, setFilter] = useState("");
   const [submitted, setSubmitted] = useState("");
   return (
@@ -433,6 +443,44 @@ function Gallery() {
                 </>
               }
             />
+          )}
+        </Spec>
+
+        <Spec id="picker" name="Picker" use="Find one of many by typing and jump to it (the project switcher). Arrows, Page keys, Enter, Escape; focus goes back where it was.">
+          <div className="flex flex-wrap items-center gap-3">
+            <Button variant="outline" onClick={() => setPicker(true)}>
+              Find a project…
+            </Button>
+            {picked && <span className="text-body text-muted-foreground">Opened {picked}</span>}
+          </div>
+          {picker && (
+            <Picker
+              label="Switch project"
+              field="Find a project"
+              placeholder="Find a project"
+              query={pick}
+              onQuery={setPick}
+              status={`${PICKS.filter((r) => r.includes(pick.trim().toLowerCase())).length} projects`}
+              empty="Nothing is called that. Try part of the repository name."
+              groups={[{ key: "all", title: null, items: PICKS.filter((r) => r.includes(pick.trim().toLowerCase())).map((r) => ({ id: r, label: r, current: r === "acme/checkout-web", end: r === "acme/admin-console" ? <span className="text-small text-bad">Failed</span> : undefined })) }]}
+              footer="↑ ↓ to move, Enter to open, Esc to close."
+              onPick={(id) => {
+                setPicked(id);
+                setPicker(false);
+              }}
+              onClose={() => setPicker(false)}
+            />
+          )}
+        </Spec>
+
+        <Spec id="drawer" name="Drawer" use="Navigation over the page on narrow screens. Escape, the close button and a tap beside it close it; so does every link inside.">
+          <Button variant="outline" onClick={() => setDrawer(true)}>
+            Open the drawer
+          </Button>
+          {drawer && (
+            <Drawer label="Navigation" className="night p-4 pt-14" onClose={() => setDrawer(false)}>
+              <p className="text-body">The sidebar's content goes here.</p>
+            </Drawer>
           )}
         </Spec>
 

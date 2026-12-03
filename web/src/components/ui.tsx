@@ -14,3 +14,5 @@ export * from "./ui/states.tsx";
 export * from "./ui/table.tsx";
 export * from "./ui/tabs.tsx";
 export * from "./ui/text.tsx";
+export * from "./ui/drawer.tsx";
+export * from "./ui/picker.tsx";

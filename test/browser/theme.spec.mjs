@@ -69,13 +69,18 @@ test("a picked theme wins over the system, is remembered and paints first", asyn
   expect(await metas()).toEqual(["(prefers-color-scheme: light) #eeefe9", "(prefers-color-scheme: dark) #121126"]);
 });
 
-test("the rail switches the theme on a laptop", async ({ page, demo }) => {
-  await page.setViewportSize({ width: 1280, height: 800 });
+test("the theme switch keeps its place at the sidebar's foot on a 1024 px laptop and in the phone's drawer", async ({ page, demo }) => {
+  await page.setViewportSize({ width: 1024, height: 768 });
   await page.emulateMedia({ colorScheme: "dark" });
   await page.goto(`${demo.baseURL}/projects`);
-  await page.getByRole("button", { name: /^Theme: Same as system/ }).click();
+  await page.getByRole("complementary", { name: "Sidebar" }).getByRole("radiogroup", { name: "Theme" }).getByRole("radio", { name: "Light" }).click();
   expect(await isDark(page)).toBe(false);
   expect(await page.evaluate(() => localStorage.getItem("gespann-theme"))).toBe("light");
+
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await page.getByRole("dialog", { name: "Navigation" }).getByRole("radio", { name: "Dark" }).click();
+  expect(await isDark(page)).toBe(true);
 });
 
 test("text does not move when the fonts arrive", async ({ page, demo }) => {

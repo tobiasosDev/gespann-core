@@ -249,6 +249,30 @@ export interface ProjectRow {
   last?: RunRow;
 }
 
+/** What wants a person now, across the user's projects: the sidebar's "Needs a look" (src/server/attention.ts). */
+export type AttentionKind = "fail" | "blocked" | "error" | "approval" | "setup";
+
+export interface AttentionItem {
+  kind: AttentionKind;
+  project: number;
+  repo: string;
+  run?: number;
+  pr?: number;
+  branch?: string | null;
+  title?: string | null;
+  at: string;
+}
+
+export interface Attention {
+  /** Newest first, at most 50. */
+  items: AttentionItem[];
+  total: number;
+  /** Per project id: how many items, and the heaviest kind. */
+  projects: Record<string, { count: number; worst: AttentionKind }>;
+  /** Something runs, so the list may change soon. */
+  busy: boolean;
+}
+
 export interface JobRow {
   id: number;
   kind: "login" | "setup" | "run" | "suggest" | "release";

@@ -16,7 +16,7 @@ import { SettingsPage } from "./pages/Settings.tsx";
 import { SignIn } from "./pages/SignIn.tsx";
 
 /** `wide` lets a page use the width of a wide screen (the runs and a run, report beside its proof); forms keep a readable width. */
-function Shell({ me, section, projects, wide, title, children }: { me: Me; section: Section; projects: ProjectRow[] | null; wide?: boolean; title: string; children: React.ReactNode }) {
+function Shell({ me, section, projects, failed, retry, wide, title, children }: { me: Me; section: Section; projects: ProjectRow[] | null; failed: boolean; retry: () => void; wide?: boolean; title: string; children: React.ReactNode }) {
   return (
     <div className="min-h-screen">
       <title>{title}</title>
@@ -31,8 +31,8 @@ function Shell({ me, section, projects, wide, title, children }: { me: Me; secti
       >
         Skip to content
       </a>
-      <Sidebar me={me} section={section} projects={projects} />
-      <main id="main" className="px-4 py-6 outline-none md:ml-[60px] md:px-8 sidebar:ml-72">
+      <Sidebar me={me} section={section} projects={projects} failed={failed} retry={retry} />
+      <main id="main" className="px-4 py-6 outline-none md:px-8 lg:ml-62">
         <div className={wide ? "mx-auto max-w-[1680px]" : "mx-auto max-w-5xl"}>
           <StaleBanner />
           {children}
@@ -114,7 +114,7 @@ function Signed({ me, path }: { me: Me; path: string }) {
     title = NOT_FOUND;
   }
   return (
-    <Shell me={me} section={section} projects={projects} title={title} wide={(path.startsWith("/projects/") && section.kind === "project" && section.tab === "runs") || path.startsWith("/runs/")}>
+    <Shell me={me} section={section} projects={projects} failed={!data && error !== null} retry={() => void reload()} title={title} wide={(path.startsWith("/projects/") && section.kind === "project" && section.tab === "runs") || path.startsWith("/runs/")}>
       {page}
       {askEmail && <EmailDialog onDone={() => setAskEmail(false)} />}
     </Shell>

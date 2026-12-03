@@ -63,3 +63,8 @@
     box-shadow: inset 0 0 0 1.5px var(--info);
   }
 }
+
+/* Picker: its search field marks focus with the line under the whole row (picker.tsx). */
+.ui-picker-field:focus-visible {
+  outline: none;
+}

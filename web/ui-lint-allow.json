@@ -1,6 +1,5 @@
 {
   "src/App.tsx": [
-    ["arbitrary","md:ml-[60px]","<main id=\"main\" className=\"px-4 py-6 outline-none md:ml-[60px] md:px-8 sidebar:ml-72\">"],
     ["arbitrary","max-w-[1680px]","<div className={wide ? \"mx-auto max-w-[1680px]\" : \"mx-auto max-w-5xl\"}>"]
   ],
   "src/components/EmailDialog.tsx": [
@@ -46,19 +45,6 @@
     ["arbitrary","pb-[max(0.75rem,env(safe-area-inset-bottom))]","<div className=\"shrink-0 border-t border-stage-foreground/10 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]\">"],
     ["arbitrary","[overflow-wrap:anywhere]","<span className=\"min-w-0 [overflow-wrap:anywhere]\">{shot.caption}</span>"],
     ["control","<button","<button"]
-  ],
-  "src/components/Sidebar.tsx": [
-    ["arbitrary","w-[calc(100%-0.875rem)]","indent && \"ml-3.5 w-[calc(100%-0.875rem)] pl-3\","],
-    ["control","<button","<button type=\"button\" className={cn(rowClass(), \"cursor-pointer\")} aria-expanded={open} title={`${p.repo}, ${DOT_LABEL[projectDot(p)]}`} aria-label={p.repo} onClick={() => toggle(p.id)}>"],
-    ["arbitrary","before:left-[1.125rem]","<div className=\"relative mt-0.5 mb-1.5 space-y-0.5 before:absolute before:top-0 before:bottom-0 before:left-[1.125rem] before:w-px before:bg-border\">"],
-    ["control","<button","{!me.lite && <button"],
-    ["arbitrary","w-[60px]","<aside className=\"night fixed inset-y-0 left-0 z-20 hidden w-[60px] border-r border-border md:block sidebar:hidden\">"],
-    ["control","<button","<button"],
-    ["control","<button","<button className=\"-ml-1 cursor-pointer rounded p-1 hover:bg-accent\" aria-label=\"Open navigation\" aria-expanded={open} onClick={() => setOpen(true)}>"],
-    ["control","<dialog","<dialog"],
-    ["control","<button","<button className=\"absolute inset-0 cursor-default bg-scrim/50\" aria-label=\"Close navigation\" tabIndex={-1} onClick={() => setOpen(false)} />"],
-    ["arbitrary","max-w-[85vw]","<div className=\"night absolute inset-y-0 left-0 w-72 max-w-[85vw] border-r border-border shadow-xl\" onClick={(e) => (e.target as HTMLElement).closest(\"a\") && setOpen(false)}>"],
-    ["control","<button","<button autoFocus className=\"absolute top-3.5 right-3 cursor-pointer rounded p-1 text-muted-foreground hover:bg-accent\" aria-label=\"Close navigation\" onClick={() => setOpen(false)}>"]
   ],
   "src/components/TargetBranches.tsx": [
     ["control","<button","<button"],
