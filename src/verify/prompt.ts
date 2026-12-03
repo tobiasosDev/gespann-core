@@ -84,7 +84,7 @@ function retestRules(t: TesterInput, r: Retest): string[] {
     "The copy blocked these checks, and gespann has fixed it for them. Use each original ID, screen size, flag and state. For a check without an ID, keep its exact expectation:",
     ...r.checks.map((c) => `- ${c.expect}${c.id ? ` (ID ${c.id})` : ""}${c.flag && c.state ? ` (flag ${c.flag}, ${c.state})` : ""}. Before: ${c.observed}${c.fix ? ` The copy lacked: ${c.fix}` : ""}`),
     ...(r.failures?.length ? [
-      "Check whether any earlier failure depended on the same broken service or data. Rerun only those failures in the original state. If a rerun passes, explain how the repair fixed it in observed, attach a fresh screenshot, and set repairedGap to the ID (or exact expectation without an ID) of the blocked check you also passed with fresh proof. Keep the original check IDs.",
+      "Check whether any earlier failure depended on the same broken service or data. Rerun only those failures in the original state. If a rerun passes, explain how the repair fixed it in observed, attach a fresh screenshot, and set repairedGap to the ID (or exact expectation without an ID) of the blocked check you also passed with fresh proof. Keep the original check IDs. Capture each proof with gespann shot while that check is running in progress.json, even when both screens look the same.",
       ...r.failures.map((c) => `- ${c.expect} (ID ${c.id ?? "absent"}${c.flag ? `, flag ${c.flag} ${c.state}` : ""}): ${c.observed}`),
     ] : []),
     ...(r.goals.length ? [`Of the issue goals, judge only ${r.goals.join(", ")}; the first test judged the others.`] : t.issues?.length ? ["The first test judged every issue goal: write no goals."] : []),

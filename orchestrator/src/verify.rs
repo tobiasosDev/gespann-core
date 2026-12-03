@@ -596,8 +596,8 @@ fn noted(e: &Value, prefix: &str) -> Value {
 
 /// The first test's result split into what stands and what the second test runs again: every check, goal
 /// and target image that passed or failed stands, with its proof (a real failure is never tested away),
-/// and only the blocked ones are tested again. `None` when the first test has no clean verdict, blocked no
-/// check, or nothing of it stands: the second test then runs in full.
+/// and only the blocked ones are tested again. A clean first verdict with any blocked check always
+/// carries its obligations, even if nothing passed or failed yet.
 pub fn settle(first: &Value) -> Option<Settled> {
     if !clean(first) {
         return None;
