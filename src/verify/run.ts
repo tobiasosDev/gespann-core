@@ -113,10 +113,9 @@ export function takeKeys(file: string | undefined, names: string[], environ: Nod
 }
 
 /** Files the PR changes (`base...head`); null when git cannot tell. */
-export function changedFiles(root: string, base: string, head: string, timeout = 60_000): string[] | null {
+export function changedFiles(root: string, base: string, head: string): string[] | null {
   // NUL-separated: git would quote unusual names line by line.
-  if (timeout <= 0) return null;
-  const r = spawnSync("git", ["-C", root, "diff", "--name-only", "--no-renames", "-z", `${base}...${head}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: Math.min(60_000, Math.ceil(timeout)) });
+  const r = spawnSync("git", ["-C", root, "diff", "--name-only", "--no-renames", "-z", `${base}...${head}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 60_000 });
   return r.status === 0 ? r.stdout.split("\0").filter(Boolean) : null;
 }
 
@@ -175,11 +174,10 @@ const proxyFile = (ctx: RunContext, a: Access, ext: string) => join(ctx.work, `p
  * the key over stdin (never an argument, a file or the environment of a recipe command), and adds the
  * proxy's address to $GESPANN_ENV under the variable the app reads. Returns why one did not start.
  */
-async function proxiesUp(ctx: RunContext, r: Recipe, state: State, keys: Record<string, string>, modes: Map<string, ProxyConfig["live"]>, deadline: number): Promise<string | undefined> {
+async function proxiesUp(ctx: RunContext, r: Recipe, state: State, keys: Record<string, string>, modes: Map<string, ProxyConfig["live"]>): Promise<string | undefined> {
   const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
   for (const a of r.access) {
     if (!a.proxy) continue;
-    if (!left(deadline)) return "setup timed out before starting the recording proxy";
     const mode = modes.get(a.name) ?? "none";
     const cfg: ProxyConfig = {
       name: a.about,
@@ -210,12 +208,11 @@ async function proxiesUp(ctx: RunContext, r: Recipe, state: State, keys: Record<
     state.services.push({ name: `proxy ${a.name}`, pid: child.pid });
     save(ctx, state);
     let url = "";
-    const until = Math.min(deadline, performance.now() + 15_000);
+    const until = performance.now() + 15_000;
     while (left(until) && !url && alive(child.pid as number)) {
       if (existsSync(urlFile)) url = readFileSync(urlFile, "utf8").trim();
       if (!url) await sleep(Math.min(100, left(until)));
     }
-    if (!left(deadline)) return `setup timed out waiting for the recording proxy for ${a.about}`;
     if (!url) return `the recording proxy for ${a.about} did not start (log: ${proxyFile(ctx, a, "log")})`;
     appendFileSync(envFile(ctx), `${a.proxy.url}=${url}\n`);
     log(ctx, `✓ recording proxy for ${a.about} at ${url} (${mode === "none" ? "recordings only" : mode === "all" ? "every call real" : "real on a miss"})`);
@@ -428,9 +425,9 @@ async function captureSetup(ctx: RunContext, state: State | undefined, name: str
   return result;
 }
 
-async function runStep(ctx: RunContext, step: Step, deadline: number, state?: State): Promise<{ ok: boolean; timedOut: boolean; stdout: string }> {
+async function runStep(ctx: RunContext, step: Step, timeoutMs: number, state?: State): Promise<{ ok: boolean; timedOut: boolean; stdout: string }> {
   log(ctx, `▶ ${step.name}`);
-  const r = await captureSetup(ctx, state, step.name, ["-c", step.run], env(ctx), left(deadline));
+  const r = await captureSetup(ctx, state, step.name, ["-c", step.run], env(ctx), timeoutMs);
   if (r.stdout) appendFileSync(logFile(ctx), scrub(r.stdout));
   if (r.stderr) appendFileSync(logFile(ctx), scrub(r.stderr));
   const expired = timedOut(r);
@@ -540,16 +537,15 @@ async function stopGroups(groups: ProcessGroup[]): Promise<ProcessGroup[]> {
  * Starts the mirror (`gespann mirror`) in the background like a service, so teardown stops it, and
  * waits for its URL. Undefined when it does not start: the tester then goes through the sizes one by one.
  */
-async function mirrorUp(ctx: RunContext, state: State, url: string, viewports: Viewport[], deadline: number): Promise<string | undefined> {
+async function mirrorUp(ctx: RunContext, state: State, url: string, viewports: Viewport[]): Promise<string | undefined> {
   const out = join(ctx.work, "mirror.json");
   const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
   const command = [process.execPath, bin, "mirror", "--url", url, "--sizes", viewports.map((v) => v.id).join(","), "--notes", join(ctx.work, "mirror-notes.txt"), "--layout", join(ctx.work, MIRROR_LAYOUT), "--out", out];
-  if (!left(deadline)) return undefined;
   const pid = background(ctx, "mirror", `exec ${command.map(shellQuote).join(" ")}`);
   if (!pid) return undefined;
   state.services.push({ name: "mirror", pid });
   save(ctx, state);
-  const until = Math.min(deadline, performance.now() + 15_000);
+  const until = performance.now() + 15_000;
   for (; left(until) && alive(pid); await sleep(Math.min(200, left(until)))) {
     if (!existsSync(out)) continue;
     try {
@@ -576,18 +572,17 @@ function kitSheet(uses: KitUse[], vars: NodeJS.ProcessEnv): string {
  * Starts one background service and waits for its `ready` check. Returns why it did not come up, or
  * nothing. A check that never passed leaves its last output in the log.
  */
-async function startService(ctx: RunContext, state: State, s: Service, deadline: number): Promise<string | undefined> {
-  if (!left(deadline)) return `setup timed out before starting service "${s.name}"`;
+async function startService(ctx: RunContext, state: State, s: Service): Promise<string | undefined> {
   const pid = background(ctx, s.name, s.run);
   if (!pid) return `service "${s.name}" could not start`;
   state.services.push({ name: s.name, pid });
   save(ctx, state);
   if (!s.ready) return undefined;
-  const until = Math.min(deadline, performance.now() + s.readyTimeout * 1000);
+  const until = performance.now() + s.readyTimeout * 1000;
   let last = "";
   while (left(until) && alive(pid)) {
-    const check = await captureSetup(ctx, state, `${s.name} readiness check`, ["-c", s.ready], env(ctx), Math.min(30_000, left(until)), 4096);
-    if (!check.error && check.status === 0 && alive(pid) && left(until)) {
+    const check = await captureSetup(ctx, state, `${s.name} readiness check`, ["-c", s.ready], env(ctx), Math.max(100, Math.min(30_000, left(until))), 4096);
+    if (!check.error && check.status === 0 && alive(pid)) {
       log(ctx, `✓ ${s.name} ready`);
       return undefined;
     }
@@ -596,7 +591,6 @@ async function startService(ctx: RunContext, state: State, s: Service, deadline:
     await sleep(Math.min(1000, left(until)));
   }
   if (last) appendFileSync(logFile(ctx), `${scrub(last)}\n`);
-  if (!left(deadline)) return `setup timed out waiting for service "${s.name}"`;
   return alive(pid) ? `service "${s.name}" was not ready within ${s.readyTimeout} s` : `service "${s.name}" stopped before it was ready (log ${join(ctx.work, `${stepFileName(s.name)}.log`)})`;
 }
 
@@ -626,17 +620,20 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
       if (file === "env" || file === DATA_FILE || file.endsWith(".exit") || file.endsWith(".exit.tmp")) rmSync(join(ctx.work, file), { force: true });
     }
   }
-  const deadline = performance.now() + r.timeout * 60_000;
   const state: State = { services: [], alongside: [] };
   save(ctx, state);
   // `gespann verify flag` runs recipe commands for this run later, from the work dir alone.
   writeJson(join(ctx.work, "context.json"), ctx);
-  const plain = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head, left(deadline)) : [], fork);
+  const plain = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
   const modes = new Map(r.access.map((a, i) => [a.name, proxyMode(a, plain[i] as AccessUse, keys, fork)]));
   const uses = plain.map((u, i) => (r.access[i]?.proxy ? proxyWhy(r.access[i] as Access, u, modes.get(u.name) ?? "none") : u));
   writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(uses, null, 2)}\n`);
   for (const u of uses) log(ctx, `${u.real ? "real" : "fake"} ${u.about} (${u.name}): ${u.why}`);
   useAccess(ctx, r, keys);
+  const deadline = performance.now() + r.timeout * 60_000;
+  // Each foreground command gets the remaining time or one second, whichever is greater.
+  // Readiness has its own limits. The recipe's finite list of stages bounds the total wait.
+  const stepTime = () => Math.max(1000, left(deadline));
   const fail = async (error: string): Promise<Prepared> => {
     log(ctx, `✗ ${error}`);
     const errors = await teardown(ctx, r);
@@ -646,15 +643,15 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     return prepared;
   };
   const stepError = async (step: Step, label: string): Promise<string | undefined> => {
-    const result = await runStep(ctx, step, deadline, state);
+    const result = await runStep(ctx, step, stepTime(), state);
     return result.ok ? undefined : `${label} ${result.timedOut ? "timed out" : "failed"}`;
   };
 
-  const proxyError = await proxiesUp(ctx, r, state, keys, modes, deadline);
+  const proxyError = await proxiesUp(ctx, r, state, keys, modes);
   if (proxyError) return fail(proxyError);
 
   for (const u of r.uses) {
-    const error = await startService(ctx, state, { name: kitService(u.kit), run: u.run, ready: u.ready, readyTimeout: u.readyTimeout }, deadline);
+    const error = await startService(ctx, state, { name: kitService(u.kit), run: u.run, ready: u.ready, readyTimeout: u.readyTimeout });
     if (error) return fail(error.replace(/^service/, "building block"));
     if (u.once) {
       const seed = await stepError({ name: `${kitService(u.kit)} seed`, run: u.once }, `the seed of building block "${u.kit}"`);
@@ -669,17 +666,16 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   }
 
   for (const s of r.services) {
-    const error = await startService(ctx, state, s, deadline);
+    const error = await startService(ctx, state, s);
     if (error) return fail(error);
   }
 
   if (r.flags) {
-    const f = await runStep(ctx, { name: "feature flags", run: r.flags.run }, deadline, state);
+    const f = await runStep(ctx, { name: "feature flags", run: r.flags.run }, stepTime(), state);
     if (!f.ok) return fail(`the feature-flag step ${f.timedOut ? "timed out" : "failed"}`);
     writeFileSync(join(ctx.work, "flags.md"), f.stdout);
   }
 
-  if (!left(deadline)) return fail("setup timed out before env.up");
   state.upDone = true;
   save(ctx, state);
   const upError = await stepError({ name: "environment up", run: r.env.up }, "env.up");
@@ -688,12 +684,11 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   if (!isCopyUrl(url)) return fail(`env.url resolved to ${JSON.stringify(url)}, not a URL (http(s)://… or ios-simulator://<bundle id>)`);
   state.url = url;
   if (data) {
-    const loaded = await loadData(ctx, r, state, data, deadline);
+    const loaded = await loadData(ctx, r, state, data, stepTime());
     if (loaded) return fail(loaded);
   }
 
   for (const [index, a] of r.alongside.entries()) {
-    if (!left(deadline)) return fail(`setup timed out before starting alongside check "${a.name}"`);
     const statusFile = join(ctx.work, `alongside-${index + 1}.exit`);
     const temp = shellQuote(`${statusFile}.tmp`);
     const pid = background(ctx, a.name, `(${a.run}); echo $? > ${temp} && mv -f -- ${temp} ${shellQuote(statusFile)}`);
@@ -702,8 +697,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     save(ctx, state);
   }
   save(ctx, state);
-  const mirror = viewports.length > 1 ? await mirrorUp(ctx, state, url, viewports, deadline) : undefined;
-  if (!left(deadline)) return fail("setup timed out before the copy was ready");
+  const mirror = viewports.length > 1 ? await mirrorUp(ctx, state, url, viewports) : undefined;
   log(ctx, `✓ copy is up at ${url}`);
   const prepared: Prepared = { ok: true, url, ...(mirror ? { mirror } : {}) };
   writeJson(preparedFile(ctx), prepared);
@@ -715,7 +709,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
  * recipe's environment without any service key, and copies the states it lists (`data.json` next to
  * it) to the work dir. Returns why it failed, or nothing.
  */
-async function loadData(ctx: RunContext, r: Recipe, state: State, script: string, deadline: number): Promise<string | undefined> {
+async function loadData(ctx: RunContext, r: Recipe, state: State, script: string, timeoutMs: number): Promise<string | undefined> {
   const file = resolve(script);
   if (!existsSync(file)) return `the data script ${file} does not exist`;
   const list = join(dirname(file), DATA_FILE);
@@ -723,7 +717,7 @@ async function loadData(ctx: RunContext, r: Recipe, state: State, script: string
   if (!states.length || states.length !== entries(list)) return `${list} must list every data state, each with what and source`;
   const keyless = Object.fromEntries(r.access.map((a) => [a.name, undefined]));
   log(ctx, `▶ data for this test (${states.length} ${states.length === 1 ? "state" : "states"})`);
-  const res = await captureSetup(ctx, state, "repair data script", [file], { ...env(ctx), ...keyless }, left(deadline));
+  const res = await captureSetup(ctx, state, "repair data script", [file], { ...env(ctx), ...keyless }, timeoutMs);
   if (res.stdout) appendFileSync(logFile(ctx), scrub(res.stdout));
   if (res.stderr) appendFileSync(logFile(ctx), scrub(res.stderr));
   if (timedOut(res)) return "the data script timed out";
@@ -756,13 +750,12 @@ export function readDataStates(file: string): DataState[] {
   }
 }
 
-// One independent allowance for all cleanup commands. The group-stop grace periods are bounded too.
+// Each cleanup command gets its full allowance even when an earlier command timed out.
 const CLEANUP_MS = 10 * 60_000;
 
 async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   const s = load(ctx);
   if (s?.tornDown) return [];
-  const deadline = performance.now() + CLEANUP_MS;
   const errors: string[] = [];
   const stop = async (groups: ProcessGroup[]) => {
     const pending = await stopGroups(groups);
@@ -779,7 +772,7 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   }
 
   if (s ? s.upDone : environmentMayBeUp(ctx)) {
-    const down = await runStep(ctx, { name: "environment down", run: r.env.down }, deadline);
+    const down = await runStep(ctx, { name: "environment down", run: r.env.down }, CLEANUP_MS);
     if (!down.ok) errors.push(down.timedOut ? "cleanup status unknown: env.down timed out" : "env.down failed");
     else if (s) s.upDone = false;
   }
@@ -790,12 +783,12 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   }
   // `docker rm` whether or not the block came up: a container must never outlive its run.
   for (const u of r.uses) {
-    const result = await runCaptured("bash", ["-c", u.stop], { cwd: ctx.root, env: env(ctx), timeout: Math.min(60_000, left(deadline)) });
+    const result = await runCaptured("bash", ["-c", u.stop], { cwd: ctx.root, env: env(ctx), timeout: 60_000 });
     if (timedOut(result)) errors.push(`cleanup status unknown: removing building block "${u.kit}" timed out`);
     else if (result.error || result.status !== 0) errors.push(`building block "${u.kit}" was not removed`);
   }
   for (const c of r.cleanup) {
-    const result = await runStep(ctx, c, deadline);
+    const result = await runStep(ctx, c, CLEANUP_MS);
     if (result.timedOut) errors.push(`cleanup status unknown: cleanup "${c.name}" timed out`);
     else if (!result.ok) errors.push(`cleanup "${c.name}" failed`);
   }

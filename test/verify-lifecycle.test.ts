@@ -37,7 +37,7 @@ cleanup:
   assert.equal(existsSync(join(c.work, "cleaned")), true);
 });
 
-test("service readiness shares the setup deadline", async (t) => {
+test("service readiness stops at its own limit", async (t) => {
   const c = context(t);
   const r = parseRecipe(BASE + `
 timeout: 0.005
@@ -45,13 +45,101 @@ services:
   - name: worker
     run: sleep 30
     ready: "false"
-    readyTimeout: 2
+    readyTimeout: 0.6
 `);
   const started = performance.now();
   const result = await prepare(c, r);
   assert.equal(result.ok, false);
-  assert.match(result.error ?? "", /setup timed out.*worker/);
+  assert.match(result.error ?? "", /service "worker" was not ready within 0.6 s/);
   assert.ok(performance.now() - started < 1600);
+});
+
+test("the committed verify recipe keeps the one-second minimum per setup command", async (t) => {
+  const c = context(t);
+  const r = parseRecipe(readFileSync(new URL("../.gespann/verify.yml", import.meta.url), "utf8"));
+  r.timeout = 0.00001;
+  r.access = [];
+  r.setup = r.setup.map((step) => ({ ...step, run: 'echo setup >> "$GESPANN_WORK/order"' }));
+  r.services = r.services.map((service) => ({ ...service, run: "exec sleep 30", ready: "true" }));
+  assert.ok(r.flags);
+  r.flags.run = ":";
+  r.env.up = 'echo WEB_URL=http://localhost:3000 >> "$GESPANN_ENV"';
+  r.env.down = ":";
+  try {
+    assert.deepEqual(await prepare(c, r), { ok: true, url: "http://localhost:3000" });
+    assert.equal(readFileSync(join(c.work, "order"), "utf8"), "setup\n".repeat(r.setup.length));
+  } finally {
+    assert.deepEqual((await finish(c, r, 0)).teardownErrors, []);
+  }
+});
+
+test("the fixture recipe can start its service and run flags and env.up after the setup deadline", async (t) => {
+  const c = context(t);
+  const r = parseRecipe(readFileSync(new URL("../.gespann/fixture-recipe.yml", import.meta.url), "utf8"));
+  r.timeout = 0.01;
+  r.setup[0]!.run = ":";
+  r.services[0]!.run = 'sleep 0.8; echo DEMO_URL=http://localhost:3000 >> "$GESPANN_ENV"; exec sleep 30';
+  r.env.up = 'test "$DEMO_URL" = http://localhost:3000';
+  try {
+    assert.deepEqual(await prepare(c, r), { ok: true, url: "http://localhost:3000" });
+    assert.match(readFileSync(join(c.work, "flags.md"), "utf8"), /new-welcome starts off/);
+  } finally {
+    assert.deepEqual((await finish(c, r, 0)).teardownErrors, []);
+  }
+});
+
+test("the documented recipe can wait for multiple kits before setup", async (t) => {
+  const c = context(t);
+  const example = readFileSync(new URL("../docs/recipe.md", import.meta.url), "utf8").split("```yaml\n")[1]?.split("```")[0];
+  assert.ok(example);
+  const r = parseRecipe(example);
+  r.timeout = 0.01;
+  for (const kit of r.uses) {
+    kit.run = "exec sleep 30";
+    kit.ready = "sleep 0.4";
+    kit.stop = ":";
+  }
+  r.setup = r.setup.map((step) => ({ ...step, run: ":" }));
+  r.services[0]!.run = "exec sleep 30";
+  r.services[0]!.ready = "true";
+  r.flags!.run = "true";
+  r.env.up = 'echo WEB_URL=http://localhost:3000 >> "$GESPANN_ENV"';
+  r.env.down = ":";
+  r.alongside[0]!.run = "true";
+  r.cleanup[0]!.run = "true";
+  try {
+    assert.deepEqual(await prepare(c, r), { ok: true, url: "http://localhost:3000" });
+  } finally {
+    assert.deepEqual((await finish(c, r, 2000)).teardownErrors, []);
+  }
+});
+
+test("a timed-out env.down leaves time for building-block removal and recipe cleanup", async (t) => {
+  const c = context(t);
+  const r = parseRecipe(BASE.replace('down: "true"', 'down: "exec sleep 30"') + `
+uses: [postgres]
+cleanup:
+  - { name: tidy, run: 'echo cleanup >> "$GESPANN_WORK/order"' }
+`);
+  r.uses[0]!.stop = 'echo stop >> "$GESPANN_WORK/order"';
+  mkdirSync(c.work);
+  writeFileSync(join(c.work, "state.json"), '{"services":[],"alongside":[],"upDone":true}');
+
+  // Advance the monotonic clock when env.down's timer fires without waiting ten minutes.
+  const now = performance.now.bind(performance);
+  const schedule = globalThis.setTimeout;
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => now() + elapsed);
+  t.mock.method(globalThis, "setTimeout", (fn: () => void, ms?: number) => {
+    if (elapsed || !ms || ms < 9 * 60_000) return schedule(fn, ms);
+    return schedule(() => {
+      elapsed = ms + 100;
+      fn();
+    }, 300);
+  });
+
+  assert.deepEqual((await finish(c, r, 0)).teardownErrors, ["cleanup status unknown: env.down timed out"]);
+  assert.equal(readFileSync(join(c.work, "order"), "utf8"), "stop\ncleanup\n");
 });
 
 test("a timed-out command kills descendants even if the leader exits on TERM", async (t) => {
