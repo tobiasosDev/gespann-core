@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::task::{Id, JoinSet};
 
 use crate::sandbox::Sandboxes;
@@ -25,6 +26,8 @@ const DEFAULT_PARALLEL: u32 = 2;
 const TICK: Duration = Duration::from_secs(2);
 const PUBLISH_EVERY: Duration = Duration::from_secs(10);
 const OUTBOX_EVERY: Duration = Duration::from_secs(5);
+const OUTBOX_TIMEOUT: Duration = Duration::from_secs(10);
+const OUTBOX_PARALLEL: u32 = 8;
 
 pub struct Parallel {
     pub jobs: u32,
@@ -118,20 +121,24 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
     let mut signing_in: HashMap<Id, i64> = HashMap::new();
     let mut agent_signing_in: HashMap<Id, (i64, crate::codex::Provider)> = HashMap::new();
     let mut last_publish: Option<Instant> = None;
-    // Its own task: a UI that is down must not hold up the beats and the queue.
     let outbox = tokio::spawn({
         let (ctx, shutdown) = (ctx.clone(), shutdown.clone());
+        async move { deliver_outbox(&ctx, &shutdown).await }
+    });
+    // A slow provider delete must not delay billing or checks, and vice versa.
+    let sweep = tokio::spawn({
+        let (ctx, shutdown) = (ctx.clone(), shutdown.clone());
         async move {
-            let mut every = tokio::time::interval(OUTBOX_EVERY);
+            let mut every = tokio::time::interval(Duration::from_secs(60));
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Refresh sandboxes whose delete failed are tried again (codex.rs), from the start and then each minute.
-            let mut sweep = tokio::time::interval(Duration::from_secs(60));
-            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    _ = every.tick() => deliver_outbox(&ctx, &shutdown).await,
-                    _ = sweep.tick() => crate::codex::sweep_doomed(&ctx).await,
+                    _ = every.tick() => {}
+                }
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = crate::codex::sweep_doomed(&ctx) => {}
                 }
             }
         }
@@ -201,6 +208,7 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
     running.tasks.shutdown().await;
     logins.shutdown().await;
     let _ = outbox.await;
+    let _ = sweep.await;
     match ctx.db.release_leases(&instance) {
         Ok(()) => crate::log("info", &format!("orchestrator {instance} stopped; {n} running jobs released for the next instance")),
         Err(e) => crate::log("error", &format!("could not release the leases of {instance}: {e:#}")),
@@ -287,44 +295,66 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
     })
 }
 
-/// Delivers due outbox items; a failed one waits longer each time.
+/// Each attempt has its own deadline. Refill slots as requests finish, including while other
+/// requests remain in flight. The outbox owns retries, so HTTP sends each attempt only once.
 async fn deliver_outbox(ctx: &Ctx, shutdown: &tokio_util::sync::CancellationToken) {
-    let items = match ctx.db.outbox_due() {
-        Ok(items) => items,
-        Err(e) => return crate::log("error", &format!("outbox: {e:#}")),
-    };
-    for item in items {
-        if shutdown.is_cancelled() {
-            return;
+    let mut every = tokio::time::interval(OUTBOX_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let ui = ctx.ui.clone().with_patience(Duration::ZERO);
+    let mut sends = FuturesUnordered::new();
+    let mut inflight = HashSet::new();
+    let mut failed_writes = HashSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            _ = every.tick() => failed_writes.clear(),
+            Some((id, result)) = sends.next() => {
+                inflight.remove(&id);
+                if let Err(e) = result {
+                    failed_writes.insert(id);
+                    crate::log("error", &format!("outbox {id}: {e:#}"));
+                }
+            }
         }
-        let payload = serde_json::from_str::<serde_json::Value>(&item.payload).unwrap_or_default();
-        let field = |k: &str| payload.get(k).and_then(|j| j.as_i64());
-        // The client would retry for 20 minutes per call; the outbox retries anyway, so a short try per
-        // pass keeps the loop moving while the UI is down.
-        let ui = ctx.ui.clone().with_patience(Duration::from_secs(10));
-        let sent = match (item.kind.as_str(), field("jobId"), field("runId")) {
-            ("ended", Some(job), _) => tokio::select! {
-                r = ui.ended(job) => r,
-                _ = shutdown.cancelled() => return,
-            },
-            // A failed run's report: the run already says failed; the UI completes its check and comment.
-            ("report", Some(job), Some(run)) => tokio::select! {
-                r = ui.report(run, job, None, &[]) => r,
-                _ = shutdown.cancelled() => return,
-            },
-            (other, ..) => Err(anyhow::anyhow!("unusable outbox item {other}: {}", item.payload)),
-        };
-        let r = match sent {
-            Ok(()) => ctx.db.outbox_done(item.id),
+        let items = match ctx.db.outbox_batch(OUTBOX_PARALLEL) {
+            Ok(items) => items,
             Err(e) => {
-                crate::log("warn", &format!("outbox {} ({}): {e:#}", item.id, item.kind));
-                ctx.db.outbox_failed(item.id)
+                crate::log("error", &format!("outbox: {e:#}"));
+                continue;
             }
         };
-        if let Err(e) = r {
-            crate::log("error", &format!("outbox {}: {e:#}", item.id));
+        for item in items {
+            if inflight.len() >= OUTBOX_PARALLEL as usize {
+                break;
+            }
+            if !failed_writes.contains(&item.id) && inflight.insert(item.id) {
+                sends.push(deliver_one(&ctx.db, &ui, item));
+            }
         }
     }
+}
+
+async fn deliver_one(db: &crate::db::Db, ui: &crate::ui::Ui, item: crate::db::OutboxItem) -> (i64, anyhow::Result<()>) {
+    let payload = serde_json::from_str::<serde_json::Value>(&item.payload).unwrap_or_default();
+    let field = |k: &str| payload.get(k).and_then(|j| j.as_i64()).filter(|&id| id > 0);
+    let attempt = async {
+        match (item.kind.as_str(), field("jobId"), field("runId")) {
+            ("ended", Some(job), _) => Some(ui.ended(job).await),
+            ("report", Some(job), Some(run)) => Some(ui.report(run, job, None, &[]).await),
+            _ => None,
+        }
+    };
+    let (permanent, error) = match tokio::time::timeout(OUTBOX_TIMEOUT, attempt).await {
+        Ok(Some(Ok(()))) => return (item.id, db.outbox_done(item.id)),
+        Ok(Some(Err(e))) => (e.is::<crate::ui::MissingTarget>(), format!("{e:#}")),
+        Ok(None) => (true, "Unrecognized event kind or missing job/run ID. Check the outbox payload.".to_string()),
+        Err(_) => (false, format!("The UI did not answer within {} seconds.", OUTBOX_TIMEOUT.as_secs())),
+    };
+    let action = if permanent { "parked" } else { "will retry" };
+    crate::log("warn", &format!("outbox {} ({}), {action}: {error}", item.id, item.kind));
+    let result = if permanent { db.outbox_park(item.id, &error) } else { db.outbox_failed(item.id, &error) };
+    (item.id, result)
 }
 
 #[cfg(test)]

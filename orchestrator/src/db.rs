@@ -345,6 +345,13 @@ fn ensure_own(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             return Err(e);
         }
     }
+    for col in ["parked text", "last_error text"] {
+        if let Err(e) = conn.execute_batch(&format!("alter table outbox add column {col}")) {
+            if !e.to_string().contains("duplicate column") {
+                return Err(e);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -858,23 +865,46 @@ impl Db {
         self.with(|c| c.execute("insert into outbox (kind, payload, created, next_try) values (?, ?, ?, ?)", rusqlite::params![kind, payload, at, at]).map(|_| ()))
     }
     pub fn outbox_due(&self) -> Result<Vec<OutboxItem>> {
+        self.outbox_batch(u32::MAX)
+    }
+
+    pub(crate) fn outbox_batch(&self, limit: u32) -> Result<Vec<OutboxItem>> {
         let at = now();
         self.with(|c| {
-            let mut st = c.prepare("select id, kind, payload from outbox where done is null and (next_try is null or next_try <= ?) order by id")?;
-            let all = st.query_map([at], |r| Ok(OutboxItem { id: r.get(0)?, kind: r.get(1)?, payload: r.get(2)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            // Deliver only the oldest pending message for a given (kind, entity). A backoff
+            // protects that entity's order without delaying other jobs or runs.
+            let mut st = c.prepare(
+                "with pending as (
+                     select id, kind, payload, next_try,
+                            case when json_valid(payload) then
+                                json_extract(payload, case kind when 'report' then '$.runId' else '$.jobId' end)
+                            end as entity
+                     from outbox where done is null and parked is null
+                 ), ordered as (
+                     select *, row_number() over (partition by kind, entity, case when entity is null then id end order by id) as position
+                     from pending
+                 )
+                 select id, kind, payload from ordered where position = 1 and (next_try is null or next_try <= ?)
+                 order by id limit ?",
+            )?;
+            let all = st.query_map(rusqlite::params![at, limit], |r| Ok(OutboxItem { id: r.get(0)?, kind: r.get(1)?, payload: r.get(2)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(all)
         })
     }
     pub fn outbox_done(&self, id: i64) -> Result<()> {
-        self.with(|c| c.execute("update outbox set done = ? where id = ?", rusqlite::params![now(), id]).map(|_| ()))
+        self.with(|c| c.execute("update outbox set done = ?, last_error = null where id = ?", rusqlite::params![now(), id]).map(|_| ()))
     }
     /// A delivery failed: tries + 1, and the next try later (5 s doubling, at most 10 minutes).
-    pub fn outbox_failed(&self, id: i64) -> Result<()> {
+    pub fn outbox_failed(&self, id: i64, error: &str) -> Result<()> {
         self.with(|c| {
             let tries: i64 = c.query_row("select tries from outbox where id = ?", [id], |r| r.get(0))?;
             let next = ts(chrono::Utc::now() + outbox_backoff(tries));
-            c.execute("update outbox set tries = tries + 1, next_try = ? where id = ?", rusqlite::params![next, id]).map(|_| ())
+            c.execute("update outbox set tries = tries + 1, next_try = ?, last_error = ? where id = ?", rusqlite::params![next, error, id]).map(|_| ())
         })
+    }
+
+    pub fn outbox_park(&self, id: i64, error: &str) -> Result<()> {
+        self.with(|c| c.execute("update outbox set tries = tries + 1, parked = ?, last_error = ? where id = ?", rusqlite::params![now(), error, id]).map(|_| ()))
     }
 }
 
@@ -1005,7 +1035,7 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].kind, "ended");
         assert_eq!(due[0].payload, format!("{{\"jobId\":{j2}}}"));
-        db.outbox_failed(due[0].id).unwrap();
+        db.outbox_failed(due[0].id, "UI unavailable").unwrap();
         assert!(db.outbox_due().unwrap().is_empty(), "backs off");
         db.outbox_done(due[0].id).unwrap();
     }

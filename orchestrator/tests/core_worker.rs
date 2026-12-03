@@ -760,3 +760,67 @@ async fn with_codex_on_the_own_endpoint_needs_no_sign_in_and_keeps_the_key_off_c
     let execs = sb.execs.lock().unwrap().join("\n");
     assert!(execs.contains("chmod 600") && !execs.contains("sk-local-1"), "{execs}");
 }
+
+
+#[tokio::test]
+async fn a_stalled_outbox_post_does_not_hold_up_other_deliveries() {
+    use rusqlite::OptionalExtension;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (seen, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                seen.send(path.clone()).unwrap();
+                let mut answer = "{}";
+                let status = match path.as_str() {
+                    "/internal/jobs/1/ended" => {
+                        // Wait until the client drops a request that has received no response.
+                        let mut drain = Vec::new();
+                        let _ = socket.read_to_end(&mut drain).await;
+                        return;
+                    }
+                    "/internal/runs/4/report" => {
+                        answer = r#"{"error":"run not found"}"#;
+                        "404 Not Found"
+                    }
+                    _ => "200 OK",
+                };
+                socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).as_bytes()).await.unwrap();
+            });
+        }
+    });
+    let c = ctx(Arc::new(Fake::default()), &base, None);
+    c.db.outbox_add("ended", r#"{"jobId":1}"#).unwrap();
+    c.db.outbox_add("ended", r#"{"jobId":1}"#).unwrap();
+    c.db.outbox_add("ended", r#"{"jobId":2}"#).unwrap();
+    c.db.outbox_add("report", r#"{"jobId":3,"runId":4}"#).unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::run(c.clone(), "me".into(), stop.clone()));
+
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut paths = Vec::new();
+        for _ in 0..3 {
+            paths.push(deliveries.recv().await.unwrap());
+        }
+        paths.sort();
+        loop {
+            let parked: Option<String> = c.db.with(|db| db.query_row(
+                "select last_error from outbox where kind = 'report' and parked is not null", [], |row| row.get(0)
+            ).optional()).unwrap();
+            if parked.is_some_and(|error| error.contains("run not found")) {
+                break paths;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await;
+    stop.cancel();
+    task.await.unwrap();
+    assert_eq!(result.expect("unrelated entries are delivered and permanent failures are parked"),
+        ["/internal/jobs/1/ended", "/internal/jobs/2/ended", "/internal/runs/4/report"]);
+}

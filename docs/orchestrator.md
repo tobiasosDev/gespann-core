@@ -32,6 +32,10 @@ A job ends in one transaction with an `outbox` entry that tells the UI (`ended`,
 run that failed), so the server module hears of every job and the PR of every failed run, also when the
 UI is down right then or the orchestrator stops in between.
 
+Outbox delivery uses up to eight concurrent requests with a ten-second deadline each. Retries are
+ordered within each job's billing events or each run's reports. A confirmed missing job or run leaves
+a parked row with its last error for operators to inspect. Sandbox cleanup runs independently.
+
 Leases: `jobs.owner` is the orchestrator instance, `jobs.heartbeat` its last beat (every 2 s). A job
 whose owner has not beaten for 60 s is taken over. On SIGTERM the orchestrator stops claiming jobs,
 stops its job tasks (their background processes keep running), clears its leases so the next instance

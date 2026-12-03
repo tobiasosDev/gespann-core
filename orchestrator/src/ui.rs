@@ -76,6 +76,18 @@ enum Failure {
     Fatal(anyhow::Error),
 }
 
+/// The internal API confirmed that the job or run for this request was deleted.
+#[derive(Debug)]
+pub(crate) struct MissingTarget(anyhow::Error);
+
+impl std::fmt::Display for MissingTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for MissingTarget {}
+
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// One request; the UI answers within this or the attempt counts as a connection error.
@@ -106,6 +118,12 @@ impl Ui {
             return serde_json::from_str(&text).map_err(|e| Failure::Fatal(anyhow!("{path}: the UI answered no JSON ({e}): {}", clip(&text))));
         }
         let err = anyhow!("{path}: the UI answered {}: {}", status.as_u16(), clip(&text));
+        if status == reqwest::StatusCode::NOT_FOUND {
+            let reply = serde_json::from_str::<Value>(&text).unwrap_or_default();
+            if matches!(reply.get("error").and_then(Value::as_str), Some("job not found" | "run not found")) {
+                return Err(Failure::Fatal(MissingTarget(err).into()));
+            }
+        }
         if status.is_server_error() || status.as_u16() == 429 {
             Err(Failure::Retry(err))
         } else {
