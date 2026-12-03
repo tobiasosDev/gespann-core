@@ -158,6 +158,11 @@ fi"#)
     }
 }
 
+fn git_runner_install(git_ref: &str, core: &str, url: &str, bin: &str) -> String {
+    // The checkout marker belongs to the dependency cache. A different runner can own the launcher.
+    format!("set -e; rm -f {bin}\n{}", install_script(git_ref, core, url, bin))
+}
+
 async fn bundled_install(cx: &Cx<'_>, b: &Sbx) -> Result<String> {
     use sha2::{Digest, Sha256};
     const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runner.tar.gz"));
@@ -199,7 +204,7 @@ async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     } else if cx.ctx.cfg.gespann_ref.is_empty() {
         bundled_install(cx, b).await?
     } else {
-        install_script(&cx.ctx.cfg.gespann_ref, &b.core, "https://github.com/tobiasosDev/gespann-core.git", "\"$(npm prefix -g)/bin/gespann\"")
+        git_runner_install(&cx.ctx.cfg.gespann_ref, &b.core, "https://github.com/tobiasosDev/gespann-core.git", "\"$(npm prefix -g)/bin/gespann\"")
     };
     let mut script = vec![runner_install(already_in_image, bundled, &b.gespann, &install)];
     // env.sh is the provider's to fill; emptied first, so a job never sources what an older script left.
@@ -779,6 +784,26 @@ mod tests {
         run(false);
         assert_eq!(std::fs::read_to_string(&runner).unwrap(), "git\n");
         assert_eq!(std::fs::read_to_string(&bundled).unwrap(), "bundled");
+    }
+
+    #[test]
+    fn explicit_git_ref_restores_the_launcher_after_a_bundled_install() {
+        use std::process::Command;
+        let temp = tempfile::tempdir().unwrap();
+        let run = |script: &str| {
+            let output = Command::new("sh").args(["-ec", script]).current_dir(temp.path()).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        run("git init -q -b main repo; mkdir repo/src; echo 'console.log(123)' > repo/src/bin.ts; echo '{}' > repo/package.json; cd repo; npm install --package-lock-only --no-audit --no-fund; git add .; git -c user.name=test -c user.email=test@invalid commit -qm fixture");
+        let core = temp.path().join("core");
+        let bin = temp.path().join("bin/gespann");
+        let install = git_runner_install("main", core.to_str().unwrap(), temp.path().join("repo").to_str().unwrap(), bin.to_str().unwrap());
+        run(&install);
+        run("mkdir -p core/node_modules; printf '#!/bin/sh\necho bundle\n' > bin/gespann");
+        assert_eq!(run("bin/gespann"), "bundle\n");
+        run(&install);
+        assert_eq!(run("bin/gespann"), "123\n");
     }
 
     #[test]
