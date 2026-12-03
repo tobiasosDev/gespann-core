@@ -1,9 +1,9 @@
 # Contributor License Agreement (CLA.md), signed by a comment on the PR.
 #
-# Runs on `pull_request_target` so it can comment and record signatures on fork
-# PRs. It never checks out or runs code from the PR: the action only reads the
-# PR's commit authors and comments through the API. Signatures are committed to
-# the branch `cla-signatures` of this repository with the default GITHUB_TOKEN.
+# Fork PR CI triggers a reminder from the default branch. A comment triggers
+# signing. Both jobs use GitHub metadata only. They never check out PR code,
+# read workflow artifacts, or restore caches from the fork.
+# Signatures live on the cla-signatures branch.
 #
 # Not a required check: the pinned action reads only the first 30 PR comments
 # and 100 commits, and can match the allowlist by git author name. Replace or
@@ -11,28 +11,85 @@
 name: CLA
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, closed]
+  workflow_run:
+    workflows: [Fork PR CI]
+    types: [requested, completed]
   issue_comment:
     types: [created]
 
 permissions: {}
 
 jobs:
+  remind:
+    name: CLA reminder
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository &&
+      github.event.workflow_run.head_repository.id != github.event.repository.id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: cla-reminder-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Ask unsigned contributors to sign
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          REPO_ID: ${{ github.event.repository.id }}
+        run: |
+          set -euo pipefail
+          owner=$(jq -er '.workflow_run.head_repository.owner.login' "$GITHUB_EVENT_PATH")
+          branch=$(jq -er '.workflow_run.head_branch' "$GITHUB_EVENT_PATH")
+          fork_id=$(jq -er '.workflow_run.head_repository.id' "$GITHUB_EVENT_PATH")
+          head=$(jq -er '.workflow_run.head_sha' "$GITHUB_EVENT_PATH")
+          pulls=$(gh api --method GET --paginate --slurp "repos/$REPO/pulls" -f state=open -f "head=$owner:$branch" -F per_page=100)
+          prs=$(jq -r --argjson fork "$fork_id" --argjson base "$REPO_ID" --arg head "$head" '
+            .[][] | select(.head.repo.id == $fork and .base.repo.id == $base and .head.sha == $head) | .number
+          ' <<< "$pulls")
+          if [[ -z "$prs" ]]; then exit 0; fi
+
+          signatures=$(gh api "repos/$REPO/contents/signatures/v1/cla.json?ref=cla-signatures" --jq .content | base64 -d)
+          marker='<!-- gespann-cla-reminder -->'
+          for pr in $prs; do
+            commits=$(gh api --paginate --slurp "repos/$REPO/pulls/$pr/commits?per_page=100")
+            if ! jq -e --argjson signatures "$signatures" --arg maintainer "${REPO%/*}" '
+              any(.[][]; .author as $a |
+                $a.type != "Bot" and $a.login != $maintainer and
+                ($a == null or all($signatures.signedContributors[]; .id != $a.id)))
+            ' <<< "$commits" >/dev/null; then
+              continue
+            fi
+            comments=$(gh api --paginate --slurp "repos/$REPO/issues/$pr/comments?per_page=100")
+            if jq -e --arg marker "$marker" '
+              any(.[][]; .user.login == "github-actions[bot]" and (.body | contains($marker)))
+            ' <<< "$comments" >/dev/null; then
+              continue
+            fi
+            gh api "repos/$REPO/issues/$pr/comments" -f body="$marker
+          Please read the [Contributor License Agreement](https://github.com/$REPO/blob/main/CLA.md) and post this sentence as its own comment:
+
+          I have read the gespann CLA and I hereby sign it.
+
+          You sign once. If your commits are not linked to your GitHub account or the bot does not record your signature, ask a maintainer on this PR." --silent
+          done
+
   cla:
     name: cla
     # The action itself checks the comment exactly (trimmed, any case).
     if: >-
-      github.event_name == 'pull_request_target' ||
+      github.event_name == 'issue_comment' &&
       (github.event.issue.pull_request &&
         (github.event.comment.body == 'recheck' ||
          contains(github.event.comment.body, 'I have read the gespann CLA and I hereby sign it')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # What the action calls: write the signature file, comment on and lock the
-    # PR, rerun the PR's CLA run after a signature. Its result is this job.
+    # The assistant reads workflow history, records signatures and comments on the PR.
     permissions:
-      actions: write
+      actions: read
       contents: write
       pull-requests: write
     steps:
@@ -73,6 +130,7 @@ jobs:
           allowlist: tobiasosDev,*[bot]
           custom-pr-sign-comment: I have read the gespann CLA and I hereby sign it.
           signed-commit-message: "chore: $contributorName signed the CLA in $owner/$repo"
+          lock-pullrequest-aftermerge: "false"
           create-file-commit-message: "chore: start the CLA signature file"
           custom-notsigned-prcomment: >-
             Thank you for your contribution. Before we can merge it, please read our
