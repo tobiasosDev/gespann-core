@@ -30,6 +30,7 @@ Both services:
 
 | Variable | |
 |---|---|
+| `BIND_HOST` | listen address, defaults to `127.0.0.1` in development and `0.0.0.0` in production |
 | `BASE_URL` | public https URL; GitHub sends webhooks and sign-ins here |
 | `SESSION_SECRET` | at least 32 characters, the same for both; encrypts the stored Codex sign-ins, agent keys and GitHub tokens and signs the orchestrator's calls to the UI, so keep it stable |
 | `DATA_DIR` | default `/data` in the images |
@@ -57,7 +58,7 @@ The orchestrator:
 | `GESPANN_REF` | git ref of gespann-core that sandboxes install (default `main`) |
 | `MAX_PARALLEL_JOBS` | how many jobs each sandbox provider runs at once ([Parallel jobs](#parallel-jobs)); default: computed from its host, or what a sandbox service allows |
 | `UI_URL` | where it reaches the UI (default `BASE_URL`) |
-| `HEALTH_PORT` | port of its `GET /healthz` (default 3001) |
+| `HEALTH_PORT` | port of its `GET /healthz` (default 3001, loopback in development) |
 | `SSH_ALLOW_FORKS` | operator opt-in: `1` lets an `ssh` provider also test pull requests from forks. Off by default, because the `ssh` host keeps projects apart only by folder ([Pull requests from forks](#pull-requests-from-forks)) |
 
 Restarting or redeploying either service never loses a job. Every long step runs as a background process in the sandbox; when the orchestrator stops (a deploy, a crash), the next one picks each job up where it was and attaches to what still runs. While the UI is down, the orchestrator waits for it, up to 20 minutes per call; a longer outage can fail the job. A job taken over more than ten times fails instead of starting again.

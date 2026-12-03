@@ -102,10 +102,16 @@ impl Config {
         let production = get("NODE_ENV") == "production";
         let data_dir = env("DATA_DIR").unwrap_or_else(|| if production { "/data".into() } else { ".data".into() });
         let base_url = env("BASE_URL").unwrap_or_else(|| "http://localhost:3000".into()).trim_end_matches('/').to_string();
-        let session_secret = env("SESSION_SECRET").unwrap_or_else(|| if production { String::new() } else { "dev-only-session-secret".into() });
-        if production && (!base_url.starts_with("https://") || session_secret.len() < 32) {
-            bail!("production needs an https BASE_URL and a SESSION_SECRET of at least 32 characters");
+        let ui_url = env("UI_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| base_url.clone());
+        let explicit_secret = get("SESSION_SECRET");
+        let public_instance = !loopback_url(&base_url) || !loopback_url(&ui_url);
+        if (production || public_instance) && explicit_secret.trim().chars().count() < 32 {
+            bail!("Set SESSION_SECRET to the UI's unique secret of at least 32 characters before running outside loopback or in production.");
         }
+        if production && get("LITE") != "1" && !base_url.starts_with("https://") {
+            bail!("Set BASE_URL to the public HTTPS URL in production.");
+        }
+        let session_secret = if explicit_secret.trim().is_empty() { "dev-only-session-secret".into() } else { explicit_secret };
         let sandbox_provider = get("SANDBOX_PROVIDER").trim().to_string();
         if !["docker", "ssh", "remote", ""].contains(&sandbox_provider.as_str()) {
             bail!("SANDBOX_PROVIDER {sandbox_provider} is not docker, ssh or remote");
@@ -162,7 +168,7 @@ impl Config {
             None => 3001,
         };
         Ok(Config {
-            ui_url: env("UI_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| base_url.clone()),
+            ui_url,
             db_path: env("DATABASE_PATH").unwrap_or_else(|| format!("{data_dir}/gespann.sqlite")),
             base_url,
             data_dir,
@@ -189,6 +195,16 @@ impl Config {
     pub fn forks_on(&self, spec: &str) -> bool {
         spec != "ssh" || self.ssh_allow_forks
     }
+}
+
+fn loopback_url(value: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value) else { return false };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let host = url.host_str().unwrap_or("");
+    host == "localhost" || host.trim_start_matches('[').trim_end_matches(']')
+        .parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn ssh_config(get: &dyn Fn(&str) -> String) -> SshConfig {
@@ -264,6 +280,18 @@ mod tests {
     fn cfg(vars: &[(&str, &str)]) -> Result<Config> {
         let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         Config::from(|k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+    }
+
+    #[test]
+    fn remote_ui_or_base_url_requires_a_secret() {
+        assert_eq!(cfg(&[]).unwrap().session_secret, "dev-only-session-secret");
+        assert!(cfg(&[("BASE_URL", "http://127.0.0.1:3000"), ("UI_URL", "http://[::1]:3000")]).is_ok());
+        for name in ["BASE_URL", "UI_URL"] {
+            let endpoint = (name, "https://gespann.example.com");
+            assert!(cfg(&[endpoint]).unwrap_err().to_string().contains("SESSION_SECRET"));
+            assert!(cfg(&[endpoint, ("SESSION_SECRET", "short")]).is_err());
+            assert!(cfg(&[endpoint, ("SESSION_SECRET", &"x".repeat(40))]).is_ok());
+        }
     }
 
     #[test]

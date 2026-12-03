@@ -72,6 +72,8 @@ cargo test --manifest-path orchestrator/Cargo.toml   # the orchestrator (Rust), 
 DATA_DIR=.data SANDBOX_PROVIDER=docker SANDBOX_IMAGE=… cargo run --manifest-path orchestrator/Cargo.toml
 ```
 
+Development listens on loopback by default. To use a public URL or bind the UI to another interface, set a unique `SESSION_SECRET` of at least 32 characters.
+
 The UI (TypeScript) serves the web app, MCP and the GitHub webhook; the orchestrator (Rust, `orchestrator/`) runs every job in the sandboxes. Both share the database under `DATA_DIR`: [docs/orchestrator.md](docs/orchestrator.md).
 
 Contributions are welcome, also from forks: [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately: [SECURITY.md](SECURITY.md).

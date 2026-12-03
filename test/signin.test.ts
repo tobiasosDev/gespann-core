@@ -6,7 +6,7 @@ import { Db } from "../src/server/db.ts";
 import type { ServerModule, SignInMethod } from "../src/server/extension.ts";
 import { type Github, Github as GithubImpl, GithubError, type UserToken } from "../src/server/github.ts";
 
-const config = loadConfig({ DATA_DIR: "/tmp/gespann-test-data", BASE_URL: "http://gespann.test" });
+const config = loadConfig({ DATA_DIR: "/tmp/gespann-test-data", BASE_URL: "http://gespann.test", SESSION_SECRET: "sign-in-test-secret".repeat(2) });
 
 /** A provider that signs in whoever `next` names. */
 function provider(): SignInMethod & { next: { subject: string; email: string } | Error } {

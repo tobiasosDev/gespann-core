@@ -37,7 +37,7 @@ COPY --from=orchestrator /src/orchestrator/target/release/gespann-orchestrator /
 COPY lite/start.sh /usr/local/bin/gespann-lite-start
 # No NODE_ENV=production: that demands an https BASE_URL, and lite answers on http://localhost only.
 # Root, because the host's docker socket belongs to root (or a group whose id differs per machine).
-ENV LITE=1 DATA_DIR=/data PORT=3000 BASE_URL=http://localhost:3737 UI_URL=http://127.0.0.1:3000 \
+ENV LITE=1 BIND_HOST=0.0.0.0 DATA_DIR=/data PORT=3000 BASE_URL=http://localhost:3737 UI_URL=http://127.0.0.1:3000 \
   SANDBOX_PROVIDER=docker SANDBOX_IMAGE=gespann-lite-sandbox SANDBOX_DOCKER_ARGS=--privileged SANDBOX_USER=user \
   MAX_PARALLEL_JOBS=1 HEALTH_PORT=3001
 RUN mkdir -p /data
