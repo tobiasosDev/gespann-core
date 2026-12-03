@@ -12,11 +12,32 @@ use super::shell::{head, sandbox_name, spawn_collect, Ran, ShellSandboxes};
 use super::{CommandResult, CreateOpts, ProcessStatus, Sandboxes};
 use crate::config::DockerConfig;
 
+// Unknown options take the trusted-code path too. Docker accepts short aliases, attached
+// values, and new options over time, so a denylist cannot preserve the isolation contract.
+pub fn has_isolated_args(args: &[String]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        match flag {
+            "--cpus" | "--memory" | "-m" | "--memory-swap" | "--pids-limit" | "--shm-size" | "--env" | "-e" => {
+                if inline.or_else(|| args.next().map(String::as_str)).is_none() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+const ISOLATED_PREFIX: &str = "gsp-isolated-v1-";
+
 pub struct Docker {
     o: DockerConfig,
     /// The docker binary; `DOCKER_HOST` and `DOCKER_CONTEXT` in the environment pick the engine.
     bin: String,
     seq: AtomicU64,
+    isolated: bool,
 }
 
 impl Docker {
@@ -25,7 +46,25 @@ impl Docker {
     }
 
     pub fn with_bin(o: DockerConfig, bin: &str) -> Docker {
-        Docker { o, bin: bin.to_string(), seq: AtomicU64::new(0) }
+        let isolated = has_isolated_args(&o.args);
+        Docker { o, bin: bin.to_string(), seq: AtomicU64::new(0), isolated }
+    }
+
+    pub(crate) fn trusted_code(mut self) -> Self {
+        self.isolated = false;
+        self
+    }
+
+    fn accepts(&self, id: &str) -> bool {
+        !self.isolated || id.starts_with(ISOLATED_PREFIX)
+    }
+
+    async fn remove_network(&self, id: &str) -> Result<()> {
+        let result = self.docker(&args(&["network", "rm", id]), None, Duration::from_secs(60)).await?;
+        if result.code != Some(0) && !result.err().to_lowercase().contains("not found") {
+            bail!("could not remove sandbox network: {}", head(result.err().trim(), 300));
+        }
+        Ok(())
     }
 
     async fn docker(&self, args: &[String], input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
@@ -84,6 +123,9 @@ fn args(a: &[&str]) -> Vec<String> {
 #[async_trait]
 impl ShellSandboxes for Docker {
     async fn shell(&self, id: &str, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
+        if !self.accepts(id) {
+            bail!("this container predates the Docker isolation policy; create a new sandbox");
+        }
         let mut a = vec!["exec".to_string(), "-i".into()];
         a.extend(self.user());
         a.extend(args(&["-w", &self.o.home, id, "bash", "-c", &format!("{}\n{script}", prelude(&self.o.home))]));
@@ -109,7 +151,11 @@ impl Sandboxes for Docker {
     }
 
     async fn create(&self, opts: CreateOpts) -> Result<String> {
-        let name = sandbox_name(&opts.name);
+        let name = if self.isolated {
+            sandbox_name(&format!("{ISOLATED_PREFIX}{}", opts.name))
+        } else {
+            sandbox_name(&opts.name)
+        };
         let mut labels: Vec<(String, String)> = vec![("gespann".into(), "1".into())];
         for (k, v) in opts.labels {
             match labels.iter_mut().find(|(lk, _)| *lk == k) {
@@ -122,11 +168,20 @@ impl Sandboxes for Docker {
             a.push("--label".into());
             a.push(format!("{k}={v}"));
         }
+        if self.isolated {
+            self.must(&args(&["network", "create", "--driver", "bridge", "--label", "gespann=1", &name]), "network create", Duration::from_secs(60)).await?;
+            a.extend(args(&["--network", &name, "--memory", "8g", "--pids-limit", "1024"]));
+        }
         a.extend(self.o.args.iter().cloned());
         a.push(self.o.image.clone());
         a.extend(self.o.command.iter().cloned());
         // Images pull on first use, which can take minutes.
-        self.must(&a, "run", Duration::from_secs(30 * 60)).await?;
+        if let Err(e) = self.must(&a, "run", Duration::from_secs(30 * 60)).await {
+            if self.isolated {
+                let _ = self.remove_network(&name).await;
+            }
+            return Err(e);
+        }
         if let Err(e) = self.setup(&name).await {
             let _ = self.remove(&name).await;
             return Err(e);
@@ -135,7 +190,7 @@ impl Sandboxes for Docker {
     }
 
     async fn exists(&self, id: &str) -> Result<bool> {
-        Ok(self.state(id).await?.is_some())
+        Ok(self.accepts(id) && self.state(id).await?.is_some())
     }
 
     fn home(&self, _id: &str) -> String {
@@ -143,6 +198,9 @@ impl Sandboxes for Docker {
     }
 
     async fn ensure_running(&self, id: &str) -> Result<()> {
+        if !self.accepts(id) {
+            bail!("this container predates the Docker isolation policy; create a new sandbox");
+        }
         let until = Instant::now() + Duration::from_secs(120);
         let mut started = false;
         loop {
@@ -182,6 +240,9 @@ impl Sandboxes for Docker {
         let r = self.docker(&args(&["rm", "-f", "-v", id]), None, Duration::from_secs(120)).await?;
         if r.code != Some(0) && !r.err().to_lowercase().contains("no such container") {
             bail!("docker rm failed: {}", head(&r.err(), 300));
+        }
+        if id.starts_with(ISOLATED_PREFIX) {
+            self.remove_network(id).await?;
         }
         Ok(())
     }

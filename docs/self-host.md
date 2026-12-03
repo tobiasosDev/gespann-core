@@ -22,7 +22,7 @@ docker run -d --name gespann --network gespann -p 3000:3000 -v gespann-data:/dat
 docker run -d --name gespann-orchestrator --network gespann -v gespann-data:/data \
   -e BASE_URL=https://gespann.example.com -e UI_URL=http://gespann:3000 \
   -e SESSION_SECRET=$SECRET \
-  -e SANDBOX_PROVIDER=ssh -e SSH_HOST=gespann@ci.example.com -e SSH_PRIVATE_KEY="$(cat gespann_ci)" \
+  -e SANDBOX_PROVIDER=ssh -e SANDBOX_TRUSTED_OWNER=alice -e SSH_HOST=gespann@ci.example.com -e SSH_PRIVATE_KEY="$(cat gespann_ci)" \
   gespann-orchestrator
 ```
 
@@ -54,19 +54,21 @@ The orchestrator:
 | Variable | |
 |---|---|
 | `SANDBOX_PROVIDER` | `docker`, `ssh` or `remote` ([Sandboxes](#sandboxes)). Without a provider, jobs stay queued |
-| `SANDBOX_PROVIDER_BY_USER` | other providers for some users, e.g. `tobi=ssh,ops=ssh` ([Several providers](#several-providers)) |
+| `SANDBOX_PROVIDER_BY_USER` | other providers for some users, e.g. `alice=ssh` ([Several providers](#several-providers)) |
 | `SANDBOX_PROVIDER_MACOS` | `ssh` or `remote`: sandboxes for projects that run on macOS: iOS apps ([macOS](#macos)). Without it, their jobs stay queued |
 | `GESPANN_REF` | git ref of gespann-core that sandboxes install (default `main`) |
 | `MAX_PARALLEL_JOBS` | how many jobs each sandbox provider runs at once ([Parallel jobs](#parallel-jobs)); default: computed from its host, or what a sandbox service allows |
 | `UI_URL` | where it reaches the UI (default `BASE_URL`) |
 | `HEALTH_PORT` | port of its `GET /healthz` (default 3001) |
+| `SANDBOX_TRUSTED_OWNER` | one GitHub login allowed to use shared SSH and custom Docker sandboxes, including sign-ins. A single explicit by-user route suffices when no shared provider is the default. The orchestrator remembers the login’s GitHub account ID the first time it serves that owner. Lite uses its local user |
+| `SANDBOX_ALLOW_UNSAFE_SHARING` | `1` allows multiple owners and fork PRs on shared providers. Use only on dedicated infrastructure with mutually trusted owners and code |
 | `SSH_ALLOW_FORKS` | operator opt-in: `1` lets an `ssh` provider also test pull requests from forks. Off by default, because the `ssh` host keeps projects apart only by folder ([Pull requests from forks](#pull-requests-from-forks)) |
 
 Restarting or redeploying either service never loses a job. Every long step runs as a background process in the sandbox; when the orchestrator stops (a deploy, a crash), the next one picks each job up where it was and attaches to what still runs. While the UI is down, the orchestrator waits for it, up to 20 minutes per call; a longer outage can fail the job. A job taken over more than ten times fails instead of starting again.
 
 ## Sandboxes
 
-Every project gets a sandbox that keeps its checkout, its recipe and its built images between jobs. A job writes the owner's Codex sign-in into it, runs Codex and the recipe, and deletes the sign-in again. When PRs come in while the project's sandboxes are busy, the project gets another one, so its PRs are tested side by side ([Parallel jobs](#parallel-jobs)). `SANDBOX_PROVIDER` picks where sandboxes live; nothing else changes. Some users can have their own provider ([Several providers](#several-providers)).
+Every project gets a sandbox that keeps its checkout, its recipe and its built images between jobs. A job writes the owner's Codex sign-in into it, runs Codex and the recipe, and deletes the sign-in again. When PRs come in while the project's sandboxes are busy, the project gets another one, so its PRs are tested side by side ([Parallel jobs](#parallel-jobs)). `SANDBOX_PROVIDER` picks where sandboxes live and which isolation they provide. Some users can have their own provider ([Several providers](#several-providers)).
 
 ### Parallel jobs
 
@@ -80,38 +82,38 @@ All parallel jobs of an owner use the same Codex sign-in. Codex refreshes a sign
 
 | Provider | A sandbox is | Good for |
 |---|---|---|
-| `docker` | a container from your image, on the local engine or a remote one (`DOCKER_HOST`) | a CI server that runs Docker; isolation per project |
-| `ssh` | a directory on a Linux machine you already run, used as `HOME` | a CI server without Docker, or one that already has your toolchain; no pull requests from forks unless `SSH_ALLOW_FORKS=1` |
-| `remote` | whatever a sandbox service of yours makes (a cloud VM, a pod), reached over HTTP ([Remote](#remote)) | many jobs at once, beyond one machine |
+| `docker` | a container from your image, on the local engine or a remote one (`DOCKER_HOST`) | per-sandbox filesystem, process and network namespaces with standard Docker arguments; shared engine and kernel |
+| `ssh` | a directory on a Linux machine you already run, used as `HOME` | one trusted owner on a dedicated host; the OS account, processes, network and devices are shared |
+| `remote` | whatever a sandbox service of yours makes (a cloud VM, a pod), reached over HTTP ([Remote](#remote)) | isolation, networking and resource limits are the remote service’s responsibility |
 
 Whatever the provider, the machine needs `bash`, `git`, `curl`, Node.js 22.18 or newer with `npm`, and the `codex` CLI on `PATH` (for OpenRouter a version with the Responses API for custom providers; tested with 0.172), plus what your recipe uses (often Docker). gespann installs itself there on the first job. For UI checks the tester needs a screen: a desktop (`DISPLAY`) with Chrome, and Codex configured with a computer-use or browser tool. Without one it can only test what it reaches with commands. Claude Code, Copilot and Grok get the same tools: gespann copies the `[mcp_servers]` of Codex's `config.toml` into their own config for each step (`env_vars` and header variables read from the sandbox's environment). Their CLIs need no setup: `gespann agent` installs Claude Code (`npm i -g @anthropic-ai/claude-code`), the Copilot CLI (`npm i -g @github/copilot`) or the Grok CLI (`curl -fsSL https://x.ai/cli/install.sh | bash`) into the sandbox's home on first use, so the machine needs to reach npm and x.ai. Every run is recorded as a video of the tester's screen, shown on the run page next to the screenshots and behind the *Watch* button at the top of the PR comment. Each video opens with a short gespann logo and ends with the logo and gespann.app (about 4 seconds in all, `orchestrator/assets/replay`). From the video of the change (else the whole test) the sandbox also makes `change.gif`, about 16 s sped up, which the PR comment shows at its top; GitHub loads it from the instance's public `/proof/` URL, so the instance must be reachable from the internet for it to show. When it cannot be made under 4 MB, the comment has no GIF and the job log says why. Sandboxes record with `ffmpeg` (x11grab) on the sandbox's `DISPLAY`, so the machine needs `ffmpeg` next to its screen. When a run cannot be recorded, the run page says so and the job log names the reason.
 
 ### Several providers
 
-One instance can serve different users from different sandbox providers, e.g. the team's own CI server for the team and a sandbox service for everyone else:
+One instance can serve different users from different sandbox providers, e.g. a dedicated CI login for one owner and a sandbox service for everyone else:
 
 ```bash
 -e SANDBOX_PROVIDER=remote -e SANDBOX_REMOTE_URL=http://sandboxes.internal/api -e SANDBOX_REMOTE_TOKEN=… \
--e SANDBOX_PROVIDER_BY_USER="tobi=ssh,ops=ssh" \
+-e SANDBOX_PROVIDER_BY_USER="alice=ssh" \
 -e SSH_HOST=gespann@ci.example.com -e SSH_PRIVATE_KEY="$(cat gespann_ci)"
 ```
 
-`SANDBOX_PROVIDER_BY_USER` maps GitHub logins (any case) to a provider, written as for `SANDBOX_PROVIDER`; comma-separated. A user it names gets that provider for their projects' sandboxes and their Codex sign-in; everyone else gets `SANDBOX_PROVIDER`. Without `SANDBOX_PROVIDER`, only the named users get sandboxes and the jobs of everyone else stay queued. Each provider is made once and runs its own number of jobs at once, so a full CI server never holds up the users of the sandbox service. Each of `docker`, `ssh` and `remote` reads its settings from the variables below, so each exists once per instance. The log names every provider, whom it serves and its number, e.g. `sandboxes: ssh (tobi, ops), parallel jobs: 7 (…)` and `sandboxes: cloud (everyone else), parallel jobs: 200 (the sandbox service allows 200 at once)`.
+`SANDBOX_PROVIDER_BY_USER` maps GitHub logins (any case) to a provider, written as for `SANDBOX_PROVIDER`; comma-separated. A user it names gets that provider for their projects' sandboxes and their Codex sign-in; everyone else gets `SANDBOX_PROVIDER`. Without `SANDBOX_PROVIDER`, only the named users get sandboxes and the jobs of everyone else stay queued. Each provider is made once and runs its own number of jobs at once, so a full CI server never holds up the users of the sandbox service. Each of `docker`, `ssh` and `remote` reads its settings from the variables below, so each exists once per instance. The log names every provider, whom it serves and its number, e.g. `sandboxes: ssh (alice), parallel jobs: 7 (…)` and `sandboxes: cloud (everyone else), parallel jobs: 200 (the sandbox service allows 200 at once)`.
 
 When a user moves to another provider, their projects' next jobs get a new sandbox there, which takes over the project's current recipe ([Parallel jobs](#parallel-jobs)) and builds the app from scratch on its first job. Their sandboxes on the old provider stay until you delete them.
 
 ### macOS
 
-iOS apps build only with Xcode, so they need a Mac. A project chooses its platform on its Setup page: **Web app** (Linux, the providers above) or **iOS app** (macOS). The second can be chosen once the instance has macOS sandboxes. Native macOS apps are not covered yet: the tester drives the iOS Simulator. A macOS project's sandboxes come from `SANDBOX_PROVIDER_MACOS`, whoever owns the project; its jobs wait in the queue while the instance has none. Switching a project's platform resets its environment: Prepare runs again in a sandbox of the new platform.
+iOS apps build only with Xcode, so they need a Mac. A project chooses its platform on its Setup page: **Web app** (Linux, the providers above) or **iOS app** (macOS). The second can be chosen once the instance has macOS sandboxes. Native macOS apps are not covered yet: the tester drives the iOS Simulator. A macOS project’s sandboxes come from `SANDBOX_PROVIDER_MACOS`. With SSH, only the trusted owner’s jobs run by default. Projects without an eligible provider wait in the queue. Switching a project's platform resets its environment: Prepare runs again in a sandbox of the new platform.
 
 ```bash
 # your own Mac (a Mac mini, a macOS VM in Tart) over SSH
--e SANDBOX_PROVIDER_MACOS=ssh -e MACOS_SSH_HOST=gespann@mac-mini.internal -e MACOS_SSH_PRIVATE_KEY="$(cat gespann_mac)"
+-e SANDBOX_PROVIDER_MACOS=ssh -e SANDBOX_TRUSTED_OWNER=alice -e MACOS_SSH_HOST=gespann@mac-mini.internal -e MACOS_SSH_PRIVATE_KEY="$(cat gespann_mac)"
 # or a sandbox service that makes Macs (remote-sandboxes.md)
 -e SANDBOX_PROVIDER_MACOS=remote -e MACOS_SANDBOX_REMOTE_URL=http://macs.internal/api -e MACOS_SANDBOX_REMOTE_TOKEN=$(openssl rand -hex 32)
 ```
 
-The macOS provider reads the same variables as its Linux counterpart, with `MACOS_` in front: `MACOS_SSH_HOST`, `MACOS_SSH_PORT`, `MACOS_SSH_KEY_FILE`, `MACOS_SSH_PRIVATE_KEY`, `MACOS_SSH_KNOWN_HOSTS`, `MACOS_SANDBOX_ROOT`, `MACOS_SANDBOX_REMOTE_URL`, `MACOS_SANDBOX_REMOTE_TOKEN`, and `MACOS_MAX_PARALLEL_JOBS` for its number of jobs at once. There is no Docker provider for macOS. Its jobs count apart from the Linux ones, so a full Mac never holds up a web project. When the macOS provider cannot be reached as the orchestrator starts (its service not deployed yet, an outage), the orchestrator logs it and runs on with the Linux providers; macOS projects wait until its next start. The orchestrator's log names it as `sandboxes: ssh (macOS projects), parallel jobs: …`.
+The macOS provider reads the same variables as its Linux counterpart, with `MACOS_` in front: `MACOS_SSH_HOST`, `MACOS_SSH_PORT`, `MACOS_SSH_KEY_FILE`, `MACOS_SSH_PRIVATE_KEY`, `MACOS_SSH_KNOWN_HOSTS`, `MACOS_SANDBOX_ROOT`, `MACOS_SANDBOX_REMOTE_URL`, `MACOS_SANDBOX_REMOTE_TOKEN`, and `MACOS_MAX_PARALLEL_JOBS` for its number of jobs at once. There is no Docker provider for macOS. Its jobs count apart from the Linux ones, so a full Mac never holds up a web project. When the macOS provider cannot be reached as the orchestrator starts (its service not deployed yet, an outage), the orchestrator logs it and runs on with the Linux providers; macOS projects wait until its next start. The orchestrator’s log lists the provider’s isolation, eligible owner and job limit.
 
 The Mac needs what every sandbox needs (`bash`, `git`, `curl`, Node.js 22.18 or newer, the `codex` CLI) and Xcode with an iOS Simulator runtime. Instead of Chrome the tester drives the app in the iOS Simulator: give Codex an MCP server for the simulator in its `config.toml` (for example [XcodeBuildMCP](https://github.com/getsentry/XcodeBuildMCP)). `gespann shot` saves the booted simulator's screen (`xcrun simctl io booted screenshot`), or the desktop when none is booted. Screen sizes do not apply: the simulator shows the device's own screen. Setup writes a recipe that builds the app with `xcodebuild`, boots a simulator and launches it; its `env.url` is `ios-simulator://<bundle id>`, and the setup check confirms that this app runs in the booted simulator instead of asking a URL; Docker is usually not available on a Mac, so a backend runs natively or as a local fake. Over SSH, runs are not recorded yet (no `DISPLAY` for ffmpeg); a sandbox service can record with its own `POST /sandboxes/:id/recording`.
 
@@ -129,17 +131,24 @@ The Mac needs what every sandbox needs (`bash`, `git`, `curl`, Node.js 22.18 or 
 |---|---|
 | `SANDBOX_IMAGE` | image for every sandbox (required) |
 | `SANDBOX_COMMAND` | what the container runs; it has to keep running. Leave it out for images that start their own desktop; plain images need `sleep infinity` |
-| `SANDBOX_DOCKER_ARGS` | extra `docker run` arguments, quoted like a shell. Recipes that start Docker themselves need Docker inside the sandbox: `--privileged` with an image that runs its own engine, or the engine's socket mounted. The socket gives PR code control over every container on that engine, gespann's own included, so mount it only from an engine that runs nothing else |
+| `SANDBOX_DOCKER_ARGS` | extra `docker run` arguments, quoted like a shell. Standard isolation allows `--cpus`, `--memory`, `--memory-swap`, `--pids-limit`, `--shm-size` and `--env` (including `-m` and `-e`). All other arguments require the trusted-code configuration below |
 | `SANDBOX_USER` | user inside the container; default the image's |
 | `SANDBOX_HOME` | the sandbox's home directory (default `/home/user`); letters, digits, `. _ - /` only |
 | `DOCKER_HOST`, `DOCKER_CONTEXT` | which engine, as for the `docker` CLI. `ssh://user@host` reaches a CI server; the key comes from `~/.ssh` of the user running the orchestrator |
 
 The orchestrator image contains the `docker` CLI. For the local engine, mount its socket into the orchestrator and give its user access: `-v /var/run/docker.sock:/var/run/docker.sock --group-add $(stat -c %g /var/run/docker.sock)`. A stopped container keeps its disk; `docker rm` deletes a sandbox, and gespann makes a new one on the next job.
 
+With standard arguments, each sandbox has a separate writable filesystem, process namespace and bridge network. Limits default to 8 GiB of memory and 1024 processes. Sandboxes share the Docker engine and host kernel. The engine and firewall control access to the host and outbound destinations, including internal services. Use a dedicated engine with the Docker API inaccessible to sandbox code. Use a remote service providing per-sandbox VMs for a separate kernel or stronger network controls.
+
+With custom arguments, including privileged mode, host mounts, engine sockets or custom namespaces and networking, set `SANDBOX_TRUSTED_OWNER`. Fork PRs are blocked by default. See [the fork testing override](#pull-requests-from-forks). Only use these settings for code you trust with everything it can reach on the Docker host. Use one dedicated engine for that owner. Lite applies this trusted-code mode to its single local user automatically.
+
+On upgrade to standard isolation, gespann creates fresh sandboxes in place of older containers. Remove the retired containers from the engine after draining their jobs. If you manually remove a new sandbox container, also remove its dedicated Docker network of the same name.
+
 ### SSH
 
 ```bash
 -e SANDBOX_PROVIDER=ssh \
+-e SANDBOX_TRUSTED_OWNER=alice \
 -e SSH_HOST=ci@ci.example.com \
 -e SSH_PRIVATE_KEY="$(cat gespann_ci_key)" \
 -e SSH_KNOWN_HOSTS="$(ssh-keyscan ci.example.com)"
@@ -153,7 +162,7 @@ The orchestrator image contains the `docker` CLI. For the local engine, mount it
 | `SSH_KNOWN_HOSTS` | the host's key line; then a changed host key stops gespann. Without it, the first key seen is pinned in `DATA_DIR/ssh/known_hosts` |
 | `SANDBOX_ROOT` | directory on the host for the sandboxes (default `~/gespann-sandboxes`); letters, digits, `. _ - /` only |
 
-Each sandbox is a directory under `SANDBOX_ROOT`. Every command gespann runs there has it as `HOME`, so `~/.codex` and gespann's own install stay per sandbox. On a host with a screen (`DISPLAY` set and Xvfb installed), each sandbox gets its own virtual screen while it runs a job, so parallel testers never see each other's browser: gespann starts Xvfb on a free display and sets `DISPLAY` for everything in that sandbox, Codex's browser tool included when its config forwards `DISPLAY` (step 7). When a project picks screen sizes on its Setup page, the run's screen grows to fit them. With one size, the tester sets it with its browser tool's resize (Playwright's MCP server has `browser_resize`). With two or more, `gespann verify prepare` also starts the mirror (`gespann mirror`): a page on `127.0.0.1` that shows the copy at every size side by side and repeats each click, entry, key, scroll and page change of the size the tester drives in the others, so the tester goes through every check once for all sizes. It reaches the copy through a small proxy on the same address, which drops the copy's `X-Frame-Options` and CSP `frame-ancestors` so the copy loads in a frame. The run's screen then fits the mirror, up to 4K. The SSH user's own `~/.codex/config.toml` is linked into every sandbox: give Codex its browser or computer-use tool there (e.g. an MCP server such as Playwright's on an Xvfb display), and export `DISPLAY` at the top of the user's `~/.bashrc` so `gespann shot` sees the same screen. When the mirror is visible, the full screenshot and each size crop come from the same frame. If a screenshot cannot be captured, the previous image and size crops stay available. All projects still share the machine's user, its processes and its Docker engine, and PR code runs with that user's rights: use a dedicated user on a machine that holds no secrets you would not hand to a PR. For the same reason an `ssh` provider tests no pull requests from forks unless `SSH_ALLOW_FORKS=1` ([Pull requests from forks](#pull-requests-from-forks)). Recipes should name their Docker projects and ports after `$GESPANN_RUN` so two projects can run side by side. gespann starts no login shell: check with `ssh ci@ci.example.com 'command -v node npm git codex'` that the tools are on that `PATH`.
+Each sandbox is a directory under `SANDBOX_ROOT`. Every command gespann runs there has it as `HOME`, so `~/.codex` and gespann's own install stay per sandbox. On a host with a screen (`DISPLAY` set and Xvfb installed), each sandbox gets its own virtual screen while it runs a job, so parallel testers never see each other's browser: gespann starts Xvfb on a free display and sets `DISPLAY` for everything in that sandbox, Codex's browser tool included when its config forwards `DISPLAY` (step 7). When a project picks screen sizes on its Setup page, the run's screen grows to fit them. With one size, the tester sets it with its browser tool's resize (Playwright's MCP server has `browser_resize`). With two or more, `gespann verify prepare` also starts the mirror (`gespann mirror`): a page on `127.0.0.1` that shows the copy at every size side by side and repeats each click, entry, key, scroll and page change of the size the tester drives in the others, so the tester goes through every check once for all sizes. It reaches the copy through a small proxy on the same address, which drops the copy's `X-Frame-Options` and CSP `frame-ancestors` so the copy loads in a frame. The run's screen then fits the mirror, up to 4K. The SSH user's own `~/.codex/config.toml` is linked into every sandbox: give Codex its browser or computer-use tool there (e.g. an MCP server such as Playwright's on an Xvfb display), and export `DISPLAY` at the top of the user's `~/.bashrc` so `gespann shot` sees the same screen. When the mirror is visible, the full screenshot and each size crop come from the same frame. If a screenshot cannot be captured, the previous image and size crops stay available. All projects still share the machine's user, its processes and its Docker engine, and PR code runs with that user's rights: use a dedicated user on a machine that holds no secrets you would not hand to a PR. Use a fresh, dedicated SSH account and host when switching the trusted owner, or when migrating from an account previously used by different owners. SSH fork tests require explicit opt-in ([Pull requests from forks](#pull-requests-from-forks)). Recipes should name their Docker projects and ports after `$GESPANN_RUN` so two projects can run side by side. gespann starts no login shell: check with `ssh ci@ci.example.com 'command -v node npm git codex'` that the tools are on that `PATH`.
 
 ### Remote
 
@@ -337,7 +346,9 @@ A fork run never shares a sandbox: the orchestrator creates a new one for it (ou
 
 A fork run never gets the project's keys for outside services: the orchestrator writes an empty keys file and passes `--fork` to `gespann verify prepare`, so every service runs as a fake, and the run page, the PR comment and `get_run` say so. The repository is fetched as `refs/pull/<n>/head` from the base repository, so a fork's commits arrive like a branch's.
 
-Fork runs start only on sandbox providers that keep projects apart: `docker` and `remote`. An `ssh` provider keeps every project in a folder of one shared user, so code from a fork could read other projects' sandboxes, sign-ins and keys. There a fork PR is not started: its check ends neutral with *this instance does not test pull requests from forks*, and `/gespann test` answers with the same reason. `SSH_ALLOW_FORKS=1` on the orchestrator allows it anyway; set it only when that host runs a single project's sandboxes, or projects whose owners may read each other's keys. The orchestrator tells the UI per provider whether it takes fork PRs (`forks` in `settings.orchestrator`), resolved for each project's owner as `SANDBOX_PROVIDER_BY_USER` assigns it, and refuses a fork run itself if the provider changed since.
+The orchestrator allows fork runs on Docker with standard isolation settings and on a remote service that provides isolated sandboxes. Shared SSH and custom Docker block forks by default. The UI reports the refusal on the PR and the orchestrator checks the rule again on every job, including after a restart.
+
+`SSH_ALLOW_FORKS=1` allows fork runs for the eligible SSH owner. `SANDBOX_ALLOW_UNSAFE_SHARING=1` also allows forks and multiple owners on shared providers. Both options appear as unsafe overrides in the startup log. Enable them only when all the code and credentials on the host belong to the same trust boundary.
 
 An instance with a shared Codex endpoint key (`CODEX_API_KEY` with `CODEX_BASE_URL` in Lite) refuses fork runs before starting a sandbox.
 

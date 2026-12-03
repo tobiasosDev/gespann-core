@@ -287,6 +287,7 @@ async fn an_unreachable_mac_service_leaves_the_linux_provider_running() {
         let v = match k {
             "SANDBOX_PROVIDER" => "ssh".to_string(),
             "SSH_HOST" => "ci@linux".to_string(),
+            "SANDBOX_TRUSTED_OWNER" => "alice".to_string(),
             "SANDBOX_PROVIDER_MACOS" => "remote".to_string(),
             "MACOS_SANDBOX_REMOTE_URL" => url.clone(),
             "MACOS_SANDBOX_REMOTE_TOKEN" => token.clone(),
@@ -300,4 +301,26 @@ async fn an_unreachable_mac_service_leaves_the_linux_provider_running() {
     let pool = tokio::time::timeout(Duration::from_secs(20), Pool::from_config(&cfg)).await.expect("no long wait").expect("the Linux provider still starts");
     assert!(pool.serves(Platform::Linux));
     assert!(!pool.serves(Platform::Macos));
+}
+
+#[tokio::test]
+async fn a_reassigned_login_does_not_inherit_a_shared_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from(|key| Some(match key {
+        "DATA_DIR" => dir.path().to_str().unwrap(),
+        "SANDBOX_PROVIDER" => "ssh",
+        "SSH_HOST" => "ci@example.test",
+        "SANDBOX_TRUSTED_OWNER" => "alice",
+        "MAX_PARALLEL_JOBS" => "1",
+        _ => return None,
+    }.into())).unwrap();
+    let db = Db::memory().unwrap();
+    user_with_setups(&db, 1, "alice", 1);
+    let pool = Pool::from_config(&cfg).await.unwrap();
+    let ctx = Ctx { db, pool, ui: Ui::new("http://127.0.0.1", SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() };
+    assert!(ctx.provider_for(1, Platform::Linux).unwrap().is_some());
+    ctx.db.with(|c| c.execute("update users set login = 'renamed' where id = 1", [])).unwrap();
+    user_with_setups(&ctx.db, 2, "alice", 0);
+    assert!(ctx.provider_for(2, Platform::Linux).unwrap().is_none());
+    assert!(ctx.sign_in_sandboxes(2).is_err());
 }

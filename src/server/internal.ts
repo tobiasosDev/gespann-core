@@ -38,8 +38,7 @@ export interface OrchestratorProvider {
   /** What its sandboxes run on; missing from orchestrators before macOS sandboxes (Linux). */
   platform?: "linux" | "macos";
   /**
-   * It may run pull requests from forks: true when it keeps projects apart (docker, remote), or for ssh
-   * when the operator set `SSH_ALLOW_FORKS=1`. Missing from orchestrators before fork PRs (no).
+   * Whether the orchestrator allows fork PRs on this provider. Missing from orchestrators before fork PRs (no).
    */
   forks?: boolean;
 }

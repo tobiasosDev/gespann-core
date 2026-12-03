@@ -260,7 +260,7 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
             return Ok(*p);
         }
         let p = match ctx.db.project(project)? {
-            Some(p) => ctx.pool.index_for(ctx.db.user_login(p.owner_id)?.as_deref(), crate::sandbox::Platform::parse(&p.platform)),
+            Some(p) => ctx.pool.index_for_owner(&ctx.cfg, &ctx.db, p.owner_id, crate::sandbox::Platform::parse(&p.platform))?,
             None => None,
         };
         projects.insert(project, p);

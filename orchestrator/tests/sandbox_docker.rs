@@ -32,9 +32,15 @@ async fn docker_sandbox_round_trip() {
         .await
         .expect("create");
     let guard = Cleanup(id.clone());
+    let network_mode = std::process::Command::new(docker_bin())
+        .args(["inspect", "-f", "{{.HostConfig.NetworkMode}}", &id]).output().unwrap();
+    assert!(network_mode.status.success());
+    assert_eq!(String::from_utf8_lossy(&network_mode.stdout).trim(), id);
     round_trip(&sb, &id).await.unwrap();
     sb.remove(&id).await.expect("remove");
     assert!(!sb.exists(&id).await.unwrap(), "container is gone");
+    let network = std::process::Command::new(docker_bin()).args(["network", "inspect", &id]).output().unwrap();
+    assert!(!network.status.success(), "sandbox network was removed");
     drop(guard);
 }
 
@@ -44,6 +50,7 @@ struct Cleanup(String);
 impl Drop for Cleanup {
     fn drop(&mut self) {
         let _ = std::process::Command::new(docker_bin()).args(["rm", "-f", "-v", &self.0]).output();
+        let _ = std::process::Command::new(docker_bin()).args(["network", "rm", &self.0]).output();
     }
 }
 
