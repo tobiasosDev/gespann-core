@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
-import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -1138,7 +1138,7 @@ function flagKeys(ctx: RunContext): string[] {
 /** A proof file exists; an image must also start like a PNG, JPEG, GIF or WebP. */
 export function proofOk(path: string): boolean {
   try {
-    if (!statSync(path).isFile()) return false;
+    if (!lstatSync(path).isFile()) return false;
     if (!/\.(png|jpe?g|gif|webp)$/i.test(path)) return true;
     const head = Buffer.alloc(12);
     const fd = openSync(path, "r");

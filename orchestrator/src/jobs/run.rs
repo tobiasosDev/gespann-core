@@ -4,7 +4,7 @@
 //! tester put down to the base branch (`pre_existing`) then runs on a copy of the base without the PR:
 //! the mark stays only when it fails there the same way.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use futures::{stream, FutureExt, StreamExt};
 use rusqlite::types::Value as Sql;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::repair::{keep_fixed, repair};
@@ -24,7 +25,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, video_crops, MIRROR_CROPS, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, video_crops, MIRROR_CROPS, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -87,7 +88,7 @@ async fn keep_first(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, ca
 /// screen size. False when any did not come over.
 async fn copy_proof(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, carried: &[String]) -> bool {
     let sb = cx.sb();
-    let safe = |f: &&String| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    let safe = |f: &&String| proof_name(f);
     let mut ok = carried.iter().all(|f| safe(&f));
     let copy: Vec<String> = carried
         .iter()
@@ -96,10 +97,12 @@ async fn copy_proof(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, ca
             // With the mirror, its cut-outs per screen size come along (`<stem>.size-<id>.<ext>`).
             let (stem, ext) = f.rsplit_once('.').unwrap_or((f.as_str(), ""));
             format!(
-                "cp -f {} {} 2>&1 || fail=1; for s in {}.size-*.{ext}; do [ -e \"$s\" ] || continue; cp -f \"$s\" {}\"${{s##*/}}\" 2>&1 || fail=1; done",
+                "p={}; if [ -f \"$p\" ] && [ ! -L \"$p\" ]; then cp -f {} {} 2>&1 || fail=1; else fail=1; fi; for s in {}.size-*{}; do [ -f \"$s\" ] && [ ! -L \"$s\" ] || continue; cp -f \"$s\" {}\"${{s##*/}}\" 2>&1 || fail=1; done",
+                q(&format!("{from}/{f}")),
                 q(&format!("{from}/{f}")),
                 q(&format!("{to}/{prefix}{f}")),
                 q(&format!("{from}/{stem}")),
+                q(&format!(".{ext}")),
                 q(&format!("{to}/{prefix}"))
             )
         })
@@ -452,21 +455,46 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     }
     // A run with merge conflicts tested nothing, so it has no outcome rather than a FAIL.
     let conflict = db.run(run.id)?.and_then(|r| r.conflict);
-    let outcome = if conflict.is_some() { None } else { Some(a.outcome.clone()) };
+    let mut outcome = if conflict.is_some() { None } else { Some(a.outcome.clone()) };
     // Several screen sizes: the same page at two sizes can look alike on a small thumbnail, and each size needs its own proof.
     // A tested feature flag too: its off and on screenshots often differ in one button and are shown side by side.
     let sizes = viewports_of(&web_viewports(&db.project(p.id)?.unwrap_or_else(|| p.clone()))).len();
     let out = format!("{dir}/out");
     let dedupe = sizes < 2 && !tests_a_flag(a.judged.as_ref());
     let first_out = format!("{first_dir}/out");
-    let col: Collected = cx.jr.step("collect", || collect(cx, b, run, &out, &first_out, dedupe)).await?;
+    let judged = a.judged.as_ref();
+    let previous: Option<Collected> = db.step_get(cx.job.id, "collect")?.map(|value| serde_json::from_str(&value)).transpose()?;
+    let col = match previous {
+        Some(previous) if previous.complete || cx.jr.step_done("finished")? => previous,
+        previous => {
+            // A takeover can try incomplete proof again while the sandbox still has it.
+            // Once the result is committed, or this window has expired, use the saved collection.
+            let retry_until: i64 = cx.jr.step("collect.retry_until", || async {
+                Ok(chrono::Utc::now().timestamp() + 5 * 60)
+            }).await?;
+            match previous {
+                Some(previous) if chrono::Utc::now().timestamp() >= retry_until => previous,
+                previous => {
+                    let col = collect(cx, b, run, &out, &first_out, dedupe, judged, outcome.as_deref(), previous.as_ref()).await?;
+                    db.step_put(cx.job.id, "collect", &serde_json::to_string(&col)?)?;
+                    col
+                }
+            }
+        }
+    };
     if cancelled() {
         return stop(cx, b, run).await;
     }
-    if col.complete {
-        drop_proof(cx, b, run).await?;
-    }
-    let judged = a.judged.map(|j| with_aliases(&j, &col.alias));
+    let judged = judged.map(|j| {
+        let (published, missing) = publishable_verdict(j, &col.files, &col.alias, outcome.as_deref(), true);
+        if let Some(reason) = missing {
+            cx.log(&reason);
+            if outcome.as_deref() == Some("PASS") {
+                outcome = Some("BLOCKED".into());
+            }
+        }
+        published
+    });
     let (judged, files, unread) = (&judged, &col.files, pr.as_ref().and_then(|c| c.unread.as_ref()));
     cx.jr
         .step("finished", || async move {
@@ -490,6 +518,9 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
             Ok(())
         })
         .await?;
+    // Once the reported result is durable, the sandbox's output is no longer needed, even
+    // when a required transfer failed or optional media exceeded the collection budget.
+    drop_proof(cx, b, run).await?;
     // Without a recipe to keep, the sandbox goes before the report: the next job may want it.
     if keep.is_none() {
         stop_sandbox(cx, b).await;
@@ -1284,18 +1315,64 @@ fn is_image(f: &str) -> bool {
 /// `reference-<n>.<image type>`: an image of the PR text or an issue the UI saved in the run's directory (references.ts).
 /// Kept as a run file, so the run page and the PR comment show it.
 fn is_reference(f: &str) -> bool {
-    f.strip_prefix("reference-").and_then(|rest| rest.split_once('.')).is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) && is_image(f)
+    let Some((prefix, rest)) = f.split_once('-') else { return false };
+    let Some((digits, extension)) = rest.split_once('.') else { return false };
+    prefix.eq_ignore_ascii_case("reference")
+        && !digits.is_empty()
+        && digits.bytes().all(|c| c.is_ascii_digit())
+        && !extension.contains('.')
+        && is_image(f)
 }
 
 /// An image the tester gets: a `reference-<n>`, or a `private-reference-<n>` of a Linear or Jira issue on a
 /// public repository, which never becomes a run file (anyone may open a run file's link in the PR comment).
 fn is_given(f: &str) -> bool {
-    is_reference(f.strip_prefix("private-").unwrap_or(f))
+    let reference = match f.split_once('-') {
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("private") => rest,
+        _ => f,
+    };
+    is_reference(reference)
 }
 
 fn is_video(f: &str) -> bool {
     let f = f.to_ascii_lowercase();
     f.ends_with(".mp4") || f.ends_with(".webm")
+}
+
+/// A runner evidence name, also checked by judge() in src/verify/verdict.ts.
+fn proof_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0', '\r', '\n']) && !is_given(name)
+}
+
+fn url_safe_name(name: &str) -> bool {
+    name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+/// Keep names the proof route already serves. Encode the other names and use a neutral
+/// download type for attachments that could otherwise be served as active content.
+fn published_names(names: &ListedFiles) -> BTreeMap<String, String> {
+    let mut published = BTreeMap::new();
+    let mut used = BTreeSet::new();
+    for (name, _) in names {
+        if (is_image(name) || is_video(name) || name == VERDICT_FILE) && url_safe_name(name) && used.insert(name.to_ascii_lowercase()) {
+            published.insert(name.clone(), name.clone());
+        }
+    }
+    for (name, _) in names {
+        if published.contains_key(name) {
+            continue;
+        }
+        let ext = if is_image(name) || is_video(name) { name.rsplit_once('.').unwrap().1 } else { "bin" };
+        let stem = format!("proof-{}", hex::encode(Sha256::digest(name.as_bytes())));
+        let mut file = format!("{stem}.{ext}");
+        let mut suffix = 1;
+        while !used.insert(file.to_ascii_lowercase()) {
+            file = format!("{stem}-{suffix}.{ext}");
+            suffix += 1;
+        }
+        published.insert(name.clone(), file);
+    }
+    published
 }
 
 /// The proof copied to the server, kept in the journal so a takeover after the sandbox's copy is
@@ -1304,68 +1381,191 @@ fn is_video(f: &str) -> bool {
 struct Collected {
     files: Vec<String>,
     alias: BTreeMap<String, String>,
+    /// All required proof arrived. A deliberately omitted optional file never makes this false.
     complete: bool,
 }
 
-/// Copies the run's proof to the server. Screenshots of the same screen are copied once; `alias`
-/// maps each skipped one to the screenshot that was kept.
-async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, dedupe: bool) -> Result<Collected> {
+const VERDICT_FILE: &str = "verdict.json";
+
+/// All file names that the verdict uses as evidence, including per-check proof.
+fn referenced_proof(j: &Value) -> BTreeSet<String> {
+    let verdict = &j["verdict"];
+    let entries = ["checks", "goals", "references"].into_iter().flat_map(|k| verdict[k].as_array().into_iter().flatten());
+    std::iter::once(verdict)
+        .chain(entries)
+        .flat_map(|item| item["proof"].as_array().into_iter().flatten())
+        .filter_map(|file| file.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Keep the tester's findings and only link to proof the server can actually serve.
+fn publishable_verdict(j: &Value, saved: &[String], alias: &BTreeMap<String, String>, outcome: Option<&str>, expect_file: bool) -> (Value, Option<String>) {
+    let mut judged = with_aliases(j, alias);
+    if !has_verdict(Some(j)) {
+        return (judged, None);
+    }
+    let mut kept: BTreeSet<_> = saved.iter().map(String::as_str).collect();
+    if !expect_file {
+        kept.insert(VERDICT_FILE);
+    }
+    let mut missing = referenced_proof(j);
+    missing.retain(|name| !kept.contains(alias.get(name).unwrap_or(name).as_str()));
+    if !kept.contains(VERDICT_FILE) {
+        missing.insert(VERDICT_FILE.into());
+    }
+    if missing.is_empty() {
+        return (judged, None);
+    }
+    let reason = format!("Proof incomplete. Rerun the test to collect: {}.", cut(&missing.into_iter().collect::<Vec<_>>().join(", "), 120));
+    let prune = |item: &mut Value| {
+        if let Some(files) = item.get_mut("proof").and_then(Value::as_array_mut) {
+            files.retain(|f| f.as_str().is_some_and(|name| kept.contains(name)));
+        }
+    };
+    let verdict = &mut judged["verdict"];
+    prune(verdict);
+    for key in ["checks", "goals", "references"] {
+        if let Some(entries) = verdict.get_mut(key).and_then(Value::as_array_mut) {
+            entries.iter_mut().for_each(&prune);
+        }
+    }
+    let summary = format!("{reason} {}", verdict["summary"].as_str().unwrap_or(""));
+    verdict["summary"] = json!(summary);
+    if outcome == Some("PASS") {
+        verdict["verdict"] = json!("BLOCKED");
+        judged["outcome"] = json!("BLOCKED");
+    }
+    if let Some(problems) = judged["problems"].as_array_mut() {
+        problems.push(json!(reason));
+    } else {
+        judged["problems"] = json!([reason]);
+    }
+    (judged, Some(reason))
+}
+
+async fn store_proof(dir: &str, name: &str, data: &[u8]) -> Result<()> {
+    let tmp = format!("{dir}/.collect-{:016x}.tmp", rand::random::<u64>());
+    let result = async {
+        tokio::fs::write(&tmp, data).await?;
+        tokio::fs::rename(&tmp, format!("{dir}/{name}")).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    Ok(result?)
+}
+
+/// Copies required proof ahead of optional media and publishes the verdict with the files that arrived.
+#[allow(clippy::too_many_arguments)]
+async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, dedupe: bool, judged: Option<&Value>, outcome: Option<&str>, previous: Option<&Collected>) -> Result<Collected> {
     const PROXY_EVENTS: &str = "proxy-events.jsonl";
     const FIRST_PROXY_EVENTS: &str = "first-proxy-events.jsonl";
     let sb = cx.sb();
-    // Names and sizes with POSIX tools only: a Mac's BSD find has no -printf.
-    let ls = sb.exec(&b.id, &list_command(out), 30).await?;
-    let (small, big) = by_size(&ls.stdout, MAX_FILE);
-    for (name, size) in big {
-        let mb = size as f64 / 1024f64.powi(2);
+    let ls = sb.exec(&b.id, &list_command(out), 30).await;
+    if let Err(e) = &ls {
+        cx.log(&format!("could not list proof: {e:#}"));
+    }
+    let listed = ls.as_ref().is_ok_and(|r| r.exit_code == Some(0) && !r.timed_out);
+    if let Some(previous) = previous.filter(|_| !listed) {
+        return Ok(previous.clone());
+    }
+    let (small, big) = by_size(ls.as_ref().map_or("", |r| r.stdout.as_str()), MAX_FILE);
+    for (name, size) in &big {
+        let mb = *size as f64 / 1024f64.powi(2);
         cx.log(&format!("✗ {name} is too large to keep ({} MB, limit 100 MB)", js_num(mb.round())));
     }
-    let valid = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-    // A tester's file must not replace an image of the PR or its issues on the server.
-    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json" || f == PROXY_EVENTS)).collect();
-    // The GIF of the tester's path is no screenshot: it never stands in for one.
-    let images: Vec<String> = all.iter().filter(|f| is_image(f) && *f != GIF).cloned().collect();
-    let thumbs = if dedupe && !images.is_empty() { sb.exec(&b.id, &format!("cd {} && {{ {}; }}", q(out), thumb_command(&images)), 120).await.ok() } else { None };
-    let alias = same_screens(&parse_thumbs(thumbs.as_ref().map_or("", |t| t.stdout.as_str())));
-    if !alias.is_empty() {
-        cx.log(&format!("{} of {} screenshots show the same screen as another one; kept one of each", alias.len(), images.len()));
-    }
-    // The recording first, then its GIF: the run's main proof must not fall behind a long list of screenshots.
-    let mut names: Vec<String> = all.into_iter().filter(|f| !alias.contains_key(f)).collect();
+    let judged = judged.filter(|j| has_verdict(Some(j)));
+    let required = judged.map(referenced_proof).unwrap_or_default();
+    // The published verdict is generated below. Other attachments are collected only if
+    // the tester cites them, or they are screenshots or videos shown in the run gallery.
+    let mut names: Vec<_> = small.into_iter().filter(|(f, _)| {
+        proof_name(f) && f != FIRST_PROXY_EVENTS && if f == VERDICT_FILE { judged.is_none() } else { required.contains(f) || is_image(f) || is_video(f) || f == PROXY_EVENTS }
+    }).collect();
     // The repaired verdict may still report checks from the first attempt.
     if out != first_out {
-        let first_events = format!("{first_out}/{PROXY_EVENTS}");
-        let file = q(&first_events);
+        let file = q(&format!("{first_out}/{PROXY_EVENTS}"));
         let cmd = format!(r#"if [ -f {file} ] && [ ! -L {file} ]; then wc -c < {file}; fi"#);
         let ls = sb.exec(&b.id, &cmd, 30).await?;
-        if ls.stdout.trim().parse::<u64>().is_ok_and(|size| size <= MAX_FILE) {
-            names.push(FIRST_PROXY_EVENTS.to_string());
+        if let Ok(size) = ls.stdout.trim().parse::<u64>() {
+            if size <= MAX_FILE {
+                names.push((FIRST_PROXY_EVENTS.to_string(), size));
+            }
         }
     }
-    names.sort_by_key(|f| (!is_video(f), f != GIF));
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    let published = published_names(&names);
+    // ImageMagick parses parts of its input name. Use only simple paths for thumbnails,
+    // and never let a thumbnail replace a screenshot the tester explicitly cited.
+    let images: Vec<_> = names.iter().filter(|(f, _)| is_image(f) && f != GIF && url_safe_name(f) && !f.starts_with('-')).map(|(f, _)| f.clone()).collect();
+    let thumbs = if dedupe && !images.is_empty() { sb.exec(&b.id, &format!("cd {} && {{ {}; }}", q(out), thumb_command(&images)), 120).await.ok() } else { None };
+    let mut twins = same_screens(&parse_thumbs(thumbs.as_ref().map_or("", |t| t.stdout.as_str())));
+    let available: BTreeSet<_> = images.iter().collect();
+    twins.retain(|name, twin| !required.contains(name) && available.contains(name) && available.contains(twin));
+    names.retain(|(f, _)| !twins.contains_key(f));
+    names.sort_by_key(|(f, _)| (!required.contains(f), !is_video(f), f != GIF));
+    let alias: BTreeMap<_, _> = published.iter().filter_map(|(name, file)| {
+        let file = twins.get(name).map_or(file, |twin| &published[twin]);
+        (name != file).then(|| (name.clone(), file.clone()))
+    }).collect();
+    let max = MAX_FILES - usize::from(judged.is_some());
     let dir = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
-    std::fs::create_dir_all(&dir)?;
-    let downloads: Vec<(String, Result<Vec<u8>>)> = stream::iter(names.iter().take(MAX_FILES).cloned())
-        .map(|f| async move {
-            let path = if f == FIRST_PROXY_EVENTS { format!("{first_out}/{PROXY_EVENTS}") } else { format!("{out}/{f}") };
-            let data = sb.download(&b.id, &path).await;
-            (f, data)
+    tokio::fs::create_dir_all(&dir).await?;
+    let dir = dir.as_str();
+    let selected: Vec<_> = names.iter().take(max).cloned().collect();
+    let sandbox_id = b.id.as_str();
+    let mut downloads = stream::iter(selected)
+        .map(|(f, size)| {
+            let tries = if required.contains(&f) { 3 } else { 1 };
+            let file = &published[&f];
+            let reusable = previous.is_some_and(|col| {
+                col.alias.get(&f).unwrap_or(&f) == file && col.files.contains(file)
+            });
+            async move {
+                let path = if f == FIRST_PROXY_EVENTS { format!("{first_out}/{PROXY_EVENTS}") } else { format!("{out}/{f}") };
+                if reusable && tokio::fs::metadata(format!("{dir}/{file}")).await.is_ok_and(|m| m.len() == size) {
+                    return (f, file.clone(), Ok(()));
+                }
+                let mut attempt = 1;
+                loop {
+                    let result = async {
+                        let data = sb.download(sandbox_id, &path).await?;
+                        if data.len() as u64 != size {
+                            bail!("file size changed during transfer");
+                        }
+                        store_proof(dir, file, &data).await
+                    }
+                    .await;
+                    if result.is_ok() || attempt == tries {
+                        return (f, file.clone(), result);
+                    }
+                    tokio::time::sleep(Duration::from_millis(250 * (1 << (attempt - 1)))).await;
+                    attempt += 1;
+                }
+            }
         })
-        .buffered(4)
-        .collect()
-        .await;
+        .buffered(4);
     let mut saved = vec![];
-    for (f, res) in downloads {
-        // The downloadable verdict.json names the kept screenshots, as the reported verdict does.
-        let res = res.map(|bytes| if f == "verdict.json" { aliased_verdict(&bytes, &alias).unwrap_or(bytes) } else { bytes });
-        match res.and_then(|bytes| Ok(std::fs::write(format!("{dir}/{f}"), bytes)?)) {
-            Ok(()) => saved.push(f),
-            Err(e) => cx.log(&format!("could not copy {f}: {e:#}")),
+    while let Some((name, file, result)) = downloads.next().await {
+        match result {
+            Ok(()) => saved.push(file),
+            Err(e) => cx.log(&format!("could not copy {name}: {e:#}")),
         }
     }
-    let complete = ls.exit_code == Some(0) && saved.len() == names.len();
-    // The images the tester compared the copy with are kept with the run, so the run page and the comment show both.
-    let mut refs: Vec<String> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|f| is_reference(f)).collect();
+    let mut complete = listed;
+    if let Some(j) = judged {
+        let (published, missing) = publishable_verdict(j, &saved, &alias, outcome, false);
+        complete &= missing.is_none();
+        match store_proof(dir, VERDICT_FILE, format!("{:#}\n", published["verdict"]).as_bytes()).await {
+            Ok(()) => saved.push(VERDICT_FILE.into()),
+            Err(e) => {
+                complete = false;
+                cx.log(&format!("could not save {VERDICT_FILE}: {e:#}"));
+            }
+        }
+    }
+    // The images the tester compared the copy with are kept with the run.
+    let mut refs: Vec<String> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|f| is_reference(f)).collect();
     refs.sort_by_key(|f| f.trim_start_matches("reference-").split('.').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(u32::MAX));
     saved.extend(refs);
     Ok(Collected { complete, files: saved, alias })
@@ -1389,7 +1589,8 @@ async fn drop_proof(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
 
 /// Prints `<size> <name>` for each file of the current directory, on Linux and macOS alike.
 /// Symbolic links are skipped: the tester could point one at a file outside the proof directory.
-const LIST_FILES: &str = r#"for f in * .[!.]*; do [ -f "$f" ] && [ ! -L "$f" ] && printf '%s %s\n' "$(wc -c < "$f" | tr -d ' ')" "$f"; done; true"#;
+const LIST_FILES: &str = r#"cr=$(printf '\r'); for f in *; do case "$f" in *"$cr"*|*'
+'*) continue;; esac; [ -f "$f" ] && [ ! -L "$f" ] && printf '%s %s\n' "$(wc -c < "$f" | tr -d ' ')" "$f"; done; true"#;
 
 /// Lists `dir` with `LIST_FILES`. Grouped: a directory that cannot be entered fails the listing, so the
 /// collection does not count as complete.
@@ -1398,7 +1599,9 @@ fn list_command(dir: &str) -> String {
 }
 
 /// `LIST_FILES` output split into names up to `max` bytes and (name, size) of bigger files.
-fn by_size(listing: &str, max: u64) -> (Vec<String>, Vec<(String, u64)>) {
+type ListedFiles = Vec<(String, u64)>;
+
+fn by_size(listing: &str, max: u64) -> (ListedFiles, ListedFiles) {
     let (mut small, mut big) = (vec![], vec![]);
     for line in listing.lines() {
         let Some((size, name)) = line.split_once(' ') else { continue };
@@ -1406,7 +1609,7 @@ fn by_size(listing: &str, max: u64) -> (Vec<String>, Vec<(String, u64)>) {
         if size > max {
             big.push((name.to_string(), size));
         } else {
-            small.push(name.to_string());
+            small.push((name.to_string(), size));
         }
     }
     (small, big)
@@ -1423,12 +1626,25 @@ fn web_viewports(p: &Project) -> String {
 
 #[cfg(test)]
 mod listing_tests {
-    use super::{by_size, list_command};
+    use super::{by_size, list_command, proof_name};
+
+    #[test]
+    fn collector_evidence_uses_the_same_filename_rules_as_the_verdict() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!("../../../test/fixtures/proof-names.json")).unwrap();
+        for (group, allowed) in [("accepted", true), ("rejected", false)] {
+            for file in cases[group].as_array().unwrap() {
+                let name = file.as_str().unwrap();
+                assert_eq!(proof_name(name), allowed, "{name:?}");
+            }
+        }
+    }
 
     #[test]
     fn files_are_listed_with_their_sizes_without_gnu_find() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.png"), b"12345").unwrap();
+        std::fs::write(dir.path().join("checkout total.png"), b"123").unwrap();
+        std::fs::write(dir.path().join("line\n3 fake.png"), b"123").unwrap();
         std::fs::write(dir.path().join("verdict.json"), b"{}").unwrap();
         std::fs::write(dir.path().join("big.mp4"), vec![0u8; 2048]).unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
@@ -1437,7 +1653,7 @@ mod listing_tests {
         assert!(out.status.success());
         let (mut small, big) = by_size(&String::from_utf8_lossy(&out.stdout), 1024);
         small.sort();
-        assert_eq!(small, ["a.png", "verdict.json"]);
+        assert_eq!(small, [("a.png".to_string(), 5), ("checkout total.png".to_string(), 3), ("verdict.json".to_string(), 2)]);
         assert_eq!(big, [("big.mp4".to_string(), 2048)]);
         assert_eq!(by_size("", 10), (vec![], vec![]), "an empty directory");
         let missing = std::process::Command::new("bash").arg("-c").arg(list_command("/nonexistent-gespann-dir")).output().unwrap();

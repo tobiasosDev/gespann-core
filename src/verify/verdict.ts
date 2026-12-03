@@ -143,6 +143,12 @@ export interface Judged {
 }
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
+const GIVEN_IMAGE = /^(?:private-)?reference-[0-9]+\.(?:png|jpe?g|gif|webp)$/i;
+// Both implementations run the cases in test/fixtures/proof-names.json.
+function proofName(name: string): boolean {
+  return name.length > 0 && !name.startsWith(".") && !["/", "\\", "\0", "\r", "\n"].some((c) => name.includes(c))
+    && !GIVEN_IMAGE.test(name);
+}
 const KINDS = new Set(["PASS", "FAIL", "BLOCKED", "SKIP"]);
 const RESULTS = new Set(["pass", "fail", "blocked", "not_applicable"]);
 const GOALS = new Set(["met", "missed", "blocked"]);
@@ -441,7 +447,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (targets.some((r) => r.result !== "met")) problems.push("SKIP although a target image was not matched");
   }
   const all = [...proof, ...checks.flatMap((c) => c.proof ?? []), ...goals.flatMap((g) => g.proof ?? []), ...refs.flatMap((r) => r.proof ?? [])];
-  const missing = [...new Set(all.filter((f) => f.includes("/") || f.startsWith(".") || !proofExists(f)))];
+  const missing = [...new Set(all.filter((f) => !proofName(f) || !proofExists(f)))];
   if (missing.length) problems.push(`proof files missing: ${missing.join(", ")}`);
   return { verdict, outcome: problems.length ? "FAIL" : (kind as VerdictKind), problems, ...(notes.length ? { notes } : {}) };
 }

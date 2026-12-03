@@ -43,6 +43,11 @@ struct State {
     gap: bool,
     checkout_fault: Option<&'static str>,
     finish_without_summary: bool,
+    proof_failure: bool,
+    many_videos: bool,
+    extra_proof: Vec<String>,
+    thumb_twins: bool,
+    screenshot_downloads: usize,
     /// With `gap`: the first test also passed one check and failed another.
     mixed: bool,
     /// The repository keeps its own recipe in `.gespann/verify.yml`.
@@ -138,7 +143,23 @@ impl Sandboxes for FakeSandboxes {
                 _ => {}
             }
         }
-        Ok(if command.contains("gespann verify recipe") {
+        Ok(if command.contains("wc -c <") {
+            let mut files = "3 a.png\n3 b.png\n3 cart.png\n3 first-cart.png\n3 base-total.png\n3 first-login.png\n3 login.png\n3 total.png\n".to_string();
+            if self.state(|s| s.many_videos) {
+                for n in 0..120 {
+                    files.push_str(&format!("3 video-{n}.mp4\n"));
+                }
+            }
+            for name in self.state(|s| s.extra_proof.clone()) {
+                let size = if name == "oversized.mp4" { 200 * 1024 * 1024 } else { 3 };
+                files.push_str(&format!("{size} {name}\n"));
+            }
+            ok(&files)
+        } else if command.contains(" -colorspace Gray") && self.state(|s| s.thumb_twins) {
+            use base64::Engine;
+            let thumb = base64::engine::general_purpose::STANDARD.encode([0; 24 * 24]);
+            ok(&format!("a.png {thumb}\nb.png {thumb}\n"))
+        } else if command.contains("gespann verify recipe") {
             if command.contains("/repo-recipe/verify.yml") && self.state(|s| s.invalid_repo_recipe) {
                 CommandResult { exit_code: Some(1), ..ok(&serde_json::json!({ "ok": false, "error": RECIPE_ERROR }).to_string()) }
             } else {
@@ -264,7 +285,13 @@ impl Sandboxes for FakeSandboxes {
         self.state(|s| s.files.insert(path.into(), content.to_vec()));
         Ok(())
     }
-    async fn download(&self, _id: &str, _path: &str) -> Result<Vec<u8>> {
+    async fn download(&self, _id: &str, path: &str) -> Result<Vec<u8>> {
+        if path.ends_with("/a.png") && self.state(|s| {
+            s.screenshot_downloads += 1;
+            s.proof_failure
+        }) {
+            anyhow::bail!("proof download failed");
+        }
         Ok(b"tgz".to_vec())
     }
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
@@ -1080,4 +1107,125 @@ async fn a_fork_job_is_refused_when_the_current_docker_configuration_is_shared()
     assert!(w.ctx.db.run(1).unwrap().unwrap().error.unwrap().contains("does not allow fork PRs"));
     assert_eq!(w.sb.state(|s| s.creates), 0);
     assert!(w.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_passing_verdict_requires_its_proof_even_when_many_videos_are_listed() {
+    let verify = |fail| async move {
+        let w = world("run", None).await;
+        w.sb.state(|s| {
+            s.tester_done = true;
+            s.proof_failure = fail;
+            s.many_videos = !fail;
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+        let (outcome, judged) = result_of(&w);
+        let dir = w._data.path().join("runs/1");
+        assert_eq!(outcome.as_deref(), Some(if fail { "BLOCKED" } else { "PASS" }));
+        assert_eq!(dir.join("a.png").is_file(), !fail);
+        assert_eq!(w.sb.state(|s| s.screenshot_downloads), if fail { 3 } else { 1 });
+        let published: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("verdict.json")).unwrap()).unwrap();
+        assert_eq!(published, judged["verdict"], "downloadable and reported verdicts agree");
+        assert_eq!(published["proof"], if fail { serde_json::json!([]) } else { serde_json::json!(["a.png"]) });
+        if fail {
+            assert!(judged["problems"][0].as_str().unwrap().contains("a.png"));
+        }
+    };
+    tokio::join!(verify(true), verify(false));
+}
+
+fn passing_with(proof: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "outcome": "PASS", "problems": [],
+        "verdict": {
+            "verdict": "PASS", "summary": "works", "proof": proof,
+            "checks": [{"expect": "e", "observed": "o", "result": "pass", "proof": proof}]
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pass_keeps_every_referenced_screenshot_under_a_servable_name() {
+    let cases: serde_json::Value = serde_json::from_str(include_str!("../../test/fixtures/proof-names.json")).unwrap();
+    let names: Vec<_> = cases["accepted"].as_array().unwrap().iter().map(|name| name.as_str().unwrap()).collect();
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.first = Some(passing_with(&names));
+        s.extra_proof = names.iter().map(ToString::to_string).collect();
+    });
+    jobs::process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("PASS"), "{judged}");
+    let published = &judged["verdict"];
+    assert_eq!(published["proof"], published["checks"][0]["proof"]);
+    let files = published["proof"].as_array().unwrap();
+    assert_eq!(files.len(), names.len());
+    let mut unique = std::collections::BTreeSet::new();
+    let dir = w._data.path().join("runs/1");
+    for (original, file) in names.iter().zip(files) {
+        let file = file.as_str().unwrap();
+        assert!(file.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)), "{file}");
+        assert!(unique.insert(file.to_ascii_lowercase()), "duplicate published name: {file}");
+        if original.ends_with(".html") {
+            assert!(file.ends_with(".bin"), "{file}");
+        }
+        assert_eq!(std::fs::read(dir.join(file)).unwrap(), b"tgz");
+    }
+    let downloadable: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("verdict.json")).unwrap()).unwrap();
+    assert_eq!(downloadable, *published);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pass_keeps_the_required_screenshot_when_its_optional_twin_cannot_download() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.first = Some(passing_with(&["b.png"]));
+        s.thumb_twins = true;
+        s.proof_failure = true;
+    });
+    jobs::process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("PASS"), "{judged}");
+    assert_eq!(judged["verdict"]["proof"], serde_json::json!(["b.png"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takeover_retries_incomplete_collection_before_publishing() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.tester_done = true);
+    w.ctx.db.step_put(1, "collect", r#"{"files":[],"alias":{},"complete":false}"#).unwrap();
+    jobs::process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("PASS"), "{judged}");
+    assert_eq!(w.sb.state(|s| s.screenshot_downloads), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_optional_media_does_not_keep_the_sandbox_output() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.extra_proof.push("oversized.mp4".into());
+    });
+    jobs::process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("PASS"), "{judged}");
+    assert!(w.ctx.db.step_get(1, "drop").unwrap().is_some());
+    assert!(!w._data.path().join("runs/1/oversized.mp4").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_collection_is_cleaned_up_without_retrying() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.tester_done = true);
+    w.ctx.db.step_put(1, "collect", r#"{"files":[],"alias":{},"complete":false}"#).unwrap();
+    w.ctx.db.step_put(1, "collect.retry_until", "0").unwrap();
+    jobs::process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("BLOCKED"), "{judged}");
+    assert_eq!(w.sb.state(|s| s.screenshot_downloads), 0);
+    assert!(w.ctx.db.step_get(1, "drop").unwrap().is_some());
 }

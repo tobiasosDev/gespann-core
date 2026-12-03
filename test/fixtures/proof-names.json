@@ -1,0 +1,39 @@
+{
+  "accepted": [
+    "plain.png",
+    "plain.PNG",
+    "checkout total.png",
+    "checkout@2x.PNG",
+    "résumé.webp",
+    "cart's [final] #1.jpeg",
+    "-cart.gif",
+    "  checkout.png",
+    "tab\tinside.jpg",
+    "100% ready.png",
+    "trace payload.html",
+    "reference-1.foo.png",
+    "reference-2..png",
+    "reference-1.png.png",
+    "PRIVATE-REFERENCE-9.extra.WEBP",
+    "reference-١.png",
+    "reference-.png",
+    "reference-4.svg"
+  ],
+  "rejected": [
+    "",
+    ".hidden.png",
+    "../x.png",
+    "screens/cart.png",
+    "screens\\cart.png",
+    "line\nbreak.png",
+    "carriage\rreturn.png",
+    "nul\u0000byte.png",
+    "reference-1.png",
+    "private-reference-3.JPEG",
+    "Reference-2.png",
+    "PRIVATE-REFERENCE-3.JPEG",
+    "Reference-004.GiF",
+    "private-reference-5.WEBP",
+    "reference-6.jpg"
+  ]
+}

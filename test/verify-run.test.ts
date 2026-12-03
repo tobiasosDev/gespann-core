@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -117,6 +117,8 @@ test("a fake screenshot does not count as proof", async () => {
   assert.equal(proofOk(join(c.root, "short.png")), false, "truncated PNG signature");
   assert.equal(proofOk(join(c.root, "g.gif")), false);
   assert.equal(proofOk(c.root), false, "a directory is no proof");
+  symlinkSync(join(c.root, "real.png"), join(c.root, "link.png"));
+  assert.equal(proofOk(join(c.root, "link.png")), false, "a symlink is no proof");
 });
 
 test("finish after a failed prepare does not tear down twice", async () => {
@@ -408,6 +410,17 @@ test("finish accepts legacy demo verdict files with omitted or null unflagged st
     const f = await finish(c, r, 0);
     assert.deepEqual(f.judged.problems, []);
     assert.equal(f.outcome, "PASS");
+  }
+});
+
+test("verdict evidence uses the same filename rules as the collector", () => {
+  const cases = JSON.parse(readFileSync(new URL("./fixtures/proof-names.json", import.meta.url), "utf8")) as Record<"accepted" | "rejected", string[]>;
+  const verdict = { verdict: "PASS", summary: "s", checks: [{ expect: "e", observed: "o", result: "pass" }] };
+  for (const name of cases.accepted) {
+    assert.equal(judge(JSON.stringify({ ...verdict, proof: ["a.png", name] }), () => true).outcome, "PASS", JSON.stringify(name));
+  }
+  for (const name of cases.rejected) {
+    assert.equal(judge(JSON.stringify({ ...verdict, proof: ["a.png", name] }), () => true).outcome, "FAIL", JSON.stringify(name));
   }
 });
 
