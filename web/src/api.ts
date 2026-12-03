@@ -434,6 +434,7 @@ export interface RunDetail extends RunRow {
   spans: RunSpan[];
   timingPending: boolean;
   role: ProjectRole;
+  publicationError?: string | null;
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string; source?: string | null };

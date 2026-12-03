@@ -3,7 +3,6 @@ import { readPrState } from "./pulls.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import type { Context, Hono } from "hono";
-import type { Judged } from "../verify/verdict.ts";
 import type { AppDeps, Env } from "./app.ts";
 import { isLoopbackHostname } from "./config.ts";
 import type { Db, Project, Run } from "./db.ts";
@@ -11,7 +10,7 @@ import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, withPrLock 
 import { sameRepository } from "./fork.ts";
 import { GithubError } from "./github.ts";
 import { isWait, priorityFor } from "./extension.ts";
-import { awaitChecks, ended, issuesText, pendingCheck, prContext, refusal, report } from "./jobs.ts";
+import { awaitChecks, ended, issuesText, pendingCheck, prContext, publishRun, refusal } from "./jobs.ts";
 import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
 import { type ImageNet, saveImages } from "./references.ts";
 import { open } from "./openrouter.ts";
@@ -361,10 +360,10 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     if (!found) return notFound(c, "run");
     // No check, no comment, no gate: the calling agent reads the result over MCP.
     if (found.p.source) return c.json({});
-    const body = await c.req.json<{ jobId?: number; judged?: Judged | null; files?: string[] }>();
+    const body = await c.req.json<{ jobId?: number }>();
     const jobId = Number(body.jobId);
     const log = (s: string) => (Number.isInteger(jobId) && jobId > 0 ? db.appendLog(jobId, s) : undefined);
-    await report(d, found.p, found.run, body.judged ?? null, Array.isArray(body.files) ? body.files : [], log);
+    await publishRun(d, found.run.id, false, log);
     return c.json({});
   });
 

@@ -12,7 +12,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { Db, type Project } from "../src/server/db.ts";
 import { applyGate, gateLine, withPrLock } from "../src/server/gate.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
-import { checkConclusion, report } from "../src/server/jobs.ts";
+import { drainRunPublications, checkConclusion, report } from "../src/server/jobs.ts";
 
 const RECIPE = `
 version: 1
@@ -493,7 +493,7 @@ test("switching the merge gate off turns a finished FAIL check neutral, includin
   const id = db.createRun({ project_id: p.id, pr: pr.number, title: "t", head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token: "0".repeat(32) });
   const judged = judge(JSON.stringify({ verdict: "FAIL", summary: "The total is wrong.", checks: [{ expect: "Total is 10", observed: "Total is 9", result: "fail", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
   db.updateRun(id, { status: "done", outcome: "FAIL", verdict: JSON.stringify(judged), check_run_id: 12 });
-  await report({ db, github, config }, p, db.run_(id)!, judged, ["a.png"], () => {});
+  await drainRunPublications({ db, github, config });
   assert.equal(gh.checks.at(-1)?.conclusion, "failure");
   assert.equal(db.hold(p.id, pr.number)?.held, 0);
 
@@ -507,6 +507,7 @@ test("switching the merge gate off turns a finished FAIL check neutral, includin
 function seedFailedCheck(db: Db, p: Project, pull: PullRequest): void {
   const id = db.createRun({ project_id: p.id, pr: pull.number, title: pull.title, head: pull.head.sha, base: pull.base.sha, base_ref: pull.base.ref, token: "failed-check" });
   db.updateRun(id, { status: "done", outcome: "FAIL", verdict: "{}", check_run_id: 12 });
+  db.sql.prepare("delete from run_publications where run_id = ?").run(id);
 }
 
 test("a failed gate-off PATCH is retried from the database after restart", async (t) => {

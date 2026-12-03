@@ -244,6 +244,8 @@ export interface Release {
 /** The lite user's `github_id`: GitHub numbers its users from 1, so it never meets a real account. */
 export const LITE_GITHUB_ID = 0;
 
+export const MAX_PUBLICATION_ATTEMPTS = 12;
+
 const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
 create table if not exists github_ci_backoff (
@@ -571,6 +573,24 @@ export class Db {
     if (!ucols.has("merged_base_ref")) this.sql.exec("alter table pulls add column merged_base_ref text");
     if (!rcols.has("branch")) this.sql.exec("alter table runs add column branch text");
     if (!rcols.has("summary")) this.sql.exec("alter table runs add column summary text");
+    const pubCols = this.all<{ name: string }>("pragma table_info(run_publications)");
+    if (!pubCols.some((c) => c.name === "revision")) this.sql.exec("alter table run_publications add column revision integer not null default 0");
+    // Both the Rust worker and the web process write terminal states. The publication intent
+    // commits in the same SQLite transaction as the verdict, even if the worker dies before HTTP.
+    // Replace the existing trigger atomically so older databases get the new retry behavior.
+    this.sql.exec(`
+      drop trigger if exists publish_final_run;
+      create trigger publish_final_run after update of status on runs
+      when old.status != new.status and new.status in ('done', 'failed', 'cancelled')
+        and new.branch is null
+      begin
+        insert into run_publications (run_id, revision) values (new.id, 1)
+          on conflict(run_id) do update set
+            revision = revision + 1,
+            tries = case when due = '9999' then 0 else tries end,
+            error = case when due = '9999' then null else error end,
+            due = case when due = '9999' then '' else due end;
+      end`);
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
     if (!hcols.has("target_branch")) this.sql.exec("alter table holds add column target_branch text");
     if (!hcols.has("comment_id")) this.sql.exec("alter table holds add column comment_id integer");
@@ -1411,17 +1431,20 @@ export class Db {
     this.run("update run_publications set due = '' where run_id = ? and tries = ?", id, tries);
   }
 
-  takeRunPublication(id: number): { tries: number } | undefined {
-    return this.one<{ tries: number }>("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? and not exists (select 1 from gate_check_writes where run_id = run_publications.run_id) returning tries", new Date(Date.now() + 120_000).toISOString(), id, now());
+  takeRunPublication(id: number): { tries: number; revision: number } | undefined {
+    const at = now();
+    this.run("update run_publications set due = '9999', error = ? where run_id = ? and tries >= ? and due <= ?",
+      `GitHub publication stopped after ${MAX_PUBLICATION_ATTEMPTS} attempts. Rerun the test to try again.`, id, MAX_PUBLICATION_ATTEMPTS, at);
+    return this.one("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? and not exists (select 1 from gate_check_writes where run_id = run_publications.run_id) returning tries, revision", new Date(Date.now() + 120_000).toISOString(), id, at);
   }
 
   ownsRunPublication(id: number, tries: number): boolean {
-    return !!this.one("select 1 from run_publications where run_id = ? and tries = ? and due > ?", id, tries, now());
+    return !!this.one("select 1 from run_publications where run_id = ? and tries = ? and due != '9999' and due > ?", id, tries, now());
   }
 
   setPublicationCheck(id: number, tries: number, previous: number | null, checkId: number | null): void {
     this.run(`update runs set check_run_id = ? where id = ? and check_run_id is ?
-      and exists (select 1 from run_publications where run_id = ? and tries = ? and due > ?)`,
+      and exists (select 1 from run_publications where run_id = ? and tries = ? and due != '9999' and due > ?)`,
     checkId, id, previous, id, tries, now());
   }
 
@@ -1431,16 +1454,21 @@ export class Db {
     run.id, run.project_id, run.pr, run.head, run.id);
   }
 
-  finishRunPublication(id: number, tries: number, status: Run["status"]): void {
+  finishRunPublication(id: number, attempt: { tries: number; revision: number }): void {
     this.write(() => {
-      this.run("delete from run_publications where run_id = ? and tries = ? and due != '' and (select status from runs where id = ?) = ?", id, tries, id, status);
-      this.run("update run_publications set due = '' where run_id = ? and tries = ?", id, tries);
+      this.run("delete from run_publications where run_id = ? and tries = ? and revision = ? and due != '9999' and due > ?", id, attempt.tries, attempt.revision, now());
+      // A terminal transition happened while this attempt was publishing a queued check.
+      this.run("update run_publications set due = '' where run_id = ? and tries = ? and revision != ? and due != '9999' and due > ?", id, attempt.tries, attempt.revision, now());
     });
   }
 
-  retryRunPublication(id: number, tries: number, error: string): void {
+  retryRunPublication(id: number, tries: number, error: string, blocked: boolean): void {
     const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
-    this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ?", new Date(Date.now() + delay).toISOString(), error.slice(0, 400), id, tries);
+    this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ? and due != '9999' and due > ?", blocked ? "9999" : new Date(Date.now() + delay).toISOString(), error, id, tries, now());
+  }
+
+  publicationError(id: number): string | null {
+    return this.one<{ error: string | null }>("select error from run_publications where run_id = ? and due = '9999'", id)?.error ?? null;
   }
 
   createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null }): number {
