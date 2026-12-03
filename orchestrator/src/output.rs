@@ -1,6 +1,10 @@
 //! Run text is filtered before persistence. Media and application responses are separate.
 use std::sync::LazyLock;
+use aho_corasick::{AhoCorasick, MatchKind};
 
+static DECORATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|[\r\n]").unwrap());
+
+use base64::Engine;
 use regex::Regex;
 use serde_json::Value;
 
@@ -15,52 +19,71 @@ static FORMATS: LazyLock<Vec<(String, Regex)>> = LazyLock::new(|| {
 #[derive(Default)]
 pub struct Output {
     pub values: Vec<String>,
-    literals: Option<Regex>,
+    literals: Option<AhoCorasick>,
+    markers: Vec<String>,
 }
 
 impl Output {
-    pub fn new(values: Vec<String>) -> Self {
+    pub fn new(values: Vec<String>, seed: Option<&str>) -> Self {
+        use aws_lc_rs::hmac;
+        let mut markers = std::collections::HashMap::new();
         let mut forms = Vec::new();
         for value in &values {
+            let start = forms.len();
             forms.push(value.clone());
+            forms.push(base64::engine::general_purpose::STANDARD.encode(value));
+            forms.push(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value));
             let escaped = serde_json::to_string(value).expect("string");
             forms.push(escaped[1..escaped.len() - 1].to_string());
             forms.extend(value.lines().map(str::to_string));
             let encoded: String = url_encode(value);
             forms.push(encoded.clone());
             forms.push(encoded.replace('+', "%20"));
+            let marker = seed.map_or_else(|| "[redacted run credential]".to_owned(), |key| {
+                let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes()), value.as_bytes());
+                format!("[redacted run credential {}]", hex::encode(&tag.as_ref()[..6]))
+            });
+            for form in &forms[start..] { markers.entry(form.clone()).or_insert_with(|| marker.clone()); }
         }
         forms.retain(|v| !v.is_empty());
         forms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         forms.dedup();
-        let literals = (!forms.is_empty()).then(|| {
-            Regex::new(&forms.iter().map(|v| regex::escape(v)).collect::<Vec<_>>().join("|")).ok()
-        }).flatten();
-        Self { values, literals }
+        let literals = (!forms.is_empty()).then(|| AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(&forms).expect("registered credentials"));
+        let markers = forms.iter().map(|s| markers.remove(s).unwrap()).collect();
+        Self { values, literals, markers }
     }
 
-    pub fn text(&self, text: &str) -> String {
-        let mut text = match &self.literals {
-            Some(pattern) => {
-                let mut output = String::with_capacity(text.len());
-                let mut start = 0;
-                let word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
-                for found in pattern.find_iter(text) {
-                    if found.len() < 8 && (found.start().checked_sub(1).and_then(|i| text.as_bytes().get(i)).is_some_and(word)
-                        || text.as_bytes().get(found.end()).is_some_and(word)) {
+    pub fn text(&self, source: &str) -> String {
+        let mut text = source.to_owned();
+        if let Some(literals) = &self.literals {
+            let normalized = DECORATION.replace_all(source, "");
+            if literals.is_match(normalized.as_bytes()) {
+                let mut skipped = 0;
+                let mut decorations = DECORATION.find_iter(source).peekable();
+                let mut last = 0;
+                text.clear();
+                for matched in literals.find_iter(normalized.as_bytes()) {
+                    let (start, end) = (matched.start(), matched.end());
+                    if start + skipped < last { continue; }
+                    while decorations.peek().is_some_and(|m| m.start() - skipped <= start) {
+                        skipped += decorations.next().unwrap().len();
+                    }
+                    let left = start + skipped;
+                    while decorations.peek().is_some_and(|m| m.start() - skipped < end) {
+                        skipped += decorations.next().unwrap().len();
+                    }
+                    let right = end + skipped;
+                    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+                    if end - start < 8 && (left.checked_sub(1).and_then(|i| source.as_bytes().get(i)).is_some_and(word) || source.as_bytes().get(right).is_some_and(word)) {
                         continue;
                     }
-                    output.push_str(&text[start..found.start()]);
-                    output.push_str("[redacted run credential]");
-                    start = found.end();
+                    text.push_str(&source[last..left]);
+                    text.push_str(&self.markers[matched.pattern().as_usize()]);
+                    last = right;
                 }
-                output.push_str(&text[start..]);
-                output
-            },
-            None if self.values.is_empty() => text.to_string(),
-            // An unusable filter must not disclose the input.
-            None => return "[redacted output]".to_string(),
-        };
+                text.push_str(&source[last..]);
+            }
+        }
         for (marker, pattern) in &*FORMATS {
             if let std::borrow::Cow::Owned(replaced) = pattern.replace_all(&text, marker.as_str()) {
                 text = replaced;
@@ -73,7 +96,23 @@ impl Output {
         match value {
             Value::String(text) => *text = self.text(text),
             Value::Array(items) => items.iter_mut().for_each(|item| self.json(item)),
-            Value::Object(fields) => fields.values_mut().for_each(|field| self.json(field)),
+            Value::Object(fields) => {
+                for (name, field) in fields {
+                    // These fields are read back as typed protocol values by the runner and server.
+                    if let Some(text) = field.as_str() {
+                        let typed = match name.as_str() {
+                            "id" => true,
+                            "verdict" | "outcome" => matches!(text, "PASS" | "FAIL" | "BLOCKED" | "SKIP"),
+                            "result" => matches!(text, "pass" | "fail" | "blocked" | "not_applicable" | "met" | "missed"),
+                            "state" => matches!(text, "off" | "on"),
+                            "gap" => matches!(text, "setup" | "data"),
+                            _ => false,
+                        };
+                        if typed { continue; }
+                    }
+                    self.json(field);
+                }
+            }
             _ => {}
         }
     }
@@ -84,7 +123,7 @@ pub fn auth_values(text: &str) -> Vec<String> {
     fn collect(value: &Value, values: &mut Vec<String>) {
         match value {
             Value::Object(fields) => for (key, entry) in fields {
-                if matches!(key.to_ascii_lowercase().as_str(), "access" | "refresh" | "access_token" | "refresh_token" | "id_token" | "openai_api_key" | "apikey") {
+                if matches!(key.to_ascii_lowercase().as_str(), "access" | "refresh" | "access_token" | "refresh_token" | "id_token" | "key" | "openai_api_key" | "apikey") {
                     if let Some(token) = entry.as_str() {
                         values.push(token.to_string());
                     }
@@ -124,7 +163,7 @@ mod tests {
     fn run_credentials_and_provider_formats_are_filtered() {
         let github = format!("ghp_{}", "A".repeat(36));
         let secret = "GESPANN_FIXTURE_two words";
-        let filter = Output::new(vec![secret.to_string()]);
+        let filter = Output::new(vec![secret.to_string()], None);
         let mut data = serde_json::json!({"observed": format!("ready {secret} {github} GESPANN_FIXTURE_two+words")});
         filter.json(&mut data);
         assert_eq!(data["observed"], "ready [redacted run credential] [redacted GitHub token] [redacted run credential]");

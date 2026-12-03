@@ -1,3 +1,4 @@
+import { evidenceFilter } from "./evidence.ts";
 import { outputFilter } from "../verify/output.ts";
 import { TIMING_SCHEMA, waitPhase } from "./timings.ts";
 import { createHash, randomBytes } from "node:crypto";
@@ -427,6 +428,9 @@ const filterLog = outputFilter();
 export class Db {
   readonly sql: DatabaseSync;
 
+  evidenceSeed?: string;
+  openEvidenceSecret?: (sealed: string) => string;
+  evidence(run: number) { return evidenceFilter(this, run, this.openEvidenceSecret); }
   readonly path: string;
   constructor(path: string, options: { exclusive?: boolean } = {}) {
     this.path = path;
@@ -1212,7 +1216,9 @@ export class Db {
   }
 
   appendLog(id: number, line: string): void {
-    this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${filterLog(line)}\n`, id);
+    const run = this.one<{ run_id: number | null }>("select run_id from jobs where id=?", id)?.run_id;
+    const filter = run ? this.evidence(run) : filterLog;
+    this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${filter(line)}\n`, id);
   }
 
   private write<T>(fn: () => T): T {

@@ -1,4 +1,4 @@
-import { outputFilter } from "../verify/output.ts";
+
 import { readRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { logTimings, publishPhase, recordPush, waitPhase } from "./timings.ts";
 import { alertJobEnded } from "./alerts.ts";
@@ -31,7 +31,7 @@ export interface JobDeps {
   mailer?: Mailer | null;
 }
 
-const filterOutput = outputFilter();
+
 
 const CONCLUSION = { PASS: "success", SKIP: "neutral", BLOCKED: "neutral", FAIL: "failure" } as const;
 
@@ -238,6 +238,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
     }
     log(`merge gate: ${state}`);
   }
+  const filterOutput = d.db.evidence(run.id);
   const currentRun = d.db.run_(run.id) ?? run;
   const titles = trackerTitles(p, currentRun, judged);
   const body = filterOutput(runComment(d.config.baseUrl, currentRun, judged, files, gateText, d.db.jobOfRun(run.id)?.log, titles, d.db));
@@ -328,6 +329,7 @@ export function ciStep(c: OtherChecks, ageMs: number): CiStep {
 }
 
 async function ciSkipCheck(d: ReportDeps, p: Project, run: Run): Promise<Parameters<Github["updateCheck"]>[3] | undefined> {
+  const filter = d.db.evidence(run.id);
   const reason = run.error;
   if (!reason) return;
   const blocked = ciPageLimitBlocked(run);
@@ -339,13 +341,14 @@ async function ciSkipCheck(d: ReportDeps, p: Project, run: Run): Promise<Paramet
   return {
     status: "completed",
     conclusion: blocked ? (p.gate === 1 && !approvedHead(d.db, p, run.pr, run.head) ? "failure" : "neutral") : "skipped",
-    title,
-    summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. ${action}${acceptanceHistory(d.db, d.config.baseUrl, run)}${await earlierCiFailures(d, p, run)}`.slice(0, 60_000),
+    title: filter(title),
+    summary: filter(`${reason[0]?.toUpperCase()}${reason.slice(1)}. ${action}${acceptanceHistory(d.db, d.config.baseUrl, run)}${await earlierCiFailures(d, p, run)}`).slice(0, 60_000),
   };
 }
 
 /** A run whose PR failed its other checks ends as SKIP, without a sandbox; a held PR stays held for a person. */
 async function skipForChecks(d: ReportDeps, started: Project, run: Run, step: Extract<CiStep, { kind: "skip" }>, checks: OtherChecks | null, log: (s: string) => void): Promise<void> {
+  const filter = d.db.evidence(run.id);
   const { reason, unread, blocked } = step;
   const title = blocked ? "Blocked: incomplete CI results" : unread ? "Skipped: could not read CI results" : checkTitle({ outcome: "SKIP", judged: null, error: reason, conflict: null, baseRef: run.base_ref });
   const action = blocked ? "Reduce the number of CI results on this commit, then start gespann again." : unread ? "Start gespann again once GitHub's CI results are available." : "gespann retries automatically when those checks pass on this pull request.";
@@ -358,7 +361,7 @@ async function skipForChecks(d: ReportDeps, started: Project, run: Run, step: Ex
     const checkId = d.db.run_(run.id)?.check_run_id ?? run.check_run_id;
     const finished: Run = { ...run, outcome, error: reason };
     if (checkId)
-      await publishPhase(d.db, run.id, "Publish check", async () => d.github().updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: blocked ? (p.gate === 1 && !approvedHead(d.db, p, run.pr, run.head) ? "failure" : "neutral") : "skipped", title, summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. ${action}${acceptanceHistory(d.db, d.config.baseUrl, finished)}${await earlierCiFailures(d, p, run)}`.slice(0, 60_000) }))
+      await publishPhase(d.db, run.id, "Publish check", async () => d.github().updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: blocked ? (p.gate === 1 && !approvedHead(d.db, p, run.pr, run.head) ? "failure" : "neutral") : "skipped", title: filter(title), summary: filter(`${reason[0]?.toUpperCase()}${reason.slice(1)}. ${action}${acceptanceHistory(d.db, d.config.baseUrl, finished)}${await earlierCiFailures(d, p, run)}`).slice(0, 60_000) }))
         .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
     const pull = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
     if (pull && pull.state === "open" && gated(p, pull) && matchesPull(run, pull) && d.db.runsOfPr(p.id, run.pr, 1)[0]?.id === run.id) {
@@ -367,7 +370,7 @@ async function skipForChecks(d: ReportDeps, started: Project, run: Run, step: Ex
         return null;
       });
       const line = state === "approved" ? gateLine(state, d.db.hold(p.id, run.pr)?.approved_by) : state ? gateLine("failed") : "";
-      const body = runComment(d.config.baseUrl, finished, null, [], line, "", undefined, d.db);
+      const body = filter(runComment(d.config.baseUrl, finished, null, [], line, "", undefined, d.db));
       const commentId = await publishPhase(d.db, run.id, "Publish comment", () => upsertComment(gate, p, run.pr, body)).catch((err: Error) => {
         log(`could not comment on the PR: ${err.message}`);
         return null;
@@ -382,7 +385,7 @@ export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: 
   if (p.source) return;
   // In the PR's lock, so an approval that lands at the same time is not undone.
   await withPrLock(p, run.pr, async () => {
-    if (run.check_run_id && d.db.run_(run.id)?.status !== "cancelled" && !approvedHead(d.db, p, run.pr, run.head)) await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, fields);
+    if (run.check_run_id && d.db.run_(run.id)?.status !== "cancelled" && !approvedHead(d.db, p, run.pr, run.head)) await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, { ...fields, title: d.db.evidence(run.id)(fields.title), summary: d.db.evidence(run.id)(fields.summary) });
   }).catch(() => undefined);
 }
 

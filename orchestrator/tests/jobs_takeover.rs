@@ -1314,6 +1314,6 @@ async fn run_evidence_and_checkout_credentials_are_filtered_before_the_verdict_i
     process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
     let (outcome, result) = result_of(&w);
     assert_eq!(outcome.as_deref(), Some("PASS"));
-    assert_eq!(result["verdict"]["summary"], "checkout says [redacted run credential]");
+    assert!(regex::Regex::new(r"^checkout says \[redacted run credential [0-9a-f]{12}\]$").unwrap().is_match(result["verdict"]["summary"].as_str().unwrap()));
     assert_eq!(result["verdict"]["checks"][0]["observed"], "[redacted GitHub token]");
 }

@@ -47,7 +47,7 @@ impl Journal {
     pub(crate) fn with_output(mut self, cfg: &crate::config::Config) -> Result<Self> {
         if let Some(sealed) = self.db.step_get(self.job_id, OUTPUT_CREDENTIALS)? {
             let decoded = cfg.open_stored_secret(&sealed)?;
-            self.output = Arc::new(Mutex::new(Output::new(serde_json::from_str(&decoded)?)));
+            self.output = Arc::new(Mutex::new(Output::new(serde_json::from_str(&decoded)?, Some(&format!("{}:{}", cfg.session_secret, self.job_id)))));
         }
         self.output_key = Some(cfg.session_secret.clone());
         Ok(self)
@@ -63,7 +63,7 @@ impl Journal {
         if next != output.values {
             let sealed = crate::codex::seal(key, &serde_json::to_string(&next)?);
             self.db.step_put(self.job_id, OUTPUT_CREDENTIALS, &sealed)?;
-            *output = Output::new(next);
+            *output = Output::new(next, Some(&format!("{key}:{}", self.job_id)));
         }
         Ok(())
     }

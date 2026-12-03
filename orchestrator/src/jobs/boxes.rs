@@ -217,7 +217,7 @@ pub(crate) fn prepare_limit(recipe_minutes: f64) -> Duration {
 pub(crate) async fn long_prepare(cx: &Cx<'_>, b: &Sbx, key: &str, command: &str, run: &str, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<LongResult> {
     let timeout = recipe_check(cx, b, &b.recipe).await.map_or(Duration::from_secs(60 * 60), |r| prepare_limit(r.timeout));
     let done = |tail: &str| prepared(tail, run);
-    let observe = crate::timing::prepare_observer(key);
+    let observe = crate::timing::prepare_observer(key, cx.jr.clone());
     let tick = |tail| { observe(tail); Box::pin(std::future::ready(())) as futures::future::BoxFuture<'_, ()> };
     cx.jr.long(cx.sb(), &b.id, key, command, Long { timeout, cancelled, on_tick: Some(&tick), done: Some(&done) }).await
 }

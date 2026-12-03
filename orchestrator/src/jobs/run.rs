@@ -470,7 +470,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     if cancelled() {
         return stop(cx, b, run).await;
     }
-    if col.complete {
+    if col.complete || a.clean {
         drop_proof(cx, b, run).await?;
     }
     let judged = a.judged.map(|j| with_aliases(&j, &col.alias));
@@ -618,6 +618,7 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
             Err(e) => cx.log(&format!("could not take the copy down: {e:#}")),
         }
     }
+    drop_proof(cx, b, run).await?;
     stop_sandbox(cx, b).await;
     Ok(())
 }
@@ -806,7 +807,11 @@ fn plan_snapshot(raw: &str) -> Option<Value> {
 
 /// Keep observed plans in the job journal so a takeover or a missing final file cannot erase them.
 async fn read_tester(cx: &Cx<'_>, b: &Sbx, live_run: Option<i64>, file: &str, key: &str, attempt: u32) -> Result<()> {
-    let raw = cx.sb().read_file(&b.id, file).await.ok().flatten().map(|raw| cx.jr.text(&raw));
+    let raw = cx.sb().read_file(&b.id, file).await.ok().flatten().and_then(|raw| {
+        let mut progress: Value = serde_json::from_str(&raw).ok()?;
+        cx.jr.json(&mut progress);
+        Some(progress.to_string())
+    });
     if let Some(plan) = raw.as_deref().and_then(plan_snapshot) {
         let (db, job_id) = (&cx.ctx.db, cx.jr.job_id);
         let mut observed: Vec<Value> = db.step_get(job_id, key)?.map(|raw| serde_json::from_str(&raw)).transpose()?.unwrap_or_default();
@@ -903,7 +908,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let parsed: Option<Result<Value>> = result.map(|r| Ok(serde_json::from_str(&r)?));
     let timing = parsed.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r.get("timing"));
     if let Some(raw) = timing.and_then(|t| t["events"].as_str()) {
-        crate::timing::sandbox_events(raw, n);
+        crate::timing::sandbox_events(raw, n, cx.jr.clone());
     }
     if !timing.is_some_and(|t| t["complete"] == true) {
         crate::timing::incomplete();
@@ -1380,16 +1385,16 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     }
     let valid = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     // A tester's file must not replace an image of the PR or its issues on the server.
-    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json" || f == PROXY_EVENTS) && cx.jr.text(f) == *f).collect();
+    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json" || f == PROXY_EVENTS) ).collect();
     // The GIF of the tester's path is no screenshot: it never stands in for one.
     let images: Vec<String> = all.iter().filter(|f| is_image(f) && *f != GIF).cloned().collect();
     let thumbs = if dedupe && !images.is_empty() { sb.exec(&b.id, &format!("cd {} && {{ {}; }}", q(out), thumb_command(&images)), 120).await.ok() } else { None };
-    let alias = same_screens(&parse_thumbs(thumbs.as_ref().map_or("", |t| t.stdout.as_str())));
-    if !alias.is_empty() {
-        cx.log(&format!("{} of {} screenshots show the same screen as another one; kept one of each", alias.len(), images.len()));
+    let duplicate = same_screens(&parse_thumbs(thumbs.as_ref().map_or("", |t| t.stdout.as_str())));
+    if !duplicate.is_empty() {
+        cx.log(&format!("{} of {} screenshots show the same screen as another one; kept one of each", duplicate.len(), images.len()));
     }
     // The recording first, then its GIF: the run's main proof must not fall behind a long list of screenshots.
-    let mut names: Vec<String> = all.into_iter().filter(|f| !alias.contains_key(f)).collect();
+    let mut names: Vec<String> = all.iter().filter(|f| !duplicate.contains_key(*f)).cloned().collect();
     // The repaired verdict may still report checks from the first attempt.
     if out != first_out {
         let first_events = format!("{first_out}/{PROXY_EVENTS}");
@@ -1403,6 +1408,21 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     names.sort_by_key(|f| (!is_video(f), f != GIF));
     let dir = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
     std::fs::create_dir_all(&dir)?;
+    // Derive a collision-resistant public name before persisting an alias or a manifest.
+    let public_name = |name: &str| {
+        let filtered = cx.jr.text(name);
+        if filtered == name { return name.to_owned(); }
+        use sha2::{Digest, Sha256};
+        let suffix = name.rsplit('.').next().unwrap_or("bin");
+        let digest = Sha256::digest(format!("{}:{}:{name}", cx.ctx.cfg.session_secret, run.id).as_bytes());
+        format!("proof-{}.{}", hex::encode(&digest[..12]), suffix)
+    };
+    let mut alias = BTreeMap::new();
+    for name in &all {
+        let kept = public_name(duplicate.get(name).unwrap_or(name));
+        let from = cx.jr.text(name);
+        if from != kept { alias.insert(from, kept); }
+    }
     let downloads: Vec<(String, Result<Vec<u8>>)> = stream::iter(names.iter().take(MAX_FILES).cloned())
         .map(|f| async move {
             let path = if f == FIRST_PROXY_EVENTS { format!("{first_out}/{PROXY_EVENTS}") } else { format!("{out}/{f}") };
@@ -1416,15 +1436,22 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     for (f, res) in downloads {
         // The downloadable verdict.json names the kept screenshots, as the reported verdict does.
         let res = res.and_then(|bytes| match f.as_str() {
-            "verdict.json" | PROXY_EVENTS | FIRST_PROXY_EVENTS => {
+            "verdict.json" => {
+                let mut verdict: Value = serde_json::from_slice(&bytes)?;
+                cx.jr.json(&mut verdict);
+                let filtered = serde_json::to_vec(&verdict)?;
+                Ok(aliased_verdict(&filtered, &alias).unwrap_or(filtered))
+            }
+            PROXY_EVENTS | FIRST_PROXY_EVENTS => {
                 let raw = std::str::from_utf8(&bytes)?;
                 let filtered = cx.jr.text(raw).into_bytes();
-                Ok(if f == "verdict.json" { aliased_verdict(&filtered, &alias).unwrap_or(filtered) } else { filtered })
+                Ok(filtered)
             }
             _ => Ok(bytes),
         });
-        match res.and_then(|bytes| Ok(std::fs::write(format!("{dir}/{f}"), bytes)?)) {
-            Ok(()) => saved.push(f),
+        let filename = public_name(&f);
+        match res.and_then(|bytes| Ok(std::fs::write(format!("{dir}/{filename}"), bytes)?)) {
+            Ok(()) => saved.push(filename),
             Err(e) => cx.log(&format!("could not copy {f}: {e:#}")),
         }
     }
@@ -1446,7 +1473,10 @@ async fn drop_proof(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
             let ids = [first, again, base_id(run)];
             let outs = ids.iter().map(|id| format!("{}/runs/{id}/out", b.gespann)).collect::<Vec<_>>().join(" ");
             let raws = ids.iter().map(|id| format!("{}/runs/{id}/work/recording.raw.mp4", b.gespann)).collect::<Vec<_>>().join(" ");
-            let _ = cx.sb().exec(&b.id, &format!("rm -rf {outs} {raws}"), 120).await;
+            let work = ids.iter().map(|id| q(&format!("{}/runs/{id}/work", b.gespann))).collect::<Vec<_>>().join(" ");
+            let clean = format!("rm -rf {outs} {raws}; for w in {work}; do [ ! -d \"$w\" ] || find \"$w\" -mindepth 1 -maxdepth 1 ! -name state.json -exec rm -rf {{}} +; done");
+            let response = cx.sb().exec(&b.id, &clean, 120).await?;
+            if response.exit_code != Some(0) { bail!("could not clean private run files"); }
             Ok(())
         })
         .await

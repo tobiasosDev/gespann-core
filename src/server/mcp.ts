@@ -1,4 +1,4 @@
-import { outputFilter } from "../verify/output.ts";
+import { filterEvidence } from "../verify/output.ts";
 import { runSpans } from "./timings.ts";
 import { retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -103,7 +103,7 @@ interface ToolResult {
   isError?: boolean;
 }
 
-const filterOutput = outputFilter();
+
 const json = (data: Record<string, unknown>): ToolResult => ({ content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data });
 
 function visible(d: McpDeps, v: Viewer): Project[] {
@@ -141,7 +141,7 @@ const filesOf = (run: Run): string[] => JSON.parse(run.files) as string[];
 const kindOf = (file: string) => (IMAGE_TYPES[extname(file).toLowerCase()] ? "image" : VIDEO_TYPES[extname(file).toLowerCase()] ? "video" : "data");
 
 function runRow(d: McpDeps, run: Run) {
-  return { run_id: run.id, pr: run.pr, ...(run.branch ? { branch: run.branch } : {}), title: run.title, head: run.head, base_ref: run.base_ref, status: run.status, outcome: run.outcome, created: run.created, finished: run.finished, error: run.error, conflict: conflictOf(run), url: runUrl(d, run) };
+  return filterEvidence({ run_id: run.id, pr: run.pr, ...(run.branch ? { branch: run.branch } : {}), title: run.title, head: run.head, base_ref: run.base_ref, status: run.status, outcome: run.outcome, created: run.created, finished: run.finished, error: run.error, conflict: conflictOf(run), url: runUrl(d, run) }, d.db.evidence(run.id));
 }
 
 const conflictOf = (run: Run): string[] | null => (run.conflict ? (JSON.parse(run.conflict) as string[]) : null);
@@ -418,7 +418,7 @@ const TOOLS: Tool[] = [
         show_user: showUser(d, run, judged),
         ...(run.media_cleared ? { media_deleted: `${run.media_cleared}: screenshots and recording were deleted after the PR closed` } : {}),
       };
-      return json(JSON.parse(JSON.stringify(result, (_, value: unknown) => typeof value === "string" ? filterOutput(value) : value)) as Record<string, unknown>);
+      return json(filterEvidence(result, d.db.evidence(run.id)));
     },
   },
   {
@@ -429,11 +429,11 @@ const TOOLS: Tool[] = [
     call: (a, v, d) => {
       const { run, project } = runOf(d, v, a);
       if (run.status === "queued" || run.status === "running") return { content: [{ type: "text", text: `Run ${run.id} is ${run.status}; the review is written when it ends.` }] };
-      if (run.status === "cancelled") return { content: [{ type: "text", text: `Run ${run.id} was cancelled (${run.error ?? "superseded"}); it has no review.` }] };
+      if (run.status === "cancelled") return { content: [{ type: "text", text: `Run ${run.id} was cancelled (${d.db.evidence(run.id)(run.error ?? "superseded")}); it has no review.` }] };
       const review = runComment(d.baseUrl, run, judgedOf(run), filesOf(run), "", d.db.jobOfRun(run.id)?.log);
       // gespann comments only when there is something to read (not for an ungated SKIP), and a post can fail.
       const note = run.comment_id || project.source ? "" : `Not posted on the pull request: gespann wrote no comment for run ${run.id} (outcome ${run.outcome ?? "none"}). This is the review as gespann renders it.\n\n`;
-      return { content: [{ type: "text", text: filterOutput(note + review) }] };
+      return { content: [{ type: "text", text: d.db.evidence(run.id)(note + review) }] };
     },
   },
   {
@@ -470,7 +470,7 @@ const TOOLS: Tool[] = [
             link,
           ],
         };
-      return { content: [{ type: "text", text: readFileSync(path, "utf8").slice(0, 200_000) }] };
+      return { content: [{ type: "text", text: d.db.evidence(run.id)(readFileSync(path, "utf8")).slice(0, 200_000) }] };
     },
   },
   {
@@ -485,7 +485,7 @@ const TOOLS: Tool[] = [
     },
     call: (a, v, d) => {
       const { run } = runOf(d, v, { run_id: a.run_id });
-      const log = filterOutput(d.db.jobOfRun(run.id)?.log ?? "");
+      const log = d.db.evidence(run.id)(d.db.jobOfRun(run.id)?.log ?? "");
       const tail = Math.min(5000, Math.max(1, Number(a.tail_lines ?? 300) || 300));
       const lines = log.split("\n");
       const shown = lines.slice(-tail - 1).join("\n");
