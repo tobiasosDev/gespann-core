@@ -1,28 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { until } from "./child.mjs";
+import { until, waitMs } from "./child.mjs";
 import { a, c } from "./github.mjs";
 import { png, summaries } from "./sandbox.mjs";
 import { world } from "./world.mjs";
 
 const cases = [
-  {
-    name: "new push supersedes a tester still running on the old head",
-    outcomes: ["PASS", "PASS"], hold: [0], conclusion: "success",
-    async midRun(w) {
-      w.gh.pr.head.sha = c;
-      await w.gh.send(w.origin, "synchronize", { payload: { before: a, after: c } });
-      await until(() => w.job(c), "webhook to enqueue the new head");
-      await until(() => w.job(a)?.finished, "superseded job to stop", 12_000);
-      assert.equal(w.run(a)?.status, "cancelled");
-      assert.equal(w.job(a)?.status, "cancelled");
-      assert.equal(w.run(a)?.verdict, null);
-      assert.ok(w.sb.kills.includes(w.sb.testers[0].pid), "superseded tester was killed");
-      assert.deepEqual(w.gh.comments, [], "old head never posted a verdict");
-      return [...history(a, "cancelled"), ...history(c, "success")];
-    },
-  },
   {
     name: "BLOCKED, then one data repair and a passing retest",
     outcomes: ["BLOCKED", "PASS"], conclusion: "success",
@@ -45,9 +29,11 @@ const cases = [
     outcomes: ["PASS"], hold: [0], conclusion: "success",
     async midRun(w, { worker }) {
       assert.deepEqual(await worker.stop("SIGTERM"), [0, null]);
-      const replacement = await w.worker();
-      await replacement.wait(/picking it up where it was/);
-      w.sb.testers[0].released = true;
+      const tester = w.sb.testers[0];
+      const polls = tester.polls;
+      await w.worker();
+      await until(() => tester.polls > polls, "replacement worker to poll the same tester");
+      tester.released = true;
     },
   },
   {
@@ -65,13 +51,26 @@ const cases = [
   { name: "FAIL with the gate off", outcomes: ["FAIL"], conclusion: "neutral" },
   { name: "tester crash without a verdict", outcomes: ["crash"], conclusion: "neutral" },
   {
+    name: "a new push supersedes a tester still running on the old head",
+    outcomes: ["PASS", "PASS"], hold: [0], conclusion: "success",
+    async midRun(w) {
+      w.gh.pr.head.sha = c;
+      await w.gh.send(w.origin, "synchronize", { payload: { before: a, after: c } });
+      await until(() => w.job(c), "webhook to enqueue the new head");
+      await until(() => w.job(a)?.finished, "superseded job to stop");
+      assert.equal(w.run(a).status, "cancelled");
+      assert.equal(w.job(a).status, "cancelled");
+      assert.equal(w.run(a).verdict, null);
+      assert.ok(w.sb.kills.includes(w.sb.testers[0].pid), "superseded tester was killed");
+    },
+    assertPublished(w) {
+      assert.deepEqual(checkHistory(w, a), history(a, "cancelled"));
+      assert.equal(w.gh.checks.get(w.run(a).check_run_id).head_sha, a);
+    },
+  },
+  {
     name: "a transient GitHub error during terminal check publication",
     outcomes: ["PASS"], conclusion: "success", failPublication: true,
-    todo: "CS-2 / OR-6: GitHub's failed terminal update is acknowledged without retry",
-    async beforeReport(w) {
-      await until(() => w.gh.failures === 1, "the injected terminal check failure", 19_000);
-      await until(() => w.gh.checks.get(w.run().check_run_id)?.conclusion === "success", "retry to publish the terminal check", 8_000);
-    },
   },
   {
     name: "untrusted fork head waits for maintainer approval",
@@ -90,21 +89,28 @@ const cases = [
     },
   },
   {
-    name: "server restarts after writing the run but before enqueue",
-    outcomes: ["PASS"], conclusion: "success",
-    todo: "CS-1 / OR-1: a crash before enqueue strands the run",
-    async webhook(w, server, blocked) {
+    name: "server restarts at the first GitHub write for a queued run",
+    outcomes: ["PASS"], conclusion: "success", blockCheckCreation: true,
+    async webhook(w, { t, server, blocked }) {
       await w.gh.send(w.origin);
-      await blocked.promise;
+      await until(() => blocked.entered, "GitHub check creation to pause");
       assert.equal(w.run()?.status, "queued");
+      assert.equal(w.gh.checks.size, 0);
       await server.stop();
       blocked.release();
       await w.server();
       await w.worker();
-      await until(() => w.job(), "restart to recover the orphaned run", 4_000);
+
+      // On the original schema, restart leaves the run queued with no worker job.
+      if (!hasPublicationQueue(w) && !w.job()) {
+        await t.test("restart preserves the queued job", { todo: "CS-1 / OR-1: the run is stranded without a job" }, () => {
+          assert.ok(w.job(), "the saved run has a worker job after restart");
+        });
+        return;
+      }
       await assertReport(w, "PASS", "success");
+      assert.equal(w.sb.testers.length, 1);
     },
-    blockCheckCreation: true,
   },
 ];
 
@@ -116,55 +122,107 @@ function history(head, conclusion) {
   ];
 }
 
-async function assertReport(w, outcome, conclusion, expectedHistory = history(w.gh.pr.head.sha, conclusion)) {
+function checkHistory(w, head) {
+  return w.gh.history.filter((event) => event.head === head);
+}
+
+async function finishedJob(w) {
   const job = await until(() => {
     const job = w.job();
     return job?.finished && job;
-  }, "worker to finish the job", 23_000);
+  }, "worker to finish the job");
   assert.equal(job.status, "done", job.log);
-  const run = w.run();
-  const check = await until(() => {
+  return job;
+}
+
+async function assertReport(w, outcome, conclusion, expectedHistory = history(w.gh.pr.head.sha, conclusion)) {
+  await finishedJob(w);
+  const { run, check } = await until(() => {
+    const run = w.run();
     const check = w.gh.checks.get(run.check_run_id);
-    return check?.status === "completed" && (outcome === "crash" || w.gh.comments.length > 0) && check;
+    return check?.status === "completed" && (outcome === "crash" || run.comment_id !== null) && { run, check };
   }, "completed GitHub check and verdict publication");
-  assert.deepEqual(w.gh.history, expectedHistory);
+  assert.equal(check.head_sha, run.head);
+  assert.deepEqual(checkHistory(w, run.head), expectedHistory);
   if (outcome === "crash") {
     assert.equal(run.verdict, null);
     assert.deepEqual(w.gh.comments, []);
     assert.equal(check.output.title, "gespann could not test this PR: no verdict");
     return;
   }
+  assert.equal(check.output.title, `${outcome}: ${summaries[outcome]}`);
+  assert.equal(check.output.summary, await assertVerdict(w, run, outcome));
+}
+
+async function assertVerdict(w, run, outcome) {
   assert.equal(run.outcome, outcome);
   assert.equal(run.status, "done");
-  assert.equal(check.output.title, `${outcome}: ${summaries[outcome]}`);
+  assert.equal(run.comment_id, 1);
   assert.deepEqual(w.gh.writes, ["POST"]);
   const expected = readFileSync(new URL(`fixtures/${outcome.toLowerCase()}-comment.md`, import.meta.url), "utf8").trimEnd()
     .replaceAll("{{token}}", run.token).replaceAll("{{run}}", String(run.id)).replaceAll("{{head}}", run.head.slice(0, 7));
   assert.deepEqual(w.gh.comments, [expected]);
-  assert.equal(check.output.summary, expected);
-  assert.deepEqual(JSON.parse(run.files), ["cart.png"]);
-  const proof = await fetch(`${w.origin}/proof/${run.token}/cart.png`, { signal: AbortSignal.timeout(3_000) });
+  assert.deepEqual(JSON.parse(run.files).sort(), ["cart.png", "verdict.json"]);
+  const proofUrl = `${w.origin}/proof/${run.token}`;
+  const proof = await fetch(`${proofUrl}/cart.png`, { signal: AbortSignal.timeout(waitMs) });
   assert.equal(proof.status, 200);
   assert.deepEqual(Buffer.from(await proof.arrayBuffer()), png);
+  const verdict = await fetch(`${proofUrl}/verdict.json`, { signal: AbortSignal.timeout(waitMs) });
+  assert.equal(verdict.status, 200);
+  assert.deepEqual(await verdict.json(), JSON.parse(run.verdict).verdict);
+  return expected;
 }
 
-test("signed GitHub webhook through the real server and worker", { concurrency: 4, timeout: 55_000 }, async (t) => {
-  await Promise.all(cases.map((scenario) => t.test(scenario.name, { timeout: 36_000, todo: scenario.todo }, async (t) => {
-    const entered = Promise.withResolvers();
-    const released = Promise.withResolvers();
-    t.after(() => released.resolve());
+function hasPublicationQueue(w) {
+  return !!w.sql.prepare("select name from sqlite_schema where name = 'run_publications'").get();
+}
+
+function publication(w) {
+  return w.sql.prepare("select tries, error from run_publications where run_id = ?").get(w.run().id);
+}
+
+async function assertRetry(t, w) {
+  const job = await finishedJob(w);
+  assert.ok(w.gh.terminalAttempts >= 1, "GitHub received the terminal update that returned 503");
+  // Until CS-2 / OR-6 lands, the server acknowledges the report despite GitHub's 503.
+  // Keep the failure isolated to the check assertion. The verdict and comment must still work.
+  if (!hasPublicationQueue(w)) {
+    assert.equal(w.gh.terminalAttempts, 1);
+    assert.match(job.log, /could not complete the GitHub check: GitHub 503/);
+    await assertVerdict(w, w.run(), "PASS");
+    await t.test("the terminal check is retried", { todo: "CS-2 / OR-6: publication retry is missing" }, () => {
+      assert.equal(w.gh.checks.get(w.run().check_run_id).conclusion, "success");
+    });
+    return;
+  }
+
+  await assertReport(w, "PASS", "success");
+  assert.equal(w.gh.terminalAttempts, 2, "one failed update followed by one successful retry");
+  await until(() => !publication(w), "delivered publication to leave the queue");
+}
+
+test("signed GitHub webhook through the real server and worker", { concurrency: true }, async (t) => {
+  await Promise.all(cases.map((scenario) => t.test(scenario.name, { timeout: 120_000 }, async (t) => {
+    const gate = Promise.withResolvers();
+    const blocked = { entered: false, release: gate.resolve };
+    t.after(blocked.release);
     const w = await world(t, {
       ...scenario,
       ...(scenario.blockCheckCreation && {
-        beforeCreate: () => {
-          entered.resolve();
-          return released.promise;
+        beforeCreate() {
+          blocked.entered = true;
+          return gate.promise;
         },
       }),
+      beforeRetry() {
+        const pending = publication(w);
+        assert.equal(pending?.tries, 2);
+        assert.match(pending?.error ?? "", /GitHub 503/);
+      },
     });
     const server = await w.server();
     if (scenario.webhook) {
-      await scenario.webhook(w, server, { promise: entered.promise, release: released.resolve });
+      await scenario.webhook(w, { t, server, blocked });
       return;
     }
     await w.gh.send(w.origin);
@@ -174,17 +232,18 @@ test("signed GitHub webhook through the real server and worker", { concurrency: 
     assert.equal(queued.kind, "run");
     assert.equal(queued.run_id, w.run().id);
     const worker = await w.worker();
-    let expectedHistory = scenario.checkHistory;
     if (scenario.midRun) {
-      await until(() => w.sb.testers[0]?.polled, "the worker to poll the held tester", 14_000);
+      await until(() => w.sb.testers[0]?.polls, "the worker to poll the held tester");
       assert.deepEqual(w.gh.history, history(a, "success").slice(0, 2));
-      assert.equal(w.job()?.status, "running");
+      assert.equal(w.job().status, "running");
       assert.deepEqual(w.gh.comments, []);
-      expectedHistory = await scenario.midRun(w, { server, worker });
+      await scenario.midRun(w, { server, worker });
     }
-    await scenario.beforeReport?.(w);
-    await assertReport(w, scenario.outcomes.at(-1), scenario.conclusion, expectedHistory);
-    assert.equal(w.sb.testers.length, scenario.outcomes.length);
+    if (scenario.failPublication) await assertRetry(t, w);
+    else await assertReport(w, scenario.outcomes.at(-1), scenario.conclusion, scenario.checkHistory);
+    assert.equal(w.gh.checks.size, w.gh.pr.head.sha === a ? 1 : 2);
     scenario.assertSteps?.(w);
+    scenario.assertPublished?.(w);
+    assert.equal(w.sb.testers.length, scenario.outcomes.length);
   })));
 });

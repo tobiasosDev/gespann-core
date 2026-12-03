@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
-import { listen } from "./child.mjs";
+import { listen, waitMs } from "./child.mjs";
 
 export const a = "a".repeat(40);
 export const b = "b".repeat(40);
@@ -9,7 +9,7 @@ export const webhookSecret = "local-test-webhook-secret";
 export const repo = { full_name: "example/shop", id: 42, private: false };
 const prefix = `/repos/${repo.full_name}`;
 
-export async function github(t, { fork = false, failPublication = false, beforeCreate = null } = {}) {
+export async function github(t, { fork = false, failPublication = false, beforeCreate, beforeRetry } = {}) {
   const checks = new Map();
   const history = [];
   const comments = [];
@@ -20,7 +20,7 @@ export async function github(t, { fork = false, failPublication = false, beforeC
     head: { sha: a, ref: "cart", repo: fork ? { full_name: "outsider/shop", id: 43 } : repo },
     base: { sha: b, ref: "main", repo }, html_url: "https://github.com/example/shop/pull/7",
   };
-  let failures = 0;
+  let terminalAttempts = 0;
   const url = await listen(t, async (method, { pathname: path }, body, headers) => {
     const json = (body, status) => ({ body, status });
     if (method === "POST" && path === "/app/installations/9/access_tokens") {
@@ -51,13 +51,16 @@ export async function github(t, { fork = false, failPublication = false, beforeC
       const id = Number(path.split("/").at(-1));
       const previous = checks.get(id);
       assert.ok(previous, `check ${id} was created`);
-      if (failPublication && body.status === "completed" && failures === 0) {
-        failures++;
-        return json({ message: "temporary fixture failure" }, 503);
+      if (failPublication && body.status === "completed") {
+        if (++terminalAttempts === 1) return json({ message: "temporary fixture failure" }, 503);
+        beforeRetry();
       }
       checks.set(id, { ...previous, ...body });
       history.push({ head: previous.head_sha, status: body.status, ...(body.conclusion && { conclusion: body.conclusion }) });
       return json({ id });
+    }
+    if (method === "GET" && path === `${prefix}/issues/7/comments`) {
+      return json(comments.map((body, i) => ({ id: i + 1, body, user: { login: "fixture[bot]" } })));
     }
     if (method === "POST" && path === `${prefix}/issues/7/comments`) {
       writes.push(method);
@@ -74,7 +77,7 @@ export async function github(t, { fork = false, failPublication = false, beforeC
   });
   return {
     url, checks, history, comments, writes, pr,
-    get failures() { return failures; },
+    get terminalAttempts() { return terminalAttempts; },
     async send(origin, action = "opened", deliver = {}) {
       const body = JSON.stringify({
         action, number: pr.number, pull_request: pr, repository: repo,
@@ -82,7 +85,7 @@ export async function github(t, { fork = false, failPublication = false, beforeC
       });
       const sig = createHmac("sha256", webhookSecret).update(body).digest("hex");
       const response = await fetch(`${origin}/github/webhook`, {
-        method: "POST", body, signal: AbortSignal.timeout(4_000),
+        method: "POST", body, signal: AbortSignal.timeout(waitMs),
         headers: {
           "content-type": "application/json", "x-github-event": deliver.event ?? "pull_request",
           "x-github-delivery": randomUUID(), "x-hub-signature-256": `sha256=${sig}`,
