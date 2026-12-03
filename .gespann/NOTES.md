@@ -295,3 +295,9 @@ The production web build and Rust orchestrator use an isolated Lite database and
 
 The fixture Grok device sign-in (see the Copilot and Grok device sign-in section) runs out two hours after approval, so the orchestrator refreshes it before the next run's step, as it does for a real sign-in within three hours of expiry. On revisions with `XAI_TOKEN_URL`, the copy points it at the app's fake xAI token endpoint instead of xAI. After connecting Grok by device sign-in, run demo PR #42 with Grok selected: the run passes, and `/fixture/xai` lists one **refreshed** entry (the count stays at one for later runs, since the refreshed sign-in lasts six hours). Older revisions refresh against xAI, which the offline copy cannot reach.
 
+
+On revisions with repository roles, use the Default fixture and project 1. All GitHub fixture sign-ins use the password above.
+
+- As `acceptance-mail` (reader), open Runs, a run's checks, screenshot and video. On Setup expand **Screenshot after setup**, open it full screen and close it. Open release notes. Project editing and starting tests are unavailable.
+- As `acceptance-writer` (GitHub push without admin), start PR #42. Create release notes covering 2026-11-20 and publish them. Project setup and adding extra-demo require admin.
+- Open `/fixture/upgrade-session` to restore an authenticated pre-upgrade writer with an unknown grant. Without signing in, open project 1 and start PR #42. Reload and verify writer access persists and setup stays read-only. Restart the copy to seed another unresolved session.

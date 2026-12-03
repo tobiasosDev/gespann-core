@@ -86,6 +86,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
   const chosen = sizes ?? p.viewports;
   /** The last numbered step before Environment: Screen sizes is only there for web apps. */
   const step = p.platform === "linux" ? 4 : 3;
+  const readOnlySetup = p.role !== "manage";
   const ownBranches = targets === undefined ? p.branches : targets;
 
   return (
@@ -108,7 +109,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
 
       {p.role !== "manage" && <p className="mb-4 text-body text-muted-foreground">{canRun(p.role) ? "You can run tests. The project creator or a GitHub admin can change setup." : "You have read access. Ask a repository writer to run tests or an admin to change setup."}</p>}
       {tab === "setup" ? (
-        <fieldset disabled={p.role !== "manage"} className="min-w-0">
+        <>
       <Card className="mb-6">
         <CardHeader title="Setup" description={local ? "Once per repository. The first verify call of your coding agent prepares it if you have not." : "Once per repository. After that every pull request is tested automatically."} />
 
@@ -156,10 +157,10 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           action={
             !editing && (
               <div className="flex gap-2">
-                <Button size="sm" disabled={busy || suggesting || codex !== "done"} onClick={() => void post("/suggest").catch(reportError)} title={codex !== "done" ? "Connect an agent in Settings first" : undefined}>
+                <Button size="sm" disabled={readOnlySetup || busy || suggesting || codex !== "done"} onClick={() => void post("/suggest").catch(reportError)} title={codex !== "done" ? "Connect an agent in Settings first" : undefined}>
                   {suggesting ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" /> : <Sparkles className="size-3.5" />} Suggest checks
                 </Button>
-                <Button size="sm" variant="outline" onClick={() => edit(p.criteria)}>
+                <Button size="sm" variant="outline" disabled={readOnlySetup} onClick={() => edit(p.criteria)}>
                   Edit
                 </Button>
               </div>
@@ -175,18 +176,19 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               <div className="mt-2 flex gap-2">
                 <Button
                   size="sm"
+                  disabled={readOnlySetup}
                   onClick={() => edit(p.suggestion ?? "")}
                 >
                   Review and use
                 </Button>
-                <Button size="sm" variant="ghost" disabled={busy} onClick={() => void post("/suggestion/dismiss").catch(reportError)}>
+                <Button size="sm" variant="ghost" disabled={readOnlySetup || busy} onClick={() => void post("/suggestion/dismiss").catch(reportError)}>
                   Dismiss
                 </Button>
               </div>
             </div>
           )}
           {suggestJob?.status === "failed" && !p.suggestion && !editing && <Log text={suggestJob.error ?? "The suggestion failed."} className="mb-3 border-bad/40 text-bad" />}
-          {editing ? (
+          {editing && !readOnlySetup ? (
             <form
               className="space-y-3"
               onSubmit={(e) => {
@@ -197,7 +199,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               <Textarea value={criteria} onChange={(e) => setCriteria(e.target.value)} placeholder={p.default_checks} />
               <div className="flex items-center gap-2">
                 <Input value={model} onChange={(e) => setModel(e.target.value)} placeholder={ownerModel ? `Model (empty = ${ownerModel})` : "Model (empty = Codex default)"} className="max-w-64 font-mono" />
-                <Button type="submit" size="sm" disabled={busy}>
+                <Button type="submit" size="sm" disabled={readOnlySetup || busy}>
                   Save
                 </Button>
                 <Button type="button" size="sm" variant="ghost" onClick={() => setEditing(false)}>
@@ -229,7 +231,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                   size="sm"
                   variant={p.platform === pl ? "default" : "outline"}
                   aria-pressed={p.platform === pl}
-                  disabled={busy || (pl !== p.platform && pl === "macos" && !p.macos_available)}
+                  disabled={readOnlySetup || busy || (pl !== p.platform && pl === "macos" && !p.macos_available)}
                   title={pl === "macos" && !p.macos_available ? "This instance has no macOS sandboxes" : undefined}
                   onClick={() => {
                     if (pl === p.platform) return;
@@ -261,7 +263,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           <ScreenSizes
             presets={p.viewport_presets}
             selected={chosen}
-            disabled={sizes !== null}
+            disabled={readOnlySetup || sizes !== null}
             onChange={(next) => {
               setSizes(next);
               void post("/viewports", { viewports: next }).finally(() => setSizes(null)).catch(reportError);
@@ -278,7 +280,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               defaultBranch={p.default_branch}
               own={ownBranches}
               recipe={p.recipe_branches}
-              disabled={targets !== undefined}
+              disabled={readOnlySetup || targets !== undefined}
               onChange={(next) => {
                 setTargets(next);
                 void post("/branches", { branches: next }).finally(() => setTargets(undefined)).catch(reportError);
@@ -302,7 +304,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           }
           action={
             setup !== "running" && (
-              <Button size="sm" variant={setup === "done" ? "outline" : "default"} disabled={busy || codex !== "done"} onClick={() => void post("/setup").catch(reportError)}>
+              <Button size="sm" variant={setup === "done" ? "outline" : "default"} disabled={readOnlySetup || busy || codex !== "done"} onClick={() => void post("/setup").catch(reportError)}>
                 {setup === "todo" ? "Prepare" : "Prepare again"}
               </Button>
             )
@@ -347,7 +349,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               state={start}
               summary={p.active ? "On: every matching PR gets the check gespann/verify and a comment." : "Off."}
               action={
-                <Button size="sm" variant={p.active ? "outline" : "default"} disabled={busy || setup !== "done"} onClick={() => void post("/active", { active: !p.active }).catch(reportError)}>
+                <Button size="sm" variant={p.active ? "outline" : "default"} disabled={readOnlySetup || busy || setup !== "done"} onClick={() => void post("/active", { active: !p.active }).catch(reportError)}>
                   {p.active ? "Pause" : "Start"}
                 </Button>
               }
@@ -359,7 +361,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               state={p.gate ? "done" : "todo"}
               summary={p.gate ? "On: a FAIL fails the check gespann/verify, and PRs with the label gespann stay drafts until they pass." : "Off: results are reported, the check never fails, merging stays free."}
               action={
-                <Button size="sm" variant={p.gate ? "outline" : "default"} disabled={busy} onClick={() => void post("/gate", { gate: !p.gate }).catch(reportError)}>
+                <Button size="sm" variant={p.gate ? "outline" : "default"} disabled={readOnlySetup || busy} onClick={() => void post("/gate", { gate: !p.gate }).catch(reportError)}>
                   {p.gate ? "Turn off" : "Turn on"}
                 </Button>
               }
@@ -375,7 +377,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               state={p.target_images ? "done" : "todo"}
               summary={p.target_images ? "On: a mockup or design in the PR or its issues is compared with the copy, and a PR that looks different fails." : "Off: images in the PR and its issues are not read."}
               action={
-                <Button size="sm" variant={p.target_images ? "outline" : "default"} disabled={busy} onClick={() => void post("/target-images", { on: !p.target_images }).catch(reportError)}>
+                <Button size="sm" variant={p.target_images ? "outline" : "default"} disabled={readOnlySetup || busy} onClick={() => void post("/target-images", { on: !p.target_images }).catch(reportError)}>
                   {p.target_images ? "Turn off" : "Turn on"}
                 </Button>
               }
@@ -410,7 +412,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           </Card>
         </details>
       )}
-        </fieldset>
+        </>
       ) : (
         <>
           {local ? null : setup !== "done" ? (

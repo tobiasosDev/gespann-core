@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
@@ -23,7 +24,7 @@ const personalWrites = [
   ...["email", "email/cancel", "alerts", "linear", "linear/disconnect", "jira", "jira/disconnect", "codex/login", "codex/logout", "codex/model", "agent", "openrouter/key", "openrouter/logout", "openrouter/model", "agents/:agent/key", "agents/:agent/logout", "agents/:agent/login", "agents/:agent/model"].map((action) => `/api/settings/${action}`),
 ];
 
-test("every web API write has an account or project access rule", async (t) => {
+test("web views and actions follow repository roles", async (t) => {
   const db = new Db(":memory:");
   const dir = mkdtempSync(join(tmpdir(), "gespann-roles-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -36,10 +37,35 @@ test("every web API write has an account or project access rule", async (t) => {
   const owner = db.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null });
   const member = db.upsertUser({ github_id: 2, login: "member", name: null, avatar: null });
   const id = db.createProject({ owner_id: owner.id, repo: repo.full_name, ...repo });
-  const run = db.createRun({ project_id: id, pr: 7, title: null, head: "a", base: "b", base_ref: "main", token: "t" });
+  const run = db.createRun({ project_id: id, pr: 7, title: null, head: "a", base: "b", base_ref: "main", token: "a".repeat(32) });
   const rid = db.createRelease({ project_id: id, token: "r", start_day: "2026-01-01", end_day: "2026-01-01", instructions: "", content: '{"features":[],"others":[]}' });
   db.createSession("s".repeat(64), member.id);
   const headers = { cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1", "content-type": "application/json" };
+  const runDir = join(dir, "runs", String(run));
+  const setupDir = join(dir, "projects", String(id));
+  mkdirSync(runDir, { recursive: true });
+  mkdirSync(setupDir, { recursive: true });
+  const token = db.run_(run)!.token;
+  db.updateRun(run, { files: JSON.stringify(["shot.png", "change.mp4", "verdict.json"]) });
+  for (const file of ["shot.png", "change.mp4", "verdict.json"]) writeFileSync(join(runDir, file), file);
+  writeFileSync(join(setupDir, "setup-proof.png"), "setup-proof.png");
+  db.setRepos(member.id, [{ ...repo, role: "read" }]);
+  for (const [view, url, content] of [
+    ["run page", `/api/runs/${run}`, /"role":"read"/],
+    ["proof", `/proof/${token}/verdict.json`, /^verdict\.json$/],
+    ["full-size run screenshot", `/proof/${token}/shot.png`, /^shot\.png$/],
+    ["video", `/proof/${token}/change.mp4`, /^change\.mp4$/],
+    ["setup page", `/api/projects/${id}`, /"proof":true/],
+    ["full-size setup screenshot", `/api/projects/${id}/setup-proof.png`, /^setup-proof\.png$/],
+    ["release notes list", `/api/projects/${id}/releases`, /"role":"read"/],
+    ["release notes detail", `/api/releases/${rid}`, /"role":"read"/],
+  ] as const) {
+    await t.test(`a reader can open the ${view}`, async () => {
+      const response = await app.request(url, { headers });
+      assert.equal(response.status, 200);
+      assert.match(await response.text(), content);
+    });
+  }
   for (const role of ["read", "run", "manage"] as ProjectRole[]) {
     db.setRepos(member.id, [{ ...repo, role }, { ...repo, role, repo_id: 12, full_name: "org/new" }]);
     for (const [required, paths] of Object.entries({ run: projectWrites.run, manage: projectWrites.manage })) {
@@ -128,11 +154,19 @@ test("an earlier read-default database rechecks ambiguous readers and preserves 
   old.sql.exec(`alter table user_repos drop column role;
     alter table user_repos add column role text not null default 'read';
     insert into user_repos values (1, 1, 9, 'org', 'org/a', 1, 'main', 'read'),
-                                 (1, 2, 9, 'org', 'org/b', 1, 'main', 'run')`);
+                                 (1, 2, 9, 'org', 'org/b', 1, 'main', 'run'),
+                                 (1, 3, 9, 'org', 'org/c', 1, 'main', 'manage');
+    create trigger interrupt_role before update on user_repos
+      begin select raise(abort, 'role backfill interrupted'); end`);
   old.sql.close();
+  assert.throws(() => new Db(path), /role backfill interrupted/);
+  const beforeRetry = new DatabaseSync(path);
+  assert.equal(beforeRetry.prepare("select dflt_value from pragma_table_info('user_repos') where name='role'").get()?.dflt_value, "'read'");
+  beforeRetry.exec("drop trigger interrupt_role");
+  beforeRetry.close();
   const db = new Db(path);
   t.after(() => db.sql.close());
-  assert.deepEqual(db.repos(1).map((r) => r.role), [null, "run"]);
+  assert.deepEqual(db.repos(1).map((r) => r.role), [null, "run", "manage"]);
 });
 
 test("a sign-in with missing permissions resolves only the selected grant and checks the account ID", async (t) => {
