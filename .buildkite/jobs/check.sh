@@ -29,6 +29,15 @@ echo "+++ typecheck"
 npm run typecheck
 echo "+++ tests"
 npm test
+echo "+++ viewport recording regression (Xvfb)"
+# Buildkite's Node host can lack the X11 tools. Use the same Linux toolchain
+# on that queue and on GitHub's fork runners, and fail if the test would skip.
+viewport_image="gespann-viewport-proof:${BUILDKITE_JOB_ID:-${GITHUB_RUN_ID:-local}-$$}"
+trap 'docker image rm "$viewport_image" >/dev/null 2>&1 || true' EXIT
+docker build -t "$viewport_image" - < .buildkite/viewport-proof.Dockerfile
+docker run --rm --network none -v "$PWD:/repo:ro" -w /repo \
+  -e GESPANN_REQUIRE_VIEWPORT_PROOF=1 "$viewport_image" node --test test/viewport-proof.test.ts
+docker image rm "$viewport_image" >/dev/null 2>&1 || true
 echo "+++ build"
 npm run build
 echo "+++ built CLI help matches documented commands"

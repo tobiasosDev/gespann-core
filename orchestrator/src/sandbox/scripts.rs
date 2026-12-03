@@ -51,15 +51,17 @@ pub fn record_script(file: &str, own_screen: bool) -> String {
         lines.push(r#"[ -s "$HOME/.gespann-display" ] || { echo "the sandbox has no screen of its own (Xvfb is not installed on the machine)" >&2; exit 1; }"#.to_string());
     }
     lines.push(stop_record_script());
-    lines.push(format!(r#"mkdir -p "$(dirname {f})"; rm -f {f}"#));
+    lines.push(format!(r#"mkdir -p "$(dirname {f})"; rm -f {f} {f}.start"#));
     lines.push(r#"s="$(command -v setsid || true)""#.to_string());
     lines.push(format!(
-        r#"nohup $s ffmpeg -nostdin -loglevel error -y -f x11grab -draw_mouse 1 -framerate 5 -i "$DISPLAY" -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" -c:v libx264 -preset veryfast -crf 26 -g 25 -pix_fmt yuv420p {f} > "$p.log" 2>&1 < /dev/null &"#
+        r#"nohup $s ffmpeg -nostdin -hide_banner -nostats -loglevel info -y -f x11grab -draw_mouse 1 -framerate 5 -i "$DISPLAY" -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" -c:v libx264 -preset veryfast -crf 26 -g 25 -pix_fmt yuv420p {f} > "$p.log" 2>&1 < /dev/null &"#
     ));
     lines.push(r#"echo $! > "$p.pid""#.to_string());
     // ffmpeg fails at once when it cannot open the screen; give it that moment.
     lines.push("sleep 1".to_string());
     lines.push(r#"kill -0 "$(cat "$p.pid")" 2>/dev/null || { echo "ffmpeg stopped right away: $(tail -c 300 "$p.log")" >&2; rm -f "$p.pid"; exit 1; }"#.to_string());
+    // x11grab's input start is the wall-clock time of the first frame, on the same machine as the mirror.
+    lines.push(format!(r#"sed -n 's/.*start: \([0-9][0-9]*\.[0-9][0-9]*\), bitrate:.*/\1/p' "$p.log" | head -n 1 > {f}.start"#));
     lines.join("\n")
 }
 
@@ -92,12 +94,12 @@ pub struct Cut {
 /// `change`, or, when the run has none, out of the whole recording as `whole`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SizeCut {
+    /// The viewport ID for a timeline-based cut.
+    pub id: String,
     pub change: String,
     pub whole: String,
     pub w: u32,
     pub h: u32,
-    pub x: u32,
-    pub y: u32,
 }
 
 /// Makes every video of a run from its recording in `out`, each encoded once: the clip of the change
@@ -128,17 +130,19 @@ pub struct SizeCut {
 #[allow(clippy::too_many_arguments)]
 pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Option<&Cut>, flags: &[Cut], sizes: &[SizeCut], whole: bool) -> String {
     let (i, o) = (q(intro), q(outro));
-    let filter = format!("{};{};[0:v]{CAP},${{pre}}format=yuv420p,setsar=1[m];[c1][m][c2]concat=n=3:v=1:a=0[v]", card("[1:v]", "$iw", "$ih", "${w}", "${h}", INTRO_FADE, "c1"), card("[2:v]", "$ow", "$oh", "${w}", "${h}", OUTRO_FADE, "c2"));
+    let filter = format!("{};{};${{pre}}format=yuv420p,setsar=1[m];[c1][m][c2]concat=n=3:v=1:a=0[v]", card("[1:v]", "$iw", "$ih", "${w}", "${h}", INTRO_FADE, "c1"), card("[2:v]", "$ow", "$oh", "${w}", "${h}", OUTRO_FADE, "c2"));
     let x264 = x264("\"$crf\"");
     let done = if whole { "videos.done" } else { "clips.done" };
     let mut lines = vec![
         format!("cd {} 2>/dev/null || exit 0", q(out)),
-        format!("raw={}; done={}", q(&format!("{work}/recording.raw.mp4")), q(&format!("{work}/{done}"))),
+        format!("raw={}; done={}; graph={}", q(&format!("{work}/recording.raw.mp4")), q(&format!("{work}/{done}")), q(&format!("{work}/video.ffgraph"))),
         r#"[ -e "$done" ] && exit 0"#.to_string(),
         // A GIF the tester left there is not gespann's.
         format!("rm -f {GIF} {GIF}.part"),
         // A link could point anywhere; collect() skips links too.
         r#"if [ ! -s "$raw" ]; then { [ -f recording.mp4 ] && [ ! -L recording.mp4 ] && [ -s recording.mp4 ]; } || exit 0; mv -f recording.mp4 "$raw" || exit 0; fi"#.to_string(),
+        // FFmpeg 9 removed -filter_complex_script; FFmpeg 5 needs it.
+        r#"graph_opt=-filter_complex_script; if ffmpeg -nostdin -hide_banner -/filter_complex /dev/null -version >/dev/null 2>&1; then graph_opt=-/filter_complex; fi"#.to_string(),
         // One decode for the black start, the length and the size. Black means the empty screen: nearly
         // every pixel at zero. A dark page is not black and stays. The length and size come from the file's
         // header, so only its start is decoded.
@@ -151,23 +155,24 @@ pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Op
         // Read once first: ffmpeg loops a card that does not decode for ever.
         format!(r#"brand=0; if test -s {i} && test -s {o}; then brand=1; for c in {i} {o}; do ffmpeg -nostdin -v error -i "$c" -f null - >/dev/null 2>&1 || {{ echo "not branded: ffmpeg cannot read $c"; brand=0; break; }}; done; fi"#),
         r#"within() { [ -n "$d" ] && awk -v s="$1" -v d="$d" 'BEGIN { exit !(s < d) }'; }"#.to_string(),
-        // enc <file> <from> <seconds or -> <w> <h> <crop w:h:x:y or -> <crf>: one encode of part of the
+        // enc <file> <from> <seconds or -> <w> <h> <@viewport, overview, or -> <crf>: one encode of part of the
         // recording, with the cards when they work. `.part`, not `.mp4`: a half file is never collected.
         r#"enc() {"#.to_string(),
-        r#"  f="$1"; ss="$2"; len=; [ "$3" = - ] || len="-t $3"; w="$4"; h="$5"; pre=; [ "$6" = - ] || pre="crop=$6,"; crf="$7""#.to_string(),
+        r#"  f="$1"; ss="$2"; len=; [ "$3" = - ] || len="-t $3"; w="$4"; h="$5"; crf="$7"; pre="#.to_string(),
         r#"  rm -f "$f" "$f.part""#.to_string(),
+        format!(r#"  case "$6" in -) pre="[0:v]{CAP},";; @*) id="${{6#@}}"; pre="$(cat "$tracks-$id.filter" 2>/dev/null)" && [ -n "$pre" ] || return 1; pre="[0:v]null[$id-in];$pre;[$id-out]";; overview) pre="[0:v]{CAP},scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,";; *) return 1;; esac"#),
         r#"  if [ "$brand" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then"#.to_string(),
         r#"    iw=$((w * 6 / 10)); ih=$((h * 3 / 10)); ow=$((w * 9 / 10)); oh=$((h * 6 / 10))"#.to_string(),
         // Variable frame rate: the recording has its own frames a second (at most `MAX_FPS` kept), the cards
         // 25, and neither is resampled. -fps_mode is ffmpeg 5.1 and later, -vsync the same option before it.
         format!(
-            r#"    e=; for m in {MODES}; do r="$(ffmpeg -nostdin -loglevel error -y -ss "$ss" $len -i "$raw" -loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} -filter_complex "{filter}" -map '[v]' -an $m {x264} -metadata comment={BRANDED} "$f.part" 2>&1)" && test -s "$f.part" && mv "$f.part" "$f" && {{ echo "branded $f"; return 0; }}; e="$e${{e:+ / }}$m: $(printf '%s\n' "$r" | tail -n 1 | cut -c1-150)"; done"#
+            r#"    printf '%s\n' "{filter}" > "$graph" || return 1; e=; for m in {MODES}; do r="$(ffmpeg -nostdin -loglevel error -y -ss "$ss" $len -i "$raw" -loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} "$graph_opt" "$graph" -map '[v]' -an $m {x264} -metadata comment={BRANDED} "$f.part" 2>&1)" && test -s "$f.part" && mv "$f.part" "$f" && {{ echo "branded $f"; return 0; }}; e="$e${{e:+ / }}$m: $(printf '%s\n' "$r" | tail -n 1 | cut -c1-150)"; done"#
         ),
         // The last line ffmpeg wrote with each option names the reason.
         r#"    echo "not branded $f: $e""#.to_string(),
         r#"  elif [ "$brand" = 1 ]; then echo "not branded $f: ffmpeg names no video size"; fi"#.to_string(),
         // Without the cards the frames stay variable too: an mp4 is written at a constant rate otherwise, every frame repeated up to the source's.
-        format!(r#"  for m in {MODES}; do ffmpeg -nostdin -loglevel error -y -ss "$ss" $len -i "$raw" -vf "{CAP},${{pre}}format=yuv420p" -an $m {x264} "$f.part" && test -s "$f.part" && mv "$f.part" "$f" && return 0; done"#),
+        format!(r#"  printf '%s\n' "${{pre}}format=yuv420p[v]" > "$graph" || return 1; for m in {MODES}; do ffmpeg -nostdin -loglevel error -y -ss "$ss" $len -i "$raw" "$graph_opt" "$graph" -map '[v]' -an $m {x264} "$f.part" && test -s "$f.part" && mv "$f.part" "$f" && return 0; done"#),
         r#"  rm -f "$f.part"; return 1"#.to_string(),
         "}".to_string(),
     ];
@@ -178,7 +183,28 @@ pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Op
     let clip = |c: &Cut, extra: &str| format!("if within {s}; then enc {} {s} {} \"$W\" \"$H\" - 26{extra}; fi", q(&c.name), c.length, s = c.start);
     // The GIF shows the clip of the change, else the flag's on state, else the whole test: the first of them made.
     let gif_from = |c: &Cut| format!("[ -n \"${{g:-}}\" ] || g={}", q(&format!("{} {} {}", c.name, c.start, c.length)));
-    let size_out = |file: &str, z: &SizeCut| Out { file: file.to_string(), w: z.w.to_string(), h: z.h.to_string(), crop: Some(format!("{}:{}:{}:{}", z.w, z.h, z.x, z.y)), crf: 24 };
+    let selector = |z: &SizeCut| format!("@{}", z.id);
+    let size_out = |file: &str, z: &SizeCut| Out { file: file.to_string(), w: z.w.to_string(), h: z.h.to_string(), viewport: Some(z.id.clone()), crf: 24 };
+    let tracked: Vec<_> = sizes.iter().map(|z| q(&format!("{}:{}:{}", z.id, z.w, z.h))).collect();
+    if !tracked.is_empty() {
+        lines.push(format!("tracks={}", q(&format!("{work}/mirror-video"))));
+        lines.push(format!(r#"duration=
+if [ ! -s recording.mp4.start ] && [ -s {before} ] && [ -s {after} ]; then
+  duration="$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of csv=p=0 "$raw" 2>/dev/null)" || duration=
+fi
+track() {{
+  rm -f "$tracks"-*.filter "$tracks"-*.overview
+  seconds="$(awk -v d="$d" -v s="$1" -v len="$2" 'BEGIN {{ remaining=d-s; print (len == "-" || remaining < len) ? remaining : len }}')"
+  gespann mirror-video-tracks {} recording.mp4.start "$tracks" "$1" "$seconds" "$W" "$H" {} --recording-duration "${{duration:-0}}" || rm -f "$tracks"-*.filter "$tracks"-*.overview
+}}"#, q(&format!("{work}/mirror-timeline.jsonl")), tracked.join(" "), before = q(&format!("{work}/recording.before")), after = q(&format!("{work}/recording.after"))));
+        lines.push(r#"size_video() {
+  if [ -s "$tracks-${6#@}.filter" ] && enc "$@" 24; then return 0; fi
+  if enc "$1" "$2" "$3" "$4" "$5" overview 24; then
+    : > "$tracks-${6#@}.overview"
+  fi
+}"#.to_string());
+    }
+    let track = |ss: &str, len: &str| if tracked.is_empty() { String::new() } else { format!("track {ss} {len}; ") };
     let mut sized = false;
     if let Some(c) = change {
         let found = format!("changed=1; {}", gif_from(c));
@@ -187,8 +213,8 @@ pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Op
         } else {
             // The clip of the change and every size cut out of it from one decode of that part; when that
             // fails, each on its own as before.
-            let outs: Vec<Out> = std::iter::once(Out { file: c.name.clone(), w: "${W}".into(), h: "${H}".into(), crop: None, crf: 26 }).chain(sizes.iter().map(|z| size_out(&z.change, z))).collect();
-            lines.push(format!("if within {s}; then if {}; then sized=1; {found}; else {}; fi; fi", encs(&c.start.to_string(), &c.length.to_string(), &outs, &i, &o), clip(c, &format!(" && {{ {found}; }}")), s = c.start));
+            let outs: Vec<Out> = std::iter::once(Out { file: c.name.clone(), w: "${W}".into(), h: "${H}".into(), viewport: None, crf: 26 }).chain(sizes.iter().map(|z| size_out(&z.change, z))).collect();
+            lines.push(format!("if within {s}; then {}if {}; then sized=1; {found}; else {}; fi; fi", track(&c.start.to_string(), &c.length.to_string()), encs(&c.start.to_string(), &c.length.to_string(), &outs, &i, &o), clip(c, &format!(" && {{ {found}; }}")), s = c.start));
             sized = true;
         }
     }
@@ -198,28 +224,37 @@ pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Op
     // Each size from the change's own part of the recording when it has a clip, else from the whole test.
     if !sizes.is_empty() && (whole || change.is_some()) {
         let (start, length) = change.map_or((0.0, 0.0), |c| (c.start, c.length));
-        let one_by_one = |z: &SizeCut| format!("  enc {} {start} {length} {} {} {}:{}:{}:{} 24", q(&z.change), z.w, z.h, z.w, z.h, z.x, z.y);
+        let one_by_one = |file: &str, start: &str, length: &str, z: &SizeCut|
+            format!("  size_video {} {start} {length} {} {} {}", q(file), z.w, z.h, q(&selector(z)));
+        let change_size = |z: &SizeCut| one_by_one(&z.change, &start.to_string(), &length.to_string(), z);
+        let notice = |file: &str, id: &str| format!(
+            r#"if [ ! -s {f} ]; then echo 'size video {file} encode-failed'; elif [ -e "$tracks-{id}.overview" ]; then echo 'size video {file} overview'; fi"#,
+            f = q(file),
+        );
         lines.push("if [ -n \"${changed:-}\" ]; then".to_string());
         if sized {
             lines.push("  if [ -z \"${sized:-}\" ]; then".to_string());
-            lines.extend(sizes.iter().map(|z| format!("  {}", one_by_one(z))));
+            lines.extend(sizes.iter().map(|z| format!("  {}", change_size(z))));
             lines.push("  fi".to_string());
         } else {
-            lines.extend(sizes.iter().map(one_by_one));
+            lines.extend(sizes.iter().map(change_size));
         }
+        lines.extend(sizes.iter().map(|z| notice(&z.change, &z.id)));
         if whole {
             lines.push("else".to_string());
             let outs: Vec<Out> = sizes.iter().map(|z| size_out(&z.whole, z)).collect();
-            lines.push(format!("  {} || {{", encs("\"$s\"", "-", &outs, &i, &o)));
-            lines.extend(sizes.iter().map(|z| format!("  enc {} \"$s\" - {} {} {}:{}:{}:{} 24", q(&z.whole), z.w, z.h, z.w, z.h, z.x, z.y)));
+            lines.push(format!("  {}{} || {{", track("\"$s\"", "-"), encs("\"$s\"", "-", &outs, &i, &o)));
+            lines.extend(sizes.iter().map(|z| one_by_one(&z.whole, "\"$s\"", "-", z)));
             lines.push("  }".to_string());
+            lines.extend(sizes.iter().map(|z| notice(&z.whole, &z.id)));
         }
         lines.push("fi".to_string());
     }
+    lines.push(r#"if [ -n "${tracks:-}" ]; then rm -f "$tracks"-*.filter "$tracks"-*.overview; fi"#.to_string());
     if !whole {
         // Nothing else is ever cut from this recording: it goes, or it would stay in `work` (the proof's
         // cleanup deletes only `out`).
-        lines.extend([r#": > "$done"; rm -f "$raw""#.to_string(), "true".to_string()]);
+        lines.extend([r#": > "$done"; rm -f "$raw" "$graph""#.to_string(), "true".to_string()]);
         return lines.join("\n");
     }
     // From the raw recording before it is encoded: the GIF has no cards.
@@ -228,7 +263,7 @@ pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Op
         // Last, from the black start. When ffmpeg cannot encode it, its index still goes to the front, or
         // it stays as it was recorded.
         r#"enc recording.mp4 "$s" - "$W" "$H" - 26 || { ffmpeg -nostdin -loglevel error -y -i "$raw" -c copy -movflags +faststart -f mp4 recording.mp4.part && test -s recording.mp4.part && mv recording.mp4.part recording.mp4; } || mv -f "$raw" recording.mp4"#.to_string(),
-        r#"rm -f recording.mp4.part; [ -s recording.mp4 ] && rm -f "$raw"; : > "$done""#.to_string(),
+        r#"rm -f recording.mp4.part "$graph"; [ -s recording.mp4 ] && rm -f "$raw"; : > "$done""#.to_string(),
         "true".to_string(),
     ]);
     lines.join("\n")
@@ -258,12 +293,12 @@ fn card(input: &str, bw: &str, bh: &str, w: &str, h: &str, fade: &str, out: &str
     format!("{input}scale=w={bw}:h={bh}:force_original_aspect_ratio=decrease,format=rgba,{fade}[{out}l];color=c=0x3a27e8:s={w}x{h}:r=25[{out}b];[{out}b][{out}l]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuv420p,setsar=1[{out}]")
 }
 
-/// One video `encs` makes: `w` x `h` (shell words), cut out at `crop` (`w:h:x:y`) or the whole screen.
+/// One video `encs` makes: `w` x `h` (shell words), cut with the viewport filter or the whole screen.
 struct Out {
     file: String,
     w: String,
     h: String,
-    crop: Option<String>,
+    viewport: Option<String>,
     crf: u32,
 }
 
@@ -274,15 +309,18 @@ fn encs(ss: &str, len: &str, outs: &[Out], i: &str, o: &str) -> String {
     let n = outs.len();
     let labels = |p: &str| (1..=n).map(|k| format!("[{p}{k}]")).collect::<String>();
     let len = if len == "-" { String::new() } else { format!("-t {len} ") };
-    let mut branded = vec![format!("[1:v]split={n}{}", labels("i")), format!("[2:v]split={n}{}", labels("o")), format!("[0:v]{CAP},split={n}{}", labels("r"))];
-    let mut plain = vec![format!("[0:v]{CAP},split={n}{}", labels("r"))];
+    let mut branded = vec![format!("[1:v]split={n}{}", labels("i")), format!("[2:v]split={n}{}", labels("o")), format!("[0:v]split={n}{}", labels("r"))];
+    let mut plain = vec![format!("[0:v]split={n}{}", labels("r"))];
     for (k, out) in outs.iter().enumerate().map(|(k, out)| (k + 1, out)) {
         let (w, h) = (&out.w, &out.h);
-        let crop = out.crop.as_ref().map(|c| format!("crop={c},")).unwrap_or_default();
+        let crop = match out.viewport.as_deref() {
+            Some(id) => format!(r#"[r{k}]null[{id}-in];$(cat "$tracks-{id}.filter");[{id}-out]"#),
+            None => format!("[r{k}]{CAP},"),
+        };
         branded.push(card(&format!("[i{k}]"), &format!("$(({w} * 6 / 10))"), &format!("$(({h} * 3 / 10))"), w, h, INTRO_FADE, &format!("a{k}")));
         branded.push(card(&format!("[o{k}]"), &format!("$(({w} * 9 / 10))"), &format!("$(({h} * 6 / 10))"), w, h, OUTRO_FADE, &format!("z{k}")));
-        branded.push(format!("[r{k}]{crop}format=yuv420p,setsar=1[m{k}];[a{k}][m{k}][z{k}]concat=n=3:v=1:a=0[v{k}]"));
-        plain.push(format!("[r{k}]{crop}format=yuv420p[v{k}]"));
+        branded.push(format!("{crop}format=yuv420p,setsar=1[m{k}];[a{k}][m{k}][z{k}]concat=n=3:v=1:a=0[v{k}]"));
+        plain.push(format!("{crop}format=yuv420p[v{k}]"));
     }
     let files = |suffix: &str| outs.iter().map(|out| q(&format!("{}{suffix}", out.file))).collect::<Vec<_>>().join(" ");
     let parts = files(".part");
@@ -292,7 +330,9 @@ fn encs(ss: &str, len: &str, outs: &[Out], i: &str, o: &str) -> String {
     // Done only when every file was moved into place; else none is left and each is made on its own.
     let fin = |say: &str| format!("if {moved}; then {say}ok=1; fi; break");
     let maps = |meta: &str| outs.iter().enumerate().map(|(k, out)| format!("-map '[v{}]' -an $m {}{meta} {}", k + 1, x264(&out.crf.to_string()), q(&format!("{}.part", out.file)))).collect::<Vec<_>>().join(" ");
-    let run = |inputs: &str, graph: &[String], meta: &str| format!(r#"ffmpeg -nostdin -loglevel error -y -ss {ss} {len}-i "$raw" {inputs}-filter_complex "{}" {} >/dev/null 2>&1 && {written}"#, graph.join(";"), maps(meta));
+    let ready = outs.iter().filter_map(|out| out.viewport.as_deref())
+        .map(|id| format!(r#"[ -s "$tracks-{id}.filter" ] && "#)).collect::<String>();
+    let run = |inputs: &str, graph: &[String], meta: &str| format!(r#"{ready}printf '%s\n' "{}" > "$graph" && ffmpeg -nostdin -loglevel error -y -ss {ss} {len}-i "$raw" {inputs}"$graph_opt" "$graph" {} >/dev/null 2>&1 && {written}"#, graph.join(";"), maps(meta));
     let cards = format!("-loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} ");
     let wh = outs.iter().filter(|out| out.w.starts_with('$')).map(|out| format!(" && [ -n \"{}\" ] && [ -n \"{}\" ]", out.w, out.h)).collect::<String>();
     format!(

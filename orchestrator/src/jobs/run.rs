@@ -28,7 +28,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::{LongResult, Sandboxes};
 use crate::ui::Context;
-use crate::verify::{base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, video_crops, MIRROR_CROPS, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -965,8 +965,19 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
                 None => windows(db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref())).as_ref(), poll),
             };
             // With the mirror, each screen size cut out on its own, for the run page and PR comment.
-            let crops = video_crops(sb.read_file(&b.id, &format!("{dir}/work/{MIRROR_CROPS}")).await.ok().flatten().as_deref());
-            let sizes: Vec<SizeCut> = crops.iter().map(|c| SizeCut { change: size_file(CLIP, &c.id), whole: size_file("recording.mp4", &c.id), w: c.w, h: c.h, x: c.x, y: c.y }).collect();
+            let viewports: Vec<Viewport> = db.step_get(cx.job.id, &format!("a{n}.screen"))?
+                .map(|stored| serde_json::from_str(&stored)).transpose()?.unwrap_or_default();
+            let sizes: Vec<SizeCut> = if viewports.len() > 1 {
+                viewports.into_iter().map(|v| {
+                    cx.log(&format!("size video {} expected", v.id));
+                    SizeCut {
+                        change: size_file(CLIP, &v.id), whole: size_file("recording.mp4", &v.id),
+                        w: v.width & !1, h: v.height & !1, id: v.id,
+                    }
+                }).collect()
+            } else {
+                vec![]
+            };
             // The gespann intro and outro, since the videos are linked from public PRs. Without them the
             // videos are still made, plain.
             let (intro, outro) = (format!("{dir}/work/replay-intro.png"), format!("{dir}/work/replay-outro.png"));
@@ -974,12 +985,15 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
             if let Err(e) = put.await {
                 cx.log(&format!("✗ the videos have no gespann intro and outro: {e:#}"));
             }
-            let script = videos_script(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole);
+            let script = with_env(b, &videos_script(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole));
             match long(cx, b, &format!("{key}.run"), &script, Duration::from_secs(20 * 60), cancelled).await {
                 Ok(r) => {
                     let branded = r.tail.lines().filter(|l| l.starts_with("branded ")).count();
                     if branded > 0 {
                         cx.log(&format!("{branded} videos open and end with the gespann intro and outro"));
+                    }
+                    for line in r.tail.lines().filter(|l| l.starts_with("size video ")) {
+                        cx.log(line);
                     }
                     for line in r.tail.lines().filter(|l| l.starts_with("not branded")) {
                         cx.log(&format!("✗ {}", cut(line, 300)));
@@ -1222,6 +1236,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         .await?;
     let rec = format!("{dir}/out/recording.mp4");
     let rec = &rec;
+    let multi_size = viewports.len() > 1;
     // Every run should come with a video of the tester's screen; when there is none, the log says why.
     // Started once: a second recording would end the first.
     let recording: bool = cx
@@ -1230,6 +1245,9 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             // The base test proves with screenshots; its video would only take the place of the PR's.
             if claims.is_some() {
                 return Ok(false);
+            }
+            if viewports.len() > 1 {
+                sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.before")).await;
             }
             let at = now();
             match sb.start_recording(&b.id, rec).await {
@@ -1240,6 +1258,11 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 }
                 Err(e) => {
                     cx.log(&format!("✗ no recording of this run: {e:#}"));
+                    if viewports.len() > 1 {
+                        for v in viewports {
+                            cx.log(&format!("size video {} no-recording", v.id));
+                        }
+                    }
                     Ok(false)
                 }
             }
@@ -1271,6 +1294,8 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             .step(&k("record.stop"), || async move {
                 if let Err(e) = sb.stop_recording(&b.id).await {
                     cx.log(&format!("could not stop the recording: {e:#}"));
+                } else if multi_size {
+                    sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.after")).await;
                 }
                 Ok(())
             })

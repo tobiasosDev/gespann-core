@@ -134,6 +134,8 @@ pub trait Sandboxes: Send + Sync {
     /// Records the sandbox's screen to an mp4 at `file`; an error says why there is no recording.
     async fn start_recording(&self, id: &str, file: &str) -> Result<()>;
     async fn stop_recording(&self, id: &str) -> Result<()>;
+    /// Remote providers may lack a first-frame timestamp. Sample their clock around recording.
+    async fn mark_recording_time(&self, _id: &str, _path: &str) {}
     /// A provider's script that runs before every job, after gespann is installed.
     fn job_script(&self, _home: &str) -> Option<String> {
         None

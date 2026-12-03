@@ -9,7 +9,7 @@ import { recordCiPrompt, recordModel, recordOperatorPrompt } from "./fixture-cod
 import { projectChecks, testerSmokePlan, visitSmoke } from "./fixture-ci.mjs";
 import { claimRetry, isMixedRetry, mixedRetrySupported, repairRetry, retryArmed, retryFix, retrySeedPath } from "./fixture-retry.mjs";
 import { appGeneration, failingDemoTestFile, readOptional, waitForRelease } from "./restart-state.mjs";
-import { captureMirror, captureViewport, requestedScreens } from "./viewport-proof.mjs";
+import { captureMirror, captureViewport, displayWindow, requestedScreens } from "./viewport-proof.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo, setupKitNames } from "./fixture-setup.mjs";
 import { blockedFixture, goalPromptGap, performancePr, readHeadingGoal, readPerformanceGoal, testsDemoPr, testsHeadingFixture } from "./fixture-goal.mjs";
@@ -205,10 +205,11 @@ async function retestCheckoutOnBase(prompt, url, mirror, out) {
 }
 
 async function showTesterOnDisplay(url, generation, recordingPage = true) {
+  const window = displayWindow();
   const profile = mkdtempSync(join(tmpdir(), "acceptance-screen-chrome-"));
   const browser = spawn("chromium", [
     "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking",
-    "--no-first-run", "--kiosk", `--user-data-dir=${profile}`, recordingPage ? new URL("/recording", url).href : url,
+    "--no-first-run", ...window, `--user-data-dir=${profile}`, recordingPage ? new URL("/recording", url).href : url,
   ], { stdio: "ignore" });
   const exited = once(browser, "exit");
   try {

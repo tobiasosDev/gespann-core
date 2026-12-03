@@ -1,4 +1,5 @@
 import { appendFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, request as httpRequest, type ServerResponse } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { AddressInfo, Socket } from "node:net";
@@ -30,6 +31,18 @@ export const MARKER: readonly (readonly [number, number, number])[] = [
   [253, 2, 254],
   [2, 253, 1],
 ];
+
+/** Video geometry is recorded in display pixels alongside the page-relative layout for stills. */
+export const MIRROR_TIMELINE = "mirror-timeline.jsonl";
+export const MIRROR_LAYOUT_HEARTBEAT_MS = 2000;
+export interface DisplayLayout {
+  screen: { w: number; h: number };
+  frames: MirrorLayout["frames"];
+}
+export interface LayoutEvent {
+  at: number;
+  display: DisplayLayout | null;
+}
 
 /** Where each size's frame sits in the mirror page, in CSS px from the page's top left; the mirror writes it on every layout. */
 export interface MirrorLayout {
@@ -97,6 +110,8 @@ export async function startMirror(o: MirrorOptions): Promise<Mirror> {
   if (o.viewports.length < 2) throw new Error("the mirror needs at least two screen sizes");
   const send = target.protocol === "https:" ? httpsRequest : httpRequest;
   let origin = "";
+  let activePage: string | undefined;
+  let latestLayoutAt = 0;
 
   const upstreamHeaders = (h: IncomingHttpHeaders): IncomingHttpHeaders => {
     const out: IncomingHttpHeaders = {};
@@ -179,8 +194,23 @@ export async function startMirror(o: MirrorOptions): Promise<Mirror> {
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
-        const l = parseLayout(Buffer.concat(chunks).toString("utf8"));
-        if (l && o.layout) writeFileSync(o.layout, `${JSON.stringify(l)}\n`);
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const l = parseLayout(raw);
+        if (l && o.layout) {
+          const event = JSON.parse(raw) as { page?: string; at?: number; visible?: boolean; display?: DisplayLayout };
+          writeFileSync(o.layout, `${JSON.stringify(l)}\n`);
+          if (typeof event.page === "string" && typeof event.at === "number" && Number.isFinite(event.at)
+            && event.at >= latestLayoutAt && (event.visible === true || activePage === event.page)) {
+            latestLayoutAt = event.at;
+            activePage = event.visible ? event.page : undefined;
+            try {
+              appendFileSync(join(dirname(o.layout), MIRROR_TIMELINE),
+                `${JSON.stringify({ at: event.at, display: event.visible ? event.display ?? null : null } satisfies LayoutEvent)}\n`);
+            } catch {
+              // The existing lease will expire if the geometry cannot be recorded.
+            }
+          }
+        }
         res.writeHead(204).end();
       });
       return;
@@ -281,7 +311,7 @@ const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt
 
 /** The mirror page: the bar, one frame per size, and the script that repeats steps between them. */
 export function mirrorPage(c: { viewports: Viewport[]; path: string; note: string; report?: string }): string {
-  const config = JSON.stringify({ viewports: c.viewports, path: c.path, note: c.note, report: c.report, layout: LAYOUT }).replace(/</g, "\\u003c");
+  const config = JSON.stringify({ viewports: c.viewports, path: c.path, note: c.note, report: c.report, layout: LAYOUT, heartbeat: MIRROR_LAYOUT_HEARTBEAT_MS }).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -366,14 +396,61 @@ const CLIENT = String.raw`
     report();
   }
 
-  // Where each frame sits, for cutting each size out of screenshots and the video (sizes.ts).
-  function report() {
+  var page = performance.timeOrigin + "-" + Math.random();
+  var lastReport = "", lastWindow = "", lastAt = 0, pointerOrigin;
+  function chromeSize() {
+    return [outerWidth - innerWidth, outerHeight - innerHeight, devicePixelRatio].join(",");
+  }
+  // Trusted pointer events provide both page and display coordinates even in a window with browser chrome.
+  function pointer(e, f) {
+    if (!e.isTrusted || document.fullscreenElement) return;
+    var r = f && f.box.getBoundingClientRect();
+    var x = f ? r.left + e.clientX * r.width / f.v.width : e.clientX;
+    var y = f ? r.top + e.clientY * r.height / f.v.height : e.clientY;
+    var dx = Math.round(e.screenX - x - screenX), dy = Math.round(e.screenY - y - screenY);
+    if (dx < 0 || dy < 0 || dx > outerWidth - innerWidth + 1 || dy > outerHeight - innerHeight + 1) return;
+    if (pointerOrigin && pointerOrigin.chrome === chromeSize() && pointerOrigin.x === dx && pointerOrigin.y === dy) return;
+    pointerOrigin = { x: dx, y: dy, chrome: chromeSize() };
+    report();
+  }
+
+  function windowState() {
+    return [screenX, screenY, screen.width, screen.height, chromeSize(),
+      document.visibilityState, document.hasFocus(), !!document.fullscreenElement].join(",");
+  }
+
+  // Record the display geometry when it changes. A hidden tab or fullscreen app leaves the layout unknown.
+  function report(leaving) {
     if (!cfg.report) return;
-    var body = JSON.stringify({ dpr: window.devicePixelRatio || 1, frames: frames.map(function (f) {
+    lastWindow = windowState();
+    var visible = leaving !== true && document.visibilityState === "visible" && document.hasFocus();
+    var dpr = devicePixelRatio || 1;
+    var rects = frames.map(function (f) {
       var r = f.box.getBoundingClientRect();
       return { id: f.v.id, x: r.left, y: r.top, w: r.width, h: r.height };
-    }) });
-    try { fetch(cfg.report, { method: "POST", body: body, keepalive: true }); } catch (e) { /* cutting the sizes out is optional */ }
+    });
+    var origin = outerWidth === innerWidth && outerHeight === innerHeight ? { x: 0, y: 0 }
+      : (pointerOrigin && pointerOrigin.chrome === chromeSize() ? pointerOrigin : null);
+    var display = visible && origin && !document.fullscreenElement ? {
+      screen: { w: screen.width * dpr, h: screen.height * dpr },
+      frames: rects.map(function (r) {
+        return { id: r.id, x: (screenX + origin.x + r.x) * dpr, y: (screenY + origin.y + r.y) * dpr, w: r.w * dpr, h: r.h * dpr };
+      }),
+    } : null;
+    var snapshot = { dpr: dpr, frames: rects, visible: visible, display: display };
+    var json = JSON.stringify(snapshot);
+    var at = Date.now();
+    if (json === lastReport && (!display || at - lastAt < cfg.heartbeat)) {
+      if (!display) lastAt = at;
+      return;
+    }
+    lastReport = json;
+    lastAt = at;
+    try {
+      fetch(cfg.report, { method: "POST", body: JSON.stringify(Object.assign(snapshot, { page: page, at: at })), keepalive: true }).catch(function () {
+        if (lastReport === json) lastReport = "";
+      });
+    } catch (e) { lastReport = ""; }
   }
 
   function sizeName(f) { return f.v.name + " " + f.v.width + "x" + f.v.height; }
@@ -618,6 +695,8 @@ const CLIENT = String.raw`
       note(f, "left the copy for another site; the mirror cannot repeat steps there. Go back, or open that page in its own tab.", true);
       return;
     }
+    doc.addEventListener("pointermove", function (e) { pointer(e, f); }, true);
+    doc.addEventListener("pointerdown", function (e) { pointer(e, f); }, true);
     f.foreign = "";
     f.ready = true;
     f.loading = false;
@@ -748,6 +827,15 @@ const CLIENT = String.raw`
   setLeader(leader);
   layout();
   window.addEventListener("resize", layout);
+  document.addEventListener("visibilitychange", report);
+  document.addEventListener("fullscreenchange", report);
+  window.addEventListener("focus", report);
+  window.addEventListener("blur", report);
+  window.addEventListener("pagehide", function () { report(true); });
+  window.addEventListener("pointermove", function (e) { pointer(e); }, true);
+  window.addEventListener("pointerdown", function (e) { pointer(e); }, true);
+  // Moving a window without resizing does not fire a DOM event.
+  setInterval(function () { if (windowState() !== lastWindow || !lastReport || (document.hasFocus() && Date.now() - lastAt >= cfg.heartbeat)) report(); }, 80);
   frames.forEach(function (f) { f.el.src = cfg.path; });
   window.gespannMirror = { notes: notes, frames: frames, setLeader: setLeader };
 })();
