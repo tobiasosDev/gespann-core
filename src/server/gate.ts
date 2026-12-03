@@ -94,12 +94,19 @@ export function withPrLock<T>(p: Project, pr: number, fn: () => Promise<T>): Pro
  * Call inside withPrLock with the PR as GitHub has it now.
  */
 export async function applyGate(d: GateDeps, p: Project, pr: PullRequest): Promise<GateState> {
-  const state = gateState(d.db, p, pr);
-  const hold = state === "testing" || state === "failed" || state === "skipped";
-  const held = d.db.hold(p.id, pr.number)?.held === 1;
-  if (hold && !pr.draft) {
-    // Recorded first, so the webhook for our own change is known as ours.
-    d.db.setHold(p.id, pr.number, { held: 1 });
+  const currentState = () => {
+    const current = d.db.project(p.id);
+    return current ? gateState(d.db, current, pr) : "off";
+  };
+  const plan = d.db.writeRunChange(() => {
+    const state = currentState();
+    const hold = state === "testing" || state === "failed" || state === "skipped";
+    const held = d.db.hold(p.id, pr.number)?.held === 1;
+    if (hold && !pr.draft) d.db.setHold(p.id, pr.number, { held: 1 });
+    return { state, makeDraft: hold && !pr.draft, release: !hold && held };
+  });
+  let { state, release } = plan;
+  if (plan.makeDraft) {
     try {
       await d.github().setDraft(p.installation_id, pr.node_id, true);
       pr.draft = true; // the caller's PR stays current for later steps
@@ -107,7 +114,18 @@ export async function applyGate(d: GateDeps, p: Project, pr: PullRequest): Promi
       d.db.setHold(p.id, pr.number, { held: 0 });
       throw err;
     }
-  } else if (!hold && held) {
+    state = d.db.writeRunChange(() => {
+      const next = currentState();
+      if (next === "off") {
+        // Another process may have finished releasing this PR before the draft mutation landed.
+        d.db.setHold(p.id, pr.number, { held: 1 });
+        d.db.requestGateRelease(p.id);
+      }
+      return next;
+    });
+    release = state === "off";
+  }
+  if (release) {
     // The hold stays recorded until GitHub confirms, so a failed release can be retried.
     if (pr.draft) await d.github().setDraft(p.installation_id, pr.node_id, false);
     pr.draft = false;
@@ -307,7 +325,7 @@ export async function reconcileGateReleases(d: GateDeps, onlyProject?: number): 
     await withPrLock(p, 0, async () => {
       if (d.db.gateReleaseRequests(p.id)[0]?.token !== request.token) return;
       const current = d.db.project(p.id);
-      if (current && !current.gate && !await releaseAll(d, current)) return;
+      if (current && !await releaseAll(d, current)) return;
       d.db.finishGateRelease(p.id, request.token);
     });
   }

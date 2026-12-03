@@ -835,7 +835,7 @@ export class Db {
       this.updateProject(id, { gate: gate ? 1 : 0 });
       this.run("update pr_run_generations set generation = generation + 1 where project_id = ?", id);
       if (gate) this.run("delete from gate_release_requests where project_id = ?", id);
-      else this.run("insert into gate_release_requests (project_id, token) values (?, ?) on conflict (project_id) do update set token = excluded.token", id, randomBytes(16).toString("hex"));
+      else this.requestGateRelease(id);
       this.sql.exec("commit");
     } catch (err) {
       this.sql.exec("rollback");
@@ -862,6 +862,10 @@ export class Db {
   dueGateCheckWrites(projectId?: number): { token: string; run_id: number; check_id: number }[] {
     return this.all(`select w.* from gate_check_writes w join runs r on r.id = w.run_id
       where retry_at <= ? and (? is null or r.project_id = ?) order by retry_at, token`, Date.now(), projectId ?? null, projectId ?? null);
+  }
+
+  requestGateRelease(id: number): void {
+    this.run("insert into gate_release_requests (project_id, token) values (?, ?) on conflict (project_id) do update set token = excluded.token", id, randomBytes(16).toString("hex"));
   }
 
   gateReleaseRequests(projectId?: number): { project_id: number; token: string }[] {

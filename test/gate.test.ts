@@ -10,7 +10,7 @@ import { createApp, sendFile } from "../src/server/app.ts";
 import { renderComment } from "../src/server/comment.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db, type Project } from "../src/server/db.ts";
-import { applyGate, gateLine } from "../src/server/gate.ts";
+import { applyGate, gateLine, withPrLock } from "../src/server/gate.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
 import { checkConclusion, report } from "../src/server/jobs.ts";
 
@@ -92,16 +92,79 @@ function setup(shared = false) {
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": event, "x-hub-signature-256": sig } })).status, 202);
     await new Promise((ok) => setTimeout(ok, 30)); // the handler runs after the 202
   };
-  const switchOff = () => server.request(`/api/projects/${id}/gate`, {
+  const settings = (name: string, value: object) => server.request(`/api/projects/${id}/${name}`, {
     method: "POST",
     headers: { Cookie: `gs=${session}`, "x-gespann": "1", "Content-Type": "application/json" },
-    body: JSON.stringify({ gate: false }),
+    body: JSON.stringify(value),
   });
-  return { db, gh, github, send, config, path, switchOff, project: () => db.project(id)! };
+  return { db, gh, github, send, config, path, settings, switchOff: () => settings("gate", { gate: false }), project: () => db.project(id)! };
 }
 
 const person = { login: "tobi", type: "User" };
 const bot = { login: "gespann-test[bot]", type: "Bot" };
+
+function signal() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+for (const [setting, body] of [["gate", { gate: false }], ["branches", { branches: ["release"] }]] as const) {
+  test(`changing ${setting} during the webhook's first pull prevents the hold`, async () => {
+    const { db, gh, send, settings, project } = setup();
+    const started = signal();
+    const resume = signal();
+    gh.current = pr({ labels: [{ name: "gespann" }] });
+    gh.pull = async () => {
+      started.resolve();
+      await resume.promise;
+      return gh.current;
+    };
+    const delivery = send("pull_request", { action: "labeled", label: { name: "gespann" }, pull_request: gh.current, sender: person });
+    await started.promise;
+    try {
+      assert.equal((await settings(setting, body)).status, 200);
+    } finally {
+      resume.resolve();
+    }
+    await delivery;
+    await withPrLock(project(), 7, async () => {});
+    assert.equal(gh.current.draft, false);
+    assert.ok(!db.hold(project().id, 7)?.held);
+    assert.deepEqual(gh.calls, []);
+  });
+
+  test(`changing ${setting} while GitHub converts the PR to draft repairs the late hold`, async () => {
+    const { db, gh, github, settings, project } = setup();
+    const p = project();
+    const started = signal();
+    const resume = signal();
+    const setDraft = gh.setDraft.bind(gh);
+    gh.setDraft = async (installation, node, draft) => {
+      if (draft) {
+        started.resolve();
+        await resume.promise;
+      }
+      await setDraft(installation, node, draft);
+    };
+    gh.current = pr({ labels: [{ name: "gespann" }] });
+    // Separate processes have independent PR locks. Let the settings handler finish first.
+    const hold = applyGate({ db, github, baseUrl: "https://x" }, p, gh.current);
+    await started.promise;
+    try {
+      assert.equal((await settings(setting, body)).status, 200);
+      await withPrLock(p, 0, async () => {});
+      await withPrLock(p, 7, async () => {});
+      assert.equal(db.hold(p.id, 7)?.held, 0);
+    } finally {
+      resume.resolve();
+    }
+    assert.equal(await hold, "off");
+    assert.equal(gh.current.draft, false);
+    assert.equal(db.hold(p.id, 7)?.held, 0);
+    assert.deepEqual(gh.calls, ["draft", "ready"]);
+  });
+}
 
 test("merge gate: the label holds the PR as a draft until its head passes", async () => {
   const { db, gh, github, send, project } = setup();
