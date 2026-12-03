@@ -995,7 +995,13 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   return errors;
 }
 
-export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, repairWorker = true): Promise<Finished> {
+/** How finish was asked to run. Other PRs add their own fields here. */
+export interface FinishOptions {
+  /** The worker holds a repair until the retest proved it (`--repair-worker`). */
+  repairWorker?: boolean;
+}
+
+export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, { repairWorker = true }: FinishOptions = {}): Promise<Finished> {
   mkdirSync(ctx.work, { recursive: true });
   const timing = snapshotTimings(ctx.work);
   useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));

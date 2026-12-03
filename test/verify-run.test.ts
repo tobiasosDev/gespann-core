@@ -860,7 +860,7 @@ test("a runner holds persistent setup repairs when a legacy worker would save th
   writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict:"BLOCKED", summary:"no mail", proof:[], checks:[
     { expect:"mail", observed:"offline", result:"blocked", fix:"start mail", gap:"setup" },
   ] }));
-  const f = await finish(c, r, 10000, false);
+  const f = await finish(c, r, 10000, { repairWorker: false });
   assert.equal(f.outcome, "BLOCKED");
   assert.equal(f.judged.verdict?.checks[0]?.fix, undefined);
   assert.match(f.judged.verdict?.checks[0]?.observed ?? "", /start mail/);
