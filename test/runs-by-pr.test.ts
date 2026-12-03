@@ -107,24 +107,25 @@ test("the sync marks PRs merged or closed before gespann stored it, and tracks u
   const db = new Db(":memory:");
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
-  for (const pr of [1, 1, 2, 3]) db.createRun({ project_id: p, pr, title: "t", head: "h", base: "b", base_ref: "main", token: `${pr}${Math.random()}` });
+  for (const pr of [1, 1, 2, 3, 4]) db.createRun({ project_id: p, pr, title: "t", head: "h", base: "b", base_ref: "main", token: `${pr}${Math.random()}` });
   const state: Record<number, { state: string; merged: boolean; closed_at: string | null }> = {
     1: { state: "closed", merged: true, closed_at: "2026-11-26T08:00:00Z" },
     2: { state: "closed", merged: false, closed_at: "2026-11-26T08:00:00Z" },
     3: { state: "open", merged: false, closed_at: null },
+    4: { state: "closed", merged: true, closed_at: "2026-11-26T08:00:00Z" },
   };
   const asked: number[] = [];
   let repoId = 1;
-  const github = { pull: async (_i: number, _r: string, pr: number) => (asked.push(pr), { number: pr, base: { repo: { id: repoId } }, ...state[pr] }) } as unknown as Github;
+  const github = { pull: async (_i: number, _r: string, pr: number) => (asked.push(pr), { number: pr, base: { repo: { id: pr === 4 ? 2 : repoId } }, ...state[pr] }) } as unknown as Github;
   assert.equal(await syncClosedPrs({ db, github: () => github }), 2);
-  assert.deepEqual(asked, [1, 2, 3], "one call per PR, not per run");
+  assert.deepEqual(asked, [1, 2, 3, 4], "one call per PR, not per run");
   assert.deepEqual(db.closedPrs(p), [
     { pr: 1, merged: true },
     { pr: 2, merged: false },
   ]);
   asked.length = 0;
   await syncClosedPrs({ db, github: () => github });
-  assert.deepEqual(asked, [2, 3], "merged PRs are final; unmerged closures can reopen");
+  assert.deepEqual(asked, [2, 3, 4], "merged PRs are final; unmerged closures can reopen");
 
   state[2] = { state: "open", merged: false, closed_at: null };
   repoId = 9;

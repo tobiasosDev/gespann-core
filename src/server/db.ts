@@ -1201,10 +1201,10 @@ export class Db {
     return this.one<Run>("select * from runs where token = ?", token);
   }
 
-  /** Finished runs of GitHub projects whose screenshots or recording are still kept (lite branches never close), with their project's repo. */
-  runsWithMedia(): (Run & { repo: string; installation_id: number })[] {
-    return this.all<Run & { repo: string; installation_id: number }>(
-      "select r.*, p.repo, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and r.media_cleared is null and r.status in ('done', 'failed', 'cancelled') and r.files != '[]' order by r.id",
+  /** Finished GitHub runs eligible for the on-disk media sweep. Lite branches never close. */
+  runsForMediaSweep(): (Pick<Run, "id" | "project_id" | "pr" | "files"> & Pick<Project, "repo" | "repo_id" | "installation_id">)[] {
+    return this.all(
+      "select r.id, r.project_id, r.pr, r.files, p.repo, p.repo_id, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and r.status in ('done', 'failed', 'cancelled') order by r.id",
     );
   }
 

@@ -1248,7 +1248,8 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     const pr = await d.github().pull(p.installation_id, p.repo, event.number);
     // Found by the repository's id, fetched by its stored name: only the same repository counts.
     if (!sameRepository(p, pr)) return logError("webhook", new Error(`${p.repo}#${event.number} is in another repository than the event`));
-    if (pr.state !== "open" || recordPrState(d.db, p.id, pr, revision) === "stale") return;
+    if (pr.state !== "open") return;
+    recordPrState(d.db, p.id, pr, revision);
     const hold = d.db.hold(p.id, pr.number);
     // A person clicking "Ready for review" on a PR the gate holds releases that head. A late click
     // for an older head releases nothing: the event's head must still be the PR's head.
