@@ -269,6 +269,10 @@ create trigger if not exists ignore_duplicate_run_job before insert on jobs
 create table if not exists run_publications (
   run_id integer primary key references runs(id) on delete cascade,
   tries integer not null default 0, due text not null default '', error text);
+create table if not exists webhook_deliveries (
+  id text primary key, event text not null, body text, run_id integer references runs(id),
+  tries integer not null default 0, due text default '', error text, created text not null default '');
+create index if not exists webhook_due on webhook_deliveries(due) where due is not null;
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
@@ -425,6 +429,18 @@ export class Db {
       this.sql.exec("alter table oauth_grants add column scope text not null default 'read write'");
     }
     this.sql.exec(TIMING_SCHEMA);
+    const columns = this.all<{ name: string }>("pragma table_info(webhook_deliveries)");
+    if (!columns.some((column) => column.name === "created")) {
+      this.sql.exec("alter table webhook_deliveries add column created text not null default ''");
+      // Give existing delivery IDs a full dedupe window after upgrading.
+      this.run("update webhook_deliveries set created = ?, body = case when due is null then null else body end", now());
+    }
+    this.sql.exec(`create trigger if not exists stamp_webhook_created after insert on webhook_deliveries
+      when new.created = ''
+      begin
+        update webhook_deliveries set created = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') where id = new.id;
+      end;
+      create index if not exists webhook_retention on webhook_deliveries(created) where due is null`);
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
@@ -1133,18 +1149,52 @@ export class Db {
     }
   }
 
+  storeWebhook(id: string, event: string, body: string): void {
+    this.run("insert into webhook_deliveries (id, event, body) values (?, ?, ?) on conflict do nothing", id, event, body);
+  }
+
+  dueWebhooks(): string[] {
+    return this.all<{ id: string }>("select id from webhook_deliveries where due <= ? order by due limit 20", now()).map((row) => row.id);
+  }
+
+  takeWebhook(id: string): { event: string; body: string; tries: number; run_id: number | null } | undefined {
+    return this.one("update webhook_deliveries set tries = tries + 1, due = ? where id = ? and due <= ? returning event, body, tries, run_id", new Date(Date.now() + 120_000).toISOString(), id, now());
+  }
+
+  finishWebhook(id: string, tries: number): void {
+    this.run("update webhook_deliveries set body = null, due = null, error = null where id = ? and tries = ?", id, tries);
+  }
+
+  retryWebhook(id: string, tries: number, error: string): boolean {
+    const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
+    const retry = tries < 12;
+    const row = this.one(`update webhook_deliveries set due = ?, error = ?, body = case when ? then body else null end
+      where id = ? and tries = ? and due is not null returning id`,
+    retry ? new Date(Date.now() + delay).toISOString() : null, error.slice(0, 400), Number(retry), id, tries);
+    return !retry && !!row;
+  }
+
+  pruneWebhooks(): void {
+    const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString();
+    this.run("delete from webhook_deliveries where due is null and created < ?", cutoff);
+  }
+
   /** The run, worker job, supersession and check intent commit together. */
-  queueRun(input: Omit<Parameters<Db["createRun"]>[0], "pr" | "branch"> & ({ pr: number; branch?: null } | { branch: string })): { run: Run; joined: boolean; superseded: Run[] } {
+  queueRun(input: Omit<Parameters<Db["createRun"]>[0], "pr" | "branch"> & ({ pr: number; branch?: null } | { branch: string }), delivery?: string): { run: Run; joined: boolean; superseded: Run[] } {
     return this.write(() => {
       const r = { ...input, pr: "pr" in input ? input.pr : this.prForBranch(input.project_id, input.branch) };
+      const delivered = delivery ? this.one<Run>("select r.* from webhook_deliveries w join runs r on r.id = w.run_id where w.id = ?", delivery) : undefined;
+      if (delivered) return { run: delivered, joined: true, superseded: [] };
       const live = this.liveRunForHead(r.project_id, r.pr, r.head);
       if (live?.base_ref === r.base_ref) {
         if (!r.automatic && live.automatic) this.updateRun(live.id, { automatic: 0 });
+        if (delivery) this.run("update webhook_deliveries set run_id = ? where id = ?", live.id, delivery);
         return { run: live, joined: true, superseded: [] };
       }
       const superseded = this.cancelRuns(r.project_id, r.pr, "superseded by a newer push", true);
       const id = this.createRun(r);
       this.enqueue(r.project_id, "run", id);
+      if (delivery) this.run("update webhook_deliveries set run_id = ? where id = ?", id, delivery);
       if (!r.branch) {
         const hold = this.hold(r.project_id, r.pr);
         if (hold?.wait_head === r.head && hold.wait_check) {
