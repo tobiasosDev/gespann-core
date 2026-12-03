@@ -78,7 +78,7 @@ Contributions are welcome, also from forks: [CONTRIBUTING.md](CONTRIBUTING.md). 
 
 ## Run your own instance
 
-The source is public, so you can run gespann yourself: [docs/self-host.md](docs/self-host.md). You need a public HTTPS URL, your own GitHub App, a sandbox host with Docker or SSH access, and for UI checks a desktop with Chrome and `ffmpeg` on that host. You keep it updated and running.
+The source is public, so you can run gespann yourself: [docs/self-host.md](docs/self-host.md). You need a public HTTPS URL, your own GitHub App, a sandbox host with Docker or SSH access, and for UI checks a desktop with Chrome and `ffmpeg` on that host. You keep it updated and running. Enable the GitHub App's Repository event so projects follow repository renames and transfers.
 
 We support the hosted service only. Self-hosted instances get no help with setup or operation; bug reports are welcome when they also happen on [app.gespann.app](https://app.gespann.app).
 

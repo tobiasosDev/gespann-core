@@ -369,4 +369,6 @@ A run starts only after the PR's other checks passed (see the recipe docs). CI t
 
 Subscribe the GitHub App to Repository (repository Metadata: read), Member, Membership and Organization (organization Members: read). Installation and Installation repositories events are automatic. Existing installations may need owner approval of the new permission. Installation changes and repository transfers reconnect the existing project by repository ID, preserving its run history. Signing in also refreshes its installation, name and default branch.
 
+If a PR or comment arrives before a repository move is confirmed, gespann gives the lookup two seconds. If GitHub is unavailable, it uses the stored connection and retries the lookup in the background. If that retry finds a new connection, gespann also retries the PR event when the old connection failed.
+
 An operator can immediately revoke a user’s browser sessions, MCP credentials and stored repository access with `POST /ops/users/<numeric-github-user-id>/revoke` using the operator bearer token. A subsequent sign-in starts again with current GitHub permissions.
