@@ -125,3 +125,14 @@ A process already running in a reused sandbox shares the sandbox account and may
 ## CI runners
 
 `gespann verify prepare` without `--keys` takes the keys from its own environment, the way a CI runner sets secrets. The `paths` rule still applies: a PR that does not change the service's code runs against the fake.
+
+## Credentials in test evidence
+
+gespann filters credentials it hands out and common credential formats from run
+text before it is stored or shared. This applies to background service logs and
+to text that the worker uses for the verdict and the run page. Avoid printing
+credentials in your app or recipe. Screenshots and recordings show the screen
+as it appeared during the test. Keep credentials out of the test UI.
+
+Update the server, orchestrator and sandbox CLI together to protect new runs.
+Previously stored or published evidence may still contain credentials.

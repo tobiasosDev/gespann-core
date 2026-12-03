@@ -357,6 +357,7 @@ pub(crate) async fn git(cx: &Cx<'_>, b: &Sbx, p: &Project, command: &str, timeou
     let token = cx.ctx.ui.git_token(p.id).await?;
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
     let url = github_url(p);
+    cx.jr.remember_output([token.as_str(), basic.as_str()])?;
     let script = github_git_script(b, &url, command, &token);
     let result = cx.sb().exec(&b.id, &script, timeout).await;
     if !cx.ctx.ui.revoke_git_token(&token).await {

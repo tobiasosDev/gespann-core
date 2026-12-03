@@ -1,3 +1,4 @@
+import { outputFilter } from "../verify/output.ts";
 import { readRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { logTimings, publishPhase, recordPush, waitPhase } from "./timings.ts";
 import { alertJobEnded } from "./alerts.ts";
@@ -29,6 +30,8 @@ export interface JobDeps {
   /** Mails owners whose jobs keep going wrong (alerts.ts); none in tests that do not ask for it. */
   mailer?: Mailer | null;
 }
+
+const filterOutput = outputFilter();
 
 const CONCLUSION = { PASS: "success", SKIP: "neutral", BLOCKED: "neutral", FAIL: "failure" } as const;
 
@@ -237,12 +240,12 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   }
   const currentRun = d.db.run_(run.id) ?? run;
   const titles = trackerTitles(p, currentRun, judged);
-  const body = runComment(d.config.baseUrl, currentRun, judged, files, gateText, d.db.jobOfRun(run.id)?.log, titles, d.db);
+  const body = filterOutput(runComment(d.config.baseUrl, currentRun, judged, files, gateText, d.db.jobOfRun(run.id)?.log, titles, d.db));
   const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
   const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
   const checkId = stored?.check_run_id ?? run.check_run_id;
   const skip = checkId && !obsolete ? await ciSkipCheck(d, p, currentRun) : undefined;
-  const summary = checkId && !obsolete && !skip ? (body + await earlierCiFailures(d, p, run)).slice(0, 60_000) : "";
+  const summary = checkId && !obsolete && !skip ? (body + filterOutput(await earlierCiFailures(d, p, run))).slice(0, 60_000) : "";
   if (owns && !owns()) return;
   if (checkId && obsolete) {
     const reason = matchesPull(run, pull) ? "the pull request is outside automatic testing" : "the pull request changed target branch";
@@ -252,7 +255,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
     });
   } else if (checkId) {
     const output = {
-      title: checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref }),
+      title: filterOutput(checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref })),
       summary,
     };
     await publishPhase(d.db, run.id, "Publish check", async () => {

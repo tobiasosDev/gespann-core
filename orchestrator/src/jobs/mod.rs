@@ -56,7 +56,7 @@ impl Cx<'_> {
 
     /// `Sandboxes::public`: an error as users may read it (job log, run error, setup error).
     pub fn public(&self, text: &str) -> String {
-        self.sb.public(text)
+        self.jr.text(&self.sb.public(text))
     }
 
     /// The job tests a PR from a fork: it gets a fresh sandbox of its own, deleted when it ends, and
@@ -146,6 +146,13 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
         Some(Ok(Some(run))) => Ok(run.fork),
         Some(Ok(None)) => Err(anyhow!("run gone")),
         Some(Err(e)) => Err(anyhow!("could not tell whether the run's pull request comes from a fork: {e:#}")),
+    };
+    let journal = match journal.with_output(&ctx.cfg.session_secret) {
+        Ok(journal) => journal,
+        Err(_) => {
+            let _ = ctx.db.finish_job(job.id, "failed", Some("The worker could not read this job’s output filter. Restore the previous instance secret and rerun."));
+            return;
+        }
     };
     let cx = Cx { ctx, jr: journal.with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb, interval: Mutex::default() };
     match fork {

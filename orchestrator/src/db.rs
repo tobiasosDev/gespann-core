@@ -665,6 +665,7 @@ impl Db {
             "insert into outbox (kind, payload, created, next_try) values ('ended', ?, ?, ?)",
             rusqlite::params![serde_json::json!({ "jobId": id }).to_string(), at, at],
         )?;
+        tx.execute("delete from job_steps where job_id = ? and key = ?", rusqlite::params![id, crate::journal::OUTPUT_CREDENTIALS])?;
         if let Some((kind, payload)) = also {
             tx.execute("insert into outbox (kind, payload, created, next_try) values (?, ?, ?, ?)", rusqlite::params![kind, payload, at, at])?;
         }

@@ -213,6 +213,8 @@ where
             bail!("the Grok sign-in's access token does not last this step ({} hours with margin), and a fork run never gets its refresh token", need / 3_600_000);
         }
         let auth = if j.fork { grok_access_only(&auth)? } else { auth };
+        let values = crate::output::auth_values(&auth);
+        j.remember_output(values.iter().map(String::as_str))?;
         sb.exec(sandbox_id, &format!("mkdir -p ~/.grok && umask 077 && : > {}", q(&file)), 30).await?;
         sb.write_file(sandbox_id, &file, auth.as_bytes()).await?;
         Ok(true)

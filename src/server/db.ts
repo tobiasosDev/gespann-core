@@ -1,3 +1,4 @@
+import { outputFilter } from "../verify/output.ts";
 import { TIMING_SCHEMA, waitPhase } from "./timings.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -420,6 +421,8 @@ export interface BoxTime {
   totalSeconds: number;
   jobs: number;
 }
+
+const filterLog = outputFilter();
 
 export class Db {
   readonly sql: DatabaseSync;
@@ -1204,7 +1207,7 @@ export class Db {
   }
 
   appendLog(id: number, line: string): void {
-    this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${line}\n`, id);
+    this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${filterLog(line)}\n`, id);
   }
 
   private write<T>(fn: () => T): T {

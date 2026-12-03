@@ -808,7 +808,7 @@ fn plan_snapshot(raw: &str) -> Option<Value> {
 
 /// Keep observed plans in the job journal so a takeover or a missing final file cannot erase them.
 async fn read_tester(cx: &Cx<'_>, b: &Sbx, live_run: Option<i64>, file: &str, key: &str, attempt: u32) -> Result<()> {
-    let raw = cx.sb().read_file(&b.id, file).await.ok().flatten();
+    let raw = cx.sb().read_file(&b.id, file).await.ok().flatten().map(|raw| cx.jr.text(&raw));
     if let Some(plan) = raw.as_deref().and_then(plan_snapshot) {
         let (db, job_id) = (&cx.ctx.db, cx.jr.job_id);
         let mut observed: Vec<Value> = db.step_get(job_id, key)?.map(|raw| serde_json::from_str(&raw)).transpose()?.unwrap_or_default();
@@ -910,7 +910,8 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     if !timing.is_some_and(|t| t["complete"] == true) {
         crate::timing::incomplete();
     }
-    let judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
+    let mut judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
+    if let Some(judged) = &mut judged { cx.jr.json(judged); }
     crate::timing::verdict_checks(n, judged.as_ref());
     let mut videos = None;
     // A job taken over from an orchestrator that still made them alongside finish: made already.
@@ -1132,6 +1133,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             if run.fork {
                 cx.log("the PR comes from a fork: it never gets the project's keys, every outside service runs as a fake");
             }
+            cx.jr.remember_output(keys.values().filter_map(Value::as_str))?;
             for name in unopened {
                 cx.log(&format!("✗ the key for {name} cannot be opened; that service runs as a fake. Store it again on the Setup page."));
             }
@@ -1274,7 +1276,12 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         }
     }.boxed();
     let agent = agent_for(cx, p).await?;
-    let command = agent_exec(b, &format!("{dir}/work/prompt.txt"), &format!("{dir}/work/last.txt"), &format!("{dir}/work/codex.jsonl"), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
+    // Keep the agent's expected paths, but discard transcripts that have no consumer.
+    let last_file = format!("{dir}/work/last.txt");
+    let transcript = format!("{dir}/work/codex.jsonl");
+    let sinks = format!("ln -sf /dev/null {} && ln -sf /dev/null {}", q(&last_file), q(&transcript));
+    let command = agent_exec(b, &format!("{dir}/work/prompt.txt"), &last_file, &transcript, &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
+    let command = format!("{sinks} && {{ {command}; }}");
     let tester_key = k("tester");
     // The tester's limit grows with the screen sizes: in a fork run its access-only sign-in has to outlast it.
     if claims.is_none() { crate::timing::planning(n); }
@@ -1375,7 +1382,7 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     }
     let valid = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     // A tester's file must not replace an image of the PR or its issues on the server.
-    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json" || f == PROXY_EVENTS)).collect();
+    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json" || f == PROXY_EVENTS) && cx.jr.text(f) == *f).collect();
     // The GIF of the tester's path is no screenshot: it never stands in for one.
     let images: Vec<String> = all.iter().filter(|f| is_image(f) && *f != GIF).cloned().collect();
     let thumbs = if dedupe && !images.is_empty() { sb.exec(&b.id, &format!("cd {} && {{ {}; }}", q(out), thumb_command(&images)), 120).await.ok() } else { None };
@@ -1410,7 +1417,14 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     let mut saved = vec![];
     for (f, res) in downloads {
         // The downloadable verdict.json names the kept screenshots, as the reported verdict does.
-        let res = res.map(|bytes| if f == "verdict.json" { aliased_verdict(&bytes, &alias).unwrap_or(bytes) } else { bytes });
+        let res = res.and_then(|bytes| match f.as_str() {
+            "verdict.json" | PROXY_EVENTS | FIRST_PROXY_EVENTS => {
+                let raw = std::str::from_utf8(&bytes)?;
+                let filtered = cx.jr.text(raw).into_bytes();
+                Ok(if f == "verdict.json" { aliased_verdict(&filtered, &alias).unwrap_or(filtered) } else { filtered })
+            }
+            _ => Ok(bytes),
+        });
         match res.and_then(|bytes| Ok(std::fs::write(format!("{dir}/{f}"), bytes)?)) {
             Ok(()) => saved.push(f),
             Err(e) => cx.log(&format!("could not copy {f}: {e:#}")),

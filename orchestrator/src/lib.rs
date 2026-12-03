@@ -6,6 +6,7 @@ pub mod codex;
 pub mod config;
 pub mod db;
 pub mod jobs;
+mod output;
 pub mod journal;
 pub mod sandbox;
 mod sandbox_creates;

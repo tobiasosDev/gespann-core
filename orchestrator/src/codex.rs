@@ -202,6 +202,7 @@ where
             // here: a takeover attaches to the running step even after the owner removed the key.
             let sealed = ctx.db.agent_key(owner_id, agent.provider)?.ok_or_else(|| anyhow!("{}", agent.provider.missing_key()))?;
             let api_key = open(&ctx.cfg.session_secret, &sealed)?;
+            j.remember_output([api_key.as_str()])?;
             sb.exec(sandbox_id, &format!("umask 077 && : > {}", q(&file)), 30).await?;
             sb.write_file(sandbox_id, &file, api_key.as_bytes()).await?;
             Ok(true)
@@ -612,6 +613,8 @@ where
     // A fork run's sandbox never sees the refresh token.
     let written = if j.fork { access_only(&before)? } else { before.clone() };
     let write = || async {
+        let values = crate::output::auth_values(&written);
+        j.remember_output(values.iter().map(String::as_str))?;
         sb.exec(sandbox_id, "mkdir -p ~/.codex && umask 077 && : > ~/.codex/auth.json", 30).await?;
         sb.write_file(sandbox_id, &file, written.as_bytes()).await?;
         Ok(true)
@@ -698,6 +701,7 @@ where
     Fut: Future<Output = Result<T>>,
 {
     j.step(&format!("{key}.auth"), || async {
+        j.remember_output(api.key.as_deref())?;
         set_key(sb, sandbox_id, api.key.as_deref()).await?;
         Ok(true)
     })

@@ -1,3 +1,4 @@
+import { outputFilter } from "../verify/output.ts";
 import { runSpans } from "./timings.ts";
 import { retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -102,6 +103,7 @@ interface ToolResult {
   isError?: boolean;
 }
 
+const filterOutput = outputFilter();
 const json = (data: Record<string, unknown>): ToolResult => ({ content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data });
 
 function visible(d: McpDeps, v: Viewer): Project[] {
@@ -394,7 +396,7 @@ const TOOLS: Tool[] = [
       const { run, project } = runOf(d, v, a);
       const judged = judgedOf(run);
       const files = filesOf(run);
-      return json({
+      const result = {
         ...runRow(d, run),
         repo: project.repo,
         started: run.started,
@@ -415,7 +417,8 @@ const TOOLS: Tool[] = [
         files: files.map((f) => ({ name: f, kind: kindOf(f), url: fileUrl(d, run, f) })),
         show_user: showUser(d, run, judged),
         ...(run.media_cleared ? { media_deleted: `${run.media_cleared}: screenshots and recording were deleted after the PR closed` } : {}),
-      });
+      };
+      return json(JSON.parse(JSON.stringify(result, (_, value: unknown) => typeof value === "string" ? filterOutput(value) : value)) as Record<string, unknown>);
     },
   },
   {
@@ -430,7 +433,7 @@ const TOOLS: Tool[] = [
       const review = runComment(d.baseUrl, run, judgedOf(run), filesOf(run), "", d.db.jobOfRun(run.id)?.log);
       // gespann comments only when there is something to read (not for an ungated SKIP), and a post can fail.
       const note = run.comment_id || project.source ? "" : `Not posted on the pull request: gespann wrote no comment for run ${run.id} (outcome ${run.outcome ?? "none"}). This is the review as gespann renders it.\n\n`;
-      return { content: [{ type: "text", text: note + review }] };
+      return { content: [{ type: "text", text: filterOutput(note + review) }] };
     },
   },
   {
@@ -482,7 +485,7 @@ const TOOLS: Tool[] = [
     },
     call: (a, v, d) => {
       const { run } = runOf(d, v, { run_id: a.run_id });
-      const log = d.db.jobOfRun(run.id)?.log ?? "";
+      const log = filterOutput(d.db.jobOfRun(run.id)?.log ?? "");
       const tail = Math.min(5000, Math.max(1, Number(a.tail_lines ?? 300) || 300));
       const lines = log.split("\n");
       const shown = lines.slice(-tail - 1).join("\n");
