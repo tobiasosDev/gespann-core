@@ -4,9 +4,11 @@ A recipe tells `gespann verify` how to bring up a production-near copy of one pu
 
 ## Where the recipe comes from
 
-gespann's setup writes a recipe for each project and keeps it, with its scripts, on the server. The repair updates it there when a test finds the copy lacking.
+Commit `.gespann/verify.yml` and its scripts under `.gespann/` to use your own recipe. Project setup validates the default branch's recipe when present and skips recipe generation. Every PR uses the recipe and scripts from its merged checkout, including on the very first run. `$GESPANN_PROJECT` points to the copied recipe folder. An invalid recipe fails before the copy starts, with the validation error on the run and the GitHub check.
 
-A repository can keep its recipe itself instead: commit `.gespann/verify.yml` and its scripts under `.gespann/` (`$GESPANN_PROJECT` is that folder). Every PR is then tested with the `.gespann/` that PR has, merged onto its base. A PR that changes the copy therefore tests itself on the changed copy. gespann's repair never changes a recipe from the repository: when the copy lacks something, the check stays blocked with its `fix`, and a PR fixes `.gespann/`. A repository without `.gespann/verify.yml` keeps the saved recipe, even when `.gespann/` holds other files.
+If the merged checkout has no `.gespann/verify.yml`, the saved project recipe applies even when `.gespann/` holds other files. If there is no saved recipe, a branch run uses the default branch's recipe when present or asks the agent to write one. Outside contributors need maintainer approval for fork runs on eligible providers. Fork runs receive no project keys and never save a recipe for the project.
+
+gespann can repair an agent-generated recipe when a test finds a gap in the copy. A recipe from the repository changes through PRs. When its copy lacks something, the check stays blocked and describes the fix.
 
 Check a recipe and see the order it runs in:
 

@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::boxes::{agent_for, agent_exec, ensure_sandbox, fetch_branch, last_json, long, long_prepare, recipe_check, save_bundle, stop_sandbox, with_env, write_prompt, Sbx};
+use super::run::repo_recipe;
 use super::{cut, tail, Cx};
 use crate::codex::with_agent;
 use crate::db::{opt_text, text, Project};
@@ -15,12 +16,16 @@ use rusqlite::types::Value;
 use crate::sandbox::scripts::q;
 use crate::sandbox::LongResult;
 
-/// Codex explores the repo and writes the recipe. `pre` keeps the journal keys apart when a PR run
-/// prepares the environment again (`again`): the project then stays ready, so PRs keep queueing.
-pub(crate) async fn setup(cx: &Cx<'_>, p: &Project, pre: &str, again: bool) -> Result<()> {
+/// Uses the default branch's committed recipe when it has one, otherwise an agent writes one.
+/// `pre` keeps the journal keys apart when a PR run prepares the environment again (`again`).
+/// Returns the path of the committed copy, which stays separate from the generated bundle.
+pub(crate) async fn setup(cx: &Cx<'_>, p: &Project, pre: &str, again: bool) -> Result<Option<String>> {
     let db = &cx.ctx.db;
     if !again {
-        db.update_project(p.id, &[("setup", text("running")), ("setup_error", Value::Null)])?;
+        cx.jr.step(&format!("{pre}started"), || async {
+            db.update_project(p.id, &[("setup", text("running")), ("setup_error", Value::Null)])?;
+            Ok(())
+        }).await?;
     }
     let mut b: Option<Sbx> = None;
     let res = run_setup(cx, p, pre, &mut b).await;
@@ -45,7 +50,7 @@ pub(crate) async fn setup(cx: &Cx<'_>, p: &Project, pre: &str, again: bool) -> R
     res
 }
 
-async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) -> Result<()> {
+async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) -> Result<Option<String>> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let k = |s: &str| format!("{pre}{s}");
     let b = &*slot.insert(ensure_sandbox(cx, p, &k("install")).await?);
@@ -59,6 +64,21 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
             Ok(())
         })
         .await?;
+    let committed = cx.jr.step(&k("repo"), || async {
+        if db.step_get(cx.job.id, &k("prompt"))?.is_some() {
+            return Ok(None); // An older setup already chose the agent path.
+        }
+        let Some(dir) = repo_recipe(cx, b).await? else { return Ok(None) };
+        let path = format!("{dir}/verify.yml");
+        recipe_check(cx, b, &path).await?;
+        let recipe = sb.read_file(&b.id, &path).await?.ok_or_else(|| anyhow!("could not read .gespann/verify.yml"))?;
+        db.update_project(p.id, &[("setup", text("ready")), ("recipe", text(recipe)), ("setup_error", Value::Null)])?;
+        cx.log(&format!("recipe: .gespann/verify.yml of {}", p.default_branch));
+        Ok(Some(dir))
+    }).await?;
+    if committed.is_some() {
+        return Ok(committed);
+    }
     let prompt_file = format!("{}/setup-prompt.txt", b.gespann);
     cx.jr
         .step(&k("prompt"), || async {
@@ -108,7 +128,7 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
         fields.push(("criteria", text(cut(&checks, 8000))));
     }
     db.update_project(p.id, &fields)?;
-    Ok(())
+    Ok(None)
 }
 
 #[derive(Debug, Deserialize)]
