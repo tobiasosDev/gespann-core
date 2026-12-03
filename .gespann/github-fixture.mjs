@@ -167,8 +167,22 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
 
   const checkout = checkoutTokens(process.env.ACCEPTANCE_STATE_DIR ?? dirname(stateFile));
   checkout.publishAccess(lifecycle.checkoutAccess());
+  checkout.publishVisibility(repositories);
   let appKey;
   const tokenForInstallation = (id) => id === installation ? installationToken : `${installationToken}-${id}`;
+  /*
+   * Cells list REST metadata / REST content reads / HTTPS Git / GraphQL linked issues / GraphQL draft writes.
+   * The fixture reports GraphQL missing targets and denied writes as HTTP 404/403.
+   * GitHub can signal these denials in the GraphQL errors array.
+   * Git checkout uses a scoped installation credential. The product uses user tokens
+   * for sign-in and installation listings. Personal Git and draft writes are outside
+   * those product paths.
+   * Public visibility does not grant installation listings, scoped checkout token issuance, or write access.
+   * | Repository | Anonymous | Installation with repo | Installation without repo (including after transfer/removal) | Suspended / deleted installation token | Collaborator | Removed collaborator |
+   * | --- | --- | --- | --- | --- | --- | --- |
+   * | Public | OK / OK / OK / 403 / 403 | OK / OK / OK / OK / OK | OK / OK / OK / OK / 403 | 403 / 403 / 401 / 403 / 403 (suspended), 401 throughout (deleted) | OK / OK / OK / OK / write required | OK / OK / OK / OK / 403 |
+   * | Private | 404 / 404 / 401 / 403 / 403 | OK / OK / OK / OK / OK | 404 / 404 / 404 / 404 / 404 | 403 / 403 / 401 / 403 / 403 (suspended), 401 throughout (deleted) | OK / OK / OK / OK / write required | 404 / 404 / 404 / 404 / 404 |
+   */
   async function api(target, options = {}) {
     const url = new URL(target);
     const path = url.pathname;
@@ -218,23 +232,32 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       return installed ? json(installed) : json({ message: "Installation not found" }, 404);
     }
     const id = [installation, lifecycle.idFor(repositories[0])].find((id) => bearer === `Bearer ${tokenForInstallation(id)}`);
-    if (!id || !lifecycle.knowsInstallation(id)) return json({ message: "Invalid fixture token" }, 401);
-    if (lifecycle.suspended(id)) return json({ message: "Installation suspended" }, 403);
-    const accessible = lifecycle.reposFor(id);
+    if (bearer && !account && (!id || !lifecycle.knowsInstallation(id))) return json({ message: "Invalid fixture token" }, 401);
+    if (id && lifecycle.suspended(id)) return json({ message: "Installation suspended" }, 403);
+    const accessible = id ? lifecycle.reposFor(id) : [];
+    const readable = repositories.filter((repo) =>
+      !repo.private || accessible.includes(repo) ||
+      (account && lifecycle.reposFor(lifecycle.idFor(repo), account).includes(repo)));
+    const canReadPull = (pull) => readable.some((repo) => repo.id === pull.id);
     const scopedPull = (pull) => accessible.some((repo) => repo.id === pull.id);
-    if (method === "GET" && path === "/installation/repositories") return json({ repositories: accessible });
-    const metadata = accessible.find((repo) => path === `/repos/${repo.full_name}`);
+    if (method === "GET" && path === "/installation/repositories") {
+      return id ? json({ repositories: accessible }) : json({ message: "Installation token required" }, 401);
+    }
+    const metadata = readable.find((repo) => path === `/repos/${repo.full_name}`);
     if (method === "GET" && metadata) return json(metadata);
     const repositoryById = path.match(/^\/repositories\/(\d+)$/);
     if (method === "GET" && repositoryById) {
       const repoId = Number(repositoryById[1]);
-      if (!repositories.some((repo) => repo.id === repoId) && process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
-      const repo = accessible.find((item) => item.id === repoId);
+      if (id && !repositories.some((repo) => repo.id === repoId) && process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
+      const repo = readable.find((item) => item.id === repoId);
       return repo ? json(repo) : json({ message: "Not Found" }, 404);
     }
     if (method === "POST" && path === "/graphql") {
+      if (!bearer) return json({ message: "GraphQL requires authentication" }, 403);
       const draftPull = pulls.find(({ pr }) => data.variables?.id === pr.node_id);
-      if (draftPull && scopedPull(draftPull)) {
+      if (draftPull) {
+        if (!canReadPull(draftPull)) return json({ message: "Pull request not found" }, 404);
+        if (!scopedPull(draftPull)) return json({ message: "Installation cannot change this pull request" }, 403);
         draftPull.pr.draft = data.query.includes("convertPullRequestToDraft");
         save();
         return json({ data: { pullRequest: { isDraft: draftPull.pr.draft } } });
@@ -243,13 +266,13 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       const linkedPull = pulls.find(({ repo, pr }) =>
         repo === `${owner}/${name}` && (pr.number === number ||
           (repo === demoPull.repo && ([46, 47].includes(number) || quotePulls.has(number) || scenarioPulls.has(number)))));
-      if (linkedPull && scopedPull(linkedPull) && data.query?.includes("closingIssuesReferences")) {
+      if (linkedPull && canReadPull(linkedPull) && data.query?.includes("closingIssuesReferences")) {
         const nodes = number === demoPull.pr.number && issueLinked && linkedPull === demoPull ? [issue] : [];
         return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes } } } } });
       }
     }
     const pull = pulls.find(({ apiRepo }) => path.startsWith(`${apiRepo}/`));
-    if (!pull || !scopedPull(pull)) return json({ message: `No fixture endpoint for ${method} ${path}` }, 404);
+    if (!pull || !(method === "GET" ? canReadPull(pull) : scopedPull(pull))) return json({ message: `No fixture endpoint for ${method} ${path}` }, 404);
     const { apiRepo, pr, checks, comments } = pull;
     const pullMatch = path.slice(apiRepo.length).match(/^\/pulls\/(\d+)(\/files)?$/);
     const scenarioPull = pull === demoPull && pullMatch && scenarioPulls.get(Number(pullMatch[1]));
@@ -297,14 +320,14 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     if (pull === demoPull && method === "GET" && path === `${apiRepo}/pulls/46/files`) return json([{ filename: "operator-settings.mjs" }]);
     if (method === "GET" && path === `${apiRepo}/issues/42` && supportsReferences) return json({ body_html: imagesEnabled ? '<p>Expected design:</p><img alt="Expected demo page" src="https://fixture-images.gespann.invalid/target.png"><p>Before:</p><img alt="Old unrelated setup screen" src="https://fixture-images.gespann.invalid/before.png">' : "" });
     if (supportsBranches && method === "GET" && path === `${apiRepo}/branches`) {
-      if (process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
+      if (scopedPull(pull) && process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
       return json(Number(url.searchParams.get("page") ?? 1) === 1 ? [{ name: "main" }, { name: "release" }] : []);
     }
     if (method === "GET" && path === `${apiRepo}/pulls/42`) return json(pr);
     if (method === "GET" && path === `${apiRepo}/pulls/42/files`) return json([{ filename: "index.html" }, ...(providerChanged ? [{ filename: "provider-client.mjs" }] : [])]);
     const compare = path.slice(apiRepo.length).match(/^\/compare\/([a-f0-9]{40})\.\.\.([a-f0-9]{40})$/);
     if (method === "GET" && compare) {
-      if (process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
+      if (scopedPull(pull) && process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
       try { return json({ files: compareDemo(compare[1], compare[2]) }); }
       catch { return json({ message: "Not Found" }, 404); }
     }
@@ -468,6 +491,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         if (!fork) demoPull.pr.head.repo.full_name = repo.full_name;
         save();
         checkout.publishAccess(lifecycle.checkoutAccess());
+        checkout.publishVisibility(repositories);
         if (action !== "transfer" || !form.has("sign-in-only")) {
           const response = await deliver(webhook(change.event, demoPull, change.payload, change.installation));
           if (!response.ok) return new Response("The app rejected the fixture webhook.", { status: 502 });
@@ -501,6 +525,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         const action = form.get("action");
         if (!repo || !["public", "private"].includes(visibility) || !["change", "webhook"].includes(action)) return new Response("Invalid visibility action", { status: 400 });
         repo.private = visibility === "private";
+        checkout.publishVisibility(repositories);
         save();
         if (action === "webhook") {
           const response = await deliver(webhook("repository", { id: repo.id, repo: repo.full_name }, { action: "edited" }));

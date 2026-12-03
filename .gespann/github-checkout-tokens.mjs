@@ -5,6 +5,7 @@ import { join } from "node:path";
 // The fixture API and the isolated Git HTTPS host share only this fixture state.
 export function checkoutTokens(stateDir) {
   const directory = join(stateDir, "checkout-tokens");
+  const visibilityFile = join(stateDir, "git-public-repositories.json");
   const accessFile = join(stateDir, "git-repository-access.json");
   const tokenPath = (token) => /^fixture-checkout-token-[0-9a-f-]{36}$/.test(token) ? join(directory, token) : null;
   function readState(path) {
@@ -20,7 +21,15 @@ export function checkoutTokens(stateDir) {
     const record = path && readState(path);
     return record?.expires > Date.now() ? record : null;
   }
+  const isPublic = (repo) => readState(visibilityFile)?.includes(repo) ?? false;
   return {
+    publishVisibility(repositories) {
+      const publicRepos = repositories.filter((repo) => !repo.private).map((repo) => repo.full_name);
+      const temporary = visibilityFile + ".tmp";
+      writeFileSync(temporary, JSON.stringify(publicRepos));
+      renameSync(temporary, visibilityFile);
+    },
+    isPublic,
     publishAccess(repositories) {
       const temporary = accessFile + ".tmp";
       writeFileSync(temporary, JSON.stringify(repositories));
@@ -55,10 +64,12 @@ export function checkoutTokens(stateDir) {
       return true;
     },
     gitStatus(authorization, repo) {
+      if (!authorization && isPublic(repo)) return 200;
       const basic = authorization?.match(/^Basic ([A-Za-z0-9+/=]+)$/i)?.[1];
       const credential = basic && Buffer.from(basic, "base64").toString("utf8").match(/^x-access-token:(.+)$/);
       const record = credential && read(credential[1]);
       if (!record) return 401;
+      if (isPublic(repo)) return 200;
       const current = readState(accessFile)?.find(({ name }) => name === repo);
       return current && current.installation === record.installation && record.revisions?.[current.id] === current.revision
         ? 200 : 404;

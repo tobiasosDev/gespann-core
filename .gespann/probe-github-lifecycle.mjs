@@ -51,8 +51,40 @@ try {
   const tokenPath = (installation) => `/app/installations/${installation}/access_tokens`;
   const checkout = checkoutTokens(dir);
   const gitStatus = (token, repo) => checkout.gitStatus(
-    `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`, repo,
+    token && `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`, repo,
   );
+  const visibility = async (value, repo = demo.full_name) => {
+    const result = await fixture.browser(new Request(`${origin}/fixture/github/visibility`, {
+      method: "POST", headers: { origin }, body: new URLSearchParams({ action: "change", repo, visibility: value }),
+    }), {});
+    assert.equal(result.status, 303);
+  };
+  // Metadata by name and ID, REST content, Git, GraphQL linked issues, and GraphQL draft.
+  // User access tokens only reach the product's sign-in paths, so omit personal Git and draft cases.
+  const access = async (label, repo, credential, gitToken, [metadata, content, git, linked, draft]) => {
+    const [owner, name] = repo.split("/");
+    const paths = [
+      [`/repositories/${demo.repo_id}`, metadata],
+      [`/repos/${repo}`, metadata],
+      [`/repos/${repo}/pulls/42/files`, content],
+    ];
+    for (const [path, status] of paths) {
+      assert.equal((await appApi(path, credential)).status, status, `${label}: GET ${path}`);
+    }
+    if (git !== undefined) assert.equal(gitStatus(gitToken, repo), git, `${label}: Git checkout`);
+    const query = {
+      query: "query($owner: String!, $name: String!, $pr: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) { closingIssuesReferences(first: 10) { nodes { number } } } } }",
+      variables: { owner, name, pr: 42 },
+    };
+    assert.equal((await appApi("/graphql", credential, "POST", query)).status, linked, `${label}: linked issues`);
+    if (draft !== undefined) {
+      const mutation = {
+        query: "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
+        variables: { id: `fixture-pr-42-${demo.repo_id}` },
+      };
+      assert.equal((await appApi("/graphql", credential, "POST", mutation)).status, draft, `${label}: draft write`);
+    }
+  };
   const otherRepo = repoAccess[1];
   const lookupPath = `/repos/${demo.full_name}/installation`;
   for (const credential of [
@@ -69,7 +101,15 @@ try {
   await github.revokeCheckoutToken(await github.checkoutToken(501, demo.repo_id));
   await syncRepos(db, github, token, account.id);
   assert.ok(db.repos(account.id).some((repo) => repo.repo_id === demo.repo_id));
+  await access("anonymous / private", demo.full_name, undefined, undefined, [404, 404, 401, 403, 403]);
+  await access("collaborator / private", demo.full_name, token, undefined, [200, 200, undefined, 200]);
+  await visibility("public");
+  await access("anonymous / public", demo.full_name, undefined, undefined, [200, 200, 200, 403, 403]);
+  await access("collaborator / public", demo.full_name, token, undefined, [200, 200, undefined, 200]);
   await change("remove-member", "member");
+  await access("removed collaborator / public", demo.full_name, token, undefined, [200, 200, undefined, 200]);
+  await visibility("private");
+  await access("removed collaborator / private", demo.full_name, token, undefined, [404, 404, undefined, 404]);
   await syncRepos(db, github, token, account.id);
   assert.ok(!db.repos(account.id).some((repo) => repo.repo_id === demo.repo_id));
   await change("restore-member", "member");
@@ -84,6 +124,11 @@ try {
   assert.equal(gitStatus(beforeRemoval, demo.full_name), 404, "checkout grant survives repository removal");
   assert.equal(gitStatus(beforeRemoval, otherRepo.full_name), 200);
   assert.equal(db.project(project).installation_id, 0);
+  const previousInstallation = await github.installationToken(501);
+  await access("removed from installation / private", demo.full_name, previousInstallation, beforeRemoval, [404, 404, 404, 404, 404]);
+  await visibility("public");
+  await access("removed from installation / public", demo.full_name, previousInstallation, beforeRemoval, [200, 200, 200, 200, 403]);
+  await visibility("private");
   await change("restore-repository", "installation_repositories");
   assert.equal(db.project(project).installation_id, 501);
   assert.equal(gitStatus(beforeRemoval, demo.full_name), 404, "restoring the repository revived an old grant");
@@ -98,6 +143,42 @@ try {
   assert.equal(gitStatus(beforeTransfer, demo.full_name), 404, "checkout grant survives transfer under the old name");
   assert.equal(gitStatus(beforeTransfer, transferredRepo), 404);
   assert.equal(gitStatus(beforeRemoval, otherRepo.full_name), 200);
+  const currentInstallation = await github.installationToken(502);
+  const currentGrant = await github.checkoutToken(502, demo.repo_id);
+  await visibility("public", transferredRepo);
+  assert.equal(await github.repoPrivate(501, demo.repo_id), false, "the previous installation can still see public metadata");
+  const publicMetadata = await github.asInstallation(501, "GET", `/repos/${transferredRepo}`);
+  assert.equal(publicMetadata.private, false);
+  assert.equal(publicMetadata.full_name, transferredRepo);
+  await access("installed / public", transferredRepo, currentInstallation, currentGrant, [200, 200, 200, 200, 200]);
+  await access("transferred away / public", transferredRepo, previousInstallation, beforeTransfer, [200, 200, 200, 200, 403]);
+  assert.equal((await github.linkedIssues(501, transferredRepo, 42, null))[0]?.ref, "#17");
+  const publicPull = await github.pull(501, transferredRepo, 42);
+  await assert.rejects(github.setDraft(501, publicPull.node_id, true), { status: 403 });
+  assert.equal((await github.pull(502, transferredRepo, 42)).draft, false);
+  assert.ok(!(await github.installationRepos(501)).some((repo) => repo.id === demo.repo_id));
+  await assert.rejects(github.checkoutToken(501, demo.repo_id), { status: 404 });
+  await visibility("private", transferredRepo);
+  await access("installed / private", transferredRepo, currentInstallation, currentGrant, [200, 200, 200, 200, 200]);
+  await access("transferred away / private", transferredRepo, previousInstallation, beforeTransfer, [404, 404, 404, 404, 404]);
+  await assert.rejects(github.repoPrivate(501, demo.repo_id), { status: 404 });
+  await assert.rejects(github.asInstallation(501, "GET", `/repos/${transferredRepo}`), { status: 404 });
+  // Comparison mode cannot replace seeded metadata or open private access.
+  const fetchImpl = globalThis.fetch;
+  const compareToken = process.env.GITHUB_COMPARE_TOKEN;
+  try {
+    process.env.GITHUB_COMPARE_TOKEN = "GESPANN_FIXTURE_compare";
+    globalThis.fetch = async () => Response.json({ id: demo.repo_id });
+    const metadata = `/repositories/${demo.repo_id}`;
+    assert.equal((await appApi(metadata, await github.installationToken(501))).status, 404, "comparison token bypasses seeded repository scope");
+    const ownRepository = await appApi(metadata, await github.installationToken(502));
+    assert.equal(ownRepository.status, 200);
+    assert.equal((await ownRepository.json()).full_name, transferredRepo);
+  } finally {
+    globalThis.fetch = fetchImpl;
+    if (compareToken === undefined) delete process.env.GITHUB_COMPARE_TOKEN;
+    else process.env.GITHUB_COMPARE_TOKEN = compareToken;
+  }
   const newPull = `${origin}/fixture/github/${transferredRepo}/pull/42`;
   for (const current of [fixture, createFixture()]) {
     const client = current.github(settings);
@@ -124,22 +205,6 @@ try {
     assert.equal(canonical.status, 200);
     assert.match(await canonical.text(), /Show the demo PR heading/);
   }
-  // Seeded repositories must stay inside the caller's installation scope in comparison mode too.
-  const fetchImpl = globalThis.fetch;
-  const compareToken = process.env.GITHUB_COMPARE_TOKEN;
-  try {
-    process.env.GITHUB_COMPARE_TOKEN = "GESPANN_FIXTURE_compare";
-    globalThis.fetch = async () => Response.json({ id: demo.repo_id });
-    const metadata = `/repositories/${demo.repo_id}`;
-    assert.equal((await appApi(metadata, await github.installationToken(501))).status, 404, "comparison token bypasses seeded repository scope");
-    const ownRepository = await appApi(metadata, await github.installationToken(502));
-    assert.equal(ownRepository.status, 200);
-    assert.equal((await ownRepository.json()).full_name, transferredRepo);
-  } finally {
-    globalThis.fetch = fetchImpl;
-    if (compareToken === undefined) delete process.env.GITHUB_COMPARE_TOKEN;
-    else process.env.GITHUB_COMPARE_TOKEN = compareToken;
-  }
   const unaffected = await github.checkoutToken(501, otherRepo.repo_id);
   const beforeSuspend = await github.checkoutToken(502, demo.repo_id);
   assert.equal(gitStatus(beforeSuspend, transferredRepo), 200);
@@ -152,6 +217,10 @@ try {
   assert.equal((await appApi(listing, installationCredential)).status, 403, "suspended installation token accesses REST");
   await assert.rejects(github.linkedIssues(502, transferredRepo, 42, null), { status: 403 });
   assert.equal(gitStatus(beforeSuspend, transferredRepo), 401, "checkout grant survives suspension");
+  await access("suspended / private", transferredRepo, installationCredential, beforeSuspend, [403, 403, 401, 403, 403]);
+  await visibility("public", transferredRepo);
+  await access("suspended / public", transferredRepo, installationCredential, beforeSuspend, [403, 403, 401, 403, 403]);
+  await visibility("private", transferredRepo);
   assert.equal(gitStatus(unaffected, otherRepo.full_name), 200);
   assert.equal((await appApi(tokenPath(502), jwt(), "POST")).status, 403);
   assert.equal((await appApi(tokenPath(502), jwt(), "POST", { repository_ids: [demo.repo_id] })).status, 403);
@@ -163,6 +232,10 @@ try {
   assert.equal(gitStatus(beforeDelete, transferredRepo), 200);
   await change("delete", "installation");
   assert.equal(gitStatus(beforeDelete, transferredRepo), 401, "checkout grant survives deletion");
+  await access("deleted / private", transferredRepo, installationCredential, beforeDelete, [401, 401, 401, 401, 401]);
+  await visibility("public", transferredRepo);
+  await access("deleted / public", transferredRepo, installationCredential, beforeDelete, [401, 401, 401, 401, 401]);
+  await visibility("private", transferredRepo);
   assert.equal(gitStatus(unaffected, otherRepo.full_name), 200);
   assert.equal((await appApi(tokenPath(502), jwt(), "POST")).status, 404);
   assert.equal((await appApi(tokenPath(502), jwt(), "POST", { repository_ids: [demo.repo_id] })).status, 404);
