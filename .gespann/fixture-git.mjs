@@ -259,7 +259,7 @@ export function release(work, file = "release-47.json") {
   const dataHead = git(["--git-dir", demo, "commit-tree", dataTree, "-p", base], "Show a stored release record\n");
   git(["--git-dir", demo, "update-ref", "refs/heads/demo-pr-47", dataHead]);
   git(["--git-dir", demo, "update-ref", "refs/pull/47/head", dataHead]);
-  for (const name of ["extra-demo", ...(process.env.ACCEPTANCE_QUEUE_PROJECT === "1" ? ["queue-demo", ...(process.env.ACCEPTANCE_MODULE_QUEUE === "1" ? ["guest-demo"] : [])] : [])]) {
+  for (const name of ["extra-demo", ...(process.env.ACCEPTANCE_REDIS === "1" ? ["redis-demo"] : []), ...(process.env.ACCEPTANCE_QUEUE_PROJECT === "1" ? ["queue-demo", ...(process.env.ACCEPTANCE_MODULE_QUEUE === "1" ? ["guest-demo"] : [])] : [])]) {
     const remote = join(remotes, `${name}.git`);
     if (!existsSync(remote)) symlinkSync(demo, remote);
   }

@@ -11,6 +11,7 @@ import { claimRetry, isMixedRetry, mixedRetrySupported, repairRetry, retryArmed,
 import { appGeneration, failingDemoTestFile, readOptional, waitForRelease } from "./restart-state.mjs";
 import { captureMirror, captureViewport, requestedScreens } from "./viewport-proof.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
+import { redisDemo, setupKitNames } from "./fixture-setup.mjs";
 import { performancePr, readHeadingGoal, readPerformanceGoal, readsPrGoal, testsDemoPr } from "./fixture-goal.mjs";
 import { checkoutExpect, checkoutModes, observeCheckout } from "./fixture-checkout.mjs";
 import { cloudIssue } from "./jira-cloud-fixture.mjs";
@@ -302,7 +303,7 @@ if (args[0] === "login") {
     const project = join(dirname(last), "project");
     const scoped = projectChecks(prompt);
     mkdirSync(project, { recursive: true });
-    writeFileSync(join(project, "verify.yml"), fixtureRecipe());
+    writeFileSync(join(project, "verify.yml"), fixtureRecipe(setupKitNames(last)));
     writeFileSync(join(project, "NOTES.md"), "The fixture recipe starts the demo branch's local HTML page.\n" + (scoped?.notes ?? ""));
     writeFileSync(join(project, "CHECKS.md"), scoped?.checks ?? "Open the demo page and confirm its fixture heading.\n");
     capture(`file://${join(process.cwd(), "index.html")}`, join(project, "setup-proof.png"));
@@ -396,6 +397,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     )];
     const issue = issues[0];
     const demoPr = testsPr(42);
+    const redisPr = prompt.startsWith(`You are the independent tester for pull request #42 of ${redisDemo.full_name},`);
     if (prompt.startsWith("You are the independent tester for pull request #46 of acceptance-fixture/gespann-demo,")) {
       const signupUrl = new URL("/signup", url);
       const signup = await fetch(signupUrl);
@@ -541,6 +543,15 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
         }
       }
     }
+    if (redisPr) {
+      const readyBeforeSetup = readOptional(join(work, "run.log"))?.includes("Redis answered through REDIS_URL before the demo site started");
+      checks.push({
+        expect: "Redis responds through REDIS_URL during setup.",
+        observed: readyBeforeSetup ? "The setup probe got PONG through REDIS_URL before the demo site started." : "The run has no successful Redis setup probe.",
+        result: readyBeforeSetup ? "pass" : "fail",
+        proof: [],
+      });
+    }
     let seededReleaseCheck;
     let flagVerdicts;
     const flagFile = join(work, "flag-changes.json");
@@ -586,7 +597,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     if (headings.some((check) => check.result === "pass") && ownedDisplay) await showTesterOnDisplay(canvas ? mirror : url, generation, !canvas);
     else await waitForRelease("tester", generation);
     if (focused || smokePlan) progress(headings[0].result, headings[0].observed);
-    if (demoPr && existsSync(flagFile) && JSON.parse(readFileSync(flagFile, "utf8")).some((flag) => flag.key === "new-welcome")) {
+    if ((demoPr || redisPr) && existsSync(flagFile) && JSON.parse(readFileSync(flagFile, "utf8")).some((flag) => flag.key === "new-welcome")) {
       flagVerdicts = [{ flag: "new-welcome", tested: true, how: "Switched the local /flags admin page off and on." }];
       for (const state of ["off", "on"]) {
         const expected = state === "off" ? "Welcome to the demo." : "Welcome to the new demo experience!";

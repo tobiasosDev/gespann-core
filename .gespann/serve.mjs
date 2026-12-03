@@ -13,6 +13,7 @@ import { enableModelLog, modelLog } from "./fixture-codex-model.mjs";
 import { createGithubFixture, githubAppSettings, guest, repoAccess, retentionPulls, user } from "./github-fixture.mjs";
 import { advanceDemoMain, compareDemo, createFixtureRepos, demoFile, demoMain, fixtureCoreRevision, pushDemoHead, pushScanHead } from "./fixture-git.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
+import { redisDemo } from "./fixture-setup.mjs";
 import { storedChecks } from "./fixture-ci.mjs";
 import { cloudEnabled, cloudPath, cloudResponse, cloudSite } from "./jira-cloud-fixture.mjs";
 import { createLinearFixture } from "./linear-fixture.mjs";
@@ -158,14 +159,14 @@ function fixtureCodexAuth() {
   return [iv, cipher.getAuthTag(), body].map((part) => part.toString("base64")).join(".");
 }
 
-async function seedProject(account, repo) {
+async function seedProject(account, repo, kits = []) {
   if (db.projectByRepoId(repo.repo_id)) return;
   const owner = db.upsertUser({ github_id: account.id, login: account.login, name: account.name, avatar: account.avatar_url });
   db.setRepos(owner.id, repoAccess);
   db.setCodex(owner.id, {
     codex_state: "connected", codex_account: "Local Codex fixture", codex_auth: fixtureCodexAuth(),
   });
-  let recipe = fixtureRecipe();
+  let recipe = fixtureRecipe(kits);
   // Older revisions still use the recipe mode to gate failed runs.
   if (repo.repo_id === repoAccess[0].repo_id && !Object.hasOwn(parseRecipe(recipe), "mode")) {
     recipe = `mode: gate\n${recipe}`;
@@ -200,7 +201,7 @@ async function seedProject(account, repo) {
     recipe,
     criteria: process.env.ACCEPTANCE_CI_SCOPE === "1" && repo.repo_id === repoAccess[0].repo_id
       ? storedChecks : "Open the demo page and check that its heading reads Demo PR #42.",
-    notes: "This is the seeded demo project. Its recipe starts the local HTML page.",
+    notes: "This is a seeded demo project. Its recipe starts the local HTML page." + (kits.includes("redis") ? " The Redis block answers before setup finishes and is removed at teardown." : ""),
   });
 }
 await seedProject(user, repoAccess[0]);
@@ -246,6 +247,8 @@ if (existsSync("/app/dist/server/retention.js") && Object.hasOwn(config, "mediaR
 if (routing) await seedProject(guest, repoAccess[1]);
 else if (process.env.ACCEPTANCE_MODULE_QUEUE === "1") await seedProject(guest, repoAccess[3]);
 if (process.env.ACCEPTANCE_QUEUE_PROJECT === "1") await seedProject(user, repoAccess[2]);
+const redisRepo = repoAccess.find(({ repo_id }) => repo_id === redisDemo.id);
+if (redisRepo) await seedProject(user, redisRepo, ["redis"]);
 for (const { id } of db.sql.prepare("select id from users where codex_state = 'connected'").all()) db.autoSetup(id);
 
 const mailer = config.mail ? (await import("/app/dist/server/mail.js")).createMailer(config.mail) : undefined;

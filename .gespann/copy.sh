@@ -155,6 +155,7 @@ case "${1:?expected stage-core, build, provider, server-module, allowlist, up or
       docker rm -fv "$container"
     fi
     "$GESPANN_PROJECT/recording-profiles.sh" down "$transport"
+    rm -f "$transport/state/redis-docker.sock"
     rm -f "$transport/app.sock" "$transport/restart.sock" "$transport/url" "$transport/lite-url" "$transport/ready"
     ;;
   *)

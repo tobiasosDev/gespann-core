@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { renderCommentMarkdown } from "/opt/fixture/comment-renderer/comment-markdown.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
+import { redisDemo } from "./fixture-setup.mjs";
 import { performancePr } from "./fixture-goal.mjs";
 import { checkoutModes } from "./fixture-checkout.mjs";
 import { quoteScenarios } from "./fixture-quote.mjs";
@@ -39,6 +40,7 @@ if (process.env.ACCEPTANCE_QUEUE_PROJECT === "1") {
   repositories.push({ id: 2003, full_name: `${owner}/queue-demo`, private: true, default_branch: "main" });
   if (process.env.ACCEPTANCE_MODULE_QUEUE === "1") repositories.push({ id: 2004, full_name: `${owner}/guest-demo`, private: true, default_branch: "main" });
 }
+if (process.env.ACCEPTANCE_REDIS === "1") repositories.push(redisDemo);
 export const repoAccess = repositories.map((r) => ({
   repo_id: r.id, installation_id: installation, account: owner,
   full_name: r.full_name, private: r.private, default_branch: r.default_branch,
@@ -114,7 +116,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     url: `${origin}${issuePath}`,
     repository: { nameWithOwner: demoRepo },
   };
-  const pulls = (routing ? repositories : repositories.slice(0, 1)).map(({ id, full_name: repo }) => {
+  const pulls = repositories.filter(({ id }) => routing || id === repositories[0].id || id === redisDemo.id).map(({ id, full_name: repo }) => {
     const state = repo === demoRepo ? saved : (saved.otherRepos?.[repo] ?? (id === 2002 ? saved.extra : undefined) ?? {});
     const pullPath = `${prefix}/${repo}/pull/42`;
     return {
@@ -262,7 +264,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       catch { return json({ message: "Not Found" }, 404); }
     }
     const statusPath = path.slice(apiRepo.length).match(/^\/commits\/([a-f0-9]{40})\/status$/);
-    if ((pull === demoPull || routing) && (supportsUpstreamCi || ownerCapScenario) && method === "GET" && statusPath) {
+    if ((pull === demoPull || routing || pull.id === redisDemo.id) && (supportsUpstreamCi || ownerCapScenario) && method === "GET" && statusPath) {
       const state = upstreamState(statusPath[1]);
       return json({ state: state ?? "pending", statuses: state ? [{ context: upstreamContext, state }] : [] });
     }
