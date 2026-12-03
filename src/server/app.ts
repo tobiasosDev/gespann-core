@@ -1145,12 +1145,6 @@ export function createApp(d: AppDeps): Hono<Env> {
 
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
 
-const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
-  for (const old of runs) {
-    if (old.check_run_id) await d.github().updateCheck(p.installation_id, p.repo, old.check_run_id, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." }).catch((err: Error) => logError("cancel-check", err));
-  }
-};
-
 async function queueCurrentRun(d: AppDeps, p: Project, number: number): Promise<number> {
   return withPrLock(p, number, async () => {
     const project = d.db.project(p.id) ?? p;
@@ -1160,7 +1154,12 @@ async function queueCurrentRun(d: AppDeps, p: Project, number: number): Promise<
   });
 }
 
-/** Call inside withPrLock with the current GitHub snapshot. */
+const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
+  for (const old of runs) {
+    if (old.check_run_id) await d.github().updateCheck(p.installation_id, p.repo, old.check_run_id, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." }).catch((err: Error) => logError("cancel-check", err));
+  }
+};
+
 async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number> {
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
@@ -1253,7 +1252,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
   const deps = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
   await withPrLock(p, event.number, async () => {
     // Events arrive out of order: act on the PR as it is now, not on the event's snapshot.
-    const pr = await d.github().pull(p.installation_id, p.repo, event.number);
+    let pr = await d.github().pull(p.installation_id, p.repo, event.number);
     // Found by the repository's id, fetched by its stored name: only the same repository counts.
     if (!sameRepository(p, pr)) return logError("webhook", new Error(`${p.repo}#${event.number} is in another repository than the event`));
     if (pr.state !== "open") return;
@@ -1290,17 +1289,18 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>): Prom
     const usesLabel = (pull: PullRequest, name: string | undefined) => pull.labels.some((label) => label.name === name);
     if (!sameRepository(p, current) || current.state !== "open" || current.head.sha !== pr.head.sha || current.base.ref !== pr.base.ref || current.draft !== pr.draft
       || usesLabel(current, trigger.label) !== usesLabel(pr, trigger.label) || usesLabel(current, GATE_LABEL) !== usesLabel(pr, GATE_LABEL)) return;
+    pr = current;
     // A fork head gespann may not test on its own: its check says what it waits for. A label never
     // approves fork code, since it stays on the PR across pushes.
-    const fork = forkGate(d.db, p, current);
+    const fork = forkGate(d.db, p, pr);
     if (fork.refused) {
-      await waitForMaintainer(d, p, current, fork, false);
+      await waitForMaintainer(d, p, pr, fork, false);
       await holdPr();
       return;
     }
     const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
     // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
-    if (!known || known.status === "failed" || known.base_ref !== current.base.ref) await queueRun(d, p, current);
+    if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) await queueRun(d, p, pr);
     await holdPr();
   });
 }
