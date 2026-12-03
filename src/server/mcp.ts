@@ -1,4 +1,4 @@
-import { filterEvidence } from "../verify/output.ts";
+import { filterArtifact, filterEvidence } from "../verify/output.ts";
 import { runSpans } from "./timings.ts";
 import { retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -449,8 +449,10 @@ const TOOLS: Tool[] = [
     call: (a, v, d) => {
       const { run } = runOf(d, v, { run_id: a.run_id });
       const file = String(a.file ?? "");
-      if (!filesOf(run).includes(file)) throw new ToolError(`run ${run.id} has no file ${JSON.stringify(file)}; get_run lists its files`);
-      const path = join(d.dataDir, "runs", String(run.id), file);
+      const filter = d.db.evidence(run.id);
+      const original = filesOf(run).find((name) => filter(name) === file);
+      if (!original || !/^[a-zA-Z0-9._-]+$/.test(original) || original === "." || original === "..") throw new ToolError(`run ${run.id} has no such file; get_run lists its files`);
+      const path = join(d.dataDir, "runs", String(run.id), original);
       let size: number;
       try {
         size = statSync(path).size;
@@ -470,7 +472,7 @@ const TOOLS: Tool[] = [
             link,
           ],
         };
-      return { content: [{ type: "text", text: d.db.evidence(run.id)(readFileSync(path, "utf8")).slice(0, 200_000) }] };
+      return { content: [{ type: "text", text: filterArtifact(file, readFileSync(path, "utf8"), filter).slice(0, 200_000) }] };
     },
   },
   {

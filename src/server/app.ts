@@ -1,4 +1,4 @@
-import { filterEvidence } from "../verify/output.ts";
+import { filterArtifact, filterEvidence } from "../verify/output.ts";
 import { APP_SECRETS, openStoredSecret } from "./rotate-secrets.ts";
 import { readRunSnapshot, checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot, type RunSnapshot } from "./observations.ts";
 import { logTimings, publishPhase, recordPush, runSpans } from "./timings.ts";
@@ -1243,13 +1243,13 @@ export function createApp(d: AppDeps): Hono<Env> {
   // Screenshots and recordings: public behind an unguessable token, so PR comments can embed them.
   app.get("/proof/:token{[0-9a-f]{32}}/:file{[A-Za-z0-9._-]+}", (c) => {
     const run = db.runByToken(c.req.param("token"));
-    const file = c.req.param("file");
-    if (!run || !(JSON.parse(run.files) as string[]).includes(file)) return c.text("Not found", 404);
+    if (!run) return c.text("Not found", 404);
+    const filter = db.evidence(run.id);
+    const file = (JSON.parse(run.files) as string[]).find((name) => filter(name) === c.req.param("file"));
+    if (!file || !/^[a-zA-Z0-9._-]+$/.test(file) || file === "." || file === "..") return c.text("Not found", 404);
     const p = db.project(run.project_id);
     const judged = run.verdict ? JSON.parse(run.verdict) as Judged : null;
     if (!p) return c.text("Not found", 404);
-    const filter = db.evidence(run.id);
-    if (filter(file) !== file) return c.text("Not found", 404);
     const path = join(config.dataDir, "runs", String(run.id), file);
     const text = /\.(?:jsonl?|txt|log)$/i.test(file);
     // The unguessable link is shareable for media the verdict explicitly publishes.
@@ -1265,10 +1265,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const raw = readFileSync(path, "utf8");
     c.header("Cache-Control", "private, no-store");
     c.header("X-Content-Type-Options", "nosniff");
-    if (file.endsWith(".json")) {
-      try { return c.json(filterEvidence(JSON.parse(raw), filter)); } catch { /* Plain text fallback. */ }
-    }
-    return c.text(filter(raw));
+    return new Response(filterArtifact(file, raw, filter), { headers: { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "Content-Type": file.endsWith(".json") ? "application/json" : "text/plain; charset=utf-8" } });
   });
 
   app.post("/github/webhook", async (c) => {
