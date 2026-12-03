@@ -1,5 +1,6 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { Cause, Outcome, WeeklyReport } from "../api.ts";
+import { PageState } from "../components/states.tsx";
 import { Badge, Card, CardHeader, cn, Empty } from "../components/ui.tsx";
 import { useResource } from "../live.ts";
 import { Link } from "../nav.tsx";
@@ -38,9 +39,9 @@ function Tile({ label, value, of, note }: { label: string; value: number; of?: n
 
 /** A project's weekly report: what gespann tested and why tests failed, counted as docs/measure.md says. */
 export function Report({ id, week }: { id: number; week: string | null }) {
-  const { data: r, error } = useResource<WeeklyReport>(`/projects/${id}/report${week ? `?week=${week}` : ""}`);
-  if (error) return <p className="text-bad">{error}</p>;
-  if (!r) return <p className="text-muted-foreground">Loading…</p>;
+  const path = `/projects/${id}/report${week ? `?week=${week}` : ""}`;
+  const { data: r } = useResource<WeeklyReport>(path);
+  if (!r) return <PageState path={path} what="the weekly report" />;
   const v = r.verdicts;
   const bad = v.FAIL + v.BLOCKED;
   const h = r.healed;

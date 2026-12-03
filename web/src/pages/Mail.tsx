@@ -2,7 +2,8 @@ import { useState } from "react";
 import { api, type MailKind, type MailSettings } from "../api.ts";
 import { useResource } from "../live.ts";
 import { SettingsPane } from "../components/settings.tsx";
-import { Badge, Button, ErrorState, Input, List, Loading, Notice, Section, Switch } from "../components/ui.tsx";
+import { PageState } from "../components/states.tsx";
+import { Badge, Button, Input, List, Notice, Section, Switch } from "../components/ui.tsx";
 
 const sourceText = (s: string | null) => (s === "github" ? "from GitHub" : s === "user" ? "confirmed" : s ? `from ${s}` : "");
 
@@ -37,14 +38,13 @@ function KindRow({ k, max, busy, save }: { k: MailKind; max: number; busy: boole
 
 /** Settings → Mail: the address and which trouble is worth a mail. */
 export function MailSection() {
-  const { data, error, reload } = useResource<MailSettings>("/settings/mail");
+  const { data, reload } = useResource<MailSettings>("/settings/mail");
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const params = new URLSearchParams(location.search);
-  if (error) return <ErrorState title="Your mail settings did not load." detail={error} onRetry={() => void reload()} />;
-  if (!data) return <Loading label="Loading mail settings" />;
+  if (!data) return <PageState path="/settings/mail" what="your mail settings" inline />;
   const act = async (f: () => Promise<unknown>) => {
     setBusy(true);
     setFailed(null);

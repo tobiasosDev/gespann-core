@@ -399,13 +399,20 @@ function Gallery() {
               </EmptyState>
             </Card>
             <div className="space-y-4">
-              <ErrorState detail="Internal Server Error (500)" onRetry={() => {}} />
-              <ErrorState title="The run did not load." detail="Failed to fetch" onRetry={() => {}} />
+              <ErrorState status={500} detail="database is locked" what="the run" onRetry={() => {}} />
+              <ErrorState status={0} detail="Failed to fetch" onRetry={() => {}} />
+              <ErrorState status={401} detail="sign in first" what="the run" />
             </div>
+          </div>
+          <div className="mt-4">
+            <ErrorState page status={404} detail="run not found" back={(cls) => <a href="#states" className={cls}>Go to projects</a>} />
           </div>
           <Card className="mt-4 p-4">
             <Loading lines={4} />
           </Card>
+          <div className="mt-4">
+            <Loading page label="Loading the run" />
+          </div>
         </Spec>
 
         <Spec id="dialog" name="Dialog" use="A modal question. Escape and the close button call onClose unless it is required.">
