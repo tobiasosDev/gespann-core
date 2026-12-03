@@ -321,21 +321,24 @@ test("job end distinguishes a legacy sandbox process from a start that never got
   startJob(db, unknown);
   endJob(db, unknown, "done");
   await call("POST", `/internal/jobs/${unknown}/ended`);
-  assert.equal("sandboxIntervals" in ends.at(-1)!, false, "no worker journal or announcement: unknown");
+  assert.deepEqual(ends.at(-1)?.sandboxIntervals, [], "no evidence of sandbox use");
+  assert.equal(ends.at(-1)?.sandboxIntervalsKnown, true);
   db.sql.exec("create table job_procs (job_id integer, started text); create table job_steps (job_id integer, key text, result text)");
-  for (const mode of ["legacy", "allocation failed", "interval worker"]) {
+  for (const mode of ["legacy", "takeover", "allocation failed", "interval worker"]) {
     const job = db.enqueue(p, "suggest");
     startJob(db, job);
-    if (mode === "legacy") db.sql.prepare("insert into job_procs values (?, ?)").run(job, "2026-01-01T00:00:00Z");
+    const hasProcess = mode === "legacy" || mode === "takeover";
+    if (hasProcess) db.sql.prepare("insert into job_procs values (?, ?)").run(job, "2026-01-01T00:00:00Z");
     db.sql.prepare("insert into job_steps values (?, 'admit', ?)").run(job, mode === "interval worker" ? '{"sandboxIntervals":true}' : "null");
     endJob(db, job, mode === "legacy" ? "done" : "failed");
+    db.sql.prepare("update jobs set started = ?, finished = ?, restarts = ? where id = ?").run("2025-12-31T23:59:00Z", "2026-01-01T00:00:10Z", Number(mode === "takeover"), job);
     await call("POST", `/internal/jobs/${job}/ended`);
     const end = ends.at(-1)!;
-    if (mode === "legacy") assert.equal("sandboxIntervals" in end, false);
+    if (hasProcess) assert.deepEqual(end.sandboxIntervals, [{ readyMs: Date.parse("2026-01-01T00:00:00Z"), elapsedMs: mode === "legacy" ? 10000 : null }]);
     else assert.deepEqual(end.sandboxIntervals, []);
-    assert.equal(end.sandboxIntervalsKnown === true, mode === "interval worker");
+    assert.equal(end.sandboxIntervalsKnown === true, !hasProcess);
   }
-  assert.deepEqual(ready, [Date.parse("2026-01-01T00:00:00Z")]);
+  assert.deepEqual(ready, Array(2).fill(Date.parse("2026-01-01T00:00:00Z")));
 });
 
 test("internal API: admit asks the server module; ended tells it once per job", async () => {
@@ -367,7 +370,7 @@ test("internal API: admit asks the server module; ended tells it once per job", 
   await call("POST", `/internal/jobs/${job}/ended`);
   await call("POST", `/internal/jobs/${job}/ended`);
   assert.equal(ends.length, 1);
-  assert.deepEqual(ends[0]?.sandboxIntervals?.map((i) => ({ ...i })), [{ readyMs: 1000, elapsedMs: null }, { readyMs: 1500000, elapsedMs: 180000 }]);
+  assert.deepEqual(ends[0]?.sandboxIntervals.map((i) => ({ ...i })), [{ readyMs: 1000, elapsedMs: null }, { readyMs: 1500000, elapsedMs: 180000 }]);
   assert.deepEqual([ends[0]?.jobId, ends[0]?.status, ends[0]?.owner.login], [job, "done", "tobi"]);
   assert.ok(db.job(job)?.ended_noted);
 

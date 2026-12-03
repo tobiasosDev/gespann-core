@@ -43,10 +43,11 @@ export function startServer(t, dir, { port = 0, githubUrl, preload, entry = "src
   }, { pause: !!preload });
 }
 
-export function startWorker(t, dir, { origin = "", sandboxUrl = "" } = {}) {
+export function startWorker(t, dir, { origin = "", sandboxUrl = "", platform = "linux" } = {}) {
   assert.ok(workerBinary, "Run through cargo test --test process_integration");
   return start(t, workerBinary, [], {
     DATA_DIR: dir, BASE_URL: baseUrl, UI_URL: origin, HEALTH_PORT: "0",
+    ...(platform === "macos" && { SANDBOX_PROVIDER_MACOS: "remote", MACOS_SANDBOX_REMOTE_URL: sandboxUrl, MACOS_SANDBOX_REMOTE_TOKEN: sandboxToken }),
     ...(sandboxUrl && { SANDBOX_PROVIDER: "remote", SANDBOX_REMOTE_URL: sandboxUrl, SANDBOX_REMOTE_TOKEN: sandboxToken, MAX_PARALLEL_JOBS: "1" }),
   });
 }
@@ -69,6 +70,7 @@ export async function world(t, scenario) {
   });
   const project = seeded.createProject({ owner_id: u.id, installation_id: 9, repo: repo.full_name, repo_id: repo.id, default_branch: "main" });
   seeded.updateProject(project, { setup: "ready", active: 1, recipe });
+  if (scenario.platform) seeded.sql.prepare("update projects set platform = ? where id = ?").run(scenario.platform, project);
   seeded.sql.close();
   const sql = new DatabaseSync(data.path, { readOnly: true });
   sql.exec("pragma busy_timeout = 2000");
@@ -91,7 +93,7 @@ export async function world(t, scenario) {
     return child;
   }
   async function worker() {
-    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url });
+    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, platform: scenario.platform });
     children.push(child);
     await child.wait(/orchestrator \w+ started/);
     await until(() => sql.prepare("select value from settings where key = 'orchestrator'").get(), "worker to advertise sandbox capabilities");

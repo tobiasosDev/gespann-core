@@ -547,11 +547,15 @@ async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project)
       // readiness. Its timestamp proves use, but cannot measure the interval to stop.
       const journal = !sandboxIntervals.length && !announced && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_procs'").get();
       const started = journal ? d.db.sql.prepare("select started from job_procs where job_id = ? order by started limit 1").get(job.id)?.started : undefined;
-      const measured = sandboxIntervals.length > 0 || announced || (journal && !started);
-      if (started) await d.module.sandboxReady?.(job.id, Date.parse(String(started)));
+      if (started) {
+        const readyMs = Date.parse(String(started));
+        const elapsedMs = Math.min(seconds * 1000, Math.max(0, Date.parse(j.finished) - readyMs));
+        sandboxIntervals.push({ readyMs, elapsedMs: j.restarts ? null : elapsedMs });
+        await d.module.sandboxReady?.(job.id, readyMs);
+      }
       await d.module.jobEnded({
         ...moduleJob(d, job, p), status: j.status, started: j.started, finished: j.finished, seconds,
-        ...(measured && { sandboxIntervals }), ...(announced && { sandboxIntervalsKnown: true }),
+        sandboxIntervals, ...(!sandboxIntervals.length && { sandboxIntervalsKnown: true }),
       });
     } catch (err) {
       console.error(JSON.stringify({ level: "error", at: `${d.module.name} jobEnded`, job: job.id, message: errText(err) }));
