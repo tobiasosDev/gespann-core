@@ -19,7 +19,7 @@ const SCOPES = ["read", "write"];
 
 function parseScope(value: string): OAuthScope | null {
   const scopes = new Set(value.trim().split(/ +/));
-  if (!scopes.has("read") || [...scopes].some((scope) => !SCOPES.includes(scope))) return null;
+  if ([...scopes].some((scope) => !SCOPES.includes(scope))) return null;
   return scopes.has("write") ? "read write" : "read";
 }
 const CODE_SECONDS = 300;
@@ -152,7 +152,7 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionD
       return oauthError(c, 400, "invalid_redirect_uri", "redirect_uris: 1 to 5 https, loopback http or app-scheme URIs without a fragment");
     const name = (typeof body.client_name === "string" ? body.client_name.trim() : "").slice(0, 60) || "MCP client";
     const scope = body.scope === undefined ? "read write" : typeof body.scope === "string" ? parseScope(body.scope) : null;
-    if (!scope) return oauthError(c, 400, "invalid_client_metadata", "scope must be read or read write");
+    if (!scope) return oauthError(c, 400, "invalid_client_metadata", "scope must be read, write, or read write");
     // Keep the signed ID stable for clients registered before scopes.
     const payload = b64(JSON.stringify({ n: name, r: redirects, ...(scope === "read" ? { s: scope } : {}) }));
     const id = `gsc_${payload}.${sign(payload)}`;
@@ -178,7 +178,8 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionD
     if (q.response_type !== "code") return { page: `${client.name} asked for an unsupported response type (only response_type=code).` };
     if (!q.code_challenge || !CHALLENGE.test(q.code_challenge) || q.code_challenge_method !== "S256") return { page: `${client.name} did not send a PKCE S256 challenge, which gespann requires.` };
     if (!resourceOk(q.resource)) return { page: `${client.name} asked for access to ${q.resource ?? ""}; gespann can only grant ${resource}.` };
-    const scope = parseScope(q.scope ?? "read");
+    // Clients can omit scope. Use their registered scope, which defaults to read and write.
+    const scope = q.scope === undefined ? client.scope : parseScope(q.scope);
     if (!scope || (scope === "read write" && client.scope === "read")) return { page: `${client.name} asked for an unsupported scope. Use read, or register for read write to request write access.` };
     return { client, redirect, state: q.state, challenge: q.code_challenge, scope };
   };
@@ -223,6 +224,7 @@ button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:fle
       200,
       html`<div class="who">${user.avatar ? html`<img src="${user.avatar}" alt="">` : ""}Signed in to gespann as <b>${user.login}</b></div>
 <h1>Allow <b>${ask.client.name}</b> to use gespann for you?</h1>
+<p><b>${ask.scope === "read write" ? "Read and write access" : "Read-only access"}</b></p>
 <ul><li>Status, issues, review text, screenshots and recordings of runs</li>
 ${ask.scope === "read write" ? html`<li>Rerun a pull request, at most 3 times per commit</li><li>Set gespann up: add a repository you can access, start your tester&#39;s sign-in (you confirm it with a code), prepare a project and turn its PR testing on. Keys are never asked for.</li><li>It cannot turn testing off, cancel or approve anything</li>` : ""}
 <li>Only the projects you can see</li></ul>
@@ -269,7 +271,7 @@ ${ask.scope === "read write" ? html`<li>Rerun a pull request, at most 3 times pe
     let issued: { access: string; refresh: string; scope: OAuthScope };
     const askedScope = f("scope");
     const requested = askedScope ? parseScope(askedScope) : undefined;
-    if (requested === null) return oauthError(c, 400, "invalid_scope", "scope must be read or read write");
+    if (requested === null) return oauthError(c, 400, "invalid_scope", "scope must be read, write, or read write");
     if (f("grant_type") === "authorization_code") {
       const key = b64(sha256(f("code")));
       const g = codes.get(key);
