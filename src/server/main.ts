@@ -1,5 +1,5 @@
 import { serve as listen } from "@hono/node-server";
-import { createApp, githubApp } from "./app.ts";
+import { createApp, githubApp, sealStoredGithubApp } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { AGENT_READY, Db } from "./db.ts";
 import { capFor, loadServerModule, priorityFor } from "./extension.ts";
@@ -18,6 +18,7 @@ export async function serve(): Promise<void> {
   const db = new Db(config.dbPath);
   // Projects added before their owner connected an agent start their setup now.
   for (const { id } of db.sql.prepare(`select id from users where ${AGENT_READY}`).all() as { id: number }[]) db.autoSetup(id);
+  if (sealStoredGithubApp(config, db)) console.log(JSON.stringify({ level: "info", message: "github app: its private key and secrets are now sealed with SESSION_SECRET" }));
   let cached: { key: string; gh: Github } | null = null;
   const github = () => {
     const app = githubApp(config, db);
