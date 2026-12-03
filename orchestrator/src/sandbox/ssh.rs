@@ -99,13 +99,26 @@ impl Ssh {
     }
 }
 
-/// Keep the marker until the remote shell has a foreground command's exit status. Closing an
-/// SSH client says nothing about what is still running on the host.
-fn tracked_exec(command: &str, handle: u64) -> String {
+/// Reserve a marker before launching. The child publishes its PID (also the PGID) before
+/// running the payload, so losing the SSH wrapper cannot hide a live command.
+/// Keep the host-side timeout inside the wrapper so the wrapper can reap it on timeout.
+fn tracked_exec(command: &str, handle: u64, timeout_secs: u64) -> String {
     format!(
         r#"dir="$HOME/.gespann-foreground"; marker="$dir/{handle}"; mkdir -p "$dir" && : > "$marker" || exit 1
-bash -c {}
-status=$?; rm -f "$marker" || exit 1; exit "$status""#,
+set -m
+bash -c '
+    tmp="${{1%/*}}/.${{1##*/}}"
+    printf "%s\n" "$$" > "$tmp" && mv -f "$tmp" "$1" || exit 1
+    if limit=$(command -v timeout || command -v gtimeout); then
+        exec "$limit" -k 5 "$2" bash -c "$3"
+    fi
+    exec bash -c "$3"
+' _ "$marker" {} {} </dev/null &
+p=$!
+wait "$p"; status=$?
+if ! kill -0 -- "-$p" 2>/dev/null; then rm -f "$marker" || exit 1; fi
+exit "$status""#,
+        timeout_secs.saturating_add(5),
         q(command)
     )
 }
@@ -114,7 +127,15 @@ fn checked_stop(id: &str) -> String {
     format!(
         r#"home={}
 for f in "$home"/.gespann-foreground/*; do
-    if [ -e "$f" ]; then echo "foreground command ${{f##*/}} has no confirmed exit" >&2; exit 1; fi
+    [ -e "$f" ] || continue
+    p="$(cat "$f")" || {{ [ ! -e "$f" ] && continue; exit 1; }}
+    case "$p" in
+        ''|0*|*[!0-9]*) echo "foreground command ${{f##*/}} has no recorded process group" >&2; exit 1 ;;
+    esac
+    if kill -0 "$p" 2>/dev/null || kill -0 -- "-$p" 2>/dev/null; then
+        echo "foreground command ${{f##*/}} is still running" >&2; exit 1
+    fi
+    rm -f "$f" || exit 1
 done
 for f in "$home"/.gespann-proc/*.pid; do
     [ -s "$f" ] && [ ! -e "${{f%.pid}}.exit" ] || continue
@@ -241,7 +262,9 @@ impl Sandboxes for Ssh {
     }
 
     async fn exec(&self, id: &str, command: &str, timeout_secs: u64) -> Result<CommandResult> {
-        ShellSandboxes::exec(self, id, &tracked_exec(command, super::new_handle()), timeout_secs).await
+        let script = tracked_exec(command, super::new_handle(), timeout_secs);
+        let r = self.shell(id, &script, None, Duration::from_secs(timeout_secs)).await?;
+        Ok(CommandResult { exit_code: if r.timed_out { None } else { r.code }, stdout: r.out(), stderr: r.err(), timed_out: r.timed_out })
     }
 
     async fn start(&self, id: &str, command: &str) -> Result<u64> {
@@ -408,14 +431,14 @@ mod public_tests {
 #[cfg(test)]
 mod cleanup_tests {
     use super::{checked_stop, tracked_exec};
-    use std::{fs, process::Command};
+    use std::{fs, process::Command, time::Duration};
 
     #[test]
     fn ssh_stop_requires_confirmation_of_foreground_exit() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().to_str().unwrap();
         let run = |script: &str| Command::new("bash").env("HOME", home).args(["-c", script]).output().unwrap();
-        assert_eq!(run(&tracked_exec("exit 42", 1)).status.code(), Some(42));
+        assert_eq!(run(&tracked_exec("exit 42", 1, 30)).status.code(), Some(42));
         assert!(run(&checked_stop(home)).status.success());
         let marker = dir.path().join(".gespann-foreground/2");
         fs::write(&marker, "").unwrap();
@@ -424,4 +447,38 @@ mod cleanup_tests {
         fs::remove_file(marker).unwrap();
         assert!(run(&checked_stop(home)).status.success());
     }
+
+    #[test]
+    fn interrupted_ssh_exec_recovers_after_its_process_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let run = |script: &str| Command::new("bash").env("HOME", home).args(["-c", script]).output().unwrap();
+        let marker = dir.path().join(".gespann-foreground/7");
+        let mut wrapper = Command::new("bash").env("HOME", home).args(["-c", &tracked_exec(
+            r#"touch "$HOME/ready"; for i in {1..100}; do [ ! -e "$HOME/finish" ] || exit 0; sleep 0.05; done"#, 7, 30,
+        )]).spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !dir.path().join("ready").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dir.path().join("ready").exists());
+        wrapper.kill().unwrap();
+        wrapper.wait().unwrap();
+        let while_running = run(&checked_stop(home));
+        fs::write(dir.path().join("finish"), "").unwrap();
+        assert!(!while_running.status.success());
+        assert!(marker.is_file(), "the lost wrapper left its marker");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let stop = run(&checked_stop(home));
+            if stop.status.success() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{}", String::from_utf8_lossy(&stop.stderr));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!marker.exists());
+        assert_eq!(run(&tracked_exec("exit 42", 8, 30)).status.code(), Some(42));
+    }
+
 }

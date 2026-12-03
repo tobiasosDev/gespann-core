@@ -328,6 +328,10 @@ struct World {
 }
 
 async fn world(kind: &str, refuse: Option<&'static str>) -> World {
+    world_on(kind, refuse, "fake").await
+}
+
+async fn world_on(kind: &str, refuse: Option<&'static str>, provider: &str) -> World {
     let (url, seen) = ui_stub(refuse).await;
     let db = Db::memory().unwrap();
     // Fresh, with an access token valid for days: a fork run needs no refresh first.
@@ -353,7 +357,14 @@ async fn world(kind: &str, refuse: Option<&'static str>) -> World {
     let data = tempfile::tempdir().unwrap();
     let sb = Arc::new(FakeSandboxes::default());
     let cfg = Config { base_url: "https://gespann.test".into(), ui_url: url.clone(), data_dir: data.path().to_string_lossy().into(), session_secret: SECRET.into(), gespann_ref: "main".into(), ..Default::default() };
-    let pool = gespann_orchestrator::sandbox::pool::Pool::single(sb.clone(), gespann_orchestrator::worker::Parallel { jobs: 1, why: "test".into() });
+    let pool = gespann_orchestrator::sandbox::pool::Pool::new(vec![gespann_orchestrator::sandbox::pool::Provider {
+        spec: provider.into(),
+        platform: gespann_orchestrator::sandbox::Platform::Linux,
+        sb: sb.clone(),
+        parallel: gespann_orchestrator::worker::Parallel { jobs: 1, why: "test".into() },
+        logins: Vec::new(),
+        default: true,
+    }]);
     let ctx = Arc::new(Ctx { db, pool, ui: Ui::new(&url, SECRET).with_patience(Duration::from_secs(5)), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     World { ctx, sb, seen, _data: data }
 }
@@ -881,4 +892,53 @@ async fn a_sandbox_that_cannot_stop_does_not_go_back_to_the_pool() {
     jobs::sweep_sandboxes(&w.ctx).await;
     let recovered = w.ctx.db.take_slot(1, 99).unwrap().unwrap();
     assert_eq!(recovered.sandbox_id, SB, "only the confirmed stop makes the slot reusable");
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ssh_teardown_that_never_confirms_does_not_block_other_jobs() {
+    use gespann_orchestrator::{db::SlotCleanup, worker};
+
+    let w = world_on("run", None, "ssh").await;
+    w.ctx.db.end_job(1, "failed", None).unwrap();
+    let slot = w.ctx.db.add_slot(1, "dirty", 1).unwrap();
+    w.ctx.db.quarantine_slot(&SlotCleanup {
+        slot_id: slot.id,
+        sandbox_id: slot.sandbox_id,
+        provider: w.ctx.pool.get(0).key(),
+        remove: true,
+        teardown: Some(serde_json::json!(["gespann verify finish", "never confirmed"]).to_string()),
+    }).unwrap();
+    w.ctx.db.with(|c| {
+        c.execute("update slot_cleanup set next_try = '2999-01-01T00:00:00.000Z'", [])?;
+        c.execute(
+            "insert into projects (id, owner_id, installation_id, repo, repo_id, default_branch, setup, created)
+             values (2, 1, 9, 'acme/other', 12, 'main', 'ready', ?)",
+            [now()],
+        )
+    }).unwrap();
+    let next = w.ctx.db.enqueue(2, "run", None).unwrap();
+    w.ctx.db.enqueue(1, "run", Some(1)).unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let worker = tokio::spawn(worker::run(w.ctx.clone(), "test".into(), shutdown.clone()));
+    let started = tokio::time::timeout(Duration::from_secs(10), async {
+        while w.ctx.db.job(next).unwrap().unwrap().started.is_none()
+            || !w.ctx.db.slots(1).unwrap().iter().any(|s| s.sandbox_id == SB)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await;
+    shutdown.cancel();
+    worker.await.unwrap();
+    assert!(w.ctx.db.job(next).unwrap().unwrap().started.is_some(), "another project on the same SSH provider still starts");
+    assert!(started.is_ok(), "the quarantined project's next run gets a replacement");
+    assert_eq!(w.sb.state(|s| s.creates), 1);
+    assert!(w.ctx.db.slot(slot.id).unwrap().is_some(), "the unconfirmed sandbox is still quarantined");
+
+    for _ in 0..3 {
+        assert!(w.ctx.db.slot(slot.id).unwrap().is_some(), "the slot remains quarantined before the last retry");
+        w.ctx.db.with(|c| c.execute("update slot_cleanup set next_try = ?", [now()])).unwrap();
+        jobs::sweep_sandboxes(&w.ctx).await;
+    }
+    assert!(w.ctx.db.slot(slot.id).unwrap().is_none(), "repeatedly unconfirmed cleanup retires the slot");
 }

@@ -349,7 +349,7 @@ pub(crate) async fn stop_slot(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
     let result = tokio::time::timeout(CLEANUP_BUDGET, cx.sb().stop(&slot.sandbox_id)).await.context("sandbox stop timed out").and_then(|r| r);
     if let Err(e) = result {
         cx.ctx.db.quarantine_slot(&cleanup_work(cx, slot, slot.fork, None)?)?;
-        cx.log(&format!("✗ sandbox {} could not stop and will stay out of the pool until cleanup succeeds: {e:#}", slot.sandbox_id));
+        cx.log(&format!("✗ sandbox {} could not stop and will stay out of the pool while cleanup retries: {e:#}", slot.sandbox_id));
     }
     Ok(())
 }
@@ -381,7 +381,7 @@ pub(crate) fn quarantine_teardown(cx: &Cx<'_>, b: &Sbx, command: &str, run: Opti
     cx.ctx.db.quarantine_slot(&cleanup_work(cx, &b.slot, true, teardown)?)
 }
 
-pub(crate) async fn retry_slot_cleanup(ctx: &crate::Ctx, work: SlotCleanup) -> Result<()> {
+pub(crate) async fn retry_slot_cleanup(ctx: &crate::Ctx, work: &SlotCleanup) -> Result<()> {
     let provider = ctx.pool.providers().iter().find(|p| p.key() == work.provider).context("the original cleanup provider is unavailable")?;
     let sb = provider.sb.as_ref();
     let id = &work.sandbox_id;
@@ -400,7 +400,7 @@ pub(crate) async fn retry_slot_cleanup(ctx: &crate::Ctx, work: SlotCleanup) -> R
             sb.stop(id).await
         }
     }).await.context("sandbox cleanup timed out")??;
-    ctx.db.slot_cleanup_done(&work)
+    ctx.db.slot_cleanup_done(work)
 }
 
 /// The folder of the project's recipe bundles on the server.

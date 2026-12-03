@@ -326,10 +326,26 @@ pub async fn sweep_sandboxes(ctx: &Ctx) {
         Ok(work) => work,
         Err(e) => return crate::log("error", &format!("could not list sandboxes awaiting cleanup: {e:#}")),
     };
-    stream::iter(work).for_each_concurrent(4, |work| async move {
-        let (id, provider) = (work.sandbox_id.clone(), work.provider.clone());
-        if let Err(e) = boxes::retry_slot_cleanup(ctx, work).await {
-            crate::log("warn", &format!("sandbox {id} on {provider} remains quarantined: {e:#}"));
+    const MAX_ATTEMPTS: u32 = 3;
+    stream::iter(work).for_each_concurrent(4, |(mut work, attempts)| async move {
+        let final_attempt = attempts >= MAX_ATTEMPTS;
+        // Isolated providers can delete a sandbox even if stopping it failed.
+        if final_attempt && work.teardown.is_none() && !work.provider.ends_with(":ssh") {
+            work.remove = true;
+        }
+        if let Err(e) = boxes::retry_slot_cleanup(ctx, &work).await {
+            if final_attempt {
+                work.remove = true;
+                match ctx.db.slot_cleanup_done(&work) {
+                    Ok(()) => crate::log("error", &format!(
+                        "retired sandbox {} on {} after {attempts} unconfirmed cleanup attempts: {e:#}. Check the original provider for leftover processes and files.",
+                        work.sandbox_id, work.provider,
+                    )),
+                    Err(e) => crate::log("error", &format!("could not retire sandbox {}: {e:#}", work.sandbox_id)),
+                }
+            } else {
+                crate::log("warn", &format!("sandbox {} on {} remains quarantined: {e:#}", work.sandbox_id, work.provider));
+            }
         }
     }).await;
 }

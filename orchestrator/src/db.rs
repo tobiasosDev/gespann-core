@@ -220,7 +220,7 @@ create index if not exists outbox_due on outbox(done, next_try);
 drop table if exists doomed_sandboxes;
 create table if not exists slot_cleanup (
   slot_id integer not null, sandbox_id text not null, provider text not null, remove integer not null,
-  teardown text, next_try text not null, primary key (slot_id, sandbox_id));
+  teardown text, next_try text not null, attempts integer not null default 0, primary key (slot_id, sandbox_id));
 create index if not exists slot_cleanup_due on slot_cleanup(next_try);
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
@@ -350,6 +350,12 @@ fn ensure_own(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     }
     // The UI adds projects.source too (lite projects); the orchestrator reads it, so an older file must have it.
     if let Err(e) = conn.execute_batch("alter table projects add column source text") {
+        if !e.to_string().contains("duplicate column") {
+            return Err(e);
+        }
+    }
+    // Existing quarantines start with a fresh retry budget after an upgrade.
+    if let Err(e) = conn.execute_batch("alter table slot_cleanup add column attempts integer not null default 0") {
         if !e.to_string().contains("duplicate column") {
             return Err(e);
         }
@@ -713,7 +719,8 @@ impl Db {
             }
             let free = {
                 let mut st = c.prepare(
-                    "select s.* from slots s where s.project_id = ? and s.fork = 0 and s.job_id is null
+                    "select s.* from slots s where s.project_id = ? and s.fork = 0
+                     and not exists (select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running'))
                      and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id) order by s.id",
                 )?;
                 let free = st.query_map([project_id], slot_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -721,7 +728,12 @@ impl Db {
             };
             for s in free {
                 // Conditional, so a second process cannot take the same slot.
-                if c.execute("update slots set job_id = ? where id = ? and job_id is ?", rusqlite::params![job_id, s.id, s.job_id])? == 1 {
+                if c.execute(
+                    "update slots set job_id = ? where id = ? and sandbox_id = ? and job_id is ?
+                     and not exists (select 1 from jobs j where j.id = slots.job_id and j.status in ('queued', 'running'))
+                     and not exists (select 1 from slot_cleanup q where q.slot_id = slots.id and q.sandbox_id = slots.sandbox_id)",
+                    rusqlite::params![job_id, s.id, s.sandbox_id, s.job_id],
+                )? == 1 {
                     return Ok(Some(Slot { job_id: Some(job_id), ..s }));
                 }
             }
@@ -815,14 +827,6 @@ impl Db {
             Ok(n > 0)
         })
     }
-    pub fn sandbox_cleanup_pending(&self, provider: &str) -> Result<bool> {
-        self.with(|c| c.query_row(
-            "select exists (select 1 from slot_cleanup where provider = ?)",
-            [provider],
-            |r| r.get(0),
-        ))
-    }
-
     pub fn slot_needs_teardown(&self, slot: i64, sandbox: &str) -> Result<bool> {
         self.with(|c| c.query_row(
             "select exists (select 1 from slot_cleanup where slot_id = ? and sandbox_id = ? and teardown is not null)",
@@ -842,7 +846,7 @@ impl Db {
     }
 
     /// Startup and every sweep, independently of whether the project has another job.
-    pub fn claim_slot_cleanups(&self) -> Result<Vec<SlotCleanup>> {
+    pub fn claim_slot_cleanups(&self) -> Result<Vec<(SlotCleanup, u32)>> {
         let due = now();
         let retry = (chrono::Utc::now() + chrono::Duration::minutes(5)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         self.with(|c| {
@@ -851,21 +855,21 @@ impl Db {
                 [],
             )?;
             let mut st = c.prepare(
-                "update slot_cleanup set next_try = ? where (slot_id, sandbox_id) in (
+                "update slot_cleanup set next_try = ?, attempts = attempts + 1 where (slot_id, sandbox_id) in (
                    select q.slot_id, q.sandbox_id from slot_cleanup q
                    join slots s on s.id = q.slot_id and s.sandbox_id = q.sandbox_id
                    where q.next_try <= ? and not exists (
                      select 1 from jobs j where j.id = s.job_id and j.status in ('queued', 'running')
                    ) order by q.next_try limit 8
-                 ) returning slot_id, sandbox_id, provider, remove, teardown",
+                 ) returning slot_id, sandbox_id, provider, remove, teardown, attempts",
             )?;
-            let work = st.query_map([retry, due], |r| Ok(SlotCleanup {
+            let work = st.query_map([retry, due], |r| Ok((SlotCleanup {
                 slot_id: r.get(0)?,
                 sandbox_id: r.get(1)?,
                 provider: r.get(2)?,
                 remove: r.get(3)?,
                 teardown: r.get(4)?,
-            }))?.collect::<rusqlite::Result<_>>()?;
+            }, r.get(5)?)))?.collect::<rusqlite::Result<_>>()?;
             Ok(work)
         })
     }
@@ -1256,6 +1260,23 @@ mod tests {
         db.release_slots(j1).unwrap();
         db.drop_slot(s2.id).unwrap();
         assert_eq!(db.slots(p).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn slots_of_ended_jobs_can_be_reclaimed_unless_quarantined() {
+        let db = Db::memory().unwrap();
+        let (_, p, _) = owner(&db, 1, "t");
+        let ended = db.enqueue(p, "run", None).unwrap();
+        let next = db.enqueue(p, "run", None).unwrap();
+        let dirty = db.add_slot(p, "dirty", ended).unwrap();
+        let clean = db.add_slot(p, "clean", ended).unwrap();
+        db.quarantine_slot(&SlotCleanup {
+            slot_id: dirty.id, sandbox_id: dirty.sandbox_id, provider: "linux:ssh".into(), remove: false, teardown: None,
+        }).unwrap();
+        db.end_job(ended, "cancelled", None).unwrap();
+
+        assert_eq!(db.take_slot(p, next).unwrap().map(|slot| slot.id), Some(clean.id));
+        assert_eq!(db.slot(dirty.id).unwrap().unwrap().job_id, Some(ended));
     }
 
     #[test]

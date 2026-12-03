@@ -250,12 +250,6 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
     }
     // One at a time: each start can change which jobs may go next (a setup runs alone, owner limits).
     // Paged, so jobs waiting for a full provider never hide the jobs of another one behind them.
-    let mut quarantined = HashSet::new();
-    for (i, provider) in ctx.pool.providers().iter().enumerate().filter(|(_, p)| p.spec == "ssh") {
-        if ctx.db.sandbox_cleanup_pending(&provider.key())? {
-            quarantined.insert(i);
-        }
-    }
     'claim: loop {
         let mut skip = 0;
         loop {
@@ -270,7 +264,7 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
                 }
                 // No provider serves the owner: the job waits. A full provider holds up only its own users.
                 let Some(p) = provider_of(job.project_id)? else { continue };
-                if quarantined.contains(&p) || running.on(p) >= ctx.pool.get(p).parallel.jobs {
+                if running.on(p) >= ctx.pool.get(p).parallel.jobs {
                     continue;
                 }
                 if !ctx.db.claim_job(job.id, instance)? {
