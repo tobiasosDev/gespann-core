@@ -1,7 +1,7 @@
 import { drainRunPublications } from "../src/server/jobs.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { ModuleJobEnd, ServerModule } from "../src/server/extension.ts";
-import type { Github, LinkedIssue, PullRequest } from "../src/server/github.ts";
+import { Github, GithubError, type LinkedIssue, type PullRequest } from "../src/server/github.ts";
 import { hostSizeFor, internalToken, type OrchestratorState, unservedBy } from "../src/server/internal.ts";
 import { endJob, startJob } from "./jobs.ts";
 import { issuesText } from "../src/server/jobs.ts";
@@ -412,4 +412,48 @@ test("CLI: verify recipe and verify prompt print exactly what the functions retu
     assert.equal(r.stdout, want, kind);
   }
   assert.notEqual(gespann(["verify", "prompt", "other", "--input", "x.json"], dir).status, 0);
+});
+
+test("permanent GitHub errors park a saved publication immediately", async () => {
+  for (const [status, message] of [[404, "Not Found"], [410, "Gone"], [403, "This issue is locked"]] as const) {
+    const { db, run, gh, call } = setup();
+    db.updateRun(run, { check_run_id: 31, status: "done", outcome: "BLOCKED" });
+    let calls = 0;
+    gh.updateCheck = async () => { calls++; throw new GithubError(status, message); };
+    assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
+    assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
+    assert.equal(calls, 1);
+    assert.deepEqual(db.dueRunPublications(), []);
+    assert.match(db.publicationError(run) ?? "", new RegExp(String(status)));
+  }
+});
+
+test("a transient GitHub error stops retrying after twelve attempts", async () => {
+  const { db, run, gh, call } = setup();
+  db.updateRun(run, { check_run_id: 31, status: "done", outcome: "BLOCKED" });
+  gh.updateCheck = async () => { throw new GithubError(502, "Bad Gateway"); };
+  for (let attempt = 1; attempt <= 12; attempt++) {
+    db.sql.prepare("update run_publications set due = '' where run_id = ?").run(run);
+    await call("POST", `/internal/runs/${run}/report`, {});
+    assert.equal(db.publicationError(run) !== null, attempt === 12);
+  }
+  assert.match(db.publicationError(run) ?? "", /12 attempts.*502/);
+});
+
+test("comment recovery starts with the latest GitHub page", async () => {
+  const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  const pages: number[] = [];
+  const request = (async (url: string, init?: RequestInit) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith("/access_tokens")) return Response.json({ token: "fixture", expires_at: "2099-01-01T00:00:00Z" });
+    assert.equal(init?.method, "GET", "the published comment must not be posted again");
+    assert.deepEqual([...u.searchParams.keys()].sort(), ["page", "per_page"]);
+    const page = Number(u.searchParams.get("page"));
+    pages.push(page);
+    if (page === 8) return Response.json([{ id: 754, body: "final verdict", user: { login: "fixture[bot]" } }]);
+    return Response.json([], { headers: { Link: `<${u.origin}${u.pathname}?per_page=100&page=2>; rel="next", <${u.origin}${u.pathname}?per_page=100&page=8>; rel="last"` } });
+  }) as typeof fetch;
+  const gh = new Github({ appId: "1", slug: "fixture", privateKey, webhookSecret: "w", clientId: "c", clientSecret: "s" }, request);
+  assert.equal(await gh.comment(9, "acme/shop", 4, "final verdict", true), 754);
+  assert.deepEqual(pages, [1, 8]);
 });
