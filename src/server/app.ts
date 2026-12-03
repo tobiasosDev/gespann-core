@@ -22,9 +22,9 @@ import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches,
 import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
-import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
+import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
-import { APPROVE, applyGate, approve, GATE_LABEL, gated, MAY_APPROVE, matchesPull, neutralizeObsoleteCheck, offTarget, reconcileGateReleases, refreshComment, releaseAll, trackerTitles, withPrLock } from "./gate.ts";
+import { APPROVE, applyGate, approve, GATE_LABEL, gated, matchesPull, neutralizeObsoleteCheck, offTarget, reconcileGateReleases, refreshComment, releaseAll, trackerTitles, withPrLock } from "./gate.ts";
 import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tracker-policy.ts";
 import { appManifest, CHECK_NAME, convertManifest, Github, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
@@ -1399,8 +1399,8 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = fal
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
   if (!sameRepository(p, pr)) throw new HttpError(409, `${p.repo}#${pr.number} is not in the project's repository: it was renamed or replaced since gespann connected it`);
-  // PR code runs in the project's sandbox next to the agent's sign-in: a fork's head only when its author
-  // has access to the repository or a maintainer approved exactly this head (fork.ts).
+  // PR code runs in the project's sandbox next to the agent's sign-in: a fork's head only when
+  // a maintainer approved exactly this head (fork.ts).
   const fork = forkGate(d.db, p, pr);
   if (fork.refused) throw new HttpError(409, fork.refused);
   const { run, joined, superseded } = d.db.queueRun({
@@ -1422,8 +1422,23 @@ const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review"
 
 
 interface Sender {
+  id: number;
   login: string;
   type: string;
+}
+
+/** A signed event identifies the actor. GitHub decides their repository permission for this delivery. */
+async function mayApprove(d: AppDeps, p: Project, actor: Sender): Promise<boolean> {
+  if (actor.type !== "User" || !Number.isSafeInteger(actor.id) || actor.id <= 0 || !actor.login) return false;
+  try {
+    const grant = await d.github().collaboratorPermission(p.installation_id, p.repo, actor.login);
+    if (grant.user?.id !== actor.id) return false;
+    if (["admin", "write", "maintain"].includes(grant.permission)) return true;
+    return ["read", "triage"].includes(grant.permission) && d.db.user(p.owner_id)?.github_id === actor.id;
+  } catch (err) {
+    logError("GitHub approval permission", err as Error);
+    return false;
+  }
 }
 
 async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, delivery: string): Promise<void> {
@@ -1461,7 +1476,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
     const hold = d.db.hold(p.id, pr.number);
     // A person clicking "Ready for review" on a PR the gate holds releases that head. A late click
     // for an older head releases nothing: the event's head must still be the PR's head.
-    if (action === "ready_for_review" && hold?.held && gated(p, pr) && sender && sender.type !== "Bot" && !pr.draft && event.head.sha === pr.head.sha) {
+    if (action === "ready_for_review" && hold?.held && gated(p, pr) && sender && !pr.draft && event.head.sha === pr.head.sha && await mayApprove(d, p, sender)) {
       await approve(deps, p, pr, sender.login);
       return;
     }
@@ -1596,31 +1611,49 @@ async function scanFork(d: AppDeps, p: Project, pr: PullRequest): Promise<ScanNo
   }
 }
 
-function issueCommentCommand(payload: Record<string, unknown>): "approve" | "test" | null {
+const wrongHead = (sha: string, pr: PullRequest) => `Your comment names \`${sha.slice(0, 12)}\`, but the PR's head is now \`${pr.head.sha.slice(0, 12)}\`.`;
+const commentSyntax = "Put the command on its own, with the full commit SHA.";
+
+function issueCommentCommand(payload: Record<string, unknown>): RegExpExecArray | null {
   const comment = payload.comment as { body?: unknown } | undefined;
   const body = comment?.body;
-  return typeof body !== "string" ? null : APPROVE.test(body) ? "approve" : TEST.test(body) ? "test" : null;
+  return typeof body === "string" ? /^\s*\/gespann\s+(approve|test)\b/i.exec(body) : null;
 }
 
 async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, delivery: string): Promise<void> {
   const issue = payload.issue as { number: number; pull_request?: unknown } | undefined;
-  const comment = payload.comment as { body?: string; author_association?: string } | undefined;
+  const comment = payload.comment as { body?: string; user?: { id: number } } | undefined;
   const sender = payload.sender as Sender | undefined;
   const repo = payload.repository as { id: number };
-  if (payload.action !== "created" || !issue?.pull_request || !comment || !sender || sender.type === "Bot") return;
+  if (payload.action !== "created" || !issue?.pull_request || !comment || !sender || sender.type !== "User" || comment.user?.id !== sender.id) return;
   const body = comment.body ?? "";
   const command = issueCommentCommand(payload);
-  if (!command || !MAY_APPROVE.has(comment.author_association ?? "")) return;
+  if (!command) return;
   const p = d.db.projectByRepoId(repo.id);
   if (!p) return;
   await withPrLock(p, issue.number, () => retryRunSnapshot(async () => {
+    if (!await mayApprove(d, p, sender)) return;
     const pr = await readRunSnapshot(d, p, issue.number);
     // The project is found by the repository's id, the PR by its stored name: both must be the same repository.
     if (!sameRepository(p, pr)) return logError("comment", new Error(`${p.repo}#${issue.number} is in another repository than the comment`));
-    // Any open PR: the approval ends its gespann check, so a required check lets it merge.
-    if (pr.state !== "open") return;
-    if (command === "approve") return approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
-    await testOnRequest(d, p, pr, sender.login, testedSha(body), TEST_ANYWAY.test(body), delivery);
+    const reply = async (text: string) => {
+      await d.github().comment(p.installation_id, p.repo, pr.number, `@${sender.login} ${text}`).catch((err: Error) => logError("command-reply", err));
+    };
+    if (pr.state !== "open") {
+      await reply("This pull request is closed. Use the command on an open pull request.");
+      return;
+    }
+    if (command[1]?.toLowerCase() === "approve") {
+      const sha = APPROVE.exec(body)?.[1]?.toLowerCase();
+      if (sha !== pr.head.sha.toLowerCase()) {
+        const reason = sha ? wrongHead(sha, pr) : commentSyntax;
+        await reply(`gespann did not approve this PR. ${reason} Review the current head and comment:\n\n\`\`\`\n/gespann approve ${pr.head.sha}\n\`\`\``);
+        return;
+      }
+      await approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
+      return;
+    }
+    await testOnRequest(d, p, pr, sender.login, body, reply, delivery);
   }));
 }
 
@@ -1631,9 +1664,14 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, deli
  * commit (a late or repeated delivery), approves nothing and gets the command to copy. A commit the scan
  * calls malicious needs the command with ` anyway` appended. Call inside withPrLock.
  */
-async function testOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, login: string, sha: string | null, anyway: boolean, delivery: string): Promise<void> {
-  if (p.setup !== "ready" || !p.recipe) return;
-  const reply = (text: string) => d.github().comment(p.installation_id, p.repo, pr.number, `@${login} ${text}`).catch((err: Error) => logError("test-reply", err));
+async function testOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, login: string, body: string, reply: (text: string) => Promise<void>, delivery: string): Promise<void> {
+  if (p.setup !== "ready" || !p.recipe) {
+    await reply("gespann did not start. Finish setting up this project before requesting a test.");
+    return;
+  }
+  const test = TEST.exec(body);
+  const sha = test?.[1]?.toLowerCase() ?? null;
+  const wrongSha = sha !== pr.head.sha.toLowerCase();
   if (isFork(pr)) {
     const host = hostRefusal(d.db, p);
     if (host) {
@@ -1641,20 +1679,19 @@ async function testOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, login: str
       await reply(`gespann did not start: ${host}.`);
       return;
     }
-    // A head already approved by its SHA starts or joins its test like any other PR.
-    if (!trustedAuthor(pr) && !approvedToTest(d.db, p, pr)) {
-      if (sha !== pr.head.sha.toLowerCase()) {
-        await waitForMaintainer(d, p, pr, { fork: true, refused: maintainerNeeded(pr), waits: "maintainer" }, true);
-        const named = sha ? `Your comment names \`${sha.slice(0, 12)}\`, but the PR's head is now \`${pr.head.sha.slice(0, 12)}\`. ` : "";
-        // The current head's scan (just made or read by waitForMaintainer) decides whether the command needs `anyway`.
-        const malicious = (await scanFork(d, p, pr)).scan?.level === "malicious";
-        const command = malicious ? `${testCommand(pr)} anyway` : testCommand(pr);
-        const why = malicious ? "Its scan says it looks malicious (see the check), so read it first; the command needs `anyway`. " : "";
-        await reply(`gespann did not start: a PR from a fork is approved per commit. ${named}${why}To test the current head, comment:\n\n\`\`\`\n${command}\n\`\`\``);
-        return;
-      }
+    if (wrongSha) {
+      if (!approvedToTest(d.db, p, pr)) await waitForMaintainer(d, p, pr, { fork: true, refused: maintainerNeeded(pr), waits: "maintainer" }, true);
+      const reason = sha ? wrongHead(sha, pr) : commentSyntax;
+      // The current head's scan (just made or read by waitForMaintainer) decides whether the command needs `anyway`.
+      const malicious = (await scanFork(d, p, pr)).scan?.level === "malicious";
+      const command = malicious ? `${testCommand(pr)} anyway` : testCommand(pr);
+      const why = malicious ? "Its scan says it looks malicious (see the check), so read it first; the command needs `anyway`. " : "";
+      await reply(`gespann did not start: a PR from a fork is approved per commit. ${reason} ${why}To test the current head, comment:\n\n\`\`\`\n${command}\n\`\`\``);
+      return;
+    }
+    if (!approvedToTest(d.db, p, pr)) {
       // A commit the scan calls malicious needs `anyway`: the maintainer saw the findings.
-      if (!anyway) {
+      if (!test?.[2]) {
         const note = await scanFork(d, p, pr);
         if (note.scan?.level === "malicious") {
           await reply(`gespann did not start commit \`${pr.head.sha.slice(0, 12)}\`: its scan says it looks malicious.\n\n${renderScan(note.scan, note.fileUrl, note.command)}`);
@@ -1675,6 +1712,10 @@ async function testOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, login: str
       p = project;
       pr = current;
     }
+  } else if (!test || (sha && wrongSha)) {
+    const reason = sha ? wrongHead(sha, pr) : "Put the command on its own. You can include the full commit SHA or leave it out.";
+    await reply(`gespann did not start. ${reason} To test the current head, comment:\n\n\`\`\`\n${testCommand(pr)}\n\`\`\``);
+    return;
   }
   await queueRun(d, p, pr, false, true, delivery);
 }

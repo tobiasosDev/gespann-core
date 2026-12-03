@@ -227,7 +227,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   if (pull && current && gated(p, pull)) {
     try {
       state = await applyGate(gate, p, pull);
-      gateText = gateLine(state, d.db.hold(p.id, run.pr)?.approved_by);
+      gateText = gateLine(state, d.db.hold(p.id, run.pr)?.approved_by, run.head);
     } catch (err) {
       if (owns) throw err;
       state = gateState(d.db, p, pull);
@@ -363,7 +363,7 @@ async function skipForChecks(d: ReportDeps, started: Project, run: Run, step: Ex
         log(`merge gate: ${err.message}`);
         return null;
       });
-      const line = state === "approved" ? gateLine(state, d.db.hold(p.id, run.pr)?.approved_by) : state ? gateLine("failed") : "";
+      const line = state === "approved" ? gateLine(state, d.db.hold(p.id, run.pr)?.approved_by, run.head) : state ? gateLine("failed", null, run.head) : "";
       const body = runComment(d.config.baseUrl, finished, null, [], line, "", undefined, d.db);
       const commentId = await publishPhase(d.db, run.id, "Publish comment", () => upsertComment(gate, p, run.pr, body)).catch((err: Error) => {
         log(`could not comment on the PR: ${err.message}`);

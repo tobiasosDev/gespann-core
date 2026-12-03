@@ -446,7 +446,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               }
             >
               <p className="mt-2 text-body text-muted-foreground">
-                A PR with the label <Mono>gespann</Mono> stays a draft, which GitHub cannot merge, until its current commit passes. To merge anyway, comment <Mono>/gespann approve</Mono>, click Ready for review, or remove the label. Turning the gate off releases every PR it holds.
+                A PR with the label <Mono>gespann</Mono> stays a draft, which GitHub cannot merge, until its current commit passes. To merge anyway, comment <Mono>/gespann approve &lt;full commit SHA&gt;</Mono>, click Ready for review, or remove the label. Turning the gate off releases every PR it holds.
               </p>
             </Step>
 
