@@ -2,6 +2,12 @@
 
 A recipe tells `gespann verify` how to bring up a production-near copy of one pull request and what the tester agent needs to know about it. It lives in your repo, next to the code it starts, and changes through PRs like the rest.
 
+## Where the recipe comes from
+
+gespann's setup writes a recipe for each project and keeps it, with its scripts, on the server. The repair updates it there when a test finds the copy lacking.
+
+A repository can keep its recipe itself instead: commit `.gespann/verify.yml` and its scripts under `.gespann/` (`$GESPANN_PROJECT` is that folder). Every PR is then tested with the `.gespann/` that PR has, merged onto its base. A PR that changes the copy therefore tests itself on the changed copy. gespann's repair never changes a recipe from the repository: when the copy lacks something, the check stays blocked with its `fix`, and a PR fixes `.gespann/`. A repository without `.gespann/verify.yml` keeps the saved recipe, even when `.gespann/` holds other files.
+
 Check a recipe and see the order it runs in:
 
 ```bash

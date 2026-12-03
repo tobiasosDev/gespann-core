@@ -42,6 +42,8 @@ struct State {
     gap: bool,
     /// With `gap`: the first test also passed one check and failed another.
     mixed: bool,
+    /// The repository keeps its own recipe in `.gespann/verify.yml`.
+    repo_recipe: bool,
     /// The provider fails to delete sandboxes.
     fail_remove: bool,
     /// The test puts a failed check down to the base branch; on the base it fails the same way (true) or passes (false).
@@ -124,6 +126,9 @@ impl Sandboxes for FakeSandboxes {
             ok("{\"ok\":true,\"timeout\":30,\"prompt\":null}\n")
         } else if command.contains("curl -s -o /dev/null") {
             ok("200")
+        } else if command.contains("test -f .gespann/verify.yml") {
+            // Exit 3: the repository keeps no recipe of its own, so the project's saved one applies.
+            if self.state(|s| s.repo_recipe) { ok("") } else { CommandResult { exit_code: Some(3), ..ok("") } }
         } else if command.contains("test -f") && command.contains("state.json") {
             CommandResult { exit_code: Some(1), ..ok("") }
         } else if command.contains("rev-parse --verify") {
@@ -672,6 +677,37 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
     // The published verdict.json is the one that counts.
     let published = w.sb.state(|s| s.files.get(&format!("{again}/out/verdict.json")).map(|b| String::from_utf8_lossy(b).into_owned())).expect("verdict.json");
     assert_eq!(serde_json::from_str::<serde_json::Value>(&published).unwrap(), verdict["verdict"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_recipe_is_used_as_the_pr_has_it_and_the_repair_leaves_it_alone() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.gap = true;
+        s.mixed = true;
+        s.repo_recipe = true;
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
+    let dir = format!("{SB}/gespann/repo-recipe");
+    assert_eq!(w.sb.executed(&format!("cp -a .gespann/. '{dir}'/")), 1, "the PR's .gespann/ was copied once");
+    assert_eq!(w.sb.started(&format!("verify prepare --recipe {dir}/verify.yml ")), 1, "the copy came up with the PR's recipe: {log}");
+    assert_eq!(w.sb.started("verify prepare --recipe /sb/1/gespann/project/verify.yml"), 0, "never with the saved one");
+    // Nothing the run empties later holds the copied recipe (each attempt empties its run dir).
+    let wiped: Vec<String> = w.sb.state(|s| s.execs.iter().filter_map(|c| c.strip_prefix("rm -rf ").map(|r| r.split_whitespace().next().unwrap_or("").trim_matches('\'').to_string())).collect());
+    assert!(!wiped.is_empty(), "the attempts empty their dirs");
+    assert!(wiped.iter().all(|w| !dir.starts_with(w.as_str())), "{wiped:?} would delete {dir}");
+    assert_eq!(w.sb.started("repair-prompt.txt"), 0, "no repair of a recipe from the repository: {log}");
+    assert!(log.contains("recipe: .gespann/verify.yml of this PR"), "{log}");
+    assert!(log.contains("so a PR fixes the copy there"), "{log}");
+    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 1, "no repair saved a new version (the repair test ends at 2)");
+    let (outcome, verdict) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("FAIL"));
+    let results: Vec<&str> = verdict["verdict"]["checks"].as_array().unwrap().iter().map(|c| c["result"].as_str().unwrap()).collect();
+    assert_eq!(results, ["pass", "fail", "blocked"]);
 }
 
 /// The run's outcome and judged verdict as the job stored them.

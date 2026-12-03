@@ -1,0 +1,30 @@
+import { readFileSync } from 'node:fs';
+import { parseRecipe } from '/app/dist/verify/recipe.js';
+import { quoteEntries, quoteProxySupported, quoteRecordingDir, quoteUpstream } from './fixture-quote.mjs';
+
+export function fixtureRecipe() {
+  const recipe = readFileSync('/acceptance/fixture-recipe.yml', 'utf8');
+  let access = '\naccess:\n  - name: DEMO_PROVIDER_KEY\n    about: Demo quote provider\n    paths: ["provider-client.mjs"]\n';
+  if (quoteProxySupported) {
+    for (const { name, about, url, live } of Object.values(quoteEntries)) {
+      access += `  - name: ${name}
+    about: ${about}
+    paths: ["provider-client.mjs"]
+    proxy:
+      upstream: ${quoteUpstream}
+      url: ${url}
+      auth: bearer
+      recordings: ${quoteRecordingDir}
+      live: ${live}
+      budget: 2
+`;
+    }
+    return recipe + access;
+  }
+  try {
+    const parsed = parseRecipe(recipe + access);
+    return parsed.access?.some((entry) => entry.name === 'DEMO_PROVIDER_KEY') ? recipe + access : recipe;
+  } catch {
+    return recipe;
+  }
+}

@@ -1,0 +1,11 @@
+version: 1
+trigger:
+  paths: ["**"]
+services:
+  - name: Lite demo site
+    run: 'exec node site.mjs'
+    ready: 'grep -q "^DEMO_URL=" "$GESPANN_ENV"'
+env:
+  up: 'curl --fail --silent "$DEMO_URL" >/dev/null'
+  down: ':'
+  url: $DEMO_URL
