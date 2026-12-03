@@ -280,3 +280,13 @@ test("CI recovery holds a write lock from its claim through creation of the repl
   assert.equal(fixture.db.runsOfPr(1, 4).length, 2);
   assert.equal(lockHeld, true);
 });
+
+test("CI recovery leaves closed snapshots to PR state reconciliation", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  await t.ask();
+  t.pull.state = "closed";
+  t.setChecks(otherChecks([run("build", "completed", "success")], []));
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.deepEqual(t.db.closedPrs(1), []);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1);
+});

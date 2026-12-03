@@ -1443,11 +1443,7 @@ export async function recoverCiSkippedRuns(d: AppDeps, after: number): Promise<n
       const failed = failedCiNames(run);
       if (!failed.length || !failed.every((name) => checks.successful?.includes(name))) return;
       const before = await d.github().pull(p.installation_id, p.repo, run.pr);
-      if (!sameRepository(p, before)) return;
-      if (before.state !== "open") {
-        recordPrState(d.db, p.id, before);
-        return;
-      }
+      if (!sameRepository(p, before) || before.state !== "open") return;
       const project = d.db.project(p.id);
       if (!project?.active || project.setup !== "ready" || !project.recipe) return;
       const fromRecipe = recipeTrigger(project.recipe);
