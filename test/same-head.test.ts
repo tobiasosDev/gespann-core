@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Worker } from "node:worker_threads";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
@@ -60,9 +61,10 @@ class SlowGithub {
   }
 }
 
-function setup() {
+function setup(shared = false) {
   const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-same-head-")), ADMIN_TOKEN: "adm" });
-  const db = new Db(":memory:");
+  const path = join(config.dataDir, "test.sqlite");
+  const db = new Db(shared ? path : ":memory:");
   db.setSetting("github_app", JSON.stringify({ appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" }));
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
@@ -80,7 +82,7 @@ function setup() {
     assert.equal(res.status, 200);
     return ((await res.json()) as { runId: number }).runId;
   };
-  return { db, gh, webhook, start, runs: () => db.runsOfPr(id, 7, 50) };
+  return { db, gh, webhook, start, path, config, id, runs: () => db.runsOfPr(id, 7, 50) };
 }
 
 
@@ -144,4 +146,84 @@ test("a finished head can be tested again, and a newer head still replaces the r
       [first, "done"],
     ],
   );
+});
+
+for (const change of ["push", "retarget"] as const) {
+  test(`a webhook cannot queue an obsolete snapshot after a ${change} during its changed-files read`, async () => {
+    const { gh, webhook, start, runs } = setup();
+    let entered!: () => void;
+    let release!: (files: string[]) => void;
+    const readingFiles = new Promise<void>((resolve) => { entered = resolve; });
+    const files = new Promise<string[]>((resolve) => { release = resolve; });
+    gh.changedFiles = () => {
+      entered();
+      return files;
+    };
+    const delivery = webhook("opened");
+    await readingFiles;
+
+    gh.current = change === "push" ? pr("c".repeat(40)) : { ...pr(), base: { ...pr().base, ref: "develop" } };
+    const manual = start();
+    release(["src/a.ts"]);
+    const [id] = await Promise.all([manual, delivery]);
+    assert.deepEqual(runs().map((run) => [run.id, run.head, run.base_ref, run.status]), [[id, gh.current.head.sha, gh.current.base.ref, "queued"]]);
+    assert.equal(gh.checks, 1);
+    assert.deepEqual(gh.cancelled, []);
+  });
+}
+
+for (const blockedRead of [1, 2]) test(`webhook read ${blockedRead} cannot supersede a run started by another server`, { timeout: 10_000 }, async (t) => {
+  const { db, gh, webhook, path, config, id, runs } = setup(true);
+  let seen!: () => void;
+  let release!: (pr: PullRequest) => void;
+  const reading = new Promise<void>((resolve) => { seen = resolve; });
+  const stale = new Promise<PullRequest>((resolve) => { release = resolve; });
+  let reads = 0;
+  gh.pull = async () => {
+    if (++reads !== blockedRead) return gh.current;
+    seen();
+    return stale;
+  };
+  const delivery = webhook("opened");
+  await reading;
+  const newer = pr("c".repeat(40));
+  gh.current = newer;
+
+  const worker = new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads");
+    (async () => {
+      const { createApp } = await import(workerData.app);
+      const { Db } = await import(workerData.db);
+      const db = new Db(workerData.path);
+      const server = createApp({
+        config: workerData.config, db,
+        github: () => ({ pull: async () => workerData.pr, createCheck: async () => 99 }),
+        githubReady: () => true,
+      });
+      const response = await server.request(workerData.route, {
+        method: "POST", body: JSON.stringify({ pr: 7 }),
+        headers: { Authorization: "Bearer adm", "content-type": "application/json" },
+      });
+      parentPort.postMessage({ status: response.status, body: await response.json() });
+      db.sql.close();
+    })().catch((err) => { throw err; });
+  `, { eval: true, workerData: {
+    app: new URL("../src/server/app.ts", import.meta.url).href,
+    db: new URL("../src/server/db.ts", import.meta.url).href,
+    path, config, pr: newer, route: `/ops/projects/${id}/runs`,
+  } });
+  t.after(async () => {
+    await worker.terminate();
+    db.sql.close();
+    rmSync(config.dataDir, { force: true, recursive: true });
+  });
+  const result = await new Promise<{ status: number; body: { runId: number } }>((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+  });
+  assert.equal(result.status, 200);
+  release(blockedRead === 1 ? { ...pr(), base: { ...pr().base, ref: "old" } } : pr());
+  await delivery;
+  assert.deepEqual(runs().map((run) => [run.id, run.head, run.status]), [[result.body.runId, newer.head.sha, "queued"]]);
+  assert.ok(reads > 2, "a stale generation forces a fresh GitHub read");
 });

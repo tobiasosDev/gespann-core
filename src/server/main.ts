@@ -1,10 +1,11 @@
 import { serve as listen } from "@hono/node-server";
-import { createApp, githubApp, sealStoredGithubApp } from "./app.ts";
+import { createApp, githubApp, sealStoredGithubApp, startCiRecovery } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { AGENT_READY, Db } from "./db.ts";
 import { capFor, loadServerModule, priorityFor } from "./extension.ts";
 import { Github } from "./github.ts";
 import { createMailer } from "./mail.ts";
+import { startGateReconciliation } from "./gate.ts";
 import { startPrSync } from "./pulls.ts";
 import { startWeeklyReports } from "./report.ts";
 import { startMediaSweep } from "./retention.ts";
@@ -30,14 +31,19 @@ export async function serve(): Promise<void> {
   if (serverModule) console.log(JSON.stringify({ level: "info", message: `server module: ${serverModule.name}` }));
   const mailer = createMailer(config.mail);
   console.log(JSON.stringify({ level: "info", message: config.mail.smtpUrl ? `mail: over ${new URL(config.mail.smtpUrl).hostname} from ${config.mail.from}` : "mail: off (no SMTP_URL), mails only go to this log" }));
-  const app = createApp({ config, db, github, githubReady: () => !!githubApp(config, db), module: serverModule, mailer });
+  const deps = { config, db, github, githubReady: () => !!githubApp(config, db), module: serverModule, mailer };
+  const app = createApp(deps);
   // Lite has no GitHub App: no PR closes, so there is nothing to sync and no media to sweep by PR.
-  if (!config.lite) startPrSync({ db, github });
+  if (!config.lite) {
+    startPrSync({ db, github });
+    startCiRecovery(deps);
+  }
   // The orchestrator cannot ask the server module: caps and priorities go into the database (every 10 s, plans change rarely).
   const publish = () => db.publishJobCaps((owner) => capFor(serverModule, owner)?.jobs ?? null, (owner) => priorityFor(serverModule, owner));
   publish();
   setInterval(publish, 10_000).unref();
   startWeeklyReports({ db, baseUrl: config.baseUrl, mailer });
+  if (!config.lite) startGateReconciliation({ db, github, baseUrl: config.baseUrl }, () => !!githubApp(config, db));
   if (!config.lite) startMediaSweep({ db, github, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });
   listen({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }, (info) => {
     console.log(JSON.stringify({ level: "info", message: `gespann listening on ${info.port}`, baseUrl: config.baseUrl }));
