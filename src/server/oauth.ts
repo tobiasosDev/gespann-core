@@ -4,7 +4,7 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { html } from "hono/html";
 import type { Env } from "./app.ts";
 import type { Config } from "./config.ts";
-import { ACCESS_SECONDS, type Db, type User } from "./db.ts";
+import { ACCESS_SECONDS, type Db, type OAuthScope, type User } from "./db.ts";
 import { boundedBody } from "./request-body.ts";
 
 /**
@@ -15,7 +15,13 @@ import { boundedBody } from "./request-body.ts";
  * id carries its own name and redirect URIs, signed with SESSION_SECRET, so registering writes nothing.
  */
 
-export const SCOPE = "read";
+const SCOPES = ["read", "write"];
+
+function parseScope(value: string): OAuthScope | null {
+  const scopes = new Set(value.trim().split(/ +/));
+  if (!scopes.has("read") || [...scopes].some((scope) => !SCOPES.includes(scope))) return null;
+  return scopes.has("write") ? "read write" : "read";
+}
 const CODE_SECONDS = 300;
 const OAUTH_BODY_BYTES = 16 * 1024;
 const NEXT_COOKIE = "gs_next";
@@ -24,6 +30,7 @@ interface Client {
   id: string;
   name: string;
   redirects: string[];
+  scope: OAuthScope;
 }
 
 interface Grant {
@@ -32,6 +39,7 @@ interface Grant {
   userId: number;
   redirect: string;
   challenge: string;
+  scope: OAuthScope;
   expires: number;
 }
 
@@ -83,8 +91,8 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionD
     const want = Buffer.from(sign(m[1]!));
     if (!timingSafeEqual(want, Buffer.from(m[2]!))) return null;
     try {
-      const { n, r } = JSON.parse(Buffer.from(m[1]!, "base64url").toString()) as { n: string; r: string[] };
-      return { id, name: n, redirects: r };
+      const { n, r, s } = JSON.parse(Buffer.from(m[1]!, "base64url").toString()) as { n: string; r: string[]; s?: OAuthScope };
+      return { id, name: n, redirects: r, scope: s ?? "read write" };
     } catch {
       return null;
     }
@@ -107,7 +115,7 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionD
 
   const protectedResource = (c: Context) => {
     cors(c);
-    return c.json({ resource, authorization_servers: [base], scopes_supported: [SCOPE], bearer_methods_supported: ["header"], resource_name: "gespann" });
+    return c.json({ resource, authorization_servers: [base], scopes_supported: SCOPES, bearer_methods_supported: ["header"], resource_name: "gespann" });
   };
   app.get("/.well-known/oauth-protected-resource", protectedResource);
   app.get("/.well-known/oauth-protected-resource/mcp", protectedResource);
@@ -118,7 +126,7 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionD
       authorization_endpoint: `${base}/oauth/authorize`,
       token_endpoint: `${base}/oauth/token`,
       registration_endpoint: `${base}/oauth/register`,
-      scopes_supported: [SCOPE],
+      scopes_supported: SCOPES,
       response_types_supported: ["code"],
       grant_types_supported: ["authorization_code", "refresh_token"],
       token_endpoint_auth_methods_supported: ["none"],
@@ -133,7 +141,7 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionD
 
   // RFC 7591 dynamic client registration. Public clients only.
   app.post("/oauth/register", oauthBody, async (c) => {
-    let body: { redirect_uris?: unknown; client_name?: unknown };
+    let body: { redirect_uris?: unknown; client_name?: unknown; scope?: unknown };
     try {
       body = await c.req.json();
     } catch {
@@ -143,16 +151,21 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionD
     if (!Array.isArray(redirects) || !redirects.length || redirects.length > 5 || !redirects.every((r) => typeof r === "string" && r.length <= 500 && redirectAllowed(r)))
       return oauthError(c, 400, "invalid_redirect_uri", "redirect_uris: 1 to 5 https, loopback http or app-scheme URIs without a fragment");
     const name = (typeof body.client_name === "string" ? body.client_name.trim() : "").slice(0, 60) || "MCP client";
-    const payload = b64(JSON.stringify({ n: name, r: redirects }));
+    const scope = body.scope === undefined ? "read write" : typeof body.scope === "string" ? parseScope(body.scope) : null;
+    if (!scope) return oauthError(c, 400, "invalid_client_metadata", "scope must be read or read write");
+    // Keep the signed ID stable for clients registered before scopes.
+    const payload = b64(JSON.stringify({ n: name, r: redirects, ...(scope === "read" ? { s: scope } : {}) }));
     const id = `gsc_${payload}.${sign(payload)}`;
     cors(c);
     return c.json(
-      { client_id: id, client_id_issued_at: Math.floor(Date.now() / 1000), client_name: name, redirect_uris: redirects, grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", scope: SCOPE },
+      { client_id: id, client_id_issued_at: Math.floor(Date.now() / 1000), client_name: name, redirect_uris: redirects, grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", scope },
       201,
     );
   });
 
-  type Ask = { client: Client; redirect: string; state: string | undefined; challenge: string };
+  type Ask = { client: Client; redirect: string; state: string | undefined; challenge: string; scope: OAuthScope };
+  const consentToken = (sid: string | null, ask: Ask) =>
+    sign(JSON.stringify(["consent", sid, ask.client.id, ask.redirect, ask.state, ask.challenge, ask.scope]));
   /**
    * Checks an authorization request. Problems are shown to the user, never redirected: anyone can
    * register a client, so an error redirect would make gespann an open redirector (RFC 9700 4.11.2).
@@ -165,7 +178,9 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; sessionD
     if (q.response_type !== "code") return { page: `${client.name} asked for an unsupported response type (only response_type=code).` };
     if (!q.code_challenge || !CHALLENGE.test(q.code_challenge) || q.code_challenge_method !== "S256") return { page: `${client.name} did not send a PKCE S256 challenge, which gespann requires.` };
     if (!resourceOk(q.resource)) return { page: `${client.name} asked for access to ${q.resource ?? ""}; gespann can only grant ${resource}.` };
-    return { client, redirect, state: q.state, challenge: q.code_challenge };
+    const scope = parseScope(q.scope ?? "read");
+    if (!scope || (scope === "read write" && client.scope === "read")) return { page: `${client.name} asked for an unsupported scope. Use read, or register for read write to request write access.` };
+    return { client, redirect, state: q.state, challenge: q.code_challenge, scope };
   };
 
   const page = (c: Context, status: 200 | 400, body: ReturnType<typeof html>, formTarget?: string) => {
@@ -202,15 +217,17 @@ button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:fle
     const q = c.req.query();
     const to = new URL(ask.redirect);
     const where = to.protocol === "http:" && LOOPBACK.has(to.hostname) ? "an app on this computer" : to.protocol === "https:" ? to.host : `the app behind ${to.protocol}//`;
-    const hidden = (["client_id", "redirect_uri", "response_type", "code_challenge", "code_challenge_method", "state", "resource"] as const).map((k) => (q[k] === undefined ? "" : html`<input type="hidden" name="${k}" value="${q[k]}">`));
+    const hidden = (["client_id", "redirect_uri", "response_type", "code_challenge", "code_challenge_method", "state", "resource", "scope"] as const).map((k) => (q[k] === undefined ? "" : html`<input type="hidden" name="${k}" value="${q[k]}">`));
     return page(
       c,
       200,
       html`<div class="who">${user.avatar ? html`<img src="${user.avatar}" alt="">` : ""}Signed in to gespann as <b>${user.login}</b></div>
 <h1>Allow <b>${ask.client.name}</b> to use gespann for you?</h1>
-<ul><li>Status, issues, review text, screenshots and recordings of runs</li><li>Rerun a pull request, at most 3 times per commit</li><li>Set gespann up: add a repository you can access, start your tester&#39;s sign-in (you confirm it with a code), prepare a project and turn its PR testing on. Keys are never asked for.</li><li>Only the projects you can see</li><li>It cannot turn testing off, cancel or approve anything</li></ul>
+<ul><li>Status, issues, review text, screenshots and recordings of runs</li>
+${ask.scope === "read write" ? html`<li>Rerun a pull request, at most 3 times per commit</li><li>Set gespann up: add a repository you can access, start your tester&#39;s sign-in (you confirm it with a code), prepare a project and turn its PR testing on. Keys are never asked for.</li><li>It cannot turn testing off, cancel or approve anything</li>` : ""}
+<li>Only the projects you can see</li></ul>
 <p>After you allow it, your browser goes back to ${where}. You can revoke it under Settings → Agent access.</p>
-<form method="post" action="/oauth/authorize">${hidden}<input type="hidden" name="csrf" value="${sign(`csrf:${c.get("session")}`)}">
+<form method="post" action="/oauth/authorize">${hidden}<input type="hidden" name="csrf" value="${consentToken(c.get("session"), ask)}">
 <div class="row"><button type="submit" name="decision" value="deny">Cancel</button><button class="go" type="submit" name="decision" value="allow">Allow</button></div></form>`,
       ask.redirect,
     );
@@ -226,7 +243,7 @@ button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:fle
     if ("page" in ask) return page(c, 400, html`<h1>Sign-in link not valid</h1><p>${ask.page}</p>`);
     const user = c.get("user");
     const sid = c.get("session");
-    if (!fresh(user) || !sid || form.csrf !== sign(`csrf:${sid}`)) return retryConsent(c);
+    if (!fresh(user) || !sid || form.csrf !== consentToken(sid, ask)) return retryConsent(c);
     const u = new URL(ask.redirect);
     if (ask.state) u.searchParams.set("state", ask.state);
     u.searchParams.set("iss", base);
@@ -237,7 +254,7 @@ button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:fle
     }
     for (const [k, g] of codes) if (g.expires < Date.now()) codes.delete(k);
     const code = randomBytes(32).toString("base64url");
-    codes.set(b64(sha256(code)), { client: ask.client.id, name: ask.client.name, userId: user.id, redirect: ask.redirect, challenge: ask.challenge, expires: Date.now() + CODE_SECONDS * 1000 });
+    codes.set(b64(sha256(code)), { client: ask.client.id, name: ask.client.name, userId: user.id, redirect: ask.redirect, challenge: ask.challenge, scope: ask.scope, expires: Date.now() + CODE_SECONDS * 1000 });
     u.searchParams.set("code", code);
     return c.redirect(u.toString());
   });
@@ -249,7 +266,10 @@ button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:fle
     const client = clientOf(f("client_id"));
     if (!client) return oauthError(c, 401, "invalid_client", "unknown client_id; register again");
     if (!resourceOk(f("resource") || undefined)) return oauthError(c, 400, "invalid_target", `the resource has to be ${resource}`);
-    let issued: { access: string; refresh: string };
+    let issued: { access: string; refresh: string; scope: OAuthScope };
+    const askedScope = f("scope");
+    const requested = askedScope ? parseScope(askedScope) : undefined;
+    if (requested === null) return oauthError(c, 400, "invalid_scope", "scope must be read or read write");
     if (f("grant_type") === "authorization_code") {
       const key = b64(sha256(f("code")));
       const g = codes.get(key);
@@ -257,10 +277,12 @@ button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:fle
       if (!g || g.expires < Date.now() || g.client !== client.id) return oauthError(c, 400, "invalid_grant", "the code is unknown, used or expired");
       if (f("redirect_uri") && f("redirect_uri") !== g.redirect) return oauthError(c, 400, "invalid_grant", "redirect_uri differs from the authorization request");
       if (!VERIFIER.test(f("code_verifier")) || b64(sha256(f("code_verifier"))) !== g.challenge) return oauthError(c, 400, "invalid_grant", "code_verifier does not match the code_challenge");
-      issued = db.createOAuthToken(g.userId, client.id, g.name);
+      if (requested && requested !== g.scope) return oauthError(c, 400, "invalid_scope", "the scope differs from the authorization request");
+      issued = db.createOAuthToken(g.userId, client.id, g.name, g.scope);
     } else if (f("grant_type") === "refresh_token") {
       // Repository access is re-checked with GitHub at sign-in; a stale list sends the user there.
-      const r = db.refreshOAuthToken(f("refresh_token"), client.id, fresh);
+      const r = db.refreshOAuthToken(f("refresh_token"), client.id, fresh, requested);
+      if (r === "scope") return oauthError(c, 400, "invalid_scope", "the scope exceeds the original grant; reconnect your agent to request write access");
       if (r === "unknown") return oauthError(c, 400, "invalid_grant", "the refresh token is unknown, revoked or expired; sign in again");
       if (r === "denied") return oauthError(c, 400, "invalid_grant", `sign in to gespann again: repository access is re-checked with GitHub every ${d.sessionDays} days`);
       issued = r;
@@ -269,7 +291,7 @@ button.go{background:#ededed;color:#0a0a0a;border-color:#ededed}.who{display:fle
     }
     cors(c);
     c.header("Cache-Control", "no-store");
-    return c.json({ access_token: issued.access, token_type: "Bearer", expires_in: ACCESS_SECONDS, refresh_token: issued.refresh, scope: SCOPE });
+    return c.json({ access_token: issued.access, token_type: "Bearer", expires_in: ACCESS_SECONDS, refresh_token: issued.refresh, scope: issued.scope });
   });
 }
 
