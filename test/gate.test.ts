@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { judge } from "../src/verify/verdict.ts";
 import { Hono } from "hono";
 import { createApp, sendFile } from "../src/server/app.ts";
 import { renderComment } from "../src/server/comment.ts";
 import { loadConfig } from "../src/server/config.ts";
-import { Db } from "../src/server/db.ts";
-import { applyGate, gateLine } from "../src/server/gate.ts";
+import { Db, type Project } from "../src/server/db.ts";
+import { applyGate, gateLine, withPrLock } from "../src/server/gate.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
-import { judge } from "../src/verify/verdict.ts";
-import { checkConclusion } from "../src/server/jobs.ts";
+import { checkConclusion, report } from "../src/server/jobs.ts";
 
 const RECIPE = `
 version: 1
@@ -71,14 +71,18 @@ class FakeGithub {
   }
 }
 
-function setup() {
+function setup(shared = false) {
   const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-gate-")) });
-  const db = new Db(":memory:");
+  const path = join(config.dataDir, "test.sqlite");
+  const db = new Db(shared ? path : ":memory:");
   const app = { appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" };
   db.setSetting("github_app", JSON.stringify(app));
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
   db.updateProject(id, { setup: "ready", active: 1, recipe: RECIPE, gate: 1 });
+  db.setRepos(u.id, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: true, default_branch: "main" }]);
+  const session = "s".repeat(64);
+  db.createSession(session, u.id);
   const gh = new FakeGithub();
   const github = () => gh as unknown as Github;
   const tasks: Promise<void>[] = [];
@@ -89,11 +93,79 @@ function setup() {
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": event, "x-hub-signature-256": sig } })).status, 202);
     await Promise.all(tasks.splice(0));
   };
-  return { db, gh, github, send, project: () => db.project(id)! };
+  const settings = (name: string, value: object) => server.request(`/api/projects/${id}/${name}`, {
+    method: "POST",
+    headers: { Cookie: `gs=${session}`, "x-gespann": "1", "Content-Type": "application/json" },
+    body: JSON.stringify(value),
+  });
+  return { db, gh, github, send, config, path, settings, switchOff: () => settings("gate", { gate: false }), project: () => db.project(id)! };
 }
 
 const person = { login: "tobi", type: "User" };
 const bot = { login: "gespann-test[bot]", type: "Bot" };
+
+function signal() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+for (const [setting, body] of [["gate", { gate: false }], ["branches", { branches: ["release"] }]] as const) {
+  test(`changing ${setting} during the webhook's first pull prevents the hold`, async () => {
+    const { db, gh, send, settings, project } = setup();
+    const started = signal();
+    const resume = signal();
+    gh.current = pr({ labels: [{ name: "gespann" }] });
+    gh.pull = async () => {
+      started.resolve();
+      await resume.promise;
+      return gh.current;
+    };
+    const delivery = send("pull_request", { action: "labeled", label: { name: "gespann" }, pull_request: gh.current, sender: person });
+    await started.promise;
+    try {
+      assert.equal((await settings(setting, body)).status, 200);
+    } finally {
+      resume.resolve();
+    }
+    await delivery;
+    await withPrLock(project(), 7, async () => {});
+    assert.equal(gh.current.draft, false);
+    assert.ok(!db.hold(project().id, 7)?.held);
+    assert.deepEqual(gh.calls, []);
+  });
+
+  test(`changing ${setting} while GitHub converts the PR to draft repairs the late hold`, async () => {
+    const { db, gh, github, settings, project } = setup();
+    const p = project();
+    const started = signal();
+    const resume = signal();
+    const setDraft = gh.setDraft.bind(gh);
+    gh.setDraft = async (installation, node, draft) => {
+      if (draft) {
+        started.resolve();
+        await resume.promise;
+      }
+      await setDraft(installation, node, draft);
+    };
+    gh.current = pr({ labels: [{ name: "gespann" }] });
+    // Separate processes have independent PR locks. Let the settings handler finish first.
+    const hold = applyGate({ db, github, baseUrl: "https://x" }, p, gh.current);
+    await started.promise;
+    try {
+      assert.equal((await settings(setting, body)).status, 200);
+      await withPrLock(p, 0, async () => {});
+      await withPrLock(p, 7, async () => {});
+      assert.equal(db.hold(p.id, 7)?.held, 0);
+    } finally {
+      resume.resolve();
+    }
+    assert.equal(await hold, "off");
+    assert.equal(gh.current.draft, false);
+    assert.equal(db.hold(p.id, 7)?.held, 0);
+    assert.deepEqual(gh.calls, ["draft", "ready"]);
+  });
+}
 
 test("merge gate: the label holds the PR as a draft until its head passes", async () => {
   const { db, gh, github, send, project } = setup();
@@ -382,4 +454,115 @@ test("merge gate: only the project's gate lets a FAIL fail the check, whatever t
   assert.equal(checkConclusion({ ...fail, gate: true, approved: true }), "neutral", "a person released this head");
   assert.equal(checkConclusion({ ...fail, gate: true, tested: false }), "neutral", "gespann could not test");
   assert.equal(checkConclusion({ outcome: "PASS", tested: true, gate: false, approved: false }), "success");
+});
+
+test("switching the merge gate off turns a finished FAIL check neutral, including PRs without a hold", async () => {
+  const { db, gh, github, config, switchOff, project } = setup();
+  const { withPrLock } = await import("../src/server/gate.ts");
+  const p = project();
+  const pr = gh.current;
+  const id = db.createRun({ project_id: p.id, pr: pr.number, title: "t", head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token: "0".repeat(32) });
+  const judged = judge(JSON.stringify({ verdict: "FAIL", summary: "The total is wrong.", checks: [{ expect: "Total is 10", observed: "Total is 9", result: "fail", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
+  db.updateRun(id, { status: "done", outcome: "FAIL", verdict: JSON.stringify(judged), check_run_id: 12 });
+  await report({ db, github, config }, p, db.run_(id)!, judged, ["a.png"], () => {});
+  assert.equal(gh.checks.at(-1)?.conclusion, "failure");
+  assert.equal(db.hold(p.id, pr.number)?.held, 0);
+
+  assert.equal((await switchOff()).status, 200);
+  await withPrLock(p, pr.number, async () => {});
+  assert.deepEqual(gh.checks.at(-1), { id: 12, conclusion: "neutral", title: undefined });
+  assert.equal(db.run_(id)?.outcome, "FAIL");
+  assert.equal(db.run_(id)?.verdict, JSON.stringify(judged));
+});
+
+function seedFailedCheck(db: Db, p: Project, pull: PullRequest): void {
+  const id = db.createRun({ project_id: p.id, pr: pull.number, title: pull.title, head: pull.head.sha, base: pull.base.sha, base_ref: pull.base.ref, token: "failed-check" });
+  db.updateRun(id, { status: "done", outcome: "FAIL", verdict: "{}", check_run_id: 12 });
+}
+
+test("a failed gate-off PATCH is retried from the database after restart", async (t) => {
+  const { db, gh, github, config, path, switchOff, project } = setup(true);
+  const gate = await import("../src/server/gate.ts");
+  const p = project();
+  seedFailedCheck(db, p, gh.current);
+  const update = gh.updateCheck.bind(gh);
+  let attempts = 0;
+  gh.updateCheck = async (...args) => {
+    if (++attempts === 1) throw new Error("GitHub 502");
+    await update(...args);
+  };
+  assert.equal((await switchOff()).status, 200);
+  await gate.withPrLock(p, gh.current.number, async () => {});
+  assert.equal(attempts, 1);
+  const restarted = new Db(path);
+  t.after(() => {
+    restarted.sql.close();
+    db.sql.close();
+    rmSync(config.dataDir, { force: true, recursive: true });
+  });
+  const deps = { db: restarted, github, baseUrl: config.baseUrl };
+  // The startup sweep has no in-memory state from the request.
+  await gate.reconcileGateReleases(deps);
+  assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
+  await gate.reconcileGateReleases(deps);
+  assert.equal(attempts, 2, "successful delivery clears the retry");
+});
+
+test("gate-off repairs a failed approval PATCH and publishes the approval output", async () => {
+  const { db, gh, github, config, switchOff, project } = setup();
+  const { approve, withPrLock } = await import("../src/server/gate.ts");
+  const p = project();
+  seedFailedCheck(db, p, gh.current);
+  const update = gh.updateCheck.bind(gh);
+  gh.updateCheck = async () => { throw new Error("GitHub 502"); };
+  await assert.rejects(approve({ db, github, baseUrl: config.baseUrl }, p, gh.current, "tobi"), /GitHub 502/);
+  gh.updateCheck = update;
+  assert.equal((await switchOff()).status, 200);
+  await withPrLock(p, gh.current.number, async () => {});
+  assert.deepEqual(gh.checks.at(-1), { id: 12, conclusion: "neutral", title: "Approved by @tobi without a passing test" });
+});
+
+for (const late of [false, true]) {
+  test(`a gate-off check stays neutral when an in-flight report arrives ${late ? "last" : "first"}`, async (t) => {
+    const { db, gh, github, config, path, project } = setup(true);
+    const second = new Db(path);
+    t.after(() => { second.sql.close(); db.sql.close(); rmSync(config.dataDir, { recursive: true, force: true }); });
+    // Separate module instance gives the second server its own process-local PR locks.
+    const gate = await import(new URL("../src/server/gate.ts?other-server", import.meta.url).href) as typeof import("../src/server/gate.ts");
+    const p = project();
+    seedFailedCheck(db, p, gh.current);
+    const judged = judge(JSON.stringify({ verdict: "FAIL", summary: "Wrong total.", checks: [{ expect: "10", observed: "9", result: "fail", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
+    const run = db.runsOfPr(p.id, 7)[0]!;
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>((r) => { entered = r; });
+    const blocked = new Promise<void>((r) => { release = r; });
+    const patch = gh.updateCheck.bind(gh);
+    gh.updateCheck = async (...args) => {
+      if (args[3].conclusion === "failure") { entered(); await blocked; }
+      await patch(...args);
+    };
+    const reporting = report({ db, github, config }, p, run, judged, ["a.png"], () => {});
+    await started;
+    second.setProjectGate(p.id, false);
+    const deps = { db: second, github, baseUrl: config.baseUrl };
+    if (late) await gate.reconcileGateReleases(deps);
+    release();
+    await reporting;
+    await gate.reconcileGateReleases(deps);
+    assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
+    assert.deepEqual(second.gateReleaseRequests(), []);
+  });
+}
+
+test("disabling the gate while closed repairs the same check for a later reopen", async () => {
+  const { db, gh, github, project, config } = setup();
+  const p = project();
+  seedFailedCheck(db, p, gh.current);
+  gh.current.state = "closed";
+  db.setProjectGate(p.id, false);
+  const gate = await import("../src/server/gate.ts");
+  await gate.reconcileGateReleases({ db, github, baseUrl: config.baseUrl });
+  gh.current.state = "open";
+  await gate.reconcileGateReleases({ db, github, baseUrl: config.baseUrl });
+  assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
 });
