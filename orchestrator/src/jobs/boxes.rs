@@ -73,9 +73,15 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
     // A sandbox deleted by hand, or made by the provider the instance used before, is replaced.
     while let Some(s) = slot.clone() {
         if sb.exists(&s.sandbox_id).await? {
-            break;
+            // A resumed job may still have commands in this sandbox. Switch images on a new job.
+            if cx.job.restarts != 0 || sb.matches_image(&s.sandbox_id).await? {
+                break;
+            }
+            cx.log(&format!("sandbox {} is from an earlier Lite build; replacing it", s.sandbox_id));
+            sb.remove(&s.sandbox_id).await?;
+        } else {
+            cx.log(&format!("sandbox {} no longer exists on {}; creating a new one", s.sandbox_id, sb.kind()));
         }
-        cx.log(&format!("sandbox {} no longer exists on {}; creating a new one", s.sandbox_id, sb.kind()));
         db.drop_slot_if(s.id, &s.sandbox_id)?;
         slot = take()?;
     }
@@ -132,10 +138,21 @@ fn replace_runs(s: &str) -> String {
     out
 }
 
-/// The sandbox runs gespann at `GESPANN_REF`; then the provider's own job script, if it has one.
+/// Lite uses its image runner by default; other installs (or an explicit ref) use Git.
 async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     let home = cx.sb().home(&b.id);
-    let mut script = vec![install_script(&cx.ctx.cfg.gespann_ref, &b.core, "https://github.com/tobiasosDev/gespann-core.git", "\"$(npm prefix -g)/bin/gespann\"")];
+    let mut script = vec![if cx.ctx.cfg.lite_bundled_runner {
+        format!(
+            "set -e; mkdir -p {} \"$NPM_CONFIG_PREFIX/bin\"; test -x /usr/local/bin/gespann-lite-runner; rm -f \"$NPM_CONFIG_PREFIX/bin/gespann\"; ln -s /usr/local/bin/gespann-lite-runner \"$NPM_CONFIG_PREFIX/bin/gespann\"",
+            q(&b.gespann)
+        )
+    } else {
+        // Switching to an explicit ref must not write through the link to the image runner.
+        format!(
+            "[ ! -L \"$NPM_CONFIG_PREFIX/bin/gespann\" ] || rm \"$NPM_CONFIG_PREFIX/bin/gespann\";\n{}",
+            install_script(&cx.ctx.cfg.gespann_ref, &b.core, "https://github.com/tobiasosDev/gespann-core.git", "\"$(npm prefix -g)/bin/gespann\"")
+        )
+    }];
     // env.sh is the provider's to fill; emptied first, so a job never sources what an older script left.
     script.push(format!(": > {}/env.sh", b.gespann));
     if let Some(extra) = cx.sb().job_script(&home) {

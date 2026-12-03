@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Db, Project, Run } from "./db.ts";
 
@@ -41,6 +41,40 @@ const under = (root: string, path: string) => {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 };
 
+function resolveOnDisk(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/** A linked worktree's pointer survives a mount that leaves its Git metadata behind. */
+function worktreeMountError(root: string, path: string): void {
+  const read = (file: string) => {
+    try {
+      return readFileSync(file, "utf8").trim();
+    } catch {
+      return "";
+    }
+  };
+  for (let dir = path; under(root, dir); dir = dirname(dir)) {
+    const marker = join(dir, ".git");
+    const stat = statSync(marker, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) return;
+    const pointer = stat && /^gitdir: (.+)$/.exec(read(marker))?.[1];
+    if (pointer) {
+      const gitdir = resolveOnDisk(resolve(dir, pointer));
+      const common = resolveOnDisk(resolve(gitdir, read(join(gitdir, "commondir"))));
+      if (!under(root, gitdir) || !under(root, common)) {
+        throw new LiteError(`${dir} uses Git metadata outside ${root} (${common}); restart gespann lite with --root set to a folder containing both the repository and the worktree`);
+      }
+      return;
+    }
+    if (dirname(dir) === dir) return;
+  }
+}
+
 /** Branch names as git allows them, minus a leading dash, so a name can never read as an option. */
 const BRANCH_RE = /^(?!-)[A-Za-z0-9._/@+-]{1,200}$/;
 
@@ -73,17 +107,15 @@ export async function readTarget(root: string, input: { path?: unknown; branch?:
   } catch {
     throw new LiteError(`path ${path} does not exist on this machine${root !== "/" ? ` (gespann lite sees only ${root})` : ""}`);
   }
+  const realRoot = resolveOnDisk(root);
   const top = await gitOr(real, ["rev-parse", "--show-toplevel"]);
-  if (!top) throw new LiteError(`${path} is not inside a git repository`);
+  if (!top) {
+    worktreeMountError(realRoot, real);
+    throw new LiteError(`${path} is not inside a git repository`);
+  }
   const source = realpathSync(top);
-  const realRoot = (() => {
-    try {
-      return realpathSync(root);
-    } catch {
-      return root;
-    }
-  })();
   if (!under(realRoot, source)) throw new LiteError(`${source} is outside ${root}, the folder gespann lite may read; restart it with gespann lite start --root <folder>`);
+  worktreeMountError(realRoot, source);
 
   const checkedOut = await gitOr(source, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
   const branch = typeof input.branch === "string" && input.branch.trim() ? input.branch.trim() : checkedOut;

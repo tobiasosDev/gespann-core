@@ -38,10 +38,10 @@ COPY lite/start.sh /usr/local/bin/gespann-lite-start
 # No NODE_ENV=production: that demands an https BASE_URL, and lite answers on http://localhost only.
 # Root, because the host's docker socket belongs to root (or a group whose id differs per machine).
 ENV LITE=1 DATA_DIR=/data PORT=3000 BASE_URL=http://localhost:3737 UI_URL=http://127.0.0.1:3000 \
-  SANDBOX_PROVIDER=docker SANDBOX_IMAGE=gespann-lite-sandbox SANDBOX_DOCKER_ARGS=--privileged SANDBOX_USER=user \
+  SANDBOX_PROVIDER=docker SANDBOX_IMAGE=gespann-lite-sandbox SANDBOX_DOCKER_ARGS="--privileged --add-host=host.docker.internal:host-gateway" SANDBOX_USER=user \
   MAX_PARALLEL_JOBS=1 HEALTH_PORT=3001
 RUN mkdir -p /data
 VOLUME /data
 EXPOSE 3000
-HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+HEALTHCHECK --interval=10s --start-period=60s --start-interval=1s --timeout=3s CMD node -e "fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["gespann-lite-start"]

@@ -95,10 +95,10 @@ export function orchestratorState(db: Db): OrchestratorState | null {
   }
 }
 
-export function orchestratorPresent(db: Db, now = Date.now()): boolean {
+export function orchestratorPresent(db: Db, now = Date.now(), since = -Infinity): boolean {
   const s = orchestratorState(db);
   const beat = typeof s?.beat === "number" ? s.beat : Date.parse(String(s?.beat ?? ""));
-  return Number.isFinite(beat) && now - beat < PRESENT_MS;
+  return Number.isFinite(beat) && beat >= since && now - beat < PRESENT_MS;
 }
 
 /** The project owner's Linear key, null without one, or an Error when the stored key no longer opens. */

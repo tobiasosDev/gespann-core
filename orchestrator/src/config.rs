@@ -82,6 +82,9 @@ pub struct Config {
     pub macos: MacosConfig,
     pub max_parallel: Option<u32>,
     pub gespann_ref: String,
+    pub lite: bool,
+    /// Lite normally uses the runner baked into its sandbox image.
+    pub lite_bundled_runner: bool,
     /// Codex's own endpoint; None: every owner's ChatGPT sign-in.
     pub codex_api: Option<CodexApi>,
     pub health_port: u16,
@@ -147,9 +150,10 @@ impl Config {
             "" => {}
             other => bail!("SANDBOX_PROVIDER_MACOS {other} is not ssh or remote"),
         }
+        let lite = get("LITE") == "1";
         let nonempty = |k: &str| env(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         // Lite only: a hosted instance keeps every run on its owner's sign-in (fork runs never see a shared key).
-        let codex_api = match nonempty("CODEX_BASE_URL").filter(|_| env("LITE").as_deref() == Some("1")) {
+        let codex_api = match nonempty("CODEX_BASE_URL").filter(|_| lite) {
             None => None,
             // It ends up in a TOML string on Codex's command line; anything but a plain URL is a mistake.
             Some(url) if !(url.starts_with("http://") || url.starts_with("https://")) || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\') => {
@@ -174,7 +178,9 @@ impl Config {
             remote,
             macos,
             max_parallel,
-            gespann_ref: env("GESPANN_REF").unwrap_or_else(|| "main".into()),
+            gespann_ref: nonempty("GESPANN_REF").unwrap_or_else(|| "main".into()),
+            lite,
+            lite_bundled_runner: lite && nonempty("GESPANN_REF").is_none(),
             codex_api,
             health_port,
             production,
