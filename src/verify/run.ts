@@ -1,3 +1,4 @@
+import { capturedFor, recordCapture } from "./captures.ts";
 import { localSpan, snapshotTimings } from "./timings.ts";
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -775,6 +776,8 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
       if (file === "env" || file === DATA_FILE || file.endsWith(".exit") || file.endsWith(".exit.tmp")) rmSync(join(ctx.work, file), { force: true });
     }
   }
+  rmSync(join(ctx.work, "captures"), { recursive: true, force: true });
+  rmSync(join(ctx.work, "capture-flags.jsonl"), { force: true });
   const state: State = { services: [], alongside: [] };
   const watched: WatchedService[] = [];
   save(ctx, state);
@@ -1029,7 +1032,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
       flagKeys(ctx),
       images.map((i) => i.file),
       focusChecks(progress),
-      { progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work) },
+      { capture: (check, file) => capturedFor(ctx.work, ctx.out, ctx.run, check, file), progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work) },
     );
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {
@@ -1071,7 +1074,16 @@ function readIfPresent(file: string): string | undefined {
 function settledVerdict(work: string): Record<string, unknown> | undefined {
   try {
     const raw = readIfPresent(join(work, SETTLED));
-    if (raw === undefined) return undefined;
+    if (raw === undefined) {
+      // A legacy worker runs a full retest when every check was blocked and no proof was carried.
+      const context = contextOf(work);
+      if (!context.previousAttempt) return undefined;
+      const first = JSON.parse(readFileSync(join(context.previousAttempt, "work", "result.json"), "utf8")).judged;
+      if (first?.outcome === "BLOCKED" && Array.isArray(first.problems) && !first.problems.length &&
+          Array.isArray(first.verdict?.checks) && first.verdict.checks.every((c: { result?: string }) => c.result === "blocked") &&
+          !first.verdict.proof?.length) return first.verdict;
+      return undefined;
+    }
     const settled: unknown = JSON.parse(raw);
     if (typeof settled === "object" && settled !== null && !Array.isArray(settled)) return settled as Record<string, unknown>;
   } catch {
@@ -1125,6 +1137,7 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   if (output) appendFileSync(logFile(ctx), output);
   const ok = !res.error && res.status === 0;
   log(ctx, `${ok ? "✓" : "✗"} flag ${key} ${state}${ok ? "" : ` (exit ${res.status ?? res.signal ?? res.error?.message})`}`);
+  appendFileSync(join(ctx.work, "capture-flags.jsonl"), JSON.stringify({ key, state: ok ? state : null }) + "\n");
   return { ok, output };
 }
 
@@ -1203,6 +1216,7 @@ export function screenshot(file: string): boolean {
   const work = join(dirname(resolve(file)), "..", "work");
   const end = existsSync(join(work, "context.json")) ? localSpan(work, "Screenshot", basename(file)) : null;
   const ok = capture(file);
+  if (ok && end) recordCapture(work, file);
   end?.(ok);
   return ok;
 }

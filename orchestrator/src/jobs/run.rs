@@ -390,7 +390,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                 // Only what the copy blocked is tested again; every check that passed or failed stands. Kept with
                 // the step: after a takeover the merge works from the same first result.
                 let first_judged = a.judged.as_ref();
-                let settled: Option<Settled> = cx.jr.step("a2.settle", || async move { Ok(first_judged.and_then(settle)) }).await?;
+                let settled = first_judged.and_then(settle);
                 if let Some(s) = &settled {
                     let n = s.retest["checks"].as_array().map_or(0, Vec::len);
                     cx.note("a2.log.retest", &format!("the second test reruns {n} blocked {} and any failures tied to the same gap", if n == 1 { "check" } else { "checks" })).await;
@@ -400,9 +400,9 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                 crate::timing::boundary(2, "Retest", Some(second.as_ref().map_or("error", |a| a.outcome.as_str())));
                 let second = second?;
                 let valid = second.judged.as_ref().filter(|j| valid_verdict(j) && j["problems"].is_array());
-                if let Some(result) = valid.filter(|j| second.retest || matches!(second.outcome.as_str(), "FAIL" | "BLOCKED") || gaps_resolved(&gaps, j, false)) {
+                if let Some(result) = valid {
                     let proved_repair = gaps_resolved(&gaps, result, true);
-                    match (settled.as_ref().filter(|_| second.retest), second.judged.as_ref()) {
+                    match (settled.as_ref(), second.judged.as_ref()) {
                         // The second test ran only what the copy blocked: the result is both tests' together.
                         (Some(s), Some(judged)) => {
                             let merged = merge_settled(&s.verdict, judged);
@@ -415,6 +415,9 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                             }
                             // The published verdict.json is the one that counts; the change's video comes from the first
                             // test when the second made none.
+                            if !second.retest && !copy_proof(cx, b, from, to, FIRST, &s.files).await {
+                                cx.log("Some first-test screenshots could not be copied into the retest report.");
+                            }
                             cx.jr.step("a2.merged", || publish_merged(cx, b, from, to, verdict)).await?;
                             a = Attempt { judged: Some(merged), outcome, ..second };
                         }

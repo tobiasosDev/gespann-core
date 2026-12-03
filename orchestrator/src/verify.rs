@@ -606,11 +606,7 @@ pub fn settle(first: &Value) -> Option<Settled> {
     let list = |key: &str| v.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
     let (checks, goals, refs) = (list("checks"), list("goals"), list("references"));
     let open_checks: Vec<&Value> = checks.iter().filter(|c| is_blocked(c)).collect();
-    // A screenshot the first test took stands too, even when the copy blocked every check: the second
-    // test then runs them all, and the screenshot stays in the result.
-    let shot = v.get("proof").and_then(Value::as_array).is_some_and(|p| p.iter().any(|f| f.as_str().is_some_and(|f| !f.trim().is_empty())));
-    let stands = checks.iter().any(|c| !is_blocked(c)) || goals.iter().any(|g| !is_blocked(g)) || refs.iter().any(|r| r["target"] == true && !is_blocked(r)) || shot;
-    if open_checks.is_empty() || !stands {
+    if open_checks.is_empty() {
         return None;
     }
     let mut files: Vec<String> = vec![];
@@ -687,8 +683,8 @@ fn same_retest(a: &Value, b: &Value) -> bool {
 }
 
 fn fresh_screenshot(check: &Value) -> bool {
-    check["proof"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|f|
-        !f.starts_with(FIRST) && [".png", ".webp", ".jpg", ".jpeg", ".gif"].iter().any(|ext| f.to_ascii_lowercase().ends_with(ext)))
+    check["captured"].as_array().is_some_and(|captures|
+        check["proof"].as_array().is_some_and(|proof| captures.iter().any(|f| f.is_string() && proof.contains(f))))
 }
 
 fn passed_gap(gap: &Value, checks: &[Value], require_screenshot: bool) -> bool {
@@ -701,6 +697,10 @@ fn passed_gap(gap: &Value, checks: &[Value], require_screenshot: bool) -> bool {
 pub(crate) fn gaps_resolved(gaps: &[Value], judged: &Value, require_screenshot: bool) -> bool {
     let Some(checks) = judged["verdict"]["checks"].as_array() else { return false };
     gaps.iter().enumerate().all(|(i, gap)| {
+        if let Some(flag) = gap["id"].as_str().and_then(|id| id.strip_prefix("gespann:untested-flag:")).filter(|f| gap["flag"] == *f) {
+            return judged["verdict"]["flags"].as_array().is_some_and(|fs| fs.iter().any(|f| f["flag"] == flag && f["tested"] == true))
+                && ["off", "on"].iter().all(|state| checks.iter().any(|c| c["flag"] == flag && c["state"] == *state && c["result"] == "pass" && fresh_screenshot(c)));
+        }
         !gaps[..i].iter().any(|earlier| same_retest(earlier, gap)) && passed_gap(gap, checks, require_screenshot)
     })
 }
@@ -1296,9 +1296,9 @@ mod tests {
     }
 
     #[test]
-    fn a_second_test_runs_in_full_when_nothing_of_the_first_stands() {
+    fn a_second_test_keeps_its_obligations_even_when_everything_was_blocked() {
         let all_blocked = json!({"outcome": "BLOCKED", "problems": [], "verdict": {"verdict": "BLOCKED", "summary": "", "proof": [], "checks": [{"expect": "a", "observed": "o", "result": "blocked", "fix": "f"}]}});
-        assert!(settle(&all_blocked).is_none());
+        assert_eq!(settle(&all_blocked).unwrap().retest["checks"][0]["expect"], "a");
         // Every check blocked, but the first test judged an issue goal: that goal stands.
         let mut judged_goal = all_blocked.clone();
         judged_goal["verdict"]["goals"] = json!([{"issue": "#7", "goal": "g", "observed": "the text is there", "result": "met", "proof": ["text.png"]}]);
@@ -1325,8 +1325,8 @@ mod tests {
             {"id":"mail", "expect":"send", "result":"blocked", "fix":"start mail"}
         ], "proof":["first-error.png"]});
         let second = json!({"problems":[], "outcome":"PASS", "verdict":{"summary":"works", "checks":[
-            {"id":"invoice", "expect":"open invoice", "result":"pass", "repairedGap":"mail", "observed":"visible", "proof":["invoice.png"]},
-            {"id":"mail", "expect":"send mail", "result":"pass", "observed":"sent", "proof":["sent.png"]}
+            {"id":"invoice", "expect":"open invoice", "result":"pass", "repairedGap":"mail", "observed":"visible", "captured":["invoice.png"], "proof":["invoice.png"]},
+            {"id":"mail", "expect":"send mail", "result":"pass", "observed":"sent", "captured":["sent.png"], "proof":["sent.png"]}
         ], "proof":["invoice.png","sent.png"]}});
         let merged = merge_settled(&first, &second);
         assert_eq!(merged["outcome"], "PASS");

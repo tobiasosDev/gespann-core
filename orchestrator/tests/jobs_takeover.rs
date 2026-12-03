@@ -983,7 +983,7 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
         s.tester_done = true;
         s.gap = true;
         s.mixed = true;
-        s.second = Some(serde_json::json!({"outcome":"PASS","problems":[],"verdict":{"verdict":"PASS","summary":"mail arrived","checks":[{"expect":"a mail is sent","result":"pass","observed":"mail arrived","proof":["mail.png"]}],"proof":["mail.png"]}}));
+        s.second = Some(serde_json::json!({"outcome":"PASS","problems":[],"verdict":{"verdict":"PASS","summary":"mail arrived","checks":[{"expect":"a mail is sent","result":"pass","observed":"mail arrived","captured":["mail.png"],"proof":["mail.png"]}],"proof":["mail.png"]}}));
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
@@ -1232,7 +1232,7 @@ async fn a_second_test_that_skips_leaves_the_blocked_check_blocked_never_passed(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repair_marks_its_sandbox_unsaved_first_holds_no_lock_while_testing_and_never_replaces_a_newer_recipe() {
-    let w = repaired_world(Some(serde_json::json!({"outcome":"PASS","problems":[],"verdict":{"verdict":"PASS","summary":"mail arrived","checks":[{"expect":"a mail is sent","result":"pass","observed":"mail arrived","proof":["mail.png"]}],"proof":["mail.png"]}}))).await;
+    let w = repaired_world(Some(serde_json::json!({"outcome":"PASS","problems":[],"verdict":{"verdict":"PASS","summary":"mail arrived","checks":[{"expect":"a mail is sent","result":"pass","observed":"mail arrived","captured":["mail.png"],"proof":["mail.png"]}],"proof":["mail.png"]}}))).await;
     w.sb.state(|s| s.hold_second = true);
     let job = w.ctx.db.job(1).unwrap().unwrap();
     let task = tokio::spawn(process(w.ctx.clone(), job));
@@ -1309,4 +1309,19 @@ async fn a_failed_base_checkout_and_a_superseded_comparison_have_distinct_outcom
             until(phase,2,|| w.ctx.db.with(|c| c.query_row("select count(*) from run_spans where phase=? and outcome=? and ended is not null", [phase,outcome], |r| r.get::<_,i64>(0))).unwrap()==1).await;
         }
     }
+}
+
+#[tokio::test]
+async fn an_unanswered_gap_stays_blocked_after_a_successful_repair() {
+    let w = repaired_world(Some(serde_json::json!({"outcome":"PASS","problems":[],"verdict":{
+        "verdict":"PASS","checks":[{"id":"mail","expect":"mail","result":"pass","captured":["mail.png"],"proof":["mail.png"]}],"proof":["mail.png"]
+    }}))).await;
+    w.sb.state(|s| s.first = Some(serde_json::json!({"outcome":"BLOCKED","problems":[],"verdict":{
+        "verdict":"BLOCKED","checks":[{"id":"mail","expect":"mail","result":"blocked","fix":"start mail"},
+        {"id":"refunds","expect":"refunds","result":"blocked","observed":"refunds offline"}],"proof":[]
+    }})));
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("BLOCKED"));
+    assert_eq!(judged["verdict"]["checks"][1]["result"], "blocked");
 }

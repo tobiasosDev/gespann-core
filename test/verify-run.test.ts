@@ -837,8 +837,8 @@ test("a proven repair can clear a failure caused by the same gap", () => {
     { id: "inbox", expect: "inbox", result: "fail", observed: "empty", proof: ["first-empty.png"] },
   ], proof: ["first-empty.png"] };
   const checks = [
-    { id: "send", expect: "send message", result: "pass", observed: "sent", proof: ["sent.png"] },
-    { id: "inbox", expect: "open inbox", result: "pass", observed: "arrived", repairedGap: "send", proof: ["inbox.png"] },
+    { id: "send", expect: "send message", result: "pass", observed: "sent", captured:["sent.png"], proof: ["sent.png"] },
+    { id: "inbox", expect: "open inbox", result: "pass", observed: "arrived", repairedGap: "send", captured:["inbox.png"], proof: ["inbox.png"] },
   ];
   const second = { verdict: "PASS", checks, proof: ["sent.png", "inbox.png"] };
   const result = mergeSettled(settled, second);
