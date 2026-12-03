@@ -992,17 +992,17 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   return errors;
 }
 
-/**
- * `acknowledge` reports the result (the CLI prints its summary). result.json holds the result only
- * after that: until then it says finish did not complete. An older orchestrator reads the file even
- * when finish exited without its summary, so a stale or unacknowledged PASS can never stand there.
- */
 /** How finish was asked to run. Other PRs add their own fields here. */
 export interface FinishOptions {
   /** Reports the result (the CLI prints its summary) before result.json takes it. */
   acknowledge?: (f: Finished) => void;
 }
 
+/**
+ * result.json holds the result only after `acknowledge` reported it: until then it says finish did
+ * not complete. An older orchestrator reads the file even when finish exited without its summary,
+ * so a stale or unacknowledged PASS can never stand there.
+ */
 export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, { acknowledge = () => {} }: FinishOptions = {}): Promise<Finished> {
   mkdirSync(ctx.work, { recursive: true });
   writeJson(join(ctx.work, "result.json"), unfinished());
