@@ -33,6 +33,22 @@
 | `POST /sandboxes/:id/recording` | `{ file }` | `{}` | Starts recording the sandbox's screen to an mp4 at `file`. An error says why there is no recording; the run goes on without one. |
 | `DELETE /sandboxes/:id/recording` | – | `{}` | Stops it and finishes the file. |
 
+## Recovering an interrupted allocation
+
+Adapters can advertise `recoverableCreates: true` in `GET /info`. The orchestrator then sends
+`createKey` in `POST /sandboxes`, a durable caller-selected key saved before the request. Repeated
+POSTs with the same key must return the same sandbox ID without creating a second sandbox, including
+across adapter restarts and concurrent requests. Use durable storage or a provider-side idempotency
+key so the key remains recoverable if the allocation happens before the response is sent.
+
+`GET /sandbox-creates/:key` returns `{"id":"…"}` for a known allocation, 404 for an absent
+allocation, or 503 while the provider's outcome is unknown. The lookup must never allocate. This
+lets the orchestrator remove an abandoned allocation or resume an active job after a lost create reply.
+
+For adapters without this capability, requests carry a `gespann_create` label. A job with an
+unconfirmed allocation records the key and avoids issuing a second create for that job on that
+provider. Operators can use the label to locate and clean up any allocation on such an adapter.
+
 ## What the sandbox needs
 
 The same as any provider ([self-host.md](self-host.md#sandboxes)): `bash`, `git`, `curl`, Node.js 22.18 or newer with `npm`, the `codex` CLI, what the recipes use (often Docker), and for UI checks a desktop with Chrome and a browser or computer-use tool for Codex. A macOS sandbox has Xcode and an iOS Simulator runtime instead, and a simulator tool for Codex; its `jobScript` can install Node.js and the agent CLIs, its `testerNote` says how to drive the simulator.

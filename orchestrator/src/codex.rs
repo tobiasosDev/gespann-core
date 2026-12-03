@@ -768,21 +768,23 @@ pub async fn run_login(ctx: &Ctx, user_id: i64) -> Result<()> {
     let sb = sandboxes.as_ref();
     let mut id: Option<String> = None;
     let result = login(ctx, sb, user_id, &mut id).await;
-    if let Err(e) = &result {
+    let state = if let Err(e) = &result {
         // Settings shows it to the user.
         let lines = sb.public(&format!("{e:#}"));
-        ctx.db.set_codex(user_id, &[("codex_state", text("failed")), ("codex_login", text(json!({ "url": null, "code": null, "lines": lines }).to_string()))])?;
-    }
-    // The sign-in sandbox never outlives the sign-in.
+        ctx.db.set_codex(user_id, &[("codex_state", text("failed")), ("codex_login", text(json!({ "url": null, "code": null, "lines": lines }).to_string()))])
+    } else {
+        Ok(())
+    };
     if let Some(id) = id {
-        let _ = sb.remove(&id).await;
+        let _ = ctx.remove_login_sandbox(sb, &id).await;
     }
+    state?;
     result
 }
 
 async fn login(ctx: &Ctx, sb: &dyn Sandboxes, user_id: i64, id_out: &mut Option<String>) -> Result<()> {
-    let id = sb
-        .create(CreateOpts { name: format!("gespann-login-{user_id}"), purpose: Purpose::Login, labels: vec![("gespann_login".into(), user_id.to_string())], ttl_seconds: Some(1800) })
+    let id = ctx
+        .create_login_sandbox(sb, CreateOpts { name: format!("gespann-login-{user_id}"), purpose: Purpose::Login, labels: vec![("gespann_login".into(), user_id.to_string())], ttl_seconds: Some(1800) })
         .await?;
     *id_out = Some(id.clone());
     sb.ensure_running(&id).await?;

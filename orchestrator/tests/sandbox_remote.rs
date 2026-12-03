@@ -21,6 +21,7 @@ struct Seen {
     busy: usize,
     /// The first `gateway` requests answer 502.
     gateway: usize,
+    recoverable_creates: bool,
 }
 
 /// A sandbox service with one sandbox `sbx-1`, as a raw HTTP server.
@@ -68,6 +69,8 @@ async fn service(busy: usize) -> (String, Arc<Mutex<Seen>>) {
                     } else if st.gateway > 0 {
                         st.gateway -= 1;
                         (502, b"{}".to_vec())
+                    } else if st.recoverable_creates && line == "GET /info" {
+                        (200, json!({"kind": "cloud", "home": "/home/user", "recoverableCreates": true}).to_string().into_bytes())
                     } else {
                         answer(&line)
                     }
@@ -85,6 +88,7 @@ fn answer(line: &str) -> (u16, Vec<u8>) {
     let j = |v: Value| (200, v.to_string().into_bytes());
     match line {
         "GET /info" => j(json!({ "kind": "cloud", "home": "/home/user", "maxJobs": 250, "pollSeconds": 5, "jobScript": "echo ready", "testerNote": "use the browser tool" })),
+        "GET /sandbox-creates/gsp-0123456789abcdef0123456789abcdef" => j(json!({ "id": "sbx-1" })),
         "POST /sandboxes" => j(json!({ "id": "sbx-1" })),
         "GET /sandboxes/sbx-1" => j(json!({ "state": "running" })),
         "GET /sandboxes/gone" => (404, br#"{"error":"no such sandbox"}"#.to_vec()),
@@ -161,4 +165,18 @@ async fn a_busy_or_deploying_service_is_waited_for() {
     assert_eq!(seen.lock().unwrap().lines.len(), before + 1, "the start was sent once");
     seen.lock().unwrap().gateway = 1;
     assert!(r.exists("sbx-1").await.unwrap(), "a read tries again after a 502");
+}
+
+
+#[tokio::test]
+async fn recoverable_remote_allocations_send_and_look_up_the_same_key() {
+    let (base, seen) = service(0).await;
+    seen.lock().unwrap().recoverable_creates = true;
+    let remote = Remote::connect(&base, TOKEN).await.unwrap();
+    let key = "gsp-0123456789abcdef0123456789abcdef";
+    let id = remote.create_as(key, CreateOpts { name: "demo".to_string(), purpose: Purpose::Project, labels: vec![], ttl_seconds: None }).await.unwrap();
+    assert_eq!(remote.find_create(key).await.unwrap().as_deref(), Some(id.as_str()));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.bodies[1]["createKey"], key);
+    assert_eq!(seen.lines[2], format!("GET /sandbox-creates/{key}"));
 }

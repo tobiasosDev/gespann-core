@@ -174,8 +174,12 @@ impl Pool {
 
     /// The key (`Provider::key`) of the provider whose sandboxes `sb` is, or None.
     pub fn key_of(&self, sb: &dyn Sandboxes) -> Option<String> {
+        self.provider_of(sb).map(Provider::key)
+    }
+
+    pub(crate) fn provider_of(&self, sb: &dyn Sandboxes) -> Option<&Provider> {
         let want = sb as *const dyn Sandboxes as *const ();
-        self.providers().find(|p| Arc::as_ptr(&p.sb) as *const () == want).map(Provider::key)
+        self.providers().find(|p| Arc::as_ptr(&p.sb) as *const () == want)
     }
 
     pub fn is_empty(&self) -> bool {

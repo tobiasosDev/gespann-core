@@ -61,6 +61,31 @@ impl Docker {
         bail!("docker inspect failed: {}", head(r.err().trim(), 300))
     }
 
+    async fn create_container(&self, name: &str, opts: CreateOpts) -> Result<String> {
+        let mut labels: Vec<(String, String)> = vec![("gespann".into(), "1".into())];
+        for (k, v) in opts.labels {
+            match labels.iter_mut().find(|(lk, _)| *lk == k) {
+                Some(l) => l.1 = v,
+                None => labels.push((k, v)),
+            }
+        }
+        let mut a = args(&["run", "-d", "--init", "--name", name]);
+        for (k, v) in labels {
+            a.push("--label".into());
+            a.push(format!("{k}={v}"));
+        }
+        a.extend(self.o.args.iter().cloned());
+        a.push(self.o.image.clone());
+        a.extend(self.o.command.iter().cloned());
+        // Images pull on first use, which can take minutes.
+        self.must(&a, "run", Duration::from_secs(30 * 60)).await?;
+        if let Err(e) = self.setup(name).await {
+            let _ = self.remove(name).await;
+            return Err(e);
+        }
+        Ok(name.to_owned())
+    }
+
     /// Gives the container's user the home directory.
     async fn setup(&self, name: &str) -> Result<()> {
         self.ensure_running(name).await?;
@@ -109,29 +134,24 @@ impl Sandboxes for Docker {
     }
 
     async fn create(&self, opts: CreateOpts) -> Result<String> {
-        let name = sandbox_name(&opts.name);
-        let mut labels: Vec<(String, String)> = vec![("gespann".into(), "1".into())];
-        for (k, v) in opts.labels {
-            match labels.iter_mut().find(|(lk, _)| *lk == k) {
-                Some(l) => l.1 = v,
-                None => labels.push((k, v)),
-            }
+        self.create_container(&sandbox_name(&opts.name), opts).await
+    }
+
+    fn recoverable_creates(&self) -> bool {
+        true
+    }
+
+    async fn create_as(&self, key: &str, opts: CreateOpts) -> Result<String> {
+        if let Some(id) = self.find_create(key).await? {
+            self.setup(&id).await?;
+            return Ok(id);
         }
-        let mut a = args(&["run", "-d", "--init", "--name", &name]);
-        for (k, v) in labels {
-            a.push("--label".into());
-            a.push(format!("{k}={v}"));
-        }
-        a.extend(self.o.args.iter().cloned());
-        a.push(self.o.image.clone());
-        a.extend(self.o.command.iter().cloned());
-        // Images pull on first use, which can take minutes.
-        self.must(&a, "run", Duration::from_secs(30 * 60)).await?;
-        if let Err(e) = self.setup(&name).await {
-            let _ = self.remove(&name).await;
-            return Err(e);
-        }
-        Ok(name)
+        self.create_container(key, opts).await
+    }
+
+    async fn find_create(&self, key: &str) -> Result<Option<String>> {
+        super::check_create_key(key)?;
+        Ok(self.state(key).await?.map(|_| key.to_owned()))
     }
 
     async fn exists(&self, id: &str) -> Result<bool> {

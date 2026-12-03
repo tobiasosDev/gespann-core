@@ -76,6 +76,22 @@ impl Ssh {
         Ok(r)
     }
 
+    async fn create_directory(&self, name: &str, create: bool) -> Result<Option<String>> {
+        let prepare = if create { r#"mkdir -p "$d""# } else { r#"[ -d "$d" ] || exit 0"# };
+        let r = self.raw(&format!(r#"set -e; d={}/{}; {prepare}; cd "$d"; pwd -P"#, self.root_expr(), q(name)), None, Duration::from_secs(60)).await?;
+        let dir = r.out().trim().to_owned();
+        if r.code == Some(0) && !create && dir.is_empty() {
+            return Ok(None);
+        }
+        if r.code != Some(0) || !dir.starts_with('/') {
+            bail!("could not read the sandbox directory on {}: {}", self.o.host, head(&r.err(), 300));
+        }
+        if !safe_path(&dir) {
+            bail!("sandbox directory {dir} has characters gespann does not quote; use a SANDBOX_ROOT of letters, digits, . _ - and /");
+        }
+        Ok(Some(dir))
+    }
+
     fn root_expr(&self) -> String {
         let r = &self.o.root;
         if r == "~" {
@@ -137,16 +153,21 @@ impl Sandboxes for Ssh {
     }
 
     async fn create(&self, opts: CreateOpts) -> Result<String> {
-        let name = sandbox_name(&opts.name);
-        let r = self.raw(&format!(r#"set -e; d={}/{}; mkdir -p "$d"; cd "$d"; pwd -P"#, self.root_expr(), q(&name)), None, Duration::from_secs(60)).await?;
-        let dir = r.out().trim().to_string();
-        if r.code != Some(0) || !dir.starts_with('/') {
-            bail!("could not create the sandbox directory on {}: {}", self.o.host, head(&r.err(), 300));
-        }
-        if !safe_path(&dir) {
-            bail!("sandbox directory {dir} has characters gespann does not quote; use a SANDBOX_ROOT of letters, digits, . _ - and /");
-        }
-        Ok(dir)
+        self.create_directory(&sandbox_name(&opts.name), true).await?.ok_or_else(|| anyhow::anyhow!("sandbox directory was not created"))
+    }
+
+    fn recoverable_creates(&self) -> bool {
+        true
+    }
+
+    async fn create_as(&self, key: &str, _opts: CreateOpts) -> Result<String> {
+        super::check_create_key(key)?;
+        self.create_directory(key, true).await?.ok_or_else(|| anyhow::anyhow!("sandbox directory was not created"))
+    }
+
+    async fn find_create(&self, key: &str) -> Result<Option<String>> {
+        super::check_create_key(key)?;
+        self.create_directory(key, false).await
     }
 
     async fn exists(&self, id: &str) -> Result<bool> {

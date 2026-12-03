@@ -36,6 +36,10 @@ struct State {
     /// Sandboxes made, and removed.
     creates: usize,
     removes: Vec<String>,
+    /// Drop the create reply after the provider allocated the sandbox.
+    hold_create_reply: bool,
+    create_key: Option<String>,
+
     /// The sandbox of each `exec`, in order.
     exec_ids: Vec<String>,
     /// The first test is blocked by a gap in the copy, so the run repairs it.
@@ -93,8 +97,24 @@ impl Sandboxes for FakeSandboxes {
         "fake"
     }
     async fn create(&self, _opts: CreateOpts) -> Result<String> {
-        self.state(|s| s.creates += 1);
+        let hold = self.state(|s| {
+            s.creates += 1;
+            s.hold_create_reply
+        });
+        if hold {
+            std::future::pending::<()>().await;
+        }
         Ok(SB.into())
+    }
+    fn recoverable_creates(&self) -> bool {
+        true
+    }
+    async fn create_as(&self, key: &str, opts: CreateOpts) -> Result<String> {
+        let existing = self.state(|s| s.create_key.replace(key.to_owned()).as_deref() == Some(key));
+        if existing {
+            return Ok(SB.to_owned());
+        }
+        self.create(opts).await
     }
     async fn exists(&self, _id: &str) -> Result<bool> {
         Ok(true)
@@ -358,6 +378,24 @@ async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
 
 fn outbox_ended(w: &World) -> usize {
     w.ctx.db.outbox_due().unwrap().iter().filter(|o| o.kind == "ended" && o.payload.contains("\"jobId\":1")).count()
+}
+
+#[tokio::test]
+async fn takeover_recovers_the_sandbox_when_the_create_reply_is_lost() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.hold_create_reply = true);
+    let task = tokio::spawn(jobs::process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()));
+    until("the sandbox was created", 10, || w.sb.state(|s| s.creates == 1)).await;
+    assert!(w.ctx.db.slots(1).unwrap().is_empty());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    w.sb.state(|s| {
+        s.hold_create_reply = false;
+        s.tester_done = true;
+    });
+    jobs::process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    assert_eq!(w.sb.state(|s| s.creates), 1, "takeover attaches to the existing sandbox");
+    assert_eq!(w.ctx.db.slots(1).unwrap()[0].sandbox_id, SB);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

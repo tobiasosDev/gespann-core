@@ -57,9 +57,14 @@ pub(crate) fn sbx(cx: &Cx<'_>, slot: Slot) -> Sbx {
 pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Result<Sbx> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let fork = cx.fork();
+    let provider = cx.ctx.sandbox_scope_of(sb)?;
+    let on_provider = |slot: &Slot| slot.provider.as_deref().is_none_or(|key| key == provider);
+    if db.slots(p.id)?.iter().any(|slot| slot.job_id == Some(cx.job.id) && !on_provider(slot)) {
+        bail!("This job's sandbox belongs to a different provider. Start a new run on the current provider.");
+    }
     // Fork sandboxes a stopped job left behind, or that could not be deleted then, go first; nothing ever
     // reuses them. One that still cannot be deleted stays marked and is tried again next time.
-    for s in db.orphan_fork_slots(p.id)? {
+    for s in db.orphan_fork_slots(p.id)?.into_iter().filter(on_provider) {
         let _ = sb.stop(&s.sandbox_id).await;
         match sb.remove(&s.sandbox_id).await {
             Ok(()) => {
@@ -68,11 +73,14 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
             Err(e) => crate::log("warn", &format!("could not delete the fork sandbox {} yet: {e:#}", s.sandbox_id)),
         }
     }
-    let take = || if fork { db.own_fork_slot(p.id, cx.job.id) } else { db.take_slot(p.id, cx.job.id) };
+    let take = || if fork { db.own_fork_slot(p.id, cx.job.id) } else { db.take_slot_on(p.id, cx.job.id, Some(&provider)) };
     let mut slot = take()?;
     // A sandbox deleted by hand, or made by the provider the instance used before, is replaced.
     while let Some(s) = slot.clone() {
         if sb.exists(&s.sandbox_id).await? {
+            if s.provider.is_none() {
+                db.bind_legacy_slot(s.id, &provider)?;
+            }
             break;
         }
         cx.log(&format!("sandbox {} no longer exists on {}; creating a new one", s.sandbox_id, sb.kind()));
@@ -89,16 +97,18 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
         }
         None if fork => {
             let name = cut(&format!("gespann-fork-{}", replace_runs(&p.repo)), 60);
-            let id = sb.create(CreateOpts { name, purpose: Purpose::Project, labels: vec![("gespann_project".into(), p.id.to_string())], ttl_seconds: None }).await?;
-            let s = db.add_slot_as(p.id, &id, cx.job.id, true)?;
+            let opts = CreateOpts { name, purpose: Purpose::Project, labels: vec![("gespann_project".into(), p.id.to_string())], ttl_seconds: None };
+            let s = cx.ctx.create_project_sandbox(sb, p.id, cx.job.id, true, opts).await?;
+            let id = &s.sandbox_id;
             cx.log(&format!("created sandbox {id} ({}) for this PR from a fork alone: it is deleted when the run ends", sb.kind()));
             s
         }
         None => {
-            let n = db.slots(p.id)?.into_iter().filter(|s| !s.fork).count();
+            let n = db.slots(p.id)?.into_iter().filter(|s| !s.fork && on_provider(s)).count();
             let name = cut(&format!("gespann-{}", replace_runs(&p.repo)), 60);
-            let id = sb.create(CreateOpts { name, purpose: Purpose::Project, labels: vec![("gespann_project".into(), p.id.to_string())], ttl_seconds: None }).await?;
-            let s = db.add_slot(p.id, &id, cx.job.id)?;
+            let opts = CreateOpts { name, purpose: Purpose::Project, labels: vec![("gespann_project".into(), p.id.to_string())], ttl_seconds: None };
+            let s = cx.ctx.create_project_sandbox(sb, p.id, cx.job.id, false, opts).await?;
+            let id = &s.sandbox_id;
             if n == 0 {
                 db.update_project(p.id, &[("sandbox_id", crate::db::text(id.clone()))])?;
             }

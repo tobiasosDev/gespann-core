@@ -303,7 +303,11 @@ fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
 /// and a job that stopped before it is cleaned up by the project's next job (`ensure_sandbox`).
 async fn release_slots(cx: &Cx<'_>) {
     let db = &cx.ctx.db;
+    let scope = cx.ctx.sandbox_scope_of(cx.sb()).ok();
     for s in db.slots(cx.job.project_id).unwrap_or_default().into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
+        if s.provider.is_some() && s.provider != scope {
+            continue;
+        }
         let _ = cx.sb().stop(&s.sandbox_id).await;
         if s.fork {
             match cx.sb().remove(&s.sandbox_id).await {

@@ -265,20 +265,23 @@ pub async fn run_agent_login(ctx: &Ctx, user_id: i64, provider: Provider) -> Res
     let sb = sandboxes.as_ref();
     let mut id: Option<String> = None;
     let result = login(ctx, sb, user_id, provider, &mut id).await;
-    if let Err(e) = &result {
-        failed(sb.public(&format!("{e:#}")))?;
-    }
+    let state = if let Err(e) = &result {
+        failed(sb.public(&format!("{e:#}")))
+    } else {
+        Ok(())
+    };
     if let Some(id) = id {
-        let _ = sb.remove(&id).await;
+        let _ = ctx.remove_login_sandbox(sb, &id).await;
     }
+    state?;
     result
 }
 
 async fn login(ctx: &Ctx, sb: &dyn Sandboxes, user_id: i64, provider: Provider, id_out: &mut Option<String>) -> Result<()> {
     let (state, progress) = columns(provider)?;
     let cli = provider.cli().unwrap_or("agent");
-    let id = sb
-        .create(CreateOpts { name: format!("gespann-login-{cli}-{user_id}"), purpose: Purpose::Login, labels: vec![("gespann_login".into(), user_id.to_string())], ttl_seconds: Some(1800) })
+    let id = ctx
+        .create_login_sandbox(sb, CreateOpts { name: format!("gespann-login-{cli}-{user_id}"), purpose: Purpose::Login, labels: vec![("gespann_login".into(), user_id.to_string())], ttl_seconds: Some(1800) })
         .await?;
     *id_out = Some(id.clone());
     sb.ensure_running(&id).await?;
