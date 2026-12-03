@@ -4,7 +4,7 @@ import type { Config } from "./config.ts";
 import type { Db, Job, Project, Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
 import { applyGate, approvedHead, gated, gateLine, gateState, type GateState, runComment, upsertComment, withPrLock } from "./gate.ts";
-import type { Github, LinkedIssue, OtherChecks } from "./github.ts";
+import { GithubRateLimited, type Github, type LinkedIssue, type OtherChecks } from "./github.ts";
 import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
 import { linearIssues } from "./linear.ts";
@@ -168,7 +168,9 @@ export function checkConclusion(r: { outcome: NonNullable<Run["outcome"]>; teste
 }
 
 /** How often a run asks GitHub again while the PR's other checks run. */
-export const CI_POLL_MS = 10_000;
+export const CI_POLL_MS = 30_000;
+const CI_SLOW_POLL_MS = 120_000;
+const CI_SLOW_AFTER_MS = 5 * 60_000;
 /** A PR without any other check yet gets this long for its CI to report, so a slow CI start is not taken for none. */
 export const CI_GRACE_MS = 30_000;
 /** Checks that still run after this long do not hold the test back any further. */
@@ -185,7 +187,7 @@ export function ciStep(c: OtherChecks, ageMs: number): CiStep {
   if (c.failed.length) return { kind: "skip", reason: `the PR's other checks failed first (${names(c.failed)}); gespann tests once they pass` };
   if (c.pending.length) {
     if (ageMs >= CI_MAX_WAIT_MS) return { kind: "go", note: `other checks still run after ${Math.round(ageMs / 60_000)} min (${names(c.pending)}): testing anyway` };
-    return { kind: "wait", ms: CI_POLL_MS, line: `waiting for the PR's other checks: ${names(c.pending)}` };
+    return { kind: "wait", ms: ageMs >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, line: `waiting for the PR's other checks: ${names(c.pending)}` };
   }
   if (!c.passed.length && ageMs < CI_GRACE_MS) return { kind: "wait", ms: CI_GRACE_MS - ageMs, line: "no other checks yet: waiting 30 s for CI to report" };
   return { kind: "go" };
@@ -233,22 +235,29 @@ export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: 
 /** "go" when the run may take a sandbox now; otherwise the job went back into the queue or the run ended. */
 export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run, log: (s: string) => void): Promise<"go" | "later" | "skipped"> {
   if (p.source) return "go";
-  const age = Date.now() - Date.parse(run.created);
+  const created = Date.parse(run.created);
   let checks: OtherChecks | null = null;
   let unread = "";
+  let retryAt = 0;
   try {
-    checks = await d.github().otherChecks(p.installation_id, p.repo, run.head);
+    checks = await d.github().otherChecks(p.installation_id, p.repo, run.head, d.db);
   } catch (err) {
     unread = (err as Error).message.slice(0, 200);
+    if (err instanceof GithubRateLimited) retryAt = err.retryAt;
   }
   if (d.db.run_(run.id)?.status === "cancelled") return "go";
+  const now = Date.now();
+  const age = now - created;
+  // Spread retries across jobs that were deferred to the same installation reset time.
+  const retryIn = retryAt ? retryAt - now + (job.id % 30) * 1000 : 0;
   const step: CiStep = checks
     ? ciStep(checks, age)
     : age >= CI_MAX_WAIT_MS
       ? { kind: "go", note: `could not read the PR's other checks for an hour (${unread}): testing anyway` }
-      : { kind: "wait", ms: CI_POLL_MS, line: `could not read the PR's other checks (${unread}): trying again` };
+      : { kind: "wait", ms: Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn), line: `could not read the PR's other checks (${unread}): trying again` };
   if (step.kind === "go") {
     if (step.note) log(step.note);
+    if (checks?.checkRuns === false && !job.log.includes("could not read check runs")) log("the GitHub App could not read check runs: check its Checks permission");
     if (checks && !checks.statuses && !job.log.includes("commit statuses")) log("the GitHub App may not read commit statuses: only check runs count as other checks");
     return "go";
   }
@@ -259,9 +268,9 @@ export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run,
   const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1) ?? "";
   if (!last.endsWith(step.line)) {
     log(step.line);
-    if (run.check_run_id) await pendingCheck(d, p, run, { status: "queued", title: "Waiting for the other checks", summary: `gespann tests this PR once its other checks pass. ${step.line[0]?.toUpperCase()}${step.line.slice(1)}.` });
+    if (run.check_run_id && !retryAt) await pendingCheck(d, p, run, { status: "queued", title: "Waiting for the other checks", summary: `gespann tests this PR once its other checks pass. ${step.line[0]?.toUpperCase()}${step.line.slice(1)}.` });
   }
-  d.db.deferJob(job.id, new Date(Date.now() + step.ms).toISOString());
+  d.db.deferJob(job.id, new Date(Math.min(now + step.ms, created + CI_MAX_WAIT_MS)).toISOString());
   return "later";
 }
 

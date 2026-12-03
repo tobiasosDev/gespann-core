@@ -215,6 +215,8 @@ export const LITE_GITHUB_ID = 0;
 
 const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
+create table if not exists github_ci_backoff (
+  installation_id integer primary key, retry_at integer not null, failures integer not null);
 create table if not exists users (
   id integer primary key, github_id integer unique not null, login text not null,
   name text, avatar text, created text not null);
@@ -569,6 +571,36 @@ export class Db {
 
   setSetting(key: string, value: string): void {
     this.run("insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value", key, value);
+  }
+
+  ciRetryAt(installationId: number): number {
+    return this.one<{ retry_at: number }>("select retry_at from github_ci_backoff where installation_id = ?", installationId)?.retry_at ?? 0;
+  }
+
+  /** Keep the latest cooldown even when responses arrive at different server processes. */
+  deferCiReads(installationId: number, now: number, advertised: number, throttled: boolean): number {
+    this.sql.exec("begin immediate");
+    try {
+      const prior = this.one<{ retry_at: number; failures: number }>("select retry_at, failures from github_ci_backoff where installation_id = ?", installationId);
+      const failures = throttled ? (prior?.failures ?? 0) + (prior && prior.retry_at > now ? 0 : 1) : 0;
+      const until = throttled && advertised <= now ? now + 60_000 * 2 ** Math.min(Math.max(0, failures - 1), 4) : advertised;
+      const latest = Math.max(prior?.retry_at ?? 0, until);
+      if (throttled || until > (prior?.retry_at ?? 0)) {
+        this.run(
+          "insert into github_ci_backoff (installation_id, retry_at, failures) values (?, ?, ?) on conflict(installation_id) do update set retry_at = excluded.retry_at, failures = excluded.failures",
+          installationId, latest, failures,
+        );
+      }
+      this.sql.exec("commit");
+      return latest;
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  clearExpiredCiBackoff(installationId: number, now: number): void {
+    this.run("delete from github_ci_backoff where installation_id = ? and retry_at <= ?", installationId, now);
   }
 
   upsertUser(u: Omit<User, "id">): User {
