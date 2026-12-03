@@ -51,11 +51,16 @@ struct ErrorBody {
     error: Option<String>,
 }
 
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 impl Remote {
     /// Reads `/info`, waiting up to 10 minutes for the service to answer (it may deploy right now).
     pub async fn connect(url: &str, token: &str) -> Result<Remote> {
-        let mut r = Remote { base: url.trim_end_matches('/').to_string(), token: token.to_string(), http: client()?, info: Info::default(), patience: Duration::from_secs(10 * 60) };
-        let info: Info = serde_json::from_value(r.call(Method::GET, "/info", None).await.context("sandbox service")?).context("sandbox service: /info")?;
+        let mut r = Remote { base: url.trim_end_matches('/').to_string(), token: token.to_string(), http: client()?, info: Info::default(), patience: STARTUP_TIMEOUT };
+        let response = tokio::time::timeout(STARTUP_TIMEOUT, r.call(Method::GET, "/info", None)).await
+            .context("sandbox service: /info timed out after 10 minutes")?
+            .context("sandbox service")?;
+        let info: Info = serde_json::from_value(response).context("sandbox service: /info")?;
         if info.home.is_empty() || !info.home.starts_with('/') {
             bail!("sandbox service: /info has no absolute home");
         }

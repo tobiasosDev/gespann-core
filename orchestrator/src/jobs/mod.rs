@@ -149,7 +149,7 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
     let cx = Cx { ctx, jr: journal.with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb };
     match fork {
         Err(e) => return failed(&cx, &p, &format!("{e:#}")).await,
-        Ok(true) if !ctx.pool.providers().iter()
+        Ok(true) if !ctx.pool.providers()
             .any(|provider| Arc::ptr_eq(&provider.sb, &cx.sb) && ctx.cfg.forks_on(&provider.spec)) =>
         {
             return failed(&cx, &p, "this sandbox configuration does not allow fork PRs; ask the operator for an isolated sandbox provider").await;

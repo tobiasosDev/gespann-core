@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,13 +48,19 @@ pub fn jobs_for(cpus: u32, memory_gb: f64) -> u32 {
 /// How many jobs one provider runs at once: MAX_PARALLEL_JOBS, else what a sandbox service allows,
 /// else 4 CPUs and 8 GB per job of the host, else 2.
 pub async fn parallel_jobs(max_parallel: Option<u32>, sb: &dyn Sandboxes) -> Parallel {
+    let quota = sb.max_jobs();
+    let capacity = if max_parallel.is_some() || quota.is_some() { Ok(None) } else { sb.capacity().await };
+    parallel_from_capacity(max_parallel, quota, capacity)
+}
+
+pub(crate) fn parallel_from_capacity(max_parallel: Option<u32>, quota: Option<u32>, capacity: anyhow::Result<Option<(u32, f64)>>) -> Parallel {
     if let Some(max) = max_parallel {
         return Parallel { jobs: max, why: "MAX_PARALLEL_JOBS".into() };
     }
-    if let Some(n) = sb.max_jobs() {
+    if let Some(n) = quota {
         return Parallel { jobs: n.max(1), why: format!("the sandbox service allows {n} at once") };
     }
-    match sb.capacity().await {
+    match capacity {
         Ok(None) => Parallel { jobs: DEFAULT_PARALLEL, why: "default: the sandbox provider does not report its size".into() },
         Ok(Some((cpus, mem))) if cpus > 0 && mem > 0.0 => Parallel {
             jobs: jobs_for(cpus, mem),
@@ -141,17 +148,26 @@ async fn lock_queue(path: &std::path::Path, shutdown: &tokio_util::sync::Cancell
 /// Runs until `shutdown` is cancelled, then stops claiming, aborts its job tasks (their background
 /// processes keep running), releases its leases and returns.
 pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::CancellationToken) -> anyhow::Result<()> {
+    run_with_readiness(ctx, instance, shutdown, Arc::new(AtomicBool::new(false))).await
+}
+
+pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::CancellationToken, ready: Arc<AtomicBool>) -> anyhow::Result<()> {
     let _queue_lock = if let Some(path) = ctx.db.file_path()? {
         let Some(lock) = lock_queue(&path, &shutdown).await? else { return Ok(()) };
         Some(lock)
     } else {
         None // Isolated in-memory database in tests.
     };
+    let probes = tokio::spawn({
+        let (ctx, shutdown) = (ctx.clone(), shutdown.clone());
+        async move { ctx.pool.connect(&ctx.cfg, &shutdown).await }
+    });
     let mut running = Running { tasks: JoinSet::new(), jobs: HashMap::new(), provider: HashMap::new() };
     let mut logins: JoinSet<()> = JoinSet::new();
     let mut signing_in: HashMap<Id, i64> = HashMap::new();
     let mut agent_signing_in: HashMap<Id, (i64, crate::codex::Provider)> = HashMap::new();
     let mut last_publish: Option<Instant> = None;
+    let mut last_available = 0;
     let outbox = tokio::spawn({
         let (ctx, shutdown) = (ctx.clone(), shutdown.clone());
         async move { deliver_outbox(&ctx, &shutdown).await }
@@ -190,14 +206,23 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
             signing_in.remove(&task);
             agent_signing_in.remove(&task);
         }
-        if let Err(e) = tick(&ctx, &instance, &mut running) {
-            crate::log("error", &format!("queue: {e:#}"));
-        }
+        let available = ctx.pool.providers().count();
+        let queue_ok = match tick(&ctx, &instance, &mut running) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::log("error", &format!("queue: {e:#}"));
+                false
+            }
+        };
+        ready.store(queue_ok && available > 0, Ordering::Relaxed);
         // Codex sign-ins the UI started: one per user at a time.
         match ctx.db.pending_logins() {
             Ok(users) => {
                 let busy: HashSet<i64> = signing_in.values().copied().collect();
                 for user in users.into_iter().filter(|u| !busy.contains(u)) {
+                    if ctx.sign_in_waiting_for_provider(user) {
+                        continue;
+                    }
                     let c = ctx.clone();
                     let handle = logins.spawn(async move {
                         if let Err(e) = crate::codex::run_login(&c, user).await {
@@ -214,6 +239,9 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
             Ok(pending) => {
                 let busy: HashSet<(i64, crate::codex::Provider)> = agent_signing_in.values().copied().collect();
                 for (user, provider) in pending.into_iter().filter(|p| !busy.contains(p)) {
+                    if ctx.sign_in_waiting_for_provider(user) {
+                        continue;
+                    }
                     let c = ctx.clone();
                     let handle = logins.spawn(async move {
                         if let Err(e) = crate::agent_auth::run_agent_login(&c, user, provider).await {
@@ -225,8 +253,9 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
             }
             Err(e) => crate::log("error", &format!("pending agent sign-ins: {e:#}")),
         }
-        if last_publish.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY) {
+        if available != last_available || last_publish.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY) {
             last_publish = Some(Instant::now());
+            last_available = available;
             let state = published(&ctx, &instance);
             if let Err(e) = ctx.db.set_setting("orchestrator", &state.to_string()) {
                 crate::log("error", &format!("settings.orchestrator: {e:#}"));
@@ -235,6 +264,8 @@ pub async fn run(ctx: Arc<Ctx>, instance: String, shutdown: tokio_util::sync::Ca
     }
     // Drain: the tasks stop at their next await; their background processes keep running on the
     // sandbox host, and the next orchestrator attaches to them.
+    ready.store(false, Ordering::Relaxed);
+    let _ = probes.await;
     let n = running.jobs.len();
     running.tasks.shutdown().await;
     logins.shutdown().await;
@@ -282,8 +313,15 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
         }
     }
     for (id, provider) in recoverable {
-        if provider.is_some_and(|p| running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= ctx.pool.get(p).parallel.jobs) {
-            continue;
+        if let Some(p) = provider {
+            let Some(connected) = ctx.pool.get(p) else {
+                // The provider could connect before we check for new jobs on this pass.
+                *reserved.entry(p).or_insert(0) += 1;
+                continue;
+            };
+            if running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= connected.parallel.jobs {
+                continue;
+            }
         }
         if let Some(job) = ctx.db.adopt_job(id, instance, &before)? {
             crate::log("info", &format!("picking up running job {} where it was", job.id));
@@ -306,7 +344,8 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running) -> anyhow::Result
                 }
                 // No provider serves the owner: the job waits. A full provider holds up only its own users.
                 let Some(p) = provider_of(job.project_id)? else { continue };
-                if running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= ctx.pool.get(p).parallel.jobs {
+                let Some(provider) = ctx.pool.get(p) else { continue };
+                if running.on(p) + reserved.get(&p).copied().unwrap_or(0) >= provider.parallel.jobs {
                     continue;
                 }
                 let Some(job) = ctx.db.claim_eligible_job(job.id, instance)? else { continue };
@@ -324,14 +363,18 @@ const CANDIDATES: u32 = 500;
 /// `settings.orchestrator`: the default provider's size at the top (what Settings read before several
 /// providers), and every provider with whom it serves.
 fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
-    let all = ctx.pool.providers();
-    let linux = |p: &&crate::sandbox::pool::Provider| p.platform == crate::sandbox::Platform::Linux;
-    let main = all.iter().find(|p| linux(p) && p.default).or(all.iter().find(linux)).or(all.first());
-    let providers: Vec<serde_json::Value> = all
-        .iter()
-        // `forks`: whether the UI may start pull requests from forks on it (`Config::forks_on`).
-        .map(|p| serde_json::json!({ "spec": p.spec, "platform": p.platform.as_str(), "kind": p.sb.kind(), "parallel": p.parallel.jobs, "why": p.parallel.why, "logins": p.logins, "default": p.default, "forks": ctx.cfg.forks_on(&p.spec) }))
-        .collect();
+    let all = ctx.pool.routes();
+    let linux = |p: &&crate::sandbox::pool::Route| p.platform == crate::sandbox::Platform::Linux;
+    let main = all.iter().find(|p| linux(p) && p.default).or(all.iter().find(linux)).or(all.first()).and_then(|p| p.provider());
+    let providers: Vec<serde_json::Value> = all.iter().map(|p| {
+        let provider = p.provider();
+        serde_json::json!({
+            "spec": p.spec, "platform": p.platform.as_str(), "kind": provider.map_or(p.spec.as_str(), |p| p.sb.kind()),
+            "parallel": provider.map_or(0, |p| p.parallel.jobs),
+            "why": provider.map_or("Waiting for the sandbox provider to respond", |p| p.parallel.why.as_str()),
+            "logins": p.logins, "default": p.default, "forks": ctx.cfg.forks_on(&p.spec), "available": provider.is_some(),
+        })
+    }).collect();
     serde_json::json!({
         "kind": main.map(|p| p.sb.kind().to_string()),
         "parallel": main.map(|p| p.parallel.jobs),
