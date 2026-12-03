@@ -33,10 +33,10 @@ Otherwise the variable is unset for every recipe command, even when the sandbox'
 A fake is easy for a payment or mail provider: the app needs an answer of the right shape. It is not for an API whose answer the app's behaviour depends on, such as an LLM, OCR or a search API. For those, give the `access` entry a `proxy`. gespann then starts a recording proxy for the service, and the app sends its calls there instead of to the provider:
 
 1. A call with a recorded answer gets that answer. Recordings come from the repo (`recordings`) and from earlier calls in the same run.
-2. A call without one goes to the real provider with the project's key, while the run's `budget` lasts. Its answer is recorded, so the run keeps it (`$GESPANN_OUT/recordings/<name>/`) and a later run can replay it.
+2. A call without one goes to the real provider with the project's key, while the run's `budget` lasts. The run keeps replayable answers in `$GESPANN_OUT/recordings/<name>/`. Review these before adding them to the repo corpus for future runs.
 3. Without a key, past the budget, or for a PR from a fork, the call fails with an error of type `gespann_replay_miss` or `gespann_budget` (HTTP 400, so no SDK retries it). Its request is left in `$GESPANN_WORK/misses/<name>/`, and the tester marks a check that depends on it blocked, not failed.
 
-A PR that changes the service's code (`paths`) sends every call to the real provider, as without a proxy.
+A PR that changes the service's code (`paths`) sends every call to the real provider when it has a key and budget, including with `live: never`.
 
 ```yaml
 access:
@@ -60,7 +60,13 @@ access:
 
 The app reads the provider's address from `url` and its key from `name`. gespann sets `url` to the proxy (`http://127.0.0.1:<port>` plus the provider's path) and `name` to a placeholder, for every recipe command. The key goes to the proxy over a pipe and stays in its process: no recipe command, file or log gets it, and the proxy removes it from every recording. Code that runs as the same user could still read the proxy's memory, so the fork rules below stay as they are.
 
-Two calls match when their method, path and body are the same; JSON bodies are compared with their keys sorted and without the `ignore` fields. The n-th identical call in a run gets the n-th recorded answer, or the last one.
+Two calls match by method, path, query, body and selected headers. Query parameter names can arrive in any order. Repeated values for the same name keep their order. JSON bodies are compared with sorted keys and without the `ignore` fields. The n-th identical call in a run gets the n-th recorded answer, or the last one once the sequence is exhausted. Older recordings without header metadata still replay for requests that have no header-aware recording for that method, path, query and body.
+
+Header matching includes `Accept`, `Accept-Charset`, `Accept-Language` and `Content-Type`, as well as `API-Version`, `X-API-Version`, `Anthropic-Version`, `Anthropic-Beta`, `Anthropic-Workspace-Id`, `OpenAI-Beta`, `OpenAI-Organization` and `OpenAI-Project`. These can select a media type, feature set or account scope. Credential headers, including the configured `auth` header, are excluded. The proxy also removes recognized credential fields from recorded queries, JSON requests and URL-encoded forms and redacts known keys from recordings. [HTTP content negotiation](https://www.rfc-editor.org/rfc/rfc9110.html#section-12), [Anthropic beta headers](https://platform.claude.com/docs/en/api/beta-headers), [OpenAI API errors](https://developers.openai.com/api/docs/guides/agents-api/errors).
+
+Calls have a 60-second deadline and a 16 MiB limit on each request and decoded response body. Server-sent events (SSE) are forwarded as they arrive and replay as a stream. If a stream hits a limit after it starts, the proxy closes it and discards the partial recording. The proxy reports upstream 401 and 403 responses and recognized authentication errors in JSON or SSE as auth failures and leaves them out of the recordings.
+
+For each service, `$GESPANN_OUT/proxy-events/<name>.jsonl` contains timestamped `replay_miss`, `auth_failure`, `timeout` and `oversize` events. A replay miss is logged even when a live fallback succeeds. Each event gives the reason, the request method and path, and the closest recording if one exists. It identifies differing query and header names and whether the method, path or body differed.
 
 ### Setting it up (for agents)
 

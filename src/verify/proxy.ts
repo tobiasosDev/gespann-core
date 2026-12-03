@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { StringDecoder } from "node:string_decoder";
 
 /**
  * The recording proxy for an HTTP API the copy calls (an LLM, OCR or search provider): the app sends
@@ -59,6 +61,10 @@ export interface ProxyConfig {
   misses?: string;
   /** Where the proxy keeps its counts. */
   stats?: string;
+  /** JSONL file for faults in this run. */
+  events?: string;
+  timeoutMs?: number;
+  maxBytes?: number;
   port?: number;
 }
 
@@ -75,87 +81,327 @@ interface Recorded {
   headers: Record<string, string>;
   text?: string;
   base64?: string;
+  frames?: string[];
+}
+
+interface RecordedRequest {
+  method: string;
+  path: string;
+  body: string;
+  bodyHash?: string;
+  /** Absent on old recordings, which did not capture variants. */
+  headers?: Record<string, string>;
 }
 
 interface Recording {
-  request: { method: string; path: string; body: string };
+  request: RecordedRequest;
   responses: Recorded[];
 }
+
+export type ProxyEventType = "replay_miss" | "auth_failure" | "timeout" | "oversize";
 
 /** The placeholder the app gets instead of the key, so its SDK starts; the proxy replaces it. */
 export const PLACEHOLDER = "gespann-proxy-holds-the-key";
 
-/** Headers that carry a credential: never forwarded from the app, never recorded. */
+const TIMEOUT_MS = 60_000;
+const MAX_BYTES = 16 * 1024 * 1024;
+/** These headers describe negotiation (RFC 9110), API versions, beta features, or account scope. */
+const VARIANT_HEADERS = [
+  "accept", "accept-charset", "accept-language", "content-type", "api-version", "x-api-version",
+  "anthropic-version", "anthropic-beta", "anthropic-workspace-id", "openai-beta", "openai-organization", "openai-project",
+];
 const CREDENTIALS = ["authorization", "x-api-key", "api-key", "x-goog-api-key", "proxy-authorization", "cookie"];
-/** Response headers that describe the transfer, not the answer. */
-const TRANSFER = new Set(["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive", "set-cookie", "date"]);
+const CREDENTIAL_FIELDS = /^(?:api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|password|authorization)$/i;
+const AUTH_ERRORS = new Set([
+  "authentication_error", "authentication_failed", "permission_error", "permission_denied",
+  "invalid_api_key", "invalid_token", "expired_token", "invalid_client", "invalid_grant", "invalid_credentials",
+  "unauthenticated", "unauthorized", "forbidden", "insufficient_scope",
+]);
+const TRANSFER = new Set([
+  "content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive",
+  "upgrade", "trailer", "te", "set-cookie", "set-cookie2", "date",
+]);
 
-/** A JSON value with object keys sorted and the `ignore` paths removed, so equal calls hash equal. */
-function canonical(value: unknown, ignore: string[], at = ""): unknown {
-  if (Array.isArray(value)) return value.map((v) => canonical(v, ignore, at));
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
-      const path = at ? `${at}.${k}` : k;
-      if (ignore.includes(path)) continue;
-      out[k] = canonical((value as Record<string, unknown>)[k], ignore, path);
+const hash = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
+
+/** Sort object keys and remove ignored fields; arrays keep their order. */
+function canonical(value: unknown, omit: (key: string, path: string, value: unknown) => boolean, at = ""): unknown {
+  if (Array.isArray(value)) return value.map((v) => canonical(v, omit, at));
+  if (!value || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(Object.keys(record).sort().flatMap((key) => {
+    const path = at ? `${at}.${key}` : key;
+    return omit(key, path, record[key]) ? [] : [[key, canonical(record[key], omit, path)]];
+  }));
+}
+
+function splitPath(path: string): [string, URLSearchParams] {
+  const index = path.indexOf("?");
+  return index < 0 ? [path, new URLSearchParams()] : [path.slice(0, index), new URLSearchParams(path.slice(index + 1))];
+}
+
+function describeRequest(
+  method: string, path: string, body: Buffer, ignore: string[], headers: Record<string, string> | undefined,
+  credentialField: (name: string) => boolean, secrets: Set<string>,
+): RecordedRequest {
+  const [route, query] = splitPath(path);
+  const stripCredentials = (params: URLSearchParams) => {
+    for (const [name, value] of [...params]) {
+      if (credentialField(name) || /^(?:key|token)$/i.test(name)) {
+        secrets.add(value);
+        params.delete(name);
+      }
     }
-    return out;
+  };
+  stripCredentials(query);
+  query.sort();
+  const raw = body.toString("utf8");
+  let text = raw;
+  if (headers?.["content-type"]?.split(";")[0]?.trim().toLowerCase() === "application/x-www-form-urlencoded") {
+    const form = new URLSearchParams(raw);
+    stripCredentials(form);
+    text = form.toString();
+  } else {
+    try {
+      text = JSON.stringify(canonical(JSON.parse(raw), (name, at, value) => {
+        if (!credentialField(name)) return ignore.includes(at);
+        if (typeof value === "string") secrets.add(value);
+        return true;
+      }));
+    } catch {
+      // Opaque requests match on bytes. Only UTF-8 can be shown in the request metadata.
+    }
   }
-  return value;
+  const clean = (value: string) => redact(value, secrets);
+  const cleanedQuery = new URLSearchParams([...query].map(([name, value]) => [clean(name), clean(value)]));
+  const escaped = escapedSecrets(secrets);
+  const normalizedPath = redact(route, escaped) + (cleanedQuery.size ? `?${cleanedQuery}` : "");
+  const binary = !Buffer.from(raw).equals(body);
+  const cleanBody = binary ? "" : redact(text, escaped);
+  return {
+    method: method.toUpperCase(),
+    path: normalizedPath,
+    body: cleanBody,
+    bodyHash: hash(binary ? redactBytes(body, escaped) : cleanBody),
+    ...(headers ? { headers: Object.fromEntries(Object.entries(headers).map(([name, value]) => [name, clean(value)])) } : {}),
+  };
 }
 
-/** The recording key of a call: method, path with query, and the body (JSON canonical, else its bytes). */
-export function callKey(method: string, path: string, body: Buffer, ignore: string[] = []): string {
-  let shown: string;
-  try {
-    shown = JSON.stringify(canonical(JSON.parse(body.toString("utf8")), ignore));
-  } catch {
-    shown = createHash("sha256").update(body).digest("hex");
-  }
-  return createHash("sha256").update(`${method.toUpperCase()} ${path}\n${shown}`).digest("hex");
-}
-
+const baseKey = (r: RecordedRequest) => hash(JSON.stringify([r.method, r.path, r.bodyHash ?? hash(r.body)]));
+const variantKey = (r: RecordedRequest) => hash(JSON.stringify([baseKey(r), r.headers ?? {}]));
 const fileOf = (dir: string, key: string) => join(dir, `${key.slice(0, 32)}.json`);
 
-function readRecording(dirs: string[], key: string): Recording | undefined {
-  for (const dir of dirs) {
-    const f = fileOf(dir, key);
-    if (!existsSync(f)) continue;
-    try {
-      const r = JSON.parse(readFileSync(f, "utf8")) as Recording;
-      if (Array.isArray(r.responses) && r.responses.length) return r;
-    } catch {
-      // a broken file counts as none
-    }
-  }
-  return undefined;
+export function callKey(method: string, path: string, body: Buffer, ignore: string[] = []): string {
+  return baseKey(describeRequest(method, path, body, ignore, undefined, (name) => CREDENTIAL_FIELDS.test(name), new Set()));
 }
 
-/** `text` with every occurrence of the key replaced, before anything reaches a file. */
-const redact = (text: string, key: string) => (key.length >= 8 ? text.split(key).join("[key]") : text);
+function readRecording(file: string): Recording | undefined {
+  try {
+    const r = JSON.parse(readFileSync(file, "utf8")) as Recording;
+    if (typeof r.request?.method === "string" && typeof r.request.path === "string" && typeof r.request.body === "string"
+      && Array.isArray(r.responses) && r.responses.length && r.responses.every((response) =>
+        response && Number.isInteger(response.status) && response.status >= 200 && response.status <= 599 && response.headers
+        && (response.frames === undefined || (Array.isArray(response.frames) && response.frames.every((frame) => typeof frame === "string"))),
+      )) return r;
+  } catch {
+    // A missing or broken recording counts as none.
+  }
+}
+
+function difference(request: RecordedRequest, candidate: RecordedRequest) {
+  const [path, query] = splitPath(request.path);
+  const [otherPath, otherQuery] = splitPath(candidate.path);
+  const headers = request.headers ?? {};
+  const otherHeaders = candidate.headers ?? {};
+  return {
+    method: request.method !== candidate.method,
+    path: path !== otherPath,
+    query: [...new Set([...query.keys(), ...otherQuery.keys()])].filter((k) => JSON.stringify(query.getAll(k)) !== JSON.stringify(otherQuery.getAll(k))),
+    body: (request.bodyHash ?? hash(request.body)) !== (candidate.bodyHash ?? hash(candidate.body)),
+    headers: candidate.headers === undefined ? [] : [...new Set([...Object.keys(headers), ...Object.keys(otherHeaders)])].filter((k) => headers[k] !== otherHeaders[k]),
+  };
+}
+
+function nearest(request: RecordedRequest, entries: Iterable<RecordedRequest>) {
+  let best;
+  let score = Infinity;
+  for (const candidate of entries) {
+    const differs = difference(request, candidate);
+    const distance = Number(differs.path) * 8 + Number(differs.method) * 4
+      + Number(differs.body) + Number(differs.query.length > 0) + Number(differs.headers.length > 0);
+    if (distance < score) {
+      best = { call: (candidate.headers ? variantKey(candidate) : baseKey(candidate)).slice(0, 16), request: eventRequest(candidate), differs };
+      score = distance;
+    }
+  }
+  return best ?? null;
+}
+
+function eventRequest(request: RecordedRequest) {
+  const [path, query] = splitPath(request.path);
+  return { method: request.method, path, query: [...new Set(query.keys())], headers: Object.keys(request.headers ?? {}) };
+}
+
+function escapedSecrets(secrets: Set<string>): Set<string> {
+  const escaped = new Set(secrets);
+  for (const secret of secrets) {
+    if (!secret) continue;
+    escaped.add(JSON.stringify(secret).slice(1, -1));
+    // URLSearchParams replaces invalid UTF-16 and handles percent encoding in query values.
+    escaped.add(new URLSearchParams([["", secret]]).toString().slice(1));
+  }
+  return escaped;
+}
+
+function redact(text: string, secrets: Set<string>): string {
+  for (const key of secrets) if (key) text = text.split(key).join("[key]");
+  return text;
+}
+
+function redactBytes(body: Buffer, secrets: Set<string>): Buffer {
+  for (const value of secrets) {
+    if (!value) continue;
+    const key = Buffer.from(value);
+    const parts: Buffer[] = [];
+    let start = 0;
+    for (let hit = body.indexOf(key); hit >= 0; hit = body.indexOf(key, start)) {
+      parts.push(body.subarray(start, hit), Buffer.from("[key]"));
+      start = hit + key.length;
+    }
+    if (start) body = Buffer.concat([...parts, body.subarray(start)]);
+  }
+  return body;
+}
 
 function bodyOf(buf: Buffer): { text: string } | { base64: string } {
   const text = buf.toString("utf8");
   return Buffer.from(text, "utf8").equals(buf) ? { text } : { base64: buf.toString("base64") };
 }
 
-async function readBody(req: IncomingMessage): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const c of req) chunks.push(c as Buffer);
-  return Buffer.concat(chunks);
+class Oversize extends Error {
+  readonly part: "request" | "response";
+  constructor(part: "request" | "response") {
+    super(`${part} exceeds the size limit`);
+    this.part = part;
+  }
+}
+
+function readBody(req: IncomingMessage, maxBytes: number, signal: AbortSignal): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const stop = () => fail(signal.reason);
+    const fail = (err: unknown) => {
+      cleanup();
+      req.pause();
+      reject(err);
+    };
+    const data = (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBytes) fail(new Oversize("request"));
+      else chunks.push(chunk);
+    };
+    const end = () => {
+      cleanup();
+      resolve(Buffer.concat(chunks, size));
+    };
+    const cleanup = () => {
+      req.off("data", data).off("end", end).off("aborted", fail);
+      signal.removeEventListener("abort", stop);
+    };
+    if (Number(req.headers["content-length"]) > maxBytes) return fail(new Oversize("request"));
+    req.on("data", data).once("end", end).once("aborted", fail);
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
+async function* responseChunks(body: Response["body"], maxBytes: number): AsyncGenerator<Buffer> {
+  if (!body) return;
+  let size = 0;
+  for await (const chunk of body) {
+    size += chunk.byteLength;
+    if (size > maxBytes) throw new Oversize("response");
+    yield Buffer.from(chunk);
+  }
+}
+
+/** Yield whole SSE frames as they arrive. A frame can span reads, as can a UTF-8 character or CRLF. */
+async function* sseFrames(chunks: AsyncIterable<Buffer> | Iterable<Buffer>): AsyncGenerator<string> {
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  let lineStart = 0;
+  let scanAt = 0;
+  const newline = /\r\n|[\r\n]/g;
+  for await (const chunk of chunks) {
+    pending += decoder.write(chunk);
+    newline.lastIndex = scanAt;
+    let frameStart = 0;
+    let match;
+    while ((match = newline.exec(pending))) {
+      if (match[0] === "\r" && newline.lastIndex === pending.length) break;
+      if (match.index === lineStart) {
+        yield pending.slice(frameStart, newline.lastIndex);
+        frameStart = newline.lastIndex;
+      }
+      lineStart = newline.lastIndex;
+    }
+    scanAt = pending.length - Number(pending.endsWith("\r")) - frameStart;
+    lineStart -= frameStart;
+    pending = pending.slice(frameStart);
+  }
+  pending += decoder.end();
+  if (pending) yield pending;
+}
+
+function sseData(frame: string): string {
+  return frame.split(/\r\n|[\r\n]/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+}
+
+function hasCredential(value: unknown, isCredential: (name: string) => boolean): boolean {
+  return value !== null && typeof value === "object"
+    && Object.entries(value).some(([name, nested]) => isCredential(name) || hasCredential(nested, isCredential));
+}
+
+function inspectAnswer(text: string, credentialField: (name: string) => boolean) {
+  let auth = false;
+  let credentials = false;
+  try {
+    const v = JSON.parse(text);
+    const error = v?.error;
+    auth = [error, error?.type, error?.code, error?.status, v?.code, v?.type].some(
+      (code) => (typeof code === "string" && AUTH_ERRORS.has(code.toLowerCase())) || code === 401 || code === 403 || code === 407,
+    );
+    credentials = hasCredential(v, credentialField);
+  } catch {
+    // Providers can send ordinary text and binary responses as well.
+  }
+  return { auth, credentials };
+}
+
+function isSse(contentType: string | null | undefined): boolean {
+  return contentType?.split(";")[0]?.trim().toLowerCase() === "text/event-stream";
+}
+
+function recordedBody(r: Recorded): Buffer {
+  return r.base64 !== undefined ? Buffer.from(r.base64, "base64") : Buffer.from(r.text ?? "", "utf8");
 }
 
 function send(res: ServerResponse, r: Recorded): void {
-  const body = r.base64 !== undefined ? Buffer.from(r.base64, "base64") : Buffer.from(r.text ?? "", "utf8");
+  const body = recordedBody(r);
   res.writeHead(r.status, { ...r.headers, "content-length": String(body.length) });
   res.end(body);
 }
 
-/** 400: no SDK retries it, so a miss stays one miss instead of a retry storm. */
-function refuse(res: ServerResponse, type: string, message: string): void {
-  send(res, { status: 400, headers: { "content-type": "application/json" }, text: JSON.stringify({ type: "error", error: { type, message } }) });
+function refuse(res: ServerResponse, type: string, message: string, status = 400): void {
+  send(res, { status, headers: { "content-type": "application/json" }, text: JSON.stringify({ type: "error", error: { type, message } }) });
 }
+
+function headerValue(headers: IncomingHttpHeaders, name: string): string | undefined {
+  const value = headers[name];
+  return Array.isArray(value) ? value.join(", ") : value;
+}
+
+const connectionHeaders = (value: string | undefined | null) => value?.toLowerCase().split(",").map((name) => name.trim()) ?? [];
 
 export interface RunningProxy {
   url: string;
@@ -167,81 +413,228 @@ export interface RunningProxy {
 export async function startProxy(cfg: ProxyConfig, secret: string): Promise<RunningProxy> {
   const upstream = new URL(cfg.upstream);
   const prefix = upstream.pathname.replace(/\/+$/, "");
+  const timeoutMs = cfg.timeoutMs ?? TIMEOUT_MS;
+  const maxBytes = cfg.maxBytes ?? MAX_BYTES;
+  const authHeader = cfg.auth.toLowerCase() === "bearer" ? "authorization" : cfg.auth.toLowerCase();
+  const credentialHeaders = new Set([...CREDENTIALS, authHeader]);
+  const credentialField = (name: string) => credentialHeaders.has(name.toLowerCase()) || CREDENTIAL_FIELDS.test(name);
   const stats: ProxyStats = { replayed: 0, live: 0, missed: 0, overBudget: 0 };
   const seen = new Map<string, number>();
   const saveStats = () => {
     if (cfg.stats) writeFileSync(cfg.stats, `${JSON.stringify(stats)}\n`);
   };
   saveStats();
-  for (const d of [cfg.write, cfg.misses]) if (d) mkdirSync(d, { recursive: true });
+  for (const d of [cfg.write, cfg.misses, cfg.events && dirname(cfg.events)]) if (d) mkdirSync(d, { recursive: true });
+
+  const variants = new Map<string, string>();
+  const variantBases = new Set<string>();
+  const legacy = new Map<string, string>();
+  const legacyFiles = new Map<string, string>();
+  const candidates = new Map<string, RecordedRequest>();
+  for (const dir of cfg.read) {
+    if (!existsSync(dir)) continue;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const file = join(dir, entry.name);
+      const rec = readRecording(file);
+      if (!rec) continue;
+      const r = rec.request;
+      const request = r.headers === undefined
+        ? describeRequest(r.method, r.path, Buffer.from(r.body), cfg.ignore, undefined, credentialField, new Set([secret]))
+        : r;
+      const base = baseKey(request);
+      if (request.headers === undefined) {
+        if (!legacy.has(base)) legacy.set(base, file);
+        // Old recordings stored request bodies as UTF-8 even when their filename hashed binary bytes.
+        if (!legacyFiles.has(entry.name)) legacyFiles.set(entry.name, file);
+      } else {
+        const id = variantKey(request);
+        variantBases.add(base);
+        if (!variants.has(id)) variants.set(id, file);
+      }
+      candidates.set(file, { ...request, body: "" });
+    }
+  }
+
+  // Order newly captured answers by request arrival, even when the provider finishes them out of order.
+  const written = new Map<string, number[]>();
+  function record(id: string, nth: number, request: RecordedRequest, answer: Recorded) {
+    if (!cfg.write) return;
+    const file = fileOf(cfg.write, id);
+    const rec = readRecording(file) ?? { request, responses: [] };
+    const orders = written.get(id) ?? [];
+    const later = orders.findIndex((order) => order > nth);
+    const at = later < 0 ? orders.length : later;
+    rec.responses.splice(rec.responses.length - orders.length + at, 0, answer);
+    writeFileSync(`${file}.tmp`, `${JSON.stringify(rec, null, 1)}\n`, { mode: 0o600 });
+    renameSync(`${file}.tmp`, file);
+    orders.splice(at, 0, nth);
+    written.set(id, orders);
+    if (cfg.read.includes(cfg.write)) {
+      if (!variants.has(id)) variants.set(id, file);
+      variantBases.add(baseKey(request));
+      candidates.set(file, { ...request, body: "" });
+    }
+  }
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const method = req.method ?? "GET";
     const path = req.url ?? "/";
     if (path === "/__gespann/health") return send(res, { status: 200, headers: { "content-type": "application/json" }, text: JSON.stringify({ ok: true, stats }) });
-    const body = await readBody(req);
-    const id = callKey(method, path, body, cfg.ignore);
-    const nth = seen.get(id) ?? 0;
-    seen.set(id, nth + 1);
-    const label = `${method} ${path.split("?")[0]}`;
-
-    const recorded = cfg.live === "all" ? undefined : readRecording(cfg.read, id);
-    if (recorded) {
-      stats.replayed++;
-      saveStats();
-      // The n-th identical call gets the n-th recorded answer, or the last one (a retry after it).
-      return send(res, recorded.responses[Math.min(nth, recorded.responses.length - 1)] as Recorded);
-    }
-
-    const sent = redact(body.toString("utf8"), secret);
-    const miss = (type: string, why: string) => {
-      stats.missed++;
-      if (type === "gespann_budget") stats.overBudget++;
-      saveStats();
-      if (cfg.misses) writeFileSync(join(cfg.misses, `${id.slice(0, 16)}-${nth}.json`), `${JSON.stringify({ method, path, body: sent, why }, null, 1)}\n`);
-      refuse(res, type, `gespann has no recorded answer for ${label} (${cfg.name}, call ${id.slice(0, 12)}): ${why}`);
-    };
     // Only a path on the provider: an absolute or odd target could carry the key to another host.
     const target = path.startsWith("/") ? new URL(`${upstream.origin}${path.startsWith(prefix) ? path : `${prefix}${path}`}`) : undefined;
-    if (target?.origin !== upstream.origin) return refuse(res, "gespann_proxy", `not a path on ${upstream.origin}: ${label}`);
-    if (!secret) return miss("gespann_replay_miss", "no key is stored for it");
-    if (cfg.live === "none") return miss("gespann_replay_miss", "this run does not reach the real provider");
-    if (stats.live >= cfg.budget) return miss("gespann_budget", `the run's budget of ${cfg.budget} real calls is spent`);
+    if (target?.origin !== upstream.origin) return refuse(res, "gespann_proxy", "the request target must be a path on the provider");
 
-    stats.live++;
-    saveStats();
-    const drop = new Set(["host", "connection", "content-length", "transfer-encoding", "accept-encoding", ...CREDENTIALS, cfg.auth.toLowerCase()]);
-    const headers: Record<string, string> = {};
-    for (const [k, v] of Object.entries(req.headers)) if (v !== undefined && !drop.has(k)) headers[k] = Array.isArray(v) ? v.join(", ") : v;
-    headers["accept-encoding"] = "identity";
-    if (cfg.auth.toLowerCase() === "bearer") headers.authorization = `Bearer ${secret}`;
-    else headers[cfg.auth.toLowerCase()] = secret;
-    let answer: Recorded;
+    const startedAt = new Date().toISOString();
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const disconnected = new AbortController();
+    res.once("close", () => disconnected.abort());
+    const signal = AbortSignal.any([deadline, disconnected.signal]);
+    const secrets = new Set([secret, PLACEHOLDER]);
+    for (const name of credentialHeaders) {
+      const value = headerValue(req.headers, name);
+      if (value) secrets.add(value.replace(/^(?:Bearer|Basic) /i, ""));
+    }
+    const dimensions: Record<string, string> = {};
+    for (const name of VARIANT_HEADERS) {
+      const value = headerValue(req.headers, name);
+      if (value !== undefined && !credentialHeaders.has(name)) dimensions[name] = value;
+    }
+    let request = describeRequest(method, path, Buffer.alloc(0), cfg.ignore, dimensions, credentialField, secrets);
+    let id = variantKey(request);
+    const event = (type: ProxyEventType, reason: string, status?: number) => {
+      if (!cfg.events) return;
+      appendFileSync(cfg.events, `${JSON.stringify({
+        timestamp: new Date().toISOString(), startedAt, service: cfg.name, type, reason, status,
+        call: id.slice(0, 16), request: eventRequest(request), nearest: nearest(request, candidates.values()),
+      })}\n`, { mode: 0o600 });
+    };
     try {
-      const r = await fetch(target, { method, headers, redirect: "manual", ...(["GET", "HEAD"].includes(method) ? {} : { body: new Uint8Array(body) }) });
-      const raw = Buffer.from(await r.arrayBuffer());
-      const text = raw.toString("utf8");
-      const clean = Buffer.from(text, "utf8").equals(raw) ? Buffer.from(redact(text, secret), "utf8") : raw;
+      const body = await readBody(req, maxBytes, signal);
+      request = describeRequest(method, path, body, cfg.ignore, dimensions, credentialField, secrets);
+      const base = baseKey(request);
+      id = variantKey(request);
+      const oldFile = cfg.live !== "all" && !variantBases.has(base)
+        ? legacy.get(base) ?? legacyFiles.get(fileOf("", hash(`${method} ${path}\n${hash(body)}`)))
+        : undefined;
+      const sequence = oldFile ? base : id;
+      const nth = seen.get(sequence) ?? 0;
+      seen.set(sequence, nth + 1);
+
+      const file = cfg.live === "all" ? undefined : variants.get(id) ?? oldFile;
+      const recorded = file && readRecording(file);
+      if (recorded) {
+        stats.replayed++;
+        saveStats();
+        // The n-th identical call gets the n-th recorded answer, or the last one (a retry after it).
+        const answer = recorded.responses[Math.min(nth, recorded.responses.length - 1)] as Recorded;
+        if (isSse(answer.headers["content-type"])) {
+          const frames = answer.frames ?? sseFrames([recordedBody(answer)]);
+          res.writeHead(answer.status, answer.headers);
+          res.flushHeaders();
+          await pipeline(frames, res, { signal });
+          return;
+        }
+        return send(res, answer);
+      }
+
+      const miss = (reason: string, why: string, type = "gespann_replay_miss") => {
+        stats.missed++;
+        if (type === "gespann_budget") stats.overBudget++;
+        saveStats();
+        if (cfg.misses) writeFileSync(join(cfg.misses, `${id.slice(0, 16)}-${nth}.json`), `${JSON.stringify({ ...request, why }, null, 1)}\n`, { mode: 0o600 });
+        event("replay_miss", reason);
+        refuse(res, type, `gespann has no recorded answer for ${method} ${eventRequest(request).path} (${cfg.name}, call ${id.slice(0, 12)}): ${why}`);
+      };
+      if (cfg.live === "none") return miss("live_disabled", "this run does not reach the real provider");
+      if (!secret) return miss("no_key", "no key is stored for it");
+      if (stats.live >= cfg.budget) return miss("budget_exhausted", `the run's budget of ${cfg.budget} real calls is spent`, "gespann_budget");
+      if (cfg.live === "miss") event("replay_miss", "not_recorded");
+
+      stats.live++;
+      saveStats();
+      const drop = new Set(["host", "accept-encoding", ...TRANSFER, ...credentialHeaders, ...connectionHeaders(headerValue(req.headers, "connection"))]);
+      const headers: Record<string, string> = {};
+      for (const name of Object.keys(req.headers)) {
+        const value = headerValue(req.headers, name);
+        if (value !== undefined && !drop.has(name)) headers[name] = value;
+      }
+      headers["accept-encoding"] = "identity";
+      headers[authHeader] = cfg.auth.toLowerCase() === "bearer" ? `Bearer ${secret}` : secret;
+      const r = await fetch(target, { method, headers, signal, redirect: "manual", ...(["GET", "HEAD"].includes(method) ? {} : { body: new Uint8Array(body) }) });
+      const authFailure = () => {
+        event("auth_failure", "upstream_rejected_credentials", r.status);
+        const status = r.status >= 400 ? r.status : 502;
+        refuse(res, "gespann_upstream_auth", `${cfg.name} rejected the proxy's credentials. Check the service key and its permissions.`, status);
+      };
+      if (r.status === 401 || r.status === 403 || r.status === 407) {
+        authFailure();
+        await r.body?.cancel();
+        return;
+      }
+      const safeSecrets = escapedSecrets(secrets);
       const kept: Record<string, string> = {};
+      const responseDrop = new Set([...TRANSFER, ...credentialHeaders, ...connectionHeaders(r.headers.get("connection"))]);
       r.headers.forEach((v, k) => {
-        if (!TRANSFER.has(k)) kept[k] = redact(v, secret);
+        if (!responseDrop.has(k) && !credentialField(k)) kept[k] = redact(v, safeSecrets);
       });
-      answer = { status: r.status, headers: kept, ...bodyOf(clean) };
+      const chunks = responseChunks(r.body, maxBytes);
+      const canRecord = cfg.write !== undefined && r.status < 500 && r.status !== 429;
+      if (isSse(r.headers.get("content-type"))) {
+        const frames: string[] = [];
+        let save = canRecord;
+        let reportedAuth = false;
+        async function* stream() {
+          for await (const frame of sseFrames(chunks)) {
+            const info = inspectAnswer(sseData(frame), credentialField);
+            if (info.auth && !reportedAuth) {
+              event("auth_failure", "upstream_stream_rejected_credentials", r.status);
+              reportedAuth = true;
+            }
+            if (info.auth || info.credentials) save = false;
+            const clean = redact(frame, safeSecrets);
+            if (save) frames.push(clean);
+            else frames.length = 0;
+            yield clean;
+          }
+          if (save) record(id, nth, request, { status: r.status, headers: kept, frames });
+        }
+        res.writeHead(r.status, kept);
+        res.flushHeaders();
+        await pipeline(stream(), res, { signal });
+        return;
+      }
+      const parts: Buffer[] = [];
+      for await (const chunk of chunks) parts.push(chunk);
+      const raw = Buffer.concat(parts);
+      const info = inspectAnswer(raw.toString("utf8"), credentialField);
+      if (info.auth) return authFailure();
+      const answer = { status: r.status, headers: kept, ...bodyOf(redactBytes(raw, safeSecrets)) };
+      if (canRecord && !info.credentials) record(id, nth, request, answer);
+      send(res, answer);
     } catch (err) {
-      return send(res, { status: 502, headers: { "content-type": "application/json" }, text: JSON.stringify({ type: "error", error: { type: "gespann_upstream", message: `${cfg.name} did not answer: ${(err as Error).message}` } }) });
+      if (err instanceof Oversize) {
+        event("oversize", `${err.part}_too_large`);
+        if (!res.headersSent && !res.destroyed) {
+          if (err.part === "request") res.setHeader("connection", "close");
+          refuse(res, "gespann_oversize", `${cfg.name}'s ${err.part} exceeds ${maxBytes} bytes.`);
+        }
+      } else if (deadline.aborted) {
+        event("timeout", "deadline_exceeded");
+        if (!res.headersSent && !res.destroyed) {
+          if (!req.complete) res.setHeader("connection", "close");
+          refuse(res, "gespann_timeout", `${cfg.name}'s call exceeded ${timeoutMs} ms.`, 504);
+        }
+      } else if (!res.headersSent && !res.destroyed) {
+        refuse(res, "gespann_upstream", `${cfg.name} did not answer.`, 502);
+      }
+      if (res.headersSent && !res.writableEnded) res.destroy();
     }
-    // Only answers worth replaying: a 5xx or 429 is the provider's bad moment, not its answer.
-    if (cfg.write && answer.status < 500 && answer.status !== 429) {
-      const rec: Recording = readRecording([cfg.write], id) ?? { request: { method, path, body: sent }, responses: [] };
-      rec.responses.push(answer);
-      writeFileSync(fileOf(cfg.write, id), `${JSON.stringify(rec, null, 1)}\n`);
-    }
-    send(res, answer);
   };
 
   const server = createServer((req, res) => {
-    handle(req, res).catch((err: unknown) => {
-      if (!res.headersSent) refuse(res, "gespann_proxy", (err as Error).message);
+    handle(req, res).catch(() => {
+      if (!res.headersSent) refuse(res, "gespann_proxy", "the recording proxy could not handle the request");
       else res.destroy();
     });
   });

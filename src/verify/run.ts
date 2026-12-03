@@ -186,6 +186,7 @@ async function proxiesUp(ctx: RunContext, r: Recipe, state: State, keys: Record<
       write: join(ctx.out, "recordings", a.name),
       misses: join(ctx.work, "misses", a.name),
       stats: proxyFile(ctx, a, "stats.json"),
+      events: join(ctx.out, "proxy-events", `${a.name}.jsonl`),
     };
     const config = proxyFile(ctx, a, "config.json");
     const urlFile = proxyFile(ctx, a, "url");

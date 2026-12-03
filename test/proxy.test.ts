@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingHttpHeaders } from "node:http";
+import { createServer, type IncomingHttpHeaders, type RequestListener } from "node:http";
 import { connect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { accessLines } from "../src/server/comment.ts";
 import { setupPrompt } from "../src/verify/prompt.ts";
 import { callKey, PLACEHOLDER, startProxy, type ProxyConfig } from "../src/verify/proxy.ts";
@@ -56,10 +56,24 @@ async function providerProcess() {
 const dir = () => realpathSync(mkdtempSync(join(tmpdir(), "gespann-proxy-")));
 
 function config(upstream: string, d: string, over: Partial<ProxyConfig> = {}): ProxyConfig {
-  return { name: "Anthropic", upstream, auth: "x-api-key", live: "miss", budget: 10, ignore: [], read: [join(d, "rec")], write: join(d, "rec"), misses: join(d, "misses"), stats: join(d, "stats.json"), ...over };
+  return { name: "Anthropic", upstream, auth: "x-api-key", live: "miss", budget: 10, ignore: [], read: [join(d, "rec")], write: join(d, "rec"), misses: join(d, "misses"), stats: join(d, "stats.json"), events: join(d, "events.jsonl"), ...over };
 }
 
 const post = (url: string, body: unknown, headers: Record<string, string> = {}) => fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-api-key": PLACEHOLDER, ...headers }, body: JSON.stringify(body) });
+
+function events(d: string) {
+  return readFileSync(join(d, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+}
+
+async function serve(t: TestContext, listener: RequestListener): Promise<string> {
+  const server = createServer(listener);
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => new Promise<void>((done) => {
+    server.close(() => done());
+    server.closeAllConnections();
+  }));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
 
 test("recipe: a proxy is a preset or a mapping, checked like every other field", () => {
   const base = (access: string) => `version: 1\ntrigger: { paths: ["**"] }\nenv: { up: "true", down: "true", url: "http://127.0.0.1:1/" }\naccess:\n${access}`;
@@ -121,6 +135,203 @@ test("a call without a recording goes to the provider with the key, is recorded 
   }
 });
 
+test("the proxy replays reordered queries in sequence and keeps response variants separate", async (t) => {
+  const p = await provider();
+  t.after(p.close);
+  const d = dir();
+  const cfg = config(p.url, d);
+  const capture = await startProxy({ ...cfg, live: "all" }, KEY);
+  t.after(capture.close);
+  const url = "/messages?z=2&a=1";
+  const version = { "anthropic-version": "2023-06-01", accept: "application/json" };
+  for (let i = 0; i < 2; i++) await (await post(capture.url + url, {}, version)).text();
+  await (await post(capture.url + url, {}, { ...version, accept: "text/plain" })).text();
+
+  const replay = await startProxy({ ...cfg, live: "none" }, "");
+  t.after(replay.close);
+  const reordered = replay.url + "/messages?a=1&z=2";
+  for (const n of [1, 2, 2]) {
+    const r = await post(reordered, {}, { ...version, authorization: "Bearer another-placeholder" });
+    assert.equal(r.status, 200);
+    assert.equal(((await r.json()) as { answer: string }).answer, `call ${n}`);
+  }
+  const variant = await post(reordered, {}, { ...version, accept: "text/plain" });
+  assert.equal(((await variant.json()) as { answer: string }).answer, "call 3");
+  const miss = await post(reordered, {}, { ...version, "anthropic-version": "2026-10-21" });
+  assert.equal(miss.status, 400);
+  await miss.text();
+});
+
+test("legacy corpus entries still replay with reordered queries and modern headers", async (t) => {
+  const d = dir();
+  const cfg = config("http://127.0.0.1:1", d, { live: "none" });
+  const corpus = join(d, "rec");
+  mkdirSync(corpus);
+  // The old format has no request headers or body hash. These answers are ordered as recorded.
+  writeFileSync(join(corpus, "legacy.json"), JSON.stringify({
+    request: { method: "GET", path: "/events?z=2&a=1", body: "" },
+    responses: ["one", "two"].map((text) => ({
+      status: 200, headers: { "content-type": "text/event-stream" }, text: `data: ${text}\n\n`,
+    })),
+  }));
+  const proxy = await startProxy(cfg, "");
+  t.after(proxy.close);
+  for (const [accept, text] of [["text/event-stream", "one"], ["*/*", "two"]]) {
+    const r = await fetch(proxy.url + "/events?a=1&z=2", { headers: { accept: accept as string } });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("transfer-encoding"), "chunked");
+    assert.equal(await r.text(), `data: ${text}\n\n`);
+  }
+});
+
+test("a replay miss identifies the closest variant without storing credentials in either diagnostic", async (t) => {
+  const p = await provider();
+  t.after(p.close);
+  const d = dir();
+  const cfg = config(p.url, d, { auth: "x-service-key" });
+  const capture = await startProxy(cfg, KEY);
+  t.after(capture.close);
+  await (await post(capture.url + "/messages?a=1", { model: "test" }, { "anthropic-version": "old" })).text();
+
+  const replay = await startProxy({ ...cfg, live: "none" }, "");
+  t.after(replay.close);
+  const credential = "private-customer-credential";
+  const r = await post(replay.url + `/messages?a=2&api_key=${credential}`, { model: "test", api_key: credential }, {
+    "anthropic-version": "new", "x-service-key": credential,
+  });
+  assert.equal(r.status, 400);
+  await r.text();
+  const [fallback, miss] = events(d);
+  assert.equal(fallback.reason, "not_recorded");
+  assert.equal(fallback.nearest, null);
+  assert.equal(miss.type, "replay_miss");
+  assert.equal(miss.reason, "live_disabled");
+  assert.equal(new Date(miss.timestamp).toISOString(), miss.timestamp);
+  assert.equal(miss.request.path, "/messages");
+  assert.deepEqual(miss.nearest.differs, { method: false, path: false, query: ["a"], body: false, headers: ["anthropic-version"] });
+  assert.doesNotMatch(JSON.stringify(miss), /api_key|x-service-key|private-customer-credential/);
+  const misses = join(d, "misses");
+  assert.doesNotMatch(readFileSync(join(misses, readdirSync(misses)[0] as string), "utf8"), /private-customer-credential/);
+});
+
+test("simultaneous identical live calls replay in arrival order", { timeout: 5000 }, async (t) => {
+  let releaseFirst: (() => void) | undefined;
+  let firstArrived: () => void;
+  const arrived = new Promise<void>((resolve) => { firstArrived = resolve; });
+  const url = await serve(t, (_req, res) => {
+    if (releaseFirst) return res.end("second");
+    releaseFirst = () => res.end("first");
+    firstArrived();
+  });
+  const d = dir();
+  const capture = await startProxy(config(url, d, { live: "all" }), KEY);
+  t.after(capture.close);
+  const first = fetch(capture.url);
+  await arrived;
+  assert.equal(await (await fetch(capture.url)).text(), "second");
+  releaseFirst?.();
+  assert.equal(await (await first).text(), "first");
+  const replay = await startProxy(config(url, d, { live: "none" }), "");
+  t.after(replay.close);
+  assert.equal(await (await fetch(replay.url)).text(), "first");
+  assert.equal(await (await fetch(replay.url)).text(), "second");
+});
+
+test("live SSE forwards a complete frame before upstream ends and replays sanitized frames", { timeout: 5000 }, async (t) => {
+  let finish: (() => void) | undefined;
+  const url = await serve(t, (_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+    res.write(`data: hello ${KEY.slice(0, 12)}`);
+    setImmediate(() => res.write(`${KEY.slice(12)}\r\n\r\n`));
+    finish = () => res.end("data: bye 🐎\n\n");
+  });
+  const d = dir();
+  const capture = await startProxy(config(url, d, { live: "all" }), KEY);
+  t.after(capture.close);
+  const live = await fetch(capture.url);
+  assert.equal(live.headers.get("content-length"), null);
+  const reader = live.body!.getReader();
+  const first = await reader.read();
+  assert.equal(Buffer.from(first.value ?? []).toString(), "data: hello [key]\r\n\r\n");
+  finish?.();
+  const tail: Buffer[] = [];
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    tail.push(Buffer.from(chunk.value));
+  }
+  assert.equal(Buffer.concat(tail).toString(), "data: bye 🐎\n\n");
+
+  const replay = await startProxy(config(url, d, { live: "none" }), "");
+  t.after(replay.close);
+  const r = await fetch(replay.url);
+  assert.equal(r.headers.get("transfer-encoding"), "chunked");
+  assert.equal(await r.text(), "data: hello [key]\r\n\r\ndata: bye 🐎\n\n");
+  assert.equal(replay.stats.replayed, 1);
+});
+
+test("upstream auth failures, including provider error envelopes and SSE errors, are never recorded", async (t) => {
+  const url = await serve(t, (req, res) => {
+    if (req.url === "/stream") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(`event: error\ndata: {"error":{"type":"authentication_error","message":"${KEY}"}}\n\n`);
+    } else {
+      res.writeHead(Number(req.url?.slice(1)), { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "invalid_api_key", message: KEY } }));
+    }
+  });
+  const d = dir();
+  const proxy = await startProxy(config(url, d, { live: "all" }), KEY);
+  t.after(proxy.close);
+  for (const status of [401, 403, 400]) {
+    const r = await fetch(proxy.url + "/" + status);
+    assert.equal(r.status, status);
+    assert.equal(((await r.json()) as { error: { type: string } }).error.type, "gespann_upstream_auth");
+  }
+  assert.doesNotMatch(await (await fetch(proxy.url + "/stream")).text(), new RegExp(KEY));
+  assert.deepEqual(readdirSync(join(d, "rec")), []);
+  assert.deepEqual(events(d).map((e) => [e.type, e.status]), [401, 403, 400, 200].map((status) => ["auth_failure", status]));
+});
+
+test("deadlines and size bounds leave events without recording partial answers", { timeout: 5000 }, async (t) => {
+  const url = await serve(t, (req, res) => {
+    switch (req.url) {
+      case "/timeout":
+        res.writeHead(200, { "content-type": "application/json" });
+        res.write('{"partial":');
+        break;
+      case "/stream-timeout":
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write("data: first\n\n");
+        break;
+      case "/stream-over":
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write("data: first\n\n");
+        setTimeout(() => res.end("x".repeat(160)), 20);
+        break;
+      default:
+        res.end("x".repeat(160));
+    }
+  });
+  const d = dir();
+  const proxy = await startProxy(config(url, d, { live: "all", timeoutMs: 250, maxBytes: 128 }), KEY);
+  t.after(proxy.close);
+
+  assert.equal((await fetch(proxy.url + "/timeout")).status, 504);
+  assert.equal((await fetch(proxy.url + "/over")).status, 400);
+  assert.equal((await post(proxy.url + "/upload", "x".repeat(160))).status, 400);
+  for (const path of ["/stream-timeout", "/stream-over"]) {
+    const r = await fetch(proxy.url + path);
+    assert.equal(r.status, 200);
+    await assert.rejects(r.text());
+  }
+  assert.deepEqual(events(d).map((e) => [e.type, e.reason]), [
+    ["timeout", "deadline_exceeded"], ["oversize", "response_too_large"], ["oversize", "request_too_large"],
+    ["timeout", "deadline_exceeded"], ["oversize", "response_too_large"],
+  ]);
+  assert.deepEqual(readdirSync(join(d, "rec")), []);
+});
+
 test("a request for another host never gets the key", async () => {
   const p = await provider();
   const d = dir();
@@ -163,6 +374,7 @@ test("the budget caps real calls; ignored fields and the base path behave like t
   }
   assert.equal(callKey("POST", "/x", Buffer.from('{"a":1,"b":2}')), callKey("post", "/x", Buffer.from('{"b":2,"a":1}')));
   assert.notEqual(callKey("POST", "/x", Buffer.from("{}")), callKey("POST", "/y", Buffer.from("{}")));
+  assert.notEqual(callKey("GET", "/x?sort=a&sort=b", Buffer.alloc(0)), callKey("GET", "/x?sort=b&sort=a", Buffer.alloc(0)));
 });
 
 const git = (d: string, ...args: string[]) => {
@@ -234,6 +446,8 @@ test("prepare: a PR from a fork gets recordings only, whatever key is stored", a
     writeFileSync(keys, JSON.stringify({ AI_KEY: KEY }));
     assert.ok((await prepare(c, r, [], keys, true)).ok);
     assert.equal(p.calls().length, 0, "a fork's call never reaches the provider");
+    const [event] = readFileSync(join(c.out, "proxy-events", "AI_KEY.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(event.type, "replay_miss");
     assert.match(readFileSync(join(c.work, "answer"), "utf8"), /gespann_replay_miss/);
     writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
     const f = await finish(c, r, 1000);
