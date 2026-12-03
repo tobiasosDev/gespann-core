@@ -700,13 +700,14 @@ export function Run({ id }: { id: number }) {
               size="sm"
               variant="outline"
               disabled={busy}
-              onClick={async () => {
+              onClick={() => {
                 setBusy(true);
                 setRerunError(null);
-                const n = await attempt(api<{ runId: number }>(`/runs/${r.id}/rerun`, {}));
-                setBusy(false);
-                if (n.error !== undefined) setRerunError(n.error);
-                else navigate(`/runs/${n.value.runId}`);
+                void attempt(api<{ runId: number }>(`/runs/${r.id}/rerun`, {})).then((n) => {
+                  setBusy(false);
+                  if (n.error !== undefined) setRerunError(n.error);
+                  else navigate(`/runs/${n.value.runId}`);
+                }).catch(reportError);
               }}
             >
               <RotateCw className="size-3.5" /> Rerun

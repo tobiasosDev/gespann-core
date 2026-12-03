@@ -83,7 +83,7 @@ function AccessRow({ projectId, entry, own, focused, onChange }: { projectId: nu
         {own && !open && (
           <div className="flex gap-2">
             {entry.key && (
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => call("/remove", {})}>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void call("/remove", {})}>
                 Remove key
               </Button>
             )}
