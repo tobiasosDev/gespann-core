@@ -30,9 +30,12 @@ export interface ModuleJobEnd extends ModuleJob {
   finished: string;
   /** From the job's start to its end, the same span Settings → Sandboxes counts as sandbox time. */
   seconds: number;
+  /** An interval-aware admission confirms an empty report without consulting the legacy journal. */
+  sandboxIntervalsKnown?: boolean;
   /** Provider-confirmed ready times (Unix milliseconds) and monotonic time until work stopped.
-   * Null duration means the worker disappeared before recording a stop. */
-  sandboxIntervals: { readyMs: number; elapsedMs: number | null }[];
+   * Null duration means the worker disappeared before recording a stop. Absent when a
+   * legacy worker used a sandbox but could not measure its duration. */
+  sandboxIntervals?: { readyMs: number; elapsedMs: number | null }[];
 }
 
 /** A button in a summary or a table: it POSTs to `action` (a path under /api/) or opens `href` (https: or mailto: only). */

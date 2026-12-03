@@ -31,10 +31,11 @@ export function dataDirectory() {
   return { dir, path: join(dir, "gespann.sqlite"), remove: () => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) };
 }
 
-export function startServer(t, dir, { port = 0, githubUrl, preload } = {}) {
+export function startServer(t, dir, { port = 0, githubUrl, preload, entry = "src/bin.ts", serverEnv } = {}) {
   const imports = ["test/process/github-fetch.mjs", ...(preload ? [preload] : [])];
   const args = imports.flatMap((file) => ["--import", fileURLToPath(new URL(file, root))]);
-  return start(t, process.execPath, [...args, "src/bin.ts", "serve"], {
+  return start(t, process.execPath, [...args, entry, "serve"], {
+    ...serverEnv,
     DATA_DIR: dir, BASE_URL: baseUrl, PORT: String(port),
     GITHUB_APP_ID: "1", GITHUB_APP_SLUG: "fixture", GITHUB_APP_PRIVATE_KEY: privateKey,
     GITHUB_WEBHOOK_SECRET: webhookSecret, TEST_GITHUB_URL: githubUrl ?? "",
@@ -82,7 +83,7 @@ export async function world(t, scenario) {
   let port = 0;
   let origin;
   async function server() {
-    const child = startServer(t, data.dir, { port, githubUrl: gh.url });
+    const child = startServer(t, data.dir, { port, githubUrl: gh.url, entry: scenario.serverEntry, serverEnv: scenario.serverEnv });
     children.push(child);
     const [, bound] = await child.wait(/gespann listening on (\d+)/);
     port = Number(bound);
@@ -110,5 +111,5 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  return { gh, sb, run, job, sql, server, worker, expirePublication, get origin() { return origin; } };
+  return { dataDir: data.dir, gh, sb, run, job, sql, server, worker, expirePublication, get origin() { return origin; } };
 }

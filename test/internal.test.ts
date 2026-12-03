@@ -313,6 +313,26 @@ test("publishJobCaps writes the module's priority next to its cap; a rise lets m
   assert.deepEqual([db.job(waits)?.not_before, db.job(ci)?.not_before, db.job(seen1)?.not_before, db.job(set1)?.not_before], [null, later, null, later]);
 });
 
+test("job end distinguishes a legacy sandbox process from a start that never got a sandbox", async () => {
+  const ends: ModuleJobEnd[] = [];
+  const ready: number[] = [];
+  const { db, p, call } = setup({ module: { name: "fixture", jobEnded: e => void ends.push(e), sandboxReady: (_, at) => void ready.push(at) } });
+  db.sql.exec("create table job_procs (job_id integer, started text); create table job_steps (job_id integer, key text, result text)");
+  for (const mode of ["legacy", "allocation failed", "interval worker"]) {
+    const job = db.enqueue(p, "suggest");
+    startJob(db, job);
+    if (mode === "legacy") db.sql.prepare("insert into job_procs values (?, ?)").run(job, "2026-01-01T00:00:00Z");
+    db.sql.prepare("insert into job_steps values (?, 'admit', ?)").run(job, mode === "interval worker" ? '{"sandboxIntervals":true}' : "null");
+    endJob(db, job, mode === "legacy" ? "done" : "failed");
+    await call("POST", `/internal/jobs/${job}/ended`);
+    const end = ends.at(-1)!;
+    if (mode === "legacy") assert.equal("sandboxIntervals" in end, false);
+    else assert.deepEqual(end.sandboxIntervals, []);
+    assert.equal(end.sandboxIntervalsKnown === true, mode === "interval worker");
+  }
+  assert.deepEqual(ready, [Date.parse("2026-01-01T00:00:00Z")]);
+});
+
 test("internal API: admit asks the server module; ended tells it once per job", async () => {
   const ends: ModuleJobEnd[] = [];
   const ready: number[] = [];
@@ -342,7 +362,7 @@ test("internal API: admit asks the server module; ended tells it once per job", 
   await call("POST", `/internal/jobs/${job}/ended`);
   await call("POST", `/internal/jobs/${job}/ended`);
   assert.equal(ends.length, 1);
-  assert.deepEqual(ends[0]?.sandboxIntervals.map((i) => ({ ...i })), [{ readyMs: 1000, elapsedMs: null }, { readyMs: 1500000, elapsedMs: 180000 }]);
+  assert.deepEqual(ends[0]?.sandboxIntervals?.map((i) => ({ ...i })), [{ readyMs: 1000, elapsedMs: null }, { readyMs: 1500000, elapsedMs: 180000 }]);
   assert.deepEqual([ends[0]?.jobId, ends[0]?.status, ends[0]?.owner.login], [job, "done", "tobi"]);
   assert.ok(db.job(job)?.ended_noted);
 

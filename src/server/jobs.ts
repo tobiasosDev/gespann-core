@@ -539,7 +539,20 @@ async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project)
     const sandboxIntervals = d.db.sql.prepare("select ready_ms as readyMs, elapsed_ms as elapsedMs from sandbox_intervals where job_id = ? order by id")
       .all(job.id) as { readyMs: number; elapsedMs: number | null }[];
     try {
-      await d.module.jobEnded({ ...moduleJob(d, job, p), status: j.status, started: j.started, finished: j.finished, seconds, sandboxIntervals });
+      // A takeover can finish an interval-aware admission on a legacy worker.
+      const announced = !sandboxIntervals.length && !j.restarts
+        && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_steps'").get()
+        && d.db.sql.prepare("select 1 from job_steps where job_id = ? and key = 'admit' and result = ?").get(job.id, '{"sandboxIntervals":true}');
+      // Legacy workers journal the first install process after the provider confirmed
+      // readiness. Its timestamp proves use, but cannot measure the interval to stop.
+      const started = !sandboxIntervals.length && !announced && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_procs'").get()
+        ? d.db.sql.prepare("select started from job_procs where job_id = ? order by started limit 1").get(job.id)?.started
+        : undefined;
+      if (started) await d.module.sandboxReady?.(job.id, Date.parse(String(started)));
+      await d.module.jobEnded({
+        ...moduleJob(d, job, p), status: j.status, started: j.started, finished: j.finished, seconds,
+        ...(!started && { sandboxIntervals }), ...(announced && { sandboxIntervalsKnown: true }),
+      });
     } catch (err) {
       console.error(JSON.stringify({ level: "error", at: `${d.module.name} jobEnded`, job: job.id, message: errText(err) }));
       // The orchestrator asks again.
