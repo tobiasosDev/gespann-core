@@ -263,9 +263,15 @@ From **Add project**, add `extra-demo` and wait for **Recipe ready**. In Setup, 
 
 ## Goal-first verdict summaries
 
-On revisions with the goal-first tester prompt, test demo PR #42 from **Runs** with the default checks or with just the heading check. Compare the completed run summary with the comment at `/fixture/github/acceptance-fixture/gespann-demo/pull/42`. The local Codex tester reads the goal from the PR text and checks the heading against the copy at the requested sizes. The summary leads with the heading outcome. The CI smoke plan still uses the changed files between the commits named by the prompt's Git command. Its omissions are in the run log.
+Test demo PR #42 from **Runs** with the default checks or with just the heading check. Compare the completed run summary with the comment at `/fixture/github/acceptance-fixture/gespann-demo/pull/42`. The local tester requires the goal instructions in the actual prompt and reads the expected heading from the PR text and diff. The summary leads with the heading outcome. The CI smoke plan still uses the changed files between the commits named by the prompt's Git command. Its omissions are in the run log.
 
-Test demo PR #53, **Shorten production runs**, and open `/fixture/github/acceptance-fixture/gespann-demo/pull/53` for its comment. The seeded branch serves a pre-rendered run-details page at `/run-details`. The local tester reads the goal and expected behavior from the PR, then checks that the page shows a completed run. The revised prompt makes the summary explain that production speed was not tested because the copy has no production workload, and report the run-details result. The speed goal alone leaves the verdict passing when the page works. The copy seeds PR #53 only on revisions with the revised summary prompt. The demo site skips the route on branches without the page.
+Test demo PR #53, **Shorten production runs**, and open `/fixture/github/acceptance-fixture/gespann-demo/pull/53` for its comment. The PR serves a pre-rendered run-details page at `/run-details`. The tester checks that the page shows a completed run and reports production speed as untested because the copy has no production workload. Both goal scenarios return **BLOCKED** if the prompt or PR data does not let the fixture exercise the scenario. A missing expected heading or run status returns **FAIL**. The copy always seeds PR #53, so removing the tester prompt instructions cannot hide the scenario.
+
+### Coverage of changes to Gespann itself
+
+The seeded demo PR verifies the paths that its scenario exercises. To accept a Gespann change, exercise that change in the outer copy and attach its own evidence. A scripted run on a PR outside the supported demo scenarios reports **BLOCKED**.
+
+The default loopback HTTP copy has no TLS handshake to inspect. Its standalone app startup does not run the production weekly mail scheduler. The default local Codex credential refresh succeeds with the invented token. For changes to TLS, scheduled weekly delivery or failed refresh, run a scenario that drives the affected path and observes the result. If the copy cannot drive it, name the missing capability in a blocked check.
 
 ## Lite and local branch verification
 

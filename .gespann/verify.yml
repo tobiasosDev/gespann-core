@@ -208,11 +208,6 @@ setup:
       base_tip=0
       if grep -Fq 'could not read ${run.base_ref} after fetching it' src/server/worker.ts 2>/dev/null; then base_tip=1; fi
       printf 'ACCEPTANCE_BASE_TIP=%s\n' "$base_tip" >> "$GESPANN_ENV"
-  - name: Detect goal-first tester summaries
-    run: |
-      goal_summary=0
-      if grep -Fq "Start with the PR's goal" src/verify/prompt.ts 2>/dev/null; then goal_summary=1; fi
-      printf 'ACCEPTANCE_PR_GOAL=%s\n' "$goal_summary" >> "$GESPANN_ENV"
 services:
   - name: Local ingress for the app and restart controls
     run: 'exec node "$GESPANN_PROJECT/ingress.mjs"'
@@ -227,9 +222,7 @@ flags:
     else
       printf '%s\n' 'Skip the CI smoke scope fixture on this revision.'
     fi
-    if [ "$ACCEPTANCE_PR_GOAL" = 1 ]; then
-      printf '%s\n' 'Test demo PR #42 for an observable goal and PR #53 for a production speed goal. Compare each verdict with its local PR comment. See NOTES.md.'
-    fi
+    printf '%s\n' 'For goal-summary changes, test demo PR #42 for an observable goal and PR #53 for a production speed goal. Compare each verdict with its local PR comment. See NOTES.md.'
     if grep -Fq 'An operator setting is no feature flag' src/verify/prompt.ts 2>/dev/null; then
       printf '%s\n' 'Test demo PR #46 for the operator setting default and inspect its run log and verdict. See NOTES.md.'
     else
@@ -481,4 +474,8 @@ login:
   path: /
   user: acceptance-tester
   password: gespann-fixture-password
-  note: Click Continue with GitHub, then enter the fixture account on the local sign-in page. Follow CHECKS.md for the default checks.
+  note: >-
+    Click Continue with GitHub, then enter the fixture account on the local sign-in page.
+    Follow CHECKS.md. Require direct evidence for the behavior changed by this PR.
+    If the copy cannot exercise that behavior, report a blocked check and name the missing capability.
+    The seeded demo PR's passing smoke test alone does not cover this PR's change.

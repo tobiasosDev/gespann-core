@@ -11,7 +11,7 @@ import { claimRetry, isMixedRetry, mixedRetrySupported, repairRetry, retryArmed,
 import { appGeneration, failingDemoTestFile, readOptional, waitForRelease } from "./restart-state.mjs";
 import { captureMirror, captureViewport, requestedScreens } from "./viewport-proof.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
-import { performancePr, readHeadingGoal, readPerformanceGoal, readsPrGoal, testsDemoPr } from "./fixture-goal.mjs";
+import { blockedFixture, goalPromptGap, performancePr, readHeadingGoal, readPerformanceGoal, testsDemoPr, testsHeadingFixture } from "./fixture-goal.mjs";
 import { checkoutExpect, checkoutModes, observeCheckout } from "./fixture-checkout.mjs";
 import { cloudIssue } from "./jira-cloud-fixture.mjs";
 import { requestOpenRouterAction } from "./openrouter-fixture.mjs";
@@ -43,7 +43,16 @@ function capture(url, file) {
 }
 
 async function checkPerformance(prompt, url, mirror, work, out) {
-  const { goal, path, heading, detail, reportUnmeasurable } = readPerformanceGoal(prompt, work);
+  const expect = "The tester distinguishes an unmeasured PR goal from the behavior it can check.";
+  const gap = goalPromptGap(prompt, true);
+  if (gap) return blockedFixture(expect, gap);
+  let plan;
+  try {
+    plan = readPerformanceGoal(prompt, work);
+  } catch (error) {
+    return blockedFixture(expect, error.message);
+  }
+  const { goal, path, heading, detail } = plan;
   const target = new URL(path, url);
   const response = await fetch(target);
   const page = await response.text();
@@ -72,9 +81,7 @@ async function checkPerformance(prompt, url, mirror, work, out) {
   }
   const passed = checks.every(({ result }) => result === "pass");
   const observation = passed ? "The run details page showed a completed run." : "The run details page did not show a completed run at every tested size.";
-  const summary = reportUnmeasurable
-    ? `Whether reusing the rendered page can ${goal.split(" by ")[0]} was not tested because this copy has no production workload. ${observation}`
-    : observation;
+  const summary = `Whether the change can ${goal} was not tested because this copy has no production workload. ${observation}`;
   return { verdict: passed ? "PASS" : "FAIL", summary, checks, proof: checks.flatMap(({ proof }) => proof) };
 }
 
@@ -367,12 +374,14 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       writeFileSync(last, verdict.summary + "\n");
       process.exit(0);
     }
-    const testsPr = (number) => testsDemoPr(prompt, number);
-    if (testsPr(performancePr.number)) {
-      const verdict = await checkPerformance(prompt, url, mirror, work, out);
+    function finishFixture(verdict) {
       writeFileSync(join(out, "verdict.json"), JSON.stringify(verdict) + "\n");
       writeFileSync(last, verdict.summary + "\n");
       process.exit(0);
+    }
+    const testsPr = (number) => testsDemoPr(prompt, number);
+    if (testsPr(performancePr.number)) {
+      finishFixture(await checkPerformance(prompt, url, mirror, work, out));
     }
     let repairVerdict;
     if (mixedRepairSupported && testsPr(mixedRepairPr.number)) {
@@ -387,6 +396,22 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       writeFileSync(join(out, "verdict.json"), JSON.stringify(repairVerdict) + "\n");
       writeFileSync(last, repairVerdict.summary + "\n");
       process.exit(0);
+    }
+    const headingFixture = testsHeadingFixture(prompt);
+    if (!headingFixture && !testsPr(46)) {
+      finishFixture(blockedFixture("Exercise the change described by the PR.",
+        "This PR has no scripted test in the local Codex fixture. Add a scenario that exercises the change or use real Codex."));
+    }
+    let expectedHeading;
+    if (headingFixture) {
+      const expect = "Test the heading change described by the PR and lead the summary with its outcome.";
+      const gap = goalPromptGap(prompt);
+      if (gap) finishFixture(blockedFixture(expect, gap));
+      try {
+        expectedHeading = readHeadingGoal(prompt, work);
+      } catch (error) {
+        finishFixture(blockedFixture(expect, error.message));
+      }
     }
     const response = await fetch(url);
     const page = response.ok ? await response.text() : "";
@@ -477,8 +502,6 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       const [, width, height] = info.match(/dimensions:\s+(\d+)x(\d+) pixels/);
       display = ` The private SSH Xvfb display (${process.env.DISPLAY}) measured ${width} × ${height}.`;
     }
-    const goalFirst = demoPr && readsPrGoal(prompt);
-    const expectedHeading = goalFirst ? readHeadingGoal(prompt, work) : "Demo PR #42";
     const checks = [];
     const headings = [];
     for (const viewport of viewports.length && !canvas ? viewports : [null]) {
@@ -675,7 +698,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     if (preExistingReason) summary += ` ${checkoutObservation.observed}`;
     for (const goal of goals) summary += ` ${goal.observed}`;
     if (smokePlan) summary += smokePlan.summary;
-    if (goalFirst) {
+    if (demoPr) {
       summary = headings.every(({ result }) => result === "pass")
         ? "The demo page shows the updated heading."
         : "The demo page did not show the updated heading at every tested size.";
