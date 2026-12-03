@@ -3,6 +3,19 @@
 # docs/self-host.md lists for a sandbox host: Node, git, Codex, Playwright's MCP server and its Chromium,
 # a screen (Xvfb on :99) with ffmpeg for the recording, and its own Docker engine for the recipes.
 # Build from the repo root: docker build -f lite/sandbox.Dockerfile -t gespann-lite-sandbox .
+# The launcher copies the exact compiled runner and dependencies from its UI image.
+# A standalone build can still compile the runner directly from the checkout.
+ARG LITE_RUNNER_IMAGE=runner
+FROM node:24-slim AS runner
+WORKDIR /app
+COPY package.json package-lock.json tsconfig.json tsconfig.build.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY src ./src
+COPY docs ./docs
+RUN npm run build:runner && npm prune --omit=dev
+
+FROM ${LITE_RUNNER_IMAGE} AS bundled
+
 FROM node:24-bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -27,9 +40,17 @@ RUN usermod -l user -d /home/user -m node && groupmod -n user node && usermod -a
 COPY --chown=user:user lite/sandbox/codex-config.toml /home/user/.codex/config.toml
 COPY lite/sandbox/start.sh /usr/local/bin/gespann-sandbox-start
 COPY LICENSE /usr/local/share/doc/gespann-lite-sandbox/LICENSE
+COPY --from=bundled /app/package.json /opt/gespann/package.json
+COPY --from=bundled /app/dist /opt/gespann/dist
+COPY --from=bundled /app/docs /opt/gespann/docs
+COPY --from=bundled /app/node_modules /opt/gespann/node_modules
+RUN printf '#!/bin/sh\nexec node /opt/gespann/dist/bin.js "$@"\n' > /usr/local/bin/gespann-lite-runner \
+  && chmod +x /usr/local/bin/gespann-lite-runner
 
 # Recipes run `docker compose` against the engine inside; its images outlive a stopped sandbox in this
 # volume, and `docker rm -v` (the provider's remove) deletes them with the sandbox.
 VOLUME /var/lib/docker
 ENV DISPLAY=:99
+HEALTHCHECK --interval=5s --start-period=60s --start-interval=1s --timeout=3s \
+  CMD runuser -u user -- docker info >/dev/null && runuser -u user -- xdpyinfo >/dev/null
 CMD ["gespann-sandbox-start"]

@@ -38,6 +38,7 @@ pub struct Docker {
     bin: String,
     seq: AtomicU64,
     isolated: bool,
+    lite: bool,
 }
 
 impl Docker {
@@ -47,7 +48,7 @@ impl Docker {
 
     pub fn with_bin(o: DockerConfig, bin: &str) -> Docker {
         let isolated = has_isolated_args(&o.args);
-        Docker { o, bin: bin.to_string(), seq: AtomicU64::new(0), isolated }
+        Docker { o, bin: bin.to_string(), seq: AtomicU64::new(0), isolated, lite: false }
     }
 
     pub(crate) fn trusted_code(mut self) -> Self {
@@ -65,6 +66,11 @@ impl Docker {
             bail!("could not remove sandbox network: {}", head(result.err().trim(), 300));
         }
         Ok(())
+    }
+
+    pub(super) fn with_lite_checks(mut self, lite: bool) -> Self {
+        self.lite = lite;
+        self
     }
 
     async fn docker(&self, args: &[String], input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
@@ -89,7 +95,12 @@ impl Docker {
     }
 
     async fn state(&self, id: &str) -> Result<Option<String>> {
-        let r = self.docker(&args(&["inspect", "--type", "container", "-f", "{{.State.Status}}", id]), None, Duration::from_secs(120)).await?;
+        let format = if self.lite {
+            "{{.State.Status}}{{if .State.Health}} {{.State.Health.Status}}{{end}}"
+        } else {
+            "{{.State.Status}}"
+        };
+        let r = self.docker(&args(&["inspect", "--type", "container", "-f", format, id]), None, Duration::from_secs(120)).await?;
         if r.code == Some(0) {
             return Ok(Some(r.out().trim().to_string()));
         }
@@ -100,9 +111,42 @@ impl Docker {
         bail!("docker inspect failed: {}", head(r.err().trim(), 300))
     }
 
+    async fn wait_running(&self, id: &str, mut started: bool) -> Result<()> {
+        if !self.accepts(id) {
+            bail!("this container predates the Docker isolation policy; create a new sandbox");
+        }
+        let until = Instant::now() + Duration::from_secs(120);
+        loop {
+            let Some(s) = self.state(id).await? else { bail!("container {id} does not exist") };
+            if s == "running" || s == "running healthy" {
+                return Ok(());
+            }
+            if s == "running unhealthy" || (started && matches!(s.as_str(), "exited" | "dead" | "created")) || Instant::now() > until {
+                let logs = self.docker(&args(&["logs", "--tail", "20", id]), None, Duration::from_secs(120)).await?;
+                let mut detail = logs.out() + &logs.err();
+                if s.starts_with("running ") {
+                    let probe = "{{range .State.Health.Log}}{{.Output}}{{end}}";
+                    if let Ok(output) = self.must(&args(&["inspect", "-f", probe, id]), "inspect health", Duration::from_secs(5)).await {
+                        detail.push_str(&output);
+                    }
+                }
+                let tail: Vec<char> = detail.chars().rev().take(500).collect();
+                let tail: String = tail.into_iter().rev().collect();
+                bail!("container {id} did not become ready ({s}); check its command and Docker logs: {tail}");
+            }
+            if s == "exited" || s == "created" {
+                self.must(&args(&["start", id]), "start", Duration::from_secs(120)).await?;
+                started = true;
+            } else if s == "paused" {
+                self.must(&args(&["unpause", id]), "unpause", Duration::from_secs(120)).await?;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     /// Gives the container's user the home directory.
     async fn setup(&self, name: &str) -> Result<()> {
-        self.ensure_running(name).await?;
+        self.wait_running(name, true).await?;
         let mut a = vec!["exec".to_string()];
         a.extend(self.user());
         a.extend(args(&[name, "sh", "-c", "id -u; id -g"]));
@@ -197,34 +241,16 @@ impl Sandboxes for Docker {
         self.o.home.clone()
     }
 
+    async fn matches_image(&self, id: &str) -> Result<bool> {
+        if !self.lite || !self.o.image.starts_with("sha256:") {
+            return Ok(true);
+        }
+        let actual = self.must(&args(&["inspect", "--type", "container", "-f", "{{.Image}}", id]), "inspect image", Duration::from_secs(120)).await?;
+        Ok(actual == self.o.image)
+    }
+
     async fn ensure_running(&self, id: &str) -> Result<()> {
-        if !self.accepts(id) {
-            bail!("this container predates the Docker isolation policy; create a new sandbox");
-        }
-        let until = Instant::now() + Duration::from_secs(120);
-        let mut started = false;
-        loop {
-            let Some(s) = self.state(id).await? else { bail!("container {id} does not exist") };
-            if s == "running" {
-                return Ok(());
-            }
-            if started && s == "exited" {
-                let logs = self.docker(&args(&["logs", "--tail", "20", id]), None, Duration::from_secs(120)).await?;
-                let text: Vec<char> = (logs.out() + &logs.err()).chars().collect();
-                let tail: String = text[text.len().saturating_sub(500)..].iter().collect();
-                bail!("container {id} stops right after it starts; its command has to keep running (for a plain image set SANDBOX_COMMAND=\"sleep infinity\"): {tail}");
-            }
-            if s == "exited" || s == "created" {
-                self.must(&args(&["start", id]), "start", Duration::from_secs(120)).await?;
-                started = true;
-            } else if s == "paused" {
-                self.must(&args(&["unpause", id]), "unpause", Duration::from_secs(120)).await?;
-            }
-            if Instant::now() > until {
-                bail!("container {id} did not start (state {s})");
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        self.wait_running(id, false).await
     }
 
     async fn keep_alive(&self, _id: &str) -> Result<()> {

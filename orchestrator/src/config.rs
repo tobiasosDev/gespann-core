@@ -88,6 +88,8 @@ pub struct Config {
     pub macos: MacosConfig,
     pub max_parallel: Option<u32>,
     pub gespann_ref: String,
+    /// Lite normally uses the runner baked into its sandbox image.
+    pub lite_bundled_runner: bool,
     /// Codex's own endpoint; None: every owner's ChatGPT sign-in.
     pub codex_api: Option<CodexApi>,
     pub health_port: u16,
@@ -229,7 +231,8 @@ impl Config {
             remote,
             macos,
             max_parallel,
-            gespann_ref: env("GESPANN_REF").unwrap_or_else(|| "main".into()),
+            gespann_ref: nonempty("GESPANN_REF").unwrap_or_else(|| "main".into()),
+            lite_bundled_runner: lite && nonempty("GESPANN_REF").is_none(),
             codex_api,
             health_port,
             production,
