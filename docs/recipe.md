@@ -79,6 +79,10 @@ cleanup:
     run: docker compose -p "verify-$GESPANN_RUN" logs > "$GESPANN_OUT/compose.log"
 ```
 
+## CI polling
+
+Jobs on the same commit share a short-lived CI result, and long-running CI is polled less often. When GitHub rate limits an installation, servers sharing a database pause its CI reads until GitHub's retry time. A run waiting on that cooldown can proceed after an hour without polling GitHub again. The run log explains when CI results could not be read.
+
 ## Order
 
 gespann is the last stage of a PR's checks. Before it takes a sandbox, a run waits until the PR head's other checks (GitHub check runs and commit statuses, for example CI's types, lint, tests and build) have passed. If one fails, the run ends as SKIP and its check says which; push a fix or start gespann again once they pass. A PR whose CI has not reported anything gets a minute for it to start; checks that still run after an hour no longer hold the test back.
