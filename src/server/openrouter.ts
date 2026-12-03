@@ -105,7 +105,7 @@ export async function listModels(f: Fetch = fetch): Promise<OpenRouterModel[]> {
   return (body.data ?? [])
     .filter((m) => typeof m.id === "string" && OPENROUTER_MODEL_RE.test(m.id))
     .filter((m) => Array.isArray(m.supported_parameters) && m.supported_parameters.includes("tools"))
-    .filter((m) => !Array.isArray(m.architecture?.input_modalities) || m.architecture.input_modalities.includes("image"))
+    .filter((m) => Array.isArray(m.architecture?.input_modalities) && m.architecture.input_modalities.includes("image"))
     .map((m) => {
       const input = perMillion(m.pricing?.prompt);
       const output = perMillion(m.pricing?.completion);

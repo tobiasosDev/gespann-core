@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,7 +9,7 @@ import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { open } from "../src/server/openrouter.ts";
-import { claudeMcpConfig, copilotMcpConfig, grokConfig, keyVariable, LastMessage, launch, mcpServersFromCodex, runAgent } from "../src/verify/agents.ts";
+import { claudeMcpConfig, copilotMcpConfig, ensureCli, grokConfig, keyVariable, LastMessage, launch, mcpServersFromCodex, runAgent, TesterError, TESTER_CLI_VERSIONS, type TesterAgent, type TesterErrorCode } from "../src/verify/agents.ts";
 
 // The browser tool as docs/self-host.md sets it up for Codex, plus one HTTP server and a disabled one.
 const CODEX_CONFIG = `
@@ -55,7 +55,8 @@ test("the browser tools of Codex's config reach Claude Code, Copilot and Grok", 
   assert.equal((grok as unknown as Record<string, unknown>).installer_source, "script", "the installer's settings stay");
   assert.deepEqual(Object.keys(grok.mcp_servers ?? {}), ["browser", "docs"], "servers from an earlier run are replaced");
   assert.equal(grok.mcp_servers?.browser?.tool_timeout_sec, 120);
-  assert.equal(JSON.stringify(parse(grokConfig("not = [toml", []))), JSON.stringify({ mcp_servers: {} }), "a broken config starts over");
+  assert.equal(grok.cli?.auto_update, false, "the runner keeps the installed version");
+  assert.equal(JSON.stringify(parse(grokConfig("not = [toml", []))), JSON.stringify({ cli: { auto_update: false }, mcp_servers: {} }), "a broken config starts over");
 });
 
 test("each CLI runs headless with every tool allowed, the PR's own agent settings left out", () => {
@@ -114,7 +115,7 @@ test("the last message is the agent's final answer, as codex exec -o writes it",
   // What grok 1.0.92 prints: a warning, then the object over many lines.
   const pretty = new LastMessage("grok");
   const out = `warning: grok-4.20 has no effort levels; ignoring --effort medium\n${JSON.stringify({ text: '{"word": "KUMQUAT"}', stopReason: "end_turn", usage: { output_tokens: 273 } }, null, 2)}`;
-  for (const l of out.split("\n")) pretty.line(l);
+  for (const l of `${out}\nWarning: disconnecting MCP\n`.split("\n")) pretty.line(l);
   assert.equal(pretty.text, '{"word": "KUMQUAT"}');
 
   const plain = new LastMessage("grok");
@@ -133,13 +134,143 @@ test("the last message is the agent's final answer, as codex exec -o writes it",
   const claudeError = new LastMessage("claude");
   claudeError.line('{"type":"result","is_error":true,"result":"Invalid API key"}');
   assert.equal(claudeError.failure, "Invalid API key", "without other output: the error result");
+  assert.equal(claudeError.text, "", "a failed result is not an answer");
+});
+
+test("Grok reads a large pretty-printed JSON document and ignores the warning that follows it", () => {
+  const last = new LastMessage("grok");
+  const text = "Done: a literal brace } and an escaped quote \".";
+  const doc = JSON.stringify({ metadata: { transcript: "x".repeat(5 * 1024 * 1024) }, text, stopReason: "EndTurn" }, null, 2);
+  for (const line of `warning: ignoring effort\n${doc}\nwarning: closed connection`.split("\n")) last.line(line);
+  assert.equal(last.text, text);
+  assert.equal(last.error(0), undefined);
+});
+
+test("Copilot can finish with assistant deltas and ignores subagent messages", () => {
+  const last = new LastMessage("copilot");
+  for (const event of [
+    { type: "assistant.message_delta", data: { messageId: "old", deltaContent: "Checking…" } },
+    { type: "assistant.message_delta", data: { messageId: "final", deltaContent: "Done" } },
+    { type: "assistant.message", agentId: "worker", data: { content: "subagent answer" } },
+    { type: "assistant.message_delta", data: { messageId: "final", deltaContent: "." } },
+    { type: "result", exitCode: 0 },
+  ]) last.line(JSON.stringify(event));
+  assert.equal(last.text, "Done.");
+});
+
+test("provider error events and startup diagnostics explain what to fix", () => {
+  const scenarios: { agent: TesterAgent; code: TesterErrorCode; events?: object[]; stderr?: string; exit?: number; message: RegExp }[] = [
+    {
+      agent: "claude", code: "quota", message: /resets 2026-12-03T10:00:00.000Z/,
+      events: [
+        { type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 1796292000 } },
+        { type: "result", subtype: "error_during_execution", is_error: true, errors: ["Request failed"] },
+      ],
+    },
+    {
+      agent: "claude", code: "quota", message: /resets Feb 4, 9pm \(Africa\/Johannesburg\)/,
+      events: [{ type: "result", is_error: true, result: "You've hit your 5-hour limit · resets Feb 4, 9pm (Africa/Johannesburg)" }],
+    },
+    {
+      agent: "claude", code: "sign-in", message: /Reconnect the tester/,
+      events: [
+        { type: "assistant", error: "authentication_failed", message: { content: [{ type: "text", text: "API Error: 401 OAuth token has expired" }] } },
+        { type: "result", subtype: "error_during_execution", errors: ["Request failed"] },
+      ],
+    },
+    {
+      agent: "claude", code: "model", message: /model available on your plan/,
+      events: [{ type: "result", subtype: "error_during_execution", errors: ["Unknown model"] }],
+    },
+    {
+      agent: "copilot", code: "quota", message: /resets Dec 3 at 4pm/,
+      events: [
+        { type: "session.error", data: { errorType: "rate_limit", errorCode: "user_model_rate_limited", statusCode: 429, message: "Limit reached. Resets Dec 3 at 4pm" } },
+        { type: "result", exitCode: 1 },
+      ],
+    },
+    {
+      agent: "copilot", code: "model", message: /model available/,
+      events: [{ type: "session.error", data: { errorType: "authorization", statusCode: 403, message: "You do not have access to the model" } }],
+    },
+    {
+      agent: "copilot", code: "mcp", message: /browser service/,
+      events: [{ type: "session.mcp_server_status_changed", data: { serverName: "browser", status: "failed" } }],
+    },
+    {
+      agent: "grok", code: "outage", message: /Retry once the provider is back/,
+      events: [{ type: "error", message: 'API error: 503 {"error":"Service unavailable"}' }],
+    },
+    {
+      agent: "grok", code: "capabilities", message: /Choose a model with both capabilities/,
+      events: [{ type: "error", message: "Model does not support image input" }],
+    },
+    {
+      agent: "grok", code: "sign-in", message: /replace its key/,
+      stderr: "Error: not authenticated", exit: 1,
+    },
+    {
+      agent: "grok", code: "mcp", message: /browser tools/,
+      stderr: "Warning: failed to connect to MCP server browser",
+    },
+  ];
+  for (const scenario of scenarios) {
+    const last = new LastMessage(scenario.agent, ["browser"]);
+    for (const event of scenario.events ?? []) last.line(JSON.stringify(event));
+    if (scenario.stderr) last.note(scenario.stderr);
+    const error = last.error(scenario.exit ?? 0);
+    assert.ok(error instanceof TesterError, scenario.agent + " " + scenario.code);
+    assert.equal(error.code, scenario.code);
+    assert.match(error.message, scenario.message);
+  }
+  const success = new LastMessage("claude", ["browser"]);
+  success.line(JSON.stringify({ type: "system", subtype: "init", mcp_servers: [{ name: "browser", status: "connected" }, { name: "other", status: "failed" }] }));
+  success.line(JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", resetsAt: 1796292000 } }));
+  success.line(JSON.stringify({ type: "result", subtype: "success", result: "Done" }));
+  assert.equal(success.error(0), undefined);
+  assert.equal(success.text, "Done");
+});
+
+test("first installs pass a pinned version and reuse the installed binary on the next step", (t) => {
+  const bin = mkdtempSync(join(tmpdir(), "gespann-installer-"));
+  t.after(() => rmSync(bin, { recursive: true, force: true }));
+  const fixture = (name: string, script: string) => writeFileSync(join(bin, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  fixture("npm", `
+for arg do package="$arg"; done
+case "$package" in
+  @anthropic-ai/claude-code@*) name=claude ;;
+  @github/copilot@*) name=copilot ;;
+  *) exit 1 ;;
+esac
+printf '%s\\n' "$package" >> "$INSTALL_LOG"
+touch "$INSTALL_BIN/$name"
+chmod +x "$INSTALL_BIN/$name"
+`);
+  fixture("curl", `cat <<'INSTALLER'
+printf '%s\\n' "$1" >> "$INSTALL_LOG"
+touch "$INSTALL_BIN/grok"
+chmod +x "$INSTALL_BIN/grok"
+INSTALLER
+`);
+  const log = join(bin, "installs");
+  const env = { PATH: `${bin}:/bin:/usr/bin`, INSTALL_BIN: bin, INSTALL_LOG: log };
+  for (const agent of ["claude", "copilot", "grok"] as const) {
+    ensureCli(agent, env);
+    ensureCli(agent, env);
+  }
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), [
+    `@anthropic-ai/claude-code@${TESTER_CLI_VERSIONS.claude}`,
+    `@github/copilot@${TESTER_CLI_VERSIONS.copilot}`,
+    TESTER_CLI_VERSIONS.grok,
+  ]);
+  for (const version of Object.values(TESTER_CLI_VERSIONS)) assert.match(version, /^\d+\.\d+\.\d+$/);
 });
 
 test("gespann agent: the key file is gone before the agent starts, and the agent gets the key and the browser", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gespann-agent-"));
   const home = join(dir, "home");
   const bin = join(dir, "bin");
-  for (const d of [home, bin, join(home, ".codex")]) (await import("node:fs")).mkdirSync(d, { recursive: true });
+  for (const d of [home, bin, join(home, ".codex")]) mkdirSync(d, { recursive: true });
   writeFileSync(join(home, ".codex", "config.toml"), CODEX_CONFIG);
   const keyFile = join(home, ".gespann-agent-key");
   writeFileSync(keyFile, "sk-ant-oat01-secret-token-0123456789abcdef\n");
@@ -168,11 +299,24 @@ exit \${FAKE_EXIT:-0}
     // A failed step leaves no answer, as codex exec -o does.
     writeFileSync(keyFile, "sk-ant-oat01-secret-token-0123456789abcdef\n");
     process.env.FAKE_EXIT = "3";
-    assert.equal(await runAgent({ agent: "claude", promptFile, lastFile: join(dir, "last.txt"), logFile: join(dir, "claude2.jsonl"), keyFile }), 3);
+    await assert.rejects(runAgent({ agent: "claude", promptFile, lastFile: join(dir, "last.txt"), logFile: join(dir, "claude2.jsonl"), keyFile }), { name: "TesterError", code: "unknown" });
     assert.equal(readFileSync(join(dir, "last.txt"), "utf8"), "");
     delete process.env.FAKE_EXIT;
     writeFileSync(keyFile, "sk-ant-oat01-secret-token-0123456789abcdef\n");
     await runAgent({ agent: "claude", model: "claude-sonnet-5-5", effort: "medium", promptFile, lastFile: join(dir, "last.txt"), logFile: join(dir, "claude.jsonl"), keyFile });
+    const base = { agent: "claude" as const, promptFile, lastFile: join(dir, "last.txt"), logFile: join(dir, "errors.jsonl") };
+    // Provider startup can fail while the CLI still returns 0 and prints a successful result.
+    writeFileSync(join(bin, "claude"), `#!/bin/sh
+echo '{"type":"system","subtype":"init","mcp_servers":[{"name":"browser","status":"failed"}]}'
+echo '{"type":"result","subtype":"success","result":"untested"}'
+`);
+    await assert.rejects(runAgent(base), { name: "TesterError", code: "mcp" });
+    assert.equal(readFileSync(base.lastFile, "utf8"), "");
+    assert.match(readFileSync(base.logFile, "utf8"), /"status":"failed"/);
+    writeFileSync(join(home, ".codex", "config.toml"), "[mcp_servers.browser");
+    rmSync(base.logFile);
+    await assert.rejects(runAgent(base), { name: "TesterError", code: "mcp" });
+    assert.equal(existsSync(base.logFile), false, "invalid config stops before CLI launch");
   } finally {
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k];
       else process.env[k] = v;
@@ -191,7 +335,7 @@ test("gespann agent: no key, no agent", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gespann-agent-"));
   const keyFile = join(dir, "key");
   writeFileSync(keyFile, "  \n");
-  await assert.rejects(runAgent({ agent: "grok", promptFile: join(dir, "p"), lastFile: join(dir, "l"), logFile: join(dir, "j"), keyFile }), /no key for the agent/);
+  await assert.rejects(runAgent({ agent: "grok", promptFile: join(dir, "p"), lastFile: join(dir, "l"), logFile: join(dir, "j"), keyFile }), { name: "TesterError", code: "sign-in" });
   assert.equal(existsSync(keyFile), false, "even an empty key file goes");
 });
 
@@ -202,7 +346,15 @@ function fakeProviders(seen: string[] = []): typeof fetch {
     seen.push(url);
     const h = new Headers(init?.headers);
     if (url.startsWith("https://api.anthropic.com/")) return new Response("{}", { status: h.get("x-api-key") === `sk-ant-api03-${"a".repeat(30)}` ? 200 : 401 });
-    if (url === "https://api.github.com/user") return h.get("authorization") === `Bearer github_pat_${"g".repeat(30)}` ? new Response(JSON.stringify({ login: "tobi" })) : new Response("{}", { status: 401 });
+    if (url === "https://api.githubcopilot.com/models") {
+      assert.equal(init?.method, undefined, "no inference call");
+      assert.equal(h.get("copilot-integration-id"), "copilot-developer-cli");
+      if (h.get("authorization") === `Bearer github_pat_${"g".repeat(30)}`) return Response.json({ data: [{ id: "gpt-6.1-terra", capabilities: { type: "chat" } }] });
+      if (h.get("authorization") === `Bearer github_pat_${"e".repeat(30)}`) return Response.json({ data: [{ id: "embedding", capabilities: { type: "embeddings" } }, { id: "chat", capabilities: { type: "chat" }, policy: { state: "disabled" } }] });
+      if (h.get("authorization") === `Bearer github_pat_${"p".repeat(30)}`) return new Response("{}", { status: 403 });
+      return new Response("{}", { status: 401 });
+    }
+    if (url === "https://api.github.com/user") return h.get("authorization")?.startsWith("Bearer github_pat_") ? Response.json({ login: "tobi" }) : new Response("{}", { status: 401 });
     if (url === "https://api.x.ai/v1/api-key") {
       if (h.get("authorization") === `Bearer xai-${"x".repeat(40)}`) return new Response(JSON.stringify({ name: "gespann", redacted_api_key: "xai-…xxxx", api_key_blocked: false, api_key_disabled: false }));
       return new Response("{}", { status: 400 });
@@ -212,13 +364,17 @@ function fakeProviders(seen: string[] = []): typeof fetch {
 }
 
 test("keys are checked with their provider; a Claude token by its form", async () => {
-  const f = fakeProviders();
+  const seen: string[] = [];
+  const f = fakeProviders(seen);
   assert.match((await checkAgentKey("claude", ` sk-ant-oat01-${"t".repeat(40)} `, f)).label, /^Claude subscription token sk-ant-oat01…tttt$/);
+  assert.deepEqual(seen, [], "setup-token has no documented non-inference entitlement check");
   assert.match((await checkAgentKey("claude", `sk-ant-api03-${"a".repeat(30)}`, f)).label, /^Anthropic API key/);
   await assert.rejects(checkAgentKey("claude", `sk-ant-api03-${"b".repeat(30)}`, f), /Anthropic does not accept this key/);
   await assert.rejects(checkAgentKey("claude", "sk-or-v1-abc", f), /sk-ant-api/);
   assert.equal((await checkAgentKey("copilot", `github_pat_${"g".repeat(30)}`, f)).label, "GitHub @tobi · github_pat_g…gggg");
-  await assert.rejects(checkAgentKey("copilot", `gho_${"h".repeat(36)}`, f), /GitHub does not accept this token/);
+  await assert.rejects(checkAgentKey("copilot", `gho_${"h".repeat(36)}`, f), /GitHub Copilot refused this token/);
+  await assert.rejects(checkAgentKey("copilot", `github_pat_${"p".repeat(30)}`, f), /Check Copilot Requests permission/);
+  await assert.rejects(checkAgentKey("copilot", `github_pat_${"e".repeat(30)}`, f), /no available chat models/);
   await assert.rejects(checkAgentKey("copilot", `ghp_${"g".repeat(36)}`, f), /classic tokens \(ghp_\) do not work with Copilot/, "Copilot refuses classic tokens");
   assert.match((await checkAgentKey("grok", `xai-${"x".repeat(40)}`, f)).label, /^xAI key "gespann"/);
   await assert.rejects(checkAgentKey("grok", `xai-${"y".repeat(40)}`, f), /xAI does not accept this key/);
@@ -279,6 +435,8 @@ test("API: Claude Code, Copilot and Grok keys and models; setup starts once the 
   assert.equal((await post("/settings/agents/grok/key", { key: `xai-${"x".repeat(40)}` })).status, 200);
   assert.equal(db.agentReady(u.id), true);
   assert.equal((await post("/settings/agent", { agent: "copilot" })).status, 200);
+  assert.equal((await post("/settings/agents/copilot/key", { key: `github_pat_${"p".repeat(30)}` })).status, 400, "a token that can read GitHub profiles without Copilot Requests does not connect");
+  assert.equal(db.agentReady(u.id), false);
   assert.equal((await post("/settings/agents/copilot/key", { key: `github_pat_${"g".repeat(30)}` })).status, 200);
   assert.equal((await get("/settings")).keyAgents.find((a: { id: string }) => a.id === "copilot").label, "GitHub @tobi · github_pat_g…gggg");
   assert.equal((await post("/settings/agents/copilot/logout", {})).status, 200);
