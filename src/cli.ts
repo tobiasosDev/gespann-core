@@ -1,3 +1,4 @@
+import { writeProgress } from "./verify/timings.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -274,6 +275,7 @@ export async function main(argv: string[]): Promise<void> {
   if (args.flags.version || cmd === "version") return say(VERSION);
   if (!cmd || cmd === "help" || args.flags.help) return say(HELP);
   if (cmd === "hook") return runHook(need(args._[1], "agent"), need(args._[2], "event"));
+  if (cmd === "progress") return writeProgress(need(args._[1], "work directory"), readFileSync(0, "utf8"));
   if (cmd === "shot") {
     if (!screenshot(need(args._[1], "file"))) throw new Error("no screenshot tool worked (import, scrot, ffmpeg, xwd)");
     return say(resolve(args._[1] as string));

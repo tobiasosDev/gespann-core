@@ -108,6 +108,9 @@ impl Remote {
         let res = self.send(method.clone(), path, body.as_ref()).await?;
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
+        if method == Method::POST && (path == "/sandboxes" || path.ends_with("/running")) {
+            if let Ok(body) = serde_json::from_str(&text) { crate::timing::provider_events(&body); }
+        }
         if !status.is_success() {
             bail!("sandbox service {method} {path}: {status} {}", error_text(&text));
         }

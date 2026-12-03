@@ -1,3 +1,4 @@
+import { TIMING_SCHEMA } from "./timings.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -365,6 +366,7 @@ export class Db {
     this.sql = new DatabaseSync(path);
     this.sql.exec("pragma journal_mode = wal; pragma foreign_keys = on; pragma busy_timeout = 5000;");
     this.sql.exec(SCHEMA);
+    this.sql.exec(TIMING_SCHEMA);
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [

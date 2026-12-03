@@ -131,7 +131,7 @@ pub async fn process(ctx: Arc<Ctx>, job: Job) {
     if let Err(e) = fork {
         return failed(&cx, &p, &format!("{e:#}")).await;
     }
-    match body(&cx, &p).await {
+    match crate::timing::scope(&ctx.db, job.run_id, body(&cx, &p)).await {
         Ok(Flow::Ended) => {}
         Ok(Flow::Done) => {
             // Stopped and freed while the job still counts as running, so no other job takes a sandbox mid-stop.

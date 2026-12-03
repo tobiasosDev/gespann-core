@@ -201,6 +201,13 @@ create table if not exists releases (
 
 /// The orchestrator's own tables.
 const OWN_SCHEMA: &str = "
+create table if not exists run_spans (
+  id integer primary key, run_id integer not null references runs(id) on delete cascade,
+  attempt integer not null, phase text not null, detail text, source_key text,
+  started integer, ended integer, elapsed_ms integer, outcome text, cache text,
+  unique(run_id,attempt,source_key));
+create index if not exists spans_run on run_spans(run_id,started);
+
 create table if not exists job_steps (job_id integer not null, key text not null, result text not null, primary key (job_id, key));
 create table if not exists job_procs (job_id integer not null, key text not null, sandbox_id text not null, pid integer not null, started text not null, acked integer not null default 1, primary key (job_id, key));
 create table if not exists outbox (id integer primary key, kind text not null, payload text not null, created text not null, tries integer not null default 0, next_try text, done text);

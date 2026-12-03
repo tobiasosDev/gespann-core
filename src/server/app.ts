@@ -1,3 +1,4 @@
+import { logTimings, publishPhase, recordPush, runSpans } from "./timings.ts";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
@@ -890,8 +891,8 @@ export function createApp(d: AppDeps): Hono<Env> {
     const run = db.run_(Number(c.req.param("id")));
     if (!run) throw new HttpError(404, "run not found");
     const p = project(c, String(run.project_id));
-    const job = db.jobs(p.id, 500).find((j) => j.run_id === run.id);
-    return c.json({ ...run, project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), progress: parseProgress(run.progress), log: job?.log ?? "", waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
+    const job = db.jobOfRun(run.id);
+    return c.json({ ...run, timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), progress: parseProgress(run.progress), log: job?.log ?? "", waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {
@@ -1147,7 +1148,9 @@ const logError = (at: string, err: Error) => console.error(JSON.stringify({ leve
 
 const cancelChecks = async (d: AppDeps, p: Project, runs: Run[]) => {
   for (const old of runs) {
-    if (old.check_run_id) await d.github().updateCheck(p.installation_id, p.repo, old.check_run_id, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." }).catch((err: Error) => logError("cancel-check", err));
+    const check = old.check_run_id;
+    if (check) await publishPhase(d.db, old.id, "Publish check", () => d.github().updateCheck(p.installation_id, p.repo, check, { status: "completed", conclusion: "cancelled", title: "Superseded by a newer push", summary: "A newer commit is tested instead." })).catch((err: Error) => logError("cancel-check", err));
+    if (old.status === "queued") logTimings(d.db, old.id);
   }
 };
 
@@ -1167,6 +1170,7 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest): Promise<number
   const superseded = d.db.supersedeRuns(p.id, pr.number);
   const token = randomBytes(16).toString("hex");
   const runId = d.db.createRun({ project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token, fork: fork.fork });
+  void recordPush(d.db, d.github(), p.installation_id, pr, runId).catch(() => {});
   // The check that said this head waits for a maintainer becomes the run's check.
   const hold = d.db.hold(p.id, pr.number);
   const waiting = hold?.wait_head === pr.head.sha ? hold.wait_check : null;

@@ -8,6 +8,7 @@ pub mod db;
 pub mod jobs;
 pub mod journal;
 pub mod sandbox;
+mod timing;
 pub mod ui;
 pub mod verify;
 pub mod worker;

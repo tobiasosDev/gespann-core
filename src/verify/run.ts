@@ -1,6 +1,7 @@
+import { localSpan } from "./timings.ts";
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { matchesAny } from "../glob.ts";
@@ -174,6 +175,7 @@ async function proxiesUp(ctx: RunContext, r: Recipe, state: State, keys: Record<
   const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
   for (const a of r.access) {
     if (!a.proxy) continue;
+    const ready = localSpan(ctx.work, "Readiness", scrub(`Proxy ${a.name}`));
     const mode = modes.get(a.name) ?? "none";
     const cfg: ProxyConfig = {
       name: a.about,
@@ -204,6 +206,7 @@ async function proxiesUp(ctx: RunContext, r: Recipe, state: State, keys: Record<
     for (const until = Date.now() + 15_000; Date.now() < until && !url && alive(child.pid as number); await sleep(100)) {
       if (existsSync(urlFile)) url = readFileSync(urlFile, "utf8").trim();
     }
+    ready(!!url);
     if (!url) return `the recording proxy for ${a.about} did not start (log: ${proxyFile(ctx, a, "log")})`;
     appendFileSync(envFile(ctx), `${a.proxy.url}=${url}\n`);
     log(ctx, `✓ recording proxy for ${a.about} at ${url} (${mode === "none" ? "recordings only" : mode === "all" ? "every call real" : "real on a miss"})`);
@@ -381,12 +384,15 @@ function handOff(...pipes: Readable[]): void {
   for (const p of pipes) p.destroy();
 }
 
-async function runStep(ctx: RunContext, step: Step, timeoutMs: number): Promise<{ ok: boolean; stdout: string }> {
+async function runStep(ctx: RunContext, step: Step, timeoutMs: number, phase = "Prepare step"): Promise<{ ok: boolean; stdout: string }> {
+  const end = localSpan(ctx.work, phase, scrub(step.name));
   log(ctx, `▶ ${step.name}`);
   const r = await runCaptured("bash", ["-c", step.run], { cwd: ctx.root, env: env(ctx), timeout: timeoutMs });
   if (r.stdout) appendFileSync(logFile(ctx), scrub(r.stdout));
   if (r.stderr) appendFileSync(logFile(ctx), scrub(r.stderr));
   const ok = r.status === 0;
+  const cache = /^gespann-cache: (hit|miss)$/m.exec(r.stdout)?.[1];
+  end(ok, cache === "hit" || cache === "miss" ? cache : undefined);
   log(ctx, `${ok ? "✓" : "✗"} ${step.name}${ok ? "" : ` (exit ${r.status ?? r.signal ?? r.error?.message})`}`);
   // Scrubbed too: `flags.run`'s output becomes the flag sheet the tester reads.
   return { ok, stdout: scrub(r.stdout ?? "") };
@@ -394,11 +400,13 @@ async function runStep(ctx: RunContext, step: Step, timeoutMs: number): Promise<
 
 /** Starts a long-running command in its own process group so teardown can stop all of it. */
 function background(ctx: RunContext, name: string, command: string): number {
+  const up = localSpan(ctx.work, "Prepare step", scrub(name));
   const file = join(ctx.work, `${name.replace(/[^A-Za-z0-9._-]+/g, "-")}.log`);
   const fd = openSync(file, "a");
   const child = spawn("bash", ["-c", command], { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
   closeSync(fd);
   child.unref();
+  up(!!child.pid);
   log(ctx, `▶ ${name} in the background (pid ${child.pid}, log ${file})`);
   return child.pid as number;
 }
@@ -473,6 +481,7 @@ async function startService(ctx: RunContext, state: State, s: Service): Promise<
   state.services.push({ name: s.name, pid });
   save(ctx, state);
   if (!s.ready) return undefined;
+  const ready = localSpan(ctx.work, "Readiness", scrub(s.name));
   const until = Date.now() + s.readyTimeout * 1000;
   let last = "";
   while (Date.now() < until) {
@@ -480,6 +489,7 @@ async function startService(ctx: RunContext, state: State, s: Service): Promise<
     const check = await runCaptured("bash", ["-c", s.ready], { cwd: ctx.root, env: env(ctx), timeout: Math.max(100, Math.min(30_000, until - Date.now())), max: 4096 });
     // A check the timeout ended counts as not ready, even one that traps SIGTERM and exits 0.
     if (!check.error && check.status === 0) {
+      ready(true);
       log(ctx, `✓ ${s.name} ready`);
       return undefined;
     }
@@ -487,6 +497,7 @@ async function startService(ctx: RunContext, state: State, s: Service): Promise<
     if (!alive(pid)) break;
     await sleep(1000);
   }
+  ready(false);
   if (last) appendFileSync(logFile(ctx), `${scrub(last)}\n`);
   return alive(pid) ? `service "${s.name}" was not ready within ${s.readyTimeout} s` : `service "${s.name}" stopped before it was ready (log ${join(ctx.work, `${s.name.replace(/[^A-Za-z0-9._-]+/g, "-")}.log`)})`;
 }
@@ -562,7 +573,9 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   }
   save(ctx, state);
   log(ctx, `✓ copy is up at ${url}`);
-  const mirror = viewports.length > 1 ? await mirrorUp(ctx, state, url, viewports) : undefined;
+  const ready = viewports.length > 1 ? localSpan(ctx.work, "Readiness", "Viewport mirror") : null;
+  const mirror = ready ? await mirrorUp(ctx, state, url, viewports) : undefined;
+  ready?.(!!mirror);
   const prepared: Prepared = { ok: true, url, ...(mirror ? { mirror } : {}) };
   writeFileSync(join(ctx.work, "prepared.json"), `${JSON.stringify(prepared)}\n`);
   return prepared;
@@ -581,9 +594,11 @@ async function loadData(ctx: RunContext, r: Recipe, script: string, timeoutMs: n
   if (!states.length || states.length !== entries(list)) return `${list} must list every data state, each with what and source`;
   const keyless = Object.fromEntries(r.access.map((a) => [a.name, undefined]));
   log(ctx, `▶ data for this test (${states.length} ${states.length === 1 ? "state" : "states"})`);
+  const end = localSpan(ctx.work, "Prepare step", "Test data");
   const res = await runCaptured("bash", [file], { cwd: ctx.root, env: { ...env(ctx), ...keyless }, timeout: timeoutMs });
   if (res.stdout) appendFileSync(logFile(ctx), scrub(res.stdout));
   if (res.stderr) appendFileSync(logFile(ctx), scrub(res.stderr));
+  end(res.status === 0);
   if (res.status !== 0) return `the data for this test did not load (exit ${res.status ?? res.signal ?? res.error?.message})`;
   writeFileSync(join(ctx.work, DATA_FILE), `${JSON.stringify(states, null, 2)}\n`);
   for (const d of states) log(ctx, `✓ data: ${d.what} (${d.source})`);
@@ -618,11 +633,11 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   if (s.tornDown) return [];
   const errors: string[] = [];
   for (const a of s.alongside) if (alive(a.pid)) killGroup(a.pid);
-  if (s.upDone && !(await runStep(ctx, { name: "environment down", run: r.env.down }, 10 * 60_000)).ok) errors.push("env.down failed");
+  if (s.upDone && !(await runStep(ctx, { name: "environment down", run: r.env.down }, 10 * 60_000, "Teardown")).ok) errors.push("env.down failed");
   for (const svc of s.services) killGroup(svc.pid);
   // `docker rm` whether or not the block came up: a container must never outlive its run.
   for (const u of r.uses) if ((await runCaptured("bash", ["-c", u.stop], { cwd: ctx.root, env: env(ctx), timeout: 60_000 })).status !== 0) errors.push(`building block "${u.kit}" was not removed`);
-  for (const c of r.cleanup) if (!(await runStep(ctx, c, 10 * 60_000)).ok) errors.push(`cleanup "${c.name}" failed`);
+  for (const c of r.cleanup) if (!(await runStep(ctx, c, 10 * 60_000, "Teardown")).ok) errors.push(`cleanup "${c.name}" failed`);
   if (!errors.length) save(ctx, { ...load(ctx), tornDown: true });
   return errors;
 }
@@ -814,6 +829,14 @@ export function screenshotTries(file: string, platform: NodeJS.Platform = proces
  * With the mirror on screen, every size is also saved on its own (`<file>.size-<id>.png`, sizes.ts).
  */
 export function screenshot(file: string): boolean {
+  const work = join(dirname(resolve(file)), "..", "work");
+  const end = existsSync(join(work, "context.json")) ? localSpan(work, "Screenshot", basename(file)) : null;
+  const ok = capture(file);
+  end?.(ok);
+  return ok;
+}
+
+function capture(file: string): boolean {
   mkdirSync(dirname(resolve(file)), { recursive: true });
   const display = process.env.DISPLAY || ":0";
   for (const t of screenshotTries(file, process.platform, display)) {

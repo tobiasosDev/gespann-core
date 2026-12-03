@@ -352,6 +352,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
             // One repair at a time per project, each on the recipe saved before it. Held for the repair only:
             // the fix is kept apart (`repair.snapshot`) and saved after the report, and only when no other
             // run saved a newer recipe meanwhile (`keep_fixed`).
+            crate::timing::boundary(2, "Repair", None);
             let fixed = {
                 let _held = ctx.locks.lock("repairing", p.id).await;
                 match cx.jr.step("repair.sync", || sync_recipe(cx, p, b)).await {
@@ -371,6 +372,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     }
                 }
             };
+            crate::timing::boundary(2, "Repair", Some(if fixed.is_some() { "ok" } else { "error" }));
             keep = fixed.as_ref().filter(|f| f.keep).map(|f| f.base);
             if fixed.is_some() {
                 check(cx, run, "check.again", "Testing the change again", "The copy was fixed; the agent tests this PR again.").await;
@@ -394,7 +396,9 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     let n = s.retest["checks"].as_array().map_or(0, Vec::len);
                     cx.note("a2.log.retest", &format!("the second test runs the {n} blocked {} again; the first test's other {} stand", if n == 1 { "check" } else { "checks" }, s.retest["settled"].as_array().map_or(0, Vec::len))).await;
                 }
+                crate::timing::boundary(2, "Retest", None);
                 let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str()))).await?;
+                crate::timing::boundary(2, "Retest", Some(&second.outcome));
                 if has_verdict(second.judged.as_ref()) {
                     match (settled.as_ref().filter(|_| second.retest), second.judged.as_ref()) {
                         // The second test ran only what the copy blocked: the result is both tests' together.
@@ -518,6 +522,7 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let claims = if a.outcome == "FAIL" { vec![] } else { base_claims(a.judged.as_ref()) };
     let Some(judged) = a.judged.as_ref().filter(|_| !claims.is_empty()) else { return Ok(a) };
     let sb = cx.sb();
+    crate::timing::boundary(ON_BASE, "Base comparison", None);
     let on = format!("{} at {}", run.base_ref, cut(&run.base, 12));
     let on = &on;
     cx.note(
@@ -545,6 +550,7 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
         return Ok(a);
     }
     let base = tested.as_ref().and_then(|t| t.judged.as_ref()).filter(|j| has_verdict(Some(j)));
+    crate::timing::boundary(ON_BASE, "Base comparison", Some(if base.is_some() { "ok" } else { "error" }));
     let why = checkout.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
     let (judged, carried) = confirm_on_base(judged, base, on, &why);
     let outcome = judged["outcome"].as_str().unwrap_or("FAIL").to_string();
@@ -723,9 +729,13 @@ struct Prepared {
 }
 
 /// What the tester wrote to progress.json, read while it works and once more when it is done.
-async fn read_tester(cx: &Cx<'_>, b: &Sbx, run_id: i64, file: &str) {
+async fn read_tester(cx: &Cx<'_>, b: &Sbx, run_id: i64, n: u32, file: &str, previous: &std::sync::Mutex<Option<String>>) {
     let raw = cx.sb().read_file(&b.id, file).await.ok().flatten();
-    set_progress(&cx.ctx.db, run_id, |x| merge_tester(&x, raw.as_deref(), &now()));
+    let mut last = previous.lock().expect("progress snapshot");
+    if *last == raw { return; }
+    *last = raw.clone();
+    crate::timing::checks(n, raw.as_deref());
+    if n != ON_BASE { set_progress(&cx.ctx.db, run_id, |x| merge_tester(&x, raw.as_deref(), &now())); }
 }
 
 /// Copy up, tester, then always finish: verdict and teardown, even when the copy or the tester failed.
@@ -778,6 +788,10 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     if let (true, Some(videos_secs)) = (recording, videos_secs) {
         cx.log(&format!("verdict judged and copy down after {verdict_secs} s; the videos took {videos_secs} s alongside"));
     }
+    let timing_file = q(&format!("{dir}/work/timings.jsonl"));
+    if let Ok(raw) = sb.exec(&b.id, &format!("head -c 262144 {timing_file}"), 10).await {
+        crate::timing::sandbox_events(&raw.stdout, n);
+    }
     let result = sb.read_file(&b.id, &format!("{dir}/work/result.json")).await.ok().flatten();
     let teardown = last_json::<Finished>(&fin.tail).unwrap_or_default().teardown_errors;
     if !teardown.is_empty() {
@@ -790,6 +804,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     }
     let parsed: Option<Result<Value>> = result.map(|r| Ok(serde_json::from_str(&r)?));
     let judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
+    crate::timing::verdict_checks(n, judged.as_ref());
     let mut videos = None;
     // A job taken over from an orchestrator that still made them alongside finish: made already.
     if first && recording && !cx.jr.step_done(&k("record.videos"))? {
@@ -997,7 +1012,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         .await?;
     let fork = if run.fork { " --fork" } else { "" };
     let data = data.map(|d| format!(" --data {}", q(d))).unwrap_or_default();
-    let prepare = with_env(b, &format!("cd {} && gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
+    let prepare = with_env(b, &format!("cd {} && GESPANN_STREAM_TIMINGS=1 gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
     let prep = long_prepare(cx, b, &k("prepare"), &prepare, gid, &cancelled).await;
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
@@ -1106,17 +1121,19 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     cx.note(&k("log.tester"), if claims.is_some() { "the tester runs those checks on the base branch" } else { "the tester is working" }).await;
     let progress_file = format!("{dir}/work/progress.json");
     let progress_file = &progress_file;
-    let tick = |_tail: String| read_tester(cx, b, run.id, progress_file).boxed();
+    let previous = std::sync::Mutex::new(None);
+    let tick = |_tail: String| read_tester(cx, b, run.id, n, progress_file, &previous).boxed();
     let agent = agent_for(cx, p).await?;
     let command = agent_exec(b, &format!("{dir}/work/prompt.txt"), &format!("{dir}/work/last.txt"), &format!("{dir}/work/codex.jsonl"), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
     let tester_key = k("tester");
     // The tester's limit grows with the screen sizes: in a fork run its access-only sign-in has to outlast it.
+    crate::timing::planning(n);
     let tester = with_agent_for(cx.ctx, &cx.jr, &k("signin"), p.owner_id, cx.sb(), &b.id, &agent, (minutes * 60_000.0).ceil() as i64, &tester_key, || {
-        cx.jr.long(sb, &b.id, &tester_key, &command, Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: if claims.is_some() { None } else { Some(&tick) }, done: None })
+        cx.jr.long(sb, &b.id, &tester_key, &command, Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: Some(&tick), done: None })
     })
     .await;
-    if tester.is_ok() && claims.is_none() {
-        read_tester(cx, b, run.id, progress_file).await;
+    if tester.is_ok() {
+        read_tester(cx, b, run.id, n, progress_file, &previous).await;
     }
     if recording {
         cx.jr

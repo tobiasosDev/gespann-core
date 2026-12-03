@@ -1,3 +1,4 @@
+import { Timeline } from "../components/Timeline.tsx";
 import { ChevronLeft, ChevronRight, CircleDot, Database, ExternalLink, Flag, Image, ListChecks, Play, Plug, RotateCw, SquareTerminal } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
 import { ago, api, attempt, changeLabel, duration, type Check, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
@@ -148,7 +149,7 @@ type Item =
 const KIND = { target: "Target image", goal: "Issue goal", check: "Check", flag: "Feature flag", shot: "Screenshot" } as const;
 const itemLabel = (it: Item) => `${KIND[it.kind]} ${it.n} of ${it.of}`;
 
-const runLive = (d: RunDetail) => d.status === "queued" || d.status === "running";
+const runLive = (d: RunDetail) => d.status === "queued" || d.status === "running" || d.timingPending;
 
 export function Run({ id }: { id: number }) {
   const { data: r, error } = useResource<RunDetail>(`/runs/${id}`, runLive);
@@ -733,6 +734,7 @@ export function Run({ id }: { id: number }) {
         </p>
       )}
 
+      <Timeline spans={r.spans ?? []} />
       {live && <StageStrip progress={r.status === "running" ? r.progress : null} queued={r.status === "queued"} checks={r.waitingForChecks} />}
 
       {conflict && (

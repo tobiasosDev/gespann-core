@@ -1,3 +1,4 @@
+import { logTimings } from "./timings.ts";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
@@ -137,7 +138,7 @@ export function queueLite(db: Db, p: Project, t: Pick<Target, "branch" | "head" 
   // Only a run of the same merge: the same head onto another base is another test.
   const live = db.liveRunForHead(p.id, pr, t.head);
   if (live && live.base_ref === t.baseRef) return { run: live, joined: true };
-  db.supersedeRuns(p.id, pr);
+  for (const old of db.supersedeRuns(p.id, pr)) if (old.status === "queued") logTimings(db, old.id);
   const id = db.createRun({ project_id: p.id, pr, title: titleOf(summary), summary, head: t.head, base: t.base, base_ref: t.baseRef, token: randomBytes(16).toString("hex"), branch: t.branch });
   db.enqueue(p.id, "run", id);
   return { run: db.run_(id) as Run, joined: false };

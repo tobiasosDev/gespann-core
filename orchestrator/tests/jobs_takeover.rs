@@ -166,7 +166,12 @@ impl Sandboxes for FakeSandboxes {
                     ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
                 }
             } else if command.contains("verify prepare") {
-                exited("copy coming up\n{\"ok\":true,\"url\":\"http://127.0.0.1:4000/\",\"run\":\"r\"}\n")
+                let start = serde_json::json!({"key":"12345678-1234-1234-1234-123456789abc","phase":"Prepare step","detail":"Build","started":chrono::Utc::now().timestamp_millis()});
+                let mut end = start.clone();
+                end["ended"] = start["started"].clone();
+                end["outcome"] = "ok".into();
+                end["cache"] = "hit".into();
+                exited(&format!("gespann-span {start}\ngespann-span {end}\n{{\"ok\":true,\"url\":\"http://127.0.0.1:4000/\",\"run\":\"r\"}}\n"))
             } else if command.contains("verify finish") {
                 exited("{\"outcome\":\"PASS\",\"teardownErrors\":[]}\n")
             } else if command.contains("npm prefix -g") {
@@ -366,6 +371,8 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     let job = w.ctx.db.job(1).unwrap().unwrap();
     let first = tokio::spawn(jobs::process(w.ctx.clone(), job));
     until("the tester runs", 60, || w.sb.started("codex exec") == 1).await;
+    let cache: String = w.ctx.db.with(|c| c.query_row("select cache from run_spans where run_id=1 and phase='Prepare step' and detail='Build'", [], |r| r.get(0))).unwrap();
+    assert_eq!(cache, "hit", "the prepare span is in SQLite before the tester or worker exits");
     // The orchestrator stores the process right after it started; then it dies.
     tokio::time::sleep(Duration::from_millis(500)).await;
     first.abort();
@@ -384,6 +391,9 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     tokio::time::timeout(Duration::from_secs(60), second).await.expect("the job ends once the tester exited").unwrap();
 
     let dir = format!("{SB}/gespann/runs/0123456789ab");
+    let (observations, open): (i64,i64) = w.ctx.db.with(|c| c.query_row(
+        "select count(*),sum(ended is null) from run_spans where run_id=1 and attempt=1 and phase='Tester'", [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+    assert_eq!((observations,open), (2,1), "the first worker never ended its span; takeover kept both observations");
     assert_eq!(w.sb.started("codex exec"), 1, "the tester started once");
     assert_eq!(w.sb.state(|s| s.kills.clone()), Vec::<u64>::new(), "nothing was killed");
     assert_eq!(w.sb.started("verify prepare"), 1, "the copy came up once");

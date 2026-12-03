@@ -210,3 +210,49 @@ test("GET /api/projects/:id/report: the project's report for a week, only for th
   assert.equal((await get(`/api/projects/${w.p}/report`, "e")).status, 404, "another user's project");
   assert.equal((await server.request(`/api/projects/${w.p}/report`)).status, 401);
 });
+
+test("push latency counts the first published verdict across retries; incomplete phases do not rank", () => {
+  const { db, p, run } = world();
+  const push = Date.parse(IN(1));
+  const clock = (pr: number, sha: string, published: number | null, pushed: number | null = push) => {
+    const id = run(pr, sha, IN(1, 14), { judged: pass });
+    db.sql.prepare("insert into run_clocks(run_id,pushed,published) values(?,?,?)").run(id, pushed, published);
+    return id;
+  };
+  const measured = clock(1, "a", push + 600_000);
+  clock(1, "a", push + 900_000);
+  clock(2, "b", push + 200_000);
+  clock(3, "c", null);
+  clock(4, "d", push + 50, null);
+  const phase = db.sql.prepare("insert into run_spans(run_id,attempt,phase,started,ended) values(?,2,?,?,?)");
+  phase.run(measured, "Repair", push, push + 50_000);
+  phase.run(measured, "Repair", push, push + 10_000);
+  phase.run(measured, "Upload", push, push + 20_000);
+  phase.run(measured, "Check", push, null);
+  const t = weeklyReport(db, { id: p, repo: "acme/shop" }, WEEK).timing;
+  assert.deepEqual([t.samples,t.median_ms,t.p90_ms], [2,400_000,600_000]);
+  assert.deepEqual(t.slowest.slice(0,2).map(s => ({...s})), [{phase:"Repair",ms:60_000},{phase:"Upload",ms:20_000}]);
+  assert.ok(!t.slowest.some(s => s.phase === "Check"));
+});
+
+test("a failed publication stays visible and does not end push-to-verdict time", async () => {
+  const { publishPhase, runSpans, recordPush } = await import("../src/server/timings.ts");
+  const w = world();
+  const id = w.run(3, "abc", IN(1), { judged: pass });
+  const at = Date.parse(w.db.run_(id)!.created);
+  const gh = {asInstallation: async () => [
+    {ref:"refs/heads/unrelated",after:"abc",activity_type:"push",timestamp:new Date(at-10).toISOString()},
+    {ref:"refs/heads/topic",after:"abc",activity_type:"push",timestamp:new Date(at-1000).toISOString()},
+  ]} as unknown as Github;
+  await recordPush(w.db, gh, 1, {head:{ref:"topic",sha:"abc",repo:{full_name:"example/shop"}}} as import("../src/server/github.ts").PullRequest,id);
+  await assert.rejects(publishPhase(w.db,id,"Publish check",async () => { throw new Error("offline"); }, true), /offline/);
+  assert.equal(runSpans(w.db,id).at(-1)?.outcome,"error");
+  const clock = () => w.db.sql.prepare("select pushed,published from run_clocks where run_id=?").get(id);
+  assert.equal(clock()?.pushed,at-1000);
+  assert.equal(clock()?.published,null);
+  await publishPhase(w.db,id,"Publish check",async () => {},true);
+  const published = clock()?.published;
+  assert.ok(published);
+  await publishPhase(w.db,id,"Publish check",async () => {},true);
+  assert.equal(clock()?.published,published);
+});

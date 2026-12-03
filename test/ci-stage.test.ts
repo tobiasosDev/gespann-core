@@ -145,3 +145,17 @@ test("ci stage: a merge gate switched off while the test runs makes its FAIL neu
     assert.equal(t.updates.at(-1)?.conclusion, conclusion, `gate ${atStart} at the start, ${atEnd} at the end`);
   }
 });
+
+test("deferred CI keeps a single wait, distinct from the queue after green", async () => {
+  const checks = { ...none, pending: ["build"], passed: [] as string[] };
+  const t = setup(checks);
+  await t.ask();
+  await t.ask();
+  checks.pending = [];
+  checks.passed = ["build"];
+  assert.equal(await t.ask(), "go");
+  const spans = t.db.sql.prepare("select phase,ended from run_spans where run_id=? order by id").all(t.id);
+  assert.deepEqual(spans.map(s => s.phase), ["Queue wait","Upstream CI","Queue wait"]);
+  assert.ok(spans[0]?.ended && spans[1]?.ended);
+  assert.equal(spans[2]?.ended, null);
+});

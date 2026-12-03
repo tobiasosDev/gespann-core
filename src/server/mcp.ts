@@ -1,3 +1,4 @@
+import { runSpans } from "./timings.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
@@ -396,6 +397,7 @@ const TOOLS: Tool[] = [
         ...runRow(d, run),
         repo: project.repo,
         started: run.started,
+        spans: runSpans(d.db, run.id),
         merge_gate: mergeGate(d, project, run),
         verdict_written: judged?.verdict?.verdict ?? null,
         summary: judged?.verdict?.summary ?? null,

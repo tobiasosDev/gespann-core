@@ -142,6 +142,7 @@ test("MCP: an agent reads the newest run of its PR: status, issues, review, scre
 
   const r = (await call(token, "get_run", { repo: "acme/shop", pr: 7 })).structuredContent;
   assert.equal(r.run_id, run, "the newest run of the PR");
+  assert.equal(r.spans[0]?.phase, "Queue wait");
   assert.equal(r.status, "done");
   assert.equal(r.outcome, "FAIL");
   assert.equal(r.summary, "The pay button does nothing.");
