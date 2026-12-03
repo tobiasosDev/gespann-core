@@ -141,7 +141,7 @@ test("saving images: each address once, own screenshots and non-pictures left ou
 test("the tester's context: images of GitHub, Linear and Jira issues first, then the PR text; credentials never leave the server", async () => {
   const asked: number[] = [];
   const gh = {
-    pull: async () => ({ title: "Checkout", body: "Fixes #2\n![after](https://x/after.png)", head: { ref: "b", sha: "h" }, html_url: "u" }) as unknown as PullRequest,
+    pull: async () => ({ title: "Checkout", body: "Fixes #2\n![after](https://x/after.png)", head: { ref: "b", sha: "h", repo: { full_name: "acme/shop" } }, base: { repo: { full_name: "acme/shop" } }, html_url: "u" }) as unknown as PullRequest,
     linkedIssues: async (): Promise<LinkedIssue[]> => [
       { ref: "#2", title: "Checkout", body: "Like this: <img src=x>", url: "https://github.com/acme/shop/issues/2" },
       { ref: "#3", title: "No picture", body: "text only", url: "https://github.com/acme/shop/issues/3" },
@@ -151,7 +151,7 @@ test("the tester's context: images of GitHub, Linear and Jira issues first, then
       return n === 2 ? '<img src="https://private-user-images.githubusercontent.com/2.png?jwt=s" alt="target">' : '<img src="https://camo.githubusercontent.com/after" alt="after">';
     },
   } as unknown as Github;
-  const p = { installation_id: 9, repo: "acme/shop" } as never;
+  const p = { installation_id: 9, repo: "acme/shop", tracker_policy: JSON.stringify({ linearTeams: ["ENG"], jiraProjects: ["OPS"], confluenceSpaces: [], publishDetails: false }) } as never;
   const ctx = await prContext(gh, p, 4);
   assert.deepEqual(asked.sort(), [2, 4], "only texts with an image are read rendered");
   assert.deepEqual(ctx.images, [
@@ -175,11 +175,11 @@ test("the tester's context: images of GitHub, Linear and Jira issues first, then
   const jira = { url: "https://acme.atlassian.net", user: "u", token: "t" };
   const withJira = {
     ...gh,
-    pull: async () => ({ title: "OPS-5 export", body: "", head: { ref: "b", sha: "h" }, html_url: "u" }) as unknown as PullRequest,
+    pull: async () => ({ title: "OPS-5 export", body: "", head: { ref: "b", sha: "h", repo: { full_name: "acme/shop" } }, base: { repo: { full_name: "acme/shop" } }, html_url: "u" }) as unknown as PullRequest,
     linkedIssues: async () => [],
   } as unknown as Github;
-  const fetchImpl = (async () =>
-    new Response(JSON.stringify({ key: "OPS-5", fields: { summary: "Export", description: "!t.png!", attachment: [{ filename: "t.png", content: "https://acme.atlassian.net/rest/api/2/attachment/content/1", mimeType: "image/png" }] } }))) as unknown as typeof fetch;
+  const fetchImpl = (async (url: string) =>
+    url.endsWith("/remotelink") ? Response.json([]) : new Response(JSON.stringify({ id: "1", key: "OPS-5", fields: { project: { key: "OPS" }, summary: "Export", description: "!t.png!", attachment: [{ filename: "t.png", content: "https://acme.atlassian.net/rest/api/2/attachment/content/1", mimeType: "image/png" }] } }))) as unknown as typeof fetch;
   const j = await prContext(withJira, p, 4, { jira }, { fetchImpl, lookup: async () => ["1.2.3.4"] });
   assert.deepEqual(j.images, [{ url: "https://acme.atlassian.net/rest/api/2/attachment/content/1", alt: "t.png", from: "OPS-5", tracker: "jira", private: true }]);
   assert.equal("images" in (j.issues[0] ?? {}), false);
@@ -187,7 +187,7 @@ test("the tester's context: images of GitHub, Linear and Jira issues first, then
   // A Linear issue: its own upload may carry the Linear key, a link elsewhere is read anonymously; both stay private.
   const linearFetch = (async () =>
     new Response(JSON.stringify({ data: { attachmentsForURL: { nodes: [] }, issues: { nodes: [{ identifier: "ENG-3", title: "List", description: "![target](https://uploads.linear.app/a/t.png) ![ref](https://acme.atlassian.net/secure/attachment/1/x.png)", url: "https://linear.app/acme/issue/ENG-3/x" }] } } }))) as unknown as typeof fetch;
-  const l = await prContext({ ...withJira, pull: async () => ({ title: "ENG-3 list", body: "", head: { ref: "b", sha: "h" }, html_url: "u" }) } as unknown as Github, p, 4, { linear: "lin_api_x" }, { fetchImpl: linearFetch });
+  const l = await prContext({ ...withJira, pull: async () => ({ title: "ENG-3 list", body: "", head: { ref: "b", sha: "h", repo: { full_name: "acme/shop" } }, base: { repo: { full_name: "acme/shop" } }, html_url: "u" }) } as unknown as Github, p, 4, { linear: "lin_api_x" }, { fetchImpl: linearFetch });
   assert.deepEqual(l.images, [
     { url: "https://uploads.linear.app/a/t.png", alt: "target", from: "ENG-3", private: true, tracker: "linear" },
     { url: "https://acme.atlassian.net/secure/attachment/1/x.png", alt: "ref", from: "ENG-3", private: true },
