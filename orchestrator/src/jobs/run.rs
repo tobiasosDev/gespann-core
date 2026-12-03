@@ -164,6 +164,10 @@ async fn publish_merged(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, verdict: &Va
 
 pub(crate) struct Attempt {
     judged: Option<Value>,
+    /// The first test's videos, not made yet: the copy is fixed and a second test follows, whose videos
+    /// the PR gets. Made later only when the first test's result stands, or only its clips when the second
+    /// test needs them (`first_clips`).
+    videos: Option<Windows>,
     outcome: String,
     /// The copy went down without teardown errors.
     clean: bool,
@@ -175,8 +179,31 @@ pub(crate) struct Attempt {
 
 impl Attempt {
     fn failed(clean: bool) -> Attempt {
-        Attempt { judged: None, outcome: "FAIL".into(), clean, error: None, retest: false }
+        Attempt { judged: None, outcome: "FAIL".into(), clean, error: None, retest: false, videos: None }
     }
+}
+
+/// A test whose copy lacked something gets the copy fixed and a second test: the condition `verify_run`
+/// starts the repair on (besides the run not being stopped). Never for a recipe from the repository:
+/// it changes through PRs only.
+fn repairs(judged: Option<&Value>, clean: bool, from_repo: bool) -> bool {
+    clean && !from_repo && !copy_gaps(judged).is_empty()
+}
+
+/// The parts of a test's recording that become clips, from the run's progress while it is that test's:
+/// kept with a test whose videos are made later, after the second test replaced the progress.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Windows {
+    change: Option<Cut>,
+    flags: Vec<Cut>,
+}
+
+fn windows(progress: Option<&Progress>, poll: f64) -> Windows {
+    // The windows count from the untrimmed recording, which the script cuts them from.
+    let change = progress.and_then(|p| change_window(p, poll)).map(|(start, length)| Cut { name: CLIP.into(), start, length });
+    // With a feature flag, one clip per state, shown side by side: off as on the base, on with the change.
+    let flags = progress.map(|p| flag_windows(p, poll)).unwrap_or_default().into_iter().map(|(state, start, length)| Cut { name: flag_clip(state), start, length }).collect();
+    Windows { change, flags }
 }
 
 fn has_verdict(judged: Option<&Value>) -> bool {
@@ -299,8 +326,11 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         }
         None => b,
     };
-    let mut dir = format!("{}/runs/{first}", b.gespann);
+    let first_dir = format!("{}/runs/{first}", b.gespann);
+    let mut dir = first_dir.clone();
     let mut a = Attempt::failed(true);
+    // The first test's videos when they waited for the fix of the copy (`Attempt::videos`).
+    let mut first_videos: Option<Windows> = None;
     // The data the repair set up for the attempt whose result stands; the base test gets it too.
     let mut data: Option<String> = None;
     // The repair changed the recipe for the project: checked on the base branch and kept after the result
@@ -308,12 +338,13 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     let mut keep: Option<i64> = None;
     if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
         a = attempt(cx, p, run, b, &first, &dir, pr, 1, None, None, None).await?;
+        first_videos = a.videos.take();
         let gaps = copy_gaps(a.judged.as_ref());
         // The repository's own recipe changes through PRs only: the repair never writes it.
         if !gaps.is_empty() && from_repo.is_some() {
             cx.log("blocked by the copy, not the change: the recipe comes from .gespann/ in the repository, so a PR fixes the copy there");
         }
-        if !gaps.is_empty() && a.clean && !cancelled() && from_repo.is_none() {
+        if repairs(a.judged.as_ref(), a.clean, from_repo.is_some()) && !cancelled() {
             for g in &gaps {
                 cx.log(&format!("blocked by the copy, not the change: {} → {}", g["expect"].as_str().unwrap_or(""), g["fix"].as_str().unwrap_or("")));
             }
@@ -363,7 +394,6 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     let n = s.retest["checks"].as_array().map_or(0, Vec::len);
                     cx.note("a2.log.retest", &format!("the second test runs the {n} blocked {} again; the first test's other {} stand", if n == 1 { "check" } else { "checks" }, s.retest["settled"].as_array().map_or(0, Vec::len))).await;
                 }
-                let first_dir = dir.clone();
                 let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str()))).await?;
                 if has_verdict(second.judged.as_ref()) {
                     match (settled.as_ref().filter(|_| second.retest), second.judged.as_ref()) {
@@ -373,6 +403,10 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                             let outcome = merged["outcome"].as_str().unwrap_or("FAIL").to_string();
                             cx.note("a2.log.merged", &format!("verdict: {outcome}, both tests together")).await;
                             let (from, to, verdict) = (&format!("{first_dir}/out"), &format!("{again_dir}/out"), &merged["verdict"]);
+                            // The PR leads with the video of the change: the first test's, when the second made none.
+                            if let Some(w) = &first_videos {
+                                first_clips(cx, b, run, &first_dir, to, w).await;
+                            }
                             // The published verdict.json is the one that counts; the change's video comes from the first
                             // test when the second made none.
                             cx.jr.step("a2.merged", || publish_merged(cx, b, from, to, verdict)).await?;
@@ -387,7 +421,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                                 let (from, to, files, verdict) = (&format!("{dir}/out"), &format!("{again_dir}/out"), &carried, &judged);
                                 // Once: after a takeover the sandbox's proof may already be gone.
                                 cx.jr.step("a2.keep", || keep_first(cx, b, from, to, FIRST, files, verdict)).await?;
-                                a = Attempt { judged: Some(judged), outcome: "FAIL".into(), clean: a.clean, error: None, retest: false };
+                                a = Attempt { judged: Some(judged), outcome: "FAIL".into(), clean: a.clean, error: None, retest: false, videos: None };
                             }
                         }
                     }
@@ -401,6 +435,12 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                 }
             }
         }
+    }
+    // The first test's result stands (the fix or the second test did not get to a verdict): its videos now.
+    if let Some(w) = first_videos.as_ref().filter(|_| dir == first_dir && !cancelled()) {
+        let t = std::time::Instant::now();
+        make_videos(cx, b, run, &first_dir, 1, Some(w), true, &cancelled).await;
+        cx.note("a1.log.stands", &format!("the first test's result stands: its videos took {} s", t.elapsed().as_secs())).await;
     }
     if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
         a = on_base(cx, p, run, b, &dir, pr, data.as_deref(), a).await?;
@@ -515,7 +555,7 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     .await;
     let (from, to, files, verdict) = (&format!("{bdir}/out"), &format!("{dir}/out"), &carried, &judged);
     cx.jr.step("base.keep", || keep_first(cx, b, from, to, BASE, files, verdict)).await?;
-    Ok(Attempt { judged: Some(judged), outcome, clean: a.clean, error: None, retest: a.retest })
+    Ok(Attempt { judged: Some(judged), outcome, clean: a.clean, error: None, retest: a.retest, videos: None })
 }
 
 /// The newer push's run reports; this one only frees its sandbox. A run superseded while no
@@ -590,13 +630,18 @@ fn run_keys(fork: bool, stored: Vec<(String, String)>, open: impl Fn(&str) -> Re
 /// (each attempt empties its own run dir); None when the repository has none and the project's saved
 /// recipe applies. One sandbox runs one job at a time, so one copy per sandbox is enough.
 async fn repo_recipe(cx: &Cx<'_>, b: &Sbx) -> Result<Option<String>> {
-    let dir = format!("{}/repo-recipe", b.gespann);
+    let dir = repo_recipe_dir(b);
     let r = cx.sb().exec(&b.id, &repo_recipe_script(&b.repo, &dir), 120).await?;
     match r.exit_code {
         Some(0) => Ok(Some(dir)),
         Some(3) => Ok(None),
         _ => bail!("could not copy the repository's recipe: {}", tail(&r.stdout, 300)),
     }
+}
+
+/// Where `repo_recipe` copies the repository's recipe; a run that tests with it has it as `b.project`.
+fn repo_recipe_dir(b: &Sbx) -> String {
+    format!("{}/repo-recipe", b.gespann)
 }
 
 /// Exits 3 when the checkout has no `.gespann/verify.yml`, else copies `.gespann/` to `dir`.
@@ -710,22 +755,27 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let wait = if cx.stopped() { 0 } else { 600 };
     let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}", b.repo, b.recipe, run.pr, run.head, run.base));
     let cancelled = || cx.stopped();
-    // The recording is already closed: its videos are made while the copy goes down and the verdict is judged.
-    let ((fin, verdict_secs), videos_secs) = tokio::join!(
-        async {
-            let t = std::time::Instant::now();
-            let fin = long(cx, b, &k("finish"), &command, Duration::from_secs(30 * 60), &never).await.unwrap_or_else(|e| LongResult { exit_code: None, tail: format!("{e:#}"), timed_out: false });
-            (fin, t.elapsed().as_secs())
-        },
-        async {
+    let finish = async {
+        let t = std::time::Instant::now();
+        let fin = long(cx, b, &k("finish"), &command, Duration::from_secs(30 * 60), &never).await.unwrap_or_else(|e| LongResult { exit_code: None, tail: format!("{e:#}"), timed_out: false });
+        (fin, t.elapsed().as_secs())
+    };
+    // The recording is already closed: its videos are made while the copy goes down and the verdict is
+    // judged. Not for the first test: when its copy lacked something, the copy is fixed and the PR gets the
+    // second test's videos, so its own wait for its verdict (seconds; the videos took up to 8 minutes).
+    let first = n == 1 && claims.is_none();
+    let ((fin, verdict_secs), videos_secs) = if first {
+        (finish.await, None)
+    } else {
+        tokio::join!(finish, async {
             let t = std::time::Instant::now();
             if recording && !cancelled() {
-                make_videos(cx, b, run, dir, n, &cancelled).await;
+                make_videos(cx, b, run, dir, n, None, true, &cancelled).await;
             }
-            t.elapsed().as_secs()
-        }
-    );
-    if recording {
+            Some(t.elapsed().as_secs())
+        })
+    };
+    if let (true, Some(videos_secs)) = (recording, videos_secs) {
         cx.log(&format!("verdict judged and copy down after {verdict_secs} s; the videos took {videos_secs} s alongside"));
     }
     let result = sb.read_file(&b.id, &format!("{dir}/work/result.json")).await.ok().flatten();
@@ -738,31 +788,53 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     if cx.stopped() {
         return Ok(Attempt::failed(clean));
     }
-    let Some(result) = result else {
+    let parsed: Option<Result<Value>> = result.map(|r| Ok(serde_json::from_str(&r)?));
+    let judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
+    let mut videos = None;
+    // A job taken over from an orchestrator that still made them alongside finish: made already.
+    if first && recording && !cx.jr.step_done(&k("record.videos"))? {
+        if repairs(judged.as_ref(), clean, b.project == repo_recipe_dir(b)) {
+            // Kept with the step: the second test replaces the run's progress the windows come from.
+            let db = &cx.ctx.db;
+            let poll = sb.min_poll().max(Duration::from_secs(2)).as_secs_f64();
+            let w: Windows = cx.jr.step(&k("record.windows"), || async move { Ok(windows(db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref())).as_ref(), poll)) }).await?;
+            cx.note(&k("log.videos"), &format!("verdict judged and copy down after {verdict_secs} s; the videos wait until the copy is fixed and the second test ran")).await;
+            videos = Some(w);
+        } else {
+            let t = std::time::Instant::now();
+            make_videos(cx, b, run, dir, n, None, true, &cancelled).await;
+            cx.log(&format!("verdict judged and copy down after {verdict_secs} s; the videos took {} s after it", t.elapsed().as_secs()));
+        }
+    }
+    let Some(r) = parsed else {
         cx.log(&format!("finish did not report: {}", tail(&fin.tail, 400)));
         return Ok(Attempt { error, ..Attempt::failed(clean) });
     };
-    let r: Value = serde_json::from_str(&result)?;
+    let r = r?;
     let outcome = r["outcome"].as_str().unwrap_or("FAIL").to_string();
     cx.note(&k("log.verdict"), &format!("verdict: {outcome}")).await;
-    Ok(Attempt { judged: Some(r["judged"].clone()).filter(|j| !j.is_null()), outcome, clean, error, retest })
+    Ok(Attempt { judged, outcome, clean, error, retest, videos })
 }
 
 /// Every video of attempt `n` from its recording, once: the clip of the change, one per feature-flag
 /// state, each screen size of the mirror and the recording itself, each encoded once with the gespann
 /// intro and outro (`videos_script`). A process, not one command: a hosted sandbox ends a command after
-/// 10 minutes. A cancelled run stops it.
-async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, cancelled: &(dyn Fn() -> bool + Send + Sync)) {
+/// 10 minutes. A cancelled run stops it. `kept`: the windows kept with a test whose videos waited
+/// (`Attempt::videos`); otherwise they come from the run's progress. Without `whole`, only the clips
+/// (`videos_script`), under their own step.
+#[allow(clippy::too_many_arguments)]
+async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: Option<&Windows>, whole: bool, cancelled: &(dyn Fn() -> bool + Send + Sync)) {
     let (db, sb) = (&cx.ctx.db, cx.sb());
+    let key = if whole { format!("a{n}.record.videos") } else { format!("a{n}.record.clips") };
+    let key = &key;
     let _ = cx
         .jr
-        .step(&format!("a{n}.record.videos"), || async move {
-            let progress = db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref()));
+        .step(key, || async move {
             let poll = sb.min_poll().max(Duration::from_secs(2)).as_secs_f64();
-            // The windows count from the untrimmed recording, which the script cuts them from.
-            let change = progress.as_ref().and_then(|p| change_window(p, poll)).map(|(start, length)| Cut { name: CLIP.into(), start, length });
-            // With a feature flag, one clip per state, shown side by side: off as on the base, on with the change.
-            let flags: Vec<Cut> = progress.as_ref().map(|p| flag_windows(p, poll)).unwrap_or_default().into_iter().map(|(state, start, length)| Cut { name: flag_clip(state), start, length }).collect();
+            let Windows { change, flags } = match kept {
+                Some(w) => w.clone(),
+                None => windows(db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref())).as_ref(), poll),
+            };
             // With the mirror, each screen size cut out on its own, for the run page and PR comment.
             let crops = video_crops(sb.read_file(&b.id, &format!("{dir}/work/{MIRROR_CROPS}")).await.ok().flatten().as_deref());
             let sizes: Vec<SizeCut> = crops.iter().map(|c| SizeCut { change: size_file(CLIP, &c.id), whole: size_file("recording.mp4", &c.id), w: c.w, h: c.h, x: c.x, y: c.y }).collect();
@@ -773,8 +845,8 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, cancell
             if let Err(e) = put.await {
                 cx.log(&format!("✗ the videos have no gespann intro and outro: {e:#}"));
             }
-            let script = videos_script(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes);
-            match long(cx, b, &format!("a{n}.record.videos.run"), &script, Duration::from_secs(20 * 60), cancelled).await {
+            let script = videos_script(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole);
+            match long(cx, b, &format!("{key}.run"), &script, Duration::from_secs(20 * 60), cancelled).await {
                 Ok(r) => {
                     let branded = r.tail.lines().filter(|l| l.starts_with("branded ")).count();
                     if branded > 0 {
@@ -805,6 +877,30 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, cancell
             Ok(())
         })
         .await;
+}
+
+/// The first test's clips the second test needs (`first_videos_command` copies them over): the change and
+/// its sizes when the second test made no clip of the change, each flag state it made none of. Its GIF and
+/// whole recording are never made: the PR gets the second test's.
+async fn first_clips(cx: &Cx<'_>, b: &Sbx, run: &Run, first_dir: &str, to: &str, w: &Windows) {
+    let sb = cx.sb();
+    let has = |f: String| async move { sb.exec(&b.id, &format!("test -e {}", q(&format!("{to}/{f}"))), 30).await.is_ok_and(|r| r.exit_code == Some(0)) };
+    let change = match &w.change {
+        Some(c) if !has(c.name.clone()).await => Some(c.clone()),
+        _ => None,
+    };
+    let mut flags = vec![];
+    for f in &w.flags {
+        if !has(f.name.clone()).await {
+            flags.push(f.clone());
+        }
+    }
+    if change.is_none() && flags.is_empty() {
+        return;
+    }
+    let t = std::time::Instant::now();
+    make_videos(cx, b, run, first_dir, 1, Some(&Windows { change, flags }), false, &|| cx.stopped()).await;
+    cx.note("a1.log.clips", &format!("the first test's clips the second test lacks took {} s", t.elapsed().as_secs())).await;
 }
 
 /// The part of an attempt that may fail: the copy up, the prompt, the tester and its recording.
@@ -1148,14 +1244,17 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, dedupe: bool) -> Re
     Ok(Collected { complete, files: saved, alias })
 }
 
-/// The server now has the proof: the sandbox's copy of it goes, of both attempts. The work folders
-/// stay; their state.json says what may still be up.
+/// The server now has the proof: the sandbox's copy of it goes, of both attempts, and a recording a
+/// video script moved to `work` and left there (cut off, or clips only). The work folders stay; their
+/// state.json says what may still be up.
 async fn drop_proof(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
     cx.jr
         .step("drop", || async move {
             let (first, again) = gespann_ids(run);
-            let outs = [first, again, base_id(run)].map(|id| format!("{}/runs/{id}/out", b.gespann)).join(" ");
-            let _ = cx.sb().exec(&b.id, &format!("rm -rf {outs}"), 120).await;
+            let ids = [first, again, base_id(run)];
+            let outs = ids.iter().map(|id| format!("{}/runs/{id}/out", b.gespann)).collect::<Vec<_>>().join(" ");
+            let raws = ids.iter().map(|id| format!("{}/runs/{id}/work/recording.raw.mp4", b.gespann)).collect::<Vec<_>>().join(" ");
+            let _ = cx.sb().exec(&b.id, &format!("rm -rf {outs} {raws}"), 120).await;
             Ok(())
         })
         .await
@@ -1222,6 +1321,30 @@ mod listing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The merged result: the first test's clips alone (`first_clips`), then carried over to the second
+    /// test's out dir (`first_videos_command`). Its raw recording does not stay in `work` (when ffmpeg is installed).
+    #[test]
+    fn the_first_tests_clips_come_over_and_its_raw_recording_goes() {
+        let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
+        if !sh("command -v ffmpeg").status.success() {
+            eprintln!("ffmpeg is not installed: skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        let (first_out, first_work, again_out) = (format!("{d}/first/out"), format!("{d}/first/work"), format!("{d}/again/out"));
+        for p in [&first_out, &first_work, &again_out] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=320x240:rate=10:d=12 -pix_fmt yuv420p {}", q(&format!("{first_out}/recording.mp4")))).status.success());
+        let change = Cut { name: CLIP.into(), start: 2.0, length: 5.0 };
+        let script = videos_script(&first_out, &first_work, "/no/intro.png", "/no/outro.png", Some(&change), &[], &[], false);
+        assert!(sh(&script).status.success());
+        assert!(!std::path::Path::new(&format!("{first_work}/recording.raw.mp4")).exists(), "the raw recording is gone from work");
+        assert!(sh(&first_videos_command(&first_out, &again_out)).status.success());
+        assert!(std::fs::metadata(format!("{again_out}/{CLIP}")).unwrap().len() > 0, "the first test's clip of the change came over");
+    }
 
     #[test]
     fn only_the_uis_saved_images_count_as_references() {
