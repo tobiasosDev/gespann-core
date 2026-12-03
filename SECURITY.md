@@ -17,7 +17,7 @@ Out of scope: problems in the apps that users test with gespann, findings that n
 
 ## How sandboxes and sign-ins work
 
-Each project's PRs run in its own sandbox, where the PR's code runs as the sandbox user next to the agent's sign-in and, only for branches of the repository that change a service's code, the project's stored keys. A fork PR is tested only after a maintainer comments `/gespann test`, only at the commit it had then, and never gets keys; details and the remaining risk are in [docs/access.md](docs/access.md).
+Each project's PRs run in its own sandbox, where the PR's code runs as the sandbox user next to the agent's sign-in and, only for branches of the repository that change a service's code, the project's stored keys. When a fork PR needs approval, a maintainer reviews the head and comments the exact `/gespann test <full 40-character SHA>` command shown on its check. Repository owners, organization members and collaborators can run automatically on providers that allow fork testing. Fork runs receive fakes for outside services. See [fork approval and provider rules](docs/self-host.md#pull-requests-from-forks) and [sandbox access](docs/access.md).
 
 ## Supported versions
 
