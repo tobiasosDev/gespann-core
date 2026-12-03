@@ -549,7 +549,9 @@ async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project)
       const started = journal ? d.db.sql.prepare("select started from job_procs where job_id = ? order by started limit 1").get(job.id)?.started : undefined;
       if (started) {
         const readyMs = Date.parse(String(started));
-        const elapsedMs = Math.min(seconds * 1000, Math.max(0, Date.parse(j.finished) - readyMs));
+        const runFinish = j.run_id == null ? null : d.db.run_(j.run_id)?.finished;
+        const endMs = Math.min(Date.parse(j.finished), Date.parse(runFinish ?? j.finished));
+        const elapsedMs = Math.min(seconds * 1000, Math.max(0, endMs - readyMs));
         sandboxIntervals.push({ readyMs, elapsedMs: j.restarts ? null : elapsedMs });
         await d.module.sandboxReady?.(job.id, readyMs);
       }
