@@ -1,3 +1,4 @@
+import { openStoredSecret } from "./rotate-secrets.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -7,7 +8,7 @@ import type { Db } from "./db.ts";
 import type { SignInMethod } from "./extension.ts";
 import { type Github, GithubError, type UserToken } from "./github.ts";
 import { afterSignIn } from "./oauth.ts";
-import { open, seal } from "./openrouter.ts";
+import { seal } from "./openrouter.ts";
 
 /**
  * Sign-in through a server module's methods (`ServerModule.signIn`), next to GitHub. gespann reads
@@ -114,7 +115,7 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps): void {
     if (!sealed) return "relink";
     try {
       const gh = d.github();
-      let token = JSON.parse(open(config.sessionSecret, sealed)) as UserToken;
+      let token = JSON.parse(openStoredSecret(config, sealed)) as UserToken;
       if (token.refresh) {
         token = await gh.refreshUserToken(token.refresh);
         // A GitHub sign-in meanwhile stored a newer token: keep that one.

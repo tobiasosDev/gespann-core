@@ -1128,7 +1128,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     cx.jr
         .step(&k("keys"), || async move {
             let stored = if run.fork { vec![] } else { db.access_keys(p.id)? };
-            let (keys, unopened) = run_keys(run.fork, stored, |sealed| crate::codex::open(&cx.ctx.cfg.session_secret, sealed));
+            let (keys, unopened) = run_keys(run.fork, stored, |sealed| cx.ctx.cfg.open_stored_secret(sealed));
             if run.fork {
                 cx.log("the PR comes from a fork: it never gets the project's keys, every outside service runs as a fake");
             }

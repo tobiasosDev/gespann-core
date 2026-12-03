@@ -490,3 +490,24 @@ A run starts only after the PR's other checks passed (see the recipe docs). CI t
 
 
 Subscribe the GitHub App to the Repository event (Metadata: read). Installation changes and repository transfers reconnect the existing project by repository ID, preserving its run history. Signing in also refreshes its installation, name and default branch. If a PR or comment arrives before a repository move is confirmed, gespann gives the lookup two seconds. If GitHub is unavailable, it uses the stored connection and retries the lookup in the background. If that retry finds a new connection, gespann also retries the PR event when the old connection failed.
+
+## Rotate the instance secret
+
+1. Keep a database backup and its matching secret. Stop all old server and
+   orchestrator processes so they cannot write credentials with the old secret.
+2. Set `SESSION_SECRET` to a new random value and `SESSION_SECRET_PREVIOUS` to
+   the old value on both services. For an installation that used the generated
+   secret, the previous value is in `.session-secret` beside the database.
+   To sign everyone out of the browser, set `BROWSER_SESSION_REVOCATION_ID`
+   on the server to a new identifier. Each identifier ends sessions once.
+3. Start the server. It validates stored credentials before accepting requests.
+   It reads both keys and re-encrypts existing credentials in batches. Wait
+   for “Stored credential rotation complete” in its log, then start the
+   orchestrator. If interrupted, restart with the same two keys to resume.
+4. Remove `SESSION_SECRET_PREVIOUS` from both services and restart them.
+   Keep the old secret securely with pre-rotation backups. Those backups
+   still need the key they were made with.
+
+Existing browser sessions continue unless you change the revocation identifier.
+MCP OAuth clients register again after a change to `SESSION_SECRET`. Personal
+API tokens use independent credentials.

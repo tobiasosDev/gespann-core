@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use rusqlite::{types::Value, OptionalExtension};
 use serde_json::{json, Value as Json};
 
-use crate::codex::{login_progress, open, seal, Provider};
+use crate::codex::{login_progress, seal, Provider};
 use crate::db::{opt_text, text, Db, Fields};
 use crate::journal::Journal;
 use crate::sandbox::scripts::q;
@@ -134,7 +134,7 @@ pub async fn refresh_grok(endpoint: &str, auth: &str, now_ms: i64) -> Result<Str
 pub async fn fresh_grok_auth(ctx: &Ctx, owner_id: i64, within_ms: i64) -> Result<String> {
     let current = || -> Result<(String, String)> {
         let sealed = ctx.db.grok_auth(owner_id)?.ok_or_else(|| anyhow!("Sign in with xAI or add an xAI API key in Settings first: the tester runs in the Grok CLI on it."))?;
-        let auth = open(&ctx.cfg.session_secret, &sealed)?;
+        let auth = ctx.cfg.open_stored_secret(&sealed)?;
         Ok((sealed, auth))
     };
     let now = chrono::Utc::now().timestamp_millis();
@@ -161,7 +161,7 @@ pub async fn fresh_grok_auth(ctx: &Ctx, owner_id: i64, within_ms: i64) -> Result
 /// Keeps a Grok sign-in that the CLI refreshed during a step, unless the stored one is newer.
 pub fn keep_grok(ctx: &Ctx, owner_id: i64, auth: &str) -> Result<bool> {
     let Some(sealed) = ctx.db.grok_auth(owner_id)? else { return Ok(false) };
-    let stored = open(&ctx.cfg.session_secret, &sealed)?;
+    let stored = ctx.cfg.open_stored_secret(&sealed)?;
     if auth == stored || grok_entry(auth).is_none() || grok_created_at(auth) <= grok_created_at(&stored) {
         return Ok(false);
     }

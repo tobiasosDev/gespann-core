@@ -201,7 +201,7 @@ where
             // The key of the provider this job decided on, even when the owner switched since. Read only
             // here: a takeover attaches to the running step even after the owner removed the key.
             let sealed = ctx.db.agent_key(owner_id, agent.provider)?.ok_or_else(|| anyhow!("{}", agent.provider.missing_key()))?;
-            let api_key = open(&ctx.cfg.session_secret, &sealed)?;
+            let api_key = ctx.cfg.open_stored_secret(&sealed)?;
             sb.exec(sandbox_id, &format!("umask 077 && : > {}", q(&file)), 30).await?;
             sb.write_file(sandbox_id, &file, api_key.as_bytes()).await?;
             Ok(true)
@@ -295,7 +295,7 @@ pub fn keep(ctx: &Ctx, owner_id: i64, auth: &str) -> Result<bool> {
         return Ok(false);
     }
     let Some(sealed) = ctx.db.codex_auth(owner_id)? else { return Ok(false) };
-    let stored = open(&ctx.cfg.session_secret, &sealed)?;
+    let stored = ctx.cfg.open_stored_secret(&sealed)?;
     let (a, b) = (account(auth), account(&stored));
     if !a.is_empty() && !b.is_empty() && a != b {
         return Ok(false);
@@ -466,7 +466,7 @@ pub async fn refresh_ahead(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes) -> Resu
 async fn refresh_in_own_sandbox(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, fresh: impl Fn(&str) -> bool, stale: &str, backoff: bool) -> Result<()> {
     let current = || -> Result<String> {
         let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;
-        open(&ctx.cfg.session_secret, &sealed)
+        ctx.cfg.open_stored_secret(&sealed)
     };
     let initial = current()?;
     if fresh(&initial) {
@@ -584,7 +584,7 @@ where
     }
     let current = || -> Result<String> {
         let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;
-        open(&ctx.cfg.session_secret, &sealed)
+        ctx.cfg.open_stored_secret(&sealed)
     };
     let mut before = current()?;
     // Due: refreshed ahead in a sandbox of its own, so no step holds the refresh for as long as it runs.
