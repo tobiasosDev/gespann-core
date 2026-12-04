@@ -470,6 +470,35 @@ test("publishJobCaps writes the module's priority next to its cap; a rise lets m
   assert.deepEqual([db.job(waits)?.not_before, db.job(ci)?.not_before, db.job(seen1)?.not_before, db.job(set1)?.not_before], [null, later, null, later]);
 });
 
+test("job end distinguishes a legacy sandbox process from a start that never got a sandbox", async () => {
+  const ends: ModuleJobEnd[] = [];
+  const ready: number[] = [];
+  const { db, p, run, call } = setup({ module: { name: "fixture", jobEnded: e => void ends.push(e), sandboxReady: (_, at) => void ready.push(at) } });
+  const unknown = db.enqueue(p, "suggest");
+  startJob(db, unknown);
+  endJob(db, unknown, "done");
+  await call("POST", `/internal/jobs/${unknown}/ended`);
+  assert.deepEqual(ends.at(-1)?.sandboxIntervals, [], "no evidence of sandbox use");
+  assert.equal(ends.at(-1)?.sandboxIntervalsKnown, true);
+  db.sql.exec("create table job_procs (job_id integer, started text); create table job_steps (job_id integer, key text, result text)");
+  db.updateRun(run, { finished: "2026-01-01T00:00:06Z" });
+  for (const mode of ["legacy", "legacy run", "takeover", "allocation failed", "interval worker"]) {
+    const job = mode === "legacy run" ? db.enqueue(p, "run", run) : db.enqueue(p, "suggest");
+    startJob(db, job);
+    const hasProcess = mode.startsWith("legacy") || mode === "takeover";
+    if (hasProcess) db.sql.prepare("insert into job_procs values (?, ?)").run(job, "2026-01-01T00:00:00Z");
+    db.sql.prepare("insert into job_steps values (?, 'admit', ?)").run(job, mode === "interval worker" ? '{"sandboxIntervals":true}' : "null");
+    endJob(db, job, mode.startsWith("legacy") ? "done" : "failed");
+    db.sql.prepare("update jobs set started = ?, finished = ?, restarts = ? where id = ?").run("2025-12-31T23:59:00Z", "2026-01-01T00:00:10Z", Number(mode === "takeover"), job);
+    await call("POST", `/internal/jobs/${job}/ended`);
+    const end = ends.at(-1)!;
+    if (hasProcess) assert.deepEqual(end.sandboxIntervals, [{ readyMs: Date.parse("2026-01-01T00:00:00Z"), elapsedMs: mode === "takeover" ? null : mode === "legacy run" ? 6000 : 10000 }]);
+    else assert.deepEqual(end.sandboxIntervals, []);
+    assert.equal(end.sandboxIntervalsKnown === true, !hasProcess);
+  }
+  assert.deepEqual(ready, Array(3).fill(Date.parse("2026-01-01T00:00:00Z")));
+});
+
 test("internal API: admit asks the server module; ended tells it once per job", async () => {
   const ends: ModuleJobEnd[] = [];
   const ready: number[] = [];

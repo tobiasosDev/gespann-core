@@ -104,6 +104,8 @@ request with a ten-second deadline. The durable outbox row schedules later attem
 
 During a rolling upgrade, the worker uses `/await-checks` if `/ci-decision` returns 404. A worker that does not send `"protocol": 2` gets the `/await-checks` answer from `/ci-decision` as well: the server applies the wait or the skip (BLOCKED, failed checks) under that worker's claim and answers the same terminal result again when the worker retries. CI decisions therefore work with the server or the orchestrator upgraded first ([Upgrading](self-host.md#upgrading)).
 
+On admission the worker journals whether it measures sandbox intervals. At job end a module receives the measured intervals, including an empty list for a start that never reached a sandbox. An older worker's first journaled sandbox process confirms use but has no duration. In that case the server delivers `sandboxReady` using the first observed process time, then sends one interval from that process until the test finished (the earlier of run and job finish, or job finish alone for jobs without a run). Its duration is null if the job restarted or another worker took it over. Module callbacks must tolerate replay after a restart.
+
 The orchestrator also writes `settings.orchestrator` = `{"kind","parallel","why","providers","instance","beat"}`
 every 10 s. `kind`, `parallel` and `why` are the default provider's (`SANDBOX_PROVIDER`); `providers` lists
 every provider as `{"spec","platform","kind","parallel","why","logins","default","forks","available"}`, with the lower-case eligible logins from

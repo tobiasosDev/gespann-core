@@ -21,7 +21,7 @@ function verdict(outcome, image = "cart.png") {
 
 // Same script and result protocol as jobs_takeover.rs, over the real remote provider.
 // Commands are matched as data. This fake never runs a shell or launches a model.
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun, realRunner = false, image = "cart.png", useProviderLimit = false } = {}) {
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun, realRunner = false, image = "cart.png", useProviderLimit = false, failAllocation = false } = {}) {
   let cli;
   const processes = new Map();
   const boxes = new Map();
@@ -54,6 +54,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
     const exited = (stdout = "", exitCode = 0) => ok({ state: "exited", exitCode, stdout });
     if (method === "GET" && path === "/info") return ok({ kind: "fixture", home: "/home/user", maxJobs, pollSeconds: 0 });
     if (method === "POST" && path === "/sandboxes") {
+      if (failAllocation) return { status: 400, body: { error: "allocation refused" } };
       const id = `box-${++nextBox}`;
       if (!takeLane(id)) return full;
       boxes.set(id, new Map([["/home/user/gespann/project/verify.yml", Buffer.from("version: 1")]]));
@@ -107,7 +108,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       }
       if (command.includes("gespann verify recipe")) return result('{"ok":true,"timeout":30,"prompt":null}');
       if (command.includes("curl -s -o /dev/null")) return result("200");
-      if (command.includes("git cat-file -e HEAD:.gespann/verify.yml")) return result("", 3);
+      if (command.includes("git cat-file -e HEAD:.gespann/verify.yml") || command.includes("test -f .gespann/verify.yml || exit 3")) return result("", 3);
       if (/^test -[fs] /.test(command)) {
         const exists = [...command.matchAll(/test -[fs] ([^ &'"]+)/g)].every(([, file]) => files.has(file));
         return result("", exists ? 0 : 1);

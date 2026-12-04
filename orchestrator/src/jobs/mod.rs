@@ -357,7 +357,8 @@ async fn admit(cx: &Cx<'_>) -> Result<bool> {
     }
     match ctx.ui.admit(id).await {
         Ok(Admission::Go) => {
-            ctx.db.step_put(id, "admit", "null")?;
+            // The server reads this admission even if a different process delivers the end.
+            ctx.db.step_put(id, "admit", r#"{"sandboxIntervals":true}"#)?;
             Ok(true)
         }
         Ok(Admission::Later { wait_ms, reason, priority }) => {

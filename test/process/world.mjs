@@ -33,11 +33,12 @@ export function dataDirectory() {
 
 const roles = { GESPANN_CONTROL_TOKEN: "fixture-control-".repeat(3), GESPANN_CHECKOUT_TOKEN: "fixture-checkout-".repeat(3) };
 
-export function startServer(t, dir, { port = 0, githubUrl, preload, scoped } = {}) {
+export function startServer(t, dir, { port = 0, githubUrl, preload, scoped, entry = process.env.TEST_GESPANN_SERVER_BIN || "src/bin.ts", serverEnv } = {}) {
   const imports = ["test/process/github-fetch.mjs", ...(preload ? [preload] : [])];
   const args = imports.flatMap((file) => ["--import", fileURLToPath(new URL(file, root))]);
-  return start(t, process.execPath, [...args, process.env.TEST_GESPANN_SERVER_BIN || "src/bin.ts", "serve"], {
+  return start(t, process.execPath, [...args, entry, "serve"], {
     ...(scoped && { ...roles, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: scoped === "transition" ? "1" : "0" }),
+    ...serverEnv,
     DATA_DIR: dir, BASE_URL: baseUrl, PORT: String(port),
     GITHUB_APP_ID: "1", GITHUB_APP_SLUG: "fixture", GITHUB_APP_PRIVATE_KEY: privateKey,
     GITHUB_WEBHOOK_SECRET: webhookSecret, TEST_GITHUB_URL: githubUrl ?? "",
@@ -45,11 +46,12 @@ export function startServer(t, dir, { port = 0, githubUrl, preload, scoped } = {
   }, { pause: !!preload });
 }
 
-export function startWorker(t, dir, { origin = "", sandboxUrl = "", binary = workerBinary, env = {}, scoped, maxJobs = 1 } = {}) {
+export function startWorker(t, dir, { origin = "", sandboxUrl = "", binary = workerBinary, env = {}, scoped, maxJobs = 1, platform = "linux" } = {}) {
   assert.ok(binary, "Run through cargo test --test process_integration");
   return start(t, binary, [], {
     ...(scoped === "only" && roles),
     DATA_DIR: dir, BASE_URL: baseUrl, UI_URL: origin, HEALTH_PORT: "0",
+    ...(platform === "macos" && { SANDBOX_PROVIDER_MACOS: "remote", MACOS_SANDBOX_REMOTE_URL: sandboxUrl, MACOS_SANDBOX_REMOTE_TOKEN: sandboxToken }),
     ...(sandboxUrl && { SANDBOX_PROVIDER: "remote", SANDBOX_REMOTE_URL: sandboxUrl, SANDBOX_REMOTE_TOKEN: sandboxToken }),
     ...(maxJobs !== null && { MAX_PARALLEL_JOBS: String(maxJobs) }),
     ...env,
@@ -74,6 +76,7 @@ export async function world(t, scenario) {
   });
   const project = seeded.createProject({ owner_id: u.id, installation_id: 9, repo: repo.full_name, repo_id: repo.id, default_branch: "main" });
   seeded.updateProject(project, { setup: "ready", active: 1, recipe: scenario.recipe ?? recipe });
+  if (scenario.platform) seeded.sql.prepare("update projects set platform = ? where id = ?").run(scenario.platform, project);
   await seeded.close();
   const sql = new DatabaseSync(data.path, { readOnly: true });
   sql.exec("pragma busy_timeout = 2000");
@@ -88,7 +91,7 @@ export async function world(t, scenario) {
   let port = 0;
   let origin;
   async function server() {
-    const child = startServer(t, data.dir, { port, githubUrl: gh.url, scoped: scenario.scoped });
+    const child = startServer(t, data.dir, { port, githubUrl: gh.url, scoped: scenario.scoped, entry: scenario.serverEntry, serverEnv: scenario.serverEnv });
     children.push(child);
     const [, bound] = await child.wait(/gespann listening on (\d+)/);
     port = Number(bound);
@@ -96,7 +99,7 @@ export async function world(t, scenario) {
     return child;
   }
   async function worker(options) {
-    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, scoped: scenario.scoped, maxJobs: scenario.useProviderLimit ? null : scenario.maxJobs, ...options });
+    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, scoped: scenario.scoped, maxJobs: scenario.useProviderLimit ? null : scenario.maxJobs, platform: scenario.platform, ...options });
     children.push(child);
     await child.wait(/orchestrator \w+ started/);
     await until(() => sql.prepare("select value from settings where key = 'orchestrator'").get(), "worker to advertise sandbox capabilities");
@@ -125,5 +128,5 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  return { gh, sb, run, job, sql, server, worker, expirePublication, setOwnerCap, image: scenario.image ?? "cart.png", realRunner: scenario.realRunner, get origin() { return origin; } };
+  return { dataDir: data.dir, gh, sb, run, job, sql, server, worker, expirePublication, setOwnerCap, image: scenario.image ?? "cart.png", realRunner: scenario.realRunner, get origin() { return origin; } };
 }

@@ -30,8 +30,11 @@ export interface ModuleJobEnd extends ModuleJob {
   finished: string;
   /** From the job's start to its end, the same span Settings → Sandboxes counts as sandbox time. */
   seconds: number;
+  /** The server has already checked for legacy sandbox starts when the interval list is empty. */
+  sandboxIntervalsKnown?: boolean;
   /** Provider-confirmed ready times (Unix milliseconds) and monotonic time until work stopped.
-   * Null duration means the worker disappeared before recording a stop. */
+   * For a legacy worker the interval spans the first journaled process to job end.
+   * Null duration waives interrupted work. */
   sandboxIntervals: { readyMs: number; elapsedMs: number | null }[];
 }
 

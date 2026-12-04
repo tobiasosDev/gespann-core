@@ -688,7 +688,26 @@ async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project)
     const sandboxIntervals = d.db.sql.prepare("select ready_ms as readyMs, elapsed_ms as elapsedMs from sandbox_intervals where job_id = ? order by id")
       .all(job.id) as { readyMs: number; elapsedMs: number | null }[];
     try {
-      await d.module.jobEnded({ ...moduleJob(d, job, p), status: j.status, started: j.started, finished: j.finished, seconds, sandboxIntervals });
+      // A takeover can finish an interval-aware admission on a legacy worker.
+      const announced = !sandboxIntervals.length && !j.restarts
+        && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_steps'").get()
+        && d.db.sql.prepare("select 1 from job_steps where job_id = ? and key = 'admit' and result = ?").get(job.id, '{"sandboxIntervals":true}');
+      // Legacy workers journal the first install process after the provider confirmed
+      // readiness. Its timestamp proves use, but cannot measure the interval to stop.
+      const journal = !sandboxIntervals.length && !announced && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_procs'").get();
+      const started = journal ? d.db.sql.prepare("select started from job_procs where job_id = ? order by started limit 1").get(job.id)?.started : undefined;
+      if (started) {
+        const readyMs = Date.parse(String(started));
+        const runFinish = j.run_id == null ? null : d.db.run_(j.run_id)?.finished;
+        const endMs = Math.min(Date.parse(j.finished), Date.parse(runFinish ?? j.finished));
+        const elapsedMs = Math.min(seconds * 1000, Math.max(0, endMs - readyMs));
+        sandboxIntervals.push({ readyMs, elapsedMs: j.restarts ? null : elapsedMs });
+        await d.module.sandboxReady?.(job.id, readyMs);
+      }
+      await d.module.jobEnded({
+        ...moduleJob(d, job, p), status: j.status, started: j.started, finished: j.finished, seconds,
+        sandboxIntervals, ...(!sandboxIntervals.length && { sandboxIntervalsKnown: true }),
+      });
     } catch (err) {
       console.error(JSON.stringify({ level: "error", at: `${d.module.name} jobEnded`, job: job.id, message: errText(err) }));
       // The orchestrator asks again.

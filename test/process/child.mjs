@@ -25,7 +25,7 @@ export function start(t, command, args, env, { pause = false } = {}) {
   // Pass only the fixture's settings. No inherited deployment config, model keys or proxies.
   const child = spawn(command, args, {
     cwd: root,
-    env: { PATH: process.env.PATH, SESSION_SECRET: sessionSecret, TOKIO_WORKER_THREADS: "2", ...env },
+    env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, SESSION_SECRET: sessionSecret, TOKIO_WORKER_THREADS: "2", ...env },
     stdio: [pause ? "pipe" : "ignore", "pipe", "pipe"],
   });
   const lines = [];

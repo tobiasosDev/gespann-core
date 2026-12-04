@@ -803,6 +803,7 @@ async fn an_unavailable_start_and_an_ambiguous_stop_leave_no_metered_time() {
         let job = w.ctx.db.job(1).unwrap().unwrap();
         jobs::process(w.ctx.clone(), job).await;
         let counts = w.ctx.db.with(|c| c.query_row("select count(*), count(elapsed_ms) from sandbox_intervals", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))).unwrap();
+        assert_eq!(w.ctx.db.step_get(1, "admit").unwrap().as_deref(), Some(r#"{"sandboxIntervals":true}"#));
         assert_eq!(counts, (i64::from(!fail_start), 0));
         assert_eq!(outbox_ended(&w), 1);
         assert_eq!(w.ctx.db.outbox_due().unwrap().iter().filter(|o| o.kind == "sandbox_ready").count(), usize::from(!fail_start));
