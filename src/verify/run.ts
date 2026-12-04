@@ -42,7 +42,7 @@ export interface RunContext {
   previousAttempt?: string;
 }
 
-/** `piped`: started by `background`. Its leader is the command itself; its log readers share the group and outlive it by a moment. */
+/** `piped`: started by `background`. Its leader is the command itself; its log readers share the group, run as `LOG_READER`, and outlive it by a moment. */
 interface ProcessGroup { name: string; pid: number; piped?: boolean }
 
 /** Only required processes are watched for startup failures. Teardown tracks all groups. */
@@ -491,8 +491,8 @@ export const serviceLog = { bytes: 16 * 1024 * 1024, headBytes: 256 * 1024 };
 
 // Reads the command's output and appends it to the log. Once the log passes its limit, the middle
 // goes: the head stays for context, then a line says how much was dropped, then the newest output,
-// where a crash leaves its error. Never exits early, so a noisy service keeps running. Teardown's SIGTERM
-// reaches its whole group at once: the reader outlives it until the end of the output (SIGKILL still ends it).
+// where a crash leaves its error. Never exits early, so a noisy service keeps running. Teardown signals it only
+// after the end of the output (stopGroups); a SIGTERM to the whole group does not end it either.
 const LOG_DRAIN = `const fs = require("fs");
 process.on("SIGTERM", () => {});
 const [file, cap, head] = [process.argv[1], Number(process.argv[2]), Number(process.argv[3])];
@@ -522,12 +522,15 @@ process.stdin.on("error", () => {});`;
 
 const OUTPUT_FILTER = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./output-pipe.ts" : "./output-pipe.js", import.meta.url));
 
+/** The name the log readers run under, and the launcher until it becomes the service: teardown leaves them be until the end of the output. */
+const LOG_READER = "gespann-log";
+
 /** The group leader becomes the service itself. Its log reader can outlive it when a descendant
  * inherits the output. Only the reader inherits the original stdout, which closes after drain.
  * The reader first filters the credentials named in `names` (output-pipe), then keeps the log bounded;
  * the service itself runs without the filter's seed. */
 export function loggedCommand(command: string, file: string, names: string[] = []): string[] {
-  const bounded = 'exec env -u GESPANN_OUTPUT_SEED bash -c "$1" > >("$2" "$7" "$4" "${@:8}" | "$2" -e "$3" "$4" "$5" "$6") 2>&1';
+  const bounded = `exec env -u GESPANN_OUTPUT_SEED bash -c "$1" > >(exec -a ${LOG_READER} "$2" "$7" "$4" "\${@:8}" | exec -a ${LOG_READER} "$2" -e "$3" "$4" "$5" "$6") 2>&1`;
   const limits = [String(serviceLog.bytes), String(Math.min(serviceLog.headBytes, serviceLog.bytes))];
   return ["-c", bounded, "gespann-log", command, process.execPath, LOG_DRAIN, file, ...limits, OUTPUT_FILTER, ...names];
 }
@@ -537,7 +540,7 @@ function background(ctx: RunContext, name: string, command: string): ChildProces
   const up = localSpan(ctx.work, "Prepare step", scrub(name));
   const file = join(ctx.work, `${stepFileName(name)}.log`);
   const fd = openSync(file, "a");
-  const child = spawn("bash", loggedCommand(command, file, Object.keys(keyEnv)), { cwd: ctx.root, env: { ...env(ctx), GESPANN_OUTPUT_SEED: outputSeed }, detached: true, stdio: ["ignore", "pipe", fd] });
+  const child = spawn("bash", loggedCommand(command, file, Object.keys(keyEnv)), { cwd: ctx.root, env: { ...env(ctx), GESPANN_OUTPUT_SEED: outputSeed }, detached: true, stdio: ["ignore", "pipe", fd], argv0: LOG_READER });
   closeSync(fd);
   // A healthy service and its logger stay up after the prepare CLI exits.
   child.stdout?.resume();
@@ -637,15 +640,72 @@ function servicesStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
   return groups.filter((g) => (g.piped ? (leaders ? leaders.has(g.pid) : alive(g.pid)) : plain.has(g)));
 }
 
+/**
+ * The processes of each piped group other than its log readers: the leader (also before it becomes the service)
+ * and the service's children. Zombies are gone. Undefined when `ps` cannot say.
+ */
+function serviceProcesses(groups: ProcessGroup[]): Map<number, number[]> | undefined {
+  if (!groups.length) return new Map();
+  const ps = spawnSync("ps", ["-A", "-o", "pid=,pgid=,stat=,args="], { encoding: "utf8", timeout: 200 });
+  if (ps.status !== 0) return undefined;
+  const found = new Map(groups.map(({ pid }): [number, number[]] => [pid, []]));
+  for (const line of ps.stdout.split("\n")) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
+    if (!m || m[3]?.startsWith("Z")) continue;
+    const [pid, pgid, args] = [Number(m[1]), Number(m[2]), m[4] ?? ""];
+    if (pid === pgid || (args !== LOG_READER && !args.startsWith(`${LOG_READER} `))) found.get(pgid)?.push(pid);
+  }
+  return found;
+}
+
+/** The groups whose service still runs: a piped group's processes other than its log readers (`pids`), else the whole group. */
+function runningServices(groups: ProcessGroup[]): { group: ProcessGroup; pids?: number[] }[] {
+  const procs = serviceProcesses(groups.filter((g) => g.piped));
+  const whole = new Set(groupsStillRunning(groups.filter((g) => !g.piped || !procs)));
+  return groups.flatMap((group) => {
+    if (whole.has(group)) return [{ group }];
+    const pids = group.piped ? procs?.get(group.pid) ?? [] : [];
+    return pids.length ? [{ group, pids }] : [];
+  });
+}
+
+/**
+ * Stops the groups, at most KILL_GRACE_MS + DRAIN_MS + 2 s. A service gets SIGTERM, after KILL_GRACE_MS SIGKILL;
+ * a piped group's log readers get no signal until they had DRAIN_MS to read the service's last words to the end
+ * of its output, then SIGKILL ends whatever is left of every group. A child the service starts while it stops
+ * gets the same signals. Without `ps`, a piped group is signalled whole.
+ */
 async function stopGroups(groups: ProcessGroup[]): Promise<ProcessGroup[]> {
   let pending = groupsStillRunning(groups);
   for (const [signal, wait] of [["SIGTERM", KILL_GRACE_MS], ["SIGKILL", 1000]] as const) {
-    for (const { pid } of pending) signalGroup(pid, signal);
+    const sent = new Set<number>();
     const until = performance.now() + wait;
-    while (pending.length && left(until)) {
+    for (let running = runningServices(pending); running.length; running = runningServices(pending)) {
+      for (const { group, pids } of running) {
+        for (const target of pids ?? [-group.pid]) {
+          if (sent.has(target)) continue;
+          sent.add(target);
+          try {
+            process.kill(target, signal);
+          } catch {
+            // already gone
+          }
+        }
+      }
+      if (!left(until)) break;
       await sleep(Math.min(50, left(until)));
-      pending = groupsStillRunning(pending);
     }
+  }
+  // The services are gone: their log readers reach the end of the output and end by themselves.
+  const until = performance.now() + DRAIN_MS;
+  for (pending = groupsStillRunning(pending); pending.length && left(until); pending = groupsStillRunning(pending)) {
+    await sleep(Math.min(50, left(until)));
+  }
+  for (const { pid } of pending) signalGroup(pid, "SIGKILL");
+  const end = performance.now() + 1000;
+  while (pending.length && left(end)) {
+    await sleep(Math.min(50, left(end)));
+    pending = groupsStillRunning(pending);
   }
   return pending;
 }

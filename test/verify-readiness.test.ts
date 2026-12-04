@@ -178,9 +178,22 @@ test("a short crash drains its final line and reports the leader's exit status",
   }
 });
 
-test("teardown keeps what a service writes while it stops", async (t) => {
+/** The log readers are Node processes: on a loaded machine they start well after the service. A preload holds them up. */
+function slowLogReaders(t: TestContext, dir: string): void {
+  const slow = join(dir, "slow-start.cjs");
+  writeFileSync(slow, "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);\n");
+  const saved = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `--require ${JSON.stringify(slow)}`;
+  t.after(() => {
+    if (saved === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = saved;
+  });
+}
+
+test("teardown keeps what a service writes while it stops, however slowly its log readers start", async (t) => {
   const web = await server(t, (_, res) => { res.end("ok"); });
   const c = context(t);
+  slowLogReaders(t, c.root);
   const r = parseRecipe(recipe(web, `services:
   - name: Worker
     run: 'trap "echo stopping cleanly; exit 0" TERM; touch "$GESPANN_WORK/ready"; while :; do sleep 0.05; done'
