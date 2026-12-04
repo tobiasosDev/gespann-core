@@ -172,7 +172,7 @@ export function ProofPreview({ shots, files, src, named = [], compact, short, cl
     return (
       <figure className={cn("min-w-0", className)}>
         <Zoom label={`View full screen: ${first.caption}`} onClick={() => setOpen(at)}>
-          <img src={src(cut.file)} alt={first.caption} loading="lazy" className="block aspect-4/3 w-full object-cover object-left-top" />
+          <MediaImage src={src(cut.file)} alt={first.caption} loading="lazy" className="aspect-4/3 w-full object-cover object-left-top" />
         </Zoom>
         {viewer}
       </figure>
@@ -183,11 +183,10 @@ export function ProofPreview({ shots, files, src, named = [], compact, short, cl
     <figure className={cn("proof-lens min-w-0", short && "proof-lens-short", className)}>
       <Zoom label={`View full screen: ${size ? `${size.name}, ` : ""}${first.caption}`} onClick={() => setOpen(at)}>
         <span className="proof-lens-frame block" style={frame}>
-          <img
+          <MediaImage
             src={src(cut.file)}
             alt={`${size ? `${size.name}: ` : ""}${first.caption}`}
             loading="lazy"
-            className="block"
             // A screenshot of unknown size learns its size once it loads; its frame keeps its height either way.
             onLoad={
               size
@@ -214,10 +213,10 @@ export function ProofPreview({ shots, files, src, named = [], compact, short, cl
  */
 export function MissingProof({ children, compact, className }: { children: ReactNode; compact?: boolean; className?: string }) {
   return (
-    <div className={cn("flex flex-col items-center justify-center gap-2 rounded-md border border-dashed border-input bg-mat text-center text-small text-muted-foreground", compact ? "aspect-4/3 p-2" : "min-h-40 p-5", className)}>
+    <MediaFrame className={cn("flex flex-col items-center justify-center gap-2 border-dashed border-input text-center text-small text-muted-foreground", compact ? "aspect-4/3 p-2" : "min-h-40 p-5", className)}>
       <ImageOff className="size-5 shrink-0" aria-hidden="true" />
       {!compact && <p className="max-w-xs">{children}</p>}
       {compact && <span className="sr-only">{children}</span>}
-    </div>
+    </MediaFrame>
   );
 }

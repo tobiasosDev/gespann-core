@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, test as base } from "@playwright/test";
 import { releasePage } from "../../dist/server/releases.js";
-import { runTitle, startDemoServer } from "./demo-server.mjs";
+import { startDemoServer } from "./demo-server.mjs";
 
 const test = base.extend({
   demo: [async ({}, use) => {
@@ -56,15 +56,12 @@ for (const theme of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme: theme });
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto(`${demo.baseURL}/runs/${demo.runId}`);
-    await expect(page.getByRole("heading", { name: `#41 ${runTitle}` })).toBeVisible();
-
-    const shots = await expectOnMat(page, theme, "screenshots");
-    expect(shots.some((m) => m.media.startsWith("img")), "the screenshot").toBe(true);
-    const tab = page.getByRole("tab", { name: /^Recording\b/ });
-    await tab.click();
+    // The screenshot of the passed check and the recording show together on the page.
     await expect(page.locator("main video[controls]")).toBeVisible();
-    const recording = await expectOnMat(page, theme, "recording");
-    expect(recording.some((m) => m.media.startsWith("video")), "the recording").toBe(true);
+    await expect(page.locator("main img").first()).toBeVisible();
+    const found = await expectOnMat(page, theme, "run");
+    expect(found.some((m) => m.media.startsWith("img")), "the screenshot").toBe(true);
+    expect(found.some((m) => m.media.startsWith("video")), "the recording").toBe(true);
   });
 
   test(`the public release notes put their screenshots and video on the ${theme} mat`, async ({ page }) => {
