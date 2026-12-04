@@ -1,3 +1,4 @@
+import { filterArtifact, filterEvidence } from "../verify/output.ts";
 import { APP_SECRETS, openStoredSecret } from "./rotate-secrets.ts";
 import { readRunSnapshot, checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot, type RunSnapshot } from "./observations.ts";
 import { logTimings, publishPhase, recordPush, runSpans } from "./timings.ts";
@@ -5,7 +6,7 @@ import { sizeVideoNotices } from "./size-video-notices.ts";
 import { installationEvent } from "./installations.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { GRANT_CHECK_MESSAGE, GrantCheckError, grantResolver, permits, roleNeeded, type ProjectRole } from "./roles.ts";
-import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -187,6 +188,8 @@ const WEBHOOK_BODY_BYTES = 4 * 1024 * 1024;
 
 export function createApp(d: AppDeps): Hono<Env> {
   const { config, db } = d;
+  db.evidenceSeed = config.sessionSecret;
+  db.openEvidenceSecret = (sealed) => openStoredSecret(config, sealed);
   const app = new Hono<Env>();
   const secure = config.baseUrl.startsWith("https://");
   // ALLOWED_USERS closes the instance to everyone else, including users who signed in before.
@@ -399,9 +402,9 @@ export function createApp(d: AppDeps): Hono<Env> {
     const run = db.run_(Number(c.req.param("id")));
     if (!run) throw new HttpError(404, "run not found");
     const job = db.jobs(run.project_id, 500).find((j) => j.run_id === run.id);
-    return c.json({ ...run, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), job: job ? { status: job.status, error: job.error, log: job.log } : null });
+    return c.json(filterEvidence({ ...run, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), job: job ? { status: job.status, error: job.error, log: job.log } : null }, db.evidence(run.id)));
   });
-  app.get("/ops/projects/:id/jobs", (c) => c.json(db.jobs(Number(c.req.param("id")), 20)));
+  app.get("/ops/projects/:id/jobs", (c) => c.json(db.jobs(Number(c.req.param("id")), 20).map((job) => job.run_id ? filterEvidence(job, db.evidence(job.run_id)) : job)));
 
   app.get("/api/me", (c) => {
     const u = c.get("user");
@@ -802,7 +805,14 @@ export function createApp(d: AppDeps): Hono<Env> {
   // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
   const runRows = (projectId: number, runs: Run[]) => {
     const ciWait = db.runsWaitingForChecks(projectId);
-    return runs.map((r) => ({ ...r, publicationError: db.publicationError(r.id), waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") }));
+    return runs.map((r) => {
+      const filter = db.evidence(r.id);
+      const safe = filterEvidence(r, filter);
+      for (const key of ["verdict", "progress", "files", "conflict", "tracker_context", "ci_failed"] as const) {
+        if (r[key]) Object.assign(safe, { [key]: JSON.stringify(filterEvidence(JSON.parse(r[key]!), filter, key === "verdict" ? "judged" : key === "progress" ? "progress" : "metadata")) });
+      }
+      return { ...safe, publicationError: db.publicationError(r.id), waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") };
+    });
   };
 
   app.get("/api/projects/:id", async (c) => {
@@ -1043,7 +1053,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const files = JSON.parse(run.files) as string[];
     const log = job?.log ?? "";
     const notices = (run.status === "done" || run.status === "failed") && !run.media_cleared ? sizeVideoNotices(log, files) : [];
-    return c.json({ ...run, role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
+    return c.json(filterEvidence({ ...run, role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting }, db.evidence(run.id)));
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {
@@ -1320,17 +1330,29 @@ export function createApp(d: AppDeps): Hono<Env> {
   // Screenshots and recordings: public behind an unguessable token, so PR comments can embed them.
   app.get("/proof/:token{[0-9a-f]{32}}/:file{[A-Za-z0-9._-]+}", (c) => {
     const run = db.runByToken(c.req.param("token"));
-    const file = c.req.param("file");
-    if (!run || !(JSON.parse(run.files) as string[]).includes(file)) return c.text("Not found", 404);
+    if (!run) return c.text("Not found", 404);
+    const filter = db.evidence(run.id);
+    const file = (JSON.parse(run.files) as string[]).find((name) => filter(name) === c.req.param("file"));
+    if (!file || !/^[a-zA-Z0-9._-]+$/.test(file) || file === "." || file === "..") return c.text("Not found", 404);
     const p = db.project(run.project_id);
     const judged = run.verdict ? JSON.parse(run.verdict) as Judged : null;
     if (!p) return c.text("Not found", 404);
-    if (trackerTitles(p, run, judged)) {
+    const path = join(config.dataDir, "runs", String(run.id), file);
+    const text = /\.(?:jsonl?|txt|log)$/i.test(file);
+    // The unguessable link is shareable for media the verdict explicitly publishes.
+    // Other originals require a viewer who can read the project.
+    const published = judged?.verdict;
+    const listed = published && [published.proof, ...published.checks.map((c) => c.proof), ...(published.goals ?? []).map((g) => g.proof), ...(published.references ?? []).map((r) => r.proof)].some((names) => names?.includes(file));
+    if ((!text && !listed) || trackerTitles(p, run, judged)) {
       const user = c.get("user");
       if (!user || !db.canSee(user.id, p)) return c.text("Not found", 404);
-      return sendFile(c, join(config.dataDir, "runs", String(run.id), file), "private, no-store");
     }
-    return sendFile(c, join(config.dataDir, "runs", String(run.id), file), "private, max-age=3600");
+    if (!text) return sendFile(c, path, "private, no-store");
+    if (!existsSync(path)) return c.text("Not found", 404);
+    const raw = readFileSync(path, "utf8");
+    c.header("Cache-Control", "private, no-store");
+    c.header("X-Content-Type-Options", "nosniff");
+    return new Response(filterArtifact(file, raw, filter), { headers: { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "Content-Type": file.endsWith(".json") ? "application/json" : "text/plain; charset=utf-8" } });
   });
 
   app.post("/github/webhook", async (c) => {

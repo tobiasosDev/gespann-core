@@ -1,0 +1,69 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { outputFilter } from "../src/verify/output.ts";
+
+test("transported credentials are removed without changing adjacent evidence", () => {
+  const secret = "synthetic opaque value";
+  const filter = outputFilter([secret]);
+  for (const transport of [Buffer.from(secret).toString("base64"), "synthetic\n opaque value", "synthetic\x1b[31m opaque value"]) {
+    assert.equal(filter(`before\n${transport}\nafter`), `before\n${filter(secret)}\nafter`);
+  }
+});
+
+import { filteredOutput } from "../src/verify/output-stream.ts";
+import { filterEvidence } from "../src/verify/output.ts";
+
+test("service logs preserve large lines, recover after unfinished PEM and match across writes", async () => {
+  const large = "a".repeat(1050000);
+  const text = ["start\nsynthetic\n", " opaque value\n", large, "\n-----BEGIN PRIVATE KEY-----\nYWJjZA==\n", "ordinary evidence continues!\n"];
+  let output = "";
+  for await (const part of filteredOutput((async function* () { yield* text; })(), ["synthetic opaque value"])) output += part;
+  assert.ok(output.includes(large));
+  assert.ok(output.includes("ordinary evidence continues!"));
+  assert.ok(!output.includes("synthetic") && !output.includes("YWJjZA"));
+});
+
+test("typed fields survive when a short credential equals a verdict", () => {
+  const result = filterEvidence({ outcome: "PASS", summary: "said PASS", id: "c1" }, outputFilter(["PASS"]));
+  assert.equal(result.outcome, "PASS");
+  assert.equal(result.id, "c1");
+  assert.doesNotMatch(result.summary, /PASS/);
+});
+
+test("file metadata and unknown nested fields receive ordinary filtering", () => {
+  const filter = outputFilter(["fixture-value", "PASS"]);
+  const value = { token: "fixture-value", id: "fixture-value", result: "PASS", nested: { status: "PASS" } };
+  assert.equal(JSON.stringify(JSON.parse(filterArtifact("metadata.json", JSON.stringify(value), filter))).includes("fixture-value"), false);
+  assert.doesNotMatch(filterArtifact("metadata.json", JSON.stringify(value), filter), /PASS/);
+  assert.doesNotMatch(filterArtifact("verdict.json", JSON.stringify({ verdict: "PASS", metadata: value }), filter), /fixture-value/);
+});
+
+test("ambiguous key continuations survive privately after the public truncation boundary", async () => {
+  const digest = "0123456789abcdef".repeat(4) + "\n";
+  const source = (async function* () { yield "-----BEGIN PRIVATE KEY-----\n"; for (let i=0; i<1200; i++) yield digest; yield "ready!\n"; })();
+  let output = "", continuation = "";
+  for await (const part of filteredOutput(source, [], undefined, text => { continuation += text; })) output += part;
+  assert.ok(continuation.includes(digest));
+  assert.ok(output.includes("ready!"));
+  assert.ok(!output.includes(digest));
+});
+
+import { filterArtifact } from "../src/verify/output.ts";
+
+test("the runner keeps proof basenames until collection sees the manifest", () => {
+  const proof = ["cart.png", "PASS.png"];
+  const judged = { verdict: { verdict: "PASS", proof, checks: [{ result: "pass", proof }] } };
+  const result = filterEvidence({ judged, outcome: "PASS" }, outputFilter(["PASS"]), "finish");
+  assert.deepEqual(result.judged.verdict.proof, proof);
+  assert.deepEqual(result.judged.verdict.checks[0]?.proof, proof);
+});
+
+test("a planned check keeps its identity in the worker protocol", () => {
+  const check = { id: "c1", expect: "visible", result: "pass" };
+  const filter = outputFilter(["c1", "pass"]);
+  const result = filterEvidence({ judged: { verdict: { checks: [check] } } }, filter, "finish");
+  assert.equal(result.judged.verdict.checks[0]?.id, check.id);
+  const progress = filterEvidence({ checks: [check], metadata: { checks: [check] } }, filter, "progress");
+  assert.equal(progress.checks[0]?.result, check.result);
+  assert.notEqual(progress.metadata.checks[0]?.id, check.id);
+});

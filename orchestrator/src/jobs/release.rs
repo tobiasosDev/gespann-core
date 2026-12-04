@@ -86,7 +86,8 @@ async fn write_release(cx: &Cx<'_>, p: &Project, b: &Sbx, r: &Release) -> Result
         cx.log("the release notes were deleted while the agent wrote them");
         return Ok(());
     };
-    let merged = merge(&serde_json::from_str(&now_r.content)?, &written)?;
+    let mut merged = merge(&serde_json::from_str(&now_r.content)?, &written)?;
+    cx.jr.json(&mut merged, "metadata");
     cx.ctx.db.with(|c| c.execute("update releases set content = ?, updated = ? where id = ? and job_id = ?", rusqlite::params![merged.to_string(), now(), now_r.id, cx.job.id]))?;
     cx.log("release notes written");
     Ok(())

@@ -307,6 +307,7 @@ const READS: &[(&str, &str, &str)] = &[
     ("model_relay::start", "reads the endpoint key", "whether a key exists: the worker checks it reaches the endpoint"),
     ("worker::published", "reads the endpoint key", "whether a key exists, for Settings"),
     ("config::CodexApi::fmt", "reads the endpoint key", "Debug output, which shows … instead of the key"),
+    ("journal::Journal::with_output", "reads open", "the job's output filter (the values run text redacts), kept on the worker"),
     ("run", "reads open", "the instance key check at startup (a fixed text, no credential)"),
     ("config::Config::open_stored_secret", "reads open", "opens a stored secret with the active or previous instance key for its caller, whose own read is listed"),
     // The relay's own reads, on the worker.
@@ -354,6 +355,7 @@ const READ_AND_SEND: &[(&str, &str, &str)] = &[
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -f {}\" , q (& file))", "no secret"),
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -f {}\" , q (keys_file))", "no secret"),
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -rf {dir} && mkdir -p {dir}/work {dir}/out\")", "no secret"),
+    ("jobs::run::attempt_tester", "sends exec & format ! (\"ln -sf /dev/null {} && ln -sf /dev/null {}\" , q (& last_file) , q (& transcript))", "no secret: the tester's transcripts go to /dev/null"),
     ("run", "sends start ", "model_relay::start, the worker's own relay listener, not a sandbox"),
     ("jobs::run::attempt_tester", "sends exec & format ! (\"umask 077 && : > {}\" , q (keys_file))", "no secret"),
     // The tester's files (see WRITES); the project keys are the one secret among them.

@@ -206,7 +206,7 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
     tear_down(cx, b, "repair.teardown", None).await?;
     let last = sb.read_file(&b.id, last_file).await?.unwrap_or_default().trim().to_string();
     if !last.is_empty() {
-        cx.log(&format!("{name}: {}", cut(&last, 2000)));
+        cx.log(&format!("{name}: {}", cut(&cx.public(&last), 2000)));
     }
     if cx.stopped() {
         bail!("cancelled");

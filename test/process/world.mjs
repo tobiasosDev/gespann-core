@@ -34,7 +34,7 @@ export function dataDirectory() {
 export function startServer(t, dir, { port = 0, githubUrl, preload } = {}) {
   const imports = ["test/process/github-fetch.mjs", ...(preload ? [preload] : [])];
   const args = imports.flatMap((file) => ["--import", fileURLToPath(new URL(file, root))]);
-  return start(t, process.execPath, [...args, "src/bin.ts", "serve"], {
+  return start(t, process.execPath, [...args, process.env.TEST_GESPANN_SERVER_BIN || "src/bin.ts", "serve"], {
     DATA_DIR: dir, BASE_URL: baseUrl, PORT: String(port),
     GITHUB_APP_ID: "1", GITHUB_APP_SLUG: "fixture", GITHUB_APP_PRIVATE_KEY: privateKey,
     GITHUB_WEBHOOK_SECRET: webhookSecret, TEST_GITHUB_URL: githubUrl ?? "",
@@ -111,5 +111,5 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  return { gh, sb, run, job, sql, server, worker, expirePublication, get origin() { return origin; } };
+  return { gh, sb, run, job, sql, server, worker, expirePublication, image: scenario.image ?? "cart.png", realRunner: scenario.realRunner, get origin() { return origin; } };
 }

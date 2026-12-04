@@ -607,7 +607,8 @@ test("CI recovery holds a write lock from its claim through creation of the repl
   other.sql.exec("pragma busy_timeout = 0");
   t.after(async () => {
     await Promise.all([other.close(), fixture.db.close()]);
-    rmSync(fixture.deps.config.dataDir, { force: true, recursive: true });
+    // The timing worker may finish opening its SQLite file during fixture teardown.
+    rmSync(fixture.deps.config.dataDir, { force: true, recursive: true, maxRetries: 3 });
   });
   await fixture.ask();
   fixture.setChecks(otherChecks([run("build", "completed", "success")], []));

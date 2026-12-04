@@ -114,7 +114,7 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
     .await?;
     let last = sb.read_file(&b.id, &format!("{}/setup-last.txt", b.gespann)).await?.unwrap_or_default();
     if !last.is_empty() {
-        cx.log(&format!("{name}: {}", cut(&last, 4000)));
+        cx.log(&format!("{name}: {}", cut(&cx.public(&last), 4000)));
     }
     if r.exit_code != Some(0) {
         bail!("{}", if r.timed_out { "setup took longer than 2 hours".to_string() } else { format!("{name} exited {}: {}", super::boxes::js_code(r.exit_code), tail(&r.tail, 800)) });

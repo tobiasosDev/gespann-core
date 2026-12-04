@@ -1,3 +1,4 @@
+import { outputFilter } from "./verify/output.ts";
 import { writeProgress } from "./verify/timings.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -172,8 +173,13 @@ async function cmdProxy(args: Args, internal: boolean) {
   let cfg: ProxyConfig;
   let secret: string;
   if (internal) {
-    cfg = JSON.parse(readFileSync(need(str(args, "config"), "--config"), "utf8")) as ProxyConfig;
     secret = await readStdin();
+    const redact = outputFilter([secret]);
+    process.setUncaughtExceptionCaptureCallback((err) => {
+      process.stderr.write(redact(err.message) + "\n", () => process.exit(1));
+    });
+    try { cfg = JSON.parse(readFileSync(need(str(args, "config"), "--config"), "utf8")) as ProxyConfig; }
+    catch { throw new Error("Could not read the proxy configuration"); }
   } else {
     const preset = args._[1] ? PRESETS[args._[1]] : undefined;
     if (args._[1] && !preset) throw new Error(`unknown preset ${args._[1]}; known: ${Object.keys(PRESETS).join(", ")}`);
@@ -194,7 +200,7 @@ async function cmdProxy(args: Args, internal: boolean) {
     };
   }
   if (!Number.isInteger(cfg.budget) || cfg.budget < 0) throw new Error("--budget: a whole number of real calls");
-  const p = await startProxy(cfg, secret);
+  const p = await startProxy(cfg, secret).catch((err: Error) => { throw new Error(outputFilter([secret])(err.message)); });
   const urlFile = str(args, "url-file");
   if (urlFile) writeFileSync(urlFile, `${p.url}\n`);
   say(JSON.stringify({ url: p.url, live: cfg.live }));

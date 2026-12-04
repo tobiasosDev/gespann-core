@@ -1,3 +1,4 @@
+import { runnerProtocol } from "./runner-protocol.mjs";
 import assert from "node:assert/strict";
 import { listen } from "./child.mjs";
 import { b } from "./github.mjs";
@@ -7,10 +8,10 @@ export const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAA
 export const expect = "The cart shows its total";
 export const summaries = { PASS: "The total is visible", FAIL: "The total is missing", BLOCKED: "The copy has no cart data" };
 
-function verdict(outcome) {
+function verdict(outcome, image = "cart.png") {
   const observed = summaries[outcome];
   const blocked = outcome === "BLOCKED";
-  const proof = blocked ? [] : ["cart.png"];
+  const proof = blocked ? [] : [image];
   const check = {
     expect, observed, result: outcome.toLowerCase(), proof,
     ...(blocked && { fix: "Seed the cart in this run", gap: "data" }),
@@ -20,7 +21,8 @@ function verdict(outcome) {
 
 // Same script and result protocol as jobs_takeover.rs, over the real remote provider.
 // Commands are matched as data. This fake never runs a shell or launches a model.
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun } = {}) {
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun, realRunner = false, image = "cart.png" } = {}) {
+  let cli;
   const processes = new Map();
   const boxes = new Map();
   const latestRun = new Map();
@@ -103,6 +105,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       if (command.includes("gespann verify prepare")) {
         assert.ok(run, "prepare selects a CLI run ID");
         process.prepare = run;
+        if (realRunner && !cli) cli = await runnerProtocol(t, verdict("PASS", image), png, run);
         latestRun.set(id, run);
         prepares.push(process);
       }
@@ -138,11 +141,11 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         if (kills.includes(pid) || process.outcome === "crash") return exited("", 1);
         await (process.model ??= modelCall?.(process.command, files.get("/home/user/gespann/env.sh")?.toString() ?? ""));
         const outcome = process.outcome;
-        const result = verdict(outcome);
+        const result = verdict(outcome, image);
         const out = `${process.work.slice(0, -"/work".length)}/out`;
         files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
-        files.set(`${process.work}/result.json`, Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
-        if (outcome !== "BLOCKED") files.set(`${out}/cart.png`, png);
+        files.set(`${process.work}/result.json`, cli?.result ?? Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
+        if (outcome !== "BLOCKED") files.set(`${out}/${image}`, png);
         return exited("", testerExitCode);
       }
       if (repairs.includes(process)) {
@@ -150,8 +153,9 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         files.set("/home/user/gespann/run-data/data.json", Buffer.from('{"states":[]}'));
         return exited();
       }
-      if (process.prepare) return exited(JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare }));
+      if (process.prepare) return exited(cli?.prepare ?? JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare }));
       if (process.finish) {
+        if (cli?.finish != null) return exited(cli.finish);
         const result = await (process.result ??= finishRun?.(process.finish, files));
         return exited(JSON.stringify({ outcome: "PASS", teardownErrors: [], ...result, run: process.finish }));
       }

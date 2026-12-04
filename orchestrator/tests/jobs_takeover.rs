@@ -73,6 +73,7 @@ struct State {
     cancel_base: bool,
     /// What the first test's result is (`judged`), instead of the one `gap` and `mixed` give.
     first: Option<serde_json::Value>,
+    timing_detail: Option<String>,
     /// What the second test's result is (`judged`), instead of a PASS.
     second: Option<serde_json::Value>,
     /// The second test's finish writes no result.
@@ -262,7 +263,7 @@ impl Sandboxes for FakeSandboxes {
                     ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
                 }
             } else if command.contains("verify prepare") {
-                let start = serde_json::json!({"key":"12345678-1234-1234-1234-123456789abc","phase":"Prepare step","detail":"Build","started":chrono::Utc::now().timestamp_millis()});
+                let start = serde_json::json!({"key":"12345678-1234-1234-1234-123456789abc","phase":"Prepare step","detail":s.timing_detail.as_deref().unwrap_or("Build"),"started":chrono::Utc::now().timestamp_millis()});
                 let mut end = start.clone();
                 end["ended"] = start["started"].clone();
                 end["outcome"] = "ok".into();
@@ -1594,4 +1595,29 @@ async fn rerouted_ssh_slot_is_kept_until_shared_host_verifies_cleanup() {
     retry_cleanup(&w).await;
     assert!(w.ctx.db.slot(slot.id).unwrap().is_none());
     assert_eq!(w.sb.state(|s| s.removes.clone()), [slot.sandbox_id]);
+}
+
+#[tokio::test]
+async fn run_evidence_and_checkout_credentials_are_filtered_before_the_verdict_is_stored() {
+    let w = world("run", None).await;
+    let token = format!("ghp_{}", "A".repeat(36));
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.timing_detail = Some("Build ghs_test".into());
+        s.first = Some(serde_json::json!({
+            "outcome": "PASS", "problems": [], "verdict": {
+                "verdict": "PASS", "summary": "checkout says ghs_test",
+                "checks": [{ "expect": "normal output", "observed": token, "result": "pass", "proof": ["a.png"] }],
+                "proof": ["a.png"]
+            }
+        }));
+    });
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (outcome, result) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("PASS"));
+    assert!(regex::Regex::new(r"^checkout says \[redacted run credential [0-9a-f]{12}\]$").unwrap().is_match(result["verdict"]["summary"].as_str().unwrap()));
+    assert_eq!(result["verdict"]["checks"][0]["observed"], "[redacted GitHub token]");
+    until("filtered sandbox span", 10, || w.ctx.db.with(|c| c.query_row(
+        "select count(*) from run_spans where phase='Prepare step' and detail like 'Build [redacted run credential %'",
+        [], |r| r.get::<_, i64>(0))).unwrap() > 0).await;
 }

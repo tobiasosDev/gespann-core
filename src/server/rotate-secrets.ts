@@ -76,7 +76,7 @@ function scan(config: Config, db: Db, write: boolean, overrides: boolean, prefli
   }
   changed += batches(db, "project_access", "sealed", "1", (v) => rewrap(config, "project access", v), write, preflight);
   if (db.sql.prepare("select 1 from sqlite_master where type = 'table' and name = 'job_steps'").get()) {
-    changed += batches(db, "job_steps", "result", "key = 'output.credentials'", (v) => rewrap(config, "active job output filter", v), write, preflight);
+    changed += batches(db, "job_steps", "result", "(key = 'output.credentials' or key glob 'output.checkout.*')", (v) => rewrap(config, "active job output filter", v), write, preflight);
   }
   // The orchestrator's model relay grants (one per relayed step): a revoked grant keeps '' in both columns.
   if (db.sql.prepare("select 1 from sqlite_master where type = 'table' and name = 'model_grants'").get()) {

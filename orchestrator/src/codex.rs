@@ -561,6 +561,7 @@ where
     let note = Note { db: &ctx.db, job: j.job_id, key: &installed };
     let write = || async {
         let auth = step_sign_in(ctx, owner_id, step_ms).await?;
+        j.remember_output(crate::output::auth_values(&auth).iter().map(String::as_str))?;
         let Decision::Direct(direct) = decide(&ctx.cfg, sb.relay_kind(), Secret::CodexSignin { auth, access_only: true }) else {
             bail!("a ChatGPT sign-in cannot go through the model relay");
         };

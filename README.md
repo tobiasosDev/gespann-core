@@ -103,7 +103,7 @@ Development listens on loopback by default. On first start, the UI or orchestrat
 
 The UI (TypeScript) serves the web app, MCP and the GitHub webhook; the orchestrator (Rust, `orchestrator/`) runs every job in the sandboxes. Server modules can read each job’s confirmed sandbox intervals separately from its total elapsed time. Both share the database under `DATA_DIR`. One orchestrator at a time holds the queue for that database. Unreachable sandbox providers are retried independently so healthy queues can start. Jobs can start in free sandbox slots while other jobs await recovery. Docker and SSH allocations can be recovered after an interrupted create. See [docs/orchestrator.md](docs/orchestrator.md).
 
-Direct GitHub checkouts use a fresh read-only token for the repository under test. Gespann requests revocation before running the recipe. [Checkout access](docs/access.md#github-checkout) · [Proxy, CA and mirror settings](docs/self-host.md#github-checkout-transport)
+Direct GitHub checkouts use a fresh read-only token for the repository under test. Gespann requests revocation before running the recipe. Run text filters credentials. Keep credentials out of the screens used for proof. [Checkout access](docs/access.md#github-checkout) · [Proxy, CA and mirror settings](docs/self-host.md#github-checkout-transport)
 
 Contributions are welcome, also from forks: [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately: [SECURITY.md](SECURITY.md).
 

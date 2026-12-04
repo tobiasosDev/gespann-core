@@ -1,9 +1,11 @@
+import { randomBytes } from "node:crypto";
 import { localSpan, snapshotTimings } from "./timings.ts";
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { filterEvidence, outputFilter } from "./output.ts";
 import { matchesAny } from "../glob.ts";
 import { DIFF_LINES, FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
@@ -36,7 +38,8 @@ export interface RunContext {
   previousAttempt?: string;
 }
 
-interface ProcessGroup { name: string; pid: number }
+/** `piped`: started by `background`, whose output filter (output-pipe) leads the group and outlives the command by a moment. */
+interface ProcessGroup { name: string; pid: number; piped?: boolean }
 
 /** Only required processes are watched for startup failures. Teardown tracks all groups. */
 interface WatchedService { name: string; child: ChildProcess; proxyLog?: string }
@@ -75,7 +78,7 @@ const envFile = (ctx: RunContext) => join(ctx.work, "env");
 const logFile = (ctx: RunContext) => join(ctx.work, "run.log");
 
 function log(ctx: RunContext, line: string): void {
-  appendFileSync(logFile(ctx), `${new Date().toISOString()} ${line}\n`);
+  appendFileSync(logFile(ctx), `${new Date().toISOString()} ${scrub(line)}\n`);
 }
 
 export const ACCESS_FILE = "access.json";
@@ -88,11 +91,8 @@ let services: Access[] = [];
 let keyEnv: Record<string, string> = {};
 
 /** Command output with every key handed out replaced, before it reaches a log the tester or a user reads. */
-function scrub(text: string): string {
-  let out = text;
-  for (const v of Object.values(keyEnv)) if (v.length >= 8) out = out.split(v).join("[key]");
-  return out;
-}
+let scrub = outputFilter();
+let outputSeed = "";
 
 /**
  * The keys stored for this run. From `--keys`, a JSON object `{NAME: key}` the orchestrator writes just
@@ -159,6 +159,11 @@ function useAccess(ctx: RunContext, r: Recipe, keys: Record<string, string>): vo
   const real = new Set(readAccess(ctx.work).filter((a) => a.real).map((a) => a.name));
   const proxied = new Set(r.access.filter((a) => a.proxy).map((a) => a.name));
   keyEnv = Object.fromEntries(Object.entries(keys).filter(([n]) => real.has(n) && !proxied.has(n)));
+  const seedFile = join(ctx.work, ".output-seed");
+  try { writeFileSync(seedFile, randomBytes(32).toString("hex"), { mode: 0o600, flag: "wx" }); }
+  catch (err) { if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err; }
+  outputSeed = readFileSync(seedFile, "utf8");
+  scrub = outputFilter(Object.values(keys), outputSeed);
 }
 
 /** What a service's proxy does in this run: every call real, only calls without a recording, or none. */
@@ -234,7 +239,7 @@ async function proxiesUp(ctx: RunContext, r: Recipe, state: State, watched: Watc
     const urlFile = proxyFile(ctx, a, "url");
     writeFileSync(config, `${JSON.stringify(cfg, null, 2)}\n`);
     rmSync(urlFile, { force: true });
-    const fd = openSync(proxyFile(ctx, a, "log"), "a");
+    const fd = openSync(proxyFile(ctx, a, "log"), "a", 0o600);
     // Not even a CI runner's own copy of a key lands in the proxy's environment: it comes over stdin.
     const quiet = { ...process.env, ...Object.fromEntries(r.access.map((x) => [x.name, undefined])) };
     const child = spawn(process.execPath, [bin, "verify", "proxy", "--config", config, "--url-file", urlFile], { cwd: ctx.root, env: quiet, detached: true, stdio: ["pipe", fd, fd] });
@@ -490,9 +495,9 @@ async function runStep(ctx: RunContext, step: Step, timeoutMs: number, state?: S
 function background(ctx: RunContext, name: string, command: string): ChildProcess {
   const up = localSpan(ctx.work, "Prepare step", scrub(name));
   const file = join(ctx.work, `${stepFileName(name)}.log`);
-  const fd = openSync(file, "a");
-  const child = spawn("bash", ["-c", command], { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
-  closeSync(fd);
+  const pipe = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./output-pipe.ts" : "./output-pipe.js", import.meta.url));
+  const child = spawn(process.execPath, [pipe, file, command, ...Object.keys(keyEnv)],
+    { cwd: ctx.root, env: { ...env(ctx), GESPANN_OUTPUT_SEED: outputSeed }, detached: true, stdio: "ignore" });
   child.on("error", (error) => log(ctx, `✗ ${name}: ${error.message}`));
   child.unref();
   up(!!child.pid);
@@ -562,13 +567,14 @@ function groupsStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
   const present = groups.filter(({ pid }) => signalGroup(pid, 0));
   if (!present.length) return present;
   // In a sandbox whose PID 1 does not reap, a zombie still answers kill(0) but cannot serve or write.
-  const ps = spawnSync("ps", ["-A", "-o", "pgid=,stat="], { encoding: "utf8", timeout: 200 });
+  // A piped group runs while a member other than its output filter does.
+  const ps = spawnSync("ps", ["-A", "-o", "pgid=,pid=,stat="], { encoding: "utf8", timeout: 200 });
   if (ps.status !== 0) return present;
-  const running = new Set(ps.stdout.split("\n").flatMap((line) => {
-    const m = /^\s*(\d+)\s+([^Z\s])/.exec(line);
-    return m ? [Number(m[1])] : [];
-  }));
-  return present.filter(({ pid }) => running.has(pid));
+  const members = ps.stdout.split("\n").flatMap((line) => {
+    const m = /^\s*(\d+)\s+(\d+)\s+([^Z\s])/.exec(line);
+    return m ? [{ group: Number(m[1]), pid: Number(m[2]) }] : [];
+  });
+  return present.filter((g) => members.some((m) => m.group === g.pid && !(g.piped && m.pid === g.pid)));
 }
 
 async function stopGroups(groups: ProcessGroup[]): Promise<ProcessGroup[]> {
@@ -594,7 +600,7 @@ async function mirrorUp(ctx: RunContext, state: State, url: string, viewports: V
   const command = [process.execPath, bin, "mirror", "--url", url, "--sizes", viewports.map((v) => v.id).join(","), "--notes", join(ctx.work, "mirror-notes.txt"), "--layout", join(ctx.work, MIRROR_LAYOUT), "--out", out];
   const { pid } = background(ctx, "mirror", `exec ${command.map(shellQuote).join(" ")}`);
   if (!pid) return undefined;
-  state.services.push({ name: "mirror", pid });
+  state.services.push({ name: "mirror", pid, piped: true });
   save(ctx, state);
   const until = performance.now() + 15_000;
   for (; left(until) && alive(pid); await sleep(Math.min(200, left(until)))) {
@@ -627,13 +633,14 @@ async function startService(ctx: RunContext, state: State, watched: WatchedServi
   const child = background(ctx, s.name, s.run);
   const { pid } = child;
   if (!pid) return `service "${s.name}" could not start`;
-  state.services.push({ name: s.name, pid });
+  state.services.push({ name: s.name, pid, piped: true });
   watched.push({ name: s.name, child });
   save(ctx, state);
   if (!s.ready) return undefined;
   const ready = localSpan(ctx.work, "Readiness", scrub(s.name));
   const until = performance.now() + s.readyTimeout * 1000;
   let last = "";
+  let interval = 50;
   const canServe = () => child.exitCode === 0 || alive(pid);
   while (left(until) && canServe()) {
     const check = await captureSetup(ctx, state, `${s.name} readiness check`, ["-c", s.ready], env(ctx), Math.max(100, Math.min(30_000, left(until))), 4096);
@@ -644,7 +651,8 @@ async function startService(ctx: RunContext, state: State, watched: WatchedServi
     }
     last = `${check.stdout}${check.stderr}`.trim();
     if (!canServe()) break;
-    await sleep(Math.min(1000, left(until)));
+    await sleep(Math.min(interval, left(until)));
+    interval = Math.min(1000, interval * 2);
   }
   ready(false);
   if (last) appendFileSync(logFile(ctx), `${scrub(last)}\n`);
@@ -840,7 +848,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   if (r.flags) {
     const f = await runStep(ctx, { name: "feature flags", run: r.flags.run }, stepTime(), state);
     if (!f.ok) return fail(`the feature-flag step ${f.timedOut ? "timed out" : "failed"}`);
-    writeFileSync(join(ctx.work, "flags.md"), f.stdout);
+    writeFileSync(join(ctx.work, "flags.md"), scrub(f.stdout));
   }
 
   state.upDone = true;
@@ -1005,7 +1013,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
     const teardownErrors = await timing.during(() => teardown(ctx, r));
     const judged: Judged = { verdict: null, outcome: "BLOCKED", problems: [readinessMessage(prepareFailure)] };
     const result: Finished = { judged, outcome: "BLOCKED", alongside: [], teardownErrors, prepareFailure };
-    writeJson(join(ctx.work, "result.json"), { ...result, timing: timing.result() });
+    writeJson(join(ctx.work, "result.json"), filterEvidence({ ...result, timing: timing.result() }, scrub, "finish"));
     return result;
   }
   const checks = state?.alongside ?? [];
@@ -1062,7 +1070,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
   const result: Finished = { judged, alongside, outcome, teardownErrors };
-  writeJson(join(ctx.work, "result.json"), { ...result, timing: timing.result() });
+  writeJson(join(ctx.work, "result.json"), filterEvidence({ ...result, timing: timing.result() }, scrub, "finish"));
   return result;
 }
 

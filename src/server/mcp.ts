@@ -1,3 +1,4 @@
+import { filterArtifact, filterEvidence } from "../verify/output.ts";
 import { runSpans } from "./timings.ts";
 import { retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { GrantCheckError, permits, roleNeeded } from "./roles.ts";
@@ -105,6 +106,7 @@ interface ToolResult {
   isError?: boolean;
 }
 
+
 const json = (data: Record<string, unknown>): ToolResult => ({ content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data });
 
 function visible(d: McpDeps, v: Viewer): Project[] {
@@ -142,7 +144,7 @@ const filesOf = (run: Run): string[] => JSON.parse(run.files) as string[];
 const kindOf = (file: string) => (IMAGE_TYPES[extname(file).toLowerCase()] ? "image" : VIDEO_TYPES[extname(file).toLowerCase()] ? "video" : "data");
 
 function runRow(d: McpDeps, run: Run) {
-  return { run_id: run.id, pr: run.pr, ...(run.branch ? { branch: run.branch } : {}), title: run.title, head: run.head, base_ref: run.base_ref, status: run.status, outcome: run.outcome, created: run.created, finished: run.finished, error: run.error, conflict: conflictOf(run), url: runUrl(d, run) };
+  return filterEvidence({ run_id: run.id, pr: run.pr, ...(run.branch ? { branch: run.branch } : {}), title: run.title, head: run.head, base_ref: run.base_ref, status: run.status, outcome: run.outcome, created: run.created, finished: run.finished, error: run.error, conflict: conflictOf(run), url: runUrl(d, run) }, d.db.evidence(run.id));
 }
 
 const conflictOf = (run: Run): string[] | null => (run.conflict ? (JSON.parse(run.conflict) as string[]) : null);
@@ -409,7 +411,7 @@ const TOOLS: Tool[] = [
       const { run, project } = runOf(d, v, a);
       const judged = judgedOf(run);
       const files = filesOf(run);
-      return json({
+      const result = {
         ...runRow(d, run),
         repo: project.repo,
         started: run.started,
@@ -430,7 +432,8 @@ const TOOLS: Tool[] = [
         files: files.map((f) => ({ name: f, kind: kindOf(f), url: fileUrl(d, run, f) })),
         show_user: showUser(d, run, judged),
         ...(run.media_cleared ? { media_deleted: `${run.media_cleared}: screenshots and recording were deleted after the PR closed` } : {}),
-      });
+      };
+      return json(filterEvidence(result, d.db.evidence(run.id)));
     },
   },
   {
@@ -441,11 +444,11 @@ const TOOLS: Tool[] = [
     call: (a, v, d) => {
       const { run, project } = runOf(d, v, a);
       if (run.status === "queued" || run.status === "running") return { content: [{ type: "text", text: `Run ${run.id} is ${run.status}; the review is written when it ends.` }] };
-      if (run.status === "cancelled") return { content: [{ type: "text", text: `Run ${run.id} was cancelled (${run.error ?? "superseded"}); it has no review.` }] };
+      if (run.status === "cancelled") return { content: [{ type: "text", text: `Run ${run.id} was cancelled (${d.db.evidence(run.id)(run.error ?? "superseded")}); it has no review.` }] };
       const review = runComment(d.baseUrl, run, judgedOf(run), filesOf(run), "", d.db.jobOfRun(run.id)?.log);
       // gespann comments only when there is something to read (not for an ungated SKIP), and a post can fail.
       const note = run.comment_id || project.source ? "" : `Not posted on the pull request: gespann wrote no comment for run ${run.id} (outcome ${run.outcome ?? "none"}). This is the review as gespann renders it.\n\n`;
-      return { content: [{ type: "text", text: note + review }] };
+      return { content: [{ type: "text", text: d.db.evidence(run.id)(note + review) }] };
     },
   },
   {
@@ -461,8 +464,10 @@ const TOOLS: Tool[] = [
     call: (a, v, d) => {
       const { run } = runOf(d, v, { run_id: a.run_id });
       const file = String(a.file ?? "");
-      if (!filesOf(run).includes(file)) throw new ToolError(`run ${run.id} has no file ${JSON.stringify(file)}; get_run lists its files`);
-      const path = join(d.dataDir, "runs", String(run.id), file);
+      const filter = d.db.evidence(run.id);
+      const original = filesOf(run).find((name) => filter(name) === file);
+      if (!original || !/^[a-zA-Z0-9._-]+$/.test(original) || original === "." || original === "..") throw new ToolError(`run ${run.id} has no such file; get_run lists its files`);
+      const path = join(d.dataDir, "runs", String(run.id), original);
       let size: number;
       try {
         size = statSync(path).size;
@@ -482,7 +487,7 @@ const TOOLS: Tool[] = [
             link,
           ],
         };
-      return { content: [{ type: "text", text: readFileSync(path, "utf8").slice(0, 200_000) }] };
+      return { content: [{ type: "text", text: filterArtifact(file, readFileSync(path, "utf8"), filter).slice(0, 200_000) }] };
     },
   },
   {
@@ -497,7 +502,7 @@ const TOOLS: Tool[] = [
     },
     call: (a, v, d) => {
       const { run } = runOf(d, v, { run_id: a.run_id });
-      const log = d.db.jobOfRun(run.id)?.log ?? "";
+      const log = d.db.evidence(run.id)(d.db.jobOfRun(run.id)?.log ?? "");
       const tail = Math.min(5000, Math.max(1, Number(a.tail_lines ?? 300) || 300));
       const lines = log.split("\n");
       const shown = lines.slice(-tail - 1).join("\n");

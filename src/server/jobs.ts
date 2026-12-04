@@ -31,6 +31,8 @@ export interface JobDeps {
   mailer?: Mailer | null;
 }
 
+
+
 const CONCLUSION = { PASS: "success", SKIP: "neutral", BLOCKED: "neutral", FAIL: "failure" } as const;
 
 /** The project owner's issue trackers: each already opened, or why its stored credentials do not open. */
@@ -258,9 +260,10 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
     }
     log(`merge gate: ${state}`);
   }
+  const filterOutput = d.db.evidence(run.id);
   const currentRun = d.db.run_(run.id) ?? run;
   const titles = trackerTitles(p, currentRun, judged);
-  const body = runComment(d.config.baseUrl, currentRun, judged, files, gateText, d.db.jobOfRun(run.id)?.log, titles, d.db);
+  const body = filterOutput(runComment(d.config.baseUrl, currentRun, judged, files, gateText, d.db.jobOfRun(run.id)?.log, titles, d.db));
   const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
   const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
   const checkId = stored?.check_run_id ?? run.check_run_id;
@@ -289,7 +292,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   const ciSkip = checkId && !obsolete ? await ciSkipCheck(d, p, currentRun, !skipWriter && ciPageLimitBlocked(currentRun)) : undefined;
   // Without its writer (e.g. a publication retry), a CI skip's check still lets an approval or a newer test win; null: a newer test owns the check.
   const skip = ciSkip && !skipWriter && !ciPageLimitBlocked(currentRun) ? await finalSkipCheck(d, p, currentRun, checkId!, true) : ciSkip;
-  const summary = checkId && !obsolete && !ciSkip ? (body + await earlierCiFailures(d, p, run)).slice(0, 60_000) : "";
+  const summary = checkId && !obsolete && !ciSkip ? (body + filterOutput(await earlierCiFailures(d, p, run))).slice(0, 60_000) : "";
   if (owns && !owns()) return;
   if (checkId && obsolete) {
     const reason = matchesPull(run, pull) ? "the pull request is outside automatic testing" : "the pull request changed target branch";
@@ -303,7 +306,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
     if (lease) await publishPhase(d.db, run.id, "Publish check", () => writeSkipCheck(d, run.id, lease.tries, lease.check_id, true, log));
   } else if (checkId && skip !== null) {
     const output = {
-      title: checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref }),
+      title: filterOutput(checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref })),
       summary,
     };
     await publishPhase(d.db, run.id, "Publish check", async () => {
@@ -380,6 +383,7 @@ export function ciStep(c: OtherChecks, ageMs: number): CiStep {
 const UNREAD_ACTION = "gespann starts a new test of this commit by itself once it can read all of them and they passed, while the commit is still the PR's head and target and the draft and fork rules allow it. It looks about once a minute. It needs the GitHub App's read access to both check runs and commit statuses for that. A `/gespann test` comment requests a new test, which also waits for CI first.";
 
 async function ciSkipCheck(d: ReportDeps, p: Project, run: Run, history = true): Promise<Parameters<Github["updateCheck"]>[3] | undefined> {
+  const filter = d.db.evidence(run.id);
   const reason = run.error;
   if (!reason) return;
   const blocked = ciPageLimitBlocked(run);
@@ -391,8 +395,8 @@ async function ciSkipCheck(d: ReportDeps, p: Project, run: Run, history = true):
   return {
     status: "completed",
     conclusion: blocked ? (p.gate === 1 && !approvedHead(d.db, p, run.pr, run.head) ? "failure" : "neutral") : "skipped",
-    title,
-    summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. ${action}${acceptanceHistory(d.db, d.config.baseUrl, run)}${history ? await earlierCiFailures(d, p, run) : ""}`.slice(0, 60_000),
+    title: filter(title),
+    summary: filter(`${reason[0]?.toUpperCase()}${reason.slice(1)}. ${action}${acceptanceHistory(d.db, d.config.baseUrl, run)}${history ? await earlierCiFailures(d, p, run) : ""}`).slice(0, 60_000),
   };
 }
 
@@ -482,7 +486,8 @@ export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: 
     const latest = d.db.run_(run.id);
     const checkId = latest?.check_run_id;
     if (!checkId || !live(latest.status) || approvedHead(d.db, p, latest.pr, latest.head)) return null;
-    await d.github().updateCheck(p.installation_id, p.repo, checkId, fields);
+    const filter = d.db.evidence(run.id);
+    await d.github().updateCheck(p.installation_id, p.repo, checkId, { ...fields, title: filter(fields.title), summary: filter(fields.summary) });
     // The run may have finished on another server while this write was on its way: send its final write again.
     const after = d.db.run_(run.id);
     if (!after || live(after.status)) return null;

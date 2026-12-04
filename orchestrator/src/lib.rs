@@ -9,6 +9,7 @@ pub mod credential_note;
 pub mod db;
 pub mod delivery;
 pub mod jobs;
+mod output;
 pub mod journal;
 pub mod model_relay;
 pub mod sandbox;

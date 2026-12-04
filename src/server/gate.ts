@@ -262,7 +262,7 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, {
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
   if (run && !run.obsolete && matchesPull(run, pr)) {
     const judged = run.verdict ? (JSON.parse(run.verdict) as Judged) : null;
-    await upsertComment(d, p, pr.number, runComment(d.baseUrl, run, judged, JSON.parse(run.files) as string[], line, d.db.jobOfRun(run.id)?.log, trackerTitles(d.db.project(p.id) ?? p, run, judged), d.db)).catch(() => undefined);
+    await upsertComment(d, p, pr.number, d.db.evidence(run.id)(runComment(d.baseUrl, run, judged, JSON.parse(run.files) as string[], line, d.db.jobOfRun(run.id)?.log, trackerTitles(d.db.project(p.id) ?? p, run, judged), d.db))).catch(() => undefined);
   } else if (retargeted && commentId) {
     const next = offTarget(p, pr) ? "Automatic testing does not cover this branch." : "Waiting for a test result for this target branch.";
     await upsertComment(d, p, pr.number, [`The target branch changed to \`${pr.base.ref}\`. The earlier result no longer applies. ${next}`, line].filter(Boolean).join("\n\n")).catch(() => undefined);

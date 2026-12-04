@@ -22,6 +22,7 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
   && cargo build --release --locked \
   && rm -rf src
 COPY orchestrator/src ./src
+COPY src/verify/output-patterns.json /src/src/verify/
 # The intro and outro cards of the run videos, built into the binary.
 COPY orchestrator/assets ./assets
 # COPY keeps the files' old times; touch them so cargo rebuilds the crate itself.

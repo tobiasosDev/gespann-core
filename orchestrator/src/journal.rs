@@ -6,12 +6,16 @@
 //! code (e.g. `"a1.tester"` for attempt 1's tester).
 
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::db::{Db, Proc};
+use crate::output::Output;
+
+pub(crate) const OUTPUT_CREDENTIALS: &str = "output.credentials";
 use crate::sandbox::{wait_long, Done, LongResult, Sandboxes, Tick, WaitOpts};
 
 #[derive(Clone)]
@@ -23,6 +27,8 @@ pub struct Journal {
     pub fork: bool,
     /// How often `long` looks at its process; 2 s.
     poll: Duration,
+    output: Arc<Mutex<Output>>,
+    output_key: Option<String>,
 }
 
 pub struct Long<'a> {
@@ -35,7 +41,39 @@ pub struct Long<'a> {
 
 impl Journal {
     pub fn new(db: Db, job_id: i64) -> Journal {
-        Journal { db, job_id, fork: false, poll: Duration::from_secs(2) }
+        Journal { db, job_id, fork: false, poll: Duration::from_secs(2), output: Arc::default(), output_key: None }
+    }
+
+    pub(crate) fn with_output(mut self, cfg: &crate::config::Config) -> Result<Self> {
+        if let Some(sealed) = self.db.step_get(self.job_id, OUTPUT_CREDENTIALS)? {
+            let decoded = cfg.open_stored_secret(&sealed)?;
+            self.output = Arc::new(Mutex::new(Output::new(serde_json::from_str(&decoded)?, Some(&format!("{}:{}", cfg.session_secret, self.job_id)))));
+        }
+        self.output_key = Some(cfg.session_secret.clone());
+        Ok(self)
+    }
+
+    pub(crate) fn remember_output<'a>(&self, values: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let Some(key) = &self.output_key else { return Ok(()) };
+        let mut output = self.output.lock().expect("output filter");
+        let mut next = output.values.clone();
+        next.extend(values.into_iter().filter(|value| !value.is_empty()).map(str::to_string));
+        next.sort_unstable();
+        next.dedup();
+        if next != output.values {
+            let sealed = crate::codex::seal(key, &serde_json::to_string(&next)?);
+            self.db.step_put(self.job_id, OUTPUT_CREDENTIALS, &sealed)?;
+            *output = Output::new(next, Some(&format!("{key}:{}", self.job_id)));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn text(&self, text: &str) -> String {
+        self.output.lock().expect("output filter").text(text)
+    }
+
+    pub(crate) fn json(&self, value: &mut serde_json::Value, path: &str) {
+        self.output.lock().expect("output filter").json(value, path)
     }
 
     /// The job's PR comes from a fork.
@@ -128,7 +166,8 @@ impl Journal {
             }
         };
         let deadline = deadline_of(&proc, opts.timeout);
-        let r = wait_long(sb, &proc.sandbox_id, proc.pid, WaitOpts { deadline, cancelled: opts.cancelled, on_tick: opts.on_tick, poll: self.poll.max(sb.min_poll()), done: opts.done }).await?;
+        let mut r = wait_long(sb, &proc.sandbox_id, proc.pid, WaitOpts { deadline, cancelled: opts.cancelled, on_tick: opts.on_tick, poll: self.poll.max(sb.min_poll()), done: opts.done }).await?;
+        r.tail = self.text(&r.tail);
         self.db.step_put(self.job_id, key, &serde_json::to_string(&r)?)?;
         Ok(r)
     }

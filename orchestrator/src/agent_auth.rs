@@ -250,6 +250,7 @@ where
             bail!("Could not test: the Grok sign-in's access token does not last this step ({} hours with margin). Shorten the step's timeout or choose another agent in Settings.", (step_ms + ACCESS_MARGIN_MS) / 3_600_000);
         }
         let auth = grok_access_only(&auth)?;
+        j.remember_output(crate::output::auth_values(&auth).iter().map(String::as_str))?;
         let Decision::Direct(signin) = decide(&ctx.cfg, sb.relay_kind(), Secret::GrokSignin { auth, access_only: true }) else {
             bail!("an xAI sign-in cannot go through the model relay");
         };

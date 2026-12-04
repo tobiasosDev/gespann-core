@@ -131,7 +131,7 @@ Approve only code you have read.
 
 - The orchestrator writes the project's keys into the run's folder in the sandbox (mode 600) just before `gespann verify prepare` and passes the file with `--keys`. `prepare` reads it and deletes it at once. For a PR from a fork the file is empty and `prepare` gets `--fork`, which also ignores keys in its own environment.
 - Only `prepare`'s commands get the key: `setup`, `services`, `flags.run`, `env.up` and `alongside`. The tester's agent, `env.down`, `cleanup` and `flags.switch` do not, so a flag switch that restarts the app restarts it without the key. The result then says that checks after a flag switch may have used the fake.
-- Recipe command output that contains a key is written to the run log as `[key]`. Output of background services goes to their own log files unchanged, so do not print keys there.
+- Recipe and service logs replace recognized keys with a run-specific marker.
 - `$GESPANN_WORK/access.json` records for each service whether this run used the real one and why, never the key. `finish` adds it to the result.
 
 ## GitHub checkout
@@ -143,3 +143,25 @@ A process already running in a reused sandbox shares the sandbox account and may
 ## CI runners
 
 `gespann verify prepare` without `--keys` takes the keys from its own environment, the way a CI runner sets secrets. The `paths` rule still applies: a PR that does not change the service's code runs against the fake.
+
+## Credentials in test evidence
+
+gespann filters credentials it hands out and common credential formats from run
+text before it is stored or shared. This applies to background service logs and
+to text that the worker uses for the verdict and the run page. Avoid printing
+credentials in your app or recipe. Screenshots and recordings show the screen
+as it appeared during the test. Keep credentials out of the test UI.
+
+The runner keeps the prepare/finish protocol used by older workers. The updated
+server filters existing text using available project credentials and the run's
+encrypted journal. An older worker cannot supply a journal of past credentials.
+The worker upgrade adds filtering before storage. Historical publications and
+media require separate review. Only media explicitly referenced by the verdict
+can be shared through the run link. Other originals require project access.
+
+
+A long service log with an unfinished private-key block keeps ambiguous continuation
+lines in a mode-0600 file inside a private run-work directory. Only ordinary
+diagnostics return to the public log. The upgraded worker removes the work
+files after collection. If guest cleanup fails, it marks the slot disposable
+before releasing it and retries removal through the existing cleanup queue.

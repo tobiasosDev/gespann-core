@@ -94,10 +94,10 @@ test("a PR that changes the service's code runs against the real service; the ke
   const access = JSON.parse(readFileSync(join(c.work, "access.json"), "utf8"));
   assert.deepEqual(access, [{ name: "MAC_PROVIDER_TOKEN", about: "Mac sandbox provider", real: true, why: "the PR changes orchestrator/src/sandbox/macos.rs" }]);
   const log = readFileSync(join(c.work, "run.log"), "utf8");
-  assert.ok(log.includes("token is [key]"), log);
+  assert.match(log, /token is \[redacted run credential [a-f0-9]{12}\]/);
   assert.equal(log.includes(KEY), false, "the key never reaches the run log the tester reads");
   for (const f of ["env", "state.json", "context.json"]) assert.equal(existsSync(join(c.work, f)) && readFileSync(join(c.work, f), "utf8").includes(KEY), false, f);
-  assert.equal(readFileSync(join(c.work, "flags.md"), "utf8"), "flags with [key]\n", "the flag sheet the tester reads has no key");
+  assert.match(readFileSync(join(c.work, "flags.md"), "utf8"), /^flags with \[redacted run credential [a-f0-9]{12}\]\n$/, "the flag sheet the tester reads has no key");
   // A later process (a flag switch, finish) has no key file: there the key is gone, and the result says
   // that checks after the switch may have used the fake.
   assert.match((await switchFlag(c, r, "x", "on")).output, /switch saw nothing/);

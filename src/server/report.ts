@@ -148,7 +148,8 @@ export function weeklyReport(db: Db, p: Pick<Project, "id" | "repo">, week: stri
         const later = all.filter((x) => x.pr === r.pr && x.id > r.id && x.status !== "cancelled");
         const c = causeOf(r, later);
         causes[c.cause]++;
-        items.push({ run: r.id, pr: r.pr, title: r.title, head: r.head, outcome: as, ...c });
+        const filter = db.evidence(r.id);
+        items.push({ run: r.id, pr: r.pr, title: r.title && filter(r.title), head: r.head, outcome: as, ...c, evidence: filter(c.evidence) });
       }
     }
   }

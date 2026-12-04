@@ -236,6 +236,8 @@ pub async fn route(ctx: &Ctx, j: &Journal, step: &str, launch: &str, owner: i64,
             Secret::AgentKey(agent.provider, ctx.cfg.open_stored_secret(&sealed)?)
         }
     };
+    // Run text and evidence filter the credential, whether it goes into the sandbox or the relay carries it.
+    j.remember_output([secret.value()])?;
     Ok(match decide(&ctx.cfg, kind, secret) {
         Decision::Direct(d) => Route::Direct(d),
         Decision::Relay { provider, secret } => {
