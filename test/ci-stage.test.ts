@@ -186,7 +186,7 @@ test("ci stage: a run whose other checks passed may take a sandbox", async () =>
 
 test("github: a source GitHub refuses for good (404) counts as none; a 502 throws so the run asks again", async (t) => {
   const db = new Db(":memory:");
-  t.after(() => db.sql.close());
+  t.after(async () => { await db.close(); });
   const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   let statusCode = 404;
   const fetchImpl = (async (url: string) => {

@@ -1,3 +1,4 @@
+import { writeSync } from "node:fs";
 import { serve as listen } from "@hono/node-server";
 import { createApp, drainWebhooks, githubApp, sealStoredGithubApp, startCiRecovery } from "./app.ts";
 import { loadConfig } from "./config.ts";
@@ -53,7 +54,31 @@ export async function serve(): Promise<void> {
   startWeeklyReports({ db, baseUrl: config.baseUrl, mailer });
   if (!config.lite) startGateReconciliation({ db, github, baseUrl: config.baseUrl }, () => !!githubApp(config, db));
   if (!config.lite) startMediaSweep({ db, github, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });
-  listen({ fetch: app.fetch, port: config.port, hostname: config.bindHost }, (info) => {
+  const server = listen({ fetch: app.fetch, port: config.port, hostname: config.bindHost }, (info) => {
     console.log(JSON.stringify({ level: "info", message: `gespann listening on ${info.port}`, baseUrl: config.baseUrl }));
   });
+  let stopping = false;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    server.close();
+    const deadline = setTimeout(() => {
+      try {
+        writeSync(2, JSON.stringify({ level: "warn", message: "Shutdown timed out waiting for the database timing worker after 3 seconds" }) + "\n");
+      } finally {
+        // Node's process.exit() joins worker threads, including ones stuck in native I/O.
+        process.kill(process.pid, "SIGKILL");
+      }
+    }, 3_000);
+    void db.close().then(() => {
+      clearTimeout(deadline);
+      process.exit(0);
+    }, (err: Error) => {
+      clearTimeout(deadline);
+      console.error(JSON.stringify({ level: "error", at: "shutdown", message: err.message }));
+      process.exit(1);
+    });
+  };
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
 }

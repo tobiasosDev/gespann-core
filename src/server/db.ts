@@ -442,10 +442,14 @@ export class Db {
     }
   }
 
-  /** Close the main connection and wait for its background timing writer to exit. */
+  /** Stop the timing writer before closing the main connection used by in-flight work. */
   async close(): Promise<void> {
-    if (this.sql.isOpen) this.sql.close();
-    await closeTimingWriter(this);
+    try {
+      const stopping = closeTimingWriter(this);
+      if (stopping) await stopping;
+    } finally {
+      if (this.sql.isOpen) this.sql.close();
+    }
   }
 
   private migrate(): void {

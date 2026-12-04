@@ -9,7 +9,7 @@ import { Github, GithubRateLimited } from "../src/server/github.ts";
 
 function fakeGithub(t: TestContext, answer: (url: URL) => Response | Promise<Response>) {
   const db = new Db(":memory:");
-  t.after(() => db.sql.close());
+  t.after(async () => { await db.close(); });
   const paths: string[] = [];
   const gh = new Github({} as GithubApp, async (url) => {
     paths.push(String(url));
