@@ -84,6 +84,10 @@ impl<'ast> Visit<'ast> for Body<'_> {
         if READERS.contains(&name.as_str()) {
             self.add(format!("reads {name}"));
         }
+        // `Config::open_stored_secret`: `open` with the active or the previous instance key.
+        if name == "open_stored_secret" {
+            self.add("reads open".into());
+        }
         if SINKS.contains(&name.as_str()) {
             // The sandbox id, then what goes in: a path, a command.
             let arg = m.args.iter().nth(1).map(text).unwrap_or_default();
@@ -158,6 +162,9 @@ impl<'ast> Visit<'ast> for Body<'_> {
                 self.add("delivers".into());
             }
             if name == "open" && call_after && tokens.get(i + 1).is_some_and(|g| g.to_string().contains("secret")) {
+                self.add("reads open".into());
+            }
+            if name == "open_stored_secret" && dot_before && call_after {
                 self.add("reads open".into());
             }
             if name == "key" && dot_before && !call_after && self.endpoint {
@@ -300,6 +307,8 @@ const READS: &[(&str, &str, &str)] = &[
     ("model_relay::start", "reads the endpoint key", "whether a key exists: the worker checks it reaches the endpoint"),
     ("worker::published", "reads the endpoint key", "whether a key exists, for Settings"),
     ("config::CodexApi::fmt", "reads the endpoint key", "Debug output, which shows … instead of the key"),
+    ("run", "reads open", "the instance key check at startup (a fixed text, no credential)"),
+    ("config::Config::open_stored_secret", "reads open", "opens a stored secret with the active or previous instance key for its caller, whose own read is listed"),
     // The relay's own reads, on the worker.
     ("model_relay::forward", "reads open", "the relay calls the provider with the key from the worker"),
     ("model_relay::resume", "reads open", "the step's own run token (short-lived, bound to the step)"),
@@ -345,6 +354,7 @@ const READ_AND_SEND: &[(&str, &str, &str)] = &[
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -f {}\" , q (& file))", "no secret"),
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -f {}\" , q (keys_file))", "no secret"),
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -rf {dir} && mkdir -p {dir}/work {dir}/out\")", "no secret"),
+    ("run", "sends start ", "model_relay::start, the worker's own relay listener, not a sandbox"),
     ("jobs::run::attempt_tester", "sends exec & format ! (\"umask 077 && : > {}\" , q (keys_file))", "no secret"),
     // The tester's files (see WRITES); the project keys are the one secret among them.
     ("jobs::run::attempt_tester", "sends write_file keys_file", "the project's own service keys, never on forks"),

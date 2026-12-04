@@ -120,3 +120,5 @@ We support the hosted service only. Self-hosted instances get no help with setup
 [FSL-1.1-ALv2](LICENSE) (Functional Source License, Apache-2.0 future license). Versions up to v0.2.0: Apache-2.0.
 
 Web bundle notices are in `dist/web/licenses/` (`/licenses/` when served). The UI and Lite images carry the project license at `/app/LICENSE`. The orchestrator's dependency notices are under `/usr/local/share/doc/gespann-orchestrator/third-party/` in both the orchestrator and Lite images. Both images also carry the [Docker CLI license and notice](https://github.com/docker/cli/tree/v28.5.2) in `/usr/local/share/doc/docker-cli/`.
+
+Self-hosted operators can [rotate the instance secret](docs/self-host.md#rotate-the-instance-secret) and optionally sign out all browser sessions.

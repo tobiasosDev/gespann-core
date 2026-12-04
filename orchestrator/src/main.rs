@@ -66,6 +66,21 @@ async fn run() -> i32 {
             }
         }
     };
+    if !matches!(db.setting("secret_rotation_in_progress"), Ok(None)) {
+        log("error", "A credential migration is incomplete or its state could not be read. Finish offline migration before restarting.");
+        return 1;
+    }
+    match db.setting("session_secret_check") {
+        Ok(Some(sealed)) if cfg.open_stored_secret(&sealed).is_err() => {
+            log("error", "Could not open stored credentials. Set the worker's SESSION_SECRET and SESSION_SECRET_PREVIOUS to match the server, then restart.");
+            return 1;
+        }
+        Err(error) => {
+            log("error", &format!("could not read the instance secret check: {error:#}"));
+            return 1;
+        }
+        _ => {}
+    }
     let pool = sandbox::pool::Pool::from_config(&cfg);
     if pool.is_empty() {
         log("warn", "no sandbox provider configured: jobs stay queued; only the health endpoint runs");

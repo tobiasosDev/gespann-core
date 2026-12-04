@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Result};
 
-use crate::codex::{open, Agent, Provider};
+use crate::codex::{Agent, Provider};
 use crate::credential_note::{Class, Kind, Note};
 use crate::config::Config;
 use crate::journal::Journal;
@@ -233,7 +233,7 @@ pub async fn route(ctx: &Ctx, j: &Journal, step: &str, launch: &str, owner: i64,
             }
             // The key of the provider this job decided on. Missing: the step cannot start, with or without the relay.
             let sealed = ctx.db.agent_key(owner, agent.provider)?.ok_or_else(|| anyhow!("{}", agent.provider.missing_key()))?;
-            Secret::AgentKey(agent.provider, open(&ctx.cfg.session_secret, &sealed)?)
+            Secret::AgentKey(agent.provider, ctx.cfg.open_stored_secret(&sealed)?)
         }
     };
     Ok(match decide(&ctx.cfg, kind, secret) {

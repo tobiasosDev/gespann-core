@@ -448,7 +448,7 @@ async fn step_sign_in(ctx: &Ctx, owner_id: i64, step_ms: i64) -> Result<String> 
     const CODEX: &str = "codex";
     let current = || -> Result<(String, String)> {
         let sealed = ctx.db.codex_auth(owner_id)?.ok_or_else(|| anyhow!("Connect Codex in Settings first: the tester runs on your ChatGPT plan."))?;
-        let auth = open(&ctx.cfg.session_secret, &sealed)?;
+        let auth = ctx.cfg.open_stored_secret(&sealed)?;
         Ok((sealed, auth))
     };
     let ready = |auth: &str| step_ready(auth, now_ms(), step_ms);

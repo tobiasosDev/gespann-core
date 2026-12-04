@@ -881,7 +881,7 @@ pub fn resume(ctx: &Ctx, j: &Journal, step: &str, kind: &str) -> Result<Option<G
     if !active {
         return Err(RelayFault("the step's model relay token expired. Retry the run.".into()).into());
     }
-    let token = open(&ctx.cfg.session_secret, &sealed)?;
+    let token = ctx.cfg.open_stored_secret(&sealed)?;
     Ok(Some(Grant { url, token, provider, job: j.job_id, step: step.into(), db: ctx.db.clone() }))
 }
 

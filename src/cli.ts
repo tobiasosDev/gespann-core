@@ -273,6 +273,8 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
                                          (used by the orchestrator)
   shot <file.png>                        save a screenshot of the desktop (for the tester)
   progress <work>                        timestamp and save tester progress from JSON on stdin
+  repair-github-secret <field>           replace an overridden GitHub App field on the current key
+  rotate-secrets                         migrate stored credentials with the services stopped
   serve                                  run the gespann web service (see docs/self-host.md)
 
   lite start [--port 3737] [--root ~] [--source dir|git-url] [--build]
@@ -301,6 +303,18 @@ export async function main(argv: string[]): Promise<void> {
   if (cmd === "shot") {
     if (!screenshot(need(args._[1], "file"))) throw new Error("no screenshot tool worked (import, scrot, ffmpeg, xwd)");
     return say(resolve(args._[1] as string));
+  }
+  if (cmd === "repair-github-secret") {
+    const { repairGithubSecret } = await import("./server/rotate-secrets.ts");
+    const { loadConfig } = await import("./server/config.ts");
+    repairGithubSecret(loadConfig(), need(args._[1], "GitHub App field"));
+    return say("Stored GitHub App field replaced.");
+  }
+  if (cmd === "rotate-secrets") {
+    const { migrateSecrets } = await import("./server/rotate-secrets.ts");
+    const { loadConfig } = await import("./server/config.ts");
+    const rows = migrateSecrets(loadConfig());
+    return say(`Stored credential rotation complete. Updated ${rows} encrypted rows.`);
   }
   if (cmd === "serve") return (await import("./server/main.ts")).serve();
   if (cmd === "mirror") return cmdMirror(args);

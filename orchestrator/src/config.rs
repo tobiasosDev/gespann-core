@@ -139,6 +139,7 @@ pub struct Config {
     pub data_dir: String,
     pub db_path: String,
     pub session_secret: String,
+    pub previous_session_secret: Option<String>,
     /// "docker", "ssh", "remote" or "" for none: everyone's provider, unless `sandbox_provider_by_user` names them.
     pub sandbox_provider: String,
     /// `SANDBOX_PROVIDER_BY_USER`: lower-case GitHub login → provider spec.
@@ -185,6 +186,13 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn open_stored_secret(&self, sealed: &str) -> Result<String> {
+        crate::codex::open(&self.session_secret, sealed).or_else(|error| {
+            let Some(previous) = &self.previous_session_secret else { return Err(error) };
+            crate::codex::open(previous, sealed)
+        })
+    }
+
     pub fn from_env() -> Result<Config> {
         Self::from(|k| std::env::var(k).ok())
     }
@@ -338,6 +346,7 @@ impl Config {
             base_url,
             data_dir,
             session_secret,
+            previous_session_secret: env("SESSION_SECRET_PREVIOUS").filter(|s| !s.is_empty()),
             sandbox_provider,
             sandbox_provider_by_user,
             docker,
@@ -520,6 +529,18 @@ mod tests {
         let dir = tempfile::tempdir()?;
         Config::from(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
             .or_else(|| (k == "DATA_DIR").then(|| dir.path().display().to_string())))
+    }
+
+    #[test]
+    fn during_rotation_the_worker_reads_both_secrets() {
+        let cfg = Config {
+            session_secret: "active".into(),
+            previous_session_secret: Some("previous".into()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.open_stored_secret(&crate::codex::seal("active", "new data")).unwrap(), "new data");
+        assert_eq!(cfg.open_stored_secret(&crate::codex::seal("previous", "old data")).unwrap(), "old data");
+        assert!(cfg.open_stored_secret(&crate::codex::seal("other", "unreadable")).is_err());
     }
 
     #[test]

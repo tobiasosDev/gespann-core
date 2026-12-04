@@ -16,7 +16,7 @@ use futures::future::BoxFuture;
 use rusqlite::{types::Value, OptionalExtension};
 use serde_json::{json, Value as Json};
 
-use crate::codex::{login_progress, open, seal, Backoff, Provider, ACCESS_MARGIN_MS};
+use crate::codex::{login_progress, seal, Backoff, Provider, ACCESS_MARGIN_MS};
 use crate::codex_refresh::RenewError;
 use crate::db::{opt_text, text, Db, Fields};
 use crate::credential_note::Note;
@@ -142,7 +142,7 @@ pub async fn fresh_grok_auth(ctx: &Ctx, owner_id: i64, step_ms: i64) -> Result<S
     const GROK: &str = "grok";
     let current = || -> Result<(String, String)> {
         let sealed = ctx.db.grok_auth(owner_id)?.ok_or_else(|| anyhow!("Sign in with xAI or add an xAI API key in Settings first: the tester runs in the Grok CLI on it."))?;
-        let auth = open(&ctx.cfg.session_secret, &sealed)?;
+        let auth = ctx.cfg.open_stored_secret(&sealed)?;
         Ok((sealed, auth))
     };
     let now = || chrono::Utc::now().timestamp_millis();

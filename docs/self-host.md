@@ -594,3 +594,28 @@ Subscribe the GitHub App to Repository (repository Metadata: read), Member, Memb
 If a PR or comment arrives before a repository move is confirmed, gespann gives the lookup two seconds. If GitHub is unavailable, it uses the stored connection and retries the lookup in the background. If that retry finds a new connection, gespann also retries the PR event when the old connection failed.
 
 An operator can immediately revoke a user’s browser sessions, MCP credentials and stored repository access with `POST /ops/users/<numeric-github-user-id>/revoke` using the operator bearer token. A subsequent sign-in starts again with current GitHub permissions.
+
+## Rotate the instance secret
+
+1. Upgrade every server and worker on the existing key. A rolling deploy keeps
+   the existing session format. Rotation and revocation require an operator command.
+2. Back up the database with its key. Stop all servers, workers and other SQLite
+   clients. Keep them stopped until maintenance succeeds. The command needs
+   exclusive database access across every batch. Do not roll back to an older
+   binary after migration without restoring its matching backup.
+3. Give the maintenance process the normal database path, the new `SESSION_SECRET`
+   and the old `SESSION_SECRET_PREVIOUS`. A generated secret lives in
+   `.session-secret` beside the database. Run `gespann rotate-secrets`.
+   A normal restart respects GitHub App environment overrides. If maintenance
+   identifies a dormant unreadable field, restore its matching key or replace
+   that stored field on the current key using `gespann repair-github-secret privateKey`
+   (also accepts `webhookSecret` and `clientSecret`). Run this with the working
+   override while the existing services are still online, then retry maintenance.
+4. If interrupted, rerun with the same two keys. Keep both with any intermediate
+   backup. The command checks every encrypted row with the active key before
+   reporting completion. Restart the upgraded server and workers with the new
+   key and remove the previous key. Check a stored tester login and GitHub App.
+5. Migration hashes existing and future browser session identifiers. To also
+   revoke all browser sessions, OAuth codes, access tokens and refresh grants,
+   set a fresh `BROWSER_SESSION_REVOCATION_ID` for the maintenance command.
+   Personal API tokens remain valid and can be revoked individually in Settings.

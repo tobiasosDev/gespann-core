@@ -1,4 +1,5 @@
 import { writeSync } from "node:fs";
+import { validateStoredSecrets } from "./rotate-secrets.ts";
 import { serve as listen } from "@hono/node-server";
 import { createApp, drainWebhooks, githubApp, sealStoredGithubApp, startCiRecovery } from "./app.ts";
 import { loadConfig } from "./config.ts";
@@ -20,6 +21,7 @@ import { startMediaSweep } from "./retention.ts";
 export async function serve(): Promise<void> {
   const config = loadConfig();
   const db = new Db(config.dbPath);
+  validateStoredSecrets(config, db);
   // Projects added before their owner connected an agent start their setup now.
   for (const { id } of db.sql.prepare(`select id from users where ${AGENT_READY}`).all() as { id: number }[]) db.autoSetup(id);
   if (sealStoredGithubApp(config, db)) console.log(JSON.stringify({ level: "info", message: "github app: its private key and secrets are now sealed with SESSION_SECRET" }));
@@ -59,6 +61,7 @@ export async function serve(): Promise<void> {
   if (!config.lite) startMediaSweep({ db, github, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });
   const server = listen({ fetch: app.fetch, port: config.port, hostname: config.bindHost }, (info) => {
     console.log(JSON.stringify({ level: "info", message: `gespann listening on ${info.port}`, baseUrl: config.baseUrl }));
+
   });
   let stopping = false;
   const stop = () => {

@@ -10,6 +10,8 @@ export interface Config {
   dataDir: string;
   dbPath: string;
   sessionSecret: string;
+  previousSessionSecret?: string;
+  browserSessionRevocationId?: string;
   /** Startup allows a generated secret only for a loopback development instance. */
   usesGeneratedSessionSecret: boolean;
   /** `SERVER_MODULE`: path of a module that adds pages and a say over jobs; "" for none. */
@@ -88,6 +90,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dataDir,
     dbPath,
     sessionSecret: usesGeneratedSessionSecret ? localSessionSecret(dbPath) : explicitSecret,
+    previousSessionSecret: env.SESSION_SECRET_PREVIOUS || undefined,
+    browserSessionRevocationId: env.BROWSER_SESSION_REVOCATION_ID?.trim() || undefined,
     usesGeneratedSessionSecret,
     serverModule: (env.SERVER_MODULE ?? "").trim(),
     mediaRetentionDays,
