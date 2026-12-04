@@ -48,15 +48,19 @@ const cases = [
     },
   },
   {
-    name: "PASS", outcomes: ["PASS"], conclusion: "success",
+    name: "legacy runner PASS without a manifest", outcomes: ["PASS"], conclusion: "success",
     assertPublished(w) {
       const log = w.job().log;
+      assert.match(log, /Runner supplied no proof manifest/);
       assert.doesNotMatch(log, /finish did not confirm teardown|the copy did not go down cleanly/);
       assert.match(log, /verdict judged and copy down/);
       assert.match(w.sb.prepares[0]?.command ?? "", /--recipe \/home\/user\/gespann\/project\/verify\.yml\b/);
       assert.doesNotMatch(log, /recipe: \.gespann\/verify\.yml of this PR/);
     },
   },
+  { name: "manifest PASS with a nested and a reserved name", outcomes: ["PASS"], manifest: "present", conclusion: "success" },
+  { name: "manifest missing cited screenshot", outcomes: ["PASS"], manifest: "missing", conclusion: "neutral" },
+  { name: "manifest FAIL", outcomes: ["FAIL"], manifest: "present", conclusion: "neutral" },
   { name: "FAIL with the gate off", outcomes: ["FAIL"], conclusion: "neutral" },
   { name: "tester crash without a verdict", outcomes: ["crash"], conclusion: "neutral" },
   {
@@ -255,7 +259,25 @@ test("signed GitHub webhook through the real server and worker", { concurrency: 
       await scenario.midRun(w, { server, worker });
     }
     if (scenario.failPublication) await assertRetry(t, w);
-    else await assertReport(w, scenario.outcomes.at(-1), scenario.conclusion, scenario.checkHistory);
+    else if (scenario.manifest) {
+      await finishedJob(w);
+      const run = w.run();
+      const judged = JSON.parse(run.verdict);
+      const missing = scenario.manifest === "missing";
+      assert.equal(run.outcome, missing ? "BLOCKED" : scenario.outcomes[0]);
+      assert.deepEqual(checkHistory(w, run.head), history(run.head, scenario.conclusion));
+      assert.equal(w.gh.comments.length, 1);
+      // The worker publishes a nested screenshot under its flattened path, a reserved name under a new one, and drops
+      // a citation that never arrived (the problems name it).
+      assert.deepEqual(judged.verdict.proof, missing ? ["nested--cart.png"] : ["nested--cart.png", "file-1.png"]);
+      if (missing) assert.match(w.gh.comments[0], /Proof incomplete[\s\S]*file-0\.png/);
+      const expected = [png, Buffer.concat([png, Buffer.from("second")])];
+      for (const [i, file] of judged.verdict.proof.entries()) {
+        const response = await fetch(`${w.origin}/proof/${run.token}/${file}`);
+        assert.equal(response.status, 200);
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()), expected[i]);
+      }
+    } else await assertReport(w, scenario.outcomes.at(-1), scenario.conclusion, scenario.checkHistory);
     assert.equal(w.gh.checks.size, w.gh.pr.head.sha === a ? 1 : 2);
     scenario.assertSteps?.(w);
     scenario.assertPublished?.(w);

@@ -21,4 +21,5 @@ steps:
   - key: orchestrator
     label: Orchestrator (Rust)
     command: .buildkite/jobs/orchestrator.sh
-    timeout_in_minutes: 20
+    # Includes a build of the release before the proof manifest (bade2dc3) for the mixed-version tests.
+    timeout_in_minutes: 30

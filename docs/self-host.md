@@ -140,9 +140,25 @@ Restarting or redeploying either service never loses a job. Every long step runs
 
 Three parts change version separately: the UI server, the orchestrator, and the runner (the `gespann` CLI inside each sandbox). The orchestrator installs the runner into every new sandbox from `GESPANN_REF`, default `main`. Without a pin, a change merged into `main` reaches your sandboxes at once, while your server and orchestrator keep the version you deployed until your next deploy, possibly for days.
 
-Pin `GESPANN_REF` to the release you deploy (a tag or a commit), and move it with each deploy, after the server and the orchestrator.
+Pin `GESPANN_REF` to the release you deploy (a tag or a commit), and move it with each deploy, after the server and the orchestrator. Lite bundles its runner and needs no pin.
 
-Server and orchestrator can be upgraded in either order for CI decisions: a newer orchestrator falls back to the older server's `/await-checks`. An older orchestrator gets that same answer from a newer server, which applies the wait or the skip itself, so a red CI or a BLOCKED result still ends the run.
+Server and orchestrator can be upgraded in either order:
+
+- **CI decisions.** A newer orchestrator falls back to the older server's `/await-checks`. An older orchestrator gets that same answer from a newer server, which applies the wait or the skip itself, so a red CI or a BLOCKED result still ends the run.
+- **Proof.** Only the orchestrator decides whether cited proof arrived ([Collecting proof](recipe.md#collecting-proof)); the server publishes what it saved, whichever version it is. A current orchestrator gives the guarantee with any server and any runner (with an older runner it checks names, not bytes). An older orchestrator gives the previous behaviour with any runner: without `--proof-manifest=1` the current runner is the previous one.
+
+What a run ends as (`*`: PASS although a cited file never reached the server, the previous behaviour):
+
+| Cited proof | current orchestrator, current runner | current orchestrator, older runner | older orchestrator, current runner | all older |
+|---|---|---|---|---|
+| Top-level files | PASS | PASS | PASS | PASS |
+| A file in a subfolder | PASS | FAIL | FAIL | FAIL |
+| Missing when the verdict is judged | BLOCKED | FAIL | FAIL | FAIL |
+| Lost between judging and collection | BLOCKED | BLOCKED | PASS* | PASS* |
+| A non-image file | PASS | BLOCKED | PASS* | PASS* |
+| Two different screenshots with the same thumbnail | PASS | PASS | PASS* | PASS* |
+
+So deploy the orchestrator to get the guarantee; the server and the runner pin can follow in any order. Runs saved before keep their result: rerun one to check it again.
 
 Keep the shared `DATA_DIR` and session secret across upgrades. Schema changes are applied automatically.
 

@@ -214,6 +214,9 @@ impl Sandboxes for FakeSandboxes {
             } else {
                 ok("{\"ok\":true,\"timeout\":30,\"prompt\":null}\n")
             }
+        } else if command.contains("for f in * .[!.]*") {
+            // The tester's output folder holds every screenshot these verdicts cite; the worker requires each one.
+            ok(&["a.png", "b.png", "login.png", "cart.png", "total.png", "base-total.png", "first-cart.png", "first-login.png"].map(|f| format!("3 {f}\n")).concat())
         } else if command.contains("curl -s -o /dev/null") {
             ok("200")
         } else if command.contains("git cat-file -e HEAD:.gespann/verify.yml") {

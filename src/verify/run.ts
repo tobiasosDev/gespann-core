@@ -1,4 +1,5 @@
 import { localSpan, snapshotTimings } from "./timings.ts";
+import { writeProofManifest } from "./proof-files.ts";
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -995,7 +996,12 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   return errors;
 }
 
-export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): Promise<Finished> {
+/**
+ * `manifest`: the worker passed `--proof-manifest=1` because it collects proof by the manifest and decides on it
+ * itself. Then cited files are not checked here: finish lists them with size and SHA-256 in the manifest, nested
+ * paths included. Without it, finish is the previous runner, unchanged.
+ */
+export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, manifest = false): Promise<Finished> {
   mkdirSync(ctx.work, { recursive: true });
   const timing = snapshotTimings(ctx.work);
   useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
@@ -1027,7 +1033,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
     const progress = readIfPresent(join(ctx.work, "progress.json"));
     judged = judge(
       readIfPresent(file) ?? null,
-      (f) => proofOk(join(ctx.out, f)),
+      manifest ? null : (f) => proofOk(join(ctx.out, f)),
       issues.map((i) => i.ref),
       flagKeys(ctx),
       images.map((i) => i.file),
@@ -1057,6 +1063,15 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   if (access.length) judged.access = access;
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
+  if (manifest) {
+    try {
+      judged.proofManifest = await writeProofManifest(ctx.out, judged.verdict);
+      if (judged.proofManifest.signatureOnly) log(ctx, "Image decoder unavailable; checked image signatures and sizes instead.");
+    } catch (err) {
+      // Without a manifest the worker collects as before and still requires every cited file.
+      log(ctx, `Could not write the proof manifest: ${String(err)}`);
+    }
+  }
   const result: Finished = { judged, alongside, outcome, teardownErrors };
   writeJson(join(ctx.work, "result.json"), { ...result, timing: timing.result() });
   return result;

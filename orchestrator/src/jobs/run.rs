@@ -4,7 +4,7 @@
 //! tester put down to the base branch (`pre_existing`) then runs on a copy of the base without the PR:
 //! the mark stays only when it fails there the same way.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, quarantine_teardown, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
+use super::proof::{self, Manifest, MAX_FILE, MAX_FILES};
 use super::repair::{keep_fixed, repair};
 use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
@@ -87,21 +88,39 @@ async fn keep_first(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, ca
 /// screen size. False when any did not come over.
 async fn copy_proof(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, carried: &[String]) -> bool {
     let sb = cx.sb();
-    let safe = |f: &&String| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    let safe = |f: &&String| !f.contains(['\\', '\0', '\r', '\n']) && f.split('/').all(|p| !p.is_empty() && !p.starts_with('.'));
     let mut ok = carried.iter().all(|f| safe(&f));
     let copy: Vec<String> = carried
         .iter()
         .filter(safe)
         .map(|f| {
-            // With the mirror, its cut-outs per screen size come along (`<stem>.size-<id>.<ext>`).
+            let dest = format!("{prefix}{f}");
             let (stem, ext) = f.rsplit_once('.').unwrap_or((f.as_str(), ""));
-            format!(
-                "cp -f {} {} 2>&1 || fail=1; for s in {}.size-*.{ext}; do [ -e \"$s\" ] || continue; cp -f \"$s\" {}\"${{s##*/}}\" 2>&1 || fail=1; done",
-                q(&format!("{from}/{f}")),
-                q(&format!("{to}/{prefix}{f}")),
-                q(&format!("{from}/{stem}")),
-                q(&format!("{to}/{prefix}"))
-            )
+            let (parent, leaf) = f.rsplit_once('/').unwrap_or(("", f));
+            let dest_parent = dest.rsplit_once('/').map_or(to.to_owned(), |(parent, _)| format!("{to}/{parent}"));
+            let dest_prefix = if parent.is_empty() { format!("{to}/{prefix}") } else { format!("{dest_parent}/") };
+            let source = q(&format!("{from}/{f}"));
+            let target = q(&format!("{to}/{dest}"));
+            let mut guards = vec![];
+            for (base, path, create) in [(from, f.as_str(), false), (to, dest.as_str(), true)] {
+                let mut base = base.to_string();
+                let mut parts = path.split('/').peekable();
+                while let Some(part) = parts.next() {
+                    if parts.peek().is_none() { break; }
+                    base.push('/');
+                    base.push_str(part);
+                    guards.push(format!("[ ! -L {0} ] || exit 1", q(&base)));
+                    if create { guards.push(format!("mkdir -p {} || exit 1", q(&base))); }
+                }
+            }
+            guards.push(format!("[ -f {source} ] && [ ! -L {source} ] && [ ! -L {target} ] && cp -f {source} {target} 2>&1 || fail=1"));
+            if leaf.contains('.') {
+                guards.push(format!(
+                    "for s in {}.size-*.{}; do [ -f \"$s\" ] && [ ! -L \"$s\" ] || continue; d={}\"${{s##*/}}\"; [ ! -L \"$d\" ] && cp -f \"$s\" \"$d\" 2>&1 || fail=1; done",
+                    q(&format!("{from}/{stem}")), q(ext), q(&dest_prefix)
+                ));
+            }
+            guards.join("; ")
         })
         .collect();
     if !copy.is_empty() {
@@ -461,22 +480,83 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     }
     // A run with merge conflicts tested nothing, so it has no outcome rather than a FAIL.
     let conflict = db.run(run.id)?.and_then(|r| r.conflict);
-    let outcome = if conflict.is_some() { None } else { Some(a.outcome.clone()) };
+    let mut outcome = if conflict.is_some() { None } else { Some(a.outcome.clone()) };
     // Several screen sizes: the same page at two sizes can look alike on a small thumbnail, and each size needs its own proof.
     // A tested feature flag too: its off and on screenshots often differ in one button and are shown side by side.
     let sizes = viewports_of(&web_viewports(&db.project(p.id)?.unwrap_or_else(|| p.clone()))).len();
     let out = format!("{dir}/out");
     let dedupe = sizes < 2 && !tests_a_flag(a.judged.as_ref());
     let first_out = format!("{first_dir}/out");
-    let col: Collected = cx.jr.step("collect", || collect(cx, b, run, &out, &first_out, dedupe)).await?;
+    let manifest = a.judged.as_ref().filter(|j| j.get("proofManifest").is_some());
+    let dir_on_host = std::path::PathBuf::from(&cx.ctx.cfg.data_dir).join("runs").join(run.id.to_string());
+    let col: Collected = if let Some(j) = manifest {
+        let plan: Manifest = cx.jr.step("proof.plan", || async {
+            match proof::finalized(cx, b, &dir, &first_dir, j).await {
+                Ok(plan) => Ok(plan),
+                Err(e) => {
+                    cx.log(&format!("could not refresh late artifacts: {e}; using the tester’s proof manifest"));
+                    Ok(serde_json::from_value(j["proofManifest"].clone())?)
+                }
+            }
+        }).await?;
+        let previous: Option<Collected> = db.step_get(cx.job.id, "collect")?.map(|s| serde_json::from_str(&s)).transpose()?;
+        let deadline = cx.jr.step("proof.retry_until", || async { Ok(chrono::Utc::now().timestamp() + 300) }).await?;
+        match previous {
+            Some(col) if col.complete || cx.jr.step_done("finished")? || chrono::Utc::now().timestamp() >= deadline => col,
+            _ => {
+                let mut plan = plan;
+                let mut files = plan.collect(cx.sb(), &b.id, &out, &format!("{first_dir}/out"), &dir_on_host).await?;
+                for reason in plan.omissions() { cx.log(&format!("Proof omitted: {reason}")); }
+                files.extend(public_references(&dir_on_host)?);
+                let col = Collected { complete: plan.complete(), manifest: Some(plan), files, alias: BTreeMap::new() };
+                db.step_put(cx.job.id, "collect", &serde_json::to_string(&col)?)?;
+                col
+            }
+        }
+    } else {
+        // An older runner, or one that could not write its manifest: collected as before, but a cited screenshot is
+        // never merged into a look-alike, so the check below sees whether each one arrived.
+        let cited: HashSet<String> = a.judged.as_ref().map(proof::cited).unwrap_or_default().into_iter().collect();
+        cx.note("proof.legacy", "Runner supplied no proof manifest; collecting as before and requiring every cited file.").await;
+        cx.jr.step("collect", || collect(cx, b, run, &out, &first_out, dedupe, &cited)).await?
+    };
     if cancelled() {
         return stop(cx, b, run).await;
     }
-    if col.complete {
-        drop_proof(cx, b, run).await?;
+    let mut files = col.files;
+    // The decision, once, from what this worker copied: a PASS whose cited files did not all arrive is BLOCKED.
+    let judged = match (&col.manifest, a.judged) {
+        (Some(manifest), Some(j)) => {
+            let judged = manifest.decide(&j);
+            // The downloadable verdict.json is the decided one; the tester's own is tester-verdict.json.
+            if judged["verdict"].is_object() {
+                match tokio::fs::write(dir_on_host.join("verdict.json"), format!("{:#}\n", judged["verdict"])).await {
+                    Ok(()) => files.push("verdict.json".into()),
+                    Err(e) => cx.log(&format!("could not publish verdict.json: {e}")),
+                }
+            }
+            Some(judged)
+        }
+        (None, Some(j)) => {
+            let mut judged = with_aliases(&j, &col.alias);
+            let missing: Vec<(String, String)> = proof::cited(&judged).into_iter().filter(|p| !files.contains(p))
+                .map(|p| (p, "gespann could not copy it from the sandbox".into())).collect();
+            if proof::require(&mut judged, &missing) && files.iter().any(|f| f == "verdict.json") {
+                if let Err(e) = tokio::fs::write(dir_on_host.join("verdict.json"), format!("{:#}\n", judged["verdict"])).await {
+                    cx.log(&format!("could not publish verdict.json: {e}"));
+                }
+            }
+            Some(judged)
+        }
+        (_, None) => None,
+    };
+    if outcome.as_deref() == Some("PASS") && judged.as_ref().is_some_and(|j| j["outcome"] == "BLOCKED") {
+        outcome = Some("BLOCKED".into());
     }
-    let judged = a.judged.map(|j| with_aliases(&j, &col.alias));
-    let (judged, files, unread) = (&judged, &col.files, pr.as_ref().and_then(|c| c.unread.as_ref()));
+    for problem in judged.as_ref().and_then(|j| j["problems"].as_array()).into_iter().flatten().filter_map(Value::as_str).filter(|p| p.starts_with("Missing proof")) {
+        cx.log(&format!("✗ {problem}"));
+    }
+    let (judged, files, unread) = (&judged, &files, pr.as_ref().and_then(|c| c.unread.as_ref()));
     cx.jr
         .step("finished", || async move {
             // A verdict without the issue goals says why, on the run page and over MCP.
@@ -504,6 +584,9 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
             }
         })
         .await?;
+    if col.complete || col.manifest.is_some() {
+        drop_proof(cx, b, run).await?;
+    }
     // Without a recipe to keep, the sandbox goes before the report: the next job may want it.
     if keep.is_none() {
         stop_sandbox(cx, b).await;
@@ -620,7 +703,7 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
             continue;
         }
         let dir = format!("{}/runs/{id}", b.gespann);
-        let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {head} --base {} --run {id} --dir {dir} --wait 0", b.repo, b.recipe, run.pr, run.base));
+        let command = with_env(b, &format!("cd {} && {FINISH} --recipe {} --pr {} --head {head} --base {} --run {id} --dir {dir} --wait 0", b.repo, b.recipe, run.pr, run.base));
         let result = long(cx, b, &format!("stop.{id}"), &command, Duration::from_secs(20 * 60), &never).await.and_then(|r| confirm_teardown(&r, Some(&id)));
         if let Err(e) = result {
             quarantine_teardown(cx, b, &command, Some(&id))?;
@@ -862,7 +945,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         Ok(())
     }).await;
     let wait = if cx.stopped() { 0 } else { 600 };
-    let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}", b.repo, b.recipe, run.pr, run.head, run.base));
+    let command = with_env(b, &format!("cd {} && {FINISH} --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}", b.repo, b.recipe, run.pr, run.head, run.base));
     let cancelled = || cx.stopped();
     // Always tear down the copy. A takeover must rejudge if it can now deliver the saved plan.
     let finish_key = k(if saved_plan.is_ok() { "finish" } else { "finish.without-plan" });
@@ -889,7 +972,18 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     if let (true, Some(videos_secs)) = (recording, videos_secs) {
         cx.log(&format!("verdict judged and copy down after {verdict_secs} s; the videos took {videos_secs} s alongside"));
     }
-    let result = sb.read_file(&b.id, &format!("{dir}/work/result.json")).await.ok().flatten();
+    let key = k("result.snapshot");
+    let result = if let Some(saved) = cx.ctx.db.step_get(cx.job.id, &key)? {
+        Some(saved)
+    } else {
+        let result = sb.read_file(&b.id, &format!("{dir}/work/result.json")).await.ok().flatten();
+        if let Some(raw) = &result {
+            if serde_json::from_str::<Value>(raw).is_ok_and(|r| !r["judged"]["proofManifest"].is_null()) {
+                cx.ctx.db.step_put(cx.job.id, &key, raw)?;
+            }
+        }
+        result
+    };
     let clean = match confirm_teardown(&fin, Some(gid)) {
         Ok(()) => true,
         Err(e) => {
@@ -1316,10 +1410,6 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     Ok(())
 }
 
-const MAX_FILE: u64 = 100 * 1024 * 1024;
-/// Files of a run kept at most. With the mirror, each screenshot and video comes with one cut-out per size.
-const MAX_FILES: usize = 120;
-
 /// The part of the recording that shows what the PR changes; the run page and PR comment lead with it.
 const CLIP: &str = "change.mp4";
 
@@ -1364,6 +1454,8 @@ fn is_video(f: &str) -> bool {
 /// gone does not copy again.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Collected {
+    #[serde(default)]
+    manifest: Option<Manifest>,
     files: Vec<String>,
     alias: BTreeMap<String, String>,
     complete: bool,
@@ -1371,7 +1463,11 @@ struct Collected {
 
 /// Copies the run's proof to the server. Screenshots of the same screen are copied once; `alias`
 /// maps each skipped one to the screenshot that was kept.
-async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, dedupe: bool) -> Result<Collected> {
+/// This worker collects proof by the runner's manifest, so it asks for one. A runner without the argument behaves as
+/// the previous release (no manifest, proof judged for the previous collector); an older runner ignores it.
+const FINISH: &str = "gespann verify finish --proof-manifest=1";
+
+async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, dedupe: bool, cited: &HashSet<String>) -> Result<Collected> {
     const PROXY_EVENTS: &str = "proxy-events.jsonl";
     const FIRST_PROXY_EVENTS: &str = "first-proxy-events.jsonl";
     let sb = cx.sb();
@@ -1386,7 +1482,8 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     // A tester's file must not replace an image of the PR or its issues on the server.
     let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json" || f == PROXY_EVENTS)).collect();
     // The GIF of the tester's path is no screenshot: it never stands in for one.
-    let images: Vec<String> = all.iter().filter(|f| is_image(f) && *f != GIF).cloned().collect();
+    // A cited screenshot is always copied itself, never replaced by a look-alike.
+    let images: Vec<String> = all.iter().filter(|f| is_image(f) && *f != GIF && !cited.contains(*f)).cloned().collect();
     let thumbs = if dedupe && !images.is_empty() { sb.exec(&b.id, &format!("cd {} && {{ {}; }}", q(out), thumb_command(&images)), 120).await.ok() } else { None };
     let alias = same_screens(&parse_thumbs(thumbs.as_ref().map_or("", |t| t.stdout.as_str())));
     if !alias.is_empty() {
@@ -1427,10 +1524,14 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     }
     let complete = ls.exit_code == Some(0) && saved.len() == names.len();
     // The images the tester compared the copy with are kept with the run, so the run page and the comment show both.
-    let mut refs: Vec<String> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|f| is_reference(f)).collect();
+    saved.extend(public_references(std::path::Path::new(&dir))?);
+    Ok(Collected { complete, files: saved, alias, manifest: None })
+}
+
+fn public_references(dir: &std::path::Path) -> Result<Vec<String>> {
+    let mut refs: Vec<String> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|f| is_reference(f)).collect();
     refs.sort_by_key(|f| f.trim_start_matches("reference-").split('.').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(u32::MAX));
-    saved.extend(refs);
-    Ok(Collected { complete, files: saved, alias })
+    Ok(refs)
 }
 
 /// The server now has the proof: the sandbox's copy of it goes, of both attempts, and a recording a
