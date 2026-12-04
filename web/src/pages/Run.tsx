@@ -786,6 +786,11 @@ export function Run({ id }: { id: number }) {
       {r.tracker_notice && (
         <Card className="mb-4 px-4 py-3 text-body">{r.tracker_notice}</Card>
       )}
+      {r.access_mode === "legacy-worker" && (
+        <Card className="mb-4 border-warn/40 px-4 py-3 text-body">
+          Key rules from the pull request applied to this run: the worker that ran it is older than the server, so the pull request's own recipe decided which stored keys it used and where they went. This stays so until the worker is upgraded.
+        </Card>
+      )}
       {r.error && <Log text={r.error} className="mb-4 border-bad/40 text-bad" />}
       {r.publicationError && <Log text={r.publicationError} className="mb-4 border-bad/40 text-bad" />}
       {r.verdict?.problems.length ? (

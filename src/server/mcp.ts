@@ -1,4 +1,5 @@
 import { filterArtifact, filterEvidence } from "../verify/output.ts";
+import { managesAccess } from "./access-policy.ts";
 import { runSpans } from "./timings.ts";
 import { retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { GrantCheckError, permits, roleNeeded } from "./roles.ts";
@@ -604,7 +605,11 @@ const TOOLS: Tool[] = [
       const existing = d.db.projectByRepoId(repo.repo_id);
       if (!existing && repo.role !== "manage") throw new ToolError(roleNeeded.add);
       const id = existing?.id ?? d.db.createProject({ owner_id: user, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
-      if (!existing) d.db.autoSetup(user);
+      // Adding the project asks for its first setup: recorded, so its list counts as the owner's approval (docs/access.md).
+      if (!existing) {
+        d.db.updateProject(id, { setup_request_by: user });
+        d.db.autoSetup(user);
+      }
       const p = d.db.project(id) as Project;
       return json({ added: !existing, project_id: p.id, repo: p.repo, setup: p.setup, url: projectUrl(d, p), next: nextFor(d, user, p) });
     },
@@ -681,10 +686,8 @@ const TOOLS: Tool[] = [
       }
       if (p.setup === "ready") throw new ToolError(`${p.repo} is already prepared; a person starts a new setup on the project page (${projectUrl(d, p)})`);
       const busy = p.setup === "running" || p.setup === "queued";
-      if (!busy) {
-        d.db.updateProject(p.id, { setup: "queued", setup_error: null });
-        d.db.enqueue(p.id, "setup");
-      }
+      // A manager's setup approves its access list while none is approved (docs/access.md#who-approves-the-list).
+      if (!busy) d.db.startSetup(p.id, !("operator" in v) && managesAccess(d.db, p, v.userId) ? v.userId : null);
       return json({ started: !busy, repo: p.repo, setup: busy ? p.setup : "queued", next: `the setup takes several minutes; follow it with setup_status and repo ${p.repo}` });
     },
   },

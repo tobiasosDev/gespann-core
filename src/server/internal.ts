@@ -3,6 +3,9 @@ import { outputFilter } from "../verify/output.ts";
 import { seal } from "./openrouter.ts";
 import { openStoredSecret } from "./rotate-secrets.ts";
 import { assignedRoute, workerAssignment } from "./assignment.ts";
+import { managesAccess, PolicyUnavailable, projectAccessPolicy } from "./access-policy.ts";
+import { noteWorker } from "./worker-protocol.ts";
+import { ACCESS_FORMAT, ACCESS_FORMAT_HEADER } from "../verify/access.ts";
 import { checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { readPrState } from "./pulls.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -10,7 +13,7 @@ import { join } from "node:path";
 import type { Context, Hono } from "hono";
 import type { AppDeps, Env } from "./app.ts";
 import { isLoopbackHostname } from "./config.ts";
-import type { Db, OrchestratorBeat, Project, Run } from "./db.ts";
+import type { Db, Job, OrchestratorBeat, Project, Run } from "./db.ts";
 import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, withPrLock } from "./gate.ts";
 import { sameRepository } from "./fork.ts";
 import { GithubError } from "./github.ts";
@@ -281,6 +284,18 @@ function isOwnProof(baseUrl: string, u: URL): boolean {
 
 export function mountInternal(app: Hono<Env>, d: AppDeps): void {
   const { db, config } = d;
+  /** The approved key policy of one run (docs/access.md#which-policy-a-run-uses). Throws PolicyUnavailable. */
+  const policyOf = (found: { p: Project; run: Run }, signal: AbortSignal) => {
+    db.settleFirstSetup(found.p.id);
+    const p = db.project(found.p.id) ?? found.p;
+    const { run } = found;
+    const hold = db.hold(p.id, run.pr);
+    // A manager approved this exact head's access list with the documented comment (app.ts onIssueComment).
+    const head = !p.source && !run.fork && hold?.test_head === run.head && hold.access_owner !== null && managesAccess(db, p, hold.access_owner)
+      ? { by: db.user(hold.access_owner)?.login ?? hold.test_by ?? "a project manager" }
+      : null;
+    return projectAccessPolicy(p, run, db.accessKeys(p.id).map((k) => k.name), head, d.github, config.liteRoot, (id) => db.user(id)?.login, (target) => db.pinAccessBase(run.id, target), `${config.baseUrl}/projects/${p.id}`, signal);
+  };
   if (config.usesGeneratedSessionSecret) {
     app.use("/internal/*", async (c, next) => {
       // Check Host itself: the request URL and forwarded headers can come from a proxy.
@@ -508,11 +523,26 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }
   });
 
+  app.get("/internal/runs/:id/access-policy", async (c) => {
+    const found = runOf(c);
+    if (!found) return notFound(c, "run");
+    try {
+      return c.json(await policyOf(found, AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(10_000)])));
+    } catch (err) {
+      if (err instanceof PolicyUnavailable) return c.json({ error: err.message }, err.status);
+      throw err;
+    }
+  });
+
   app.get("/internal/runs/:id/context", async (c) => {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
+    // A worker from before the approved key policy sends no ACCESS_FORMAT: its run goes on exactly as
+    // before, and the run, the Setup page and the server log say that the policy is not in force.
+    noteWorker(db, c.req.header(ACCESS_FORMAT_HEADER), found.run.id);
+    // `accessFormat` tells a current worker that this server serves the approved key policy.
     // The calling agent's summary stands in for the PR text; a local branch links no issues.
-    if (found.p.source) return c.json({ prText: liteContext(found.run), issues: [], issuesMd: "", references: [], unread: null });
+    if (found.p.source) return c.json({ prText: liteContext(found.run), issues: [], issuesMd: "", references: [], unread: null, accessFormat: ACCESS_FORMAT });
     try {
       const linear = found.run.fork === 1 ? null : linearKeyOf(d, found.p);
       const jira = found.run.fork === 1 ? null : jiraOf(d, found.p);
@@ -525,7 +555,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       // Saved next to the run's screenshots; the orchestrator hands them to the tester.
       const saved = await saveImages(join(config.dataDir, "runs", String(found.run.id)), ctx.images, imageNet(d, linear, jira), (u) => isOwnProof(config.baseUrl, u), !found.p.private);
       const unread = [ctx.unread, ...saved.failed.map((f) => `could not read ${f}`)].filter(Boolean).join("; ") || null;
-      return c.json({ prText, issues, issuesMd: issuesText(issues), references: saved.images, unread });
+      return c.json({ prText, issues, issuesMd: issuesText(issues), references: saved.images, unread, accessFormat: ACCESS_FORMAT });
     } catch (err) {
       return upstream(c, err);
     }
@@ -558,3 +588,5 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }
   });
 }
+
+/** Another delivery of the same end queued the automatic rerun first. */

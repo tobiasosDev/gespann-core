@@ -315,6 +315,8 @@ const READS: &[(&str, &str, &str)] = &[
     ("model_relay::resume", "reads open", "the step's own run token (short-lived, bound to the step)"),
     // Not tester credentials.
     ("jobs::boxes::git", "reads git_token", "a read-only GitHub checkout token for one command, revoked after it (expires within an hour)"),
+    ("jobs::run::key_plan", "reads access_keys", "whether the project has stored keys, for the run's key decision; nothing goes into a sandbox"),
+    ("jobs::run::key_preflight", "reads access_keys", "whether the project has stored keys, for the run's key decision; nothing goes into a sandbox"),
     ("jobs::run::attempt_tester", "reads access_keys", "the project's own service keys for prepare (docs/access.md); never on fork runs"),
     ("jobs::run::attempt_tester", "reads open", "the project's own service keys for prepare (docs/access.md); never on fork runs"),
 ];
@@ -358,7 +360,7 @@ const READ_AND_SEND: &[(&str, &str, &str)] = &[
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -rf {dir} && mkdir -p {dir}/work {dir}/out\")", "no secret"),
     ("jobs::run::attempt_tester", "sends exec & format ! (\"ln -sf /dev/null {} && ln -sf /dev/null {}\" , q (& last_file) , q (& transcript))", "no secret: the tester's transcripts go to /dev/null"),
     ("run", "sends start ", "model_relay::start, the worker's own relay listener, not a sandbox"),
-    ("jobs::run::attempt_tester", "sends exec & format ! (\"umask 077 && : > {}\" , q (keys_file))", "no secret"),
+    ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -f {path} && (umask 077 && set -C && : > {path})\")", "no secret"),
     // The tester's files (see WRITES); the project keys are the one secret among them.
     ("jobs::run::attempt_tester", "sends write_file keys_file", "the project's own service keys, never on forks"),
     ("jobs::run::attempt_tester", "sends write_file & file", "the screen size"),

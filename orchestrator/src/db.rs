@@ -58,6 +58,9 @@ pub struct Run {
     pub conflict: Option<String>,
     /// The PR comes from a fork: the run never gets the project's keys for outside services (docs/access.md).
     pub fork: bool,
+    /// The target commit the server recorded when it queued the run: the server decides the run's keys from
+    /// the files changed since it. None from a server older than the approved key policy.
+    pub access_base: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -337,6 +340,8 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
         conflict: r.get("conflict")?,
         // The UI adds the column; before it, no run came from a fork (the UI refused them).
         fork: r.get::<_, Option<i64>>("fork").ok().flatten().unwrap_or(0) != 0,
+        // The server adds the column with the approved key policy.
+        access_base: r.get::<_, Option<String>>("access_base").ok().flatten(),
     })
 }
 
@@ -582,6 +587,28 @@ impl Db {
     }
     pub fn update_project(&self, id: i64, fields: Fields) -> Result<()> {
         self.with(|c| update(c, "projects", id, fields))
+    }
+    /// A setup's result: the project's fields with its recipe, and the recipe once more under the job
+    /// (journal step `saved-recipe`), in one transaction. The server reads the job's own copy to approve a first
+    /// setup's list, whatever wrote the project's recipe since (db.ts `settleFirstSetup`).
+    pub fn save_setup_recipe(&self, project_id: i64, job_id: i64, recipe: &str, fields: Fields) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Lite prepares the project inside its first run. Only this save knows the recipe's origin.
+        // A worker may share the previous server's schema, where the approval columns do not exist.
+        let current: bool = tx.query_row("select exists(select 1 from pragma_table_info('projects') where name = 'access_recipe')", [], |r| r.get(0))?;
+        if current {
+            tx.execute(
+                "update projects set access_recipe = ?1, access_origin = 'first-setup', access_by = owner_id, access_at = ?2
+                 where id = ?3 and source is not null and recipe is null and access_recipe is null and access_origin is null
+                 and setup_request_by = owner_id",
+                rusqlite::params![recipe, now(), project_id],
+            )?;
+        }
+        update(&tx, "projects", project_id, fields)?;
+        tx.execute("insert or replace into job_steps (job_id, key, result) values (?, 'saved-recipe', ?)", rusqlite::params![job_id, serde_json::Value::String(recipe.into()).to_string()])?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn run(&self, id: i64) -> Result<Option<Run>> {
         self.with(|c| c.query_row("select * from runs where id = ?", [id], run_row).optional())
@@ -926,6 +953,22 @@ impl Db {
         Ok(Some(result))
     }
 
+    /// Save the reason and schedule publication together, guarded against cancellation or a stale worker.
+    pub(crate) fn block_for_policy(&self, job: &Job, run_id: i64, judged: &str, publish: bool) -> Result<()> {
+        self.with_job_lease(job, |tx| {
+            let changed = tx.execute(
+                "update runs set status='done', outcome='BLOCKED', verdict=?1, files='[\"verdict.json\"]', finished=?2
+                 where id=?3 and status in ('queued','running') and obsolete=0",
+                rusqlite::params![judged, now(), run_id],
+            )?;
+            if changed == 1 && publish {
+                tx.execute("insert into run_publications (run_id) values (?) on conflict do nothing", [run_id])?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Ends a cancelled job that has not taken a sandbox.
     pub fn cancel_unstarted(&self, job: &Job) -> Result<()> {
         self.with_job_lease(job, |tx| tx.execute(
@@ -986,7 +1029,7 @@ impl Db {
             rusqlite::params![job.id, job.owner, job.restarts],
         )?;
         if released == 1 {
-            tx.execute("delete from job_steps where job_id = ?", [job.id])?;
+            tx.execute("delete from job_steps where job_id = ? and key not in ('keys.plan', 'install.runner')", [job.id])?;
             tx.execute("delete from job_procs where job_id = ?", [job.id])?;
         }
         tx.commit()?;
@@ -1015,7 +1058,7 @@ impl Db {
         })?.unwrap_or(false))
     }
 
-    /// A CI wait releases the lease, records the next check and discards preflight's journal atomically.
+    /// A CI wait releases the lease, records the next check and clears transient preflight steps atomically. The run keeps its key decision.
     pub fn defer_ci(&self, job: &Job, wait_ms: i64, line: &str) -> Result<bool> {
         let until = ts(chrono::Utc::now() + chrono::Duration::milliseconds(wait_ms.clamp(1, 3_600_000)));
         Ok(self.with_job_lease(job, |tx| {
@@ -1026,7 +1069,7 @@ impl Db {
                 rusqlite::params![until, line, log_line(line), job.id, job.run_id],
             )?;
             if moved == 1 {
-                tx.execute("delete from job_steps where job_id = ?", [job.id])?;
+                tx.execute("delete from job_steps where job_id = ? and key not in ('keys.plan', 'install.runner')", [job.id])?;
                 tx.execute("delete from job_procs where job_id = ?", [job.id])?;
             }
             Ok(moved == 1)
@@ -1071,7 +1114,7 @@ impl Db {
             rusqlite::params![until, reason, line, log_line(&line), id, priority, owner],
         )?;
         if moved == 1 {
-            tx.execute("delete from job_steps where job_id = ?", [id])?;
+            tx.execute("delete from job_steps where job_id = ? and key not in ('keys.plan', 'install.runner')", [id])?;
             tx.execute("delete from job_procs where job_id = ?", [id])?;
         }
         tx.commit()?;
@@ -1709,6 +1752,21 @@ mod tests {
     }
 
     #[test]
+    fn lite_approves_only_the_first_setups_own_saved_recipe() {
+        let db = Db::memory().unwrap();
+        db.with(|c| c.execute_batch("alter table projects add column access_recipe text;
+            alter table projects add column access_origin text; alter table projects add column access_by integer;
+            alter table projects add column access_at text; alter table projects add column setup_request_by integer")).unwrap();
+        let (_, project, _) = owner(&db, 1, "fixture");
+        set(&db, "update projects set source='/repo', setup_request_by=owner_id where id=?", [project]);
+        set(&db, "insert into jobs (id, project_id, kind, status, created) values (1, ?, 'run', 'running', 'now')", [project]);
+        db.save_setup_recipe(project, 1, "setup", &[("recipe", text("setup"))]).unwrap();
+        db.update_project(project, &[("recipe", text("repair"))]).unwrap();
+        let approved: Option<String> = db.with(|c| c.query_row("select access_recipe from projects where id=?", [project], |r| r.get(0))).unwrap();
+        assert_eq!(approved.as_deref(), Some("setup"));
+    }
+
+    #[test]
     fn a_run_says_whether_its_pr_comes_from_a_fork() {
         let db = Db::memory().unwrap();
         let (_, a, _) = owner(&db, 1, "t");
@@ -1901,11 +1959,13 @@ mod tests {
         let j = db.enqueue(a, "run", None).unwrap();
         assert!(db.claim_job(j, "me").unwrap());
         db.step_put(j, "checks", "\"go\"").unwrap();
+        db.step_put(j, "keys.plan", r#"{"mode":"empty"}"#).unwrap();
         db.wait_for_module(j, Some("me"), 60_000, "free starts are used", 0).unwrap();
         db.wait_for_module(j, Some("me"), 60_000, "free starts are used", 0).unwrap();
         let job = db.job(j).unwrap().unwrap();
         assert_eq!((job.status.as_str(), job.owner), ("queued", None));
         assert!(db.step_get(j, "checks").unwrap().is_none(), "the PR's checks are asked again");
+        assert!(db.step_get(j, "keys.plan").unwrap().is_some(), "the same run keeps its bounded decision");
         let (waiting, log): (String, String) = db.with(|c| c.query_row("select waiting, log from jobs where id = ?", [j], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
         assert_eq!(waiting, "free starts are used");
         assert_eq!(log.matches("waits for a sandbox start: free starts are used").count(), 1, "the second wait found the job queued");

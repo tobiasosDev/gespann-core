@@ -13,6 +13,7 @@ pub mod jobs;
 mod output;
 pub mod journal;
 pub mod model_relay;
+pub mod runner;
 pub mod sandbox;
 mod sandbox_creates;
 mod timing;

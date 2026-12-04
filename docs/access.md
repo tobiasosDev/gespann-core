@@ -40,6 +40,58 @@ The scripts use the real service when `$MAC_PROVIDER_TOKEN` is set and the fake 
 
 Otherwise the variable is unset for every recipe command, even when the sandbox's own environment has it, so the fake runs.
 
+### Which policy a run uses
+
+A managed run takes its `access` list from the first of these that exists. The PR's own recipe never decides:
+
+1. The PR head's committed `.gespann/verify.yml`, when a **project manager** approved that exact head (see below).
+2. `.gespann/verify.yml` on the repository's **default branch**, even when the PR targets a release branch.
+3. The **approved list** on the Setup page (Outside services).
+
+With none of them, the run gets no keys and says what to commit or approve. gespann reads the committed recipes and the changed paths outside the sandbox. The changed paths are the files between the PR's head and the target commit the server recorded when it queued the run, as GitHub (or, in Lite, the local repository) computes them; never a commit the sandbox reports. The run may be tested on a newer tip of the target branch, which must contain the recorded commit. For older queued runs without a recorded commit, this ancestry check applies only if a key decision pins the target before checkout. The approved list controls the service name, path rules and, for a proxy, the address, authentication header, readiness check, live-call rules and budget. The rest of the recipe still tests the proposed change. Whoever can merge to the default branch controls the key policy, so protect that branch.
+
+### Who approves the list
+
+Only an explicit action by a project manager changes the approved list. Until project roles exist, the project's manager is the person who added it.
+
+- **Setup.** While no list is approved, a setup's list counts as approved without a click in exactly one case: the server recorded that a project manager started that setup (adding a project asks for its first setup, also when it waits for an agent; or a manager starts one on the Setup page or with the `prepare_project` tool), and the worker that ran it is current and saved the recipe with the job, so the server knows exactly which recipe that setup produced. Every other setup (one anyone else started, one an older server or worker queued or ran, any doubt) only proposes: the Setup page shows its list, and a project manager approves it with one click. Until then the previously approved list applies; a new project has none, so a run that needs a key gets none and says *the key list is waiting for approval*, with the link to the Setup page. Fully upgraded installations stay zero-click; while server and worker run different releases, a new project's first list costs one click. In Lite you are the only user, and the list saved by your first setup counts as approved when the worker records its origin as it saves it. A repair or a recipe of unknown origin needs your confirmation.
+- **Later changes.** Once a list is approved, nothing but a manager's approval replaces it: a later setup (also one a manager started), a repair, suggestions and the worker's reports only write a proposal next to it. When the saved recipe lists other services or rules, the Setup page shows the proposed list next to the approved one, with what is new, changed or removed and where each key goes. Runs keep the approved list, and the page keeps who approved it, until a manager presses **Approve proposed list**. Switching a project's platform starts a new setup but keeps the approved list.
+- **One commit.** To try a committed access change before merge, a project manager reviews the PR and comments `/gespann test <full 40-character head SHA> with access`. This starts or joins a test, and gespann replies on the PR with the exact commit and what the approval grants. Approving hands that commit's code the keys its committed list grants: the code receives them, and where it then sends them is not limited (see [what this protects](#what-the-approved-list-protects-and-what-it-does-not)). Approve only code you have read. If a run already started with the old policy, rerun it once it finishes. A new head needs fresh approval. Ordinary test approvals and merge-gate overrides keep their existing meaning. Forks always receive zero project keys.
+- **Carried over at the upgrade.** The release that added the approved list carried each project's saved recipe list over, because that list was in force before. It keeps applying exactly as before, and nothing is blocked. The Setup page marks it *carried over at upgrade, not reviewed*, lists each key with the hosts it goes to, and offers **Confirm this list**. Where gespann's records show that a repair on a pull request, not setup, last wrote that recipe, the page and the run log say so. To change the list, remove a key or commit `.gespann/verify.yml` with `access` to the default branch.
+
+### What a run says
+
+A keyless project logs that it has no stored keys. A run using the approved policy logs one line, `Key policy in force: …`, naming the list that applied: the default branch's file, the approved commit, the list a manager approved, the first setup's list, a carried-over list that is not reviewed, or none. When the run's recipe lists other access, the log also says the one step that applies the new list. When an older part of gespann hands the keys out the old way, the log says that the PR's own recipe decided ([self-host.md](self-host.md#upgrading)).
+
+Lite reads the committed policy from the local default branch (the local branch named by `origin/HEAD`, otherwise `main` or `master`), then the approved list. Merge a reviewed access change there and rerun the feature branch.
+
+### What the approved list protects, and what it does not
+
+- **Guaranteed, also against a hostile pull request: which keys enter the sandbox.** The server and the worker decide this outside the sandbox, from the approved list and inputs only they hold (the table below). A key the approved list does not grant to this run never enters the sandbox.
+- **Not guaranteed against a hostile pull request: where a key that entered the sandbox is sent.** The PR's code runs in the sandbox as the same user as gespann's runner. A direct (non-proxy) key reaches the PR's code whenever the PR changes a file under that service's `paths`. A proxied key stays in gespann's recording proxy, which sends it only to the approved provider, but that proxy also runs inside the sandbox as that user, so code that attacks it can read the key. The destination list protects against mistakes and well-behaved code, not against code that attacks it.
+- **Approving a commit with access hands that commit the keys** its committed list grants, on the same terms.
+
+Store test keys with small budgets, and treat every key the approved list grants as readable by the code of the PRs that get it.
+
+| Input to "which keys does this run get" | Where it comes from |
+|---|---|
+| Fork or not, the PR's head commit, the project | The server's record of the PR, from GitHub or the Lite host |
+| The approved list | The default branch's committed recipe (GitHub or the Lite host), a manager's approval of an exact head or of the Setup page list, or a first setup the server recorded |
+| The files the PR changes | GitHub's (or the local repository's) comparison of the head with the target commit the server recorded when it queued the run |
+| Which stored keys exist and open | The server's database and the operator's `SESSION_SECRET` |
+| Whether the approved policy applies at all | The server's announcement and the worker's own release and runner record |
+| A base-branch attempt after the tester's claim | Comes from the sandbox, but only selects the base plan, which grants a subset of the PR's (no direct key, no proxy that runs live because the PR changed its code) |
+
+**Upgrading.** Existing stored keys stay encrypted and require no re-entry. Projects keep their grants. The approved policy is in force only when the server, the worker and the sandbox runner all run a release that has it; until then runs keep handing keys out as before and say so ([self-host.md](self-host.md#upgrading)). The worker decides this itself, before any pull request code runs: from what the server announces and from the runner it installs (the commit `GESPANN_REF` names, read from the runner's source). It never asks the sandbox, where the pull request's code runs. A runner it cannot identify gets the approved policy: an older one then uses no key.
+
+### When the server does not answer
+
+A run without stored keys makes no policy request. With keys, the worker has up to 10 seconds to decide before taking a sandbox. If it cannot read the policy, the run ends BLOCKED with no sandbox time. Use Rerun on the run page, comment `/gespann test` on the PR, or use MCP `rerun`. A permission error names the permission to fix. There is no automatic rerun.
+
+gespann reads only the `access` part of the deciding `.gespann/verify.yml` (or saved list). A field it does not know elsewhere in the recipe changes nothing, so a recipe written for a newer runner decides like the same recipe without that field. An entry inside `access` with a field or preset this server does not know grants nothing; if the change touches that service, it is withheld as below. If the deciding recipe cannot be read at all (invalid YAML, or an `access` part that is not a list of entries), that is not an outage: the run gets no project keys and goes on, and the reason names the file, the branch and the error with the fix, "Correct .gespann/verify.yml on <branch>". A pull request that repairs the file is tested as usual.
+
+When the policy withholds a stored key for a service this change touches, the service runs as a fake. That limitation stays in the verdict after a repair or a comparison with the base. A real failure still counts as FAIL. A change outside the withheld service's paths can pass.
+
 ## Recorded answers: gespann's proxy for HTTP APIs
 
 A fake is easy for a payment or mail provider: the app needs an answer of the right shape. It is not for an API whose answer the app's behaviour depends on, such as an LLM, OCR or a search API. For those, give the `access` entry a `proxy`. gespann then starts a recording proxy for the service, and the app sends its calls there instead of to the provider:
@@ -70,7 +122,7 @@ access:
       ignore: [metadata.request_id]    # JSON body fields that differ between equal calls
 ```
 
-The app reads the provider's address from `url` and its key from `name`. gespann sets `url` to the proxy (`http://127.0.0.1:<port>` plus the provider's path) and `name` to a placeholder, for every recipe command. The key goes to the proxy over a pipe and stays in its process: no recipe command, file or log gets it, and the proxy removes it from every recording. Code that runs as the same user could still read the proxy's memory, so the fork rules below stay as they are.
+The app reads the provider's address from `url` and its key from `name`. gespann sets `url` to the proxy (`http://127.0.0.1:<port>` plus the provider's path) and `name` to a placeholder, for every recipe command. After consuming the worker’s temporary key file, `prepare` passes each proxy its approved upstream configuration and key together over a pipe. The app receives a placeholder, and the proxy removes the key from recordings. The proxy runs in the sandbox as the same user as the PR's code: its destination list stops mistakes and well-behaved code, not code that attacks it ([what this protects](#what-the-approved-list-protects-and-what-it-does-not)).
 
 Two calls match by method, path, query, body and selected headers. Query parameter names can arrive in any order. Repeated values for the same name keep their order. JSON bodies are compared with sorted keys and without the `ignore` fields. The n-th identical call in a run gets the n-th recorded answer, or the last one once the sequence is exhausted. Older recordings without header metadata still replay for requests that have no header-aware recording for that method, path, query and body.
 
@@ -129,7 +181,7 @@ Approve only code you have read.
 
 ## What the key reaches
 
-- The orchestrator writes the project's keys into the run's folder in the sandbox (mode 600) just before `gespann verify prepare` and passes the file with `--keys`. `prepare` reads it and deletes it at once. For a PR from a fork the file is empty and `prepare` gets `--fork`, which also ignores keys in its own environment.
+- The orchestrator opens only the keys authorized for this attempt and writes them with the approved access policy into the run's folder in the sandbox (mode 600) just before `gespann verify prepare` and passes the file with `--keys`. `prepare` reads it and deletes it at once. For a PR from a fork the file contains no keys and `prepare` gets `--fork`, which also ignores keys in its own environment.
 - Only `prepare`'s commands get the key: `setup`, `services`, `flags.run`, `env.up` and `alongside`. The tester's agent, `env.down`, `cleanup` and `flags.switch` do not, so a flag switch that restarts the app restarts it without the key. The result then says that checks after a flag switch may have used the fake.
 - Recipe and service logs replace recognized keys with a run-specific marker.
 - `$GESPANN_WORK/access.json` records for each service whether this run used the real one and why, never the key. `finish` adds it to the result.

@@ -636,7 +636,7 @@ function AgentAccess() {
   return (
     <SettingsPane
       title="Agent access"
-      lead="Lets Claude Code or Codex read your runs over MCP: status, issues, the review text, screenshots and recordings. An agent can also rerun a pull request (at most 3 times per commit) and set gespann up for you (add a repository, start your tester sign-in, prepare a project, turn PR testing on), but cannot turn testing off, cancel or approve anything, never sees a key, and sees only the projects you see."
+      lead="Lets Claude Code or Codex read your runs over MCP: status, issues, the review text, screenshots and recordings. An agent can also rerun a pull request (at most 3 times per commit) and set gespann up for you (add a repository, start your tester sign-in, prepare a project, turn PR testing on), but cannot turn testing off, cancel or approve anything, never sees a key, and sees only the projects you see. One exception: when it adds or prepares a project you manage that has no approved key list yet, the list that setup saves counts as approved by you."
     >
       {data.tokens.length > 0 && (
         <Block title="Connected">

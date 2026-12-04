@@ -173,12 +173,19 @@ async function cmdProxy(args: Args, internal: boolean) {
   let cfg: ProxyConfig;
   let secret: string;
   if (internal) {
-    secret = await readStdin();
+    // `--config -`: the configuration and the key in one document on stdin. A parse error must not echo it.
+    const input = await readStdin();
+    let both: { cfg: ProxyConfig; secret: string } | undefined;
+    if (str(args, "config") === "-") {
+      try { both = JSON.parse(input) as { cfg: ProxyConfig; secret: string }; }
+      catch { throw new Error("Could not read the proxy configuration"); }
+    }
+    secret = both ? both.secret : input;
     const redact = outputFilter([secret]);
     process.setUncaughtExceptionCaptureCallback((err) => {
       process.stderr.write(redact(err.message) + "\n", () => process.exit(1));
     });
-    try { cfg = JSON.parse(readFileSync(need(str(args, "config"), "--config"), "utf8")) as ProxyConfig; }
+    try { cfg = both ? both.cfg : JSON.parse(readFileSync(need(str(args, "config"), "--config"), "utf8")) as ProxyConfig; }
     catch { throw new Error("Could not read the proxy configuration"); }
   } else {
     const preset = args._[1] ? PRESETS[args._[1]] : undefined;

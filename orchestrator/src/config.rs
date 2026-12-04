@@ -153,6 +153,9 @@ pub struct Config {
     pub checkout_git_by_provider: HashMap<&'static str, CheckoutTransport>,
     pub max_parallel: Option<u32>,
     pub gespann_ref: String,
+    /// `GESPANN_SOURCE_URL`: the repository sandboxes install the runner from, and where the worker reads which
+    /// runner `gespann_ref` is (runner.rs). Default gespann-core on GitHub; another value is for test copies.
+    pub gespann_source: String,
     /// Lite normally uses the runner baked into its sandbox image.
     pub lite_bundled_runner: bool,
     /// Codex's own endpoint; None: every owner's ChatGPT sign-in.
@@ -373,6 +376,7 @@ impl Config {
             checkout_git_by_provider,
             max_parallel,
             gespann_ref: nonempty("GESPANN_REF").unwrap_or_default(),
+            gespann_source: nonempty("GESPANN_SOURCE_URL").unwrap_or_else(|| crate::runner::DEFAULT_SOURCE.into()),
             lite_bundled_runner: lite && nonempty("GESPANN_REF").is_none(),
             codex_api,
             health_port,

@@ -19,7 +19,8 @@ const projectWrites = {
   run: ["/api/projects/:id/runs", "/api/runs/:id/rerun", "/api/projects/:id/releases", "/api/releases/:rid", "/api/releases/:rid/write", "/api/releases/:rid/publish"],
 };
 
-const ownerWrite = "/api/projects/:id/tracker-policy";
+// Only the project owner: tracker access, and the approved key list (#221, `managesAccess`).
+const ownerWrites = ["/api/projects/:id/tracker-policy", "/api/projects/:id/access-approve"];
 
 const personalWrites = [
   "/api/logout", "/api/boxes/limit", "/api/tokens", "/api/tokens/:tid/revoke",
@@ -33,7 +34,7 @@ test("web views and actions follow repository roles", async (t) => {
   const config = loadConfig({ DATA_DIR: dir });
   const app = createApp({ db, config, githubReady: () => false, github: () => ({ pull: async () => ({ number: 7, base: { repo: { id: 12 } } }) } as unknown as Github) });
   const writes = app.routes.filter((r) => r.path.startsWith("/api/") && !["GET", "ALL", "HEAD"].includes(r.method)).map((r) => `${r.method} ${r.path}`);
-  assert.deepEqual(writes.sort(), [...personalWrites, ...projectWrites.manage, ...projectWrites.run, ownerWrite].map((p) => `POST ${p}`).sort());
+  assert.deepEqual(writes.sort(), [...personalWrites, ...projectWrites.manage, ...projectWrites.run, ...ownerWrites].map((p) => `POST ${p}`).sort());
 
   const repo = { repo_id: 11, installation_id: 9, account: "org", full_name: "org/demo", private: true, default_branch: "main" };
   const owner = db.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null });
@@ -70,10 +71,12 @@ test("web views and actions follow repository roles", async (t) => {
   }
   for (const role of ["read", "run", "manage"] as ProjectRole[]) {
     db.setRepos(member.id, [{ ...repo, role }, { ...repo, role, repo_id: 12, full_name: "org/new" }]);
-    const policy = await app.request(ownerWrite.replace(":id", String(id)), {
-      method: "POST", headers, body: JSON.stringify({ linearTeams: ["ENG"] }),
-    });
-    assert.equal(policy.status, 403, `${role}: only the owner can change tracker access`);
+    for (const ownerWrite of ownerWrites) {
+      const policy = await app.request(ownerWrite.replace(":id", String(id)), {
+        method: "POST", headers, body: JSON.stringify({ linearTeams: ["ENG"] }),
+      });
+      assert.equal(policy.status, 403, `${role}: only the owner can use ${ownerWrite}`);
+    }
     for (const [required, paths] of Object.entries({ run: projectWrites.run, manage: projectWrites.manage })) {
       for (const path of paths) {
         const url = path.replace(":id", String(path.startsWith("/api/runs/") ? run : id)).replace(":rid", String(rid)).replace(":name", "TOKEN");

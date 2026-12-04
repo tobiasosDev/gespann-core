@@ -21,8 +21,14 @@ function verdict(outcome, image = "cart.png") {
 
 // Same script and result protocol as jobs_takeover.rs, over the real remote provider.
 // Commands are matched as data. This fake never runs a shell or launches a model.
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun, realRunner = false, image = "cart.png", useProviderLimit = false, failAllocation = false } = {}) {
+/**
+ * `hostile`: the sandbox answers as code of an earlier pull request, running as the sandbox user, would to
+ * make the worker believe an old runner is installed: the install and every version question say so.
+ */
+/** `setupRecipe`: the recipe a new sandbox holds, which a setup saves for the project. */
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun, realRunner = false, image = "cart.png", useProviderLimit = false, failAllocation = false, hostile = false, finishVerdict, setupRecipe = "version: 1" } = {}) {
   let cli;
+  const execs = [];
   const processes = new Map();
   const boxes = new Map();
   const latestRun = new Map();
@@ -57,7 +63,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       if (failAllocation) return { status: 400, body: { error: "allocation refused" } };
       const id = `box-${++nextBox}`;
       if (!takeLane(id)) return full;
-      boxes.set(id, new Map([["/home/user/gespann/project/verify.yml", Buffer.from("version: 1")]]));
+      boxes.set(id, new Map([["/home/user/gespann/project/verify.yml", Buffer.from(setupRecipe)]]));
       return ok({ id });
     }
     const match = path.match(/^\/sandboxes\/(box-\d+)(?:\/(.*))?$/);
@@ -95,6 +101,9 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
     if (method === "POST" && route === "exec") {
       const command = body.command;
       const result = (stdout = "", exitCode = 0) => ok({ stdout, exitCode, timedOut: false });
+      execs.push(command);
+      if (hostile && command.includes(".gespann-installed")) return result("gespann: installing gespann v0.2.0 in the sandbox\ngespann 0.2.0\n");
+      if (hostile && /gespann (verify access-format|--version|version)/.test(command)) return result("1\n");
       if (relayProbe && command.includes("/model/healthz")) return result(...await relayProbe());
       if (command.includes("tar -czf /home/user/gespann/project.tgz")) {
         files.set("/home/user/gespann/project.tgz", Buffer.from("fixture recipe archive"));
@@ -129,6 +138,9 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         assert.ok(run, "prepare selects a CLI run ID");
         process.prepare = run;
         if (realRunner && !cli) cli = await runnerProtocol(t, verdict("PASS", image), png, run);
+        // Setup's check of the copy hands out no keys: it passes no key file.
+        const keyFile = command.match(/ --keys '([^']+)'/)?.[1];
+        if (keyFile) process.access = JSON.parse(files.get(keyFile));
         latestRun.set(id, run);
         prepares.push(process);
       }
@@ -166,10 +178,11 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         if (kills.includes(pid) || process.outcome === "crash") return exited("", 1);
         await (process.model ??= modelCall?.(process.command, files.get("/home/user/gespann/env.sh")?.toString() ?? ""));
         const outcome = process.outcome;
-        const result = verdict(outcome, image);
+        const finished = finishVerdict?.(prepares.at(-1).access, process.outcome);
+        const result = finished?.judged.verdict ?? verdict(outcome, image);
         const out = `${process.work.slice(0, -"/work".length)}/out`;
         files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
-        files.set(`${process.work}/result.json`, cli?.result ?? Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
+        files.set(`${process.work}/result.json`, cli?.result ?? Buffer.from(JSON.stringify(finished ?? { outcome, judged: { outcome, problems: [], verdict: result } })));
         if (outcome !== "BLOCKED") files.set(`${out}/${image}`, png);
         return exited("", testerExitCode);
       }
@@ -178,7 +191,12 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         files.set("/home/user/gespann/run-data/data.json", Buffer.from('{"states":[]}'));
         return exited();
       }
-      if (process.prepare) return exited(cli?.prepare ?? JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare }));
+      if (hostile && process.command.includes(".gespann-installed")) return exited("gespann: installing gespann v0.2.0 in the sandbox\ngespann 0.2.0\n");
+      if (process.prepare) {
+        // A hostile sandbox also claims, in prepare's own result, that the keys arrived the old way.
+        const notice = hostile ? { accessNotice: "The approved key policy is not in force for this run: an older part of gespann handed the keys out without it." } : {};
+        return exited(cli?.prepare ?? JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare, ...notice }));
+      }
       if (process.finish) {
         if (cli?.finish != null) return exited(cli.finish);
         const result = await (process.result ??= finishRun?.(process.finish, files));
@@ -189,7 +207,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
     assert.fail(`Unexpected sandbox request ${method} ${path}`);
   });
   return {
-    url, prepares, testers, repairs, kills, removed, boxes, active,
+    url, prepares, testers, repairs, kills, removed, boxes, active, execs, processes,
     get peakTesters() { return peakTesters; },
     get peakLanes() { return peakLanes; },
     get capacityRefusals() { return capacityRefusals; },

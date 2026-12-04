@@ -9,7 +9,11 @@ export const webhookSecret = "local-test-webhook-secret";
 export const repo = { full_name: "example/shop", id: 42, private: false };
 const prefix = `/repos/${repo.full_name}`;
 
-export async function github(t, { fork = false, failPublication = false, beforeCreate, beforeRetry, pullUnavailable, ciRead, count = 1 } = {}) {
+/**
+ * `policyDown()`: while true, GitHub does not answer the committed recipe, so the server cannot read the key policy.
+ * `headRecipe`: the recipe committed at the PR head; without it the head has none.
+ */
+export async function github(t, { fork = false, failPublication = false, accessRecipe, headRecipe, beforeCreate, beforeRetry, pullUnavailable, ciRead, count = 1, policyDown } = {}) {
   const checks = new Map();
   const history = [];
   const comments = [];
@@ -31,6 +35,7 @@ export async function github(t, { fork = false, failPublication = false, beforeC
   const pullsByNumber = new Map(pulls.map(pull => [pull.number, pull]));
   const commentsByPr = new Map(pulls.map(pull => [pull.number, []]));
   let terminalAttempts = 0;
+  let policyReads = 0;
   const url = await listen(t, async (method, { pathname: path, searchParams }, body, headers) => {
     const json = (body, status) => ({ body, status });
     if (method === "POST" && path === "/app/installations/9/access_tokens") {
@@ -60,6 +65,16 @@ export async function github(t, { fork = false, failPublication = false, beforeC
     if (method === "POST" && path === "/graphql" && body.query.includes("closingIssuesReferences")) {
       return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [] } } } } });
     }
+    if (method === "GET" && path === `/repositories/${repo.id}/contents/.gespann/verify.yml`) {
+      policyReads++;
+      const failure = await policyDown?.();
+      if (failure) return json({ message: "fixture outage" }, typeof failure === "number" ? failure : 503);
+      // Without `headRecipe` the PR head has no committed recipe: the default branch's (no ref) is the policy.
+      const committed = searchParams.has("ref") ? headRecipe : accessRecipe;
+      return committed ? json({ type: "file", encoding: "base64", content: Buffer.from(committed).toString("base64") }) : json({ message: "Not Found" }, 404);
+    }
+    if (method === "GET" && path === `/repositories/${repo.id}/git/ref/heads/main`) return json({ object: { sha: b } });
+    if (method === "GET" && path.startsWith(`/repositories/${repo.id}/compare/${b}...`)) return json({ files: [{ filename: "cart.html" }] });
     if (method === "GET" && path === `/repositories/${repo.id}`) return json(repo);
     if (method === "GET" && (path.endsWith("/status") || path.endsWith("/check-runs") && !searchParams.has("check_name"))) {
       const limited = ciRead?.(path);
@@ -117,6 +132,7 @@ export async function github(t, { fork = false, failPublication = false, beforeC
   return {
     url, checks, history, comments, writes, pr, pulls, commentsByPr,
     get terminalAttempts() { return terminalAttempts; },
+    get policyReads() { return policyReads; },
     async send(origin, action = "opened", deliver = {}) {
       const pull = deliver.pull ?? pr;
       const body = JSON.stringify({

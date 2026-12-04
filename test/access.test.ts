@@ -88,7 +88,10 @@ test("a PR that changes the service's code runs against the real service; the ke
   const c = repo("orchestrator/src/sandbox/macos.rs");
   const r = parseRecipe(recipe(ACCESS));
   const file = keysFile(c);
-  assert.ok((await prepare(c, r, [], file)).ok);
+  const prepared = await prepare(c, r, [], file);
+  assert.ok(prepared.ok);
+  // A plain key map comes from a worker older than the approved policy: the run says so instead of staying silent.
+  assert.match(prepared.accessNotice ?? "", /approved key policy is not in force for this run: an older part of gespann handed the keys out without it/);
   assert.equal(existsSync(file), false, "prepare deletes the keys at once");
   assert.equal(readFileSync(join(c.work, "seen"), "utf8"), `up saw ${KEY}\n`);
   const access = JSON.parse(readFileSync(join(c.work, "access.json"), "utf8"));
@@ -270,5 +273,49 @@ test("API: the owner stores a key sealed, the project shows only its end, and re
   assert.deepEqual((await detail()).access, []);
   // A service behind the recording proxy: the page says when its key reaches the real service.
   db.updateProject(p, { recipe: recipe(`${ACCESS}    proxy: { preset: anthropic, budget: 7 }\n`) });
-  assert.deepEqual(((await detail()).access[0] as { proxy: unknown }).proxy, { live: "miss", budget: 7 });
+  assert.deepEqual(((await detail()).access[0] as { proxy: unknown }).proxy, { live: "miss", budget: 7, upstream: "https://api.anthropic.com" });
+});
+
+test("a managed run uses the approved service list even when the recipe proposes a new service", async () => {
+  const c = repo("orchestrator/src/sandbox/macos.rs");
+  const file = join(c.root, "project-keys.json");
+  writeFileSync(file, JSON.stringify({ policy: { access: [], uses: [], grant: [], instruction: "Review the policy on the default branch." }, keys: {} }));
+  assert.ok((await prepare(c, parseRecipe(recipe(ACCESS)), [], file)).ok);
+  assert.deepEqual(JSON.parse(readFileSync(join(c.work, "access.json"), "utf8")), []);
+  assert.equal(readFileSync(join(c.work, "seen"), "utf8"), "up saw nothing\n");
+});
+
+test("lite reads the local default branch policy even when the first run targets another branch", async () => {
+  const c = repo("lib/file.ts");
+  const { localPolicySource } = await import("../src/server/local.ts");
+  git(c.root, "branch", "release", c.base);
+  git(c.root, "switch", "-qc", "feature");
+  mkdirSync(join(c.root, ".gespann"));
+  writeFileSync(join(c.root, ".gespann", "verify.yml"), recipe(ACCESS));
+  git(c.root, "add", ".gespann");
+  git(c.root, "commit", "-qm", "proposed policy");
+  const sha = git(c.root, "rev-parse", "HEAD");
+  const source = () => localPolicySource(c.root, c.root, "release", c.base, sha);
+  assert.equal(await (await source()).recipe(), null);
+  assert.deepEqual(await (await source()).changed(), [".gespann/verify.yml", "lib/file.ts"]);
+  // A run an older server queued has no recorded target: the target branch's tip on the host, recorded once.
+  const pinned: string[] = [];
+  const unpinned = await localPolicySource(c.root, c.root, "release", null, sha, (t) => (pinned.push(t), t));
+  assert.deepEqual(await unpinned.changed(), [".gespann/verify.yml", "lib/file.ts"]);
+  assert.deepEqual(pinned, [c.base]);
+  git(c.root, "switch", "-q", "main");
+  git(c.root, "merge", "--ff-only", "feature");
+  assert.deepEqual(parseRecipe((await (await source()).recipe())!).access, parseRecipe(recipe(ACCESS)).access);
+});
+
+test("a keyless run from an older worker says the approved policy is not in force; a fork's empty file says nothing", async () => {
+  for (const fork of [false, true]) {
+    const c = repo("orchestrator/src/sandbox/macos.rs");
+    const file = join(c.root, "keys.json");
+    writeFileSync(file, "{}");
+    const prepared = await prepare(c, parseRecipe(recipe(ACCESS)), [], file, fork);
+    assert.ok(prepared.ok);
+    if (fork) assert.doesNotMatch(prepared.accessNotice ?? "", /not in force/);
+    else assert.match(prepared.accessNotice ?? "", /approved key policy is not in force for this run/);
+  }
 });

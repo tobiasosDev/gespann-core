@@ -193,18 +193,42 @@ chmod +x "$bin"
 "$bin" --version"#, digest = *HASH))
 }
 
+/// The runner the install under `key` fetches, as the worker establishes it on its own side (runner.rs). Journaled,
+/// so the key decision a run makes before it takes a sandbox (run.rs `key_plan`) and the install agree.
+pub(crate) async fn runner_of(cx: &Cx<'_>, key: &str) -> Result<crate::runner::Runner> {
+    let cfg = &cx.ctx.cfg;
+    cx.jr
+        .step(&format!("{key}.runner"), || async {
+            // Without GESPANN_REF the runner is the worker's own (bundled, or Lite's image runner): this version.
+            if cfg.gespann_ref.is_empty() { return Ok(crate::runner::Runner::bundled(&cfg.gespann_ref)); }
+            let stop = || cx.stopped();
+            tokio::select! {
+                biased;
+                () = crate::ui::stopped(&stop) => anyhow::bail!("run cancelled during runner lookup"),
+                runner = crate::runner::establish(&cfg.gespann_source, &cfg.gespann_ref) => Ok(runner),
+            }
+        })
+        .await
+}
+
+/// Installs the runner and returns which one, as the worker established it on its own side before the
+/// install: the commit `GESPANN_REF` names in the runner's repository and its key file format, or the
+/// runner bundled with the worker (Lite's image runner included). Journaled, so a resumed job keeps the same answer. Nothing the sandbox prints enters it.
 async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
+    let cfg = &cx.ctx.cfg;
+    let runner = runner_of(cx, key).await?;
     let home = cx.sb().home(&b.id);
-    let lite = cx.ctx.cfg.lite_bundled_runner && cx.ctx.cfg.gespann_ref.is_empty();
+    let lite = cfg.lite_bundled_runner && cfg.gespann_ref.is_empty();
     let bundled = "/usr/local/bin/gespann-lite-runner";
-    let step_complete = cx.jr.step_done(key)?;
+    let step_complete = cx.jr.step_done(&format!("{key}.checked"))?;
     let already_in_image = lite && !step_complete && cx.sb().exec(&b.id, &format!("test -x {bundled}"), 30).await?.exit_code == Some(0);
     let install = if step_complete || already_in_image {
         ":".to_owned()
-    } else if cx.ctx.cfg.gespann_ref.is_empty() {
+    } else if cfg.gespann_ref.is_empty() {
         bundled_install(cx, b).await?
     } else {
-        git_runner_install(&cx.ctx.cfg.gespann_ref, &b.core, "https://github.com/tobiasosDev/gespann-core.git", "\"$(npm prefix -g)/bin/gespann\"")
+        let source = if cfg.gespann_source.is_empty() { crate::runner::DEFAULT_SOURCE } else { &cfg.gespann_source };
+        git_runner_install(runner.fetch(), &b.core, &crate::runner::git_url(source), "\"$(npm prefix -g)/bin/gespann\"")
     };
     let mut script = vec![runner_install(already_in_image, bundled, &b.gespann, &install)];
     // env.sh is the provider's to fill; emptied first, so a job never sources what an older script left.
@@ -212,7 +236,10 @@ async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     if let Some(extra) = cx.sb().job_script(&home) {
         script.push(format!("(\n{extra}\n)"));
     }
-    let r = long(cx, b, key, &script.join("\n"), Duration::from_secs(600), &never).await?;
+    // Journaled under its own key next to `{key}.runner`, so the runner the job records is the one it installed:
+    // a job an older worker started journaled its install under `key` alone, without the runner it was, and is
+    // installed again when a current worker takes it over.
+    let r = long(cx, b, &format!("{key}.checked"), &script.join("\n"), Duration::from_secs(600), &never).await?;
     if r.exit_code != Some(0) {
         bail!("gespann install failed: {}", r.tail);
     }
@@ -1273,6 +1300,50 @@ mod tests {
         assert!(!agent_exec(&b, "/p", "/l", "/j", &or, "high", Some(&api)).contains("model_providers.gespann"), "OpenRouter keeps its own provider");
     }
 
+    #[test]
+    fn a_warm_sandbox_gets_the_checked_commit_again_whatever_an_earlier_job_left_in_the_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let upstream = root.join("upstream");
+        std::fs::create_dir_all(upstream.join("src")).unwrap();
+        std::fs::write(upstream.join("src/bin.ts"), "console.log('gespann real')\n").unwrap();
+        std::fs::write(upstream.join("package-lock.json"), "{}\n").unwrap();
+        sh(&upstream, "git init --quiet -b main && git add -A && git commit --quiet -m first");
+        let commit = sh(&upstream, "git rev-parse HEAD");
+        let core = root.join("box/gespann/core");
+        let bin = root.join("box/bin/gespann");
+        // npm ci would need a registry: a stand-in creates the dependencies folder.
+        let fake = root.join("fakebin");
+        std::fs::create_dir(&fake).unwrap();
+        std::fs::write(fake.join("npm"), "#!/bin/sh\nmkdir -p node_modules\n").unwrap();
+        sh(root, &format!("chmod +x {}/npm", q(fake.to_str().unwrap())));
+        let script = format!("PATH={}:$PATH\n{}", q(fake.to_str().unwrap()), install_script(&commit, core.to_str().unwrap(), upstream.to_str().unwrap(), &q(bin.to_str().unwrap())));
+        assert!(sh(root, &script).contains("gespann real"));
+        // The same commit, untouched since: kept as it is, without the network or a checkout.
+        let away = root.join("upstream-away");
+        std::fs::rename(&upstream, &away).unwrap();
+        let kept = sh(root, &script);
+        assert!(!kept.contains("installing gespann"), "{kept}");
+        std::fs::rename(&away, &upstream).unwrap();
+        // An earlier job's code changed the runner, added a file, planted a hook and kept the install marker.
+        std::fs::write(core.join("src/bin.ts"), "console.log('old runner')\n").unwrap();
+        std::fs::write(core.join("src/planted.ts"), "x\n").unwrap();
+        let hook = core.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", root.join("hook-ran").display())).unwrap();
+        sh(root, &format!("chmod +x {}", q(hook.to_str().unwrap())));
+        std::fs::write(&bin, "#!/bin/sh\necho old runner\n").unwrap();
+        sh(root, &script);
+        assert_eq!(std::fs::read_to_string(core.join("src/bin.ts")).unwrap(), "console.log('gespann real')\n");
+        assert!(!core.join("src/planted.ts").exists(), "files outside the commit are removed");
+        assert!(core.join("node_modules").exists(), "the dependencies stay");
+        assert!(!root.join("hook-ran").exists(), "the checkout's hooks do not run");
+        assert!(std::fs::read_to_string(&bin).unwrap().contains("src/bin.ts"), "the command runs the checked-out runner again");
+        // Only the launcher's executable bit is gone: the install repairs it instead of keeping a command that cannot run.
+        sh(root, &format!("chmod -x {}", q(bin.to_str().unwrap())));
+        sh(root, &script);
+        assert!(sh(root, &format!("{} --version", q(bin.to_str().unwrap()))).contains("gespann real"), "the command runs again");
+    }
+
     fn sh(dir: &Path, script: &str) -> String {
         run_shell("bash", dir, script)
     }
@@ -1308,7 +1379,7 @@ mod tests {
             project: String::new(),
             recipe: String::new(),
             core: String::new(),
-        };
+            };
         std::fs::create_dir_all(&b.gespann).unwrap();
         std::fs::create_dir(&remote).unwrap();
         sh(&remote, "git init --quiet -b main && git commit --quiet --allow-empty -m first");
