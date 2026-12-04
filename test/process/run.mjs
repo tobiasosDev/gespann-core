@@ -262,3 +262,29 @@ test("signed GitHub webhook through the real server and worker", { concurrency: 
     assert.equal(w.sb.testers.length, scenario.outcomes.length);
   })));
 });
+
+test("retarget during a test with a delayed webhook and a publication-time outage", async (t) => {
+  let unavailable = false;
+  const w = await world(t, { outcomes: ["PASS"], hold: [0], pullUnavailable: () => unavailable });
+  await w.server();
+  await w.gh.send(w.origin);
+  await until(() => w.job(), "original test to queue");
+  const worker = await w.worker();
+  await until(() => w.sb.testers[0]?.polls, "tester to start on main");
+  const original = w.run();
+  w.gh.pr.base.ref = "release";
+  unavailable = true;
+  w.sb.testers[0].released = true;
+  await finishedJob(w);
+  await until(() => /503/.test(publication(w)?.error ?? ""), "publication to defer");
+  assert.equal(w.run().outcome, "PASS");
+  assert.equal(w.gh.checks.get(original.check_run_id).status, "in_progress");
+  assert.ok(!w.gh.history.some(event => event.conclusion === "success"));
+  await worker.stop();
+  unavailable = false;
+  w.expirePublication();
+  await until(() => w.sql.prepare("select id from runs where base_ref = 'release'").get(), "test to queue for the observed target");
+  assert.equal(w.sql.prepare("select obsolete from runs where id = ?").get(original.id).obsolete, 1);
+  assert.equal(w.gh.checks.get(original.check_run_id).conclusion, "neutral");
+  assert.ok(!w.gh.history.some(event => event.conclusion === "success"));
+});

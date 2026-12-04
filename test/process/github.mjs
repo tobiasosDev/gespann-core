@@ -9,7 +9,7 @@ export const webhookSecret = "local-test-webhook-secret";
 export const repo = { full_name: "example/shop", id: 42, private: false };
 const prefix = `/repos/${repo.full_name}`;
 
-export async function github(t, { fork = false, failPublication = false, beforeCreate, beforeRetry } = {}) {
+export async function github(t, { fork = false, failPublication = false, beforeCreate, beforeRetry, pullUnavailable } = {}) {
   const checks = new Map();
   const history = [];
   const comments = [];
@@ -37,7 +37,7 @@ export async function github(t, { fork = false, failPublication = false, beforeC
     }
     assert.equal(headers.authorization, "Bearer fixture-installation-token");
     if (method === "GET" && path === `${prefix}/activity`) return json([]);
-    if (method === "GET" && path === `${prefix}/pulls/7`) return json(pr);
+    if (method === "GET" && path === `${prefix}/pulls/7`) return pullUnavailable?.() ? json({ message: "read temporarily unavailable" }, 503) : json(pr);
     if (method === "GET" && path === `${prefix}/pulls/7/files`) return json([{ filename: "cart.html" }]);
     if (method === "GET" && path.startsWith(`${prefix}/compare/`)) {
       return json({ files: [{ filename: "cart.html", status: "modified", patch: "+Cart total" }] });
