@@ -211,7 +211,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   const agentReady = (userId: number) => (config.codexEndpoint && (db.agent(userId)?.agent ?? "codex") === "codex") || db.agentReady(userId);
 
   // The orchestrator's API comes first: it has its own token and needs no session.
-  mountInternal(app, d, { queueCurrentRun: (p, pr, inQueue) => queueCurrentRun(d, p, pr, inQueue) });
+  mountInternal(app, d);
 
   app.use("*", async (c, next) => {
     // Without sign-in, the Host header is what keeps other web pages out (DNS rebinding).
@@ -1426,17 +1426,16 @@ function checkTriggerSettings(db: Db, p: Project): void {
   if (!current || current.gate !== p.gate || current.branches !== p.branches || current.recipe !== p.recipe) throw new StaleRunSnapshot();
 }
 
-/** `inQueue`: runs inside the transaction that queues or joins the run; throwing rolls the queueing back. */
-async function queueCurrentRun(d: AppDeps, p: Project, pr: number, inQueue?: () => void): Promise<number> {
+async function queueCurrentRun(d: AppDeps, p: Project, pr: number): Promise<number> {
   return withPrLock(p, pr, () => retryRunSnapshot(async () => {
     const project = d.db.project(p.id) ?? p;
     const snapshot = await readRunSnapshot(d, project, pr);
     if (snapshot.state !== "open") throw new HttpError(409, `${project.repo}#${pr} is ${snapshot.state}; gespann tests open pull requests only`);
-    return queueRun(d, project, snapshot, false, true, undefined, inQueue);
+    return queueRun(d, project, snapshot, false, true);
   }));
 }
 
-async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = false, locked = false, delivery?: string, inQueue?: () => void): Promise<number> {
+async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = false, locked = false, delivery?: string): Promise<number> {
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
   if (!sameRepository(p, pr)) throw new HttpError(409, `${p.repo}#${pr.number} is not in the project's repository: it was renamed or replaced since gespann connected it`);
@@ -1450,7 +1449,6 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = fal
   }, delivery, () => {
     checkRunSnapshot(d.db, p.id, pr);
     if (automatic) checkTriggerSettings(d.db, p);
-    inQueue?.();
   });
   if (!joined) {
     void recordPush(d.db, d.github(), p.installation_id, pr, run.id).catch(() => {});

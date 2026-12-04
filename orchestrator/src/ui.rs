@@ -107,6 +107,16 @@ impl std::fmt::Display for MissingTarget {
 
 impl std::error::Error for MissingTarget {}
 
+/// A safe, actionable reason for a policy failure. Details from HTTP clients stay out of the verdict.
+#[derive(Debug)]
+pub(crate) struct PolicyError(pub &'static str);
+
+impl std::fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+}
+
+impl std::error::Error for PolicyError {}
+
 /// The key protocol this worker speaks (`ACCESS_FORMAT` in src/verify/access.ts): it asks the server for
 /// the approved key policy and writes `{ policy, keys }` for the sandbox runner. Sent with every call, so
 /// the server can tell an older worker, which hands keys out the old way, from this one.
@@ -115,18 +125,10 @@ pub const ACCESS_FORMAT: &str = "2";
 pub const ACCESS_FORMAT_NUMBER: u32 = 2;
 const ACCESS_FORMAT_HEADER: &str = "x-gespann-access-format";
 
-/// How long a run waits for the approved key policy, in all, before it goes on without keys (`Ui::access_policy_until`).
-/// A server may restart, and compatible server versions may answer side by side for a while during an upgrade, the
-/// older one without a policy route. Three minutes cover an ordinary restart and such an overlap.
-pub const POLICY_WAIT: Duration = Duration::from_secs(180);
-
-/// Whether the caller stopped waiting (a cancelled or superseded run).
-pub type Stop<'a> = dyn Fn() -> bool + Send + Sync + 'a;
-
-/// Resolves once `stop` says so; checked four times a second.
-async fn stopped(stop: &Stop<'_>) {
+/// Resolves when the job is cancelled or superseded, including during network requests.
+pub(crate) async fn stopped(stop: &(dyn Fn() -> bool + Send + Sync)) {
     while !stop() {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
@@ -298,52 +300,38 @@ impl Ui {
             _ => bail!("{path} answered no file: {v}"),
         }
     }
-    /// The run's approved key policy, asked until `deadline` (`within`): the server restarting (no connection,
-    /// 5xx), a server of the previous release answering next to the current one (404, no route), the policy's own sources
-    /// not answering (503), or anything that is not a policy. A run the server no longer knows ends at once.
-    pub async fn access_policy_until(&self, run_id: i64, deadline: Instant, tries: Option<u32>, stop: &Stop<'_>) -> Result<Value> {
-        let policy = |v: &Value| v.get("pr").is_some_and(Value::is_object) && v.get("base").is_some_and(Value::is_object);
-        self.within(&format!("/internal/runs/{run_id}/access-policy"), deadline, tries, stop, &policy).await
-    }
-
-    /// The run's context, asked until `deadline` (`within`): what announces the server's key protocol.
-    pub async fn context_until(&self, run_id: i64, deadline: Instant, stop: &Stop<'_>) -> Result<Context> {
-        let v = self.within(&format!("/internal/runs/{run_id}/context"), deadline, None, stop, &|v| v.is_object()).await?;
-        Ok(serde_json::from_value(v)?)
-    }
-
-    /// A GET asked again with backoff (1 s doubling to 30 s) until an answer `accept` takes, at most `tries`
-    /// times, and never past `deadline`: each request gets only the time left, and so does each pause. `stop`
-    /// is checked during both, so a cancelled or superseded run stops waiting at once. A run or job the server
-    /// no longer knows ends at once too.
-    async fn within(&self, path: &str, deadline: Instant, tries: Option<u32>, stop: &Stop<'_>, accept: &(dyn Fn(&Value) -> bool + Sync)) -> Result<Value> {
-        let start = Instant::now();
-        let mut wait = FIRST_BACKOFF;
-        let mut n = 0u32;
-        loop {
-            if stop() {
-                bail!("{path}: the run was cancelled while it waited");
+    /// One request. Only a missing route can indicate an older server; the caller verifies its context.
+    pub async fn access_policy(&self, run_id: i64) -> Result<Option<Value>> {
+        let path = format!("/internal/runs/{run_id}/access-policy");
+        let res = self.http.get(format!("{}{path}", self.base)).bearer_auth(&self.token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT).send().await?;
+        // A previous server's catch-all GET serves the web app (or its build notice).
+        // Its authenticated context must still confirm the previous protocol.
+        let html = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/html"));
+        match res.status().as_u16() {
+            200 if html => Ok(None),
+            503 => {
+                if res.text().await? == "The web app is not built. Run npm run build." { Ok(None) }
+                else { Err(PolicyError("repository unavailable. Rerun the pull request.").into()) }
             }
-            n += 1;
-            let left = deadline.saturating_duration_since(Instant::now());
-            let err = tokio::select! {
-                answer = tokio::time::timeout(left, self.attempt(false, path, &Value::Null)) => match answer {
-                    Ok(Ok(v)) if accept(&v) => return Ok(v),
-                    Ok(Ok(v)) => anyhow!("{path}: unexpected answer: {}", clip(&v.to_string())),
-                    Ok(Err(Failure::Fatal(e))) if e.is::<MissingTarget>() => return Err(e),
-                    Ok(Err(Failure::Fatal(e) | Failure::NotFound(e) | Failure::Retry(e))) => e,
-                    Err(_) => anyhow!("{path}: no answer within the {} s left", left.as_secs()),
-                },
-                () = stopped(stop) => bail!("{path}: the run was cancelled while it waited"),
-            };
-            if tries.is_some_and(|t| n >= t) || Instant::now() + wait > deadline {
-                return Err(err.context(format!("no answer after {n} tries in {} s", start.elapsed().as_secs())));
+            200 => {
+                let v: Value = res.json().await?;
+                for plan in [&v["pr"], &v["base"]] {
+                    if !(plan["grant"].is_array() && plan["access"].is_array() && plan["uses"].is_array() && plan["instruction"].is_string()) {
+                        bail!("invalid policy response");
+                    }
+                }
+                Ok(Some(v))
             }
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = stopped(stop) => bail!("{path}: the run was cancelled while it waited"),
+            404 => {
+                if res.json::<Value>().await.is_ok_and(|v| v["error"] == "run not found") {
+                    return Err(MissingTarget(anyhow!("run not found")).into());
+                }
+                Ok(None)
             }
-            wait = (wait * 2).min(MAX_BACKOFF);
+            401 | 403 => Err(PolicyError("permission denied. Give the GitHub App Contents read access to this repository.").into()),
+            408 | 504 => Err(PolicyError("timeout. Rerun the pull request.").into()),
+            429 => Err(PolicyError("rate limit. Rerun the pull request.").into()),
+            _ => Err(PolicyError("repository unavailable. Rerun the pull request.").into()),
         }
     }
 

@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseRecipe, type Access } from "../verify/recipe.ts";
 import { accessUses, proxyMode, type AccessPolicy } from "../verify/access.ts";
 import type { Db, Project, Run } from "./db.ts";
-import { GithubError, type Github } from "./github.ts";
+import { GithubError, GithubRateLimited, type Github } from "./github.ts";
 import { localPolicySource } from "./local.ts";
 
 const POLICY_FILE = ".gespann/verify.yml";
@@ -15,20 +15,22 @@ export interface HeadApproval {
   by: string;
 }
 
-/**
- * The approved list or the changed files could not be read now (GitHub or the local repository did not
- * answer). Not the same as a decision that grants nothing: the worker waits for an answer, then runs without
- * keys and marks what that withheld (docs/access.md#when-the-server-does-not-answer).
- */
-export class PolicyUnavailable extends Error {}
-
-const read = async <T>(what: string, fn: () => Promise<T>): Promise<T> => {
-  try {
-    return await fn();
-  } catch (err) {
-    throw new PolicyUnavailable(`${what}: ${err instanceof Error ? err.message : String(err)}`);
+/** A source error never becomes an empty grant. Only these public reasons reach the verdict. */
+export class PolicyUnavailable extends Error {
+  readonly status: 403 | 429 | 503 | 504;
+  constructor(status: 403 | 429 | 503 | 504, reason: string) {
+    super(reason);
+    this.status = status;
   }
-};
+
+  static from(err: unknown): PolicyUnavailable {
+    if (err instanceof GithubRateLimited || (err instanceof GithubError && (err.rateLimited || err.status === 429))) return new PolicyUnavailable(429, "rate limit");
+    if (err instanceof GithubError && [401, 403].includes(err.status)) return new PolicyUnavailable(403, "permission denied");
+    if ((err instanceof GithubError && [408, 504].includes(err.status)) ||
+      (err instanceof Error && ["TimeoutError", "AbortError"].includes(err.name))) return new PolicyUnavailable(504, "timeout");
+    return new PolicyUnavailable(503, "repository unavailable");
+  }
+}
 
 /**
  * Whether this person may change which stored keys runs get and where they go: the project's manager role,
@@ -44,7 +46,7 @@ export function managesAccess(_db: Pick<Db, "user">, p: Pick<Project, "owner_id"
  * The key policy of one run. The first that exists wins: the PR head's committed recipe when a manager
  * approved that exact head, the default branch's committed `.gespann/verify.yml`, the approved saved list
  * (`access_recipe`). Never the PR's own tree and never a list setup or a repair only proposed. The source
- * that decides must be read; the PR head is read only to explain a difference and may fail.
+ * that decides must be readable. Proposed paths may explain missing coverage but cannot grant a key.
  *
  * Every input is the server's own: the project and run as it recorded them, the head approval, the stored key
  * names, and the changed files between the target commit the server recorded when it queued the run
@@ -55,42 +57,45 @@ export function managesAccess(_db: Pick<Db, "user">, p: Pick<Project, "owner_id"
  */
 export async function projectAccessPolicy(
   p: Project, run: Run, stored: string[], head: HeadApproval | null, github: () => Github, liteRoot: string, who: (userId: number) => string | undefined,
-  pin: (target: string) => string = (target) => target, setupUrl = "the project's Setup page",
+  pin: (target: string) => string = (target) => target, setupUrl = "the project's Setup page", signal?: AbortSignal,
 ): Promise<{ pr: AccessPolicy; base: AccessPolicy }> {
-  const empty = (instruction: string, source: string) => ({ access: [], uses: [], grant: [], instruction, source });
-  if (run.fork) {
-    const fork = empty("A PR from a fork never receives the project's keys.", "none: a pull request from a fork never receives the project's keys");
-    return { pr: fork, base: fork };
-  }
   try {
-    const source = p.source ? await localPolicySource(liteRoot, p.source, run.base_ref, run.access_base, run.head, pin) : githubPolicySource(github(), p, run, pin);
-    let headAccess = head ? accessOf(await read("the approved commit's recipe", () => source.recipe(run.head))) : null;
+    const source = p.source ? await localPolicySource(liteRoot, p.source, run.base_ref, run.access_base, run.head, pin, signal) : githubPolicySource(github(), p, run, pin, signal);
+    const headRecipe = await source.recipe(run.head);
+    const headAccess = head && headRecipe !== null ? parseRecipe(headRecipe).access : accessOf(headRecipe);
     let origin: PolicyOrigin;
     let access: Access[];
     if (head && headAccess) {
       origin = "approved-head";
       access = headAccess;
     } else {
-      const committed = await read("the default branch's recipe", () => source.recipe());
+      const committed = await source.recipe();
       origin = committed !== null ? "default-branch" : p.access_recipe ? "saved" : "none";
-      access = (committed !== null ? parseRecipe(committed).access : accessOf(p.access_recipe)) ?? [];
-      // Advice only: what the PR proposes. Unreadable, it explains nothing and changes nothing.
-      if (!head) headAccess = accessOf(await source.recipe(run.head).catch(() => null));
+      const trusted = committed ?? p.access_recipe;
+      access = trusted === null ? [] : parseRecipe(trusted).access;
     }
     const label = sourceLabel(p, run, origin, head, who);
     const instruction = instructionFor(p, run, origin, access, headAccess, label, setupUrl);
     const keys = Object.fromEntries(stored.map((name) => [name, "stored"]));
-    const changed = access.some((a) => keys[a.name]) ? await read("the pull request's changed files", () => source.changed()) : [];
-    return { pr: plan(access, keys, changed, instruction, label), base: plan(access, keys, [], instruction, label) };
+    const requested = headAccess ?? savedAccess(p) ?? access;
+    const relevant = requested === access ? access : [...access, ...requested];
+    const changed = relevant.some((a) => keys[a.name]) ? await source.changed() : [];
+    const pr = plan(access, keys, changed, instruction, label);
+    const base = plan(access, keys, [], instruction, label);
+    if (run.fork) {
+      for (const policy of [pr, base]) {
+        policy.grant = [];
+        policy.uses = accessUses(access, {}, [], true);
+        policy.instruction = "To test with project keys, use a reviewed branch in the project repository.";
+        policy.source = "none: a pull request from a fork never receives the project's keys";
+      }
+    }
+    // Proposed paths can explain a missing real test. Only approved paths above can grant a key.
+    const withheld = accessUses(relevant, keys, changed).filter((u) => u.real && !pr.grant.includes(u.name));
+    pr.withheld = [...new Map(withheld.map((u) => [u.name, { ...u, real: false, withheld: true, why: pr.instruction }])).values()];
+    return { pr, base };
   } catch (err) {
-    if (err instanceof PolicyUnavailable) throw err;
-    // A source that answered with something unusable (an unreadable committed recipe, a misplaced Lite
-    // repository): a decision that grants nothing until it is fixed, and the run says so.
-    const unavailable = {
-      ...empty("Check that gespann can read the repository, then rerun.", "none: the approved access list could not be read"),
-      notice: "The approved access policy or changed files could not be read. This run receives no project keys. Check the approved recipe and repository access, then rerun.",
-    };
-    return { pr: unavailable, base: unavailable };
+    throw PolicyUnavailable.from(err);
   }
 }
 
@@ -136,14 +141,14 @@ function instructionFor(p: Project, run: Run, origin: PolicyOrigin, access: Acce
   // The PR's committed recipe proposes the change: a manager can approve that exact commit.
   if (headAccess && !isDeepStrictEqual(headAccess, access)) {
     if (p.source) return `${uses} Review and merge the access change into the local default branch, then rerun.`;
-    return `${uses} A project manager who read this commit can comment /gespann test ${run.head} with access on the PR, which hands this commit's code the keys its list grants, then rerun it; or merge the change into ${branch}.`;
+    return `${uses} A project manager who read this commit can comment /gespann test ${run.head} with access on the PR to test it with the keys its list grants.`;
   }
   // No committed change: the run's recipe is the saved one, which setup or a repair proposed.
-  if (origin === "default-branch") return `${uses} The saved recipe's list does not apply; change the list there.`;
+  if (origin === "default-branch") return `${uses} To use a different list, update .gespann/verify.yml on ${branch}.`;
   if (accessPending(p) && origin === "none") return `${uses} The key list is waiting for approval: a project manager approves it on the Setup page (${setupUrl}, Outside services), then reruns.`;
   if (accessPending(p)) return `${uses} The saved recipe proposes another list: a project manager approves it on the Setup page (${setupUrl}, Outside services), then reruns.`;
-  if (origin === "saved" && p.access_origin?.startsWith("carried")) return `${uses} A project manager reviews and confirms it on the Setup page (Outside services), or commits .gespann/verify.yml with access to ${branch}.`;
-  return `${uses} Commit .gespann/verify.yml with access to ${branch}, or have a project manager approve the saved recipe's list on the Setup page.`;
+  if (origin === "saved" && p.access_origin?.startsWith("carried")) return `${uses} A project manager reviews and confirms it on the Setup page (Outside services).`;
+  return `${uses} Commit .gespann/verify.yml with access to ${branch}.`;
 }
 
 const accessOf = (recipe: string | null): Access[] | null => {
@@ -173,8 +178,8 @@ function plan(access: Access[], keys: Record<string, string>, changed: string[],
   return { access, uses, grant, instruction, source };
 }
 
-function githubPolicySource(gh: Github, p: Project, run: Run, pin: (target: string) => string) {
-  const get = <T>(path: string) => gh.asInstallation<T>(p.installation_id, "GET", `/repositories/${p.repo_id}/${path}`);
+function githubPolicySource(gh: Github, p: Project, run: Run, pin: (target: string) => string, signal?: AbortSignal) {
+  const get = <T>(path: string) => gh.asInstallation<T>(p.installation_id, "GET", `/repositories/${p.repo_id}/${path}`, undefined, signal);
   /** The target commit the server recorded for this run; for a run an older server queued, the branch's tip now, recorded once. */
   const target = async () => run.access_base ?? pin((await get<{ object: { sha: string } }>(`git/ref/heads/${encodeURIComponent(run.base_ref)}`)).object.sha);
   return {

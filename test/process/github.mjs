@@ -49,7 +49,8 @@ export async function github(t, { fork = false, failPublication = false, accessR
     }
     if (method === "GET" && path === `/repositories/${repo.id}/contents/.gespann/verify.yml`) {
       policyReads++;
-      if (policyDown?.()) return json({ message: "fixture outage" }, 503);
+      const failure = await policyDown?.();
+      if (failure) return json({ message: "fixture outage" }, typeof failure === "number" ? failure : 503);
       // The PR head has no committed recipe: the default branch's (no ref) is the policy.
       if (searchParams.has("ref")) return json({ message: "Not Found" }, 404);
       return accessRecipe ? json({ type: "file", encoding: "base64", content: Buffer.from(accessRecipe).toString("base64") }) : json({ message: "Not Found" }, 404);

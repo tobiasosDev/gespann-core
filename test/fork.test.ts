@@ -5,6 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { AccessPolicy } from "../src/verify/access.ts";
 import { projectAccessPolicy } from "../src/server/access-policy.ts";
 import { createApp } from "../src/server/app.ts";
 import { accessLines, renderComment } from "../src/server/comment.ts";
@@ -154,7 +155,7 @@ function setup(providers: OrchestratorProvider[] = [DOCKER]) {
   const policy = async (runId: number, attempt: "pr" | "base" = "pr") => {
     const res = await server.request(`/internal/runs/${runId}/access-policy`, { headers: { host: "localhost", authorization: `Bearer ${internalToken(config.sessionSecret)}` } });
     assert.equal(res.status, 200);
-    return (await res.json() as Record<"pr" | "base", { grant: string[]; notice?: string; instruction: string; source?: string }>)[attempt];
+    return (await res.json() as Record<"pr" | "base", AccessPolicy>)[attempt];
   };
   const internal = (path: string, headers: Record<string, string> = {}, method = "GET") =>
     server.request(path, { method, ...(method === "POST" ? { body: "{}" } : {}), headers: { host: "localhost", authorization: `Bearer ${internalToken(config.sessionSecret)}`, ...(method === "POST" ? { "content-type": "application/json" } : {}), ...headers } });
@@ -532,12 +533,15 @@ test("access on a non-default target stays on the default policy until the owner
   gh.current.head.sha = NEWER;
   await say("/gespann test", "MEMBER");
   assert.deepEqual((await policy(runs()[0]!.id)).grant, ["OLD_KEY"]);
+  gh.current.head.sha = rerun.head; // The fixture serves the comparison for this commit.
   db.updateRun(rerun.id, { fork: 1 });
-  assert.deepEqual((await policy(rerun.id)).grant, []);
+  const fork = await policy(rerun.id);
+  assert.deepEqual(fork.grant, []);
+  assert.ok(fork.withheld?.some((u) => u.withheld && u.name === "NEW_KEY"));
 });
 
 test("managed access preserves path matches and proxy replay rules and withholds keys on unreadable input", async () => {
-  const { gh, db, runs, policy, say, projectId } = setup();
+  const { gh, db, runs, policy, say, projectId, internal } = setup();
   gh.current.head.repo = { full_name: "o/r" };
   gh.defaultRecipe = RECIPE + `
 access:
@@ -562,9 +566,7 @@ access:
   gh.trees.set("new", [entry]);
   assert.deepEqual((await policy(run.id)).grant, ["RAW_KEY", "ON_MISS", "ON_CHANGE"], "large diffs include removed and added paths");
   gh.defaultRecipe = "unreadable recipe";
-  const unreadable = await policy(run.id);
-  assert.deepEqual(unreadable.grant, []);
-  assert.match(unreadable.notice ?? "", /no project keys/);
+  assert.equal((await internal(`/internal/runs/${run.id}/access-policy`)).status, 503);
 });
 
 const withAccess = (...names: string[]) => `${RECIPE}\naccess:\n${names.map((n) => `  - { name: ${n}, about: ${n} service, paths: ["src/**"] }`).join("\n")}\n`;
@@ -575,6 +577,7 @@ function mainDatabase(build: (db: Db, owner: number) => void): string {
   const old = new Db(file);
   build(old, old.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null }).id);
   const sql = (old as unknown as { sql: DatabaseSync }).sql;
+  sql.exec("drop trigger if exists consume_lite_setup");
   for (const [table, column] of [["projects", "setup_request_by"], ["projects", "access_recipe"], ["projects", "access_origin"], ["projects", "access_by"], ["projects", "access_at"], ["holds", "access_owner"], ["runs", "access_mode"], ["runs", "access_base"], ["jobs", "access_by"]] as const) {
     if (sql.prepare(`select 1 from pragma_table_info('${table}') where name = ?`).get(column)) sql.exec(`alter table ${table} drop column ${column}`);
   }
@@ -938,81 +941,27 @@ test("the target commit the worker merged onto never decides which keys a run ge
   assert.equal(db.run_(run.id)!.access_base, gh.current.base.sha);
   gh.targetTip = "d".repeat(40);
   assert.deepEqual((await policy(run.id)).grant, ["RAW_KEY"], "the recorded target stays when the branch moves on");
-  // GitHub does not answer: no decision, the worker asks again; not an empty grant.
-  const real = gh.asInstallation.bind(gh);
-  gh.asInstallation = async (i: number, method: string, path: string) => {
-    if (path.includes("/compare/")) throw new GithubError(502, "bad gateway");
-    return real(i, method, path);
-  };
-  const down = await internal(`/internal/runs/${run.id}/access-policy`);
-  assert.equal(down.status, 503);
-  assert.match(((await down.json()) as { error: string }).error, /approved key policy could not be read now: the pull request's changed files/);
-});
-
-test("a run blocked because the server did not answer the key policy is tested again once it answers, once per head; a FAIL stays", async () => {
-  for (const outcome of ["FAIL", "BLOCKED"]) {
-    const { gh, db, say, runs, internal, projectId } = setup();
-    gh.current.head.repo = { full_name: "o/r" };
-    await say("/gespann test", "MEMBER");
-    // The worker waited for the policy, gave up, ran without keys, marked the run, and reports the job's end.
-    const end = async (runId: number, result: string, status = 200) => {
-      const job = db.jobs(projectId).find((j) => j.run_id === runId)!;
-      const stamp = new Date().toISOString();
-      db.sql.prepare("update jobs set status = 'done', started = ?, finished = ? where id = ?").run(stamp, stamp, job.id);
-      db.sql.prepare("update runs set status = 'done', outcome = ?, access_mode = coalesce(access_mode, 'withheld') where id = ?").run(result, runId);
-      assert.equal((await internal(`/internal/jobs/${job.id}/ended`, {}, "POST")).status, status);
-      return job.id;
-    };
-    const first = runs()[0]!;
-    const job = await end(first.id, outcome);
-    if (outcome === "FAIL") {
-      assert.equal(runs().length, 1, "a FAIL stays a FAIL: no automatic rerun");
-      continue;
-    }
-    assert.equal(runs().length, 2, "the server answers again, so the pull request is tested again by itself");
-    assert.equal(runs()[0]!.status, "queued");
-    assert.equal(runs()[0]!.head, first.head);
-    assert.match(db.job(job)!.log, new RegExp(`run ${runs()[0]!.id} tests the pull request again`));
-    // The end reported twice starts nothing more; nor does the rerun, should it be blocked the same way.
-    await end(first.id, outcome);
-    await end(runs()[0]!.id, outcome);
-    assert.equal(runs().length, 2, "once per head");
+  // Unreadable policy sources have an explicit failure class.
+  const path = `/internal/runs/${run.id}/access-policy`;
+  for (const [upstream, limited, status, reason] of [
+    [502, false, 503, "repository unavailable"], [408, false, 504, "timeout"], [403, true, 429, "rate limit"], [403, false, 403, "permission denied"],
+  ] as const) {
+    gh.asInstallation = async () => { throw new GithubError(upstream, "fixture", undefined, limited); };
+    const down = await internal(path);
+    assert.equal(down.status, status);
+    assert.deepEqual(await down.json(), { error: reason });
   }
 });
 
-test("the automatic rerun after a policy outage is used up only when the rerun is queued; a passing failure before keeps it", async () => {
-  const { gh, db, say, runs, internal, projectId } = setup();
+test("a blocked run ends once even if the worker redelivers its end", async () => {
+  const { gh, db, say, runs, internal } = setup();
   gh.current.head.repo = { full_name: "o/r" };
-  // A FAIL of the same head that was withheld too created no rerun: it does not use this head's one up.
   await say("/gespann test", "MEMBER");
-  const failed = runs()[0]!;
-  db.sql.prepare("update runs set status = 'done', outcome = 'FAIL', access_mode = 'withheld' where id = ?").run(failed.id);
-  await say("/gespann test", "MEMBER");
-  const blocked = runs()[0]!;
-  assert.notEqual(blocked.id, failed.id);
-  const job = db.jobs(projectId).find((j) => j.run_id === blocked.id)!;
-  const stamp = new Date().toISOString();
-  db.sql.prepare("update jobs set status = 'done', started = ?, finished = ? where id = ?").run(stamp, stamp, job.id);
-  db.sql.prepare("update runs set status = 'done', outcome = 'BLOCKED', access_mode = 'withheld' where id = ?").run(blocked.id);
-  const real = gh.asInstallation.bind(gh);
-  const realPull = gh.pull.bind(gh);
-  // The end arrives while GitHub does not answer: first the policy's sources, then the pull request.
-  for (const down of ["policy", "pull"] as const) {
-    if (down === "policy") gh.asInstallation = async () => { throw new GithubError(502, "bad gateway"); };
-    else gh.pull = async () => { throw new GithubError(503, "unavailable"); };
-    const res = await internal(`/internal/jobs/${job.id}/ended`, {}, "POST");
-    assert.equal(res.status, 503, `${down}: the worker sends the end again later`);
-    assert.equal(db.run_(blocked.id)!.access_mode, "withheld", `${down}: the retry stays available`);
-    assert.equal(runs().length, 2, `${down}: no run started`);
-    gh.asInstallation = real;
-    gh.pull = realPull;
-  }
-  // GitHub answers again: the next delivery queues the rerun.
-  assert.equal((await internal(`/internal/jobs/${job.id}/ended`, {}, "POST")).status, 200);
-  assert.equal(runs().length, 3);
-  assert.equal(db.run_(blocked.id)!.access_mode, "withheld-retried");
-  assert.equal((await internal(`/internal/jobs/${job.id}/ended`, {}, "POST")).status, 200);
-  assert.equal(runs().length, 3, "never twice");
+  const run = runs()[0]!;
+  db.updateRun(run.id, { status: "done", outcome: "BLOCKED", access_mode: "withheld" });
+  const job = db.jobOfRun(run.id)!;
+  for (let i = 0; i < 2; i++) assert.equal((await internal(`/internal/jobs/${job.id}/ended`, {}, "POST")).status, 200);
+  assert.equal(runs().length, 1);
 });
 
 test("a run keeps its keys when the target branch moves on after the merge", async () => {
@@ -1059,4 +1008,13 @@ test("a worker older than the server keeps testing as before, and the run, the S
   } finally {
     console.warn = warn;
   }
+});
+
+test("Lite leaves an unattributed recipe pending even when a run or repair saved it", () => {
+  const { db } = setup();
+  const projectId = db.createLiteProject({ owner_id: 1, source: "/fixture", name: "local", default_branch: "main" });
+  db.updateProject(projectId, { recipe: withAccess("SHOP_KEY") });
+  assert.equal(db.project(projectId)!.setup_request_by, null);
+  assert.equal(db.settleFirstSetup(projectId), false);
+  assert.equal(db.project(projectId)!.access_recipe, null);
 });

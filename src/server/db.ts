@@ -91,9 +91,9 @@ export interface Project {
   recipe: string | null;
   /**
    * The saved recipe whose `access` list is approved for stored keys: the key policy when the default
-   * branch has no committed `.gespann/verify.yml` (access-policy.ts). Only the server writes it, and only
+   * branch has no committed `.gespann/verify.yml` (access-policy.ts). The server writes it only
    * for a manager's explicit approval, a setup a manager started on this server while none is approved, or the
-   * upgrade that added it (docs/access.md#who-approves-the-list). Everything else writes `recipe`: a proposal.
+   * upgrade that added it. In Lite the worker binds the first setup to its output when it saves the recipe.
    */
   access_recipe: string | null;
   /** Where `access_recipe` came from (AccessOrigin); null while none is approved. */
@@ -231,8 +231,7 @@ export interface Run {
   fork: number;
   /**
    * "legacy-worker": a worker from before the approved key policy ran it, so the PR's recipe decided its keys
-   * (worker-protocol.ts). "withheld": the server did not answer the policy within the worker's wait, so the run
-   * got no key; "withheld-retried": the server queued the automatic rerun of such a blocked run (internal.ts).
+   * (worker-protocol.ts).
    */
   access_mode: string | null;
   /**
@@ -559,6 +558,11 @@ export class Db {
       this.carryAccessOver();
     }
     if (!pcols.has("setup_request_by")) this.sql.exec("alter table projects add column setup_request_by integer");
+    // Any first recipe write consumes Lite's one-time setup request, including an older worker's.
+    // Only the current setup writer can bind its own bytes to that request in the same transaction.
+    this.sql.exec(`create trigger if not exists consume_lite_setup after update of recipe on projects
+      when new.source is not null and new.setup_request_by is not null and new.recipe is not null
+      begin update projects set setup_request_by = null where id = new.id; end`);
     if (!pcols.has("gate")) {
       // New projects start with the gate off; projects from before the setting keep the gate they had.
       this.sql.exec("alter table projects add column gate integer not null default 0");
@@ -1013,12 +1017,13 @@ export class Db {
     let repo = base;
     for (let n = 2; this.one("select 1 from projects where repo = ?", repo); n++) repo = `${base}-${n}`;
     return this.run(
-      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, source, created) values (?, 0, ?, 0, ?, ?, ?)",
+      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, source, created, setup_request_by) values (?, 0, ?, 0, ?, ?, ?, ?)",
       p.owner_id,
       repo,
       p.default_branch,
       p.source,
       now(),
+      p.owner_id,
     );
   }
 
@@ -1269,12 +1274,8 @@ export class Db {
     return this.write(() => {
       const p = this.project(projectId);
       if (!p || p.access_recipe !== null || p.access_origin !== null) return false;
-      if (p.source) {
-        const lite = this.sql.prepare(
-          "update projects set access_recipe = recipe, access_origin = 'first-setup', access_by = owner_id, access_at = ? where id = ? and access_recipe is null and access_origin is null and recipe is not null",
-        ).run(now(), projectId);
-        return Number(lite.changes) > 0;
-      }
+      // Lite records its first setup in the worker transaction that saves it.
+      if (p.source) return false;
       for (const job of this.approvingSetups(p)) {
         const recipe = job.status === "done" && job.finished ? this.savedRecipe(job.id) : null;
         if (recipe === null) continue;
@@ -1509,19 +1510,6 @@ export class Db {
   retryRunPublication(id: number, tries: number, error: string): void {
     const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
     this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ?", new Date(Date.now() + delay).toISOString(), error.slice(0, 400), id, tries);
-  }
-
-  /** A run of this head already got its automatic rerun after a policy outage (internal.ts `retryWithheld`): once per head. */
-  withheldRetried(run: Pick<Run, "project_id" | "pr" | "head">): boolean {
-    return !!this.one("select 1 from runs where project_id = ? and pr = ? and head = ? and access_mode = 'withheld-retried'", run.project_id, run.pr, run.head);
-  }
-
-  /**
-   * Marks a withheld run's automatic rerun as started, inside the transaction that queues (or joins) that rerun;
-   * false when another delivery of the same end did it first, which rolls the queueing back.
-   */
-  fulfillWithheldRetry(runId: number): boolean {
-    return Number(this.sql.prepare("update runs set access_mode = 'withheld-retried' where id = ? and access_mode = 'withheld'").run(runId).changes) > 0;
   }
 
   /** Records the target commit of a run an older server queued without one; the first recorded value stays. */

@@ -139,5 +139,5 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  return { gh, sb, source, run, job, sql, server, worker, write, expirePublication, project, get origin() { return origin; } };
+  return { dir: data.dir, gh, sb, source, run, job, sql, server, worker, write, expirePublication, project, get origin() { return origin; } };
 }

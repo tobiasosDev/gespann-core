@@ -25,7 +25,7 @@ function verdict(outcome) {
  * make the worker believe an old runner is installed: the install and every version question say so.
  */
 /** `setupRecipe`: the recipe a new sandbox holds, which a setup saves for the project. */
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, hostile = false, setupRecipe = "version: 1" } = {}) {
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, hostile = false, finishVerdict, setupRecipe = "version: 1" } = {}) {
   const execs = [];
   const processes = new Map();
   const boxes = new Map();
@@ -148,10 +148,11 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         if (!process.released && !kills.includes(pid)) return ok({ state: "running" });
         if (kills.includes(pid) || process.outcome === "crash") return exited("", 1);
         const outcome = process.outcome;
-        const result = verdict(outcome);
+        const finished = finishVerdict?.(prepares.at(-1).access, process.outcome);
+        const result = finished?.judged.verdict ?? verdict(outcome);
         const out = `${process.work.slice(0, -"/work".length)}/out`;
         files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
-        files.set(`${process.work}/result.json`, Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
+        files.set(`${process.work}/result.json`, Buffer.from(JSON.stringify(finished ?? { outcome, judged: { outcome, problems: [], verdict: result } })));
         if (outcome !== "BLOCKED") files.set(`${out}/cart.png`, png);
         return exited();
       }

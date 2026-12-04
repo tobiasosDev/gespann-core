@@ -62,6 +62,7 @@ struct State {
     claim: Option<bool>,
     /// The second test's tester runs until this is unset.
     hold_second: bool,
+    cancel_at_key_file: bool,
     broken_second_json: bool,
     stall_timing: bool,
     fail_base_checkout: bool,
@@ -166,6 +167,9 @@ impl Sandboxes for FakeSandboxes {
             s.execs.push(command.into());
             s.exec_ids.push(id.into());
         });
+        if command.contains("umask 077") && self.state(|s| s.cancel_at_key_file) {
+            self.state(|s| s.db.clone().unwrap()).with(|c| c.execute("update runs set status='cancelled' where id=1", []))?;
+        }
         if command.contains("timings.jsonl") && self.state(|s| s.stall_timing) { std::future::pending::<()>().await; }
         if command.contains("2>&1 && git clean -fdq 2>&1") && self.state(|s| s.fail_base_checkout) {
             if let Some(db) = self.state(|s| if s.cancel_base { s.db.clone() } else { None }) {
@@ -1147,6 +1151,7 @@ async fn a_cold_run_uses_its_committed_recipe_without_agent_setup() {
         assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("PASS"), "{log}");
         assert_eq!(w.sb.started("verify prepare --recipe /sb/1/gespann/repo-recipe/verify.yml "), 1);
         assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 0);
+        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/access-policy")).count(), 0, "keyless run requested the policy");
         if lite {
             assert_eq!(w.ctx.db.project(1).unwrap().unwrap().setup, "ready");
         }
@@ -1339,4 +1344,13 @@ async fn a_failed_base_checkout_and_a_superseded_comparison_have_distinct_outcom
             until(phase,2,|| w.ctx.db.with(|c| c.query_row("select count(*) from run_spans where phase=? and outcome=? and ended is not null", [phase,outcome], |r| r.get::<_,i64>(0))).unwrap()==1).await;
         }
     }
+}
+
+#[tokio::test]
+async fn cancellation_during_key_file_creation_stops_the_write() {
+    let w = cold_world("run", false, false).await;
+    w.sb.state(|s| { s.cancel_at_key_file = true; s.db = Some(w.ctx.db.clone()); });
+    jobs::process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    assert!(w.sb.executed("umask 077") > 0);
+    assert!(!w.sb.state(|s| s.files.keys().any(|name| name.ends_with("/keys.json"))));
 }

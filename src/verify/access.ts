@@ -21,6 +21,8 @@ export interface AccessPolicy {
   uses: AccessUse[];
   grant: string[];
   instruction: string;
+  /** Touched services tested as fakes because the policy withheld their stored keys. */
+  withheld?: AccessUse[];
   /** Which access list applied and how it was approved, for the run log (access-policy.ts `sourceLabel`). */
   source?: string;
   notice?: string;

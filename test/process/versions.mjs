@@ -8,14 +8,15 @@
 // lie and check that nothing changes.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { a, c } from "./github.mjs";
 import { root, until } from "./child.mjs";
 import { recipe, world } from "./world.mjs";
-import { a, c } from "./github.mjs";
+
 
 const NEW = fileURLToPath(root);
 const OLD = process.env.TEST_OLD_ROOT;
@@ -27,13 +28,13 @@ const approved = recipe + 'access: [{ name: SHOP_KEY, about: Shop, paths: ["cart
 const proposed = [{ name: "SHOP_KEY", about: "Shop", paths: ["**"] }, { name: "OTHER_KEY", about: "Other", paths: ["**"] }];
 
 /** The real `prepare` of that runner on the key file the worker wrote: what the app saw, what prepare said. */
-function runPrepare(runnerRoot, keys) {
+function runPrepare(runnerRoot, keys, access = proposed, verdict) {
   const dir = mkdtempSync(join(tmpdir(), "gespann-runner-"));
   try {
     const file = join(dir, "keys.json");
     writeFileSync(file, JSON.stringify(keys));
     const driver = fileURLToPath(new URL("runner-prepare.mjs", import.meta.url));
-    const r = spawnSync(process.execPath, [driver, runnerRoot, file, JSON.stringify(proposed), dir], { encoding: "utf8", env: { PATH: process.env.PATH } });
+    const r = spawnSync(process.execPath, [driver, runnerRoot, file, JSON.stringify(access), dir, ...(verdict ? [JSON.stringify(verdict)] : [])], { encoding: "utf8", env: { PATH: process.env.PATH, TMPDIR: tmpdir() } });
     assert.equal(r.status, 0, r.stderr + r.stdout);
     return JSON.parse(r.stdout.trim().split("\n").at(-1));
   } finally {
@@ -89,12 +90,16 @@ test("mixed versions never stop a run; only server, worker and runner all new en
 
       // What the run says about the rules that applied.
       const said = `${job.log}\n${app.prepared.accessNotice ?? ""}`;
-      if (enforced) {
+      if (enforced && row.keys) {
         assert.match(app.prepared.accessNotice ?? "", /^Key policy in force: the access list in \.gespann\/verify\.yml on main\./);
       } else {
         assert.doesNotMatch(said, /Key policy in force/, "never claims a protection that is not in force");
       }
-      if (row.worker === "new" && !enforced) {
+      if (row.worker === "new" && !row.keys) {
+        assert.match(job.log, /no stored keys/i);
+        assert.equal(w.gh.policyReads, 0);
+      }
+      if (row.worker === "new" && row.keys && !enforced) {
         const why = row.server === "old"
           ? "the gespann server is older than this worker"
           : `the runner this worker installs (GESPANN_REF old-release (commit ${w.source.commits["old-release"].slice(0, 12)})) is older than the worker`;
@@ -107,7 +112,7 @@ test("mixed versions never stop a run; only server, worker and runner all new en
         assert.match(job.log, /Key rules from the pull request still apply until the worker is upgraded/);
       }
       // Also without stored keys: a new runner says it when an older part handed keys out the old way.
-      if (row.runner === "new" && !enforced) assert.match(app.prepared.accessNotice ?? "", /approved key policy is not in force/);
+      if (row.runner === "new" && !enforced && (row.keys || row.worker === "old")) assert.match(app.prepared.accessNotice ?? "", /approved key policy is not in force/);
     })));
 });
 
@@ -349,31 +354,89 @@ test("a setup's list is approved without a click only with the current server an
     })));
 });
 
-test("the wait for the key policy holds no sandbox, and a superseded run stops waiting at once", { timeout: 150_000 }, async (t) => {
-  let down = true;
-  const w = await world(t, { outcomes: ["PASS"], accessRecipe: approved, policyDown: () => down });
+for (const [failure, reason] of [[503, /repository unavailable.*Rerun/], [403, /permission denied.*Contents read/], [429, /rate limit.*Rerun/], ["slow", /timeout.*Rerun/]]) {
+  test(`policy ${failure} publishes one BLOCKED verdict before taking a sandbox`, { timeout: 40_000 }, async (t) => {
+    const w = await world(t, { outcomes: ["PASS"], accessRecipe: approved, policyDown: () => failure === "slow" ? new Promise(() => {}) : failure });
+    await w.server();
+    await w.gh.send(w.origin);
+    await until(() => w.job(), "queued run");
+    const start = performance.now();
+    await w.worker();
+    const job = await until(() => w.job()?.finished && w.job(), "blocked run", 20_000);
+    assert.ok(performance.now() - start < 14_000, "the policy decision has only 10 seconds");
+    assert.equal(job.status, "done", job.log);
+    const run = w.run();
+    const { verdict } = JSON.parse(run.verdict);
+    assert.deepEqual([run.outcome, verdict.verdict], ["BLOCKED", "BLOCKED"]);
+    assert.match(verdict.summary, /could not read which keys/);
+    assert.match(verdict.summary, reason);
+    assert.deepEqual(JSON.parse(readFileSync(join(w.dir, "runs", String(run.id), "verdict.json"))), verdict);
+    await until(() => w.gh.comments.some((c) => c.includes(verdict.summary)), "published comment");
+    assert.ok([...w.gh.checks.values()].some((c) => c.output.summary.includes(verdict.summary)));
+    assert.equal(job.started, null, "the provider lane was never taken");
+    assert.equal(w.gh.policyReads, 1);
+    assert.equal(w.sb.boxes.size, 0);
+    assert.equal(w.sql.prepare("select count(*) as n from sandbox_intervals").get().n, 0);
+    assert.equal(w.sql.prepare("select count(*) as n from runs").get().n, 1);
+  });
+}
+
+// Use the real prepare and finish on the worker's actual key file, then give its output to the
+// real worker. Each row checks the published result after any repair, merge or base comparison.
+const passed = { expect: "Cart total", observed: "Visible", result: "pass", proof: ["cart.png"] };
+const failed = { expect: "Receipt opens", observed: "Unavailable", result: "fail", proof: ["cart.png"] };
+const checked = (verdict, ...checks) => ({ verdict, checks, summary: "Cart test", proof: ["cart.png"] });
+const cases = [
+  ["nothing withheld", true, "cart.html", [checked("PASS", passed)], "PASS"],
+  ["withheld but untouched", false, "other.html", [checked("PASS", passed)], "PASS"],
+  ["touched with passing checks", false, "cart.html", [checked("PASS", passed)], "BLOCKED"],
+  ["touched with real failure", false, "cart.html", [checked("FAIL", passed, failed)], "FAIL"],
+  ["touched with failure confirmed on base", false, "cart.html", [checked("FAIL", passed, { ...failed, pre_existing: "Also broken on base" }), checked("FAIL", { ...failed, same: true })], "BLOCKED"],
+  ["touched after repair", false, "cart.html", [checked("BLOCKED", passed, { expect: "Receipt opens", result: "blocked", observed: "Missing data", fix: "Seed a cart", gap: "data" }), checked("PASS", { ...passed, expect: "Receipt opens" })], "BLOCKED"],
+];
+for (const [row, grant, path, attempts, expected] of cases) {
+  for (const old of [false, true]) {
+    test(`key coverage: ${row}, ${old ? "previous" : "current"} worker`, { skip: old && missing, timeout: 120_000 }, async (t) => {
+      const requested = [{ name: "SHOP_KEY", about: "Shop", paths: [path] }];
+      const w = await world(t, {
+        accessRecipe: grant ? approved : recipe, outcomes: attempts,
+        seed(db, project) { db.updateProject(project, { recipe: recipe + `access: ${JSON.stringify(requested)}\n` }); },
+        finishVerdict(keys, verdict) {
+          const afterRepair = row === "touched after repair" && verdict === attempts[1];
+          return runPrepare(NEW, keys, afterRepair ? [] : requested, verdict).result;
+        },
+        ...(old && { workerBinary: OLD_WORKER }),
+      });
+      await w.server();
+      await w.gh.send(w.origin);
+      await until(() => w.job(), "queued run");
+      await w.worker();
+      const job = await until(() => w.job()?.finished && w.job(), "finished run", 110_000);
+      const run = w.run();
+      const outcome = old && expected === "BLOCKED" ? "PASS" : expected;
+      assert.equal(run.outcome, outcome, job.log);
+      assert.equal(w.sb.testers.length, attempts.length, job.log);
+      assert.equal(JSON.parse(run.verdict).outcome, outcome);
+      const artifact = JSON.parse(readFileSync(join(w.dir, "runs", String(run.id), "verdict.json")));
+      assert.deepEqual(artifact.checks, JSON.parse(run.verdict).verdict.checks);
+      if (outcome === "BLOCKED") {
+        assert.equal(artifact.verdict, "BLOCKED");
+        assert.ok(artifact.checks.some((c) => c.result === "blocked" && c.observed.includes("ran as a fake")));
+      }
+    });
+  }
+}
+
+test("superseding a run interrupts an in-flight policy read", { timeout: 45_000 }, async (t) => {
+  const w = await world(t, { outcomes: [], accessRecipe: approved, policyDown: () => new Promise(() => {}) });
   await w.server();
   await w.gh.send(w.origin);
-  await until(() => w.job(), "webhook to enqueue the job");
   await w.worker();
-  // The worker asks for the policy while GitHub does not answer the server: no sandbox, no sandbox time.
-  await until(() => w.gh.policyReads >= 3, "the worker to ask for the policy again", 30_000);
-  const sandboxTime = () => w.sql.prepare("select count(*) as n, coalesce(sum(coalesce(elapsed_ms, 0)), 0) as ms from sandbox_intervals").get();
-  assert.equal(w.sb.boxes.size, 0, "no sandbox while it waits");
-  assert.deepEqual({ ...sandboxTime() }, { n: 0, ms: 0 }, "no sandbox time while it waits");
-  // A newer push supersedes the waiting run: it stops at once, before any sandbox, and the new head goes on.
+  await until(() => w.gh.policyReads === 1, "in-flight policy request");
   w.gh.pr.head.sha = c;
   await w.gh.send(w.origin, "synchronize", { payload: { before: a, after: c } });
-  const superseded = Date.now();
-  await until(() => w.job(a)?.finished, "the superseded run to stop waiting", 10_000);
-  assert.ok(Date.now() - superseded < 5_000, "stopped within the cancellation check, not at the end of the wait");
-  assert.equal(w.job(a).status, "cancelled", w.job(a).log);
-  assert.equal(w.sb.prepares.length, 0, "the superseded run wrote no key file");
+  await until(() => w.job(a)?.finished, "superseded run to end", 3000);
+  assert.equal(w.job(a).status, "cancelled");
+  assert.equal(w.run(a).verdict, null);
   assert.equal(w.sb.boxes.size, 0);
-  // GitHub answers again: the new head gets the approved policy, then a sandbox.
-  down = false;
-  const job = await until(() => w.job(c)?.finished && w.job(c), "the new head's run to finish", 120_000);
-  assert.equal(job.status, "done", job.log);
-  assert.deepEqual(w.sb.prepares[0].access.keys, { SHOP_KEY: "GESPANN_FIXTURE_SHOP" });
-  assert.doesNotMatch(job.log, /did not answer the approved key policy/);
 });

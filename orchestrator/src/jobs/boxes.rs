@@ -28,9 +28,6 @@ pub(crate) struct Sbx {
     pub project: String,
     pub recipe: String,
     pub core: String,
-    /// The runner this job installed, as the worker established it before any PR code ran (runner.rs).
-    /// None until `ensure_sandbox` installed it.
-    pub runner: Option<crate::runner::Runner>,
 }
 
 pub(crate) fn sbx(cx: &Cx<'_>, slot: Slot) -> Sbx {
@@ -45,7 +42,6 @@ pub(crate) fn sbx(cx: &Cx<'_>, slot: Slot) -> Sbx {
         recipe: format!("{gespann}/project/verify.yml"),
         core: format!("{gespann}/core"),
         gespann,
-        runner: None,
     }
 }
 
@@ -117,13 +113,10 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
         }
     };
     crate::timing::measured(1, "Sandbox start", ensure_running(cx, &slot.sandbox_id)).await?;
-    let mut b = sbx(cx, slot);
-    match install_gespann(cx, &b, key).await {
-        Ok(runner) => b.runner = Some(runner),
-        Err(e) => {
-            stop_sandbox(cx, &b).await;
-            return Err(e);
-        }
+    let b = sbx(cx, slot);
+    if let Err(e) = install_gespann(cx, &b, key).await {
+        stop_sandbox(cx, &b).await;
+        return Err(e);
     }
     Ok(b)
 }
@@ -171,7 +164,13 @@ pub(crate) async fn runner_of(cx: &Cx<'_>, key: &str) -> Result<crate::runner::R
     let cfg = &cx.ctx.cfg;
     cx.jr
         .step(&format!("{key}.runner"), || async {
-            Ok(if cfg.lite_bundled_runner { crate::runner::Runner::bundled(&cfg.gespann_ref) } else { crate::runner::establish(&cfg.gespann_source, &cfg.gespann_ref).await })
+            if cfg.lite_bundled_runner { return Ok(crate::runner::Runner::bundled(&cfg.gespann_ref)); }
+            let stop = || cx.stopped();
+            tokio::select! {
+                biased;
+                () = crate::ui::stopped(&stop) => anyhow::bail!("run cancelled during runner lookup"),
+                runner = crate::runner::establish(&cfg.gespann_source, &cfg.gespann_ref) => Ok(runner),
+            }
         })
         .await
 }
@@ -179,7 +178,7 @@ pub(crate) async fn runner_of(cx: &Cx<'_>, key: &str) -> Result<crate::runner::R
 /// Installs the runner and returns which one, as the worker established it on its own side before the
 /// install: the commit `GESPANN_REF` names in the runner's repository and its key file format, or Lite's
 /// bundled runner. Journaled, so a resumed job keeps the same answer. Nothing the sandbox prints enters it.
-async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<crate::runner::Runner> {
+async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     let cfg = &cx.ctx.cfg;
     let runner = runner_of(cx, key).await?;
     let home = cx.sb().home(&b.id);
@@ -209,7 +208,7 @@ async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<crate::runne
             Ok(())
         })
         .await;
-    Ok(runner)
+    Ok(())
 }
 
 /// A long command under the journal: started once under `key`, attached to after a takeover.
@@ -861,7 +860,7 @@ mod tests {
     }
 
     fn test_sbx() -> Sbx {
-        Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into(), runner: None }
+        Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() }
     }
 
     #[test]
@@ -880,7 +879,7 @@ mod tests {
 
     #[test]
     fn agent_exec_passes_requested_reasoning_effort() {
-        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into(), runner: None };
+        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
         let codex = |model: Option<&str>| Agent { provider: Provider::Codex, model: model.map(str::to_string), context: None, auth: false };
         assert!(agent_exec(&b, "/p", "/l", "/j", &codex(None), "medium", None).contains("&& codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -c model_reasoning_effort=medium"));
         assert!(agent_exec(&b, "/p", "/l", "/j", &codex(Some("gpt-5")), "high", None).contains("-m 'gpt-5' -c model_reasoning_effort=high"));
@@ -892,7 +891,7 @@ mod tests {
 
     #[test]
     fn other_tester_agents_run_through_gespann_agent() {
-        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into(), runner: None };
+        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
         let claude = Agent { provider: Provider::Claude, model: Some("claude-sonnet-5-5".into()), context: None, auth: false };
         assert_eq!(
             agent_exec(&b, "/p", "/l", "/j", &claude, "medium", None),
@@ -1005,8 +1004,7 @@ mod tests {
             project: String::new(),
             recipe: String::new(),
             core: String::new(),
-            runner: None,
-        };
+            };
         std::fs::create_dir_all(&b.gespann).unwrap();
         std::fs::create_dir(&remote).unwrap();
         sh(&remote, "git init --quiet -b main && git commit --quiet --allow-empty -m first");
