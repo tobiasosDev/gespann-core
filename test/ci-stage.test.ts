@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { type GithubApp, loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import { runComment } from "../src/server/gate.ts";
+import { neutralizeObsoleteCheck, runComment } from "../src/server/gate.ts";
 import { type CheckRun, Github, GithubError, GithubRateLimited, type OtherChecks, otherChecks, type PullRequest } from "../src/server/github.ts";
 import { awaitChecks, CHECK_WRITE_GIVE_UP_MS, CI_GRACE_MS, CI_MAX_WAIT_MS, CI_POLL_MS, ciStep, drainRunPublications, pendingCheck, report } from "../src/server/jobs.ts";
 import { judge } from "../src/verify/verdict.ts";
@@ -793,6 +793,57 @@ test("ci recovery: a check retry never replaces a maintainer's approval, also on
     assert.equal(t.updates.at(-1)?.conclusion, "neutral");
     assert.deepEqual(checkWrites(t.db), []);
   }
+});
+
+/** The worker saves a red-CI skip under its job lease, as the orchestrator's skip_ci does. */
+const workerSkip = (db: Db, id: number) => db.sql.prepare("update runs set status = 'done', outcome = 'SKIP', finished = ?, error = ?, ci_failed = ? where id = ?")
+  .run(new Date().toISOString(), "the PR's other checks failed first (build); gespann tests once they pass", JSON.stringify(["build"]), id);
+const NO_LONGER = "Test no longer applies";
+
+test("ci recovery: a skip's check write never replaces \"Test no longer applies\" after a retarget in the same tick", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  workerSkip(t.db, t.id);
+  t.pull.base.ref = "release"; // retargeted before the next tick
+  await drainRunPublications(t.deps);
+  assert.deepEqual(t.updates.map((u) => u.title), [NO_LONGER]);
+  assert.deepEqual(checkWrites(t.db), []);
+});
+
+test("ci recovery: a backed-off check write is dropped when a retarget neutralizes the check", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  const github = t.deps.github();
+  const write = github.updateCheck;
+  github.updateCheck = async () => { throw new GithubError(503, "unavailable"); };
+  assert.equal(await t.ask(), "skipped");
+  assert.equal(checkWrites(t.db).length, 1, "the write backs off");
+  github.updateCheck = write;
+  // The retarget webhook: the old result no longer applies.
+  t.db.invalidateTestsAgainstOtherBranches(1, 4, "release");
+  await neutralizeObsoleteCheck(t.deps, t.db.project(1)!, t.db.run_(t.id)!, "the pull request changed target branch");
+  due(t.db);
+  await drainRunPublications(t.deps);
+  assert.deepEqual(t.updates.map((u) => u.title), [NO_LONGER]);
+  assert.deepEqual(checkWrites(t.db), []);
+});
+
+test("ci recovery: a publication retry never replaces a maintainer's approval with the skip", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  const github = t.deps.github();
+  const read = github.pull;
+  github.pull = async () => { throw new GithubError(503, "unavailable"); };
+  workerSkip(t.db, t.id);
+  await drainRunPublications(t.deps);
+  assert.match(t.updates.at(-1)?.title ?? "", /^Skipped/, "the check write lands");
+  assert.deepEqual(checkWrites(t.db), []);
+  assert.equal(t.db.hasPendingRunPublication(t.id), true, "the publication backs off");
+  t.db.setHold(1, 4, { approved_by: "maintainer", approved_head: "h" });
+  t.updates.push({ status: "completed", conclusion: "neutral", title: APPROVED });
+  github.pull = read;
+  t.db.sql.exec("update run_publications set due = ''");
+  await drainRunPublications(t.deps);
+  assert.equal(t.db.hasPendingRunPublication(t.id), false);
+  assert.equal(t.updates.at(-1)?.title, APPROVED);
+  assert.equal(t.updates.at(-1)?.conclusion, "neutral");
 });
 
 test("ci recovery: a check retry leaves a newer test of the head alone and writes no PR comment", async () => {

@@ -1527,6 +1527,10 @@ export class Db {
     return this.one("update run_check_writes set tries = tries + 1, due = ? where run_id = ? and due <= ? returning tries, check_id", new Date(Date.now() + 120_000).toISOString(), id, now());
   }
 
+  ownsCheckWrite(id: number, tries: number): boolean {
+    return !!this.one("select 1 from run_check_writes where run_id = ? and tries = ?", id, tries);
+  }
+
   finishCheckWrite(id: number, tries: number): void {
     this.run("delete from run_check_writes where run_id = ? and tries = ?", id, tries);
   }

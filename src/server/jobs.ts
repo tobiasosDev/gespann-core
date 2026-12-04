@@ -266,12 +266,13 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   const checkId = stored?.check_run_id ?? run.check_run_id;
   // A CI skip's check has its own check-only writer, which retries refusals (queued with the skip, see queue_ci_skip_check).
   const skipWriter = !!checkId && !obsolete && !ciPageLimitBlocked(currentRun) && d.db.hasCheckWrite(run.id);
-  const skip = checkId && !obsolete ? await ciSkipCheck(d, p, currentRun, !skipWriter) : undefined;
-  const summary = checkId && !obsolete && !skip ? (body + await earlierCiFailures(d, p, run)).slice(0, 60_000) : "";
+  const ciSkip = checkId && !obsolete ? await ciSkipCheck(d, p, currentRun, !skipWriter && ciPageLimitBlocked(currentRun)) : undefined;
+  // Without its writer (e.g. a publication retry), a CI skip's check still lets an approval or a newer test win; null: a newer test owns the check.
+  const skip = ciSkip && !skipWriter && !ciPageLimitBlocked(currentRun) ? await finalSkipCheck(d, p, currentRun, checkId!, true) : ciSkip;
+  const summary = checkId && !obsolete && !ciSkip ? (body + await earlierCiFailures(d, p, run)).slice(0, 60_000) : "";
   if (owns && !owns()) return;
   if (checkId && obsolete) {
     const reason = matchesPull(run, pull) ? "the pull request is outside automatic testing" : "the pull request changed target branch";
-    d.db.dropCheckWrite(run.id); // the neutral check replaces the skip's
     await neutralizeObsoleteCheck(gate, p, { ...run, check_run_id: checkId }, reason).catch((err: Error) => {
       if (owns) throw err;
       log(`could not complete the GitHub check: ${err.message}`);
@@ -280,7 +281,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
     // A write held elsewhere or backing off completes the check there.
     const lease = d.db.takeCheckWrite(run.id);
     if (lease) await publishPhase(d.db, run.id, "Publish check", () => writeSkipCheck(d, run.id, lease.tries, lease.check_id, true, log));
-  } else if (checkId) {
+  } else if (checkId && skip !== null) {
     const output = {
       title: checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref }),
       summary,
@@ -412,6 +413,9 @@ async function writeSkipCheck(d: ReportDeps, id: number, tries: number, checkId:
   try {
     let fields = await finalSkipCheck(d, p, run, checkId, history);
     for (let round = 0; fields && round < 3; round++) {
+      // "Test no longer applies" dropped the row, or another holder took it over: write nothing.
+      if (!d.db.ownsCheckWrite(id, tries)) return;
+      if (d.db.run_(id)?.obsolete) return retire("the test no longer applies");
       await d.github().updateCheck(p.installation_id, p.repo, checkId, fields);
       // An approval or a newer test recorded while the write was on its way wins: write again.
       const after = await finalSkipCheck(d, p, run, checkId, false);
@@ -461,7 +465,7 @@ export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: 
     // The run may have finished on another server while this write was on its way: send its final write again.
     const after = d.db.run_(run.id);
     if (!after || live(after.status)) return null;
-    if (after.status === "done" && await ciSkipCheck(d, p, after, false) && !ciPageLimitBlocked(after)) {
+    if (after.status === "done" && !after.obsolete && await ciSkipCheck(d, p, after, false) && !ciPageLimitBlocked(after)) {
       d.db.queueCheckWrite(run.id, checkId);
       return "check";
     }
