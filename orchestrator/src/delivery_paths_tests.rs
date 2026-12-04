@@ -305,6 +305,7 @@ const READS: &[(&str, &str, &str)] = &[
     ("codex::check_fork_endpoint", "reads the endpoint key", "whether a key exists: fork runs refuse a shared key"),
     ("jobs::boxes::provider_flags", "reads the endpoint key", "whether a key exists: Codex then reads it from env.sh, written by deliver"),
     ("model_relay::start", "reads the endpoint key", "whether a key exists: the worker checks it reaches the endpoint"),
+    ("worker::published", "reads the endpoint key", "whether a key exists, for Settings"),
     ("config::CodexApi::fmt", "reads the endpoint key", "Debug output, which shows … instead of the key"),
     // The relay's own reads, on the worker.
     ("model_relay::forward", "reads open", "the relay calls the provider with the key from the worker"),
@@ -317,8 +318,8 @@ const READS: &[(&str, &str, &str)] = &[
 
 /// Every file written into a sandbox, and what it holds.
 const WRITES: &[(&str, &str, &str)] = &[
-    ("delivery::write_private", "sends write_file file", "the one write of a key file or sign-in (deliver)"),
-    ("delivery::set_endpoint_key", "sends write_file & file", "env.sh with the endpoint key or the step's relay token (deliver)"),
+    ("delivery::deliver", "sends write_file & file", "the one write of a key file, a sign-in, or env.sh with the endpoint key or the step's relay token"),
+    ("delivery::remove_endpoint_key", "sends write_file & file", "env.sh without the endpoint key or relay token"),
     ("jobs::boxes::fetch_bundle", "sends write_file & dest", "a lite project's Git bundle"),
     ("jobs::boxes::sync_recipe", "sends write_file & format ! (\"{tgz}.b64\")", "the recipe archive"),
     ("jobs::boxes::write_prompt", "sends write_file & input_file", "an agent step's prompt input"),

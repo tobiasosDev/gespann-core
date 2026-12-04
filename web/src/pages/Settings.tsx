@@ -3,7 +3,8 @@ import { type ReactNode, useRef, useState } from "react";
 import { type AgentProvider, ago, api, type Boxes, type CodexModel, type KeyAgent, type MailSettings, type OpenRouterModel, type Settings, type SettingsSection, type Tokens } from "../api.ts";
 import { ModuleSection } from "../components/ModuleSection.tsx";
 import { Block, Connected, Radio, Rows, SettingsPane } from "../components/settings.tsx";
-import { setHash, useHash, useResource } from "../live.ts";
+import { setHash, useHash, useResource, useTick } from "../live.ts";
+import { KEPT, keptNote, placementLive, sandboxNote, withoutExpired } from "../placement.ts";
 import { PageState } from "../components/states.tsx";
 import { Badge, Button, cn, Input, LinkButton, Loading, Log, Mono } from "../components/ui.tsx";
 import { MailSection } from "./Mail.tsx";
@@ -96,8 +97,6 @@ function AccountRow({ label, note, button, busy, onRemove }: { label: string; no
     </div>
   );
 }
-
-const KEPT = "Kept encrypted and put into a sandbox only while a job runs.";
 
 /* ---------------------------------------------------------------- Codex */
 
@@ -202,11 +201,11 @@ function CodexSettings({ d, reload }: { d: Settings; reload: () => Promise<void>
               <Connected />
               <div className="min-w-0 flex-1">
                 <p className="font-medium break-words">Own endpoint</p>
-                <p className="text-small text-muted-foreground">Codex runs against the Responses API endpoint this instance was started with (CODEX_BASE_URL). No ChatGPT sign-in needed.</p>
+                <p className="text-small text-muted-foreground">Codex runs against the Responses API endpoint this instance was started with (CODEX_BASE_URL). No ChatGPT sign-in needed.{c.sandbox && ` ${sandboxNote(c.sandbox, "its key")}`}</p>
               </div>
             </div>
           ) : c.state === "connected" ? (
-            <AccountRow label={c.account ?? "ChatGPT"} note={KEPT} button="Disconnect" busy={busy} onRemove={() => void run(() => api("/settings/codex/logout", {}), setAccountError)} />
+            <AccountRow label={c.account ?? "ChatGPT"} note={keptNote(c.sandbox, "this sign-in")} button="Disconnect" busy={busy} onRemove={() => void run(() => api("/settings/codex/logout", {}), setAccountError)} />
           ) : (
             <div className="space-y-3 px-4 py-4">
               {c.state === "pending" &&
@@ -391,7 +390,7 @@ function OpenRouterSettings({ d, reload }: { d: Settings; reload: () => Promise<
       <Block title="OpenRouter key">
         <Rows>
           {o.connected ? (
-            <AccountRow label={o.label ?? "OpenRouter key"} note={`${KEPT} Handed to the agent outside the commands it runs.`} button="Remove key" busy={busy} onRemove={() => void run(() => api("/settings/openrouter/logout", {}), setKeyError)} />
+            <AccountRow label={o.label ?? "OpenRouter key"} note={keptNote(o.sandbox, "this key", o.sandbox?.place === "out" ? "" : "Handed to the agent outside the commands it runs.")} button="Remove key" busy={busy} onRemove={() => void run(() => api("/settings/openrouter/logout", {}), setKeyError)} />
           ) : (
             <form
               className="flex flex-wrap items-center gap-2 px-4 py-4"
@@ -471,7 +470,7 @@ function KeyAgentSettings({ a, reload }: { a: KeyAgent; reload: () => Promise<vo
       <Block title={`${a.name} account`}>
         <Rows>
           {a.connected ? (
-            <AccountRow label={a.label ?? `${a.name} key`} note={KEPT} button={login?.state === "connected" ? "Sign out" : "Remove key"} busy={busy} onRemove={() => void run(() => api(`${base}/logout`, {}), setKeyError)} />
+            <AccountRow label={a.label ?? `${a.name} key`} note={keptNote(a.sandbox, login?.state === "connected" ? "this sign-in" : "this key")} button={login?.state === "connected" ? "Sign out" : "Remove key"} busy={busy} onRemove={() => void run(() => api(`${base}/logout`, {}), setKeyError)} />
           ) : (
             <div className="space-y-3 px-4 py-4">
               <ol className="list-decimal space-y-1 pl-5 text-body text-muted-foreground">
@@ -882,7 +881,11 @@ const Dot = ({ tone }: { tone: "info" | "warn" }) => <span className={cn("size-1
 /** Settings: a list of sections, one open at a time. `/settings#<id>` opens one (`#plan`, `#sandboxes`, `#mail`, …); the agent opens by default. */
 export function SettingsPage() {
   const hash = useHash();
-  const { data, reload } = useResource<Settings>("/settings", codexPending, 3000);
+  const { data: answer, okSent, reload } = useResource<Settings>("/settings", codexPending, 3000);
+  // While a place rests on a heartbeat: asked again every 15 s, and judged against the clock every second.
+  useResource<Settings>("/settings", placementLive, 15_000);
+  useTick(!!answer && placementLive(answer));
+  const data = answer && withoutExpired(answer, okSent, performance.now());
   const modules = useResource<{ sections: SettingsSection[]; error?: string }>("/settings/sections");
   const boxes = useResource<Boxes>("/boxes", boxesLive, 5000).data;
   const tokens = useResource<Tokens>("/tokens").data;

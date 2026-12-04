@@ -29,7 +29,7 @@ import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tra
 import { appManifest, CHECK_NAME, convertManifest, Github, githubUnavailable, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
-import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
+import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, servesMacos, unservedBy } from "./internal.ts";
 import { completeRead, publishRun, unreadCiSkip } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
@@ -425,10 +425,18 @@ export function createApp(d: AppDeps): Hono<Env> {
     const agent = db.agent(me(c).id);
     const linear = db.linear(me(c).id);
     const jira = db.jira(me(c).id);
+    // Where each account is during a test, by this installation's configuration (docs/access.md).
+    const { present, now } = readBeats(db);
+    const placement = (account: "key" | "other" | "endpoint") => sandboxPlacement(present, me(c).login, account, now);
+    const relayable = (a: (typeof KEY_AGENTS)[number], label: string | null) =>
+      (a === "claude" && !label?.startsWith("Claude subscription token")) || (a === "grok" && !!label?.startsWith("xAI key"));
     return c.json({
       agent: agent?.agent ?? "codex",
-      openrouter: { connected: !!agent?.openrouter, label: agent?.openrouter_label ?? null, model: agent?.openrouter_model ?? null },
-      keyAgents: KEY_AGENTS.map((a) => ({ ...KEY_AGENT_INFO[a], ...(agent?.[a] ?? { connected: false, label: null, model: null, login: null }) })),
+      openrouter: { connected: !!agent?.openrouter, label: agent?.openrouter_label ?? null, model: agent?.openrouter_model ?? null, ...(agent?.openrouter ? { sandbox: placement("key") } : {}) },
+      keyAgents: KEY_AGENTS.map((a) => {
+        const row = agent?.[a] ?? { connected: false, label: null, model: null, login: null };
+        return { ...KEY_AGENT_INFO[a], ...row, ...(row.connected ? { sandbox: placement(relayable(a, row.label) ? "key" : "other") } : {}) };
+      }),
       linear: { workspace: linear?.linear_key && linear.linear_workspace ? JSON.parse(linear.linear_workspace) : null },
       jira: { site: jira?.jira_token && jira.jira_site ? (JSON.parse(jira.jira_site) as JiraSite) : null },
       codex: {
@@ -437,6 +445,8 @@ export function createApp(d: AppDeps): Hono<Env> {
         /** Codex runs against CODEX_BASE_URL: nothing to sign in or out of here. */
         endpoint: config.codexEndpoint,
         model: codex?.codex_model ?? null,
+        // The instance's own endpoint: keyless only while a current orchestrator that knows says so.
+        sandbox: placement(config.codexEndpoint ? "endpoint" : "other"),
         models: CODEX_MODELS,
         login: codex?.codex_login ? JSON.parse(codex.codex_login) : null,
       },

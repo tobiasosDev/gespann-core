@@ -271,6 +271,12 @@ create table if not exists model_grants (
     expires integer not null, fault text, transport_fault text, reached integer not null default 0,
     calls integer not null default 0, settled integer not null default 0, completed integer not null default 0, primary key (job, step)
 );
+create table if not exists credential_writes (
+    id integer primary key autoincrement, job integer not null references jobs(id) on delete cascade, key text not null, what text not null,
+    class text not null, state text not null
+);
+create index if not exists credential_writes_job on credential_writes (job, key);
+create table if not exists credential_leases (job integer not null references jobs(id) on delete cascade, restarts integer not null, primary key (job, restarts));
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
 
@@ -427,10 +433,39 @@ fn add_columns<'a>(
     Ok(())
 }
 
+/// Also installed by the server, so either deploy order captures old and new workers' writes.
+const ORCHESTRATOR_BEATS_SCHEMA: &str = "
+create table if not exists orchestrator_beats (
+    instance text primary key, value text not null, stamp text not null default (lower(hex(randomblob(16))))
+);
+create trigger if not exists orchestrator_beat_insert after insert on settings when new.key = 'orchestrator'
+begin
+    insert into orchestrator_beats (instance, value)
+    values (coalesce(json_extract(case when json_valid(new.value) then new.value end, '$.instance'), 'legacy'), new.value)
+    on conflict(instance) do update set value = excluded.value, stamp = excluded.stamp;
+end;
+create trigger if not exists orchestrator_beat_update after update of value on settings when new.key = 'orchestrator'
+begin
+    insert into orchestrator_beats (instance, value)
+    values (coalesce(json_extract(case when json_valid(new.value) then new.value end, '$.instance'), 'legacy'), new.value)
+    on conflict(instance) do update set value = excluded.value, stamp = excluded.stamp;
+end;
+insert or ignore into orchestrator_beats (instance, value)
+select coalesce(json_extract(case when json_valid(value) then value end, '$.instance'), 'legacy'), value
+from settings where key = 'orchestrator';
+";
+
 /// The orchestrator's tables and the worker columns an older UI may lack.
 fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // An unreleased build kept one credential_writes row per step (a retry overwrote it). Its rows move
+    // aside; the jobs they belong to have no lease rows either, so their runs stay unknown.
+    let one_row_per_step: i64 = tx.query_row("select count(*) from pragma_table_info('credential_writes') where name = 'key' and not exists (select 1 from pragma_table_info('credential_writes') where name = 'id')", [], |r| r.get(0))?;
+    if one_row_per_step > 0 {
+        tx.execute_batch("drop table if exists credential_writes_unreleased; alter table credential_writes rename to credential_writes_unreleased;")?;
+    }
     tx.execute_batch(OWN_SCHEMA)?;
+    tx.execute_batch(ORCHESTRATOR_BEATS_SCHEMA)?;
     add_columns(&tx, "jobs", ["owner text"])?;
     add_columns(
         &tx,
@@ -440,6 +475,9 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
             .chain(AGENT_COLUMNS),
     )?;
     add_columns(&tx, "outbox", ["parked text", "last_error text"])?;
+    // A sentence when a tester credential was written into the run's sandbox; 1 when the run's worker
+    // records that (credential_note.rs).
+    add_columns(&tx, "runs", ["credential_note text", "credential_record integer"])?;
     add_columns(&tx, "users", ["codex_login_request text", "copilot_login_request text", "grok_login_request text"])?;
     for (state, progress, request) in [
         ("codex_state", "codex_login", "codex_login_request"),
@@ -723,6 +761,11 @@ impl Db {
         self.with_job_lease(job, |tx| {
             let at = now();
             tx.execute("update jobs set status = ?, finished = ?, error = ?, owner = null where id = ?", rusqlite::params![status, at, error, id])?;
+            // What went into the run's sandbox is known only once its job ended here (credential_note.rs). A
+            // record that cannot be written stays unknown; it never keeps the job from ending.
+            if let Err(e) = tx.execute(crate::credential_note::RECORD_AT_END, [id]) {
+                crate::log("warn", &format!("could not record what went into the sandbox of job {id}; its run's record stays unknown: {e}"));
+            }
             queue_outbox(tx, "ended", serde_json::json!({ "jobId": id }), &at)?;
             if let Some((kind, payload)) = also {
                 tx.execute("insert into outbox (kind, payload, created, next_try) values (?, ?, ?, ?)", rusqlite::params![kind, payload, at, at])?;
@@ -1563,6 +1606,20 @@ mod tests {
             assert!(!db.update_live_run(&claim, &[("status", text(status))]).unwrap());
             assert_eq!(db.run(1).unwrap().unwrap().status, "cancelled");
         }
+    }
+
+    #[test]
+    fn an_unreleased_one_row_per_step_credential_table_moves_aside() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        pragmas(&conn).unwrap();
+        conn.execute_batch(UI_SCHEMA).unwrap();
+        conn.execute_batch("create table credential_writes (job integer not null, key text not null, what text not null, class text not null, state text not null, primary key (job, key)); insert into credential_writes values (1, 'a.key', 'x', 'reusable', 'pending');").unwrap();
+        ensure_own(&mut conn).unwrap();
+        let has_id: i64 = conn.query_row("select count(*) from pragma_table_info('credential_writes') where name = 'id'", [], |r| r.get(0)).unwrap();
+        let kept: i64 = conn.query_row("select count(*) from credential_writes_unreleased", [], |r| r.get(0)).unwrap();
+        assert_eq!((has_id, kept), (1, 1));
+        // A second start changes nothing.
+        ensure_own(&mut conn).unwrap();
     }
 
     #[test]

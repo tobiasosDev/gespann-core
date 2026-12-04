@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use rusqlite::types::Value;
 
 use crate::config::CODEX_KEY_VAR;
+use crate::credential_note::Note;
 use crate::delivery::{decide, Decision, Delivery, Route, Secret};
 use crate::db::text;
 use crate::journal::Journal;
@@ -93,6 +94,18 @@ impl Provider {
             Provider::Codex => None,
             Provider::Openrouter => Some(OPENROUTER_KEY_FILE),
             Provider::Claude | Provider::Copilot | Provider::Grok => Some(AGENT_KEY_FILE),
+        }
+    }
+
+    /// What the owner's key `key` for this provider is called in a run's credential note.
+    pub(crate) fn key_name(self, key: &str) -> &'static str {
+        match self {
+            Provider::Codex => "Codex endpoint key",
+            Provider::Openrouter => "OpenRouter API key",
+            Provider::Claude if crate::delivery::is_claude_subscription(key) => "Claude subscription token",
+            Provider::Claude => "Anthropic API key",
+            Provider::Copilot => "GitHub token for Copilot",
+            Provider::Grok => "xAI API key",
         }
     }
 
@@ -219,9 +232,10 @@ where
     // Written once per step under the journal: the step's command deletes it when it starts, and a
     // takeover attaches to that command instead of writing the key again.
     let outcome = async {
-        j.step(&format!("{key}.key"), || async move {
+        let step = format!("{key}.key");
+        j.step(&step, || async {
             let put = put.ok_or_else(|| anyhow!("the step's key was not written, and nothing was decided to write"))?;
-            crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, put).await?;
+            crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, put, Some(&Note { db: &ctx.db, job: j.job_id, key: &step })).await?;
             Ok(true)
         })
         .await?;
@@ -517,7 +531,7 @@ async fn refresh_in_own_sandbox(ctx: &Ctx, owner_id: i64, sb: &dyn Sandboxes, fr
         let Decision::Direct(signin) = decide(&ctx.cfg, sb.relay_kind(), Secret::CodexSignin { auth: backdated(&before)?, access_only: false }) else {
             bail!("a ChatGPT sign-in cannot go through the model relay");
         };
-        crate::delivery::deliver(&ctx.cfg, sb, &id, Delivery::Direct(&signin)).await?;
+        crate::delivery::deliver(&ctx.cfg, sb, &id, Delivery::Direct(&signin), None).await?;
         let r = sb.exec(&id, "codex exec --json --skip-git-repo-check -c model_reasoning_effort=low 'Reply with OK.' < /dev/null > /dev/null 2>&1", 300).await?;
         let after = sb.read_file(&id, &file).await?.unwrap_or_default();
         if refreshed_at(&after) <= before_at {
@@ -642,8 +656,10 @@ where
     let Decision::Direct(direct) = decide(&ctx.cfg, sb.relay_kind(), Secret::CodexSignin { auth: written, access_only: j.fork }) else {
         bail!("a ChatGPT sign-in cannot go through the model relay");
     };
+    let step = format!("{key}.auth");
+    let note = Note { db: &ctx.db, job: j.job_id, key: &step };
     let write = || async {
-        crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, Delivery::Direct(&direct)).await?;
+        crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, Delivery::Direct(&direct), Some(&note)).await?;
         Ok(true)
     };
     let outcome = async {
@@ -710,10 +726,15 @@ where
     if j.step_done(&format!("{key}.done"))? {
         return f().await;
     }
-    j.step(&format!("{key}.auth"), || async move {
+    let step = format!("{key}.auth");
+    let note = Note { db: &ctx.db, job: j.job_id, key: &step };
+    j.step(&step, || async {
         match put {
-            Some(put) => crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, put).await?,
-            None => crate::delivery::remove_endpoint_key(sb, sandbox_id).await?,
+            Some(put) => crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, put, Some(&note)).await?,
+            None => {
+                crate::delivery::remove_endpoint_key(sb, sandbox_id).await?;
+                note.nothing()?;
+            }
         }
         Ok(true)
     })

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { Context, Hono } from "hono";
 import type { AppDeps, Env } from "./app.ts";
 import { isLoopbackHostname } from "./config.ts";
-import type { Db, Project, Run } from "./db.ts";
+import type { Db, OrchestratorBeat, Project, Run } from "./db.ts";
 import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, withPrLock } from "./gate.ts";
 import { sameRepository } from "./fork.ts";
 import { GithubError } from "./github.ts";
@@ -45,6 +45,11 @@ export interface OrchestratorProvider {
    * Whether the orchestrator allows fork PRs on this provider. Missing from orchestrators before fork PRs (no).
    */
   forks?: boolean;
+  /**
+   * Configuration: the orchestrator relays its sandboxes' tester API keys, so they never go in (read only with
+   * `relayVersion` 1). Missing from orchestrators before the relay.
+   */
+  relay?: boolean;
 }
 
 /** The provider that serves this user's projects on `platform`, as the orchestrator picks it (`Pool::index_for`). */
@@ -63,9 +68,122 @@ export interface OrchestratorState {
   why: string | null;
   /** Every provider; missing from orchestrators before several providers. */
   providers?: OrchestratorProvider[];
+  /** 1: `relay` and `endpointKey` describe what the orchestrator is configured to do. Anything else: unknown. */
+  relayVersion?: number;
+  /** The instance's own Codex endpoint has a key; read with `relayVersion` 1. */
+  endpointKey?: boolean;
   instance: string;
   /** Its last beat: an ISO time, or milliseconds since 1970. */
   beat: string | number;
+}
+
+/** Where a tester account is during a test, by this installation's configuration (not a run's record). */
+export type SandboxPlace = "out" | "in" | "keyless" | "unknown";
+
+export interface SandboxPlacement {
+  /** "mixed": out on some platforms, in on others. */
+  place: SandboxPlace | "mixed";
+  /** Each sandbox platform that serves this user, and the place there. */
+  platforms: { platform: "linux" | "macos"; place: SandboxPlace }[];
+  /**
+   * When the place rests on the orchestrator's heartbeat: milliseconds from this answer until that heartbeat
+   * is too old. The page then says the installation has not said, also without a new answer.
+   */
+  expiresIn?: number;
+}
+
+/**
+ * A worker that could still be present. Its last heartbeat was written no earlier than `written`
+ * (unknown for rows already there when this server started).
+ */
+interface PresentBeat {
+  state: OrchestratorState | null;
+  written: number | undefined;
+}
+
+/** Date every instance by this server's monotonic clock. A heartbeat appeared between two looks. */
+export class BeatWatch {
+  private seen = new Map<string, PresentBeat & { stamp: string; observed: number }>();
+  private lastLook: number | undefined;
+
+  look(rows: OrchestratorBeat[], now: number, started = now): { present: PresentBeat[]; expired: OrchestratorBeat[] } {
+    const seen = new Map<string, PresentBeat & { stamp: string; observed: number }>();
+    const present: PresentBeat[] = [];
+    const expired: OrchestratorBeat[] = [];
+    for (const row of rows) {
+      const before = this.seen.get(row.instance);
+      const beat = before?.stamp === row.stamp ? before : {
+        stamp: row.stamp, observed: now, written: this.lastLook, state: stateOf(row.value),
+      };
+      seen.set(row.instance, beat);
+      // An uncertain or older worker can still prevent a promise until the latest it could have
+      // written is outside the window. Positive claims expire from the earliest time it could have.
+      if (now - beat.observed < PRESENT_MS) present.push(beat);
+      else if (!row.latest) expired.push(row);
+    }
+    this.seen = seen;
+    this.lastLook = started;
+    return { present, expired };
+  }
+}
+
+const beatWatches = new WeakMap<Db, BeatWatch>();
+/** How often the server looks at the heartbeat; a look is also taken with every Settings answer. */
+export const BEAT_LOOK_MS = 2_000;
+
+export function readBeats(db: Db) {
+  let watch = beatWatches.get(db);
+  if (!watch) beatWatches.set(db, watch = new BeatWatch());
+  const started = performance.now();
+  const rows = db.orchestratorBeats();
+  const now = performance.now();
+  return { ...watch.look(rows, now, started), now };
+}
+
+/** Looks at the heartbeats now and every `BEAT_LOOK_MS` and discards expired rows. */
+export function watchBeats(db: Db): void {
+  const look = () => {
+    const { expired } = readBeats(db);
+    for (const row of expired) {
+      try {
+        db.forgetOrchestratorBeat(row);
+      } catch (err) {
+        console.warn("Could not remove an expired orchestrator heartbeat", err);
+      }
+    }
+  };
+  look();
+  setInterval(look, BEAT_LOOK_MS).unref();
+}
+
+/**
+ * Placement across every worker that may serve this user. A key stays out of a platform only if
+ * every route to it relays the key. An unversioned or undated heartbeat makes key placement unknown.
+ */
+export function sandboxPlacement(beats: PresentBeat[], login: string, account: "key" | "other" | "endpoint", now: number): SandboxPlacement {
+  let expiresIn = beats.length ? PRESENT_MS : 0;
+  for (const { state, written } of beats) {
+    const remaining = written === undefined || state?.relayVersion !== 1 ? 0 : written + PRESENT_MS - now;
+    expiresIn = Math.min(expiresIn, remaining);
+  }
+  const keyless = account === "endpoint" && beats.some(({ state }) => state?.endpointKey === false);
+  if (keyless && expiresIn > 0 && beats.every(({ state }) => state?.endpointKey === false)) {
+    return { place: "keyless", platforms: [], expiresIn };
+  }
+
+  const platforms = (["linux", "macos"] as const).flatMap((platform) => {
+    const routes = beats.map(({ state }) => providerFor(state, login, platform)).filter((p) => p !== null);
+    if (!routes.length) return [];
+    const place: SandboxPlace = account === "other" ? "in" :
+      expiresIn <= 0 || keyless || routes.some((p) => typeof p.relay !== "boolean") ? "unknown" :
+      routes.every((p) => p.relay) ? "out" : "in";
+    return [{ platform, place }];
+  });
+  const places = new Set(platforms.map((p) => p.place));
+  const only = places.size === 1 ? [...places][0] : undefined;
+  const place = places.size === 0 || places.has("unknown") ? (account === "other" ? "in" : "unknown") : (only ?? "mixed");
+  // A sign-in goes in whatever the orchestrator says; everything else lasts as long as its heartbeat.
+  return account === "other" || place === "unknown" ? { place, platforms } : { place, platforms, expiresIn };
 }
 
 /** How many jobs at once the Linux sandbox provider of this user runs; null when none serves them or the orchestrator has not said. */
@@ -92,8 +210,13 @@ export function unservedBy(s: OrchestratorState | null, login: string): boolean 
 }
 
 export function orchestratorState(db: Db): OrchestratorState | null {
+  return stateOf(db.setting("orchestrator") ?? null);
+}
+
+/** The stored heartbeat `raw`, read. */
+export function stateOf(raw: string | null): OrchestratorState | null {
   try {
-    const s = JSON.parse(db.setting("orchestrator") ?? "null") as OrchestratorState | null;
+    const s = JSON.parse(raw ?? "null") as OrchestratorState | null;
     return s && typeof s === "object" ? s : null;
   } catch {
     return null;

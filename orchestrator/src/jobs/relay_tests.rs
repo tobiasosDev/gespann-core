@@ -490,6 +490,10 @@ struct HomeBox {
     probe_fails: AtomicBool,
     /// The provider starts the next process and then loses its acknowledgement.
     ack_lost: AtomicBool,
+    /// Writes fail after the file was created, as a write cut off partway.
+    fail_writes: AtomicBool,
+    /// env.sh cannot be read: nothing is written.
+    fail_reads: AtomicBool,
 }
 
 impl HomeBox {
@@ -498,7 +502,7 @@ impl HomeBox {
         let home = format!("{root}/gespann-relay-home-{:016x}", rand::random::<u64>());
         std::fs::create_dir_all(format!("{home}/repo"))?;
         std::fs::create_dir_all(format!("{home}/.npm-global/bin"))?;
-        Ok(HomeBox { home, seq: AtomicU64::new(0), probe_fails: AtomicBool::new(false), ack_lost: AtomicBool::new(false) })
+        Ok(HomeBox { home, seq: AtomicU64::new(0), probe_fails: AtomicBool::new(false), ack_lost: AtomicBool::new(false), fail_writes: AtomicBool::new(false), fail_reads: AtomicBool::new(false) })
     }
 
     /// Every file under the home that holds `secret`.
@@ -593,9 +597,15 @@ impl Sandboxes for HomeBox {
         crate::sandbox::shell::ShellSandboxes::kill(self, id, pid).await
     }
     async fn read_file(&self, id: &str, path: &str) -> Result<Option<String>> {
+        if self.fail_reads.load(Ordering::SeqCst) {
+            anyhow::bail!("the connection to the sandbox broke off");
+        }
         crate::sandbox::shell::ShellSandboxes::read_file(self, id, path).await
     }
     async fn write_file(&self, id: &str, path: &str, content: &[u8]) -> Result<()> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            anyhow::bail!("the connection to the sandbox broke off");
+        }
         crate::sandbox::shell::ShellSandboxes::write_file(self, id, path, content).await
     }
     async fn download(&self, id: &str, path: &str) -> Result<Vec<u8>> {
@@ -673,11 +683,16 @@ impl PlannedStep {
 
     /// `run` with the step's time limit `limit`.
     async fn run_for(&self, signin: &str, steps: &[&str], limit: Duration) -> Result<LongResult> {
-        self.run_on(&self.ctx, signin, steps, limit).await
+        self.run_as(&self.ctx, &agent(Provider::Grok), signin, steps, limit).await
     }
 
     /// `run_for` on a worker configured as `ctx` (a takeover by a worker whose relay configuration differs).
     async fn run_on(&self, ctx: &Ctx, signin: &str, steps: &[&str], limit: Duration) -> Result<LongResult> {
+        self.run_as(ctx, &agent(Provider::Grok), signin, steps, limit).await
+    }
+
+    /// `run_for` on the worker `ctx` (its relay configuration) with the tester `who`.
+    async fn run_as(&self, ctx: &Ctx, who: &Agent, signin: &str, steps: &[&str], limit: Duration) -> Result<LongResult> {
         let on = self.f.relay_on.clone();
         let stop = serve(Router::new().fallback(any(move || {
             on.store(false, Ordering::SeqCst);
@@ -710,7 +725,7 @@ impl PlannedStep {
         let home = self.sb.home.clone();
         let wait = Long { timeout: limit, cancelled: &|| false, on_tick: None, done: None };
         let files = [format!("{home}/prompt"), format!("{home}/last"), format!("{home}/agent.log")];
-        let r = agent_step(&cx, &b, 1, &agent(Provider::Grok), signin, &launch, [&files[0], &files[1], &files[2]], "medium", wait).await;
+        let r = agent_step(&cx, &b, 1, who, signin, &launch, [&files[0], &files[1], &files[2]], "medium", wait).await;
         point.abort();
         r
     }
@@ -1004,6 +1019,8 @@ async fn docker_api_keys_stay_out_of_the_sandbox_on_the_relay() -> Result<()> {
                 } else {
                     // The same search finds the key when it goes into the sandbox: the search works.
                     anyhow::ensure!(!found.is_empty(), "{name}: the search missed the key delivered into the sandbox");
+                    let log: String = f.db.with(|c| c.query_row("select log from jobs where id = ?", [job.id], |r| r.get(0)))?;
+                    anyhow::ensure!(log.contains("was inside the sandbox during this run"), "{name}: the job log does not say the key was in the sandbox");
                 }
             }
         }
@@ -1243,6 +1260,57 @@ async fn an_exit_in_the_journal_is_judged_on_any_takeover() -> Result<()> {
     Ok(())
 }
 
+impl PlannedStep {
+    /// The same worker without a relay: credentials go in as before.
+    fn direct(&self) -> Ctx {
+        self.f.ctx(self.sb.clone(), None, 0, None)
+    }
+
+    /// A step without the relay, by `who`.
+    async fn direct_step(&self, who: &Agent, signin: &str) -> Result<LongResult> {
+        self.run_as(&self.direct(), who, signin, &[], Duration::from_secs(60)).await
+    }
+
+    /// Gives the fixture's job a run, as a PR run's job has.
+    fn with_run(&self) -> Result<i64> {
+        self.f.db.with(|c| {
+            c.execute("insert into runs (project_id, pr, head, base, base_ref, status, token, created) values (1, 1, 'h', 'b', 'main', 'running', 't', ?1)", [now()])?;
+            let run = c.last_insert_rowid();
+            c.execute("update jobs set run_id = ?1 where id = ?2", rusqlite::params![run, self.f.job])?;
+            Ok(run)
+        })
+        .and_then(|run| {
+            // This worker runs the job, as `jobs::process` records before anything else.
+            let restarts = self.f.db.job(self.f.job)?.expect("job").restarts;
+            crate::credential_note::record_lease(&self.f.db, self.f.job, restarts)?;
+            Ok(run)
+        })
+    }
+
+    fn log(&self) -> Result<String> {
+        self.f.db.with(|c| c.query_row("select log from jobs where id = ?1", [self.f.job], |r| r.get(0)))
+    }
+
+    /// The run's note and record once its job ended.
+    fn ended(&self, run: i64) -> Result<(Option<String>, Option<i64>)> {
+        self.f.db.finish_job(&self.f.db.job(self.f.job)?.expect("job"), "done", None)?;
+        self.f.db.with(|c| c.query_row("select credential_note, credential_record from runs where id = ?1", [run], |r| Ok((r.get(0)?, r.get(1)?))))
+    }
+}
+
+#[tokio::test]
+async fn a_credential_in_the_sandbox_is_recorded_when_it_is_written() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    let sentence = "The tester's xAI API key was inside the sandbox during this run: code in the pull request could have read it, and it works until it is revoked.";
+    s.direct_step(&agent(Provider::Grok), "d.signin").await?;
+    // A takeover that replays the step says it once.
+    s.direct_step(&agent(Provider::Grok), "d.signin").await?;
+    assert_eq!(s.log()?.matches(sentence).count(), 1, "{}", s.log()?);
+    assert_eq!(s.ended(run)?, (Some(sentence.to_owned()), Some(1)));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_lost_start_acknowledgement_reattaches_to_the_process_on_replay() -> Result<()> {
     for fault in [false, true] {
@@ -1280,5 +1348,146 @@ async fn a_lost_start_acknowledgement_reattaches_to_the_process_on_replay() -> R
         }
         assert!(s.sb.holding(s.f.key("grok")).is_empty(), "the key never went into the sandbox");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_credential_is_recorded_without_a_write() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    // On the relay: only the step's token goes in.
+    s.run("r.signin", &["call"]).await?;
+    // A step that stops before its key is written: no model chosen, no key stored.
+    s.direct_step(&Agent { model: None, ..agent(Provider::Openrouter) }, "m.signin").await.expect_err("no model");
+    s.f.db.with(|c| c.execute("update users set grok_key = null where id = 1", []))?;
+    s.direct_step(&agent(Provider::Grok), "k.signin").await.expect_err("no key");
+    assert!(!s.log()?.contains("inside the sandbox"), "{}", s.log()?);
+    assert_eq!(s.ended(run)?, (None, Some(1)), "recorded by this worker, and nothing went in");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_write_that_failed_partway_is_recorded_as_maybe() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    s.sb.fail_writes.store(true, Ordering::SeqCst);
+    s.direct_step(&agent(Provider::Grok), "p.signin").await.expect_err("the write failed");
+    assert!(s.log()?.contains("failed partway: it may have been inside"), "{}", s.log()?);
+    // The step runs again (a takeover) and the write goes through: the note says so.
+    s.sb.fail_writes.store(false, Ordering::SeqCst);
+    s.direct_step(&agent(Provider::Grok), "p.signin").await?;
+    let (note, record) = s.ended(run)?;
+    let note = note.expect("a note");
+    assert!(note.contains("failed partway") && note.contains("The tester's xAI API key was inside") && record == Some(1), "{note}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unread_env_sh_wrote_nothing_and_is_not_called_partial() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    // The instance's own endpoint with its key, without the relay: env.sh cannot be read, so its key never
+    // went out.
+    s.sb.fail_reads.store(true, Ordering::SeqCst);
+    s.direct_step(&agent(Provider::Codex), "e.signin").await.expect_err("env.sh unreadable");
+    s.sb.fail_reads.store(false, Ordering::SeqCst);
+    assert!(!s.log()?.contains("failed partway"), "{}", s.log()?);
+    assert_eq!(s.ended(run)?, (None, Some(1)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_write_whose_outcome_was_never_recorded_leaves_the_run_unknown() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    // The note's transaction fails after the key went in (here: its run cannot take a note).
+    s.f.db.with(|c| c.execute_batch("create trigger no_note before update of credential_note on runs begin select raise(abort, 'disk I/O error'); end;"))?;
+    s.direct_step(&agent(Provider::Grok), "u.signin").await?;
+    s.f.db.with(|c| c.execute_batch("drop trigger no_note;"))?;
+    assert!(s.log()?.contains("credential record is unknown"), "{}", s.log()?);
+    assert_eq!(s.ended(run)?, (None, None), "a written key without its note is not \"nothing went in\"");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_that_stopped_mid_write_leaves_the_run_unknown() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    // The worker marked the write and stopped before its outcome; the job then ended without it.
+    let _ = crate::credential_note::Note { db: &s.f.db, job: s.f.job, key: "w.signin.key" }.pending(crate::credential_note::Kind::Credential("xAI API key", crate::credential_note::Class::Reusable))?;
+    assert_eq!(s.ended(run)?, (None, None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_an_older_worker_delivered_to_stays_unknown() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    // An older worker wrote a key (no record), before or after this worker's own steps.
+    s.direct_step(&agent(Provider::Grok), "d.signin").await?;
+    s.f.db.step_put(s.f.job, "old.signin.key", "true")?;
+    assert_eq!(s.ended(run)?.1, None, "what the older worker wrote is unknown");
+    // A job an older worker ends sets no record at all.
+    let other = s.with_run()?;
+    s.f.db.end_job(s.f.job, "done", None)?;
+    let record: Option<i64> = s.f.db.with(|c| c.query_row("select credential_record from runs where id = ?1", [other], |r| r.get(0)))?;
+    assert_eq!(record, None);
+    Ok(())
+}
+
+#[test]
+fn each_credential_class_says_what_a_copy_can_do() {
+    use crate::credential_note::{sentence, Class};
+    assert!(sentence("ChatGPT sign-in", Class::Renewable, true).contains("with its refresh token"));
+    assert!(sentence("xAI sign-in", Class::AccessOnly, true).starts_with("An access-only copy of the tester's xAI sign-in"));
+    assert!(sentence("GitHub token for Copilot", Class::Reusable, true).contains("until it is revoked"));
+}
+
+#[tokio::test]
+async fn a_retry_never_erases_an_earlier_attempts_unknown_write() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    let seal = |v: &str| text(crate::codex::seal(SECRET, v));
+    // A Claude subscription token goes into the sandbox; the worker stops before it records the outcome
+    // (here: recording fails) and before the step is journaled.
+    let subscription = format!("sk-ant-oat01-GESPANN_FIXTURE_{:016x}", rand::random::<u64>());
+    s.f.db.set_codex(1, &[("claude_key", seal(&subscription))])?;
+    s.f.db.with(|c| c.execute_batch("create trigger no_settle before update of state on credential_writes begin select raise(abort, 'disk I/O error'); end;"))?;
+    s.direct_step(&agent(Provider::Claude), "x.signin").await?;
+    s.f.db.with(|c| c.execute_batch("drop trigger no_settle; delete from job_steps where key like 'x.signin%'; delete from job_procs where key like 'x.signin%';"))?;
+    // The owner switches to an API key, which the relay carries, and the step runs again under the same key.
+    s.f.db.set_codex(1, &[("claude_key", seal(s.f.key("claude")))])?;
+    s.run_as(&s.ctx, &agent(Provider::Claude), "x.signin", &[], Duration::from_secs(60)).await?;
+    assert_eq!(s.ended(run)?.1, None, "the first attempt may have put the subscription token in: unknown, not \"nothing went in\"");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_runs_note_keeps_every_credential_any_attempt_wrote() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    s.direct_step(&agent(Provider::Grok), "y.signin").await?;
+    // A retry of the step after the owner switched to a Claude subscription token.
+    s.f.db.with(|c| c.execute_batch("delete from job_steps where key like 'y.signin%'; delete from job_procs where key like 'y.signin%';"))?;
+    let subscription = format!("sk-ant-oat01-GESPANN_FIXTURE_{:016x}", rand::random::<u64>());
+    s.f.db.set_codex(1, &[("claude_key", text(crate::codex::seal(SECRET, &subscription)))])?;
+    s.direct_step(&agent(Provider::Claude), "y.signin").await?;
+    let (note, record) = s.ended(run)?;
+    let note = note.expect("a note");
+    assert!(note.contains("xAI API key") && note.contains("Claude subscription token"), "both were inside: {note}");
+    assert_eq!(record, Some(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_an_older_worker_held_in_between_stays_unknown() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let run = s.with_run()?;
+    s.run("r.signin", &["call"]).await?;
+    // An older worker took the job over (restarts 1) and stopped before anything of it reached the journal;
+    // then this worker took it over again (restarts 2) and finished it. Every visible step is accounted for.
+    s.f.db.with(|c| c.execute("update jobs set restarts = 2 where id = ?1", [s.f.job]))?;
+    crate::credential_note::record_lease(&s.f.db, s.f.job, 2)?;
+    assert_eq!(s.ended(run)?.1, None, "what the older worker may have written is unknown");
     Ok(())
 }

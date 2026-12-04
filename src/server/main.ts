@@ -3,6 +3,7 @@ import { createApp, drainWebhooks, githubApp, sealStoredGithubApp, startCiRecove
 import { loadConfig } from "./config.ts";
 import { AGENT_READY, Db } from "./db.ts";
 import { capFor, loadServerModule, priorityFor } from "./extension.ts";
+import { watchBeats } from "./internal.ts";
 import { Github } from "./github.ts";
 import { drainRunPublications } from "./jobs.ts";
 import { createMailer } from "./mail.ts";
@@ -46,6 +47,8 @@ export async function serve(): Promise<void> {
     replay();
     setInterval(replay, 5000).unref();
   }
+  // Dates each orchestrator heartbeat by this server's clock, for what Settings promises (internal.ts).
+  watchBeats(db);
   // The orchestrator cannot ask the server module: caps and priorities go into the database (every 10 s, plans change rarely).
   const publish = () => db.publishJobCaps((owner) => capFor(serverModule, owner)?.jobs ?? null, (owner) => priorityFor(serverModule, owner));
   publish();

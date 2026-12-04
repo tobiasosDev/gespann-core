@@ -15,6 +15,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, ensure, Result};
 
 use crate::codex::{open, Agent, Provider};
+use crate::credential_note::{Class, Kind, Note};
 use crate::config::Config;
 use crate::journal::Journal;
 use crate::model_relay::{self, Grant, RelayFault};
@@ -107,41 +108,66 @@ fn key_place(provider: Provider) -> Result<Place> {
 
 /// Writes what `what` stands for into the sandbox `id` of `sb`. The relay configuration `cfg` is read
 /// again here, against this sandbox's kind: a credential it carries never goes in, whatever made the
-/// `Direct` (a configuration changed since, a decision for another sandbox).
-pub async fn deliver(cfg: &Config, sb: &dyn Sandboxes, id: &str, what: Delivery<'_>) -> Result<()> {
-    let (place, value) = match what {
+/// `Direct` (a configuration changed since, a decision for another sandbox). With `note` the write is
+/// recorded for the job's run (credential_note.rs): pending right before the bytes go out, the outcome
+/// after. A failure before that point (preparing the file, reading env.sh) wrote nothing and records
+/// nothing.
+pub async fn deliver(cfg: &Config, sb: &dyn Sandboxes, id: &str, what: Delivery<'_>, note: Option<&Note<'_>>) -> Result<()> {
+    let (place, value, kind) = match what {
         Delivery::Direct(d) => {
             ensure!(d.kind == sb.relay_kind(), "a credential decided for {} sandboxes cannot go into a {} sandbox", d.kind, sb.relay_kind());
             if let (Some(_), Some(provider)) = (model_relay::address(cfg, sb.relay_kind()), d.secret.relay_name()) {
                 return Err(RelayFault(format!("the model relay carries the {provider} credential on this installation, so it does not go into the sandbox. Retry the run.")).into());
             }
-            let place = match &d.secret {
-                Secret::AgentKey(provider, _) => key_place(*provider)?,
-                Secret::EndpointKey(_) => Place::EnvSh,
-                Secret::CodexSignin { .. } => Place::Auth(".codex", crate::codex::AUTH_FILE),
-                Secret::GrokSignin { .. } => Place::Auth(".grok", crate::agent_auth::GROK_AUTH_FILE),
+            let (place, kind) = match &d.secret {
+                Secret::AgentKey(provider, key) => (key_place(*provider)?, Kind::Credential(provider.key_name(key), Class::Reusable)),
+                Secret::EndpointKey(_) => (Place::EnvSh, Kind::Credential("Codex endpoint key", Class::Reusable)),
+                Secret::CodexSignin { access_only, .. } => (Place::Auth(".codex", crate::codex::AUTH_FILE), Kind::Credential("ChatGPT sign-in", if *access_only { Class::AccessOnly } else { Class::Renewable })),
+                Secret::GrokSignin { access_only, .. } => (Place::Auth(".grok", crate::agent_auth::GROK_AUTH_FILE), Kind::Credential("xAI sign-in", if *access_only { Class::AccessOnly } else { Class::Renewable })),
             };
-            (place, d.secret.value())
+            (place, d.secret.value(), kind)
         }
         Delivery::Token { grant, provider } => {
             let place = if grant.provider == "endpoint" { Place::EnvSh } else { key_place(provider)? };
-            (place, grant.token.as_str())
+            (place, grant.token.as_str(), Kind::Token)
         }
     };
-    match place {
-        Place::KeyFile(name) => write_private(sb, id, "", &format!("{}/{name}", sb.home(id)), value).await,
-        Place::Auth(dir, name) => write_private(sb, id, &format!("mkdir -p ~/{dir} && "), &format!("{}/{name}", sb.home(id)), value).await,
-        Place::EnvSh => set_endpoint_key(sb, id, Some(value)).await,
+    // Prepared first: nothing secret has gone anywhere yet.
+    let (file, bytes) = match place {
+        Place::KeyFile(name) => (prepare_private(sb, id, "", &format!("{}/{name}", sb.home(id))).await?, value.as_bytes().to_vec()),
+        Place::Auth(dir, name) => (prepare_private(sb, id, &format!("mkdir -p ~/{dir} && "), &format!("{}/{name}", sb.home(id))).await?, value.as_bytes().to_vec()),
+        Place::EnvSh => {
+            let file = env_file(sb, id);
+            let now = sb.read_file(id, &file).await?.unwrap_or_default();
+            let next = crate::codex::env_with_key(&now, Some(value));
+            prepare_env(sb, id, &file).await?;
+            (file, next.into_bytes())
+        }
+    };
+    let attempt = note.map(|n| n.pending(kind)).transpose()?;
+    let wrote = sb.write_file(id, &file, &bytes).await;
+    if let (Some(note), Some(attempt)) = (note, attempt) {
+        note.settle(attempt, kind, wrote.is_ok());
     }
+    wrote
 }
 
-/// An empty file only the sandbox user reads, then `value` in it.
-async fn write_private(sb: &dyn Sandboxes, id: &str, before: &str, file: &str, value: &str) -> Result<()> {
+/// An empty file only the sandbox user reads, for a credential to go into.
+async fn prepare_private(sb: &dyn Sandboxes, id: &str, before: &str, file: &str) -> Result<String> {
     let made = sb.exec(id, &format!("{before}umask 077 && : > {}", q(file)), 30).await?;
     if made.exit_code != Some(0) {
         bail!("could not prepare {file}: {}", made.stderr.trim());
     }
-    sb.write_file(id, file, value.as_bytes()).await
+    Ok(file.to_owned())
+}
+
+/// env.sh, made readable by the sandbox user alone.
+async fn prepare_env(sb: &dyn Sandboxes, id: &str, file: &str) -> Result<()> {
+    let r = sb.exec(id, &format!("mkdir -p \"$(dirname {f})\" && umask 077 && touch {f} && chmod 600 {f}", f = q(file)), 30).await?;
+    if r.exit_code != Some(0) {
+        bail!("could not prepare {file}: {}", r.stderr.trim());
+    }
+    Ok(())
 }
 
 /// The sandbox's env.sh, which `with_env` sources before every Codex and recipe command.
@@ -149,24 +175,15 @@ fn env_file(sb: &dyn Sandboxes, id: &str) -> String {
     format!("{}/gespann/env.sh", sb.home(id))
 }
 
-/// Takes the endpoint's key out of env.sh again.
+/// Takes the endpoint's key (or a relay token) out of env.sh again.
 pub async fn remove_endpoint_key(sb: &dyn Sandboxes, id: &str) -> Result<()> {
-    set_endpoint_key(sb, id, None).await
-}
-
-/// Puts the endpoint's key (or the step's relay token) into env.sh, or takes it out again, written through
-/// stdin so it never shows on a command line, in a file only the sandbox user reads.
-async fn set_endpoint_key(sb: &dyn Sandboxes, id: &str, key: Option<&str>) -> Result<()> {
     let file = env_file(sb, id);
     let now = sb.read_file(id, &file).await?.unwrap_or_default();
-    let next = crate::codex::env_with_key(&now, key);
+    let next = crate::codex::env_with_key(&now, None);
     if next == now {
         return Ok(());
     }
-    let r = sb.exec(id, &format!("mkdir -p \"$(dirname {f})\" && umask 077 && touch {f} && chmod 600 {f}", f = q(&file)), 30).await?;
-    if r.exit_code != Some(0) {
-        bail!("could not prepare {file}: {}", r.stderr.trim());
-    }
+    prepare_env(sb, id, &file).await?;
     sb.write_file(id, &file, next.as_bytes()).await
 }
 
@@ -293,10 +310,10 @@ mod tests {
         let sb = crate::sandbox::docker::Docker::new(Default::default());
         let Decision::Direct(d) = decide(&cfg(false, 0, false), "docker", Secret::AgentKey(Provider::Grok, "xai-fixture".into())) else { panic!("direct without a relay") };
         // The relay was configured after the decision: deliver reads it again and writes nothing.
-        let err = deliver(&cfg(true, 3741, false), &sb, "never-created", Delivery::Direct(&d)).await.expect_err("refused");
+        let err = deliver(&cfg(true, 3741, false), &sb, "never-created", Delivery::Direct(&d), None).await.expect_err("refused");
         assert!(model_relay::is_fault(&err), "{err:#}");
         // A decision for another kind of sandbox does not hold for this one.
         let Decision::Direct(d) = decide(&cfg(false, 3741, true), "ssh", Secret::AgentKey(Provider::Grok, "xai-fixture".into())) else { panic!("ssh is not relayed") };
-        assert!(deliver(&cfg(false, 3741, true), &sb, "never-created", Delivery::Direct(&d)).await.is_err());
+        assert!(deliver(&cfg(false, 3741, true), &sb, "never-created", Delivery::Direct(&d), None).await.is_err());
     }
 }

@@ -275,6 +275,8 @@ The relay answers only `GET /model/healthz` and the model routes of a valid toke
 
 These limits bound requests, not money: anyone who copies an active step's token can spend model usage through the relay until the step ends. Set a spending limit at the provider for the keys your testers use. The provider endpoint is trusted with the key; the relay cannot keep a key from a provider that means to leak it.
 
+Settings shows each user what this installation is configured to do with their tester account (out of sandboxes, in, or per platform), and only while a current orchestrator of this version reports it. Each run records what actually went in, at the moment the orchestrator writes a credential into its sandbox: a sentence in the job log and in `runs.credential_note`. The note only grows: every credential any attempt wrote stays in it. `runs.credential_record` = 1 is set when the run's job ends and every write is accounted for; otherwise it stays empty, which means unknown ([Pull requests from forks](access.md#pull-requests-from-forks)). Older orchestrators write no records, and a job one of them held at any point stays unknown: drain them before relying on these records. Settings' promise ends at most a minute after the orchestrator's last report was written, by the server's clock: a worker clock that is off changes nothing.
+
 ### SSH
 
 ```bash
