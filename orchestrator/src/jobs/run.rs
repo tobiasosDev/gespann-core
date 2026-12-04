@@ -1471,12 +1471,14 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         }
     }.boxed();
     let agent = agent_for(cx, p).await?;
-    // Keep the agent's expected paths, but discard transcripts that have no consumer.
-    let last_file = format!("{dir}/work/last.txt");
+    // Discard transcripts that have no consumer. Pass /dev/null directly for last_file:
+    // `codex exec -o` opens its output with O_NOFOLLOW and fails with ELOOP on a symlink.
+    // Keep transcript under work/ as a symlink so `gespann agent` still places its MCP config in dirname(logFile).
+    let last_file = "/dev/null";
     let transcript = format!("{dir}/work/codex.jsonl");
-    let sinks = sb.exec(&b.id, &format!("ln -sf /dev/null {} && ln -sf /dev/null {}", q(&last_file), q(&transcript)), 30).await?;
+    let sinks = sb.exec(&b.id, &format!("ln -sf /dev/null {}", q(&transcript)), 30).await?;
     if sinks.exit_code != Some(0) {
-        bail!("could not prepare the tester's transcript files: {}", sinks.stderr.trim());
+        bail!("could not prepare the tester's transcript file: {}", sinks.stderr.trim());
     }
     if claims.is_none() { crate::timing::planning(n); }
     let tester = agent_step(
@@ -1486,7 +1488,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         &agent,
         &k("signin"),
         &k("tester"),
-        [&format!("{dir}/work/prompt.txt"), &last_file, &transcript],
+        [&format!("{dir}/work/prompt.txt"), last_file, &transcript],
         "medium",
         Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: Some(&tick), done: None },
     )

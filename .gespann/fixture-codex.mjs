@@ -2,7 +2,7 @@
 import { spawnSync, execFileSync, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout } from "node:timers/promises";
@@ -281,7 +281,8 @@ if (args[0] === "app-server") {
   console.log("Fixture Codex refreshed its sign-in.");
 } else if (args[0] === "exec") {
   const last = args[args.indexOf("-o") + 1];
-  const job = basename(last);
+  const job = last === "/dev/null" ? "last.txt" : basename(last);
+  const testerWork = () => (last === "/dev/null" ? dirname(readlinkSync("/proc/self/fd/0")) : dirname(last));
   if (process.env.ACCEPTANCE_LITE_SANDBOX === "1") {
     // The local branch fixture uses the same setup and tester entry points as real Codex.
     readFileSync(0, "utf8");
@@ -294,7 +295,7 @@ if (args[0] === "app-server") {
       capture(`file://${join(process.cwd(), "index.html")}`, join(project, "setup-proof.png"));
       writeFileSync(last, "Prepared the Lite demo recipe.\n");
     } else if (job === "last.txt") {
-      const work = dirname(last);
+      const work = testerWork();
       const { url } = JSON.parse(readFileSync(join(work, "prepared.json"), "utf8"));
       const target = new URL(url);
       if (target.protocol !== "http:" || target.hostname !== "127.0.0.1") throw new Error("Expected the local Lite demo URL");
@@ -372,8 +373,9 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       writeFileSync(last, "Added a local release seed to the demo retry recipe.\n");
     } else throw new Error("Unsupported fixture repair");
   } else if (job === "last.txt") {
-    if (!process.env.ACCEPTANCE_CLAUDE_RUN) recordModel(last, args.slice(1), openRouter);
-    const work = dirname(last);
+    const work = testerWork();
+    const workLast = join(work, "last.txt");
+    if (!process.env.ACCEPTANCE_CLAUDE_RUN) recordModel(workLast, args.slice(1), openRouter);
     const { url, mirror } = JSON.parse(readFileSync(join(work, "prepared.json"), "utf8"));
     const out = join(dirname(work), "out");
     if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(url)) throw new Error("Expected the local demo URL");
@@ -449,7 +451,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       const flagFile = join(work, "flag-changes.json");
       const candidates = existsSync(flagFile) ? JSON.parse(readFileSync(flagFile, "utf8")) : [];
       const flags = candidates.map(({ key }) => ({ flag: key, tested: false, why: "SIGNUPS_ENABLED is an installation operator setting, not a feature flag." }));
-      recordOperatorPrompt(last, prompt, candidates);
+      recordOperatorPrompt(workLast, prompt, candidates);
       const summary = closed ? "Signups are closed by default as intended. The operator opt-in was not available on this copy." : "The intended default did not close signups.";
       const verdict = { verdict: closed ? "PASS" : "FAIL", summary, checks: [{ expect: "Signups are closed by default.", observed: closed ? "The signup page shows Signups closed." : "The signup page did not show Signups closed.", result: closed ? "pass" : "fail", proof: [screenshot] }], ...(flags.length ? { flags } : {}), proof: [screenshot] };
       writeFileSync(join(out, "verdict.json"), JSON.stringify(verdict) + "\n");
@@ -511,7 +513,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     }
     const generation = appGeneration();
     const smokePlan = demoPr ? testerSmokePlan(prompt) : null;
-    if (smokePlan) recordCiPrompt(last, smokePlan);
+    if (smokePlan) recordCiPrompt(workLast, smokePlan);
     const ownedDisplay = captureProfile === "docker" ||
       (captureProfile === "ssh" && process.env.DISPLAY &&
         readOptional(join(homedir(), ".gespann-display"))?.trim() === process.env.DISPLAY);
