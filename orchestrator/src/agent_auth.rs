@@ -35,15 +35,16 @@ pub fn grok_refresh_within(step_ms: i64) -> i64 {
 const XAI_TOKEN_ENDPOINT: &str = "https://auth.x.ai/oauth2/token";
 
 /// The shell command of the sign-in: installs the CLI in the login sandbox if needed, then waits for the code.
-fn login_command(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Codex => "codex login --device-auth 2>&1",
-        // Without a keychain Copilot stores the token only when its settings allow plaintext.
-        Provider::Copilot => {
-            r#"mkdir -p ~/.copilot && printf '{"storeTokenPlaintext": true}\n' > ~/.copilot/settings.json && { command -v copilot >/dev/null 2>&1 || npm install -g --no-audit --no-fund @github/copilot >/dev/null 2>&1; } && copilot login --device-code 2>&1"#
-        }
-        _ => r#"export PATH="$HOME/.grok/bin:$PATH"; { command -v grok >/dev/null 2>&1 || curl -fsSL https://x.ai/cli/install.sh | bash >/dev/null 2>&1; } && grok login --device-auth 2>&1"#,
-    }
+fn login_command(provider: Provider) -> String {
+    if matches!(provider, Provider::Codex) { return "codex login --device-auth 2>&1".into(); }
+    let (name, lock, setup, flags) = if matches!(provider, Provider::Copilot) {
+        ("copilot", include_str!("../../src/verify/toolchain/copilot/package-lock.json"),
+         r#"mkdir -p ~/.copilot && printf '{"storeTokenPlaintext": true}\n' > ~/.copilot/settings.json"#, "--device-code")
+    } else {
+        ("grok", include_str!("../../src/verify/toolchain/grok.json"), r#"export PATH="$HOME/.grok/bin:$PATH""#, "--device-auth")
+    };
+    let installer = format!("{}\ninstallTool('{}', {}, process.env);", include_str!("../../src/verify/install-tool.mjs"), name, lock);
+    format!("{setup} && {{ command -v {name} >/dev/null 2>&1 || node --input-type=module -e {}; }} && {name} login {flags} 2>&1", q(&installer))
 }
 
 /// The GitHub token and login in Copilot's `~/.copilot/config.json` (JSON with `//` comment lines).
@@ -359,7 +360,7 @@ async fn login(ctx: &Ctx, sb: &dyn Sandboxes, request: &DeviceLogin<'_>, provide
     };
     let cancelled = || !request.active().unwrap_or(true);
     let opts = WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::minutes(15), cancelled: &cancelled, on_tick: Some(&tick), poll: Duration::from_secs(2), done: None };
-    let result = run_long(sb, &id, login_command(provider), opts).await?;
+    let result = run_long(sb, &id, &login_command(provider), opts).await?;
     // The command can finish in the same poll that sees a disconnect. The final write also checks
     // the request in case it is replaced while the worker reads or seals the credential.
     if !request.active()? {

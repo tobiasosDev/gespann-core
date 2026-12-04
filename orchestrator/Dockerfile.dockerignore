@@ -9,3 +9,10 @@
 !orchestrator/src
 !orchestrator/assets/replay/*.png
 !src/verify/output-patterns.json
+
+
+!orchestrator/build.rs
+!src
+!docs
+!package.json
+!package-lock.json

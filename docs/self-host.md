@@ -126,7 +126,7 @@ The orchestrator:
 | `SANDBOX_PROVIDER` | `docker`, `ssh` or `remote` ([Sandboxes](#sandboxes)). Without a provider, jobs stay queued |
 | `SANDBOX_PROVIDER_BY_USER` | other providers for some users, e.g. `alice=ssh` ([Several providers](#several-providers)) |
 | `SANDBOX_PROVIDER_MACOS` | `ssh` or `remote`: sandboxes for projects that run on macOS: iOS apps ([macOS](#macos)). Without it, their jobs stay queued |
-| `GESPANN_REF` | git ref of gespann-core that sandboxes install (default `main`). Pin it to the release you deploy ([Upgrading](#upgrading)) |
+| `GESPANN_REF` | optional Git override for the runner bundled with the worker. Use a full reviewed commit for reproducibility |
 | `MAX_PARALLEL_JOBS` | how many jobs each sandbox provider runs at once ([Parallel jobs](#parallel-jobs)); default: computed from its host, or what a sandbox service allows |
 | `UI_URL` | where the orchestrator reaches the UI (default `BASE_URL`) |
 | `HEALTH_PORT` | port of its `GET /healthz` (default 3001, loopback in development) |
@@ -143,9 +143,9 @@ On `SIGTERM` or `SIGINT`, the UI service stops accepting connections and waits u
 
 ## Upgrading
 
-Three parts change version separately: the UI server, the orchestrator, and the runner (the `gespann` CLI inside each sandbox). The orchestrator installs the runner into every new sandbox from `GESPANN_REF`, default `main`. Without a pin, a change merged into `main` reaches your sandboxes at once, while your server and orchestrator keep the version you deployed until your next deploy, possibly for days.
+Three parts change version separately: the UI server, the orchestrator, and the runner (the `gespann` CLI inside each sandbox). The orchestrator installs the runner bundled with it into every new sandbox, so the runner changes with each orchestrator deploy. `GESPANN_REF` overrides that with a Git ref: a change merged into that ref then reaches your sandboxes at once, while your server and orchestrator keep the version you deployed until your next deploy, possibly for days.
 
-Pin `GESPANN_REF` to the release you deploy (a tag or a commit), and move it with each deploy, after the server and the orchestrator.
+If you set `GESPANN_REF`, pin it to a full reviewed commit of the release you deploy, and move it with each deploy, after the server and the orchestrator.
 
 Server and orchestrator can be upgraded in either order for CI decisions: a newer orchestrator falls back to the older server's `/await-checks`. An older orchestrator gets that same answer from a newer server, which applies the wait or the skip itself, so a red CI or a BLOCKED result still ends the run.
 
@@ -619,3 +619,5 @@ An operator can immediately revoke a user’s browser sessions, MCP credentials 
    revoke all browser sessions, OAuth codes, access tokens and refresh grants,
    set a fresh `BROWSER_SESSION_REVOCATION_ID` for the maintenance command.
    Personal API tokens remain valid and can be revoked individually in Settings.
+
+For image updates, review the dated Debian snapshot, Docker package revisions and signing-key hash together. The fixture and Lite builders use images built from the current checkout. Supply a manifest digest for an external image override. Run `node scripts/refresh-build-pins.mjs` to refresh the base image digests and npm integrity locks. Review a Grok update by hashing each decompressed executable for the four platforms in `src/verify/toolchain/grok.json`. When updating Playwright, use the locked CLI's `install --dry-run chromium` for Linux x64 and arm64 and update the matching directory, URL and SHA-256 for each archive in `lite/sandbox/toolchain/browser-archives.txt`. Build both Linux image architectures and launch Chromium before deployment.
