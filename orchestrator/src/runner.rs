@@ -148,58 +148,95 @@ pub fn git_url(source: &str) -> String {
     }
 }
 
-/// (source, ref) → when it was read and what it named.
-type Cache = Mutex<HashMap<(String, String), (Instant, Runner)>>;
+/// After a failed read of one (source, ref), jobs use the last verified runner (or none) without asking again for this long.
+const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+
+/// What this worker knows of one (source, ref): the runner it verified last and when, the last failed read and
+/// when, and the lock that lets one job read while the others wait for its outcome.
+#[derive(Default)]
+struct Entry {
+    verified: Option<(Instant, Runner)>,
+    failed: Option<(Instant, String)>,
+    reading: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+type Cache = Mutex<HashMap<(String, String), Entry>>;
 
 fn cache() -> &'static Cache {
     static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// One read of the runner's source at a time: jobs that start together wait for it and use its answer.
-fn reading() -> &'static tokio::sync::Mutex<()> {
-    static READING: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    READING.get_or_init(|| tokio::sync::Mutex::new(()))
+/// The answer without a read: the verified runner while it is fresh (a commit always is), or, within
+/// `FAILURE_BACKOFF` of a failed read, the runner verified last or an unknown one that says why.
+fn known(key: &(String, String)) -> Option<Runner> {
+    let cache = cache().lock().ok()?;
+    let entry = cache.get(key)?;
+    if let Some((at, r)) = &entry.verified {
+        if is_commit(&key.1) || at.elapsed() < REF_TTL {
+            return Some(r.clone());
+        }
+    }
+    let (at, why) = entry.failed.as_ref()?;
+    (at.elapsed() < FAILURE_BACKOFF).then(|| fallback(entry, &key.1, why))
 }
 
-fn cached(key: &(String, String), fresh: bool) -> Option<Runner> {
-    let (at, r) = cache().lock().ok()?.get(key).cloned()?;
-    (!fresh || is_commit(&key.1) || at.elapsed() < REF_TTL).then_some(r)
+fn fallback(entry: &Entry, git_ref: &str, why: &str) -> Runner {
+    entry.verified.as_ref().map(|(_, r)| r.clone()).unwrap_or_else(|| Runner { git_ref: git_ref.into(), commit: None, access_format: None, bundled: false, unknown: Some(why.into()) })
 }
 
 /// The runner `git_ref` installs from `source`, read on the worker: a commit once per worker, a branch or tag
-/// at most every `REF_TTL`. When the source does not answer, the runner this worker verified last for the same
-/// ref, its commit and format together: the sandbox installs exactly that commit, so its format stays true.
-/// Without one the runner is unknown (`unknown` says why) and gets the approved policy.
+/// at most every `REF_TTL`. Jobs that need the same (source, ref) together share one read and its outcome. When
+/// the source does not answer, the runner this worker verified last for the same ref, its commit and format
+/// together (the sandbox installs exactly that commit, so its format stays true), and no new read for
+/// `FAILURE_BACKOFF`. Without one the runner is unknown (`unknown` says why) and gets the approved policy.
 pub async fn establish(source: &str, git_ref: &str) -> Runner {
     if source.is_empty() {
         return Runner { git_ref: git_ref.into(), commit: None, access_format: None, bundled: false, unknown: Some("no runner source is configured".into()) };
     }
     let key = (source.to_string(), git_ref.to_string());
-    if let Some(r) = cached(&key, true) {
+    if let Some(r) = known(&key) {
         return r;
     }
-    let _one = reading().lock().await;
-    if let Some(r) = cached(&key, true) {
+    let lock = match cache().lock() {
+        Ok(mut c) => c.entry(key.clone()).or_default().reading.clone(),
+        Err(_) => std::sync::Arc::default(),
+    };
+    let _one = lock.lock().await;
+    if let Some(r) = known(&key) {
         return r;
     }
-    match read(source, git_ref).await {
+    let read = read(source, git_ref).await;
+    let Ok(mut c) = cache().lock() else {
+        return read.unwrap_or_else(|e| Runner { git_ref: git_ref.into(), commit: None, access_format: None, bundled: false, unknown: Some(format!("{e:#}")) });
+    };
+    let entry = c.entry(key).or_default();
+    match read {
         Ok(r) => {
-            if let Ok(mut c) = cache().lock() {
-                c.insert(key, (Instant::now(), r.clone()));
-            }
+            entry.verified = Some((Instant::now(), r.clone()));
+            entry.failed = None;
             r
         }
-        Err(e) => cached(&key, false).unwrap_or_else(|| Runner { git_ref: git_ref.into(), commit: None, access_format: None, bundled: false, unknown: Some(format!("{e:#}")) }),
+        Err(e) => {
+            let why = format!("{e:#}");
+            entry.failed = Some((Instant::now(), why.clone()));
+            fallback(entry, git_ref, &why)
+        }
     }
 }
 
-/// For tests: makes every cached answer older than `REF_TTL`.
+/// For tests: makes every cached answer and failure older than `REF_TTL` and `FAILURE_BACKOFF`.
 #[doc(hidden)]
 pub fn expire_cache() {
+    let old = |at: &mut Instant| *at = Instant::now().checked_sub(REF_TTL.max(FAILURE_BACKOFF) + Duration::from_secs(1)).unwrap_or(*at);
     if let Ok(mut c) = cache().lock() {
-        for (at, _) in c.values_mut() {
-            *at = Instant::now().checked_sub(REF_TTL + Duration::from_secs(1)).unwrap_or(*at);
+        for entry in c.values_mut() {
+            if let Some((at, _)) = entry.verified.as_mut() {
+                old(at);
+            }
+            if let Some((at, _)) = entry.failed.as_mut() {
+                old(at);
+            }
         }
     }
 }
@@ -333,6 +370,44 @@ mod tests {
         // A ref this worker never verified stays unknown: no format is borrowed from another ref.
         let other = establish(&url, "release").await;
         assert!(other.unknown.is_some() && other.commit.is_none() && other.access_format.is_none(), "{other:?}");
+    }
+
+    /// A source that answers every request with 503 after `delay`, counting requests.
+    async fn failing_source(delay: Duration) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/core", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(delay).await;
+                    let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                });
+            }
+        });
+        (url, hits)
+    }
+
+    #[tokio::test]
+    async fn jobs_that_start_together_during_a_source_outage_share_one_failed_read_and_back_off() {
+        let (url, hits) = failing_source(Duration::from_millis(150)).await;
+        let started = Instant::now();
+        let runners = futures::future::join_all((0..5).map(|_| establish(&url, "main"))).await;
+        assert!(runners.iter().all(|r| r.unknown.is_some() && r.access_format.is_none()), "{runners:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "one read for five jobs");
+        assert!(started.elapsed() < Duration::from_millis(600), "the jobs did not queue behind each other: {:?}", started.elapsed());
+        // Within the backoff no job asks again; after it, one does.
+        establish(&url, "main").await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        expire_cache();
+        establish(&url, "main").await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

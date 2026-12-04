@@ -50,12 +50,12 @@ export function managesAccess(_db: Pick<Db, "user">, p: Pick<Project, "owner_id"
  * names, and the changed files between the target commit the server recorded when it queued the run
  * (`access_base`) and the head, as GitHub or the local repository computes them. Nothing the worker or the
  * sandbox reports, in particular not the target commit the worker merged onto (`run.base`). A run queued by an
- * older server has no recorded target: the target branch's tip is read once and recorded (`pin`).
- * Throws PolicyUnavailable when a source did not answer.
+ * older server has no recorded target: the target branch's tip is read once and recorded (`pin`). `setupUrl`: the
+ * project's Setup page, where a manager approves a list. Throws PolicyUnavailable when a source did not answer.
  */
 export async function projectAccessPolicy(
   p: Project, run: Run, stored: string[], head: HeadApproval | null, github: () => Github, liteRoot: string, who: (userId: number) => string | undefined,
-  pin: (target: string) => string = (target) => target,
+  pin: (target: string) => string = (target) => target, setupUrl = "the project's Setup page",
 ): Promise<{ pr: AccessPolicy; base: AccessPolicy }> {
   const empty = (instruction: string, source: string) => ({ access: [], uses: [], grant: [], instruction, source });
   if (run.fork) {
@@ -78,7 +78,7 @@ export async function projectAccessPolicy(
       if (!head) headAccess = accessOf(await source.recipe(run.head).catch(() => null));
     }
     const label = sourceLabel(p, run, origin, head, who);
-    const instruction = instructionFor(p, run, origin, access, headAccess, label);
+    const instruction = instructionFor(p, run, origin, access, headAccess, label, setupUrl);
     const keys = Object.fromEntries(stored.map((name) => [name, "stored"]));
     const changed = access.some((a) => keys[a.name]) ? await read("the pull request's changed files", () => source.changed()) : [];
     return { pr: plan(access, keys, changed, instruction, label), base: plan(access, keys, [], instruction, label) };
@@ -104,7 +104,9 @@ export function sourceLabel(p: Project, run: Pick<Run, "head">, origin: PolicyOr
     case "default-branch":
       return `the access list in .gespann/verify.yml on ${p.default_branch}`;
     case "none":
-      return "none: no access list is approved for this project yet, so this run gets no project keys";
+      return accessPending(p)
+        ? "none: the key list is waiting for approval, so this run gets no project keys"
+        : "none: no access list is approved for this project yet, so this run gets no project keys";
     case "saved":
       return savedLabel(p, person);
   }
@@ -115,7 +117,7 @@ function savedLabel(p: Project, person: string): string {
     case "manager":
       return `the access list ${person} approved on the Setup page`;
     case "first-setup":
-      return `the access list of the project's first setup, approved by ${person}, who asked for it`;
+      return `the access list of a setup ${person} started, approved by them`;
     case "carried-repair":
       return "the access list carried over at the upgrade, not reviewed (it applied before the upgrade too; a repair on a pull request last wrote it)";
     default:
@@ -127,7 +129,7 @@ function savedLabel(p: Project, person: string): string {
  * The next step when the run's recipe asks for other access than the policy grants (run.ts shows it then).
  * It names where the policy came from and the one change that applies the new list.
  */
-function instructionFor(p: Project, run: Run, origin: PolicyOrigin, access: Access[], headAccess: Access[] | null, label: string): string {
+function instructionFor(p: Project, run: Run, origin: PolicyOrigin, access: Access[], headAccess: Access[] | null, label: string, setupUrl: string): string {
   const branch = p.default_branch;
   if (origin === "approved-head") return "This commit's approved access list applies: its code receives the keys that list grants, and where it sends them is not limited. To change it, update the PR and have a project manager approve its new head.";
   const uses = `This run uses ${label}.`;
@@ -138,7 +140,8 @@ function instructionFor(p: Project, run: Run, origin: PolicyOrigin, access: Acce
   }
   // No committed change: the run's recipe is the saved one, which setup or a repair proposed.
   if (origin === "default-branch") return `${uses} The saved recipe's list does not apply; change the list there.`;
-  if (accessPending(p)) return `${uses} The saved recipe proposes another list: a project manager approves it on the Setup page (Outside services), then reruns.`;
+  if (accessPending(p) && origin === "none") return `${uses} The key list is waiting for approval: a project manager approves it on the Setup page (${setupUrl}, Outside services), then reruns.`;
+  if (accessPending(p)) return `${uses} The saved recipe proposes another list: a project manager approves it on the Setup page (${setupUrl}, Outside services), then reruns.`;
   if (origin === "saved" && p.access_origin?.startsWith("carried")) return `${uses} A project manager reviews and confirms it on the Setup page (Outside services), or commits .gespann/verify.yml with access to ${branch}.`;
   return `${uses} Commit .gespann/verify.yml with access to ${branch}, or have a project manager approve the saved recipe's list on the Setup page.`;
 }

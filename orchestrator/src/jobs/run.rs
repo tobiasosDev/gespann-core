@@ -258,6 +258,11 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         })
         .await?;
     check(cx, run, "check.testing", "Testing the change", "An agent is testing this PR on a production-near copy.").await;
+    // Which keys the run gets, decided before it takes a sandbox: waiting for the server holds no sandbox.
+    key_plan(cx, p, run).await?;
+    // For a run an older server queued, the server records the target commit while it decides; the checkout must contain it.
+    let pinned = Run { access_base: run.access_base.clone().or(db.run(run.id)?.and_then(|r| r.access_base)), ..run.clone() };
+    let run = &pinned;
     let mut b = ensure_sandbox(cx, p, "install").await?;
     // A recovery already under way on the old job order still owns the checkout.
     if db.step_get(cx.job.id, "recover.sync")?.as_deref() == Some("false") && db.step_get(cx.job.id, "merge")?.is_none() {
@@ -804,8 +809,20 @@ async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<
         }
         Ok(tip)
     });
-    let context_fut = cx.jr.step("context", || async move {
-        let c = cx.ctx.ui.context(run.id).await?;
+    let context_fut = context_step(cx, run, None);
+    let (base, c): (Result<String>, Result<Context>) = tokio::join!(merge_fut, context_fut);
+    let base = base?;
+    Ok((c?, base))
+}
+
+/// The run's context from the server, journaled. `until`: asked only until then (`key_plan`); without it, with the
+/// client's whole patience. A context asked for the key decision is the one the run uses later.
+async fn context_step(cx: &Cx<'_>, run: &Run, until: Option<(std::time::Instant, &crate::ui::Stop<'_>)>) -> Result<Context> {
+    cx.jr.step("context", || async move {
+        let c = match until {
+            Some((deadline, stop)) => cx.ctx.ui.context_until(run.id, deadline, stop).await?,
+            None => cx.ctx.ui.context(run.id).await?,
+        };
         // The issues the PR resolves set its goal. When GitHub does not list them, the tester judges from
         // diff and PR text alone, as for a PR without issues, and the run says so.
         if let Some(unread) = &c.unread {
@@ -816,10 +833,100 @@ async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<
             cx.log(&format!("linked {}: {refs}", if c.issues.len() == 1 { "issue" } else { "issues" }));
         }
         Ok(c)
-    });
-    let (base, c): (Result<String>, Result<Context>) = tokio::join!(merge_fut, context_fut);
-    let base = base?;
-    Ok((c?, base))
+    })
+    .await
+}
+
+/// How a run hands the project's keys to the sandbox (`key_plan`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum KeyPlan {
+    /// A PR from a fork: `{}`, every outside service runs as a fake.
+    Fork,
+    /// As before the approved key policy, because a part of this installation is older.
+    Legacy { why: String },
+    /// The approved key policy as the server answered it: the plans for the PR and for the base.
+    Policy { policy: Value },
+    /// The server announced the policy but did not answer it in time: no key.
+    Withheld { reason: String },
+}
+
+/// A run without stored keys gets none whatever the policy says: it asks briefly, for the run log, and never waits.
+const NO_KEYS_WAIT: Duration = Duration::from_secs(10);
+
+/// Which keys the run gets, decided once, before the run takes a sandbox, and journaled: every attempt and a
+/// resumed job use the same decision. The approved key policy needs all three parts: the server serves it, this
+/// worker reads it and the sandbox runner applies it. Whether they do is decided from what this worker owns: the
+/// protocol the authenticated server announced (or the policy it answered) and the runner this worker installs
+/// (runner.rs), never from an answer of the sandbox, where the pull request's code runs.
+///
+/// The wait for an answer (`ui::POLICY_WAIT` in all, requests and pauses together) holds no sandbox, so it costs no
+/// sandbox time, and a run cancelled or superseded meanwhile stops waiting at once (an error that ends the job
+/// as cancelled).
+async fn key_plan(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<KeyPlan> {
+    if run.fork {
+        return cx.jr.step("keys.plan", || async {
+            cx.log("the PR comes from a fork: it never gets the project's keys, every outside service runs as a fake");
+            Ok(KeyPlan::Fork)
+        }).await;
+    }
+    cx.jr.step("keys.plan", || async {
+        let (ui, db) = (&cx.ctx.ui, &cx.ctx.db);
+        let stop = || cx.stopped();
+        let stored = !db.access_keys(p.id)?.is_empty();
+        let deadline = std::time::Instant::now() + if stored { crate::ui::POLICY_WAIT } else { NO_KEYS_WAIT };
+        let installed = super::boxes::runner_of(cx, "install").await?;
+        let cancelled = |e: anyhow::Error| if cx.stopped() || e.is::<crate::ui::MissingTarget>() { Err(e) } else { Ok(e) };
+        // A server that answers the policy serves it: no other question, so a healthy run waits for nothing more.
+        let mut policy = None;
+        if !installed.known_old() {
+            match ui.access_policy_until(run.id, deadline, Some(1), &stop).await {
+                Ok(v) => policy = Some(v),
+                Err(e) => { cancelled(e)?; }
+            }
+        }
+        let format = match &policy {
+            Some(_) => crate::ui::ACCESS_FORMAT_NUMBER,
+            None => match context_step(cx, run, Some((deadline, &stop))).await {
+                Ok(c) => c.access_format,
+                // Not even the context within the wait: the server does not answer, so no key.
+                Err(e) => return Ok(withheld(cx, p, run, stored, cancelled(e)?)),
+            },
+        };
+        if let Some(why) = installed.unknown.as_deref().filter(|_| format >= crate::ui::ACCESS_FORMAT_NUMBER) {
+            cx.log(&format!("could not establish which runner {} installs ({why}): this run gets the approved key policy, and a runner older than this worker uses no project key", installed.describe()));
+        }
+        Ok(match (crate::runner::key_mode(format, &installed), policy) {
+            (crate::runner::KeyMode::Legacy(why), _) => {
+                cx.log(&legacy_line(&why));
+                KeyPlan::Legacy { why }
+            }
+            (crate::runner::KeyMode::Policy, Some(policy)) => KeyPlan::Policy { policy },
+            (crate::runner::KeyMode::Policy, None) => match ui.access_policy_until(run.id, deadline, None, &stop).await {
+                Ok(policy) => KeyPlan::Policy { policy },
+                Err(e) => withheld(cx, p, run, stored, cancelled(e)?),
+            },
+        })
+    })
+    .await
+}
+
+/// The server announced the policy but did not answer it within the wait (it is down for longer than a restart,
+/// or was rolled back meanwhile): no project key, and the runner marks the services this PR changes as withheld,
+/// so a check that needed one is blocked instead of passing on the fake. A run with stored keys is marked, so the
+/// server tests the PR again by itself once it answers (internal.ts `retryWithheld`); Lite has no such rerun.
+fn withheld(cx: &Cx<'_>, p: &Project, run: &Run, stored: bool, e: anyhow::Error) -> KeyPlan {
+    let reason = format!("gespann's server did not answer the approved key policy within {} s ({e:#})", crate::ui::POLICY_WAIT.as_secs());
+    if !stored {
+        cx.log(&format!("{reason}: this run has no stored keys, so nothing is withheld"));
+        return KeyPlan::Withheld { reason };
+    }
+    let next = if p.source.is_some() { "Rerun it once gespann's server answers." } else { "gespann tests the pull request again by itself once the server answers." };
+    cx.log(&format!("✗ {reason}: this run gets no project keys, every outside service runs as a fake, and a check that needs a real one is blocked. {next}"));
+    if let Err(e) = cx.ctx.db.update_run(run.id, &[("access_mode", text("withheld"))]) {
+        cx.log(&format!("could not mark the run for an automatic rerun ({e:#}); rerun it once the server answers"));
+    }
+    KeyPlan::Withheld { reason }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1171,54 +1278,35 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     // A PR from a fork gets `{}` and `--fork`: every outside service runs as a fake.
     cx.jr
         .step(&k("keys"), || async move {
-            let payload = if run.fork {
-                cx.log("the PR comes from a fork: it never gets the project's keys, every outside service runs as a fake");
-                json!({})
-            } else {
-                // The approved key policy needs all three parts: the server serves it, this worker reads it and the
-                // sandbox runner applies it. Whether they do is decided from what this worker owns: the protocol the
-                // authenticated server announced and the runner this worker installed (runner.rs), never from an
-                // answer of the sandbox, where the pull request's code runs.
-                let installed = b.runner.clone().unwrap_or_else(|| crate::runner::Runner { git_ref: cx.ctx.cfg.gespann_ref.clone(), commit: None, access_format: None, bundled: false, unknown: Some("the install did not say".into()) });
-                if let Some(why) = installed.unknown.as_deref().filter(|_| pr.access_format >= crate::ui::ACCESS_FORMAT_NUMBER) {
-                    cx.log(&format!("could not establish which runner {} installs ({why}): this run gets the approved key policy, and a runner older than this worker uses no project key", installed.describe()));
+            let open = |sealed: &str| crate::codex::open(&cx.ctx.cfg.session_secret, sealed);
+            // Decided before the run took its sandbox (`key_plan`); journaled, so this reads it back.
+            let (payload, unopened) = match key_plan(cx, p, run).await? {
+                KeyPlan::Fork => (json!({}), vec![]),
+                KeyPlan::Legacy { .. } => {
+                    let (keys, unopened) = run_keys(None, db.access_keys(p.id)?, open);
+                    (Value::Object(keys), unopened)
                 }
-                let open = |sealed: &str| crate::codex::open(&cx.ctx.cfg.session_secret, sealed);
-                let (payload, unopened) = match crate::runner::key_mode(pr.access_format, &installed) {
-                    crate::runner::KeyMode::Legacy(why) => {
-                        cx.log(&legacy_line(&why));
-                        let (keys, unopened) = run_keys(None, db.access_keys(p.id)?, open);
-                        (Value::Object(keys), unopened)
-                    }
-                    crate::runner::KeyMode::Policy => match cx.ctx.ui.access_policy(run.id).await {
-                        Ok(policies) => {
-                            let policy = granted_only(&policies[if claims.is_some() { "base" } else { "pr" }]);
-                            let grant: Vec<String> = serde_json::from_value(policy["grant"].clone()).unwrap_or_default();
-                            let stored = if grant.is_empty() { vec![] } else { db.access_keys(p.id)? };
-                            let (keys, unopened) = run_keys(Some(&grant), stored, open);
-                            (json!({ "policy": policy, "keys": keys }), unopened)
-                        }
-                        // The server announced the policy but did not answer it within `ui::POLICY_WAIT` (it is down
-                        // for longer than a restart, or was rolled back meanwhile): no project key, and the runner marks
-                        // the services this PR changes as withheld, so a check that needed one is blocked instead of
-                        // passing on the fake. The run is marked, so the server tests the PR again by itself once it
-                        // answers (internal.ts, `retryWithheld`).
-                        Err(e) => {
-                            let reason = format!("gespann's server did not answer the approved key policy within {} s ({e:#})", crate::ui::POLICY_WAIT.as_secs());
-                            cx.log(&format!("✗ {reason}: this run gets no project keys, every outside service runs as a fake, and a check that needs a real one is blocked. gespann tests the pull request again by itself once the server answers."));
-                            if let Err(e) = db.update_run(run.id, &[("access_mode", text("withheld"))]) {
-                                cx.log(&format!("could not mark the run for an automatic rerun ({e:#}); rerun it once the server answers"));
-                            }
-                            let stored: Vec<String> = db.access_keys(p.id)?.into_iter().map(|(name, _)| name).collect();
-                            (json!({ "withheld": reason, "stored": stored }), vec![])
-                        }
-                    },
-                };
-                for name in unopened {
-                    cx.log(&format!("✗ the key for {name} cannot be opened; that service runs as a fake. Store it again on the Setup page."));
+                KeyPlan::Policy { policy } => {
+                    let policy = granted_only(&policy[if claims.is_some() { "base" } else { "pr" }]);
+                    let grant: Vec<String> = serde_json::from_value(policy["grant"].clone()).unwrap_or_default();
+                    let stored = if grant.is_empty() { vec![] } else { db.access_keys(p.id)? };
+                    let (keys, unopened) = run_keys(Some(&grant), stored, open);
+                    (json!({ "policy": policy, "keys": keys }), unopened)
                 }
-                payload
+                // A runner older than the policy reads only a plain key map: an empty one.
+                KeyPlan::Withheld { .. } if b.runner.as_ref().is_some_and(|r| r.known_old()) => (json!({}), vec![]),
+                KeyPlan::Withheld { reason } => {
+                    let stored: Vec<String> = db.access_keys(p.id)?.into_iter().map(|(name, _)| name).collect();
+                    (json!({ "withheld": reason, "stored": stored }), vec![])
+                }
             };
+            for name in unopened {
+                cx.log(&format!("✗ the key for {name} cannot be opened; that service runs as a fake. Store it again on the Setup page."));
+            }
+            // A run cancelled or superseded meanwhile gets no key.
+            if cx.stopped() {
+                bail!("the run was cancelled before its keys were handed over");
+            }
             let path = q(keys_file);
             let created = sb.exec(&b.id, &format!("rm -f {path} && (umask 077 && set -C && : > {path})"), 30).await?;
             if created.exit_code != Some(0) {

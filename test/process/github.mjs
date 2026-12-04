@@ -9,7 +9,8 @@ export const webhookSecret = "local-test-webhook-secret";
 export const repo = { full_name: "example/shop", id: 42, private: false };
 const prefix = `/repos/${repo.full_name}`;
 
-export async function github(t, { fork = false, failPublication = false, accessRecipe, beforeCreate, beforeRetry } = {}) {
+/** `policyDown()`: while true, GitHub does not answer the committed recipe, so the server cannot read the key policy. */
+export async function github(t, { fork = false, failPublication = false, accessRecipe, beforeCreate, beforeRetry, policyDown } = {}) {
   const checks = new Map();
   const history = [];
   const comments = [];
@@ -21,6 +22,7 @@ export async function github(t, { fork = false, failPublication = false, accessR
     base: { sha: b, ref: "main", repo }, html_url: "https://github.com/example/shop/pull/7",
   };
   let terminalAttempts = 0;
+  let policyReads = 0;
   const url = await listen(t, async (method, { pathname: path, searchParams }, body, headers) => {
     const json = (body, status) => ({ body, status });
     if (method === "POST" && path === "/app/installations/9/access_tokens") {
@@ -46,12 +48,14 @@ export async function github(t, { fork = false, failPublication = false, accessR
       return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [] } } } } });
     }
     if (method === "GET" && path === `/repositories/${repo.id}/contents/.gespann/verify.yml`) {
+      policyReads++;
+      if (policyDown?.()) return json({ message: "fixture outage" }, 503);
       // The PR head has no committed recipe: the default branch's (no ref) is the policy.
       if (searchParams.has("ref")) return json({ message: "Not Found" }, 404);
       return accessRecipe ? json({ type: "file", encoding: "base64", content: Buffer.from(accessRecipe).toString("base64") }) : json({ message: "Not Found" }, 404);
     }
     if (method === "GET" && path === `/repositories/${repo.id}/git/ref/heads/main`) return json({ object: { sha: b } });
-    if (method === "GET" && path === `/repositories/${repo.id}/compare/${b}...${a}`) return json({ files: [{ filename: "cart.html" }] });
+    if (method === "GET" && path.startsWith(`/repositories/${repo.id}/compare/${b}...`)) return json({ files: [{ filename: "cart.html" }] });
     if (method === "GET" && path === `/repositories/${repo.id}`) return json(repo);
     if (method === "GET" && path.endsWith("/status")) return json({ statuses: [{ context: "fixture/ci", state: "success" }] });
     if (method === "GET" && path.endsWith("/statuses")) return json([{ context: "fixture/ci", state: "success" }]);
@@ -100,6 +104,7 @@ export async function github(t, { fork = false, failPublication = false, accessR
   return {
     url, checks, history, comments, writes, pr,
     get terminalAttempts() { return terminalAttempts; },
+    get policyReads() { return policyReads; },
     async send(origin, action = "opened", deliver = {}) {
       const body = JSON.stringify({
         action, number: pr.number, pull_request: pr, repository: repo,

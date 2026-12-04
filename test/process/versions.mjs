@@ -15,6 +15,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { root, until } from "./child.mjs";
 import { recipe, world } from "./world.mjs";
+import { a, c } from "./github.mjs";
 
 const NEW = fileURLToPath(root);
 const OLD = process.env.TEST_OLD_ROOT;
@@ -172,11 +173,11 @@ test("a runner the worker cannot establish gets the approved policy, which hands
 });
 
 /**
- * A manager's first setup during an upgrade: the hosted server redeploys by rolling update (the previous and
- * the new server side by side on one database for about a minute, and a rollback restarts the previous one),
- * and the worker may be either release. The server decides from what it recorded when the person acted, never
- * from the worker: adding the project (on any server) asks for its first setup, whose list counts as the
- * owner's approval once it ends; a member's explicit start only proposes.
+ * Setups during an upgrade: the previous and the current server may answer side by side on one database for a
+ * while, a rollback restarts the previous one, and the worker may be either release. A setup's list counts as
+ * approved by itself in exactly one case: the current server recorded that a project manager started it (adding
+ * the project asks for its first setup) and the current worker saved its recipe with the job. Every other setup
+ * only proposes, and the Setup page asks a manager to approve the proposal with one click.
  */
 const OWNER_SESSION = "o".repeat(64);
 const MEMBER_SESSION = "m".repeat(64);
@@ -194,14 +195,15 @@ async function api(origin, method, path, session, body) {
 }
 
 const flows = {
-  // Rows of the rollout table: who acts on which server, what restarts, and whether the list is approved.
-  "manager adds the project on the new server": { approved: true, async run(w, roots, worker) {
+  // Rows of the rollout table: who acts on which server, what restarts, and with which workers the list is
+  // approved without a click (`approved`); with every other worker it is a proposal.
+  "manager adds the project on the new server": { approved: ["new"], async run(w, roots, worker) {
     const server = await w.server({ root: roots.new });
     const { id } = await api(server.origin, "POST", "/projects", OWNER_SESSION, { installation: 9, repo: 42 });
     await worker();
     return { id, read: server.origin };
   } },
-  "manager adds the project on the previous server after the migration": { approved: true, async run(w, roots, worker) {
+  "manager adds the project on the previous server after the migration": { approved: [], async run(w, roots, worker) {
     const old = await w.server({ root: roots.old });
     const { id } = await api(old.origin, "POST", "/projects", OWNER_SESSION, { installation: 9, repo: 42 });
     await worker();
@@ -209,7 +211,7 @@ const flows = {
     await old.stop();
     return { id, read: (await w.server({ root: roots.new })).origin };
   } },
-  "manager adds on the new server, the agent is ready only after the previous server restarted": { approved: true, async run(w, roots, worker) {
+  "manager adds on the new server, the agent is ready only after the previous server restarted": { approved: [], async run(w, roots, worker) {
     w.write((db) => db.prepare("update users set codex_state = 'none' where id = 1").run());
     const server = await w.server({ root: roots.new });
     const { id } = await api(server.origin, "POST", "/projects", OWNER_SESSION, { installation: 9, repo: 42 });
@@ -224,14 +226,14 @@ const flows = {
     await old.stop();
     return { id, read: (await w.server({ root: roots.new })).origin };
   } },
-  "previous and new server side by side: added on the new one, the worker reports to the previous one": { approved: true, async run(w, roots, worker) {
+  "previous and new server side by side: added on the new one, the worker reports to the previous one": { approved: ["new"], async run(w, roots, worker) {
     await w.server({ root: roots.old });
     const beside = await w.server({ root: roots.new, beside: true });
     const { id } = await api(beside.origin, "POST", "/projects", OWNER_SESSION, { installation: 9, repo: 42 });
     await worker();
     return { id, read: beside.origin };
   } },
-  "restarts previous → new → previous → new around the setup": { approved: true, async run(w, roots, worker) {
+  "restarts previous → new → previous → new around the setup": { approved: [], async run(w, roots, worker) {
     let server = await w.server({ root: roots.old });
     const { id } = await api(server.origin, "POST", "/projects", OWNER_SESSION, { installation: 9, repo: 42 });
     await server.stop();
@@ -244,7 +246,7 @@ const flows = {
     server = await w.server({ root: roots.new });
     return { id, read: server.origin };
   } },
-  "a member explicitly starts the first setup on the new server": { approved: false, async run(w, roots, worker) {
+  "a member explicitly starts the first setup on the new server": { approved: [], async run(w, roots, worker) {
     // The project exists (its owner added it before an agent was ready); the member starts its setup.
     w.write((db) => db.prepare("update users set codex_state = 'none' where id = 1").run());
     const server = await w.server({ root: roots.new });
@@ -254,16 +256,60 @@ const flows = {
     await worker();
     return { id, read: server.origin };
   } },
+  // The review's cases: explicit starts on the previous server record nothing, whoever starts them.
+  "a member explicitly starts the first setup on the previous server": { approved: [], async run(w, roots, worker) {
+    w.write((db) => db.prepare("update users set codex_state = 'none' where id = 1").run());
+    let server = await w.server({ root: roots.new });
+    const { id } = await api(server.origin, "POST", "/projects", OWNER_SESSION, { installation: 9, repo: 42 });
+    await server.stop();
+    w.write((db) => db.prepare("update users set codex_state = 'connected' where id = 1").run());
+    server = await w.server({ root: roots.old });
+    // The previous server's start-up may queue the owner's setup itself; the member's start then joins it.
+    await api(server.origin, "POST", `/projects/${id}/setup`, MEMBER_SESSION, {});
+    await worker();
+    await setupDone(w);
+    await server.stop();
+    return { id, read: (await w.server({ root: roots.new })).origin };
+  } },
+  "after a failed setup, a manager explicitly starts one on the previous server": { approved: [], async run(w, roots, worker) {
+    const { id, server } = await failedFirstSetup(w, roots);
+    await server.stop();
+    const old = await w.server({ root: roots.old });
+    await api(old.origin, "POST", `/projects/${id}/setup`, OWNER_SESSION, {});
+    await worker();
+    await setupDone(w);
+    await old.stop();
+    return { id, read: (await w.server({ root: roots.new })).origin };
+  } },
+  "after a failed setup, a manager explicitly starts one on the new server": { approved: ["new"], async run(w, roots, worker) {
+    const { id, server } = await failedFirstSetup(w, roots);
+    await api(server.origin, "POST", `/projects/${id}/setup`, OWNER_SESSION, {});
+    await worker();
+    return { id, read: server.origin };
+  } },
 };
+
+/** The owner added the project on the new server and its first setup failed; nothing is approved. */
+async function failedFirstSetup(w, roots) {
+  w.write((db) => db.prepare("update users set codex_state = 'none' where id = 1").run());
+  const server = await w.server({ root: roots.new });
+  const { id } = await api(server.origin, "POST", "/projects", OWNER_SESSION, { installation: 9, repo: 42 });
+  w.write((db) => {
+    db.prepare("update users set codex_state = 'connected' where id = 1").run();
+    db.prepare("insert into jobs (project_id, kind, status, created, started, finished) values (?, 'setup', 'failed', ?, ?, ?)").run(id, ...Array(3).fill(new Date().toISOString()));
+    db.prepare("update projects set setup = 'failed' where id = ?").run(id);
+  });
+  return { id, server };
+}
 
 async function setupDone(w) {
   return await until(() => {
-    const j = w.sql.prepare("select * from jobs where kind = 'setup' and finished is not null").get();
+    const j = w.sql.prepare("select * from jobs where kind = 'setup' and status != 'failed' and finished is not null").get();
     return j && w.sql.prepare("select 1 from outbox where kind = 'ended' and done is not null").get() && j;
   }, "the setup to finish and its end to be reported", 120_000);
 }
 
-test("a manager's first setup is approved through every rollout state, with the previous and the current worker", { skip: missing, concurrency: 4 }, async (t) => {
+test("a setup's list is approved without a click only with the current server and worker; every other rollout state asks for one click", { skip: missing, concurrency: 4 }, async (t) => {
   const only = process.env.TEST_VERSION_ROWS ? new RegExp(process.env.TEST_VERSION_ROWS) : null;
   const cases = Object.entries(flows).flatMap(([name, flow]) => ["old", "new"].map((worker) => ({ name: `${name}, ${worker} worker`, flow, worker })));
   await Promise.all(cases.filter((c) => !only || only.test(c.name)).map((c) =>
@@ -288,11 +334,45 @@ test("a manager's first setup is approved through every rollout state, with the 
       const page = await api(read, "GET", `/projects/${id}`, OWNER_SESSION);
       const p = w.sql.prepare("select recipe, access_recipe, access_origin, access_by from projects where id = ?").get(id);
       assert.ok(p.recipe, "the setup saved its recipe");
-      if (c.flow.approved) {
+      if (c.flow.approved.includes(c.worker)) {
         assert.deepEqual([p.access_recipe, p.access_origin, p.access_by], [p.recipe, "first-setup", 1], JSON.stringify(page.access_policy));
         assert.equal(page.access_policy.by, "owner");
-      } else {
-        assert.deepEqual([p.access_recipe, p.access_origin], [null, null], "a member's setup only proposes");
+        return;
       }
+      assert.deepEqual([p.access_recipe, p.access_origin, p.access_by], [null, null, null], "only proposes");
+      // One click on the Setup page approves it.
+      assert.ok(page.access_policy.proposed, JSON.stringify(page.access_policy));
+      await api(read, "POST", `/projects/${id}/access-approve`, OWNER_SESSION, { token: page.access_policy.proposed.token });
+      const approved = w.sql.prepare("select access_recipe, access_origin, access_by from projects where id = ?").get(id);
+      assert.deepEqual([approved.access_recipe, approved.access_origin, approved.access_by], [p.recipe, "manager", 1]);
     })));
+});
+
+test("the wait for the key policy holds no sandbox, and a superseded run stops waiting at once", { timeout: 150_000 }, async (t) => {
+  let down = true;
+  const w = await world(t, { outcomes: ["PASS"], accessRecipe: approved, policyDown: () => down });
+  await w.server();
+  await w.gh.send(w.origin);
+  await until(() => w.job(), "webhook to enqueue the job");
+  await w.worker();
+  // The worker asks for the policy while GitHub does not answer the server: no sandbox, no sandbox time.
+  await until(() => w.gh.policyReads >= 3, "the worker to ask for the policy again", 30_000);
+  const sandboxTime = () => w.sql.prepare("select count(*) as n, coalesce(sum(coalesce(elapsed_ms, 0)), 0) as ms from sandbox_intervals").get();
+  assert.equal(w.sb.boxes.size, 0, "no sandbox while it waits");
+  assert.deepEqual({ ...sandboxTime() }, { n: 0, ms: 0 }, "no sandbox time while it waits");
+  // A newer push supersedes the waiting run: it stops at once, before any sandbox, and the new head goes on.
+  w.gh.pr.head.sha = c;
+  await w.gh.send(w.origin, "synchronize", { payload: { before: a, after: c } });
+  const superseded = Date.now();
+  await until(() => w.job(a)?.finished, "the superseded run to stop waiting", 10_000);
+  assert.ok(Date.now() - superseded < 5_000, "stopped within the cancellation check, not at the end of the wait");
+  assert.equal(w.job(a).status, "cancelled", w.job(a).log);
+  assert.equal(w.sb.prepares.length, 0, "the superseded run wrote no key file");
+  assert.equal(w.sb.boxes.size, 0);
+  // GitHub answers again: the new head gets the approved policy, then a sandbox.
+  down = false;
+  const job = await until(() => w.job(c)?.finished && w.job(c), "the new head's run to finish", 120_000);
+  assert.equal(job.status, "done", job.log);
+  assert.deepEqual(w.sb.prepares[0].access.keys, { SHOP_KEY: "GESPANN_FIXTURE_SHOP" });
+  assert.doesNotMatch(job.log, /did not answer the approved key policy/);
 });

@@ -115,10 +115,20 @@ pub const ACCESS_FORMAT: &str = "2";
 pub const ACCESS_FORMAT_NUMBER: u32 = 2;
 const ACCESS_FORMAT_HEADER: &str = "x-gespann-access-format";
 
-/// How long a run waits for the approved key policy before it goes on without keys (`Ui::access_policy`). The
-/// hosted server restarts on every deploy, by rolling update: for about a minute old and new servers answer side
-/// by side, and the old one has no policy route. Three minutes cover an ordinary restart and that overlap.
+/// How long a run waits for the approved key policy, in all, before it goes on without keys (`Ui::access_policy_until`).
+/// A server may restart, and compatible server versions may answer side by side for a while during an upgrade, the
+/// older one without a policy route. Three minutes cover an ordinary restart and such an overlap.
 pub const POLICY_WAIT: Duration = Duration::from_secs(180);
+
+/// Whether the caller stopped waiting (a cancelled or superseded run).
+pub type Stop<'a> = dyn Fn() -> bool + Send + Sync + 'a;
+
+/// Resolves once `stop` says so; checked four times a second.
+async fn stopped(stop: &Stop<'_>) {
+    while !stop() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// One request; the UI answers within this or the attempt counts as a connection error.
@@ -288,33 +298,51 @@ impl Ui {
             _ => bail!("{path} answered no file: {v}"),
         }
     }
-    /// The run's approved key policy. Asked only of a server whose context announced `ACCESS_FORMAT`; waits up
-    /// to `POLICY_WAIT` for an answer (`access_policy_within`).
-    pub async fn access_policy(&self, run_id: i64) -> Result<Value> {
-        self.access_policy_within(run_id, POLICY_WAIT).await
+    /// The run's approved key policy, asked until `deadline` (`within`): the server restarting (no connection,
+    /// 5xx), a server of the previous release answering next to the current one (404, no route), the policy's own sources
+    /// not answering (503), or anything that is not a policy. A run the server no longer knows ends at once.
+    pub async fn access_policy_until(&self, run_id: i64, deadline: Instant, tries: Option<u32>, stop: &Stop<'_>) -> Result<Value> {
+        let policy = |v: &Value| v.get("pr").is_some_and(Value::is_object) && v.get("base").is_some_and(Value::is_object);
+        self.within(&format!("/internal/runs/{run_id}/access-policy"), deadline, tries, stop, &policy).await
     }
 
-    /// Asks for the policy again with backoff (1 s doubling to 30 s) until an answer that is one arrives or
-    /// `limit` has passed: the server restarting (no connection, 5xx), a server of the previous release during a
-    /// rolling update (404, no route), the policy's own sources not answering (503), or anything that is not a
-    /// policy. Only then does the run go on without keys. A run the server no longer knows ends at once.
-    pub async fn access_policy_within(&self, run_id: i64, limit: Duration) -> Result<Value> {
-        let path = format!("/internal/runs/{run_id}/access-policy");
+    /// The run's context, asked until `deadline` (`within`): what announces the server's key protocol.
+    pub async fn context_until(&self, run_id: i64, deadline: Instant, stop: &Stop<'_>) -> Result<Context> {
+        let v = self.within(&format!("/internal/runs/{run_id}/context"), deadline, None, stop, &|v| v.is_object()).await?;
+        Ok(serde_json::from_value(v)?)
+    }
+
+    /// A GET asked again with backoff (1 s doubling to 30 s) until an answer `accept` takes, at most `tries`
+    /// times, and never past `deadline`: each request gets only the time left, and so does each pause. `stop`
+    /// is checked during both, so a cancelled or superseded run stops waiting at once. A run or job the server
+    /// no longer knows ends at once too.
+    async fn within(&self, path: &str, deadline: Instant, tries: Option<u32>, stop: &Stop<'_>, accept: &(dyn Fn(&Value) -> bool + Sync)) -> Result<Value> {
         let start = Instant::now();
         let mut wait = FIRST_BACKOFF;
         let mut n = 0u32;
         loop {
-            n += 1;
-            let err = match self.attempt(false, &path, &Value::Null).await {
-                Ok(v) if v.get("pr").is_some_and(Value::is_object) && v.get("base").is_some_and(Value::is_object) => return Ok(v),
-                Ok(v) => anyhow!("{path}: the answer is no key policy: {}", clip(&v.to_string())),
-                Err(Failure::Fatal(e)) if e.is::<MissingTarget>() => return Err(e),
-                Err(Failure::Fatal(e) | Failure::NotFound(e) | Failure::Retry(e)) => e,
-            };
-            if start.elapsed() + wait > limit {
-                return Err(err.context(format!("no key policy after {n} tries in {} s", start.elapsed().as_secs())));
+            if stop() {
+                bail!("{path}: the run was cancelled while it waited");
             }
-            tokio::time::sleep(wait).await;
+            n += 1;
+            let left = deadline.saturating_duration_since(Instant::now());
+            let err = tokio::select! {
+                answer = tokio::time::timeout(left, self.attempt(false, path, &Value::Null)) => match answer {
+                    Ok(Ok(v)) if accept(&v) => return Ok(v),
+                    Ok(Ok(v)) => anyhow!("{path}: unexpected answer: {}", clip(&v.to_string())),
+                    Ok(Err(Failure::Fatal(e))) if e.is::<MissingTarget>() => return Err(e),
+                    Ok(Err(Failure::Fatal(e) | Failure::NotFound(e) | Failure::Retry(e))) => e,
+                    Err(_) => anyhow!("{path}: no answer within the {} s left", left.as_secs()),
+                },
+                () = stopped(stop) => bail!("{path}: the run was cancelled while it waited"),
+            };
+            if tries.is_some_and(|t| n >= t) || Instant::now() + wait > deadline {
+                return Err(err.context(format!("no answer after {n} tries in {} s", start.elapsed().as_secs())));
+            }
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = stopped(stop) => bail!("{path}: the run was cancelled while it waited"),
+            }
             wait = (wait * 2).min(MAX_BACKOFF);
         }
     }

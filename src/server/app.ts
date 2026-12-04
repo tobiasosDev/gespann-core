@@ -211,7 +211,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   const agentReady = (userId: number) => (config.codexEndpoint && (db.agent(userId)?.agent ?? "codex") === "codex") || db.agentReady(userId);
 
   // The orchestrator's API comes first: it has its own token and needs no session.
-  mountInternal(app, d, { queueCurrentRun: (p, pr) => queueCurrentRun(d, p, pr) });
+  mountInternal(app, d, { queueCurrentRun: (p, pr, inQueue) => queueCurrentRun(d, p, pr, inQueue) });
 
   app.use("*", async (c, next) => {
     // Without sign-in, the Host header is what keeps other web pages out (DNS rebinding).
@@ -678,9 +678,12 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!repo) throw new HttpError(404, "you have no access to that repository through the app");
     const existing = db.projectByRepoId(repo.repo_id);
     const id = existing?.id ?? db.createProject({ owner_id: me(c).id, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
-    // Adding the project asks for its first setup: its list counts as the approval of the owner, who added it
+    // Adding the project asks for its first setup: recorded, so that setup's list counts as the owner's approval
     // (db.settleFirstSetup, docs/access.md#who-approves-the-list).
-    if (!existing) db.autoSetup(me(c).id);
+    if (!existing) {
+      db.updateProject(id, { setup_request_by: me(c).id });
+      db.autoSetup(me(c).id);
+    }
     return c.json({ id });
   });
 
@@ -1423,16 +1426,17 @@ function checkTriggerSettings(db: Db, p: Project): void {
   if (!current || current.gate !== p.gate || current.branches !== p.branches || current.recipe !== p.recipe) throw new StaleRunSnapshot();
 }
 
-async function queueCurrentRun(d: AppDeps, p: Project, pr: number): Promise<number> {
+/** `inQueue`: runs inside the transaction that queues or joins the run; throwing rolls the queueing back. */
+async function queueCurrentRun(d: AppDeps, p: Project, pr: number, inQueue?: () => void): Promise<number> {
   return withPrLock(p, pr, () => retryRunSnapshot(async () => {
     const project = d.db.project(p.id) ?? p;
     const snapshot = await readRunSnapshot(d, project, pr);
     if (snapshot.state !== "open") throw new HttpError(409, `${project.repo}#${pr} is ${snapshot.state}; gespann tests open pull requests only`);
-    return queueRun(d, project, snapshot, false, true);
+    return queueRun(d, project, snapshot, false, true, undefined, inQueue);
   }));
 }
 
-async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = false, locked = false, delivery?: string): Promise<number> {
+async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = false, locked = false, delivery?: string, inQueue?: () => void): Promise<number> {
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
   if (!sameRepository(p, pr)) throw new HttpError(409, `${p.repo}#${pr.number} is not in the project's repository: it was renamed or replaced since gespann connected it`);
@@ -1446,6 +1450,7 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = fal
   }, delivery, () => {
     checkRunSnapshot(d.db, p.id, pr);
     if (automatic) checkTriggerSettings(d.db, p);
+    inQueue?.();
   });
   if (!joined) {
     void recordPush(d.db, d.github(), p.installation_id, pr, run.id).catch(() => {});
@@ -1670,6 +1675,8 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, deli
         checkRunSnapshot(d.db, p.id, pr);
         d.db.setHold(p.id, pr.number, { test_head: pr.head.sha, test_by: sender.login, access_owner: manager.id });
       });
+      // What the manager granted, in the PR's own record (docs/access.md#who-approves-the-list).
+      await d.github().comment(p.installation_id, p.repo, pr.number, `@${sender.login} approved commit ${pr.head.sha} with access. Runs of exactly this commit receive the stored keys its committed \`.gespann/verify.yml\` access list grants, and its code can use them and send them anywhere. A new push needs a new approval.`);
     }
     await testOnRequest(d, p, pr, sender.login, testedSha(body), TEST_ANYWAY.test(body), delivery);
   }));

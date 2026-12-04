@@ -147,14 +147,23 @@ async fn ci_falls_back_to_legacy_server_only_when_the_new_endpoint_is_missing() 
 
 const POLICY: &str = r#"{"pr":{"access":[],"uses":[],"grant":["SHOP_KEY"],"instruction":""},"base":{"access":[],"uses":[],"grant":[],"instruction":""}}"#;
 
-/// The server restarts (a deploy): no answer, 503s, an older server's 404 during a rolling update, a page that
-/// is no policy. The worker keeps asking within its wait and gets the policy once the server answers.
+/// Never stops waiting.
+fn go_on() -> bool {
+    false
+}
+
+fn deadline(d: Duration) -> std::time::Instant {
+    std::time::Instant::now() + d
+}
+
+/// The server restarts (a deploy): no answer, 503s, an older server's 404 during an overlap of versions, a page
+/// that is no policy. The worker keeps asking within its wait and gets the policy once the server answers.
 #[tokio::test]
 async fn the_key_policy_survives_a_server_restart() {
     let (base, n, seen) = server(vec![(503, "down"), (503, r#"{"error":"the approved key policy could not be read now"}"#), (404, "404 Not Found"), (200, "<html>starting</html>"), (200, POLICY)]).await;
     let ui = Ui::new(&base, "dev-only-session-secret");
     let started = std::time::Instant::now();
-    let policy = ui.access_policy_within(9, Duration::from_secs(60)).await.unwrap();
+    let policy = ui.access_policy_until(9, deadline(Duration::from_secs(60)), None, &go_on).await.unwrap();
     assert_eq!(policy["pr"]["grant"], serde_json::json!(["SHOP_KEY"]));
     assert_eq!(n.load(Ordering::SeqCst), 5);
     assert!(seen.lock().unwrap()[4].starts_with("GET /internal/runs/9/access-policy "));
@@ -165,16 +174,57 @@ async fn the_key_policy_survives_a_server_restart() {
 /// Within the wait and no answer: the caller runs without keys. The wait covers an ordinary restart.
 #[tokio::test]
 async fn the_key_policy_wait_is_bounded() {
-    assert!(gespann_orchestrator::ui::POLICY_WAIT >= Duration::from_secs(120), "covers a restart and a rolling update's minute");
+    assert!(gespann_orchestrator::ui::POLICY_WAIT >= Duration::from_secs(120), "covers a restart and an overlap of versions");
     let (base, n, _) = server(vec![(503, "down")]).await;
     let ui = Ui::new(&base, "dev-only-session-secret");
     let started = std::time::Instant::now();
-    let err = ui.access_policy_within(9, Duration::from_secs(4)).await.unwrap_err();
-    assert!(format!("{err:#}").contains("no key policy after 3 tries"), "{err:#}");
+    let err = ui.access_policy_until(9, deadline(Duration::from_secs(4)), None, &go_on).await.unwrap_err();
+    assert!(format!("{err:#}").contains("no answer after 3 tries"), "{err:#}");
     assert_eq!(n.load(Ordering::SeqCst), 3);
     assert!(started.elapsed() < Duration::from_secs(5));
     // A run the server no longer knows ends at once.
     let (base, n, _) = server(vec![(404, r#"{"error":"run not found"}"#)]).await;
-    assert!(Ui::new(&base, "dev-only-session-secret").access_policy_within(9, Duration::from_secs(60)).await.is_err());
+    assert!(Ui::new(&base, "dev-only-session-secret").access_policy_until(9, deadline(Duration::from_secs(60)), None, &go_on).await.is_err());
     assert_eq!(n.load(Ordering::SeqCst), 1);
+}
+
+/// A server that takes its time: one deadline over requests and pauses together, not a request timeout each.
+#[tokio::test]
+async fn the_key_policy_deadline_covers_slow_requests() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                let _ = s.write_all(format!("HTTP/1.1 200 X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{POLICY}", POLICY.len()).as_bytes()).await;
+            });
+        }
+    });
+    let ui = Ui::new(&base, "dev-only-session-secret");
+    let started = std::time::Instant::now();
+    assert!(ui.access_policy_until(9, deadline(Duration::from_millis(100)), None, &go_on).await.is_err());
+    assert!(started.elapsed() < Duration::from_millis(400), "{:?}", started.elapsed());
+}
+
+/// A run cancelled or superseded while it waits stops waiting at once, in a request and in a pause.
+#[tokio::test]
+async fn a_cancelled_run_stops_waiting_for_the_key_policy() {
+    let (base, n, _) = server(vec![(503, "down")]).await;
+    let ui = Ui::new(&base, "dev-only-session-secret");
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancelled.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        flag.store(true, Ordering::SeqCst);
+    });
+    let stop = move || cancelled.load(Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let err = ui.access_policy_until(9, deadline(Duration::from_secs(180)), None, &stop).await.unwrap_err();
+    assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert_eq!(n.load(Ordering::SeqCst), 2, "asked at once and after one second, then stopped in the pause");
 }

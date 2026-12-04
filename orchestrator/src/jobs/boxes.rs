@@ -165,17 +165,23 @@ fi"#)
     }
 }
 
+/// The runner the install under `key` fetches, as the worker establishes it on its own side (runner.rs). Journaled,
+/// so the key decision a run makes before it takes a sandbox (run.rs `key_plan`) and the install agree.
+pub(crate) async fn runner_of(cx: &Cx<'_>, key: &str) -> Result<crate::runner::Runner> {
+    let cfg = &cx.ctx.cfg;
+    cx.jr
+        .step(&format!("{key}.runner"), || async {
+            Ok(if cfg.lite_bundled_runner { crate::runner::Runner::bundled(&cfg.gespann_ref) } else { crate::runner::establish(&cfg.gespann_source, &cfg.gespann_ref).await })
+        })
+        .await
+}
+
 /// Installs the runner and returns which one, as the worker established it on its own side before the
 /// install: the commit `GESPANN_REF` names in the runner's repository and its key file format, or Lite's
 /// bundled runner. Journaled, so a resumed job keeps the same answer. Nothing the sandbox prints enters it.
 async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<crate::runner::Runner> {
     let cfg = &cx.ctx.cfg;
-    let runner = cx
-        .jr
-        .step(&format!("{key}.runner"), || async {
-            Ok(if cfg.lite_bundled_runner { crate::runner::Runner::bundled(&cfg.gespann_ref) } else { crate::runner::establish(&cfg.gespann_source, &cfg.gespann_ref).await })
-        })
-        .await?;
+    let runner = runner_of(cx, key).await?;
     let home = cx.sb().home(&b.id);
     let source = if cfg.gespann_source.is_empty() { crate::runner::DEFAULT_SOURCE } else { &cfg.gespann_source };
     let git_install = install_script(runner.fetch(), &b.core, &crate::runner::git_url(source), "\"$(npm prefix -g)/bin/gespann\"");
@@ -958,6 +964,10 @@ mod tests {
         assert!(core.join("node_modules").exists(), "the dependencies stay");
         assert!(!root.join("hook-ran").exists(), "the checkout's hooks do not run");
         assert!(std::fs::read_to_string(&bin).unwrap().contains("src/bin.ts"), "the command runs the checked-out runner again");
+        // Only the launcher's executable bit is gone: the install repairs it instead of keeping a command that cannot run.
+        sh(root, &format!("chmod -x {}", q(bin.to_str().unwrap())));
+        sh(root, &script);
+        assert!(sh(root, &format!("{} --version", q(bin.to_str().unwrap()))).contains("gespann real"), "the command runs again");
     }
 
     fn sh(dir: &Path, script: &str) -> String {

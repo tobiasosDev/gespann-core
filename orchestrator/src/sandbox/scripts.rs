@@ -416,7 +416,8 @@ pub fn stop_screen_script(dir: &str) -> String {
 /// Checks out gespann at `git_ref` (the commit the worker resolved, runner.rs) and runs it by Node directly.
 /// A warm sandbox's checkout is never trusted as it is: an earlier job's code ran there and could have changed
 /// it. An install of a full commit that is already installed is kept only when the checkout is still exactly
-/// that commit with no change and no extra file, the dependencies are there and the command runs it: no network,
+/// that commit with no change and no extra file, the dependencies are there and the command is an executable regular
+/// file that runs it: no network,
 /// no checkout. Otherwise the install fetches from `url` itself, not from the checkout's configured remote, with
 /// the checkout's hooks off, then checks the commit out again over any change and removes files that are not part
 /// of it. `npm ci` runs only when the commit's lockfile changed or the dependencies are missing.
@@ -426,7 +427,7 @@ pub fn install_script(git_ref: &str, core: &str, url: &str, bin: &str) -> String
     let launcher = format!(r#"#!/bin/sh\nexec node {core}/src/bin.ts "$@"\n"#);
     let commit = git_ref.len() == 40 && git_ref.bytes().all(|b| b.is_ascii_hexdigit());
     let kept = format!(
-        r#"[ "$old" = {r} ] && [ "$({git} rev-parse HEAD 2>/dev/null)" = {r} ] && [ -z "$({git} status --porcelain --ignored --untracked-files=all -- . ':!.gespann-installed' ':!node_modules' 2>&1)" ] && [ -d {core}/node_modules ] && [ "$(cat "$bin" 2>/dev/null)" = "$(printf '{launcher}')" ]"#,
+        r#"[ "$old" = {r} ] && [ "$({git} rev-parse HEAD 2>/dev/null)" = {r} ] && [ -z "$({git} status --porcelain --ignored --untracked-files=all -- . ':!.gespann-installed' ':!node_modules' 2>&1)" ] && [ -d {core}/node_modules ] && [ -f "$bin" ] && [ ! -L "$bin" ] && [ -x "$bin" ] && [ "$(cat "$bin" 2>/dev/null)" = "$(printf '{launcher}')" ]"#,
         r = q(git_ref),
     );
     let install = [

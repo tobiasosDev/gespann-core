@@ -95,7 +95,7 @@ export async function world(t, scenario) {
   let origin;
   /**
    * A server process on the shared database. `root`: another checkout's server (the previous release's).
-   * `beside`: another process next to the first, on its own port (a rolling update); the worker keeps its origin.
+   * `beside`: another process next to the first, on its own port (compatible versions side by side); the worker keeps its origin.
    */
   async function server({ root: serverRoot = scenario.serverRoot, beside = false } = {}) {
     const child = startServer(t, data.dir, { port: beside ? 0 : port, githubUrl: gh.url, ...(serverRoot && { root: serverRoot }) });

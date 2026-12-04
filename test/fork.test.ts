@@ -520,7 +520,12 @@ test("access on a non-default target stays on the default policy until the owner
   db.setHold(projectId, 7, { approved_head: HEAD, approved_by: owner.login });
   assert.deepEqual(await grants(), ["OLD_KEY"], "gate release and stale or unauthorized comments do not approve access");
   db.updateRun(first.id, { status: "done" });
+  const replies = gh.comments.length;
   await say(`/gespann test ${HEAD} with access`, "OWNER", owner);
+  // The PR says what the manager granted, to which exact commit.
+  const granted = gh.comments.slice(replies).filter((c) => c.includes("approved commit"));
+  assert.equal(granted.length, 1, gh.comments.slice(replies).join("\n"));
+  assert.match(granted[0]!, new RegExp(`@owner approved commit ${HEAD} with access.*its code can use them and send them anywhere`));
   const rerun = runs()[0]!;
   assert.notEqual(rerun.id, first.id);
   assert.deepEqual((await policy(rerun.id)).grant, ["NEW_KEY"]);
@@ -570,7 +575,7 @@ function mainDatabase(build: (db: Db, owner: number) => void): string {
   const old = new Db(file);
   build(old, old.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null }).id);
   const sql = (old as unknown as { sql: DatabaseSync }).sql;
-  for (const [table, column] of [["projects", "access_request"], ["projects", "access_recipe"], ["projects", "access_origin"], ["projects", "access_by"], ["projects", "access_at"], ["holds", "access_owner"], ["runs", "access_mode"], ["runs", "access_base"], ["jobs", "access_request"], ["jobs", "access_by"]] as const) {
+  for (const [table, column] of [["projects", "setup_request_by"], ["projects", "access_recipe"], ["projects", "access_origin"], ["projects", "access_by"], ["projects", "access_at"], ["holds", "access_owner"], ["runs", "access_mode"], ["runs", "access_base"], ["jobs", "access_by"]] as const) {
     if (sql.prepare(`select 1 from pragma_table_info('${table}') where name = ?`).get(column)) sql.exec(`alter table ${table} drop column ${column}`);
   }
   sql.close();
@@ -656,20 +661,15 @@ test("only a manager changes the approved list: a manager's first setup approves
   for (const name of ["OLD_KEY", "NEW_KEY"]) db.setAccessKey(projectId, name, "sealed", "hint");
   db.updateProject(projectId, { setup: "none", recipe: null });
   db.setCodex(1, { codex_state: "connected" });
-  // The owner (manager) starts the project's first setup; the agent writes the recipe; the job ends.
+  // The owner (manager) starts the project's first setup; a current worker writes the recipe; the job ends.
   await browser(() => api(`/projects/${projectId}/setup`, {}));
-  const finishSetup = (recipe: string) => {
-    const job = db.jobs(projectId).find((j) => j.kind === "setup" && j.status !== "done")!;
-    db.sql.prepare("update jobs set status = 'running', started = ? where id = ?").run(new Date().toISOString(), job.id);
-    db.updateProject(projectId, { setup: "ready", recipe });
-    db.sql.prepare("update jobs set status = 'done', started = ?, finished = ? where id = ?").run(new Date().toISOString(), new Date().toISOString(), job.id);
-  };
+  const finishSetup = (recipe: string) => workerSetup(db, projectId, recipe, true);
   finishSetup(withAccess("OLD_KEY"));
   await say("/gespann test", "MEMBER");
   const run = runs()[0]!;
   const first = await policy(run.id);
   assert.deepEqual(first.grant, ["OLD_KEY"], "first setup by a manager is zero-click");
-  assert.match(first.source ?? "", /first setup, approved by @owner, who asked for it/);
+  assert.match(first.source ?? "", /a setup @owner started, approved by them/);
   // A second setup, by anyone, and a repair only propose: runs keep the approved list.
   db.updateProject(projectId, { setup: "none" });
   await browser(() => api(`/projects/${projectId}/setup`, {}));
@@ -731,7 +731,6 @@ test("a first setup approves only the recipe that setup itself saved, not what a
     db.createSession("m".repeat(64), member.id);
     // The manager's first setup ends; nothing has read the policy yet, so the approval has not settled.
     await browser(() => api(`/projects/${projectId}/setup`, {}));
-    db.sql.exec("drop trigger if exists access_setup_snapshot");
     workerSetup(db, projectId, withAccess("OLD_KEY"), current);
     // Before it settles (the server was down when the job ended), a repair on a run rewrites the recipe.
     const repair = db.enqueue(projectId, "run");
@@ -742,12 +741,14 @@ test("a first setup approves only the recipe that setup itself saved, not what a
     if (current) {
       // A current worker kept the setup's own recipe with the job: exactly that list is approved.
       assert.deepEqual(approved.grant, ["OLD_KEY"], "only the list the manager's own setup saved is approved");
-      assert.match(approved.source ?? "", /first setup, approved by @owner, who asked for it/);
+      assert.match(approved.source ?? "", /a setup @owner started, approved by them/);
       assert.match(approved.instruction, /saved recipe proposes another list/);
     } else {
-      // An older worker kept nothing: what that setup saved is gone, so nothing is approved for it. Never the repair's list.
+      // An older worker kept nothing: the server cannot tell which recipe that setup produced, so nothing is
+      // approved for it, never the repair's list; the Setup page asks a manager to approve the proposal.
       assert.deepEqual(approved.grant, [], "the repair's list is never approved in the setup's name");
       assert.equal(db.project(projectId)!.access_recipe, null);
+      assert.match(approved.instruction, /key list is waiting for approval: a project manager approves it on the Setup page \(.*\/projects\/\d+, Outside services\)/);
     }
   }
 });
@@ -767,37 +768,54 @@ test("two setups a manager started before either settled: the first one's own li
   assert.deepEqual([p.access_recipe, p.access_origin, p.recipe], [withAccess("FIRST_KEY"), "first-setup", withAccess("SECOND_KEY")]);
 });
 
-test("a first setup counts as approved when its owner added the project, through any server and any worker; explicit starts by others and later setups only propose", async () => {
+test("a setup's list is approved by itself only when this server recorded a manager starting it and a current worker saved it; every other setup proposes", async () => {
   const { gh, db, say, runs, policy, browser, projectId } = setup();
   gh.current.head.repo = { full_name: "o/r" };
   gh.defaultRecipe = null;
   gh.headRecipe = null;
   db.setAccessKey(projectId, "OLD_KEY", "sealed", "hint");
   db.setCodex(1, { codex_state: "connected" });
-  db.setRepos(1, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }, { repo_id: 43, installation_id: 9, account: "o", full_name: "o/s", private: false, default_branch: "main" }]);
+  const repos = [42, 43, 44, 45, 46, 47].map((id) => ({ repo_id: id, installation_id: 9, account: "o", full_name: `o/r${id}`, private: false, default_branch: "main" }));
+  db.setRepos(1, repos);
   const settled = (id: number) => {
     db.settleFirstSetup(id);
     const p = db.project(id)!;
     return [p.access_origin, p.access_by];
   };
-  // An older server added the project and queued its setup, recording nothing; an older worker ran it.
-  const old = db.createProject({ owner_id: 1, installation_id: 9, repo: "o/old", repo_id: 44, default_branch: "main" });
-  db.sql.prepare("insert into jobs (project_id, kind, status, run_id, created) values (?, 'setup', 'queued', null, ?)").run(old, new Date().toISOString());
-  workerSetup(db, old, withAccess("OLD_KEY"), false);
-  assert.deepEqual(settled(old), ["first-setup", 1], "the owner asked for it by adding the project");
-  // The worker queued it after the owner's device login (its own auto_setup); a current worker ran it.
-  const login = db.createProject({ owner_id: 1, installation_id: 9, repo: "o/login", repo_id: 45, default_branch: "main" });
-  db.sql.prepare("insert into jobs (project_id, kind, status, run_id, created) values (?, 'setup', 'queued', null, ?)").run(login, new Date().toISOString());
-  workerSetup(db, login, withAccess("OLD_KEY"), true);
-  assert.deepEqual(settled(login), ["first-setup", 1]);
-  // This server: the owner adds the project before any agent is ready, the setup runs after a restart.
+  type Page = { access_policy: { proposed: { token: string } | null; first_setup: boolean } };
+  const page = (id: number) => browser(() => api<Page>(`/projects/${id}`));
+  // An older server added the project and queued its setup, recording nothing (also what an older server does when
+  // a member or a manager starts a setup): with either worker, the list only proposes.
+  for (const current of [false, true]) {
+    const old = db.createProject({ owner_id: 1, installation_id: 9, repo: `o/old${current}`, repo_id: current ? 44 : 45, default_branch: "main" });
+    db.sql.prepare("insert into jobs (project_id, kind, status, run_id, created) values (?, 'setup', 'queued', null, ?)").run(old, new Date().toISOString());
+    workerSetup(db, old, withAccess("OLD_KEY"), current);
+    assert.deepEqual(settled(old), [null, null], "nothing this server recorded says who started it");
+    assert.ok((await page(old)).access_policy.proposed, "the Setup page asks a manager to approve it: one click");
+  }
+  // This server: the owner adds the project before any agent is ready; start-up queues the setup later.
   db.setCodex(1, { codex_state: "none" });
   const { id: added } = await browser(() => api<{ id: number }>("/projects", { installation: 9, repo: 43 }));
   assert.equal(db.jobs(added).length, 0, "no agent yet: the setup waits");
   db.setCodex(1, { codex_state: "connected" });
   db.autoSetup(1); // what start-up does for every owner with a ready agent
+  assert.equal((await page(added)).access_policy.first_setup, true);
   workerSetup(db, added, withAccess("OLD_KEY"), true);
-  assert.deepEqual(settled(added), ["first-setup", 1]);
+  assert.deepEqual(settled(added), ["first-setup", 1], "fully upgraded: zero-click");
+  // The same, run by an older worker: the server cannot tell which recipe that setup produced.
+  const { id: byOld } = await browser(() => api<{ id: number }>("/projects", { installation: 9, repo: 46 }));
+  workerSetup(db, byOld, withAccess("OLD_KEY"), false);
+  assert.deepEqual(settled(byOld), [null, null]);
+  assert.ok((await page(byOld)).access_policy.proposed);
+  // The owner's request binds only the project's very first setup: one an older server queued (it failed), then a
+  // platform switch, then this server's start-up queues another: that one proposes.
+  db.setCodex(1, { codex_state: "none" });
+  const { id: switched } = await browser(() => api<{ id: number }>("/projects", { installation: 9, repo: 47 }));
+  db.sql.prepare("insert into jobs (project_id, kind, status, run_id, created, started, finished) values (?, 'setup', 'failed', null, ?, ?, ?)").run(switched, new Date().toISOString(), new Date().toISOString(), new Date().toISOString());
+  db.setCodex(1, { codex_state: "connected" });
+  db.autoSetup(1);
+  workerSetup(db, switched, withAccess("OLD_KEY"), true);
+  assert.deepEqual(settled(switched), [null, null]);
 
   // A member who is not a manager explicitly starts a project's very first setup: it only proposes.
   const member = db.upsertUser({ github_id: 5, login: "member", name: null, avatar: null });
@@ -809,17 +827,98 @@ test("a first setup counts as approved when its owner added the project, through
   await say("/gespann test", "MEMBER");
   const proposed = await policy(runs()[0]!.id);
   assert.deepEqual(proposed.grant, [], "a member's setup proposes; a manager approves it on the Setup page");
-  assert.match(proposed.instruction, /project manager approves it on the Setup page/);
-  // A setup the server starts in the background later (after a platform switch) is not the first: it proposes too.
-  db.updateProject(projectId, { setup: "none", recipe: null });
-  db.autoSetup(1);
-  workerSetup(db, projectId, withAccess("OLD_KEY"), false);
-  assert.deepEqual(settled(projectId), [null, null]);
-  // A manager's explicit start counts while no list is approved.
+  assert.match(proposed.source ?? "", /key list is waiting for approval/);
+  assert.match(proposed.instruction, /key list is waiting for approval: a project manager approves it on the Setup page/);
+  // A manager's explicit start, run by an older worker: proposes.
   db.updateProject(projectId, { setup: "failed" });
   await browser(() => api(`/projects/${projectId}/setup`, {}));
   workerSetup(db, projectId, withAccess("OLD_KEY"), false);
+  assert.deepEqual(settled(projectId), [null, null]);
+  // A manager's explicit start, run by a current worker, counts while no list is approved.
+  db.updateProject(projectId, { setup: "failed" });
+  await browser(() => api(`/projects/${projectId}/setup`, {}));
+  workerSetup(db, projectId, withAccess("OLD_KEY"), true);
   assert.deepEqual(settled(projectId), ["first-setup", 1]);
+});
+
+test("upgrade: a project without a recipe gets no standing request, so no later setup becomes effective by itself", () => {
+  let id = 0;
+  const file = mainDatabase((old, owner) => {
+    // The first setup failed before the upgrade; nothing is queued.
+    id = old.createProject({ owner_id: owner, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
+    old.updateProject(id, { setup: "failed" });
+    const job = old.enqueue(id, "setup");
+    old.sql.prepare("update jobs set status = 'failed', started = ?, finished = ? where id = ?").run("2026-11-01T00:00:00.000Z", "2026-11-01T00:10:00.000Z", job);
+  });
+  const db = new Db(file);
+  db.setCodex(1, { codex_state: "connected" });
+  // A platform switch, then start-up queues the next setup; a current worker runs it.
+  assert.ok(db.switchPlatform(id, "macos"));
+  db.autoSetup(1);
+  workerSetup(db, id, withAccess("OLD_KEY"), true);
+  assert.equal(db.settleFirstSetup(id), false);
+  const p = db.project(id)!;
+  assert.deepEqual([p.access_recipe, p.access_origin], [null, null]);
+});
+
+test("an approved list is replaced by nothing but a manager's approval: every other writer only proposes", async () => {
+  const { gh, db, say, runs, policy, browser, internal, projectId } = setup();
+  gh.current.head.repo = { full_name: "o/r" };
+  gh.defaultRecipe = null;
+  gh.headRecipe = null;
+  for (const name of ["OLD_KEY", "NEW_KEY"]) db.setAccessKey(projectId, name, "sealed", "hint");
+  db.setCodex(1, { codex_state: "connected" });
+  const member = db.upsertUser({ github_id: 5, login: "member", name: null, avatar: null });
+  db.setRepos(member.id, [{ repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }]);
+  db.createSession("m".repeat(64), member.id);
+  // The owner's list, approved on the Setup page.
+  db.updateProject(projectId, { recipe: withAccess("OLD_KEY") });
+  type Page = { access_policy: { proposed: { token: string } | null; origin: string; by: string | null } };
+  const page = () => browser(() => api<Page>(`/projects/${projectId}`));
+  const token = (await page()).access_policy.proposed!.token;
+  await browser(() => api(`/projects/${projectId}/access-approve`, { token }));
+  const approved = () => {
+    const p = db.project(projectId)!;
+    return [p.access_recipe, p.access_origin, p.access_by];
+  };
+  const before = approved();
+  assert.deepEqual(before, [withAccess("OLD_KEY"), "manager", 1]);
+  await say("/gespann test", "MEMBER");
+  const run = runs()[0]!;
+  const unchanged = async (writer: string) => {
+    db.settleFirstSetup(projectId);
+    assert.deepEqual(approved(), before, writer);
+    assert.deepEqual((await policy(run.id)).grant, ["OLD_KEY"], writer);
+    assert.equal((await page()).access_policy.origin, "manager", writer);
+  };
+  // A setup a manager starts, run by a current worker, and one a member starts.
+  for (const sid of ["s".repeat(64), "m".repeat(64)]) {
+    db.updateProject(projectId, { setup: "failed" });
+    await browser(() => api(`/projects/${projectId}/setup`, {}), sid);
+    workerSetup(db, projectId, withAccess("OLD_KEY", "NEW_KEY"), true);
+    await unchanged(`setup by ${sid[0]}`);
+    assert.ok((await page()).access_policy.proposed, "the setup's list waits next to the approved one");
+  }
+  // A repair keeps its fixed recipe for the project (the worker writes it), then its run ends.
+  db.updateProject(projectId, { recipe: withAccess("NEW_KEY") });
+  db.appendLog(db.jobOfRun(run.id)!.id, "the fixed recipe works on main too and is kept for the project");
+  await unchanged("repair");
+  // A member asks for suggestions and changes settings through the API.
+  await browser(() => api(`/projects/${projectId}/suggest`, {}), "m".repeat(64));
+  db.updateProject(projectId, { suggestion: "- check the cart" });
+  await browser(() => api(`/projects/${projectId}/viewports`, { viewports: ["desktop"] }), "m".repeat(64)).catch(() => {});
+  await unchanged("suggest and settings");
+  // The worker reports the run and its end.
+  db.updateRun(run.id, { status: "done", outcome: "PASS" });
+  const job = db.jobOfRun(run.id)!;
+  db.sql.prepare("update jobs set status = 'done', started = ?, finished = ? where id = ?").run(new Date().toISOString(), new Date().toISOString(), job.id);
+  await internal(`/internal/runs/${run.id}/report`, {}, "POST");
+  assert.equal((await internal(`/internal/jobs/${job.id}/ended`, {}, "POST")).status, 200);
+  await unchanged("the worker's report");
+  // Only a manager's approval of the proposal replaces it.
+  const proposal = (await page()).access_policy.proposed!.token;
+  await browser(() => api(`/projects/${projectId}/access-approve`, { token: proposal }));
+  assert.deepEqual((await policy(run.id)).grant, ["NEW_KEY"]);
 });
 
 test("the target commit the worker merged onto never decides which keys a run gets; the server's own record does", async () => {
@@ -856,12 +955,12 @@ test("a run blocked because the server did not answer the key policy is tested a
     gh.current.head.repo = { full_name: "o/r" };
     await say("/gespann test", "MEMBER");
     // The worker waited for the policy, gave up, ran without keys, marked the run, and reports the job's end.
-    const end = async (runId: number, result: string) => {
+    const end = async (runId: number, result: string, status = 200) => {
       const job = db.jobs(projectId).find((j) => j.run_id === runId)!;
       const stamp = new Date().toISOString();
       db.sql.prepare("update jobs set status = 'done', started = ?, finished = ? where id = ?").run(stamp, stamp, job.id);
-      db.sql.prepare("update runs set status = 'done', outcome = ?, access_mode = 'withheld' where id = ?").run(result, runId);
-      assert.equal((await internal(`/internal/jobs/${job.id}/ended`, {}, "POST")).status, 200);
+      db.sql.prepare("update runs set status = 'done', outcome = ?, access_mode = coalesce(access_mode, 'withheld') where id = ?").run(result, runId);
+      assert.equal((await internal(`/internal/jobs/${job.id}/ended`, {}, "POST")).status, status);
       return job.id;
     };
     const first = runs()[0]!;
@@ -873,12 +972,47 @@ test("a run blocked because the server did not answer the key policy is tested a
     assert.equal(runs().length, 2, "the server answers again, so the pull request is tested again by itself");
     assert.equal(runs()[0]!.status, "queued");
     assert.equal(runs()[0]!.head, first.head);
-    assert.match(db.job(job)!.log, /tests the pull request again, with the keys the approved policy grants/);
+    assert.match(db.job(job)!.log, new RegExp(`run ${runs()[0]!.id} tests the pull request again`));
     // The end reported twice starts nothing more; nor does the rerun, should it be blocked the same way.
     await end(first.id, outcome);
     await end(runs()[0]!.id, outcome);
     assert.equal(runs().length, 2, "once per head");
   }
+});
+
+test("the automatic rerun after a policy outage is used up only when the rerun is queued; a passing failure before keeps it", async () => {
+  const { gh, db, say, runs, internal, projectId } = setup();
+  gh.current.head.repo = { full_name: "o/r" };
+  // A FAIL of the same head that was withheld too created no rerun: it does not use this head's one up.
+  await say("/gespann test", "MEMBER");
+  const failed = runs()[0]!;
+  db.sql.prepare("update runs set status = 'done', outcome = 'FAIL', access_mode = 'withheld' where id = ?").run(failed.id);
+  await say("/gespann test", "MEMBER");
+  const blocked = runs()[0]!;
+  assert.notEqual(blocked.id, failed.id);
+  const job = db.jobs(projectId).find((j) => j.run_id === blocked.id)!;
+  const stamp = new Date().toISOString();
+  db.sql.prepare("update jobs set status = 'done', started = ?, finished = ? where id = ?").run(stamp, stamp, job.id);
+  db.sql.prepare("update runs set status = 'done', outcome = 'BLOCKED', access_mode = 'withheld' where id = ?").run(blocked.id);
+  const real = gh.asInstallation.bind(gh);
+  const realPull = gh.pull.bind(gh);
+  // The end arrives while GitHub does not answer: first the policy's sources, then the pull request.
+  for (const down of ["policy", "pull"] as const) {
+    if (down === "policy") gh.asInstallation = async () => { throw new GithubError(502, "bad gateway"); };
+    else gh.pull = async () => { throw new GithubError(503, "unavailable"); };
+    const res = await internal(`/internal/jobs/${job.id}/ended`, {}, "POST");
+    assert.equal(res.status, 503, `${down}: the worker sends the end again later`);
+    assert.equal(db.run_(blocked.id)!.access_mode, "withheld", `${down}: the retry stays available`);
+    assert.equal(runs().length, 2, `${down}: no run started`);
+    gh.asInstallation = real;
+    gh.pull = realPull;
+  }
+  // GitHub answers again: the next delivery queues the rerun.
+  assert.equal((await internal(`/internal/jobs/${job.id}/ended`, {}, "POST")).status, 200);
+  assert.equal(runs().length, 3);
+  assert.equal(db.run_(blocked.id)!.access_mode, "withheld-retried");
+  assert.equal((await internal(`/internal/jobs/${job.id}/ended`, {}, "POST")).status, 200);
+  assert.equal(runs().length, 3, "never twice");
 });
 
 test("a run keeps its keys when the target branch moves on after the merge", async () => {

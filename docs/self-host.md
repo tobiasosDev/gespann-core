@@ -154,6 +154,8 @@ The server, the worker (orchestrator) and the sandbox runner can run different r
 
 Projects without stored keys run the same in every row. Recommended order: update the server, then the worker, then let sandboxes pick up the new runner.
 
+Setups during the upgrade cost at most one click. A setup's key list counts as approved by itself only when the current server recorded that a project manager started it and a current worker ran it ([access.md](access.md#who-approves-the-list)). While an older server or worker is still in play, a new project's first list is a proposal instead: until a manager approves it on the Setup page, its runs get no project key and say the key list is waiting for approval. Lists approved or carried over before stay as they are. After a server rollback, rerun pull requests that were blocked because the server did not answer the key policy.
+
 ## Sandboxes
 
 Every project gets a sandbox that keeps its checkout, its recipe and its built images between jobs. A job writes the owner's Codex sign-in into it, runs Codex and the recipe, and deletes the sign-in again. When PRs come in while the project's sandboxes are busy, the project gets another one, so its PRs are tested side by side ([Parallel jobs](#parallel-jobs)). `SANDBOX_PROVIDER` picks where sandboxes live and which isolation they provide. Some users can have their own provider ([Several providers](#several-providers)).

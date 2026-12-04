@@ -117,9 +117,9 @@ function KeyPolicy({ projectId, policy, branch, own, onChange }: { projectId: nu
           </div>
           <p className="text-body text-muted-foreground">
             {policy.origin === "manager" && <>Approved by {policy.by ? `@${policy.by}` : "a project manager"}{date && ` on ${date}`}. </>}
-            {policy.origin === "first-setup" && <>Approved by {policy.by ? `@${policy.by}` : "a project manager"}{date && ` on ${date}`}: the project's first setup counts as approval by the manager who asked for it. </>}
+            {policy.origin === "first-setup" && <>Approved by {policy.by ? `@${policy.by}` : "a project manager"}{date && ` on ${date}`}: a setup a project manager started counts as their approval while no list is approved. </>}
             {!policy.origin && (policy.first_setup
-              ? "The first setup is under way: when it ends, its list counts as approved by the project manager who asked for it. "
+              ? "A setup a project manager started is under way: when it ends, its list counts as their approval. If an older part of gespann runs it, the list appears here as a proposal to approve instead. "
               : "No list is approved yet: runs get no project keys until a project manager approves one. ")}
             {committed}
           </p>
@@ -130,7 +130,7 @@ function KeyPolicy({ projectId, policy, branch, own, onChange }: { projectId: nu
         <div className="grid min-w-0 gap-2 rounded-md border border-border px-3 py-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-body font-medium">Proposed list</span>
-            <Chip>waiting for a manager</Chip>
+            <Chip>waiting for approval</Chip>
           </div>
           <p className="text-body text-muted-foreground">Setup or a repair proposes this list. Runs keep the approved list until a project manager approves this one.{manager}</p>
           <PolicyEntries entries={policy.proposed.entries} compare={policy.entries ?? []} />

@@ -158,27 +158,58 @@ function isOwnProof(baseUrl: string, u: URL): boolean {
 
 /** What the internal routes start through the app: a run of a PR's current head, as Rerun does. */
 export interface InternalHooks {
-  queueCurrentRun?: (p: Project, pr: number) => Promise<number>;
+  /** `inQueue` runs inside the transaction that queues or joins the run; throwing rolls the queueing back. */
+  queueCurrentRun?: (p: Project, pr: number, inQueue?: () => void) => Promise<number>;
 }
+
+/** A failure that passes: GitHub or the server's sources not answering now. Anything with a 4xx status is no outage. */
+const transient = (err: unknown) => {
+  if (err instanceof PolicyUnavailable) return true;
+  if (err instanceof GithubError) return err.status >= 500 || err.status === 429 || err.rateLimited;
+  const status = (err as { status?: unknown })?.status;
+  return typeof status !== "number" || status >= 500;
+};
 
 export function mountInternal(app: Hono<Env>, d: AppDeps, hooks: InternalHooks = {}): void {
   const { db, config } = d;
+  /** The approved key policy of one run (docs/access.md#which-policy-a-run-uses). Throws PolicyUnavailable. */
+  const policyOf = (found: { p: Project; run: Run }) => {
+    db.settleFirstSetup(found.p.id);
+    const p = db.project(found.p.id) ?? found.p;
+    const { run } = found;
+    const hold = db.hold(p.id, run.pr);
+    // A manager approved this exact head's access list with the documented comment (app.ts onIssueComment).
+    const head = !p.source && !run.fork && hold?.test_head === run.head && hold.access_owner !== null && managesAccess(db, p, hold.access_owner)
+      ? { by: db.user(hold.access_owner)?.login ?? hold.test_by ?? "a project manager" }
+      : null;
+    return projectAccessPolicy(p, run, db.accessKeys(p.id).map((k) => k.name), head, d.github, config.liteRoot, (id) => db.user(id)?.login, (target) => db.pinAccessBase(run.id, target), `${config.baseUrl}/projects/${p.id}`);
+  };
   /**
    * A run that got no keys because this server did not answer the approved key policy in time (the worker marks
-   * it "withheld") and was blocked for it is tested again once the server answers: the worker reports the job's
-   * end to the server, so that report is the first sign it answers. Once per head; a FAIL stays a FAIL, and a
-   * newer run of the PR makes it unnecessary.
+   * it "withheld") and was blocked for it is tested again once the server answers. The worker reports the job's
+   * end until the server takes it, so that report carries the retry: the rerun is queued only once the server
+   * read the policy's sources and the PR's current head, and it is marked started in the transaction that
+   * queues it. A failure that passes before that (GitHub, the policy's sources) answers 503, the worker sends
+   * the end again later, and the retry stays available; nothing else starts a run. Once per head, so a rerun
+   * that is blocked the same way starts nothing; a FAIL stays a FAIL, a newer run makes it unnecessary.
+   * Lite has no automatic rerun: its worker says to rerun by hand.
    */
   const retryWithheld = async (job: Job, p: Project): Promise<void> => {
     if (job.kind !== "run" || job.run_id === null || p.source || !hooks.queueCurrentRun) return;
     const run = db.run_(job.run_id);
     if (!run || run.access_mode !== "withheld" || run.status !== "done" || run.outcome !== "BLOCKED" || run.obsolete) return;
-    if (!db.claimWithheldRetry(run)) return;
-    if (db.runsOfPr(p.id, run.pr, 1)[0]?.id !== run.id) return;
+    if (db.withheldRetried(run) || db.runsOfPr(p.id, run.pr, 1)[0]?.id !== run.id) return;
     try {
-      const id = await hooks.queueCurrentRun(p, run.pr);
-      db.appendLog(job.id, `gespann's server answers again: run ${id} tests the pull request again, with the keys the approved policy grants`);
+      await policyOf({ p, run });
+      let won = false;
+      const id = await hooks.queueCurrentRun(p, run.pr, () => {
+        won = db.fulfillWithheldRetry(run.id);
+        if (!won) throw new RetryTaken();
+      });
+      if (won) db.appendLog(job.id, `gespann's server answers again: run ${id} tests the pull request again, with the keys the approved policy grants`);
     } catch (err) {
+      if (err instanceof RetryTaken) return;
+      if (transient(err)) throw err;
       db.appendLog(job.id, `✗ could not start the automatic rerun (${err instanceof Error ? err.message : String(err)}): rerun the pull request by hand`);
     }
   };
@@ -364,16 +395,8 @@ export function mountInternal(app: Hono<Env>, d: AppDeps, hooks: InternalHooks =
   app.get("/internal/runs/:id/access-policy", async (c) => {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
-    db.settleFirstSetup(found.p.id);
-    const p = db.project(found.p.id) ?? found.p;
-    const { run } = found;
-    const hold = db.hold(p.id, run.pr);
-    // A manager approved this exact head's access list with the documented comment (app.ts onIssueComment).
-    const head = !p.source && !run.fork && hold?.test_head === run.head && hold.access_owner !== null && managesAccess(db, p, hold.access_owner)
-      ? { by: db.user(hold.access_owner)?.login ?? hold.test_by ?? "a project manager" }
-      : null;
     try {
-      return c.json(await projectAccessPolicy(p, run, db.accessKeys(p.id).map((k) => k.name), head, d.github, config.liteRoot, (id) => db.user(id)?.login, (target) => db.pinAccessBase(run.id, target)));
+      return c.json(await policyOf(found));
     } catch (err) {
       // Not a decision: the worker asks again for a while, then runs without keys (docs/access.md).
       if (err instanceof PolicyUnavailable) return c.json({ error: `the approved key policy could not be read now: ${err.message}` }, 503);
@@ -433,3 +456,5 @@ export function mountInternal(app: Hono<Env>, d: AppDeps, hooks: InternalHooks =
   });
 }
 
+/** Another delivery of the same end queued the automatic rerun first. */
+class RetryTaken extends Error {}
