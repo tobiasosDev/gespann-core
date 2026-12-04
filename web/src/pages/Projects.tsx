@@ -65,13 +65,13 @@ export function Projects() {
           {/* Phones: one row that scrolls sideways instead of three rows of counts above the list. */}
           <div className="-mx-4 flex gap-2 overflow-x-auto px-4 sm:mx-0 sm:flex-wrap sm:px-0" role="group" aria-label="Show projects">
             <Chip on={only === null} className="h-11 shrink-0 sm:h-8" onChange={() => setOnly(null)}>
-              All <span className="tabular-nums opacity-70">{found.length}</span>
+              All <span className="font-normal tabular-nums">{found.length}</span>
             </Chip>
             {STANDING.filter((s) => count(s) > 0 || only === s).map((s) => (
               <Chip key={s} on={only === s} className="h-11 shrink-0 sm:h-8" onChange={() => setOnly(only === s ? null : s)}>
                 {s === "attention" && <span aria-hidden="true" className="size-2 rounded-full bg-bad" />}
                 {s === "running" && <span aria-hidden="true" className="size-2 rounded-full bg-info" />}
-                {LABEL[s]} <span className="tabular-nums opacity-70">{count(s)}</span>
+                {LABEL[s]} <span className="font-normal tabular-nums">{count(s)}</span>
               </Chip>
             ))}
           </div>
@@ -103,7 +103,7 @@ export function Projects() {
             {list.map((b) => (
               <div key={b.key} role="group" aria-label={b.title ?? undefined} className="col-span-full grid grid-cols-subgrid border-b border-border last:border-0">
                 {b.title && (
-                  <h2 className="col-span-full border-b border-border bg-muted/40 px-4 pt-3 pb-1.5 text-small font-semibold wrap-anywhere text-foreground/80">
+                  <h2 className="col-span-full border-b border-border bg-muted px-4 pt-3 pb-1.5 text-small font-semibold wrap-anywhere text-foreground">
                     {b.key === "attention" && <span aria-hidden="true" className="mr-2 inline-block size-2 rounded-full bg-bad" />}
                     {b.title} <span className="ml-1 font-normal text-muted-foreground tabular-nums">{b.projects.length}</span>
                   </h2>

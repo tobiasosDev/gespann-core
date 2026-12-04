@@ -1,10 +1,10 @@
 import { useState } from "react";
 import { api, ApiError, type KitInfo, type Kits } from "../api.ts";
-import { Badge, Card, CardHeader, cn, Mono } from "./ui.tsx";
+import { Badge, Fold, Mono, Notice, type Option, Segmented } from "./ui.tsx";
 
 type Choice = "auto" | "use" | "own";
 
-const CHOICES: { value: Choice; label: string; title: string }[] = [
+const CHOICES: Option<Choice>[] = [
   { value: "auto", label: "Setup decides", title: "The setup uses the block when the app needs it" },
   { value: "use", label: "Use", title: "The setup always uses this block" },
   { value: "own", label: "Own setup", title: "The setup starts this service its own way, without the block" },
@@ -13,18 +13,19 @@ const CHOICES: { value: Choice; label: string; title: string }[] = [
 /**
  * gespann's building blocks (docs/kits.md): services a copy often needs, ready to use. Per block the
  * owner chooses whether the next setup uses it, sets the service up its own way, or decides itself.
+ * Folded by default: most setups never need a choice here. A link to `#kits` opens it.
  */
-export function KitsCard({ projectId, kits, own, onChange }: { projectId: number; kits: Kits; own: boolean; onChange: () => Promise<void> }) {
+export function KitsCard({ projectId, kits, own, open, onChange }: { projectId: number; kits: Kits; own: boolean; open?: boolean; onChange: () => Promise<void> }) {
+  const inUse = kits.used.length;
   return (
-    <Card id="kits" className="mb-6 scroll-mt-6">
-      <CardHeader
-        title="Building blocks"
-        description="Services a copy often needs, ready in gespann: each starts in its own container before the copy and is removed after the run. Choose per block what the setup does; a change applies the next time the setup runs."
-      />
+    <Fold id="kits" className="scroll-mt-16 md:scroll-mt-4" defaultOpen={open} title="Building blocks" meta={inUse === 0 ? "none in the recipe" : `${inUse} in the recipe`}>
+      <p className="border-b border-border px-4 py-3 text-body text-muted-foreground">
+        Services a copy often needs, ready in gespann: each starts in its own container before the copy and is removed after the run. Choose per block what the setup does; a change applies the next time the setup runs.
+      </p>
       {kits.catalog.map((k) => (
         <KitRow key={k.name} projectId={projectId} kit={k} choice={kits.chosen[k.name] ?? "auto"} used={kits.used.find((u) => u.kit === k.name)} own={own} onChange={onChange} />
       ))}
-    </Card>
+    </Fold>
   );
 }
 
@@ -75,32 +76,18 @@ function KitRow({ projectId, kit, choice, used, own, onChange }: { projectId: nu
             ))}
           </p>
         </div>
-        <div role="radiogroup" aria-label={`What the setup does with ${kit.about}`} className="inline-flex shrink-0 rounded-md border border-border bg-background p-0.5">
-          {CHOICES.map((c) => {
-            const on = current === c.value;
-            return (
-              <button
-                key={c.value}
-                type="button"
-                role="radio"
-                aria-checked={on}
-                title={c.title}
-                disabled={!own}
-                onClick={() => void pick(c.value)}
-                className={cn(
-                  "h-7 cursor-pointer rounded-[5px] px-2.5 text-small whitespace-nowrap transition-colors disabled:cursor-default",
-                  "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-info",
-                  on ? "ui-selected bg-accent font-medium text-foreground" : "text-muted-foreground hover:text-foreground disabled:hover:text-muted-foreground",
-                )}
-              >
-                {c.label}
-              </button>
-            );
-          })}
-        </div>
+        <Segmented<Choice> label={`What the setup does with ${kit.about}`} size="sm" value={current} disabled={!own} options={CHOICES} onChange={(next) => void pick(next)} />
       </div>
-      {pending && <p className="mt-2 text-small text-warn">{current === "use" ? "The recipe does not use it yet: the next setup adds it." : "The recipe still uses it: the next setup replaces it with its own setup."}</p>}
-      {error && <p className="mt-2 text-body text-bad">{error}</p>}
+      {pending && (
+        <Notice tone="info" className="mt-2">
+          {current === "use" ? "The recipe does not use it yet: the next setup adds it." : "The recipe still uses it: the next setup replaces it with its own setup."}
+        </Notice>
+      )}
+      {error && (
+        <Notice tone="bad" className="mt-2">
+          {error}
+        </Notice>
+      )}
     </div>
   );
 }
