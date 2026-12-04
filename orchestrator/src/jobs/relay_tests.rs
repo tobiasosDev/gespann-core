@@ -344,9 +344,9 @@ async fn the_relay_keeps_the_key_out_of_answers_and_follows_no_redirect() -> Res
     let r = post(&format!("{}/responses", openrouter.url), &openrouter.token, false).await?;
     assert_eq!(r.status(), 200, "the stream had started");
     assert!(r.text().await.is_err(), "the client sees the stream break off");
-    let fault = openrouter.finish()?.fault.expect("a relay fault");
-    assert!(fault.0.contains("stopped before it was complete"), "{fault}");
-    assert!(model_relay::is_fault(&anyhow::Error::from(fault).context("tester")));
+    let broken = openrouter.finish()?;
+    let fault = broken.transport_fault.expect("a transport fault");
+    assert!(fault.contains("stopped before it was complete"), "{fault}");
 
     // Larger than any model call: refused before it reaches the provider.
     let big = grant(&ctx, &j, "s.big", agent(Provider::Grok)).await?.expect("relayed");
@@ -369,7 +369,7 @@ async fn answers_the_relay_reads_itself_are_bounded_and_end_with_the_step() -> R
     f.upstream(f.job, "s.meta", "huge")?;
     let r = crate::http().build()?.get(format!("{}/api-key", grok.url)).bearer_auth(&grok.token).send().await?;
     assert_eq!(r.status(), 502);
-    assert!(grok.finish()?.fault.is_some_and(|f| f.0.contains("unreadable key information")));
+    assert!(grok.finish()?.transport_fault.is_some_and(|f| f.contains("unreadable key information")));
     // An error answer that never ends: cut off once the step ends, not after minutes of trickle.
     let slow = grant(&ctx, &j, "s.slow", agent(Provider::Grok)).await?.expect("relayed");
     f.upstream(f.job, "s.slow", "slow")?;
@@ -625,7 +625,7 @@ const get = (url, opts = {}) => new Promise((ok, no) => {
 (async () => {
   for (const step of plan.steps) {
     if (step === 'stop') { await get(plan.stop); continue; }
-    if (step === 'fail') process.exit(7);
+    if (step === 'fail') process.exit(1);
     if (step === 'ghost') { await get(plan.ghost); continue; }
     if (step === 'hang') await new Promise(() => setInterval(() => {}, 1000));
     if (step === 'cut' || step === 'drop') {
@@ -636,7 +636,7 @@ const get = (url, opts = {}) => new Promise((ok, no) => {
         r.on('error', () => {}); r.end('trickle');
       });
       if (step === 'drop') continue;
-      process.exit(6);
+      process.exit(1);
     }
     const [status, body] = await get(`${process.env.GROK_XAI_API_BASE_URL}/responses`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{}' });
     if (status !== 200 || !body.includes('[DONE]')) process.exit(3);
@@ -726,17 +726,6 @@ async fn a_relayed_step_that_works_is_the_agents_own_result() -> Result<()> {
     let r = s.run("retried.signin", &["call", "drop", "call"]).await?;
     assert_eq!(r.exit_code, Some(0), "{}", r.tail);
     assert!(s.sb.holding(s.f.key("grok")).is_empty(), "the key never went into the sandbox");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_failed_agent_on_the_relay_is_could_not_test_even_when_the_relay_works() -> Result<()> {
-    let s = PlannedStep::new().await?;
-    // Its calls all completed and the sandbox still reaches the relay at the end, but a call that never
-    // reached the relay (a name or route outage in front of it) leaves no trace there: the failure could be
-    // the relay's, and no verdict is built on it.
-    let err = s.run("own.signin", &["call", "fail"]).await.expect_err("could not test");
-    assert!(model_relay::is_fault(&err) && format!("{err:#}").contains("cannot tell"), "{err:#}");
     Ok(())
 }
 
@@ -1119,6 +1108,67 @@ async fn a_relay_fault_decides_the_step_on_every_takeover() -> Result<()> {
             // And once more, as a restarted worker would.
             let again = s.run_on(&worker, "taken.signin", &["call"], Duration::from_secs(10)).await.expect_err("the same outcome");
             assert_eq!(format!("{again:#}"), format!("{err:#}"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_recovered_transport_fault_keeps_the_tester_result_on_takeover() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let j = Journal::new(s.ctx.db.clone(), s.f.job);
+    for (point, failure) in [("running", "stream"), ("exited", "stream"), ("done", "stream"), ("exited", "connect"), ("exited", "meta")] {
+        let signin = format!("{point}.{failure}.signin");
+        let launch = format!("{signin}.agent");
+        let g = model_relay::grant(&s.ctx, &j, &signin, &launch, 1, "home", &agent(Provider::Grok), Duration::from_secs(60)).await?.expect("relayed");
+        let responses = format!("{}/responses", g.url);
+        if failure == "stream" {
+            s.f.upstream(s.f.job, &signin, "broken")?;
+            let r = post(&responses, &g.token, false).await?;
+            assert_eq!(r.status(), 200);
+            assert!(r.text().await.is_err(), "the stream broke after it started");
+        } else {
+            let closed = tokio::net::TcpSocket::new_v4()?;
+            closed.bind("127.0.0.1:0".parse()?)?;
+            let base = format!("http://{}", closed.local_addr()?);
+            s.f.db.with(|c| c.execute("update model_grants set upstream = ?1 where job = ?2 and step = ?3", rusqlite::params![base, s.f.job, signin]))?;
+            let r = if failure == "meta" {
+                crate::http().build()?.get(format!("{}/models", g.url)).bearer_auth(&g.token).send().await?
+            } else {
+                post(&responses, &g.token, false).await?
+            };
+            assert_eq!(r.status(), 502);
+            assert!(r.text().await?.contains("could not connect"));
+        }
+        let outcome = model_relay::outcome_key(&signin);
+        assert_eq!(s.f.db.step_get(s.f.job, &outcome)?, None, "a transport fault waits for the tester's exit");
+        s.f.upstream(s.f.job, &signin, "ok")?;
+        assert_eq!(post(&responses, &g.token, false).await?.text().await?, STREAM);
+        s.f.db.step_put(s.f.job, &format!("{signin}.relay-ready"), "null")?;
+        s.f.db.step_put(s.f.job, &format!("{signin}.key"), "true")?;
+        if point == "running" {
+            let pid = s.sb.start("home", "sleep 1; exit 0").await?;
+            assert_eq!(s.sb.status("home", pid, 0).await?.state, crate::sandbox::ProcState::Running);
+            s.f.db.proc_put(s.f.job, &launch, &crate::db::Proc { sandbox_id: "home".into(), pid, started: now(), acked: true })?;
+        } else {
+            s.f.db.step_put(s.f.job, &launch, &serde_json::to_string(&LongResult { exit_code: Some(0), tail: String::new(), timed_out: false })?)?;
+        }
+        if point == "done" {
+            s.f.db.step_put(s.f.job, &format!("{signin}.done"), "true")?;
+            s.f.db.with(|c| c.execute("update model_grants set expires = unixepoch() - 2 * 86400 where job = ?1 and step = ?2", rusqlite::params![s.f.job, signin]))?;
+            // The next grant sweeps expired rows. An outcome is still due for this step.
+            grant(&s.ctx, &j, "sweep", agent(Provider::Grok)).await?.expect("relayed");
+        }
+        let worker = s.f.ctx(s.sb.clone(), Some(s.f.relay_url()), 3741, None);
+        let r = s.run_on(&worker, &signin, &["fail"], Duration::from_secs(10)).await?;
+        assert_eq!(r.exit_code, Some(0), "{point}, {failure}: {}", r.tail);
+        assert_eq!(s.f.db.step_get(s.f.job, &outcome)?.as_deref(), Some("null"));
+        if point == "done" {
+            s.f.db.with(|c| c.execute("update model_grants set expires = unixepoch() - 2 * 86400 where job = ?1 and step = ?2", rusqlite::params![s.f.job, signin]))?;
+            grant(&s.ctx, &j, "sweep-after-outcome", agent(Provider::Grok)).await?.expect("relayed");
+            assert!(s.f.db.with(|c| c.query_row("select not exists(select 1 from model_grants where job = ?1 and step = ?2)", rusqlite::params![s.f.job, signin], |r| r.get::<_, bool>(0)))?);
+            let replay = s.run_on(&worker, &signin, &["fail"], Duration::from_secs(10)).await?;
+            assert_eq!(replay.exit_code, Some(0), "the result survives the grant being swept");
         }
     }
     Ok(())

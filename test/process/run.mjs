@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { until, waitMs } from "./child.mjs";
+import { listen, until, waitMs } from "./child.mjs";
 import { a, c } from "./github.mjs";
 import { png } from "./sandbox.mjs";
-import { world } from "./world.mjs";
+import { recipe, world } from "./world.mjs";
+import { parseRecipe } from "../../src/verify/recipe.ts";
+import { finish } from "../../src/verify/run.ts";
 
 const cases = [
   {
@@ -216,7 +222,7 @@ async function assertRetry(t, w) {
   await until(() => !publication(w), "delivered publication to leave the queue");
 }
 
-test("signed GitHub webhook through the real server and worker", { concurrency: true }, async (t) => {
+test("signed GitHub webhook through the real server and worker", { concurrency: 4 }, async (t) => {
   await Promise.all(cases.map((scenario) => t.test(scenario.name, { timeout: 120_000 }, async (t) => {
     const gate = Promise.withResolvers();
     const blocked = { entered: false, release: gate.resolve };
@@ -261,4 +267,75 @@ test("signed GitHub webhook through the real server and worker", { concurrency: 
     scenario.assertPublished?.(w);
     assert.equal(w.sb.testers.length, scenario.outcomes.length);
   })));
+});
+
+test("exit 1 after a clean model call preserves the verdict from verify finish", { timeout: 120_000 }, async (t) => {
+  const key = "GESPANN_FIXTURE_EXIT_ONE";
+  const upstream = await listen(t, (method, url, _body, headers) => {
+    assert.equal(method, "POST");
+    assert.equal(url.pathname, "/responses");
+    assert.equal(headers.authorization, `Bearer ${key}`);
+    return { body: { ok: true } };
+  });
+  const portFinder = createServer().listen(0, "127.0.0.1");
+  await once(portFinder, "listening");
+  const port = portFinder.address().port;
+  await new Promise((resolve) => portFinder.close(resolve));
+  const relay = `http://127.0.0.1:${port}`;
+
+  async function run(relayed, binary) {
+    let finished;
+    const w = await world(t, {
+      testerExitCode: 1,
+      relayProbe: async () => {
+        const r = await fetch(`${relay}/model/healthz`, { signal: AbortSignal.timeout(waitMs) });
+        assert.equal(await r.text(), "ready");
+        return ["", 0];
+      },
+      async modelCall(command, env) {
+        const base = command.match(/base_url="([^"]+)"/)?.[1];
+        const token = env.match(/^export GESPANN_CODEX_KEY='([^']+)'$/m)?.[1];
+        assert.ok(base && token);
+        assert.equal(token === key, !relayed);
+        // The worker advertises an HTTPS URL. The fixture reaches its listener on loopback directly.
+        const r = await fetch(`${base.replace(/^https:/, "http:")}/responses`, {
+          method: "POST", body: "{}", headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(waitMs),
+        });
+        assert.deepEqual(await r.json(), { ok: true });
+      },
+      async finishRun(runId, files) {
+        const dir = mkdtempSync(join(tmpdir(), "gespann-finish-exit-"));
+        try {
+          const ctx = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: a, base: a, run: runId, work: join(dir, "work"), out: join(dir, "out") };
+          mkdirSync(ctx.work);
+          mkdirSync(ctx.out);
+          const runDir = `/home/user/gespann/runs/${runId}`;
+          for (const file of ["out/verdict.json", "out/cart.png"]) writeFileSync(join(dir, file), files.get(`${runDir}/${file}`));
+          writeFileSync(join(ctx.work, "state.json"), JSON.stringify({ services: [], alongside: [] }));
+          finished = await finish(ctx, parseRecipe(recipe), 0);
+          files.set(`${runDir}/work/result.json`, Buffer.from(readFileSync(join(ctx.work, "result.json"))));
+          return finished;
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    });
+    await w.server();
+    await w.gh.send(w.origin);
+    await w.worker({ binary, env: {
+      LITE: "1", CODEX_BASE_URL: upstream, CODEX_API_KEY: key, CODEX_MODEL: "fixture-model",
+      MODEL_RELAY_PORT: relayed ? String(port) : "0",
+      ...(relayed && { MODEL_RELAY_URL: relay.replace(/^http:/, "https:"), MODEL_RELAY_BIND: "127.0.0.1" }),
+    } });
+    const job = await finishedJob(w);
+    assert.equal(finished?.outcome, "PASS", job.log);
+    assert.match(job.log, /the tester finished \(exit 1\)/);
+    assert.equal(w.run().outcome, "PASS", job.log);
+    const recorded = JSON.parse(w.run().verdict).verdict;
+    assert.deepEqual(recorded, finished.judged.verdict);
+    return recorded;
+  }
+
+  const direct = await run(false, process.env.TEST_MAIN_ORCHESTRATOR);
+  assert.deepEqual(await run(true), direct);
 });
