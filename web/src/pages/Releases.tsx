@@ -81,7 +81,7 @@ export function Releases({ id }: { id: number }) {
             {data.releases.map((r) => (
               <li key={r.id} className="border-b border-border last:border-0">
                 <Link to={`/releases/${r.id}`} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3 hover:bg-accent">
-                  <span className="min-w-0 flex-1 truncate font-medium">{r.title}</span>
+                  <span className="min-w-0 basis-full font-medium break-words sm:flex-1 sm:truncate">{r.title}</span>
                   <span className="font-mono text-small text-muted-foreground">{period(r.start, r.end)}</span>
                   <span className="text-small text-muted-foreground">
                     {r.features} {r.features === 1 ? "feature" : "features"} · {ago(r.created)}

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { runHistory } from "../src/server/app.ts";
 import { Db, type Run } from "../src/server/db.ts";
 import type { Check, Goal, Judged, RunBrief, RunDetail, RunHistory } from "../web/src/api.ts";
-import { type BandKey, BANDS, bandKeyOf, bandOf, countLine, errorKind, named, noticesOf, tally } from "../web/src/run-state.ts";
+import { type BandKey, BANDS, bandKeyOf, bandOf, conflictHelp, countLine, errorKind, errorSteps, named, noticesOf, tally } from "../web/src/run-state.ts";
 import { proofCut, sizesNamed } from "../web/src/sizes.ts";
 
 /** A finished run as the run page reads it; `v` is the tester's verdict, `judged` the rest of gespann's result, `extra` the run. */
@@ -116,6 +116,24 @@ test("a reader gets no rerun and no key button; a runner gets the rerun but no s
   assert.deepEqual(failed.notes.map((n) => n.text), ["GitHub write access is required to rerun."]);
   // A live run offers no rerun, so it says nothing about rerunning.
   assert.deepEqual(bandOf(run({ role: "read", status: "running", finished: null })).notes, []);
+});
+
+test("what to do follows the role, like the band: nobody is told to take a step they cannot take", () => {
+  // Could not test: a rerun needs GitHub write access.
+  assert.deepEqual(errorSteps("sandbox", "manage"), ["Rerun.", "If it stops again, the log below says where."]);
+  assert.deepEqual(errorSteps("sandbox", "run"), ["Rerun.", "If it stops again, the log below says where."]);
+  assert.deepEqual(errorSteps("sandbox", "read"), ["Ask someone with GitHub write access to rerun.", "If it stops again, the log below says where."]);
+  assert.deepEqual(errorSteps("app", "read")[0], "Ask someone with GitHub write access to rerun. A start that timed out often comes up the second time.");
+  for (const kind of ["app", "sandbox", "code", "tester", "proof", "restart", "other"] as const) assert.ok(!errorSteps(kind, "read").some((s) => /^Rerun\b/.test(s)), kind);
+  // No saved recipe: only a project manager can prepare the environment.
+  assert.deepEqual(errorSteps("recipe", "manage"), ["Open Setup and prepare the environment. gespann tests the PR once it is ready."]);
+  assert.deepEqual(errorSteps("recipe", "run"), ["Ask a project manager to prepare the environment in Setup. gespann tests the PR once it is ready."]);
+  assert.deepEqual(errorSteps("recipe", "read"), ["Ask a project manager to prepare the environment in Setup. gespann tests the PR once it is ready."]);
+  // A merge conflict: the way out when no run starts is a rerun.
+  assert.match(conflictHelp("manage"), /use Rerun\.$/);
+  assert.match(conflictHelp("run"), /use Rerun\.$/);
+  assert.match(conflictHelp("read"), /ask someone with GitHub write access to rerun\.$/);
+  assert.doesNotMatch(conflictHelp("read"), /use Rerun/);
 });
 
 test("a flag the copy never switched on leads a blocked band; on a failed run it is a note; flag notes show", () => {

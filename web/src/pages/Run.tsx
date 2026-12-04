@@ -9,7 +9,7 @@ import { Button, Card, CardHeader, Empty, Fold, LinkButton, Log, MediaVideo, Mon
 import { cn } from "../cn.ts";
 import { holdInView, navigate, setHash, useHash, useResource, useTick } from "../live.ts";
 import { Link } from "../nav.tsx";
-import { type Action, bandOf, ERROR_STEPS, named as nameCount, type Note } from "../run-state.ts";
+import { type Action, bandOf, conflictHelp, errorSteps, named as nameCount, type Note } from "../run-state.ts";
 import { cutsOf, proofCut, sizeOfFile, sizesNamed } from "../sizes.ts";
 
 // The part of the recording that shows the change, and that part per state of the PR's feature flags (orchestrator/src/jobs/run.rs).
@@ -772,7 +772,7 @@ export function Run({ id }: { id: number }) {
       <div className="flex flex-col gap-6">
         <Section
           title="Files in conflict"
-          description="Resolving them is up to the PR's author or coding agent; gespann says so on the pull request, and to a coding agent connected over MCP. Once the branch is updated and pushed, gespann tests the new head. If no run starts (a draft, or a PR outside the recipe's triggers), use Rerun."
+          description={conflictHelp(r.role)}
         >
           <Card className="px-4 py-3">
             <ul className="space-y-1">
@@ -799,7 +799,7 @@ export function Run({ id }: { id: number }) {
         </Section>
         <Section title="What to do">
           <ol className="list-decimal space-y-1 pl-5 text-body">
-            {ERROR_STEPS[band.errorKind ?? "other"].map((s) => (
+            {errorSteps(band.errorKind ?? "other", r.role).map((s) => (
               <li key={s}>{s}</li>
             ))}
           </ol>

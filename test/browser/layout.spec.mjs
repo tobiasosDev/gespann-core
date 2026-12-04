@@ -41,6 +41,41 @@ test("repository reader cannot add a project", async ({ page, context }, info) =
   }
 });
 
+test("a link to Setup's environment lands there once and then leaves the scroll to the user", async ({ page, context, demo }) => {
+  await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto(`${demo.baseURL}/projects/${demo.projectId}/setup#environment`);
+  const environment = page.locator("#environment");
+  await expect(environment).toBeVisible();
+  await expect.poll(() => environment.evaluate((el) => Math.round(el.getBoundingClientRect().top))).toBeLessThan(100);
+  // The user scrolls on, then the page renders again (as on every poll and action) without moving the address.
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  const top = () => environment.evaluate((el) => el.getBoundingClientRect().top);
+  expect(await top()).toBeLessThan(0);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().evaluate((button) => button.click());
+  await expect(page.getByRole("button", { name: "Cancel", exact: true })).toBeAttached();
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  expect(await top()).toBeLessThan(0);
+});
+
+test("release titles wrap on a phone and stay on one line with their date on a laptop", async ({ page, context, demo }) => {
+  await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
+  await page.goto(`${demo.baseURL}/projects/${demo.projectId}/releases`);
+  const link = page.getByRole("link", { name: /^What.s new in gespann-demo / }).first();
+  const title = link.locator("span").first();
+  const date = link.locator("span").nth(1);
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: width === 375 ? 812 : 1080 });
+    await expect(link).toBeVisible();
+    // The whole name shows: nothing cut off.
+    expect(await title.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+    await expect(title).toHaveText(/^What.s new in gespann-demo/);
+    const [t, d] = [await title.boundingBox(), await date.boundingBox()];
+    if (width === 375) expect(d.y).toBeGreaterThanOrEqual(t.y + t.height - 1);
+    else expect(Math.abs(d.y + d.height / 2 - (t.y + t.height / 2))).toBeLessThan(4);
+  }
+});
+
 const widths = [375, 768, 1280, 1920];
 const themes = ["light", "dark"];
 const screens = [

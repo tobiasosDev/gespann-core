@@ -6,7 +6,7 @@
 // change, a prerequisite the tester named, a comparison on the base branch, an error gespann wrote);
 // otherwise it states the fact and leaves the judgement to the reader.
 
-import { canRun, type Check, type Goal, type Judged, type Reference, type RunBrief, type RunDetail, type RunHistory } from "./api.ts";
+import { canRun, type Check, type Goal, type Judged, type ProjectRole, type Reference, type RunBrief, type RunDetail, type RunHistory } from "./api.ts";
 import { OUTCOMES, outcomeOf, type OutcomeKey } from "./outcome.ts";
 
 /**
@@ -208,6 +208,22 @@ export const ERROR_STEPS: Record<ErrorKind, string[]> = {
   restart: ["Rerun. The run was cut off when gespann restarted."],
   other: ["Rerun.", "If it stops again, the log below says where."],
 };
+
+/**
+ * The steps for this user, by the band's role rules: a step they cannot take names who can. A rerun needs
+ * GitHub write access, preparing the environment a project manager.
+ */
+export function errorSteps(kind: ErrorKind, role: ProjectRole): string[] {
+  return ERROR_STEPS[kind].map((step) => {
+    if (kind === "recipe" && role !== "manage") return step.replace("Open Setup and prepare the environment.", "Ask a project manager to prepare the environment in Setup.");
+    return canRun(role) ? step : step.replace(/^Rerun\./, "Ask someone with GitHub write access to rerun.");
+  });
+}
+
+/** What a merge conflict leaves to the PR's side, and the way out when no run starts, for this user. */
+export function conflictHelp(role: ProjectRole): string {
+  return `Resolving them is up to the PR's author or coding agent; gespann says so on the pull request, and to a coding agent connected over MCP. Once the branch is updated and pushed, gespann tests the new head. If no run starts (a draft, or a PR outside the recipe's triggers), ${canRun(role) ? "use Rerun" : "ask someone with GitHub write access to rerun"}.`;
+}
 
 const CANCEL: { test: RegExp; key: BandKey; kicker: string }[] = [
   { test: /superseded|newer push/i, key: "superseded", kicker: "A newer push replaced this run before it finished. This is not a verdict on the PR." },

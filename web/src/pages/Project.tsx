@@ -22,11 +22,17 @@ function StepIcon({ state }: { state: StepState }) {
   return <Circle className="size-4 text-muted-foreground" />;
 }
 
+/**
+ * The ref of the step a link points to. Module-level, so React calls it when the step shows or the link starts
+ * pointing at it, not on every render: a poll or an action must not pull the page back to the step.
+ */
+const land = (el: HTMLElement | null) => el?.scrollIntoView({ block: "start" });
+
 function Step({ n, title, state, summary, action, children, id }: { n: number; title: string; state: StepState; summary: ReactNode; action?: ReactNode; children?: ReactNode; id?: string }) {
   // A link to this step (a run page's "Fix the test copy" leads to #environment) lands on it once the page shows.
   const hash = useHash();
   return (
-    <div id={id} ref={id && hash === id ? (el) => el?.scrollIntoView({ block: "start" }) : undefined} className="scroll-mt-16 border-b border-border last:border-0 md:scroll-mt-4">
+    <div id={id} ref={id && hash === id ? land : undefined} className="scroll-mt-16 border-b border-border last:border-0 md:scroll-mt-4">
       <div className="flex flex-wrap items-center gap-3 px-4 py-3">
         <StepIcon state={state} />
         <span className="w-4 font-mono text-small text-muted-foreground">{n}</span>
