@@ -1,4 +1,4 @@
-import { writeSync } from "node:fs";
+import { readSync, writeSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { isMainThread, Worker } from "node:worker_threads";
 import { Db } from "../../src/server/db.ts";
@@ -9,7 +9,6 @@ if (isMainThread) {
   Db.prototype.recoverRunQueue = function () {
     recover.call(this);
     waitPhase(this, 1, "Queue wait");
-    setImmediate(() => process.kill(process.pid, "SIGTERM"));
   };
 
   const close = Db.prototype.close;
@@ -22,10 +21,14 @@ if (isMainThread) {
   const terminate = Worker.prototype.terminate;
   Worker.prototype.terminate = async function () {
     writeSync(1, "stopping timing worker\n");
-    if (process.env.LITE === "1") await new Promise(() => {});
-    await delay(50);
+    if (process.env.STALL_TIMING_WORKER !== "1") await delay(50);
     const code = await terminate.call(this);
     writeSync(1, "timing worker stopped\n");
     return code;
   };
+} else if (process.env.STALL_TIMING_WORKER === "1") {
+  // The parent keeps stdin open without sending data. Worker.terminate() cannot
+  // interrupt the resulting synchronous native call.
+  writeSync(1, "timing worker entering native read\n");
+  readSync(0, Buffer.alloc(1));
 }

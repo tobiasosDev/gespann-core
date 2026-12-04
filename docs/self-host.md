@@ -136,7 +136,7 @@ The orchestrator:
 
 Restarting or redeploying either service never loses a job. Every long step runs as a background process in the sandbox; when the orchestrator stops (a deploy, a crash), the next one picks each job up where it was and attaches to what still runs. While the UI is down, the orchestrator waits for it, up to 20 minutes per call; a longer outage can fail the job. A job taken over more than ten times fails instead of starting again.
 
-On `SIGTERM` or `SIGINT`, the UI service stops accepting connections and waits up to three seconds for its SQLite timing worker to exit. If the worker stalls, the service logs a warning and force-stops so a deploy can proceed.
+On `SIGTERM` or `SIGINT`, the UI service stops accepting connections and waits up to three seconds for its SQLite timing worker to exit. On Linux and macOS, if the worker stalls, the service logs a warning and exits with status 1 so a deploy can proceed.
 
 ## Sandboxes
 

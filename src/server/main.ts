@@ -66,8 +66,14 @@ export async function serve(): Promise<void> {
       try {
         writeSync(2, JSON.stringify({ level: "warn", message: "Shutdown timed out waiting for the database timing worker after 3 seconds" }) + "\n");
       } finally {
-        // Node's process.exit() joins worker threads, including ones stuck in native I/O.
-        process.kill(process.pid, "SIGKILL");
+        // Db.close() has requested worker termination. Node's exit would still join
+        // the worker, so replace the process and exit with the same PID, even as PID 1.
+        try {
+          process.execve?.(process.execPath, [process.execPath, "-e", "process.exit(1)"], {});
+        } finally {
+          // Abort if process replacement is unavailable or fails.
+          process.abort();
+        }
       }
     }, 3_000);
     void db.close().then(() => {
