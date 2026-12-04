@@ -3,6 +3,7 @@ import { logTimings, publishPhase, recordPush, runSpans } from "./timings.ts";
 import { sizeVideoNotices } from "./size-video-notices.ts";
 import { installationEvent } from "./installations.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { GRANT_CHECK_MESSAGE, GrantCheckError, grantResolver, permits, roleNeeded, type ProjectRole } from "./roles.ts";
 import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
 import { extname, join, normalize } from "node:path";
@@ -20,12 +21,12 @@ import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches, targetsBase } from "./branches.ts";
 import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
-import { AGENT_PROVIDERS, type Db, type Project, type Release, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
-import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, testedSha, TEST_ANYWAY, trustedAuthor, type ScanNote, waitingCheck } from "./fork.ts";
+import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
+import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
-import { APPROVE, applyGate, approve, GATE_LABEL, gated, MAY_APPROVE, matchesPull, neutralizeObsoleteCheck, offTarget, reconcileGateReleases, refreshComment, releaseAll, trackerTitles, withPrLock } from "./gate.ts";
+import { APPROVE, applyGate, approve, GATE_LABEL, gated, matchesPull, neutralizeObsoleteCheck, offTarget, reconcileGateReleases, refreshComment, releaseAll, trackerTitles, withPrLock } from "./gate.ts";
 import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tracker-policy.ts";
-import { appManifest, CHECK_NAME, convertManifest, Github, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
+import { appManifest, CHECK_NAME, convertManifest, Github, githubUnavailable, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
@@ -163,7 +164,7 @@ export function sendFile(c: Context, path: string, cache: string): Response {
 /** Host names a lite instance answers to: anything else is a web page that rebound its own name to 127.0.0.1. */
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-/** Web sessions last this long; MCP tokens trust a user's repository list for as long. */
+/** Lifetime of the browser credential. Project grants have their own, shorter lifetime. */
 const SESSION_DAYS = 7;
 
 /** A 401 that points agents at the OAuth sign-in (MCP authorization, RFC 9728). */
@@ -226,17 +227,74 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!c.res.headers.has("Referrer-Policy")) c.header("Referrer-Policy", "same-origin");
   });
 
+  // Only a failed read starts a retry. A removal changes repos_dirty and bypasses the backoff.
+  const retries = new Map<number, ReturnType<typeof setTimeout>>();
+  const access = async (user: User, write = false, allowGrace = true): Promise<"ok" | "failed" | "relink"> => {
+    if (!allowed(user.login)) return "relink";
+    const age = Date.now() - Date.parse(user.repos_synced ?? "");
+    if (!retryDeadline(user.id) && !user.repos_dirty && age >= 0 && age < (write ? 5_000 : REPO_MAX_AGE) && !(write && db.githubToken(user.id))) return "ok";
+    const read = !write && allowGrace;
+    if (read && user.repos_outage && !user.repos_dirty && retries.has(user.id) && age >= 0 && age < REPO_READ_GRACE) return "ok";
+    const result = await refreshRepos(user.id, user.github_id, false);
+    const current = db.user(user.id);
+    if (!current || !allowed(current.login)) return "relink";
+    if (result !== "unavailable") {
+      if (result !== "ok") db.sql.prepare("update users set repos_outage = 0 where id = ?").run(user.id);
+      return result;
+    }
+    const confirmedAge = Date.now() - Date.parse(current.repos_synced ?? "");
+    if (!read || !(confirmedAge >= 0 && confirmedAge < REPO_READ_GRACE) || !db.githubToken(user.id)) return "failed";
+    db.sql.prepare("update users set repos_outage = 1 where id = ?").run(user.id);
+    if (!retries.has(user.id)) {
+      const timer = setTimeout(() => {
+        retries.delete(user.id);
+        const latest = db.user(user.id);
+        if (latest?.repos_outage) void access(latest).catch((err: Error) => logError("repository access retry", err));
+      }, 60_000);
+      retries.set(user.id, timer.unref());
+    }
+    return "ok";
+  };
+
+  const grantCheckMessage = (userId: number) => {
+    const until = retryDeadline(userId);
+    return until ? `GitHub is limiting your account right now; try again after ${new Date(until).toISOString()}.` : GRANT_CHECK_MESSAGE;
+  };
+
+  const setupAccessibleProjects = async (user: User) => {
+    if (liteUser || await access(user, true) === "ok") db.autoSetup(user.id);
+  };
+
   // Every API call needs the custom header: a cross-site form cannot set it, so it guards against CSRF.
   app.use("/api/*", async (c, next) => {
     if (c.req.path === "/api/me") return next();
     if (c.req.method !== "GET" && c.req.header("x-gespann") !== "1") throw new HttpError(403, "missing x-gespann header");
-    if (!c.get("user")) throw new HttpError(401, "sign in first");
+    const user = c.get("user");
+    if (!user) throw new HttpError(401, "sign in first");
+    if (!liteUser && /^\/api\/(projects|repos|runs|releases|boxes)(?:\/|$)/.test(c.req.path)) {
+      const result = await access(user, c.req.method !== "GET");
+      if (result === "relink") throw new HttpError(401, "Sign in with GitHub again to check repository access.");
+      if (result !== "ok") return c.json({ error: grantCheckMessage(user.id) }, 503);
+    }
     return apiBody(c, next);
   });
   const me = (c: Context<Env>) => c.get("user") as User;
-  const project = (c: Context<Env>, id = c.req.param("id")): Project => {
+  const resolveGrant = grantResolver(db, d.github);
+  const project = async (c: Context<Env>, required: ProjectRole = "read", id = c.req.param("id")): Promise<Project> => {
+    const repoId = db.project(Number(id))?.repo_id;
+    if (repoId && (required !== "read" || !db.user(me(c).id)?.repos_outage)) {
+      try {
+        await resolveGrant(me(c).id, repoId);
+      } catch (err) {
+        // A confirmed repository membership suffices to view results while the role lookup is down.
+        if (required !== "read" || !(err instanceof GrantCheckError && githubUnavailable(err.cause))) throw err;
+      }
+    }
     const p = db.project(Number(id));
-    if (!p || !db.canSee(me(c).id, p)) throw new HttpError(404, "project not found");
+    const role = p && db.projectRole(me(c).id, p);
+    if (!p || !role) throw new HttpError(404, "project not found");
+    if (required === "read" && c.req.method !== "GET" && c.req.method !== "HEAD") throw new HttpError(403, "This project action has no write permission assigned.");
+    if (required !== "read" && !permits(role, required)) throw new HttpError(403, roleNeeded[required]);
     return p;
   };
 
@@ -266,10 +324,12 @@ export function createApp(d: AppDeps): Hono<Env> {
     else {
       const found = raw ? db.tokenUser(raw) : undefined;
       const user = found && allowed(found.login) ? found : undefined;
-      // Repository access is what GitHub reported at the last sign-in. Like a web session, a token
-      // relies on it for at most 7 days, so someone removed from a repository loses it there too.
-      if (user && Date.parse(user.repos_synced ?? "") > Date.now() - SESSION_DAYS * 86_400_000) viewer = { userId: user.id, setup: user.token_setup === 1, write: user.token_scope !== "read" };
-      else if (user) return mcpDenied(c, config.baseUrl, `sign in to gespann again (${config.baseUrl}): repository access is re-checked with GitHub every ${SESSION_DAYS} days`, true);
+      if (user) {
+        const result = await access(user);
+        if (result === "failed") return c.json({ error: grantCheckMessage(user.id) }, 503);
+        if (result !== "ok") return mcpDenied(c, config.baseUrl, `sign in to gespann again (${config.baseUrl}) to check repository access`, true);
+        viewer = { userId: user.id, setup: user.token_setup === 1, write: user.token_scope !== "read" };
+      }
     }
     if (!viewer) return mcpDenied(c, config.baseUrl, "sign in with OAuth (your agent opens the browser) or send a token from Settings → Agent access", !!raw);
     const bytes = await readBoundedBody(c.req.raw, MCP_BODY_BYTES);
@@ -281,11 +341,16 @@ export function createApp(d: AppDeps): Hono<Env> {
       return c.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }, 400);
     }
     const deps: McpDeps = {
+      resolveGrant,
       db,
       dataDir: config.dataDir,
       baseUrl: config.baseUrl,
       orchestratorUp: () => orchestratorPresent(db),
-      ...(d.githubReady() ? { pull: (p: Project, pr: number) => readRunSnapshot(d, p, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr, false, true), installUrl: () => d.github().installUrl() } : {}),
+      ...(!liteUser && "userId" in viewer ? { beforeWrite: async () => {
+        const u = db.user(viewer.userId);
+        return !!u && await access(u, true) === "ok";
+      } } : {}),
+      ...(d.githubReady() ? { pull: (p: Project, pr: number) => readRunSnapshot(d, p, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr, false, true, undefined, "userId" in viewer ? viewer.userId : undefined), installUrl: () => d.github().installUrl() } : {}),
       ...(liteUser ? { lite: { root: config.liteRoot, ownerId: liteUser.id, codexReady: agentReady } } : {}),
     };
     const out = await mcpRespond(body, viewer, deps);
@@ -296,7 +361,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     c.header("Allow", "POST");
     return c.json({ error: "POST JSON-RPC messages to this endpoint" }, 405);
   });
-  mountOAuth(app, { config, db, sessionDays: SESSION_DAYS });
+  mountOAuth(app, { config, db, access: (user) => access(user, false, false) });
   // Other discovery documents: 404, not the web app.
   app.get("/.well-known/*", (c) => c.json({ error: "not found" }, 404));
 
@@ -307,6 +372,12 @@ export function createApp(d: AppDeps): Hono<Env> {
     const got = Buffer.from(auth);
     if (!config.adminToken || want.length !== got.length || !timingSafeEqual(want, got)) return c.json({ error: "not found" }, 404);
     return apiBody(c, next);
+  });
+  app.post("/ops/users/:githubId/revoke", (c) => {
+    const id = Number(c.req.param("githubId"));
+    if (!Number.isSafeInteger(id) || id <= 0) throw new HttpError(400, "Enter a numeric GitHub user ID.");
+    db.revokeUserAccess(id);
+    return c.json({ ok: true });
   });
   app.get("/ops/projects", (c) =>
     c.json(db.allProjects().map((p) => ({ id: p.id, repo: p.repo, setup: p.setup, active: p.active, sandboxes: db.slots(p.id).map((s) => ({ id: s.sandbox_id, job: s.job_id })), criteria: p.criteria, runs: db.runs(p.id, 5).map((r) => ({ id: r.id, pr: r.pr, status: r.status, outcome: r.outcome })) }))),
@@ -514,7 +585,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const agent = AGENT_PROVIDERS.find((p) => p === body.agent);
     if (!agent) throw new HttpError(400, `agent: ${AGENT_PROVIDERS.join(", ")}`);
     db.setAgent(me(c).id, { agent });
-    db.autoSetup(me(c).id);
+    await setupAccessibleProjects(me(c));
     return c.json({ ok: true });
   });
 
@@ -531,7 +602,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       throw err;
     }
     db.setAgent(me(c).id, { openrouter_key: seal(config.sessionSecret, apiKey), openrouter_label: label });
-    db.autoSetup(me(c).id);
+    await setupAccessibleProjects(me(c));
     return c.json({ ok: true, label });
   });
 
@@ -557,7 +628,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     // The context size lets Codex compact before the model's limit; unknown when OpenRouter does not answer.
     const context = model ? ((await openRouterModels().catch(() => [])).find((m) => m.id === model)?.context ?? null) : null;
     db.setAgent(me(c).id, { openrouter_model: model || null, openrouter_context: context });
-    db.autoSetup(me(c).id);
+    await setupAccessibleProjects(me(c));
     return c.json({ ok: true, model: model || null });
   });
 
@@ -576,7 +647,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     // A pasted key ends a sign-in still waiting for its code, so that sign-in cannot replace it later.
     const signIn = (SIGN_IN_AGENTS as readonly string[]).includes(agent) ? { login_state: null, login: null, login_request: null } : {};
     db.setKeyAgent(me(c).id, agent, { key: seal(config.sessionSecret, checked.key), label: checked.label, ...signIn });
-    db.autoSetup(me(c).id);
+    await setupAccessibleProjects(me(c));
     return c.json({ ok: true, label: checked.label });
   });
 
@@ -661,10 +732,10 @@ export function createApp(d: AppDeps): Hono<Env> {
   // Repositories come from what GitHub reported for this user at sign-in; installing the app on more
   // repositories sends the user through sign-in again (the app's setup URL), which refreshes the list.
   app.get("/api/repos", (c) => {
-    const groups = new Map<number, { account: string; installation: number; repos: { id: number; full_name: string; private: boolean; project: number | null }[] }>();
+    const groups = new Map<number, { account: string; installation: number; repos: { id: number; full_name: string; private: boolean; canAdd: boolean | null; project: number | null }[] }>();
     for (const r of db.repos(me(c).id)) {
       const g = groups.get(r.installation_id) ?? { account: r.account, installation: r.installation_id, repos: [] };
-      g.repos.push({ id: r.repo_id, full_name: r.full_name, private: !!r.private, project: db.projectByRepoId(r.repo_id)?.id ?? null });
+      g.repos.push({ id: r.repo_id, full_name: r.full_name, private: !!r.private, canAdd: r.role === null ? null : r.role === "manage", project: db.projectByRepoId(r.repo_id)?.id ?? null });
       groups.set(r.installation_id, g);
     }
     return c.json({ groups: [...groups.values()] });
@@ -672,9 +743,11 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.post("/api/projects", async (c) => {
     const body = await c.req.json<{ installation: number; repo: number }>();
+    if (Number.isSafeInteger(body.repo)) await resolveGrant(me(c).id, body.repo);
     const repo = db.repos(me(c).id).find((r) => r.repo_id === body.repo && r.installation_id === body.installation);
     if (!repo) throw new HttpError(404, "you have no access to that repository through the app");
     const existing = db.projectByRepoId(repo.repo_id);
+    if (!existing && repo.role !== "manage") throw new HttpError(403, roleNeeded.add);
     const id = existing?.id ?? db.createProject({ owner_id: me(c).id, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
     if (!existing) db.autoSetup(me(c).id);
     return c.json({ id });
@@ -719,11 +792,11 @@ export function createApp(d: AppDeps): Hono<Env> {
   // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
   const runRows = (projectId: number, runs: Run[]) => {
     const ciWait = db.runsWaitingForChecks(projectId);
-    return runs.map((r) => ({ ...r, waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") }));
+    return runs.map((r) => ({ ...r, publicationError: db.publicationError(r.id), waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") }));
   };
 
-  app.get("/api/projects/:id", (c) => {
-    const p = project(c);
+  app.get("/api/projects/:id", async (c) => {
+    const p = await project(c);
     const { codex_login: _unused, codex: _old, tracker_policy: policy, jira_legacy_scope: legacyScope, ...rest } = p;
     const owner = db.codex(p.owner_id);
     const agent = db.agent(p.owner_id);
@@ -741,6 +814,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       openrouter_model: agent?.openrouter_model ?? null,
       /** The model of Claude Code, Copilot or Grok when the owner runs one of them; null: the CLI's default. */
       agent_model: agent && isKeyAgent(agent.agent) ? agent[agent.agent].model : null,
+      role: db.projectRole(me(c).id, p),
       own: p.owner_id === me(c).id,
       default_checks: DEFAULT_CHECKS,
       viewports: viewportsOf(p.viewports).map((v) => v.id),
@@ -767,8 +841,8 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   // Older runs and filtered runs for the runs list, newest first; the project above carries the newest 50.
-  app.get("/api/projects/:id/runs", (c) => {
-    const p = project(c);
+  app.get("/api/projects/:id/runs", async (c) => {
+    const p = await project(c);
     const result = c.req.query("result") || undefined;
     // The words of web/src/runs.ts `result`.
     if (result && !/^(running|queued|pass|fail|blocked|skip|conflict|error|cancelled)$/.test(result)) throw new HttpError(400, "result: one of running, queued, pass, fail, blocked, skip, conflict, error, cancelled");
@@ -780,30 +854,30 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   // The weekly report (report.ts): `week` is any day of the week, default the current one.
-  app.get("/api/projects/:id/report", (c) => {
-    const p = project(c);
+  app.get("/api/projects/:id/report", async (c) => {
+    const p = await project(c);
     const week = c.req.query("week") ?? weekOf(Date.now());
     if (!validWeek(week)) throw new HttpError(400, "week must be a date (YYYY-MM-DD)");
     return c.json(weeklyReport(db, p, week));
   });
 
-  app.get("/api/projects/:id/setup-proof.png", (c) => sendFile(c, join(config.dataDir, "projects", String(project(c).id), "setup-proof.png"), "private, max-age=60"));
+  app.get("/api/projects/:id/setup-proof.png", async (c) => sendFile(c, join(config.dataDir, "projects", String((await project(c)).id), "setup-proof.png"), "private, no-store"));
 
-  app.post("/api/projects/:id/suggest", (c) => {
-    const p = project(c);
+  app.post("/api/projects/:id/suggest", async (c) => {
+    const p = await project(c, "manage");
     if (!agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
     if (!db.jobs(p.id).some((j) => j.kind === "suggest" && (j.status === "queued" || j.status === "running"))) db.enqueue(p.id, "suggest");
     return c.json({ ok: true });
   });
 
-  app.post("/api/projects/:id/suggestion/dismiss", (c) => {
-    db.updateProject(project(c).id, { suggestion: null });
+  app.post("/api/projects/:id/suggestion/dismiss", async (c) => {
+    db.updateProject((await project(c, "manage")).id, { suggestion: null });
     return c.json({ ok: true });
   });
 
   app.post("/api/projects/:id/criteria", async (c) => {
-    const p = project(c);
     const body = await c.req.json<{ criteria?: string; model?: string }>();
+    const p = await project(c, "manage");
     const model = String(body.model ?? "").trim();
     if (model && !MODEL_RE.test(model)) throw new HttpError(400, MODEL_HINT);
     db.updateProject(p.id, { criteria: String(body.criteria ?? "").slice(0, 8000), model: model || null, suggestion: null });
@@ -811,8 +885,8 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/viewports", async (c) => {
-    const p = project(c);
     const body = await c.req.json<{ viewports?: unknown }>();
+    const p = await project(c, "manage");
     if (!Array.isArray(body.viewports)) throw new HttpError(400, "viewports: a list of screen sizes");
     const unknown = body.viewports.filter((id) => !VIEWPORTS.some((v) => v.id === id));
     if (unknown.length) throw new HttpError(400, `viewports: unknown size ${unknown.map(String).join(", ")}`);
@@ -821,8 +895,8 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/platform", async (c) => {
-    const p = project(c);
     const body = await c.req.json<{ platform?: unknown }>();
+    const p = await project(c, "manage");
     const platform = body.platform;
     if (platform !== "linux" && platform !== "macos") throw new HttpError(400, "platform: linux or macos");
     if (platform === p.platform) return c.json({ ok: true });
@@ -834,11 +908,10 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   // A key for one outside service: kept sealed, shown never again; only the owner, whose runs use it, sets it.
   app.post("/api/projects/:id/access/:name", async (c) => {
-    const p = project(c);
-    if (p.owner_id !== me(c).id) throw new HttpError(403, "only the project's owner stores keys");
+    const body = await c.req.json<{ key?: unknown }>();
+    const p = await project(c, "manage");
     const name = c.req.param("name");
     if (!ACCESS_NAME_RE.test(name) || name.startsWith("GESPANN_")) throw new HttpError(400, "name: an environment variable in upper case (A-Z, 0-9, _)");
-    const body = await c.req.json<{ key?: unknown }>();
     const key = typeof body.key === "string" ? body.key.trim() : "";
     if (!key) throw new HttpError(400, "key: paste the key");
     // run.ts keeps keys of 8 characters or more out of logs; shorter values are no keys.
@@ -849,16 +922,15 @@ export function createApp(d: AppDeps): Hono<Env> {
     return c.json({ ok: true, hint });
   });
 
-  app.post("/api/projects/:id/access/:name/remove", (c) => {
-    const p = project(c);
-    if (p.owner_id !== me(c).id) throw new HttpError(403, "only the project's owner removes keys");
+  app.post("/api/projects/:id/access/:name/remove", async (c) => {
+    const p = await project(c, "manage");
     db.deleteAccessKey(p.id, c.req.param("name"));
     return c.json({ ok: true });
   });
 
   // The repository's branches, offered when the user picks target branches.
   app.get("/api/projects/:id/repo-branches", async (c) => {
-    const p = project(c);
+    const p = await project(c);
     if (p.source) throw new HttpError(409, "a local repository has no pull requests: verify names the base branch");
     const names = await d.github().branches(p.installation_id, p.repo);
     // The default branch first, the rest as GitHub lists them (by name).
@@ -867,9 +939,9 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   // Target branches: PRs into these are tested. null hands the choice back to the recipe; [] tests PRs into any branch.
   app.post("/api/projects/:id/branches", async (c) => {
-    const p = project(c);
-    if (p.source) throw new HttpError(409, "a local repository has no pull requests: verify names the base branch");
     const body = await c.req.json<{ branches?: unknown }>();
+    const p = await project(c, "manage");
+    if (p.source) throw new HttpError(409, "a local repository has no pull requests: verify names the base branch");
     const list = body.branches === null ? null : Array.isArray(body.branches) ? body.branches.map((b) => String(b).trim()).filter(Boolean) : undefined;
     if (list === undefined) throw new HttpError(400, "branches: a list of branch names, or null to follow the recipe");
     const bad = (list ?? []).filter((b) => !BRANCH_RE.test(b));
@@ -882,8 +954,8 @@ export function createApp(d: AppDeps): Hono<Env> {
     return c.json({ ok: true });
   });
 
-  app.post("/api/projects/:id/setup", (c) => {
-    const p = project(c);
+  app.post("/api/projects/:id/setup", async (c) => {
+    const p = await project(c, "manage");
     if (!agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
     if (p.setup !== "running" && p.setup !== "queued") {
       db.updateProject(p.id, { setup: "queued", setup_error: null });
@@ -893,8 +965,8 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/active", async (c) => {
-    const p = project(c);
     const { active } = await c.req.json<{ active: boolean }>();
+    const p = await project(c, "manage");
     if (active && p.setup !== "ready") throw new HttpError(409, "prepare the environment first");
     db.updateProject(p.id, { active: active ? 1 : 0 });
     return c.json({ ok: true });
@@ -902,9 +974,8 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   // A building block for the next setup: use it, set it up the project's own way, or let the setup decide.
   app.post("/api/projects/:id/kits", async (c) => {
-    const p = project(c);
-    if (p.owner_id !== me(c).id) throw new HttpError(403, "only the project's owner can choose building blocks");
     const { kit, choice } = await c.req.json<{ kit: string; choice: string }>();
+    const p = await project(c, "manage");
     if (typeof kit !== "string" || !KITS[kit]) throw new HttpError(400, `kit: one of ${Object.keys(KITS).join(", ")}`);
     if (choice !== "use" && choice !== "own" && choice !== "auto") throw new HttpError(400, "choice: use, own or auto");
     // Read again after the body: a second choice saved meanwhile must not be lost.
@@ -916,7 +987,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/tracker-policy", async (c) => {
-    const p = project(c);
+    const p = await project(c, "manage");
     if (p.owner_id !== me(c).id) throw new HttpError(403, "Only the project owner can choose tracker access.");
     if (p.source) throw new HttpError(409, "Local projects do not read external trackers.");
     try {
@@ -929,14 +1000,14 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/target-images", async (c) => {
-    const p = project(c);
     const { on } = await c.req.json<{ on: boolean }>();
+    const p = await project(c, "manage");
     db.updateProject(p.id, { target_images: on ? 1 : 0 });
     return c.json({ ok: true });
   });
 
   app.post("/api/projects/:id/gate", async (c) => {
-    const p = project(c);
+    const p = await project(c, "manage");
     if (p.source) throw new HttpError(409, "a local repository has no pull requests to gate");
     const { gate } = await c.req.json<{ gate: boolean }>();
     db.setProjectGate(p.id, !!gate);
@@ -945,30 +1016,30 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/runs", async (c) => {
-    const p = project(c);
+    const p = await project(c, "run");
     if (p.source) throw new HttpError(409, "a local repository is tested through the MCP tool verify");
     if (p.setup !== "ready") throw new HttpError(409, "prepare the environment first");
     const { pr } = await c.req.json<{ pr: number }>();
     if (!Number.isInteger(pr) || pr < 1) throw new HttpError(400, "pr must be a pull request number");
-    const runId = await queueCurrentRun(d, p, pr);
+    const runId = await queueCurrentRun(d, p, pr, me(c).id);
     return c.json({ runId });
   });
 
-  app.get("/api/runs/:id", (c) => {
+  app.get("/api/runs/:id", async (c) => {
     const run = db.run_(Number(c.req.param("id")));
     if (!run) throw new HttpError(404, "run not found");
-    const p = project(c, String(run.project_id));
+    const p = await project(c, "read", String(run.project_id));
     const job = db.jobOfRun(run.id);
     const files = JSON.parse(run.files) as string[];
     const log = job?.log ?? "";
     const notices = (run.status === "done" || run.status === "failed") && !run.media_cleared ? sizeVideoNotices(log, files) : [];
-    return c.json({ ...run, timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
+    return c.json({ ...run, role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {
     const run = db.run_(Number(c.req.param("id")));
     if (!run) throw new HttpError(404, "run not found");
-    const p = project(c, String(run.project_id));
+    const p = await project(c, "run", String(run.project_id));
     if (p.source) {
       // The branch as it is in the repository now; a person may rerun as often as they like.
       let t;
@@ -980,15 +1051,18 @@ export function createApp(d: AppDeps): Hono<Env> {
       }
       return c.json({ runId: queueLite(db, p, t, run.summary ?? run.title ?? "").run.id });
     }
-    const runId = await queueCurrentRun(d, p, run.pr);
+    const runId = await queueCurrentRun(d, p, run.pr, me(c).id);
     return c.json({ runId });
   });
 
   // Release notes: the features merged between two dates, from their tests (releases.ts).
-  const releaseOf = (c: Context<Env>): { r: Release; p: Project } => {
+  const releaseOf = async (c: Context<Env>, required: ProjectRole = "read"): Promise<{ r: Release; p: Project }> => {
     const r = db.release(Number(c.req.param("rid")));
     if (!r) throw new HttpError(404, "release notes not found");
-    return { r, p: project(c, String(r.project_id)) };
+    const p = await project(c, required, String(r.project_id));
+    const current = db.release(r.id);
+    if (!current) throw new HttpError(404, "release notes not found");
+    return { r: current, p };
   };
   const writing = (r: Release) => {
     const job = r.job_id ? db.job(r.job_id) : undefined;
@@ -998,9 +1072,10 @@ export function createApp(d: AppDeps): Hono<Env> {
   const noteUrl = (r: Release) => `${config.baseUrl}/notes/${r.token}`;
   const noteFile = (r: Release) => (file: string) => `${noteUrl(r)}/${encodeURIComponent(file)}`;
 
-  app.get("/api/projects/:id/releases", (c) => {
-    const p = project(c);
+  app.get("/api/projects/:id/releases", async (c) => {
+    const p = await project(c);
     return c.json({
+      role: db.projectRole(me(c).id, p),
       agentReady: agentReady(p.owner_id),
       releases: db.releases(p.id).map((r) => {
         const content = JSON.parse(r.content) as ReleaseContent;
@@ -1010,7 +1085,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.post("/api/projects/:id/releases", async (c) => {
-    const p = project(c);
+    const p = await project(c, "run");
     const body = await c.req.json<{ start?: unknown; end?: unknown; instructions?: unknown }>().catch(() => ({}) as Record<string, unknown>);
     if (!validDate(body.start) || !validDate(body.end)) throw new HttpError(400, "start and end must be dates (YYYY-MM-DD)");
     if (body.start > body.end) throw new HttpError(400, "the start date is after the end date");
@@ -1030,23 +1105,23 @@ export function createApp(d: AppDeps): Hono<Env> {
     return c.json({ id });
   });
 
-  app.get("/api/releases/:rid", (c) => {
-    const { r, p } = releaseOf(c);
+  app.get("/api/releases/:rid", async (c) => {
+    const { r, p } = await releaseOf(c);
     const { token: _t, content, ...rest } = r;
-    return c.json({ ...rest, ...writing(r), content: JSON.parse(content) as ReleaseContent, project: { id: p.id, repo: p.repo }, agentReady: agentReady(p.owner_id), url: r.published ? noteUrl(r) : null });
+    return c.json({ ...rest, role: db.projectRole(me(c).id, p), ...writing(r), content: JSON.parse(content) as ReleaseContent, project: { id: p.id, repo: p.repo }, agentReady: agentReady(p.owner_id), url: r.published ? noteUrl(r) : null });
   });
 
-  app.get("/api/releases/:rid/media/:file{[A-Za-z0-9._-]+}", (c) => {
-    const { r } = releaseOf(c);
+  app.get("/api/releases/:rid/media/:file{[A-Za-z0-9._-]+}", async (c) => {
+    const { r } = await releaseOf(c);
     const file = c.req.param("file");
     if (!mediaOf(JSON.parse(r.content) as ReleaseContent).has(file)) return c.text("Not found", 404);
-    return sendFile(c, join(releaseDir(config.dataDir, r.id), file), "private, max-age=3600");
+    return sendFile(c, join(releaseDir(config.dataDir, r.id), file), "private, no-store");
   });
 
   // Each handler reads its body before it loads the notes, so it changes the notes it just checked.
   app.post("/api/releases/:rid", async (c) => {
     const body: unknown = await c.req.json().catch(() => null);
-    const { r } = releaseOf(c);
+    const { r } = await releaseOf(c, "run");
     if (writing(r).writing) throw new HttpError(409, "the agent is still writing these notes");
     let next: ReleaseContent;
     try {
@@ -1060,7 +1135,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.post("/api/releases/:rid/write", async (c) => {
     const body = await c.req.json<{ instructions?: unknown }>().catch(() => ({}) as Record<string, unknown>);
-    const { r, p } = releaseOf(c);
+    const { r, p } = await releaseOf(c, "run");
     if (!agentReady(p.owner_id)) throw new HttpError(409, "connect an agent in Settings first");
     if (writing(r).writing) return c.json({ ok: true });
     if (typeof body.instructions === "string") db.updateRelease(r.id, { instructions: body.instructions.trim().slice(0, LIMITS.instructions) });
@@ -1070,15 +1145,15 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.post("/api/releases/:rid/publish", async (c) => {
     const { on } = await c.req.json<{ on?: unknown }>().catch(() => ({ on: undefined }));
-    const { r } = releaseOf(c);
+    const { r } = await releaseOf(c, "run");
     if (typeof on !== "boolean") throw new HttpError(400, "on must be true or false");
     if (on && writing(r).writing) throw new HttpError(409, "the agent is still writing these notes");
     db.updateRelease(r.id, { published: on ? (r.published ?? new Date().toISOString()) : null });
     return c.json({ ok: true, url: on ? noteUrl(r) : null });
   });
 
-  app.post("/api/releases/:rid/delete", (c) => {
-    const { r } = releaseOf(c);
+  app.post("/api/releases/:rid/delete", async (c) => {
+    const { r } = await releaseOf(c, "manage");
     if (r.job_id && writing(r).writing) db.cancelJob(r.job_id);
     db.deleteRelease(r.id);
     removeMedia(config.dataDir, r.id);
@@ -1133,13 +1208,15 @@ export function createApp(d: AppDeps): Hono<Env> {
     const u = await gh.user(token.access);
     if (!allowed(u.login)) return c.redirect("/?closed=1");
     const user = db.upsertUser({ github_id: u.id, login: u.login, name: u.name, avatar: u.avatar_url });
+    // Module sign-ins keep the token in afterGithub; GitHub-only instances also need it for access checks.
+    if (!methods.length) db.setGithubToken(user.id, seal(config.sessionSecret, JSON.stringify(token)));
     const email = await gh.verifiedEmail(token.access, u.email);
     if (email) db.offerEmail(user.id, email, "github");
     await syncRepos(db, gh, token.access, user.id);
     return afterGithub(c, { config, db, methods }, user.id, token, tag) ?? signedIn(c, user.id);
   });
   // Other ways to sign in, from the server module.
-  mountSignIn(app, { config, db, github: d.github, githubReady: d.githubReady, methods, allowed, signedIn });
+  const { refresh: refreshRepos, retryDeadline } = mountSignIn(app, { config, db, github: d.github, githubReady: d.githubReady, methods, allowed, signedIn });
 
   // GitHub App creation for this instance (manifest flow), guarded by ADMIN_TOKEN.
   const setupCookie = "gs_setup";
@@ -1308,7 +1385,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
 
   app.onError((err, c) => {
-    const status = err instanceof HttpError ? err.status : err instanceof StaleRunSnapshot ? 409 : 500;
+    const status = err instanceof HttpError ? err.status : err instanceof StaleRunSnapshot ? 409 : err instanceof GrantCheckError ? 503 : 500;
     if (status === 500) console.error(JSON.stringify({ level: "error", path: c.req.path, message: err.message }));
     return c.json({ error: err.message }, status);
   });
@@ -1374,21 +1451,21 @@ function checkTriggerSettings(db: Db, p: Project): void {
   if (!current || current.gate !== p.gate || current.branches !== p.branches || current.recipe !== p.recipe) throw new StaleRunSnapshot();
 }
 
-async function queueCurrentRun(d: AppDeps, p: Project, pr: number): Promise<number> {
+async function queueCurrentRun(d: AppDeps, p: Project, pr: number, userId?: number): Promise<number> {
   return withPrLock(p, pr, () => retryRunSnapshot(async () => {
     const project = d.db.project(p.id) ?? p;
     const snapshot = await readRunSnapshot(d, project, pr);
     if (snapshot.state !== "open") throw new HttpError(409, `${project.repo}#${pr} is ${snapshot.state}; gespann tests open pull requests only`);
-    return queueRun(d, project, snapshot, false, true);
+    return queueRun(d, project, snapshot, false, true, undefined, userId);
   }));
 }
 
-async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = false, locked = false, delivery?: string): Promise<number> {
+async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = false, locked = false, delivery?: string, userId?: number): Promise<number> {
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
   if (!sameRepository(p, pr)) throw new HttpError(409, `${p.repo}#${pr.number} is not in the project's repository: it was renamed or replaced since gespann connected it`);
-  // PR code runs in the project's sandbox next to the agent's sign-in: a fork's head only when its author
-  // has access to the repository or a maintainer approved exactly this head (fork.ts).
+  // PR code runs in the project's sandbox next to the agent's sign-in: a fork's head only when
+  // a maintainer approved exactly this head (fork.ts).
   const fork = forkGate(d.db, p, pr);
   if (fork.refused) throw new HttpError(409, fork.refused);
   const { run, joined, superseded } = d.db.queueRun({
@@ -1396,6 +1473,7 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = fal
     base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork, automatic,
   }, delivery, () => {
     checkRunSnapshot(d.db, p.id, pr);
+    if (userId !== undefined && !d.db.canSee(userId, p)) throw new HttpError(404, "project not found");
     if (automatic) checkTriggerSettings(d.db, p);
   });
   if (!joined) {
@@ -1410,8 +1488,23 @@ const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review"
 
 
 interface Sender {
+  id: number;
   login: string;
   type: string;
+}
+
+/** A signed event identifies the actor. GitHub decides their repository permission for this delivery. */
+async function mayApprove(d: AppDeps, p: Project, actor: Sender): Promise<boolean> {
+  if (actor.type !== "User" || !Number.isSafeInteger(actor.id) || actor.id <= 0 || !actor.login) return false;
+  try {
+    const grant = await d.github().collaboratorPermission(p.installation_id, p.repo, actor.login);
+    if (grant.user?.id !== actor.id) return false;
+    if (["admin", "write", "maintain"].includes(grant.permission)) return true;
+    return ["read", "triage"].includes(grant.permission) && d.db.user(p.owner_id)?.github_id === actor.id;
+  } catch (err) {
+    logError("GitHub approval permission", err as Error);
+    return false;
+  }
 }
 
 async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, delivery: string): Promise<void> {
@@ -1449,7 +1542,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
     const hold = d.db.hold(p.id, pr.number);
     // A person clicking "Ready for review" on a PR the gate holds releases that head. A late click
     // for an older head releases nothing: the event's head must still be the PR's head.
-    if (action === "ready_for_review" && hold?.held && gated(p, pr) && sender && sender.type !== "Bot" && !pr.draft && event.head.sha === pr.head.sha) {
+    if (action === "ready_for_review" && hold?.held && gated(p, pr) && sender && !pr.draft && event.head.sha === pr.head.sha && await mayApprove(d, p, sender)) {
       await approve(deps, p, pr, sender.login);
       return;
     }
@@ -1584,31 +1677,49 @@ async function scanFork(d: AppDeps, p: Project, pr: PullRequest): Promise<ScanNo
   }
 }
 
-function issueCommentCommand(payload: Record<string, unknown>): "approve" | "test" | null {
+const wrongHead = (sha: string, pr: PullRequest) => `Your comment names \`${sha.slice(0, 12)}\`, but the PR's head is now \`${pr.head.sha.slice(0, 12)}\`.`;
+const commentSyntax = "Put the command on its own, with the full commit SHA.";
+
+function issueCommentCommand(payload: Record<string, unknown>): RegExpExecArray | null {
   const comment = payload.comment as { body?: unknown } | undefined;
   const body = comment?.body;
-  return typeof body !== "string" ? null : APPROVE.test(body) ? "approve" : TEST.test(body) ? "test" : null;
+  return typeof body === "string" ? /^\s*\/gespann\s+(approve|test)\b/i.exec(body) : null;
 }
 
 async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, delivery: string): Promise<void> {
   const issue = payload.issue as { number: number; pull_request?: unknown } | undefined;
-  const comment = payload.comment as { body?: string; author_association?: string } | undefined;
+  const comment = payload.comment as { body?: string; user?: { id: number } } | undefined;
   const sender = payload.sender as Sender | undefined;
   const repo = payload.repository as { id: number };
-  if (payload.action !== "created" || !issue?.pull_request || !comment || !sender || sender.type === "Bot") return;
+  if (payload.action !== "created" || !issue?.pull_request || !comment || !sender || sender.type !== "User" || comment.user?.id !== sender.id) return;
   const body = comment.body ?? "";
   const command = issueCommentCommand(payload);
-  if (!command || !MAY_APPROVE.has(comment.author_association ?? "")) return;
+  if (!command) return;
   const p = d.db.projectByRepoId(repo.id);
   if (!p) return;
   await withPrLock(p, issue.number, () => retryRunSnapshot(async () => {
+    if (!await mayApprove(d, p, sender)) return;
     const pr = await readRunSnapshot(d, p, issue.number);
     // The project is found by the repository's id, the PR by its stored name: both must be the same repository.
     if (!sameRepository(p, pr)) return logError("comment", new Error(`${p.repo}#${issue.number} is in another repository than the comment`));
-    // Any open PR: the approval ends its gespann check, so a required check lets it merge.
-    if (pr.state !== "open") return;
-    if (command === "approve") return approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
-    await testOnRequest(d, p, pr, sender.login, testedSha(body), TEST_ANYWAY.test(body), delivery);
+    const reply = async (text: string) => {
+      await d.github().comment(p.installation_id, p.repo, pr.number, `@${sender.login} ${text}`).catch((err: Error) => logError("command-reply", err));
+    };
+    if (pr.state !== "open") {
+      await reply("This pull request is closed. Use the command on an open pull request.");
+      return;
+    }
+    if (command[1]?.toLowerCase() === "approve") {
+      const sha = APPROVE.exec(body)?.[1]?.toLowerCase();
+      if (sha !== pr.head.sha.toLowerCase()) {
+        const reason = sha ? wrongHead(sha, pr) : commentSyntax;
+        await reply(`gespann did not approve this PR. ${reason} Review the current head and comment:\n\n\`\`\`\n/gespann approve ${pr.head.sha}\n\`\`\``);
+        return;
+      }
+      await approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
+      return;
+    }
+    await testOnRequest(d, p, pr, sender.login, body, reply, delivery);
   }));
 }
 
@@ -1619,9 +1730,14 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, deli
  * commit (a late or repeated delivery), approves nothing and gets the command to copy. A commit the scan
  * calls malicious needs the command with ` anyway` appended. Call inside withPrLock.
  */
-async function testOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, login: string, sha: string | null, anyway: boolean, delivery: string): Promise<void> {
-  if (p.setup !== "ready" || !p.recipe) return;
-  const reply = (text: string) => d.github().comment(p.installation_id, p.repo, pr.number, `@${login} ${text}`).catch((err: Error) => logError("test-reply", err));
+async function testOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, login: string, body: string, reply: (text: string) => Promise<void>, delivery: string): Promise<void> {
+  if (p.setup !== "ready" || !p.recipe) {
+    await reply("gespann did not start. Finish setting up this project before requesting a test.");
+    return;
+  }
+  const test = TEST.exec(body);
+  const sha = test?.[1]?.toLowerCase() ?? null;
+  const wrongSha = sha !== pr.head.sha.toLowerCase();
   if (isFork(pr)) {
     const host = hostRefusal(d.db, p);
     if (host) {
@@ -1629,20 +1745,19 @@ async function testOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, login: str
       await reply(`gespann did not start: ${host}.`);
       return;
     }
-    // A head already approved by its SHA starts or joins its test like any other PR.
-    if (!trustedAuthor(pr) && !approvedToTest(d.db, p, pr)) {
-      if (sha !== pr.head.sha.toLowerCase()) {
-        await waitForMaintainer(d, p, pr, { fork: true, refused: maintainerNeeded(pr), waits: "maintainer" }, true);
-        const named = sha ? `Your comment names \`${sha.slice(0, 12)}\`, but the PR's head is now \`${pr.head.sha.slice(0, 12)}\`. ` : "";
-        // The current head's scan (just made or read by waitForMaintainer) decides whether the command needs `anyway`.
-        const malicious = (await scanFork(d, p, pr)).scan?.level === "malicious";
-        const command = malicious ? `${testCommand(pr)} anyway` : testCommand(pr);
-        const why = malicious ? "Its scan says it looks malicious (see the check), so read it first; the command needs `anyway`. " : "";
-        await reply(`gespann did not start: a PR from a fork is approved per commit. ${named}${why}To test the current head, comment:\n\n\`\`\`\n${command}\n\`\`\``);
-        return;
-      }
+    if (wrongSha) {
+      if (!approvedToTest(d.db, p, pr)) await waitForMaintainer(d, p, pr, { fork: true, refused: maintainerNeeded(pr), waits: "maintainer" }, true);
+      const reason = sha ? wrongHead(sha, pr) : commentSyntax;
+      // The current head's scan (just made or read by waitForMaintainer) decides whether the command needs `anyway`.
+      const malicious = (await scanFork(d, p, pr)).scan?.level === "malicious";
+      const command = malicious ? `${testCommand(pr)} anyway` : testCommand(pr);
+      const why = malicious ? "Its scan says it looks malicious (see the check), so read it first; the command needs `anyway`. " : "";
+      await reply(`gespann did not start: a PR from a fork is approved per commit. ${reason} ${why}To test the current head, comment:\n\n\`\`\`\n${command}\n\`\`\``);
+      return;
+    }
+    if (!approvedToTest(d.db, p, pr)) {
       // A commit the scan calls malicious needs `anyway`: the maintainer saw the findings.
-      if (!anyway) {
+      if (!test?.[2]) {
         const note = await scanFork(d, p, pr);
         if (note.scan?.level === "malicious") {
           await reply(`gespann did not start commit \`${pr.head.sha.slice(0, 12)}\`: its scan says it looks malicious.\n\n${renderScan(note.scan, note.fileUrl, note.command)}`);
@@ -1663,6 +1778,10 @@ async function testOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, login: str
       p = project;
       pr = current;
     }
+  } else if (!test || (sha && wrongSha)) {
+    const reason = sha ? wrongHead(sha, pr) : "Put the command on its own. You can include the full commit SHA or leave it out.";
+    await reply(`gespann did not start. ${reason} To test the current head, comment:\n\n\`\`\`\n${testCommand(pr)}\n\`\`\``);
+    return;
   }
   await queueRun(d, p, pr, false, true, delivery);
 }

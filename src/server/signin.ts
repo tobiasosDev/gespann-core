@@ -1,20 +1,19 @@
+import { collaboratorRole, githubRole } from "./roles.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { Env } from "./app.ts";
 import type { Config } from "./config.ts";
-import type { Db } from "./db.ts";
+import type { Db, User, UserRepo } from "./db.ts";
 import type { SignInMethod } from "./extension.ts";
-import { type Github, GithubError, type UserToken } from "./github.ts";
+import { type Github, GithubError, githubUnavailable, type UserToken } from "./github.ts";
 import { afterSignIn } from "./oauth.ts";
 import { open, seal } from "./openrouter.ts";
 
 /**
  * Sign-in through a server module's methods (`ServerModule.signIn`), next to GitHub. gespann reads
  * repositories with the person's GitHub token, so a sign-in it does not know yet ends on the sign-in
- * page with "connect GitHub once": the GitHub sign-in then links the two. On instances with such
- * methods gespann keeps each user's GitHub token (sealed with SESSION_SECRET), so later sign-ins
- * re-read the repositories without a trip to GitHub.
+ * page with "connect GitHub once": the GitHub sign-in then links the two. The sealed GitHub token lets sessions and agents recheck repository access.
  */
 
 const ID = /^[a-z0-9-]{1,40}$/;
@@ -44,12 +43,55 @@ export function signInMethods(methods: SignInMethod[] | undefined): SignInMethod
 }
 
 /** Reads the repositories this GitHub user can access through the app, as at every sign-in. */
-export async function syncRepos(db: Db, gh: Github, token: string, userId: number): Promise<void> {
+export async function syncRepos(db: Db, gh: Github, token: string, userId: number, signal?: AbortSignal): Promise<void> {
+  const revision = db.setting("access_revision");
+  const user = db.user(userId);
+  let dirty = user?.repos_dirty;
+  const started = Date.now();
   const repos = [];
-  for (const i of await gh.userInstallations(token)) {
-    for (const r of await gh.userRepos(token, i.id)) repos.push({ repo_id: r.id, installation_id: i.id, account: i.account, full_name: r.full_name, private: r.private, default_branch: r.default_branch });
+  for (const i of await gh.userInstallations(token, signal)) {
+    let visible;
+    try {
+      visible = await gh.userRepos(token, i.id, signal);
+    } catch (err) {
+      if (!(err instanceof GithubError) || err.throttled || (err.status !== 403 && err.status !== 404)) throw err;
+      if (db.user(userId)?.repos_dirty !== dirty || !user) throw new Error("Repository access changed during the check. Try again.");
+      // A later installation may time out. Its grace must never restore this denied grant.
+      db.removeMember(user.github_id, { installation: i.id });
+      dirty = db.user(userId)?.repos_dirty;
+      continue;
+    }
+    for (const r of visible) repos.push({ repo_id: r.id, role: githubRole(r.permissions), installation_id: i.id, account: i.account, full_name: r.full_name, private: r.private, default_branch: r.default_branch });
   }
-  db.setRepos(userId, repos);
+  db.setRepos(userId, repos, { revision, previous: user?.repos_synced, dirty, started });
+}
+
+/** Recheck only previously discovered repositories when GitHub limits the user's token. */
+async function syncWithInstallation(db: Db, gh: Github, user: User, sealed: string, signal: AbortSignal) {
+  const snapshot = { revision: db.setting("access_revision"), previous: user.repos_synced, dirty: user.repos_dirty, started: Date.now() };
+  const repos: UserRepo[] = [];
+  const candidates = db.grantCandidates(user.id);
+  if (!candidates.length || candidates.length > 20) throw new Error("Repository count outside installation check limits");
+  const check = async ({ repo_id, installation_id }: (typeof candidates)[number]) => {
+    try {
+      const repo = await gh.asInstallation<{ id: number; full_name: string; default_branch: string; private: boolean }>(
+        installation_id, "GET", `/repositories/${repo_id}`, undefined, signal);
+      if (repo.id !== repo_id || typeof repo.private !== "boolean" || !repo.default_branch || !repo.full_name) throw new Error("Incomplete repository details");
+      const grant = await gh.collaboratorPermission(installation_id, repo.full_name, user.login, signal);
+      if (grant.user?.id !== user.github_id) throw new Error("Unconfirmed GitHub account");
+      const role = collaboratorRole(grant.permission);
+      if (role) repos.push({ repo_id, installation_id, full_name: repo.full_name, account: repo.full_name.split("/")[0]!, default_branch: repo.default_branch, private: repo.private, role });
+    } catch (err) {
+      // GitHub cannot find this repository or collaborator for this installation.
+      if (!(err instanceof GithubError && err.status === 404)) throw err;
+    }
+  };
+  for (let i = 0; i < candidates.length; i += 4) {
+    signal.throwIfAborted();
+    await Promise.all(candidates.slice(i, i + 4).map(check));
+  }
+  if (db.githubToken(user.id) !== sealed) throw new Error("GitHub credential changed");
+  db.setRepos(user.id, repos, snapshot);
 }
 
 const mac = (config: Config, s: string) => createHmac("sha256", config.sessionSecret).update(`signin:${s}`).digest("base64url");
@@ -87,7 +129,7 @@ export function afterGithub(c: Context<Env>, d: Pick<SignInDeps, "config" | "db"
   if (p.e) d.db.offerEmail(userId, p.e, p.m);
 }
 
-export function mountSignIn(app: Hono<Env>, d: SignInDeps): void {
+export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
   const { config, db } = d;
   const secure = config.baseUrl.startsWith("https://");
   const cookie = { httpOnly: true, secure, sameSite: "Lax" as const, path: "/auth", maxAge: 600 };
@@ -100,31 +142,51 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps): void {
    * longer takes the token, "failed" when GitHub could not be asked (the token stays). One at a time
    * per user: GitHub accepts each refresh token once.
    */
-  const inflight = new Map<number, Promise<"ok" | "relink" | "failed">>();
-  const refresh = (userId: number, githubId: number) => {
+  const inflight = new Map<number, Promise<"ok" | "relink" | "failed" | "unavailable">>();
+  const retryAfter = new Map<number, { until: number; ok: boolean; sealed: string; revision: string | undefined }>();
+  const cooldown = (userId: number) => {
+    const entry = retryAfter.get(userId);
+    return entry && entry.until > Date.now() ? entry : undefined;
+  };
+  const refresh = (userId: number, githubId: number, rotate = true) => {
     let p = inflight.get(userId);
     if (!p) {
-      p = refreshOnce(userId, githubId).finally(() => inflight.delete(userId));
+      p = refreshOnce(userId, githubId, rotate).finally(() => inflight.delete(userId));
       inflight.set(userId, p);
     }
     return p;
   };
-  const refreshOnce = async (userId: number, githubId: number): Promise<"ok" | "relink" | "failed"> => {
+  const refreshOnce = async (userId: number, githubId: number, rotate: boolean): Promise<"ok" | "relink" | "failed" | "unavailable"> => {
     let sealed = db.githubToken(userId);
     if (!sealed) return "relink";
+    const cached = cooldown(userId);
+    if (cached) {
+      return !rotate && cached.ok && cached.sealed === sealed && db.user(userId)?.repos_dirty === null
+        && cached.revision === db.setting("access_revision") ? "ok" : "failed";
+    }
+    const signal = AbortSignal.timeout(5_000);
     try {
       const gh = d.github();
       let token = JSON.parse(open(config.sessionSecret, sealed)) as UserToken;
-      if (token.refresh) {
-        token = await gh.refreshUserToken(token.refresh);
+      let u;
+      if (!rotate) {
+        try {
+          u = await gh.user(token.access, signal);
+        } catch (err) {
+          if (!(err instanceof GithubError && err.status === 401 && token.refresh)) throw err;
+        }
+      }
+      if (!u && token.refresh) {
+        token = await gh.refreshUserToken(token.refresh, signal);
         // A GitHub sign-in meanwhile stored a newer token: keep that one.
         if (!db.swapGithubToken(userId, sealed, seal(config.sessionSecret, JSON.stringify(token)))) return "failed";
         sealed = db.githubToken(userId) ?? "";
       }
-      const u = await gh.user(token.access);
-      if (u.id !== githubId) return "relink";
+      u ??= await gh.user(token.access, signal);
+      if (u.id !== githubId) throw new GithubError(401, "unexpected GitHub account");
       db.upsertUser({ github_id: u.id, login: u.login, name: u.name, avatar: u.avatar_url });
-      await syncRepos(db, gh, token.access, userId);
+      if (db.githubToken(userId) !== sealed) return "failed";
+      await syncRepos(db, gh, token.access, userId, signal);
       return "ok";
     } catch (err) {
       // GitHub refused the token (a bad refresh token answers 400): link again. Anything else, e.g. a
@@ -132,7 +194,37 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps): void {
       const refused = err instanceof GithubError && (err.status === 400 || err.status === 401);
       console.error(JSON.stringify({ level: "warn", at: "sign-in github token", userId, refused, message: err instanceof Error ? err.message : String(err) }));
       // A refusal of a token a GitHub sign-in has since replaced: the newer one may work, try again.
-      return refused && db.swapGithubToken(userId, sealed, null) ? "relink" : "failed";
+      if (err instanceof GithubError && (err.status === 429 || err.throttled)) {
+        const invalidated = db.sql.prepare("update users set repos_synced = null, repos_outage = 0 where id = ? and github_token = ?").run(userId, sealed);
+        const user = db.user(userId);
+        let ok = false;
+        const revision = db.setting("access_revision");
+        if (!rotate && invalidated.changes && user) {
+          try {
+            await syncWithInstallation(db, d.github(), user, sealed, signal);
+            ok = true;
+          } catch {
+            // A partial installation lookup cannot confirm the cached membership list.
+          }
+        }
+        if (invalidated.changes) {
+          const now = Date.now();
+          // Entries are ordered by deadline. Retain only users still in cooldown.
+          for (const [id, deadline] of retryAfter) {
+            if (deadline.until > now) break;
+            retryAfter.delete(id);
+          }
+          retryAfter.set(userId, { until: now + 60_000, ok, sealed, revision });
+        }
+        return ok ? "ok" : "failed";
+      }
+      if (githubUnavailable(err) && db.githubToken(userId) === sealed) return "unavailable";
+      if (err instanceof GithubError && (err.status === 403 || err.status === 404)) {
+        db.sql.prepare("update users set repos_synced = null, repos_outage = 0 where id = ? and github_token = ?").run(userId, sealed);
+      }
+      if (!refused || !db.swapGithubToken(userId, sealed, null)) return "failed";
+      db.removeMember(githubId);
+      return "relink";
     }
   };
 
@@ -166,7 +258,7 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps): void {
     }
     const user = db.identityUser(m.id, who.subject);
     const refreshed = user ? await refresh(user.id, user.github_id) : "relink";
-    if (refreshed === "failed") return c.redirect("/?signin=github-unavailable");
+    if (refreshed === "failed" || refreshed === "unavailable") return c.redirect("/?signin=github-unavailable");
     if (user && refreshed === "ok") {
       const fresh = db.user(user.id);
       if (!fresh || !d.allowed(fresh.login)) return c.redirect("/?closed=1");
@@ -178,6 +270,7 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps): void {
     setCookie(c, LINK_COOKIE, `${payload}.${mac(config, payload)}`, cookie);
     return c.redirect(`/?link=${m.id}${user ? `&account=${encodeURIComponent(user.login)}` : ""}`);
   });
+  return { refresh, retryDeadline: (userId: number) => cooldown(userId)?.until };
 }
 
 /** Where a fresh session starts: a pending agent sign-in, else the projects. */

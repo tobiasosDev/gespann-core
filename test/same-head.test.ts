@@ -57,6 +57,9 @@ class FakeGithub {
     await this.wait();
     return this.current;
   }
+  async collaboratorPermission() {
+    return { permission: "write", user: { id: 1 } };
+  }
   async matchChangedFiles(): Promise<string> {
     return "match";
   }
@@ -92,7 +95,7 @@ function setup() {
   const command = (delivery: string, commentBody = "/gespann test") => {
     const body = JSON.stringify({
       repository: { id: 42 }, action: "created", issue: { number: 7, pull_request: {} },
-      comment: { body: commentBody, author_association: "MEMBER" }, sender: { login: "x", type: "User" },
+      comment: { body: commentBody, author_association: "MEMBER", user: { id: 1 } }, sender: { id: 1, login: "x", type: "User" },
     });
     const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
     return server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "issue_comment", "x-github-delivery": delivery, "x-hub-signature-256": sig } });

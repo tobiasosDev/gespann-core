@@ -1,6 +1,6 @@
 import { ArrowDown, ArrowUp, Copy, ExternalLink, Loader2, Sparkles, Trash2, X } from "lucide-react";
 import { useState } from "react";
-import { ago, api, type ReleaseContent, type ReleaseDetail, type ReleaseRow } from "../api.ts";
+import { ago, api, canRun, type ProjectRole, type ReleaseContent, type ReleaseDetail, type ReleaseRow } from "../api.ts";
 import { PageState } from "../components/states.tsx";
 import { Badge, Button, Card, CardHeader, Empty, Input, Textarea } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
@@ -20,7 +20,7 @@ function State({ r }: { r: Pick<ReleaseRow, "writing" | "published" | "error"> }
 
 /** A project's release notes: make new ones for a date range, open the ones made before. */
 export function Releases({ id }: { id: number }) {
-  const { data, reload } = useResource<{ releases: ReleaseRow[]; agentReady: boolean }>(`/projects/${id}/releases`, listBusy);
+  const { data, reload } = useResource<{ role: ProjectRole; releases: ReleaseRow[]; agentReady: boolean }>(`/projects/${id}/releases`, listBusy);
   const [start, setStart] = useState(() => day(new Date(Date.now() - 13 * 86_400_000)));
   const [end, setEnd] = useState(() => day(new Date()));
   const [instructions, setInstructions] = useState("");
@@ -46,7 +46,7 @@ export function Releases({ id }: { id: number }) {
   return (
     <>
       <h1 className="mb-5 text-title font-semibold">Release notes</h1>
-      <Card className="mb-6">
+      {canRun(data.role) ? <Card className="mb-6">
         <CardHeader
           title="New release notes"
           description={`Every pull request merged in the period becomes a feature, with the screenshots and the video of its gespann test.${data.agentReady ? " Your agent then rewrites the tester's notes for your users; you review and publish." : " Connect an agent in Settings to have the text rewritten for your users."}`}
@@ -72,7 +72,7 @@ export function Releases({ id }: { id: number }) {
           </Button>
           {failed && <span className="text-body text-bad">{failed}</span>}
         </div>
-      </Card>
+      </Card> : <p className="mb-4 text-body text-muted-foreground">GitHub write access is required to create release notes.</p>}
 
       <Card>
         <CardHeader title="Made before" />
@@ -118,7 +118,7 @@ export function Release({ id }: { id: number }) {
   if (!r) return <PageState path={`/releases/${id}`} what="the release notes" />;
 
   const c = draft ?? r.content;
-  const locked = r.writing || busy;
+  const locked = !canRun(r.role) || r.writing || busy;
   const change = (next: Partial<ReleaseContent>) => setDraft({ ...c, ...next });
   const changeFeature = (i: number, next: Partial<ReleaseContent["features"][number]>) => change({ features: c.features.map((f, j) => (j === i ? { ...f, ...next } : f)) });
   const media = (file: string) => `/api/releases/${r.id}/media/${encodeURIComponent(file)}`;
@@ -169,6 +169,7 @@ export function Release({ id }: { id: number }) {
         <State r={r} />
       </div>
 
+      {!canRun(r.role) && <p className="mb-4 text-body text-muted-foreground">GitHub write access is required to edit or publish these notes.</p>}
       {r.writing && (
         <p className="mb-4 flex items-center gap-2 rounded-md border border-info/30 bg-info/10 px-3 py-2 text-body text-info">
           <Loader2 className="size-4 shrink-0 animate-spin motion-reduce:animate-none" /> Your agent rewrites the text for your users. This takes a few minutes; the page updates by itself.
@@ -307,7 +308,8 @@ export function Release({ id }: { id: number }) {
           size="sm"
           variant="danger"
           className="ml-auto"
-          disabled={busy}
+          disabled={busy || r.role !== "manage"}
+          title={r.role !== "manage" ? "Only the project creator or a repository admin can delete release notes" : undefined}
           onClick={() =>
             void (async () => {
               if (!confirm("Delete these release notes? The public page and its media go too.")) return;

@@ -18,8 +18,8 @@ function setup(gh?: unknown, persistent = false) {
   const server = createApp({ config, db, github: () => { if (!gh) throw new Error("no github in this test"); return gh as Github; }, githubReady: () => !!gh });
   const tobi = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
   const eve = db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
-  db.setRepos(tobi.id, [{ repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
-  db.setRepos(eve.id, [{ repo_id: 2, installation_id: 9, account: "evil", full_name: "evil/other", private: true, default_branch: "main" }]);
+  db.setRepos(tobi.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.setRepos(eve.id, [{ role: "read", repo_id: 2, installation_id: 9, account: "evil", full_name: "evil/other", private: true, default_branch: "main" }]);
   const shop = db.createProject({ owner_id: tobi.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
   const other = db.createProject({ owner_id: eve.id, installation_id: 9, repo: "evil/other", repo_id: 2, default_branch: "main" });
 
@@ -525,7 +525,7 @@ test("MCP setup: a new person goes from no repository to tested PRs, one next st
   assert.match((await call(token, "add_project", { repo: "acme/new" })).content[0].text, /cannot reach "acme\/new".*installations\/new/);
 
   // 2. The app is installed (the sign-in read the repositories): connect the tester.
-  db.setRepos(neu.id, [{ repo_id: 3, installation_id: 9, account: "acme", full_name: "acme/new", private: false, default_branch: "main" }, { repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.setRepos(neu.id, [{ role: "manage", repo_id: 3, installation_id: 9, account: "acme", full_name: "acme/new", private: false, default_branch: "main" }, { role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
   const repos = (await call(token, "list_repos")).structuredContent.repos;
   assert.deepEqual(repos.map((r: { repo: string; project: unknown }) => [r.repo, !!r.project]), [["acme/new", false], ["acme/shop", true]]);
   s = (await call(token, "setup_status")).structuredContent;
@@ -615,7 +615,7 @@ test("MCP setup: a new person goes from no repository to tested PRs, one next st
 test("MCP setup: a working tester stays when the person signs in another; key testers point to Settings", async () => {
   const { db, call } = setup(GH);
   const neu = db.upsertUser({ github_id: 3, login: "neu", name: null, avatar: null });
-  db.setRepos(neu.id, [{ repo_id: 3, installation_id: 9, account: "acme", full_name: "acme/new", private: false, default_branch: "main" }]);
+  db.setRepos(neu.id, [{ role: "manage", repo_id: 3, installation_id: 9, account: "acme", full_name: "acme/new", private: false, default_branch: "main" }]);
   const { token } = db.createToken(neu.id, "agent");
   db.setSetting("orchestrator", JSON.stringify({ kind: "ssh", parallel: 2, why: "", instance: "i", beat: new Date().toISOString() }));
 
@@ -777,4 +777,24 @@ test("OAuth scopes restrict discovery and calls, survive refresh, and preserve l
   const legacyBeforeSetup = await refresh(legacyRenewed.body.refresh_token);
   assert.equal((await call(legacyBeforeSetup.body.access_token, "start_pr_testing", { project: shop })).isError, true);
   assert.equal((await call(legacyBeforeSetup.body.access_token, "rerun", { run_id: run })).structuredContent.started, false, "legacy rerun access still follows the queued run");
+});
+
+test("MCP project writes respect the repository role even with a setup-enabled token", async () => {
+  const { db, tobi, eve, shop, run, call } = setup(GH);
+  const repo = db.repos(tobi.id)[0]!;
+  const { token } = db.createToken(eve.id, "agent");
+  for (const role of ["read", "run", "manage"] as const) {
+    db.setRepos(eve.id, [{ ...repo, role }, { ...repo, repo_id: 3, full_name: "acme/new", role }]);
+    const cases = [
+      ["add_project", { repo: "acme/new" }, role !== "manage"],
+      ["prepare_project", { project: shop }, role !== "manage"],
+      ["start_pr_testing", { project: shop }, role !== "manage"],
+      ["rerun", { run_id: run }, role === "read"],
+      ["rerun", { repo: repo.full_name, pr: 7 }, role === "read"],
+    ] as const;
+    for (const [name, args, denied] of cases) {
+      const result = await call(token, name, args);
+      assert.equal(/GitHub (write access|repository admin)/.test(result.content[0].text), denied, `${role} ${name}: ${result.content[0].text}`);
+    }
+  }
 });

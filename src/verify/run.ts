@@ -844,6 +844,8 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   }
 
   state.upDone = true;
+  // A copy can bind its port and time out before env.up returns.
+  if (!r.env.url.includes("$") && isCopyUrl(r.env.url)) state.url = r.env.url;
   save(ctx, state);
   const upError = await stepError({ name: "environment up", run: r.env.up }, "env.up");
   if (upError) return fail(upError);
@@ -855,6 +857,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   const url = expand(r.env.url, env(ctx));
   state.url = url;
   if (!isCopyUrl(url)) return failReadiness({ stage: "readiness", name: "env.url", code: "invalid-url", reason: "expected a valid copy URL after env.up" });
+  save(ctx, state);
   if (data) {
     const loaded = await loadData(ctx, r, state, data, stepTime());
     if (loaded) return fail(loaded);

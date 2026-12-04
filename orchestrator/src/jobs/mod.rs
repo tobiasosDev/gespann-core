@@ -116,7 +116,7 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
     let p = match ctx.db.project(job.project_id) {
         Ok(Some(p)) => p,
         Ok(None) => {
-            let _ = ctx.db.end_job(job.id, "failed", Some("project gone"));
+            let _ = ctx.db.finish_job(&job, "failed", Some("project gone"));
             return;
         }
         // The lease runs out and another pass picks the job up again.
@@ -239,8 +239,8 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
                         ctx.db.defer_ci(job, ms, &cx.public(&line))?;
                         false
                     }
-                    CiDecision::Skip { reason } => {
-                        ctx.db.skip_ci(job, &cx.public(&reason))?;
+                    CiDecision::Skip { reason, blocked, failed } => {
+                        ctx.db.skip_ci(job, &cx.public(&reason), blocked, failed.as_deref())?;
                         false
                     }
                     CiDecision::LegacyWait => {
@@ -304,6 +304,9 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
     // The error reaches the job log, the run page, the PR comment and MCP.
     let message = &cx.public(message);
     cx.log(&format!("✗ {message}"));
+    if !ctx.db.owns_job(job).unwrap_or(false) {
+        return;
+    }
     release_slots(cx).await;
     if job.kind == "run" && cx.stopped() {
         return finish(cx, "cancelled", None);
@@ -315,17 +318,18 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
     // The run's failure is stored before the job ends: an orchestrator that stops in between leaves no
     // run in progress. The report follows the end, as in TypeScript, so a UI that is down adds no
     // sandbox time.
-    let failed_run = match (job.kind == "run", job.run_id) {
-        (true, Some(run_id)) => ctx.db.run(run_id).ok().flatten().filter(|r| r.status != "done"),
-        _ => None,
+    let report = if job.kind == "run" && job.run_id.is_some_and(|id| ctx.db.run(id).ok().flatten().is_some()) {
+        let fields = [("status", db::text("failed")), ("outcome", db::text("FAIL")), ("error", db::text(error.clone())), ("finished", db::text(db::now()))];
+        match ctx.db.update_live_run(job, &fields) {
+            Ok(true) => Some(serde_json::json!({ "runId": job.run_id, "jobId": job.id }).to_string()),
+            Ok(false) if cx.stopped() => return finish(cx, "cancelled", None),
+            Ok(false) => None,
+            Err(e) => return crate::log("error", &format!("job {}: could not save its failure: {e:#}", job.id)),
+        }
+    } else {
+        None
     };
-    if let Some(run) = &failed_run {
-        let _ = ctx.db.update_run(run.id, &[("status", db::text("failed")), ("outcome", db::text("FAIL")), ("error", db::text(error.clone())), ("finished", db::text(db::now()))]);
-    }
-    // The report goes into the outbox with the job's end, so an orchestrator that stops right after
-    // still reports it, and a UI that is down adds no sandbox time.
-    let report = failed_run.map(|run| serde_json::json!({ "runId": run.id, "jobId": job.id }).to_string());
-    if let Err(e) = ctx.db.finish_job_and(job.id, "failed", Some(&error), report.as_deref().map(|r| ("report", r))) {
+    if let Err(e) = ctx.db.finish_job_and(job, "failed", Some(&error), report.as_deref().map(|r| ("report", r))) {
         crate::log("error", &format!("job {}: could not end it: {e:#}", job.id));
     }
 }
@@ -355,34 +359,66 @@ async fn admit(cx: &Cx<'_>) -> Result<bool> {
 /// Ends the job and queues "ended" for the UI in one transaction, so the server module hears of every
 /// job that held a sandbox, also when the UI is down right now or the orchestrator stops in between.
 fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
-    if let Err(e) = cx.ctx.db.finish_job(cx.job.id, status, error) {
+    if let Err(e) = cx.ctx.db.finish_job(cx.job, status, error) {
         crate::log("error", &format!("job {}: could not end it: {e:#}", cx.job.id));
     }
 }
 
-/// Frees the job's sandboxes, stopped first, also when the job failed halfway. A fork run's sandbox is
-/// deleted instead: on every way a job ends (done, failed, cancelled, after a takeover) it comes here,
-/// and the periodic sweep retries cleanup for any fork sandbox left after a job ends.
+/// Only a confirmed stop returns a slot to the pool. A fork slot must be deleted.
 async fn release_slots(cx: &Cx<'_>) {
-    let db = &cx.ctx.db;
-    let scope = cx.ctx.sandbox_scope_of(cx.sb()).ok();
-    for s in db.slots(cx.job.project_id).unwrap_or_default().into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
-        if s.provider.is_some() && s.provider != scope {
-            continue;
-        }
-        boxes::stop_id(cx, &s.sandbox_id).await;
-        if s.fork {
-            match cx.sb().remove(&s.sandbox_id).await {
-                Ok(()) => {
-                    let _ = db.drop_slot_if(s.id, &s.sandbox_id);
-                    cx.log(&format!("deleted sandbox {}: it was this fork run's alone", s.sandbox_id));
+    if !cx.ctx.db.owns_job(cx.job).unwrap_or(false) {
+        return;
+    }
+    let result = async {
+        let db = &cx.ctx.db;
+        let scope = cx.ctx.sandbox_scope_of(cx.sb())?;
+        for s in db.slots(cx.job.project_id)?.into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
+            if s.provider.as_ref().is_some_and(|provider| provider != &scope) {
+                continue;
+            }
+            if s.fork {
+                // Preserve any recorded SSH teardown prerequisite for the retry worker.
+                if !db.slot_needs_teardown(s.id, &s.sandbox_id)? {
+                    boxes::retire_fork(cx, &s).await?;
                 }
-                // Kept, marked as a fork's: never handed to another job, and retried by the cleanup sweep.
-                Err(e) => cx.log(&format!("✗ could not delete sandbox {} of this fork run yet; the cleanup sweep will retry: {e:#}", s.sandbox_id)),
+            } else {
+                boxes::stop_slot(cx, &s).await?;
             }
         }
+        db.release_slots(cx.job.id)
+    }.await;
+    if let Err(e) = result {
+        cx.log(&format!("✗ could not release the job's sandboxes: {e:#}"));
     }
-    let _ = db.release_slots(cx.job.id);
+}
+
+pub(crate) const SLOT_CLEANUP_ATTEMPTS: u32 = 3;
+
+pub(crate) const SSH_CLEANUP_ACTION: &str =
+    "Ask the operator to clear leftover processes, containers and occupied ports, and fix any failing recipe teardown.";
+
+/// Retry quarantined sandboxes outside the queue, even if their slot is gone.
+pub async fn sweep_sandboxes(ctx: &Ctx) {
+    use futures::{stream, StreamExt};
+    let work = match ctx.db.claim_slot_cleanups() {
+        Ok(work) => work,
+        Err(e) => return crate::log("error", &format!("could not list sandboxes awaiting cleanup: {e:#}")),
+    };
+    stream::iter(work).for_each_concurrent(4, |(work, attempts)| async move {
+        if let Err(e) = boxes::retry_slot_cleanup(ctx, &work, attempts >= SLOT_CLEANUP_ATTEMPTS).await {
+            if let Err(e) = ctx.db.retry_slot_cleanup_later(&work, attempts) {
+                crate::log("error", &format!("could not reschedule cleanup of {}: {e:#}", work.sandbox_id));
+            }
+            let (level, action) = if attempts < SLOT_CLEANUP_ATTEMPTS {
+                ("warn", "Sandbox remains quarantined. Cleanup will retry.")
+            } else if work.provider.ends_with(":ssh") {
+                ("error", "SSH host degraded. New jobs for this project fail until cleanup is confirmed. Check the sandbox for leftover processes, containers, occupied ports and failing recipe teardown.")
+            } else {
+                ("error", "Sandbox remains quarantined. Deletion will retry with the original provider.")
+            };
+            crate::log(level, &format!("sandbox {} on {}: {e:#}. {action}", work.sandbox_id, work.provider));
+        }
+    }).await;
 }
 
 /// The worker spawns `process` on the runtime, so its future has to be Send.

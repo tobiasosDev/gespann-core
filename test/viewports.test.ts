@@ -32,7 +32,7 @@ test("API: the project's screen sizes are saved in preset order; unknown sizes a
   const server = createApp({ config: loadConfig({ DATA_DIR: "/tmp/gespann-test-data" }), db, github: () => { throw new Error("no github"); }, githubReady: () => false });
   const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
   const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "tobi/a", repo_id: 11, default_branch: "main" });
-  db.setRepos(u.id, [{ repo_id: 11, installation_id: 9, account: "tobi", full_name: "tobi/a", private: false, default_branch: "main" }]);
+  db.setRepos(u.id, [{ role: "read", repo_id: 11, installation_id: 9, account: "tobi", full_name: "tobi/a", private: false, default_branch: "main" }]);
   db.createSession("s".repeat(64), u.id);
   const h = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1", "Content-Type": "application/json" };
   const get = async () => (await server.request(`/api/projects/${id}`, { headers: h })).json();

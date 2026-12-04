@@ -1,4 +1,6 @@
+import type { CiDecision } from "./jobs.ts";
 import { TIMING_SCHEMA, waitPhase } from "./timings.ts";
+import type { ProjectRole } from "./roles.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -40,6 +42,8 @@ export interface User {
   avatar: string | null;
   /** When GitHub last reported this user's repositories (sign-in). */
   repos_synced?: string | null;
+  repos_dirty?: string | null;
+  repos_outage?: number;
   /** Where gespann sends this user's mail; null until a sign-in brought one or the user confirmed one. */
   email?: string | null;
   /** Who vouched for `email`: `github`, another sign-in's id, or `user` (confirmed by a link in a mail). */
@@ -61,7 +65,20 @@ export interface AlertStreak {
   mailed: number;
 }
 
+export const REPO_MAX_AGE = 5 * 60_000;
+export const REPO_READ_GRACE = 60 * 60_000;
+
+// Check expiry inside grant queries as well, including callers outside HTTP middleware.
+function readableGrants(alias: string) {
+  return `${alias}.repos_synced > ? and (${alias}.repos_outage = 1 or ${alias}.repos_synced > ?)`;
+}
+function readCutoffs() {
+  const at = Date.now();
+  return [new Date(at - REPO_READ_GRACE).toISOString(), new Date(at - REPO_MAX_AGE).toISOString()];
+}
+
 export interface UserRepo {
+  role: ProjectRole | null;
   repo_id: number;
   installation_id: number;
   account: string;
@@ -134,6 +151,7 @@ export interface Job {
   restarts: number;
   /** When the server running it last said it still does; a stale beat means that server is gone. */
   heartbeat: string | null;
+  owner?: string | null;
   /** JSON [[sandboxId, processId], ...]: the background commands it started, stopped when it starts again. */
   procs: string;
   /** Set while a run waits for its PR's other checks: not taken before then. Null: starts as soon as there is room. */
@@ -227,6 +245,8 @@ export interface Release {
 
 /** The lite user's `github_id`: GitHub numbers its users from 1, so it never meets a real account. */
 export const LITE_GITHUB_ID = 0;
+
+export const MAX_PUBLICATION_ATTEMPTS = 12;
 
 const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
@@ -460,6 +480,15 @@ export class Db {
         update webhook_deliveries set created = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') where id = new.id;
       end;
       create index if not exists webhook_retention on webhook_deliveries(created) where due is null`);
+    const role = this.sql.prepare("select dflt_value from pragma_table_info('user_repos') where name = 'role'").get();
+    if (!role) this.sql.exec("alter table user_repos add column role text");
+    else if (role.dflt_value === "'read'") {
+      // The earlier default made old grants indistinguishable from confirmed readers.
+      this.sql.exec(`alter table user_repos rename column role to old_role;
+        alter table user_repos add column role text;
+        update user_repos set role = old_role where old_role in ('run','manage');
+        alter table user_repos drop column old_role`);
+    }
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
@@ -470,6 +499,8 @@ export class Db {
       ["codex_account", "text"],
       ["codex_model", "text"],
       ["repos_synced", "text"],
+      ["repos_dirty", "text"],
+      ["repos_outage", "integer not null default 0"],
       ["max_jobs", "integer"],
       ["job_cap", "integer"],
       ["job_priority", "integer"],
@@ -544,6 +575,24 @@ export class Db {
     if (!ucols.has("merged_base_ref")) this.sql.exec("alter table pulls add column merged_base_ref text");
     if (!rcols.has("branch")) this.sql.exec("alter table runs add column branch text");
     if (!rcols.has("summary")) this.sql.exec("alter table runs add column summary text");
+    const pubCols = this.all<{ name: string }>("pragma table_info(run_publications)");
+    if (!pubCols.some((c) => c.name === "revision")) this.sql.exec("alter table run_publications add column revision integer not null default 0");
+    // Both the Rust worker and the web process write terminal states. The publication intent
+    // commits in the same SQLite transaction as the verdict, even if the worker dies before HTTP.
+    // Replace the existing trigger atomically so older databases get the new retry behavior.
+    this.sql.exec(`
+      drop trigger if exists publish_final_run;
+      create trigger publish_final_run after update of status on runs
+      when old.status != new.status and new.status in ('done', 'failed', 'cancelled')
+        and new.branch is null
+      begin
+        insert into run_publications (run_id, revision) values (new.id, 1)
+          on conflict(run_id) do update set
+            revision = revision + 1,
+            tries = case when due = '9999' then 0 else tries end,
+            error = case when due = '9999' then null else error end,
+            due = case when due = '9999' then '' else due end;
+      end`);
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
     if (!hcols.has("target_branch")) this.sql.exec("alter table holds add column target_branch text");
     if (!hcols.has("comment_id")) this.sql.exec("alter table holds add column comment_id integer");
@@ -839,7 +888,7 @@ export class Db {
     ).run(provider, subject, userId, email, now()).changes) > 0;
   }
 
-  /** The user's GitHub token, sealed; kept only on instances with other sign-ins, to re-read repositories. */
+  /** The user's GitHub token, sealed for repository access checks. */
   githubToken(userId: number): string | null {
     return this.one<{ github_token: string | null }>("select github_token from users where id = ?", userId)?.github_token ?? null;
   }
@@ -853,23 +902,75 @@ export class Db {
     return Number(this.sql.prepare("update users set github_token = ? where id = ? and github_token = ?").run(to, userId, from).changes) > 0;
   }
 
-  /** The repositories this user can access through the app, as GitHub reported at sign-in. */
-  setRepos(userId: number, list: UserRepo[]): void {
-    this.run("delete from user_repos where user_id = ?", userId);
-    this.run("update users set repos_synced = ? where id = ?", now(), userId);
-    for (const r of list) {
-      this.run(
-        "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch) values (?, ?, ?, ?, ?, ?, ?)",
-        userId,
-        r.repo_id,
-        r.installation_id,
-        r.account,
-        r.full_name,
-        r.private ? 1 : 0,
-        r.default_branch,
-      );
-      this.reconcileRepo(r);
+  /** Atomically replace the complete grant list after a successful GitHub read. */
+  setRepos(userId: number, list: UserRepo[], snapshot?: { revision?: string; previous?: string | null; dirty?: string | null; started: number }): void {
+    this.sql.exec("begin immediate");
+    try {
+      const user = this.user(userId);
+      if (snapshot && (snapshot.dirty !== user?.repos_dirty || snapshot.revision !== this.setting("access_revision") || snapshot.previous !== user?.repos_synced || Date.now() - snapshot.started >= REPO_MAX_AGE)) {
+        throw new Error("Repository access changed during the check. Try again.");
+      }
+      this.run("delete from user_repos where user_id = ?", userId);
+      this.run("update users set repos_synced = ?, repos_dirty = null, repos_outage = 0 where id = ?", snapshot ? new Date(snapshot.started).toISOString() : now(), userId);
+      for (const r of list) {
+        this.run(
+          "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch, role) values (?, ?, ?, ?, ?, ?, ?, ?)",
+          userId,
+          r.repo_id,
+          r.installation_id,
+          r.account,
+          r.full_name,
+          r.private ? 1 : 0,
+          r.default_branch,
+          r.role ?? null,
+        );
+        this.reconcileRepo(r);
+      }
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
     }
+  }
+
+  invalidateAccess(): void {
+    this.setSetting("access_revision", randomBytes(16).toString("hex"));
+  }
+
+  /** The deletion and refresh marker must become visible together, including to other server processes. */
+  removeMember(githubId: number, scope?: { repoId?: number; installation?: number; account?: string }): void {
+    const user = this.one<User>("select * from users where github_id = ?", githubId);
+    if (!user) return;
+    this.sql.exec("begin immediate");
+    try {
+      this.run("update users set repos_dirty = ? where id = ?", randomBytes(16).toString("hex"), user.id);
+      this.run("delete from user_repos where user_id = ? and (? is null or repo_id = ?) and (? is null or installation_id = ?) and (? is null or account = ? collate nocase)",
+        user.id, scope?.repoId ?? null, scope?.repoId ?? null, scope?.installation ?? null, scope?.installation ?? null, scope?.account ?? null, scope?.account ?? null);
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  privatizeRepo(repoId: number): void {
+    this.sql.exec("begin immediate");
+    try {
+      this.invalidateAccess();
+      this.run("update users set repos_dirty = ? where id in (select user_id from user_repos where repo_id = ?)", randomBytes(16).toString("hex"), repoId);
+      this.run("delete from user_repos where repo_id = ?", repoId);
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  revokeUserAccess(githubId: number): void {
+    this.removeMember(githubId);
+    this.run("delete from sessions where user_id = (select id from users where github_id = ?)", githubId);
+    this.run("delete from api_tokens where user_id = (select id from users where github_id = ?)", githubId);
+    this.run("update users set github_token = null, repos_synced = null where github_id = ?", githubId);
   }
 
   /** GitHub identified the repository by id. Its old name may already belong to another repo. */
@@ -885,6 +986,7 @@ export class Db {
   }
 
   disconnectInstallation(installation: number, repoId: number | null): void {
+    this.invalidateAccess();
     this.run("delete from user_repos where installation_id = ? and (? is null or repo_id = ?)", installation, repoId, repoId);
     this.run("update projects set installation_id = 0, private = 1 where installation_id = ? and (? is null or repo_id = ?)", installation, repoId, repoId);
   }
@@ -896,7 +998,23 @@ export class Db {
   }
 
   repos(userId: number): UserRepo[] {
-    return this.all<UserRepo>("select repo_id, installation_id, account, full_name, private, default_branch from user_repos where user_id = ? order by account, full_name", userId);
+    return this.all<UserRepo>(`select repo_id, installation_id, account, full_name, private, default_branch, role from user_repos where user_id = ? and exists (select 1 from users u where u.id = user_id and ${readableGrants("u")}) order by account, full_name`, userId, ...readCutoffs());
+  }
+
+  /** Candidates for an independent GitHub check. These may already have expired. */
+  grantCandidates(userId: number) {
+    return this.all<Pick<UserRepo, "repo_id" | "installation_id">>("select repo_id, installation_id from user_repos where user_id = ?", userId);
+  }
+
+  unknownGrant(userId: number, repoId: number): UserRepo | undefined {
+    return this.one<UserRepo>("select * from user_repos where user_id = ? and repo_id = ? and role is null", userId, repoId);
+  }
+
+  cacheGrant(userId: number, repo: UserRepo, role: ProjectRole | null): void {
+    const where = "where user_id = ? and repo_id = ? and installation_id = ? and full_name = ? and role is null";
+    const keys = [userId, repo.repo_id, repo.installation_id, repo.full_name] as const;
+    if (role === null) this.run("delete from user_repos " + where, ...keys);
+    else this.run("update user_repos set role = ? " + where, role, ...keys);
   }
 
   /** The one user of a lite instance (login `local`), created when missing. */
@@ -911,9 +1029,10 @@ export class Db {
    */
   projects(userId: number): Project[] {
     return this.all<Project>(
-      "select p.* from projects p where (p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r where r.repo_id = p.repo_id and r.user_id = ?)) order by p.repo",
+      `select p.* from projects p where (p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r join users u on u.id = r.user_id where r.repo_id = p.repo_id and r.user_id = ? and ${readableGrants("u")})) order by p.repo`,
       userId,
       userId,
+      ...readCutoffs(),
     );
   }
 
@@ -931,8 +1050,14 @@ export class Db {
   }
 
   canSee(userId: number, p: Project): boolean {
-    if (p.source !== null) return p.owner_id === userId;
-    return !!this.one("select 1 from user_repos where user_id = ? and repo_id = ?", userId, p.repo_id);
+    return this.projectRole(userId, p) !== null;
+  }
+
+  projectRole(userId: number, p: Project): ProjectRole | null {
+    if (p.source !== null) return p.owner_id === userId ? "manage" : null;
+    const grant = this.one<{ role: ProjectRole | null }>(`select role from user_repos r join users u on u.id = r.user_id where user_id = ? and repo_id = ? and ${readableGrants("u")}`, userId, p.repo_id, ...readCutoffs());
+    if (!grant) return null;
+    return p.owner_id === userId ? "manage" : (grant.role ?? "read");
   }
 
   /** The lite project of the git repository at this path. */
@@ -1040,9 +1165,10 @@ export class Db {
 
   /** Queues the one-time setup for projects that never had one: it needs nothing from the user but a ready agent. */
   autoSetup(ownerId: number): void {
-    if (!this.agentReady(ownerId)) return;
+    if (!this.agentReady(ownerId) || !(Date.parse(this.user(ownerId)?.repos_synced ?? "") > Date.now() - REPO_MAX_AGE)) return;
     // Lite projects prepare their environment in their first run (no separate setup job).
-    for (const p of this.all<Project>("select * from projects where owner_id = ? and setup = 'none' and source is null", ownerId)) {
+    for (const p of this.projects(ownerId)) {
+      if (p.owner_id !== ownerId || p.setup !== "none" || p.source) continue;
       this.updateProject(p.id, { setup: "queued", setup_error: null });
       this.enqueue(p.id, "setup");
     }
@@ -1086,7 +1212,7 @@ export class Db {
     return this.all<RunningBox>(
       `select j.id as job_id, j.kind, j.project_id, p.repo, r.pr, (select s.sandbox_id from slots s where s.job_id = j.id order by s.id limit 1) as sandbox_id, j.started
          from jobs j join projects p on p.id = j.project_id left join runs r on r.id = j.run_id
-        where p.owner_id = ? and j.status = 'running' and j.started is not null order by j.started, j.id`,
+        where p.owner_id = ? and (p.source is not null or exists (select 1 from user_repos r where r.user_id = p.owner_id and r.repo_id = p.repo_id)) and j.status = 'running' and j.started is not null order by j.started, j.id`,
       userId,
     );
   }
@@ -1165,9 +1291,29 @@ export class Db {
     return new Set(this.all<{ run_id: number }>("select run_id from jobs where project_id = ? and status = 'queued' and run_id is not null and not_before is not null and waiting is null", projectId).map((j) => j.run_id));
   }
 
-  /** Puts a running job that has not touched a sandbox back into the queue until `until`; the wait is no sandbox time. */
-  deferJob(id: number, until: string): void {
-    this.run("update jobs set status = 'queued', started = null, heartbeat = null, not_before = ?, waiting = null where id = ? and status = 'running'", until, id);
+  ownsCiJob(job: Job): boolean {
+    const current = this.job(job.id);
+    return !!current && current.status === "running" && current.run_id === job.run_id
+      && current.started === job.started && current.restarts === job.restarts && current.owner === job.owner;
+  }
+
+  /** The previous worker expects the server to apply decisions under its original claim. */
+  applyLegacyCi(job: Job, step: Exclude<CiDecision, { kind: "go" }>): boolean {
+    return this.write(() => {
+      if (!this.ownsCiJob(job) || job.run_id === null) return false;
+      const run = this.run_(job.run_id);
+      if (step.kind === "skip" && run?.status === "done" && (run.outcome === "SKIP" || run.outcome === "BLOCKED")) return true;
+      if (run?.status !== "queued") return false;
+      if (step.kind === "wait") {
+        if (!this.job(job.id)?.log.trimEnd().split("\n").at(-1)?.endsWith(step.line)) this.appendLog(job.id, step.line);
+        this.run("update jobs set status = 'queued', started = null, heartbeat = null, not_before = ?, waiting = null where id = ?",
+          new Date(Date.now() + step.ms).toISOString(), job.id);
+      } else {
+        this.updateRun(run.id, { status: "done", outcome: step.blocked ? "BLOCKED" : "SKIP", error: step.reason, ci_failed: step.failed ? JSON.stringify(step.failed) : null, finished: now() });
+        this.appendLog(job.id, `${step.blocked ? "blocked" : "skipped"}: ${step.reason}`);
+      }
+      return true;
+    });
   }
 
   ciRevision(repoId: number, head: string): number {
@@ -1307,17 +1453,20 @@ export class Db {
     this.run("update run_publications set due = '' where run_id = ? and tries = ?", id, tries);
   }
 
-  takeRunPublication(id: number): { tries: number } | undefined {
-    return this.one<{ tries: number }>("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? and not exists (select 1 from gate_check_writes where run_id = run_publications.run_id) returning tries", new Date(Date.now() + 120_000).toISOString(), id, now());
+  takeRunPublication(id: number): { tries: number; revision: number } | undefined {
+    const at = now();
+    this.run("update run_publications set due = '9999', error = ? where run_id = ? and tries >= ? and due <= ?",
+      `GitHub publication stopped after ${MAX_PUBLICATION_ATTEMPTS} attempts. Rerun the test to try again.`, id, MAX_PUBLICATION_ATTEMPTS, at);
+    return this.one("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? and not exists (select 1 from gate_check_writes where run_id = run_publications.run_id) returning tries, revision", new Date(Date.now() + 120_000).toISOString(), id, at);
   }
 
   ownsRunPublication(id: number, tries: number): boolean {
-    return !!this.one("select 1 from run_publications where run_id = ? and tries = ? and due > ?", id, tries, now());
+    return !!this.one("select 1 from run_publications where run_id = ? and tries = ? and due != '9999' and due > ?", id, tries, now());
   }
 
   setPublicationCheck(id: number, tries: number, previous: number | null, checkId: number | null): void {
     this.run(`update runs set check_run_id = ? where id = ? and check_run_id is ?
-      and exists (select 1 from run_publications where run_id = ? and tries = ? and due > ?)`,
+      and exists (select 1 from run_publications where run_id = ? and tries = ? and due != '9999' and due > ?)`,
     checkId, id, previous, id, tries, now());
   }
 
@@ -1327,16 +1476,21 @@ export class Db {
     run.id, run.project_id, run.pr, run.head, run.id);
   }
 
-  finishRunPublication(id: number, tries: number, status: Run["status"]): void {
+  finishRunPublication(id: number, attempt: { tries: number; revision: number }): void {
     this.write(() => {
-      this.run("delete from run_publications where run_id = ? and tries = ? and due != '' and (select status from runs where id = ?) = ?", id, tries, id, status);
-      this.run("update run_publications set due = '' where run_id = ? and tries = ?", id, tries);
+      this.run("delete from run_publications where run_id = ? and tries = ? and revision = ? and due != '9999' and due > ?", id, attempt.tries, attempt.revision, now());
+      // A terminal transition happened while this attempt was publishing a queued check.
+      this.run("update run_publications set due = '' where run_id = ? and tries = ? and revision != ? and due != '9999' and due > ?", id, attempt.tries, attempt.revision, now());
     });
   }
 
-  retryRunPublication(id: number, tries: number, error: string): void {
+  retryRunPublication(id: number, tries: number, error: string, blocked: boolean): void {
     const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
-    this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ?", new Date(Date.now() + delay).toISOString(), error.slice(0, 400), id, tries);
+    this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ? and due != '9999' and due > ?", blocked ? "9999" : new Date(Date.now() + delay).toISOString(), error, id, tries, now());
+  }
+
+  publicationError(id: number): string | null {
+    return this.one<{ error: string | null }>("select error from run_publications where run_id = ? and due = '9999'", id)?.error ?? null;
   }
 
   createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null }): number {
@@ -1533,7 +1687,15 @@ export class Db {
   }
 
   /** Consumes the grant and issues tokens together under the SQLite write lock. */
-  exchangeOAuthGrant(code: string, client: string, redirect: string, challenge: string | null, requested?: OAuthScope): OAuthTokens | "unknown" | "redirect" | "verifier" | "scope" {
+  oauthGrantUser(code: string, client: string, challenge: string): User | undefined {
+    const grant = this.one<{ user_id: number }>(
+      "select user_id from oauth_grants where hash = ? and client = ? and challenge = ? and expires > ?",
+      tokenHash(code), client, challenge, Date.now(),
+    );
+    return grant ? this.user(grant.user_id) : undefined;
+  }
+
+  exchangeOAuthGrant(code: string, client: string, redirect: string, challenge: string | null, requested: OAuthScope | undefined, allowedUserId: number | undefined): OAuthTokens | "unknown" | "redirect" | "verifier" | "scope" | "access" {
     return this.oauthWrite(() => {
       const grant = this.one<{ user_id: number; client: string; name: string; redirect: string; challenge: string; expires: number; scope: OAuthScope }>(
         "delete from oauth_grants where hash = ? returning user_id, client, name, redirect, challenge, expires, scope",
@@ -1543,6 +1705,7 @@ export class Db {
       if (redirect && redirect !== grant.redirect) return "redirect";
       if (challenge !== grant.challenge) return "verifier";
       if (requested && requested !== grant.scope) return "scope";
+      if (grant.user_id !== allowedUserId) return "access";
       return this.createOAuthToken(grant.user_id, client, grant.name, grant.scope);
     });
   }
@@ -1580,6 +1743,10 @@ export class Db {
     const refresh = refreshToken(id, family);
     this.run("update api_tokens set refresh_hash = ?, family = ? where id = ?", tokenHash(refresh), tokenHash(family), id);
     return { access, refresh, scope };
+  }
+
+  oauthRefreshUser(raw: string, client: string): User | undefined {
+    return this.one<User>("select u.* from users u join api_tokens t on u.id = t.user_id where t.refresh_hash = ? and t.client = ? and t.expires >= ?", tokenHash(raw), client, new Date(Date.now() - REFRESH_DAYS * 86_400_000).toISOString());
   }
 
   /**

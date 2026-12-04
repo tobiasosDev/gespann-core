@@ -14,6 +14,8 @@ fi
 # A stopped sandbox starts again before every job: leftovers of the last start would block both.
 find /run /var/run -maxdepth 2 \( -name 'docker*.pid' -o -name 'containerd*.pid' \) -delete 2>/dev/null
 rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+# The previous container process namespace is gone. Keep the requested size, clear its old display handle.
+rm -f /home/user/.gespann-display{,.pid,.size,.n}
 
 dockerd > /var/log/dockerd.log 2>&1 &
 engine=$!

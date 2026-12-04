@@ -1,4 +1,5 @@
 import { Timeline } from "../components/Timeline.tsx";
+import { canRun } from "../api.ts";
 import { ChevronLeft, ChevronRight, CircleDot, Database, ExternalLink, Flag, Image, ListChecks, Play, Plug, RotateCw, SquareTerminal } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
 import { ago, api, attempt, changeLabel, duration, type Check, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
@@ -583,7 +584,7 @@ export function Run({ id }: { id: number }) {
               {fakes.map((a) => a.about).join(", ")}.{" "}
               {r.fork ? (
                 <>The PR comes from a fork, and gespann never hands the project's keys to code from a fork.</>
-              ) : (
+              ) : r.role !== "manage" ? "Ask a project manager to store a key." : (
                 <>
                   <Link to={`/projects/${r.project.id}/setup?access=${fakes[0]?.name ?? ""}`} className="text-info hover:underline">
                     Store a key
@@ -723,7 +724,8 @@ export function Run({ id }: { id: number }) {
               Pull request <ExternalLink className="size-3.5" />
             </LinkButton>
           )}
-          {!live && (
+          {!live && !canRun(r.role) && <span className="text-small text-muted-foreground">GitHub write access is required to rerun.</span>}
+          {!live && canRun(r.role) && (
             <Button
               size="sm"
               variant="outline"
@@ -784,6 +786,7 @@ export function Run({ id }: { id: number }) {
         <Card className="mb-4 px-4 py-3 text-body">{r.tracker_notice}</Card>
       )}
       {r.error && <Log text={r.error} className="mb-4 border-bad/40 text-bad" />}
+      {r.publicationError && <Log text={r.publicationError} className="mb-4 border-bad/40 text-bad" />}
       {r.verdict?.problems.length ? (
         <Card className="mb-4 border-bad/40">
           <CardHeader title="Verdict rejected" description="The tester's verdict broke the rules, so the run counts as FAIL." />

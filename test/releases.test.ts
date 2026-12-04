@@ -22,7 +22,7 @@ function setup() {
   const db = new Db(":memory:");
   const server = createApp({ config, db, github: () => { throw new Error("no github in this test"); }, githubReady: () => false });
   const u = db.upsertUser({ github_id: 1, login: "tobi", name: "T", avatar: null });
-  db.setRepos(u.id, [{ repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.setRepos(u.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
   db.createSession("s".repeat(64), u.id);
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
   let n = 0;
@@ -180,6 +180,7 @@ test("release notes: merged PRs of the period become features with their passing
 
     // Someone without access to the project sees nothing.
     const eve = s.db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
+    s.db.setRepos(eve.id, []);
     s.db.createSession("e".repeat(64), eve.id);
     const asEve = { Cookie: `gs=${"e".repeat(64)}`, "x-gespann": "1" };
     assert.equal((await s.server.request(`/api/releases/${id}`, { headers: asEve })).status, 404);

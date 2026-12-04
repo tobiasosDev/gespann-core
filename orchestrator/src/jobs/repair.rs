@@ -77,7 +77,7 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
         Err(e) => {
             cx.log(&format!("✗ could not fix the copy: {e:#}. The result of the first test stands."));
             let _ = tear_down(cx, b, "repair.undo.teardown", None).await;
-            if saved {
+            if saved && !cx.ctx.db.slot_needs_teardown(b.slot.id, &b.id)? {
                 let _ = cx
                     .jr
                     .step("repair.restore", || async move {
@@ -85,6 +85,10 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
                         Ok(())
                     })
                     .await;
+            }
+            if cx.ctx.db.slot_needs_teardown(b.slot.id, &b.id)? {
+                // A teardown retry needs the checkout that ran the recipe.
+                return Ok(None);
             }
             None
         }
@@ -317,13 +321,15 @@ pub(crate) async fn keep_fixed(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, bas
         Err(e) => {
             cx.log(&format!("✗ the fixed recipe is not kept for the project: {e:#}. This run's result stands."));
             let _ = tear_down(cx, b, "repair.undo.teardown", None).await;
-            let _ = cx
-                .jr
-                .step("repair.restore", || async move {
-                    let _ = sb.exec(&b.id, &format!("rm -rf {} && cp -a {backup} {}", b.project, b.project), 120).await;
-                    Ok(())
-                })
-                .await;
+            if !db.slot_needs_teardown(b.slot.id, &b.id)? {
+                let _ = cx
+                    .jr
+                    .step("repair.restore", || async move {
+                        let _ = sb.exec(&b.id, &format!("rm -rf {} && cp -a {backup} {}", b.project, b.project), 120).await;
+                        Ok(())
+                    })
+                    .await;
+            }
         }
     }
     Ok(())

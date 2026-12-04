@@ -196,9 +196,10 @@ test("GET /api/projects/:id/report: the project's report for a week, only for th
   const w = world();
   seed(w);
   const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-report-")), SESSION_SECRET: "report-test-secret-report-test-secret", BASE_URL: BASE });
-  w.db.setRepos(w.u.id, [{ repo_id: 1, installation_id: 1, account: "acme", full_name: "acme/shop", private: 1, default_branch: "main" }]);
+  w.db.setRepos(w.u.id, [{ role: "read", repo_id: 1, installation_id: 1, account: "acme", full_name: "acme/shop", private: 1, default_branch: "main" }]);
   w.db.createSession("s".repeat(64), w.u.id);
   const other = w.db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
+  w.db.setRepos(other.id, []);
   w.db.createSession("e".repeat(64), other.id);
   const server = createApp({ config, db: w.db, github: () => ({}) as Github, githubReady: () => false, mailer: fakeMailer() });
   const get = (path: string, sid = "s") => server.request(path, { headers: { Cookie: `gs=${sid.repeat(64)}` } });

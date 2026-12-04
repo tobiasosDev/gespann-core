@@ -24,12 +24,22 @@ export class GithubError extends Error {
   readonly status: number;
   readonly headers?: Headers;
   readonly rateLimited: boolean;
+  get throttled(): boolean {
+    return this.status === 403 && (this.headers?.get("x-ratelimit-remaining") === "0" || this.headers?.has("retry-after") === true);
+  }
   constructor(status: number, message: string, headers?: Headers, rateLimited = false) {
     super(`GitHub ${status}: ${message}`);
     this.status = status;
     this.headers = headers;
     this.rateLimited = rateLimited;
   }
+}
+
+class InvalidGithubResponse extends GithubError {}
+
+export function githubUnavailable(err: unknown): boolean {
+  return err instanceof GithubError ? !(err instanceof InvalidGithubResponse) && err.status >= 500 && err.status < 600 :
+    (err instanceof TypeError && (err.message === "fetch failed" || (err.message === "terminated" && !!err.cause))) || (err instanceof Error && err.name === "TimeoutError");
 }
 
 async function request<T>(token: string, method: string, path: string, body?: unknown, fetchImpl: typeof fetch = fetch, signal?: AbortSignal, onResponse?: (headers: Headers) => void): Promise<T> {
@@ -308,14 +318,14 @@ export class Github {
   }
 
   /** A new user token for a refresh token. GitHub accepts each refresh token once. */
-  async refreshUserToken(refresh: string): Promise<UserToken> {
-    return this.userToken({ grant_type: "refresh_token", refresh_token: refresh });
+  async refreshUserToken(refresh: string, signal?: AbortSignal): Promise<UserToken> {
+    return this.userToken({ grant_type: "refresh_token", refresh_token: refresh }, signal);
   }
 
-  private async userToken(grant: Record<string, string>): Promise<UserToken> {
+  private async userToken(grant: Record<string, string>, signal?: AbortSignal): Promise<UserToken> {
     const res = await this.fetchImpl("https://github.com/login/oauth/access_token", {
       method: "POST",
-      signal: githubRequestSignal(),
+      signal: githubRequestSignal(signal),
       headers: { Accept: "application/json", "Content-Type": "application/json", "User-Agent": "gespann" },
       body: JSON.stringify({ client_id: this.app.clientId, client_secret: this.app.clientSecret, ...grant }),
     });
@@ -328,14 +338,14 @@ export class Github {
     const text = (v: unknown) => (typeof v === "string" && v ? v : null);
     if (!res.ok) throw new GithubError(res.status, text(r.error_description) ?? "token endpoint failed");
     if (text(r.error)) throw new GithubError(400, text(r.error_description) ?? text(r.error) ?? "");
-    // An unreadable or incomplete answer is an outage too, not a refusal.
+    // A malformed success confirms neither a token refusal nor a service outage.
     const access = text(r.access_token);
-    if (!access || (r.refresh_token !== undefined && !text(r.refresh_token))) throw new GithubError(502, "no usable token in GitHub's answer");
+    if (!access || (r.refresh_token !== undefined && !text(r.refresh_token))) throw new InvalidGithubResponse(502, "no usable token in GitHub's answer");
     return { access, refresh: text(r.refresh_token) };
   }
 
-  async user(userToken: string): Promise<{ id: number; login: string; name: string | null; avatar_url: string; email?: string | null }> {
-    return request(userToken, "GET", "/user", undefined, this.fetchImpl);
+  async user(userToken: string, signal?: AbortSignal): Promise<{ id: number; login: string; name: string | null; avatar_url: string; email?: string | null }> {
+    return request(userToken, "GET", "/user", undefined, this.fetchImpl, signal);
   }
 
   /**
@@ -354,20 +364,27 @@ export class Github {
   }
 
   /** Installations of this app the user can access. */
-  async userInstallations(userToken: string): Promise<{ id: number; account: string }[]> {
-    const r = await request<{ installations: { id: number; account: { login: string } }[] }>(userToken, "GET", "/user/installations?per_page=100", undefined, this.fetchImpl);
-    return r.installations.map((i) => ({ id: i.id, account: i.account.login }));
+  async userInstallations(userToken: string, signal?: AbortSignal): Promise<{ id: number; account: string }[]> {
+    const r = await request<{ installations: { id: number; suspended_at?: string | null; account: { login: string } }[] }>(userToken, "GET", "/user/installations?per_page=100", undefined, this.fetchImpl, signal);
+    return r.installations.filter((i) => !i.suspended_at).map((i) => ({ id: i.id, account: i.account.login }));
   }
 
   /** Repositories of one installation that this user can access (user token). */
-  async userRepos(userToken: string, installationId: number): Promise<{ id: number; full_name: string; default_branch: string; private: boolean }[]> {
-    const out: { id: number; full_name: string; default_branch: string; private: boolean }[] = [];
+  async userRepos(userToken: string, installationId: number, signal?: AbortSignal): Promise<{ id: number; full_name: string; default_branch: string; private: boolean; permissions?: { admin?: boolean; push?: boolean } }[]> {
+    const out: { id: number; full_name: string; default_branch: string; private: boolean; permissions?: { admin?: boolean; push?: boolean } }[] = [];
     for (let page = 1; ; page++) {
-      const r = await request<{ repositories: typeof out }>(userToken, "GET", `/user/installations/${installationId}/repositories?per_page=100&page=${page}`, undefined, this.fetchImpl);
+      const r = await request<{ repositories: typeof out }>(userToken, "GET", `/user/installations/${installationId}/repositories?per_page=100&page=${page}`, undefined, this.fetchImpl, signal);
       out.push(...r.repositories);
       if (r.repositories.length < 100) break;
     }
     return out;
+  }
+
+  /** Effective base permission and immutable account ID, read with the installation token. */
+  collaboratorPermission(installationId: number, repo: string, login: string, signal?: AbortSignal) {
+    return this.asInstallation<{ permission: string; user: { id: number } | null }>(
+      installationId, "GET", `/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`, undefined, signal,
+    );
   }
 
   async installationRepos(installationId: number): Promise<{ id: number; full_name: string; default_branch: string; private: boolean }[]> {
@@ -673,17 +690,23 @@ export class Github {
     return history;
   }
 
+  /** An accepted check POST can lose its response. Match our stable run identity before retrying. */
   async findCheck(installationId: number, repo: string, headSha: string, detailsUrl: string, externalId?: string): Promise<number | null> {
-    for (let page = 1; ; page++) {
+    for (let page = 1; page <= 10; page++) {
       type Existing = { id: number; details_url: string; external_id?: string; app: { slug: string } | null };
       const { check_runs } = await this.asInstallation<{ check_runs: Existing[] }>(installationId, "GET", `/repos/${repo}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(CHECK_NAME)}&filter=all&per_page=100&page=${page}`);
       const match = check_runs.find((check) => check.app?.slug === this.app.slug && ((externalId && check.external_id === externalId) || check.details_url === detailsUrl));
       if (match) return match.id;
-      if (check_runs.length < 100) return null;
+      if (check_runs.length < 100) break;
     }
+    return null;
   }
 
-  async createCheck(installationId: number, repo: string, headSha: string, detailsUrl: string, externalId?: string): Promise<number> {
+  async createCheck(installationId: number, repo: string, headSha: string, detailsUrl: string, retry = false, externalId?: string): Promise<number> {
+    if (retry) {
+      const existing = await this.findCheck(installationId, repo, headSha, detailsUrl, externalId);
+      if (existing) return existing;
+    }
     const r = await this.asInstallation<{ id: number }>(installationId, "POST", `/repos/${repo}/check-runs`, {
       name: CHECK_NAME,
       head_sha: headSha,
@@ -711,7 +734,25 @@ export class Github {
     await this.asInstallation(installationId, "PATCH", `/repos/${repo}/check-runs/${checkId}`, body);
   }
 
-  async comment(installationId: number, repo: string, pr: number, body: string): Promise<number> {
+  async comment(installationId: number, repo: string, pr: number, body: string, recover = false): Promise<number> {
+    if (recover) {
+      // GitHub lists issue comments oldest first. Read the latest pages first.
+      type Comment = { id: number; body: string; user: { login: string } | null };
+      const signal = AbortSignal.timeout(20_000);
+      const pagePath = (page: number) => `/repos/${repo}/issues/${pr}/comments?per_page=100&page=${page}`;
+      const find = (comments: Comment[]) => comments.findLast((c) => c.user?.login === `${this.app.slug}[bot]` && c.body === body);
+      let last = 1;
+      const first = await this.asInstallation<Comment[]>(installationId, "GET", pagePath(1), undefined, signal, (headers) => {
+        const link = headers.get("link")?.match(/<([^>]+)>;\s*rel="last"/)?.[1];
+        const page = link ? Number(new URL(link).searchParams.get("page")) : 1;
+        if (Number.isSafeInteger(page) && page > 1) last = page;
+      });
+      for (let page = last; page > Math.max(0, last - 5); page--) {
+        const comments = page === 1 ? first : await this.asInstallation<Comment[]>(installationId, "GET", pagePath(page), undefined, signal);
+        const found = find(comments);
+        if (found) return found.id;
+      }
+    }
     return (await this.asInstallation<{ id: number }>(installationId, "POST", `/repos/${repo}/issues/${pr}/comments`, { body })).id;
   }
 
@@ -744,9 +785,9 @@ export function appManifest(baseUrl: string, name: string): Record<string, unkno
     // contents: write only because GitHub requires it to switch a PR to draft and back (the merge
     // gate); the token handed into sandboxes is narrowed to contents: read.
     // emails: read, for the address gespann mails when a project's tests keep failing.
-    default_permissions: { checks: "write", contents: "write", metadata: "read", pull_requests: "write", issues: "write", statuses: "read", emails: "read" },
+    default_permissions: { checks: "write", contents: "write", metadata: "read", pull_requests: "write", issues: "write", statuses: "read", emails: "read", members: "read" },
     // issue_comment: "/gespann approve" releases a PR the merge gate holds.
-    default_events: ["pull_request", "issue_comment", "repository", "check_run", "status"],
+    default_events: ["pull_request", "issue_comment", "repository", "check_run", "status", "member", "membership", "organization"],
   };
 }
 

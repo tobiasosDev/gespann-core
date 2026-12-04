@@ -404,6 +404,25 @@ pub fn screen_script(dir: &str) -> String {
     .join("\n")
 }
 
+/// Lite's existing display stays available for health checks. An override has its own display,
+/// which the browser and recorder read through the sandbox prelude.
+pub fn lite_screen_script(dir: &str) -> String {
+    [
+        format!("f={}; requested={}", q(&format!("{dir}/.gespann-display")), q(&format!("{dir}/.gespann-screen"))),
+        r#"if [ ! -s "$requested" ]; then"#.to_string(),
+        format!(r#"  if [ -e "$f" ] || [ -e "$f.pid" ]; then ( {} ); fi"#, stop_screen_script(dir)),
+        "  exit 0".to_string(),
+        "fi".to_string(),
+        // A custom image can still supply its own display without Lite's X11 utilities.
+        r#"[ -n "${DISPLAY:-}" ] && command -v Xvfb >/dev/null 2>&1 && command -v xdpyinfo >/dev/null 2>&1 || exit 0"#.to_string(),
+        format!("(\n{}\n) || exit $?", screen_script(dir)),
+        r#"size="$(cat "$f.size")""#.to_string(),
+        r#"actual="$(xdpyinfo -display "$(cat "$f")" 2>/dev/null | awk '/dimensions:/ {print $2; exit}')""#.to_string(),
+        r#"[ -n "$size" ] && [ "$actual" = "${size%x24}" ] || { echo "could not open the Lite display at ${size%x24} (found ${actual:-no display}); check the requested size and the sandbox display" >&2; exit 1; }"#.to_string(),
+    ]
+    .join("\n")
+}
+
 /// Also forgets a bigger size a run asked for, so the next job starts with the default screen.
 pub fn stop_screen_script(dir: &str) -> String {
     format!(
