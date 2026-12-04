@@ -6,12 +6,6 @@
     ["control","<dialog","<dialog"],
     ["arbitrary","w-[min(26rem,calc(100vw-2rem))]","className=\"m-auto w-[min(26rem,calc(100vw-2rem))] rounded-lg border border-border bg-card p-0 text-foreground shadow-xl backdrop:bg-scrim/50\""]
   ],
-  "src/components/Kits.tsx": [
-    ["control","role=\"radiogroup\"","<div role=\"radiogroup\" aria-label={`What the setup does with ${kit.about}`} className=\"inline-flex shrink-0 rounded-md border border-border bg-background p-0.5\">"],
-    ["control","<button","<button"],
-    ["control","role=\"radio\"","role=\"radio\""],
-    ["arbitrary","rounded-[5px]","\"h-7 cursor-pointer rounded-[5px] px-2.5 text-small whitespace-nowrap transition-colors disabled:cursor-default\","]
-  ],
   "src/components/Live.tsx": [
     ["arbitrary","border-[1.5px]","return <span className=\"inline-block size-4 shrink-0 rounded-full border-[1.5px] border-dashed border-muted-foreground/60\" role=\"img\" aria-label={label} />;"],
     ["arbitrary","bg-info/[0.08]","<div key={s} className={cn(\"px-4 py-3\", state === \"now\" && \"bg-info/[0.08]\", state === \"stopped\" && \"bg-muted\")} aria-current={state === \"stopped\" || state === \"now\" ? \"step\" : undefined}>"],
@@ -31,12 +25,6 @@
     ["arbitrary","max-sm:basis-[calc(50%-0.375rem)]","className: cn(\"min-w-0 sm:flex-[var(--size-aspect)_1_0%]\", wide ? \"max-sm:basis-full\" : \"max-sm:basis-[calc(50%-0.375rem)]\"),"],
     ["control","<button","<button key={it.key} type=\"button\" aria-pressed={on} onClick={() => onSelect(it.key)} className=\"group w-36 shrink-0 cursor-pointer text-left\">"]
   ],
-  "src/components/ScreenSizes.tsx": [
-    ["control","<button","<button"],
-    ["arbitrary","w-[6.5rem]","\"group flex w-[6.5rem] sm:w-28 cursor-pointer flex-col items-center gap-2 rounded-md border px-2 pt-3 pb-2 text-center transition-colors disabled:cursor-default disabled:opacity-60\","],
-    ["arbitrary","rounded-[3px]","\"relative flex items-center justify-center rounded-[3px] border-[1.5px] transition-colors\","],
-    ["arbitrary","border-[1.5px]","\"relative flex items-center justify-center rounded-[3px] border-[1.5px] transition-colors\","]
-  ],
   "src/components/Shots.tsx": [
     ["arbitrary","[overflow-wrap:anywhere]","<span className=\"min-w-0 text-muted-foreground [overflow-wrap:anywhere]\">{s.caption}</span>"],
     ["arbitrary","[overflow-wrap:anywhere]","<span className=\"min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]\">{r.caption}</span>"],
@@ -46,15 +34,8 @@
     ["arbitrary","[overflow-wrap:anywhere]","<span className=\"min-w-0 [overflow-wrap:anywhere]\">{shot.caption}</span>"],
     ["control","<button","<button"]
   ],
-  "src/components/TargetBranches.tsx": [
-    ["control","<button","<button"],
-    ["control","<button","<button type=\"button\" className=\"cursor-pointer underline underline-offset-2 hover:text-foreground disabled:cursor-default\" disabled={disabled} onClick={() => onChange(null)}>"]
-  ],
   "src/components/settings.tsx": [
     ["arbitrary","border-[1.5px]","<span className={cn(\"grid size-4 shrink-0 place-items-center rounded-full border-[1.5px]\", on ? \"border-foreground\" : \"border-muted-foreground/60\")} aria-hidden=\"true\">"]
-  ],
-  "src/pages/Project.tsx": [
-    ["arbitrary","pl-[3.75rem]","{children && <div className=\"px-4 pb-4 pl-[3.75rem]\">{children}</div>}"]
   ],
   "src/pages/Releases.tsx": [
     ["control","<button","<button type=\"button\" aria-label={label} title={label} disabled={disabled} onClick={onClick} className=\"absolute top-2 right-2 grid size-7 cursor-pointer place-items-center rounded-full bg-stage/60 text-stage-foreground hover:bg-stage/80 disabled:opacity-40\">"]
