@@ -1,7 +1,8 @@
 import { drainRunPublications, publishRun } from "../src/server/jobs.ts";
+import { seal } from "../src/server/openrouter.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -189,7 +190,7 @@ test("internal API: pull, skip-closed, check, git-token and context ask GitHub",
   assert.deepEqual(gh.tokens, [[9, 1]], "only this project's repository");
 
   const ctx = (await call("GET", `/internal/runs/${run}/context`)).body;
-  assert.deepEqual(ctx, { prText: "# Add checkout\n\nFixes #2\n", issues: gh.issues, issuesMd: issuesText(gh.issues as LinkedIssue[]), references: [], unread: null });
+  assert.deepEqual(ctx, { prText: "# Add checkout\n\nFixes #2\n", issues: gh.issues, issuesMd: issuesText(gh.issues as LinkedIssue[]), references: [], unread: null, accessFormat: 2 });
   gh.issues = new Error("timeout");
   const unread = (await call("GET", `/internal/runs/${run}/context`)).body;
   assert.deepEqual([unread.issues, unread.issuesMd], [[], ""]);
@@ -467,6 +468,35 @@ test("publishJobCaps writes the module's priority next to its cap; a rise lets m
   db.sql.prepare("update jobs set not_before = ?, waiting = 'busy', waiting_priority = 1 where id = ?").run(later, set1);
   db.publishJobCaps(() => null, () => 1);
   assert.deepEqual([db.job(waits)?.not_before, db.job(ci)?.not_before, db.job(seen1)?.not_before, db.job(set1)?.not_before], [null, later, null, later]);
+});
+
+test("job end distinguishes a legacy sandbox process from a start that never got a sandbox", async () => {
+  const ends: ModuleJobEnd[] = [];
+  const ready: number[] = [];
+  const { db, p, run, call } = setup({ module: { name: "fixture", jobEnded: e => void ends.push(e), sandboxReady: (_, at) => void ready.push(at) } });
+  const unknown = db.enqueue(p, "suggest");
+  startJob(db, unknown);
+  endJob(db, unknown, "done");
+  await call("POST", `/internal/jobs/${unknown}/ended`);
+  assert.deepEqual(ends.at(-1)?.sandboxIntervals, [], "no evidence of sandbox use");
+  assert.equal(ends.at(-1)?.sandboxIntervalsKnown, true);
+  db.sql.exec("create table job_procs (job_id integer, started text); create table job_steps (job_id integer, key text, result text)");
+  db.updateRun(run, { finished: "2026-01-01T00:00:06Z" });
+  for (const mode of ["legacy", "legacy run", "takeover", "allocation failed", "interval worker"]) {
+    const job = mode === "legacy run" ? db.enqueue(p, "run", run) : db.enqueue(p, "suggest");
+    startJob(db, job);
+    const hasProcess = mode.startsWith("legacy") || mode === "takeover";
+    if (hasProcess) db.sql.prepare("insert into job_procs values (?, ?)").run(job, "2026-01-01T00:00:00Z");
+    db.sql.prepare("insert into job_steps values (?, 'admit', ?)").run(job, mode === "interval worker" ? '{"sandboxIntervals":true}' : "null");
+    endJob(db, job, mode.startsWith("legacy") ? "done" : "failed");
+    db.sql.prepare("update jobs set started = ?, finished = ?, restarts = ? where id = ?").run("2025-12-31T23:59:00Z", "2026-01-01T00:00:10Z", Number(mode === "takeover"), job);
+    await call("POST", `/internal/jobs/${job}/ended`);
+    const end = ends.at(-1)!;
+    if (hasProcess) assert.deepEqual(end.sandboxIntervals, [{ readyMs: Date.parse("2026-01-01T00:00:00Z"), elapsedMs: mode === "takeover" ? null : mode === "legacy run" ? 6000 : 10000 }]);
+    else assert.deepEqual(end.sandboxIntervals, []);
+    assert.equal(end.sandboxIntervalsKnown === true, !hasProcess);
+  }
+  assert.deepEqual(ready, Array(3).fill(Date.parse("2026-01-01T00:00:00Z")));
 });
 
 test("internal API: admit asks the server module; ended tells it once per job", async () => {
@@ -807,6 +837,30 @@ test("internal API: an older worker can still wait for CI and skip a run", async
   assert.equal(gh.checks.at(-1)?.conclusion, "skipped");
 });
 
+test("a CI skip queues its check write only under the worker's job lease", async () => {
+  const { config, db, p, run, gh, call } = setup();
+  const jobId = db.enqueue(p, "run", run);
+  db.updateRun(run, { check_run_id: 31 });
+  startJob(db, jobId);
+  const writes = () => (db.sql.prepare("select run_id, check_id from run_check_writes").all() as { run_id: number; check_id: number }[]).map((w) => ({ ...w }));
+  // Another worker takes the job over while GitHub answers: the stale skip is neither saved nor written.
+  gh.otherChecks = async () => {
+    db.sql.prepare("update jobs set restarts = restarts + 1 where id = ?").run(jobId);
+    return { pending: [], failed: ["ci"], passed: [], statuses: true };
+  };
+  assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId })).body, { step: "go" });
+  assert.equal(db.run_(run)?.status, "queued");
+  assert.deepEqual(writes(), []);
+  assert.equal(gh.checks.length, 0);
+  // The worker that holds the lease saves the skip itself (as the orchestrator's skip_ci does): the check write comes with it.
+  db.sql.prepare("update runs set status = 'done', outcome = 'SKIP', finished = ?, error = ?, ci_failed = ? where id = ? and status = 'queued'")
+    .run(new Date().toISOString(), "the PR's other checks failed first (ci); gespann tests once they pass", JSON.stringify(["ci"]), run);
+  assert.deepEqual(writes(), [{ run_id: run, check_id: 31 }]);
+  await drainRunPublications({ config, db, github: () => gh as unknown as Github });
+  assert.equal(gh.checks.at(-1)?.conclusion, "skipped");
+  assert.deepEqual(writes(), []);
+});
+
 test("a legacy CI response cannot defer a job adopted while GitHub answered", async () => {
   const { db, p, run, gh, call } = setup();
   const jobId = db.enqueue(p, "run", run);
@@ -819,4 +873,89 @@ test("a legacy CI response cannot defer a job adopted while GitHub answered", as
   assert.deepEqual(result.body, { step: "go" });
   assert.equal(db.job(jobId)?.status, "running");
   assert.equal(db.job(jobId)?.not_before, null);
+});
+
+test("internal credentials are split by purpose and legacy retirement is explicit during upgrade", async () => {
+  const control = "c".repeat(40);
+  const checkout = "x".repeat(40);
+  for (const legacy of [false, true]) {
+    const t = setup({ env: {
+      GESPANN_CONTROL_TOKEN: control, GESPANN_CHECKOUT_TOKEN: checkout, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: legacy ? "1" : "0",
+    } });
+    t.db.sql.exec("alter table jobs add column owner text");
+    const job = t.db.enqueue(t.p, "run", t.run);
+    t.db.sql.prepare("update jobs set owner='fixture', status='running', heartbeat=? where id=?").run(new Date().toISOString(), job);
+    const status = async (token: string, path: string, method = "GET", assignment = job) => {
+      const payload = Buffer.from(JSON.stringify([["job", assignment, "fixture", 0], Math.floor(Date.now()/1000)+30, method, path])).toString("base64url");
+      const tag = createHmac("sha256", SECRET).update(`gespann-request-v1:${token}:${payload}`).digest("hex");
+      return (await t.server.request(path, { method, headers: { Authorization: `Bearer ${token}`, "x-gespann-assignment": `${payload}.${tag}` } })).status;
+    };
+    const pull = `/internal/runs/${t.run}/pull`;
+    const git = `/internal/projects/${t.p}/git-token`;
+    assert.equal(await status(control, pull, "GET", job+1), 403);
+    assert.equal(await status(checkout, git, "POST", job+1), 403);
+    assert.equal(await status(control, pull), 200);
+    assert.equal(await status(checkout, pull), 401);
+    assert.equal(await status(checkout, git, "POST"), 200);
+    assert.equal(await status(control, git, "POST"), 401);
+    assert.equal(await status(control, git.replace("git-token", "%67it-token"), "POST"), 401);
+    assert.equal(await status(internalToken(SECRET), pull), legacy ? 200 : 401);
+    assert.equal(await status(internalToken(SECRET), git, "POST"), legacy ? 200 : 401);
+    t.db.sql.close();
+  }
+});
+
+test("an internal run request cannot use another run's job ID", async () => {
+  const t = setup();
+  const other = t.db.createRun({ project_id: t.p, pr: 5, title: "other", head: "1".repeat(40), base: "2".repeat(40), base_ref: "main", token: "3".repeat(32) });
+  const jobId = t.db.enqueue(t.p, "run", other);
+  for (const route of ["await-checks", "report"]) {
+    const response = await t.call("POST", `/internal/runs/${t.run}/${route}`, { jobId });
+    assert.equal(response.status, 404);
+  }
+  t.db.sql.close();
+});
+
+test("an old worker's stored evidence uses the owning project's current secret at publication", async () => {
+  const { db, p, run, config, gh, call, server } = setup();
+  const value = "synthetic opaque project credential";
+  db.setAccessKey(p, "TEST_SERVICE", seal(config.sessionSecret, value), "test");
+  db.updateRun(run, { check_run_id: 8, status: "running", error: value });
+  await call("POST", `/internal/runs/${run}/check`, { title: value, summary: value });
+  assert.ok(gh.checks.length);
+  assert.doesNotMatch(JSON.stringify(gh.checks), /synthetic opaque/);
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "verdict.json"), JSON.stringify({ summary: value, verdict: "PASS" }));
+  db.updateRun(run, { files: JSON.stringify(["verdict.json", "private.png"]) });
+  const proof = `/proof/${"0".repeat(32)}`;
+  const text = await (await server.request(`${proof}/verdict.json`)).json();
+  assert.equal(text.verdict, "PASS");
+  assert.match(text.summary, /redacted run credential/);
+  assert.equal((await server.request(`${proof}/private.png`)).status, 404);
+});
+
+test("old proof names containing an issued value have a stable downloadable alias", async () => {
+  const { db, p, run, config, server } = setup();
+  const value = "synthetic-filename-value";
+  const file = value + ".json";
+  db.setAccessKey(p, "TEST_SERVICE", seal(config.sessionSecret, value), "test");
+  db.updateRun(run, { files: JSON.stringify([file]) });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, file), JSON.stringify({ summary: value }));
+  const alias = db.evidence(run)(file);
+  assert.match(alias, /^proof-[0-9a-f]{24}\.json$/);
+  const proof = `/proof/${"0".repeat(32)}`;
+  assert.equal((await server.request(`${proof}/${file}`)).status, 404);
+  const answer = await server.request(`${proof}/${alias}`);
+  assert.equal(answer.status, 200);
+  assert.doesNotMatch(await answer.text(), /synthetic-filename-value/);
+});
+
+test("provisioning scoped keys leaves a running legacy worker connected until retirement", async () => {
+  const credentials = { GESPANN_CONTROL_TOKEN: "control-".repeat(5), GESPANN_CHECKOUT_TOKEN: "checkout-".repeat(5) };
+  const t = setup({ env: credentials });
+  assert.equal((await t.call("GET", `/internal/runs/${t.run}/pull`)).status, 200);
+  assert.throws(() => loadConfig({ SESSION_SECRET: SECRET, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: "0" }), /Keep both scoped/);
 });

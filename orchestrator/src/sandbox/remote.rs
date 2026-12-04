@@ -43,6 +43,7 @@ pub struct Remote {
     base: String,
     token: String,
     http: reqwest::Client,
+    signing_secret: Option<String>,
     info: Info,
     /// How long a call keeps trying while the service does not answer (a deploy).
     patience: Duration,
@@ -59,7 +60,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 impl Remote {
     /// Reads `/info`, waiting up to 10 minutes for the service to answer (it may deploy right now).
     pub async fn connect(url: &str, token: &str) -> Result<Remote> {
-        let mut r = Remote { base: url.trim_end_matches('/').to_string(), token: token.to_string(), http: client()?, info: Info::default(), patience: STARTUP_TIMEOUT };
+        let mut r = Remote { base: url.trim_end_matches('/').to_string(), token: token.to_string(), http: client()?, signing_secret: None, info: Info::default(), patience: STARTUP_TIMEOUT };
         let response = tokio::time::timeout(STARTUP_TIMEOUT, r.call(Method::GET, "/info", None)).await
             .context("sandbox service: /info timed out after 10 minutes")?
             .context("sandbox service")?;
@@ -69,6 +70,11 @@ impl Remote {
         }
         r.info = info;
         Ok(r)
+    }
+
+    pub(super) fn with_signing_secret(mut self, secret: &str) -> Self {
+        self.signing_secret = Some(secret.into());
+        self
     }
 
     /// For tests: a service that answers at once, or not at all.
@@ -90,6 +96,9 @@ impl Remote {
         let retry_status = read || method == Method::DELETE;
         loop {
             let mut req = self.http.request(method.clone(), self.url(path)).bearer_auth(&self.token);
+            if let Some(secret) = &self.signing_secret {
+                req = req.header("x-gespann-assignment", crate::authority::proof(secret, &self.token, method.as_str(), path));
+            }
             if let Some(b) = body {
                 req = req.json(b);
             }
@@ -178,7 +187,7 @@ impl Remote {
 
 fn client() -> Result<reqwest::Client> {
     // Generous: `running` may wait for a stopped sandbox to resume, `exec` for a command's timeout.
-    Ok(crate::http().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30 * 60)).build()?)
+    Ok(crate::http().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30 * 60)).build()?)
 }
 
 fn error_text(text: &str) -> String {
@@ -215,6 +224,10 @@ impl Sandboxes for Remote {
 
     async fn create(&self, opts: CreateOpts) -> Result<String> {
         self.create_sandbox(None, opts).await
+    }
+
+    fn relay_kind(&self) -> &str {
+        "remote"
     }
 
     fn recoverable_creates(&self) -> bool {

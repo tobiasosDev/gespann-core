@@ -3,6 +3,7 @@ import { Worker } from "node:worker_threads";
 /** A stalled telemetry sink has a fixed memory budget and cannot keep the process alive. */
 export class BestEffortWriter<T, R = undefined> {
   private worker?: Worker;
+  private stopping?: Promise<number | void>;
   private seq = 0;
   private pending = new Map<number, { event: T; received?: (result: R) => void }>();
   private url: URL;
@@ -19,7 +20,14 @@ export class BestEffortWriter<T, R = undefined> {
     return this.pending.size > 0;
   }
 
+  /** Pending telemetry is best effort. Wait for the worker to release its handles. */
+  async close(): Promise<void> {
+    this.stopping ??= this.worker?.terminate() ?? Promise.resolve();
+    await this.stopping;
+  }
+
   send(event: T, received?: (result: R) => void) {
+    if (this.stopping) return;
     if (this.pending.size >= 128) {
       this.failed(event);
       return;

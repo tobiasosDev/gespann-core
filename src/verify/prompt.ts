@@ -306,7 +306,7 @@ export function testerPrompt(t: TesterInput): string {
       : []),
     ...(t.recipe.access.length
       ? [
-          `   Outside services the copy fakes (${t.work}/access.json says which of them run for real in this run, with the team's key): ${t.recipe.access.map((a) => `${a.about} (${a.name})`).join("; ")}. A check that goes through a fake passes when the app does the right thing with the fake's answers; never block it just because the service is a fake.`,
+          `   Outside services the copy fakes (${t.work}/access.json says which of them run for real in this run, with the team's key): ${t.recipe.access.map((a) => `${a.about} (${a.name})`).join("; ")}. A check that goes through a fake passes when the app does the right thing with the fake's answers; never block it just because the service is a fake. The one exception: a service marked \"withheld\": true in access.json ran as a fake because the key policy withheld its key; a check that needs that service's real answers is blocked, with that as the observation and no \`fix\`.`,
         ]
       : []),
     "",

@@ -432,24 +432,39 @@ pub fn stop_screen_script(dir: &str) -> String {
     )
 }
 
-/// `installScript(ref, { core, url, bin })`: checks out gespann at `ref` and runs it by Node directly.
-/// Checkout and `npm ci` run only when the ref moved since the last complete install or the lockfile changed.
+/// Checks out gespann at `git_ref` (the commit the worker resolved, runner.rs) and runs it by Node directly.
+/// A warm sandbox's checkout is never trusted as it is: an earlier job's code ran there and could have changed
+/// it. An install of a full commit that is already installed is kept only when the checkout is still exactly
+/// that commit with no change and no extra file, the dependencies are there and the command is an executable regular
+/// file that runs it: no network,
+/// no checkout. Otherwise the install fetches from `url` itself, not from the checkout's configured remote, with
+/// the checkout's hooks off, then checks the commit out again over any change and removes files that are not part
+/// of it. `npm ci` runs only when the commit's lockfile changed or the dependencies are missing.
 pub fn install_script(git_ref: &str, core: &str, url: &str, bin: &str) -> String {
     let shown: String = git_ref.chars().filter(|c| c.is_ascii_alphanumeric() || "._/-".contains(*c)).collect();
+    let git = format!("git -C {core} -c core.hooksPath=/dev/null -c core.fsmonitor=false");
+    let launcher = format!(r#"#!/bin/sh\nexec node {core}/src/bin.ts "$@"\n"#);
+    let commit = git_ref.len() == 40 && git_ref.bytes().all(|b| b.is_ascii_hexdigit());
+    let kept = format!(
+        r#"[ "$old" = {r} ] && [ "$({git} rev-parse HEAD 2>/dev/null)" = {r} ] && [ -z "$({git} status --porcelain --ignored --untracked-files=all -- . ':!.gespann-installed' ':!node_modules' 2>&1)" ] && [ -d {core}/node_modules ] && [ -f "$bin" ] && [ ! -L "$bin" ] && [ -x "$bin" ] && [ "$(cat "$bin" 2>/dev/null)" = "$(printf '{launcher}')" ]"#,
+        r = q(git_ref),
+    );
+    let install = [
+        format!("{git} fetch --quiet {} {}", q(url), q(git_ref)),
+        format!(r#"new="$({git} rev-parse FETCH_HEAD)""#),
+        format!(r#"if [ "$old" != "$new" ] || [ ! -x "$bin" ] || [ ! -d {core}/node_modules ]; then echo "gespann: installing gespann {shown} in the sandbox"; fi"#),
+        format!("rm -f {core}/.gespann-installed; {git} checkout --quiet --force FETCH_HEAD; {git} clean -qffdx -e node_modules"),
+        format!(r#"if [ -z "$old" ] || [ ! -d {core}/node_modules ] || ! {git} diff --quiet "$old" "$new" -- package-lock.json 2>/dev/null; then (cd {core} && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --silent); fi"#),
+        format!(r#"mkdir -p "$(dirname "$bin")"; rm -f "$bin"; printf '{launcher}' > "$bin"; chmod +x "$bin"; [ "$old" = "$new" ] || "$bin" --version; echo "$new" > {core}/.gespann-installed"#),
+    ]
+    .join("\n");
     [
         format!("set -e; mkdir -p {}", q(&dirname(core))),
         format!("if [ ! -d {core}/.git ]; then git clone --quiet {} {core}; fi", q(url)),
         // The commit of the last complete install; removed before a checkout, written after npm ci succeeded.
         format!(r#"old="$(cat {core}/.gespann-installed 2>/dev/null || true)""#),
-        format!("git -C {core} fetch --quiet origin {}", q(git_ref)),
-        format!(r#"new="$(git -C {core} rev-parse FETCH_HEAD)""#),
         format!("bin={bin}"),
-        format!(r#"if [ "$old" != "$new" ] || [ ! -x "$bin" ] || [ ! -d {core}/node_modules ]; then"#),
-        format!(r#"  echo "gespann: installing gespann {shown} in the sandbox""#),
-        format!("  rm -f {core}/.gespann-installed; git -C {core} checkout --quiet --force FETCH_HEAD"),
-        format!(r#"  if [ -z "$old" ] || [ ! -d {core}/node_modules ] || ! git -C {core} diff --quiet "$old" "$new" -- package-lock.json 2>/dev/null; then (cd {core} && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --silent); fi"#),
-        format!(r#"  mkdir -p "$(dirname "$bin")"; printf '#!/bin/sh\nexec node {core}/src/bin.ts "$@"\n' > "$bin"; chmod +x "$bin"; "$bin" --version; echo "$new" > {core}/.gespann-installed"#),
-        "fi".to_string(),
+        if commit { format!("if {kept}; then :; else\n{install}\nfi") } else { install },
     ]
     .join("\n")
 }

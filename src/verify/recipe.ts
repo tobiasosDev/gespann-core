@@ -160,6 +160,11 @@ class Reader {
     this.problems = problems;
   }
 
+  /** The same mapping, reporting into `problems`. */
+  withProblems(problems: string[]): Reader {
+    return new Reader(this.o, this.at, problems);
+  }
+
   path(k: string): string {
     return this.at ? `${this.at}.${k}` : k;
   }
@@ -344,6 +349,58 @@ function kitUses(v: unknown, problems: string[]): KitUse[] {
 /** Basename for the log and exit marker of a named background step. */
 export const stepFileName = (name: string): string => name.replace(/[^A-Za-z0-9._-]+/g, "-");
 
+function accessEntry(a: Reader, problems: string[]): Access {
+  a.fields(["name", "about", "paths", "proxy"]);
+  const name = a.str("name", true);
+  if (name && (!ACCESS_NAME_RE.test(name) || name.startsWith("GESPANN_"))) problems.push(`${a.path("name")}: an environment variable in upper case (A-Z, 0-9, _), not starting with GESPANN_`);
+  const paths = a.strings("paths");
+  if (!paths.length) problems.push(`${a.path("paths")}: needs the files of the code that talks to the service, or no PR would get the key`);
+  const proxy = proxySpec(a, problems);
+  return { name, about: a.str("about", true), paths, ...(proxy ? { proxy } : {}) };
+}
+
+function accessListProblems(list: Access[]): string[] {
+  const problems: string[] = [];
+  const access = list.map((a) => a.name).filter(Boolean);
+  for (const n of new Set(access.filter((n, i) => access.indexOf(n) !== i))) problems.push(`access "${n}" is listed twice`);
+  const urls = list.flatMap((a) => (a.proxy?.url ? [a.proxy.url] : []));
+  for (const n of new Set(urls.filter((n, i) => urls.indexOf(n) !== i))) problems.push(`proxy url "${n}" is used by two services`);
+  for (const n of new Set(urls.filter((n) => access.includes(n)))) problems.push(`proxy url "${n}" is also the name of a key`);
+  return problems;
+}
+
+/**
+ * Only the `access` part of a recipe, as the server reads a committed or saved one to decide which keys a run
+ * gets. Every field outside `access` is ignored: the runner may be newer than the server, and a recipe with a
+ * field this version does not know decides exactly like the same recipe without it. An entry with a field or
+ * preset this version does not know grants nothing: it is left out and listed in `ignored`. Throws RecipeError
+ * when the YAML or the access part itself cannot be read.
+ */
+export function parseAccess(text: string): { access: Access[]; ignored: { name: string; about: string; paths: string[]; problem: string }[] } {
+  let raw: unknown;
+  try {
+    raw = parse(text);
+  } catch (err) {
+    throw new RecipeError([`not valid YAML: ${(err as Error).message}`]);
+  }
+  if (!isObj(raw)) throw new RecipeError(["the recipe must be a mapping"]);
+  const problems: string[] = [];
+  const entries = new Reader(raw, "", problems).list("access");
+  const access: Access[] = [];
+  const ignored: { name: string; about: string; paths: string[]; problem: string }[] = [];
+  for (const entry of entries) {
+    const own: string[] = [];
+    const a = accessEntry(entry.withProblems(own), own);
+    const unknown = own.find((p) => /: unknown (field|preset)/.test(p));
+    if (unknown) ignored.push({ name: a.name, about: a.about, paths: a.paths, problem: unknown });
+    else if (own.length) problems.push(...own);
+    else access.push(a);
+  }
+  problems.push(...accessListProblems(access));
+  if (problems.length) throw new RecipeError(problems);
+  return { access, ignored };
+}
+
 export function parseRecipe(text: string): Recipe {
   const problems: string[] = [];
   let raw: unknown;
@@ -417,22 +474,12 @@ export function parseRecipe(text: string): Recipe {
     env,
     alongside,
     seeds,
-    access: top.list("access").map((a) => {
-      a.fields(["name", "about", "paths", "proxy"]);
-      const name = a.str("name", true);
-      if (name && (!ACCESS_NAME_RE.test(name) || name.startsWith("GESPANN_"))) problems.push(`${a.path("name")}: an environment variable in upper case (A-Z, 0-9, _), not starting with GESPANN_`);
-      const paths = a.strings("paths");
-      if (!paths.length) problems.push(`${a.path("paths")}: needs the files of the code that talks to the service, or no PR would get the key`);
-      const proxy = proxySpec(a, problems);
-      return { name, about: a.str("about", true), paths, ...(proxy ? { proxy } : {}) };
-    }),
+    access: top.list("access").map((a) => accessEntry(a, problems)),
     cleanup: top.list("cleanup").map((s) => step(s)),
   };
+  problems.push(...accessListProblems(recipe.access));
   const access = recipe.access.map((a) => a.name).filter(Boolean);
-  for (const n of new Set(access.filter((n, i) => access.indexOf(n) !== i))) problems.push(`access "${n}" is listed twice`);
   const urls = recipe.access.flatMap((a) => (a.proxy?.url ? [a.proxy.url] : []));
-  for (const n of new Set(urls.filter((n, i) => urls.indexOf(n) !== i))) problems.push(`proxy url "${n}" is used by two services`);
-  for (const n of new Set(urls.filter((n) => access.includes(n)))) problems.push(`proxy url "${n}" is also the name of a key`);
 
   const provided = uses.flatMap((u) => u.provides);
   for (const n of new Set(provided.filter((n, i) => provided.indexOf(n) !== i))) problems.push(`uses: two building blocks set ${n}`);

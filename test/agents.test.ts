@@ -276,37 +276,33 @@ test("a required MCP server can recover from a startup failure", () => {
   assert.equal(last.text, "");
 });
 
-test("first installs pass a pinned version and reuse the installed binary on the next step", (t) => {
+test("first installs use reviewed inputs and reuse the installed binary on the next step", (t) => {
   const bin = mkdtempSync(join(tmpdir(), "gespann-installer-"));
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   const fixture = (name: string, script: string) => writeFileSync(join(bin, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
   fixture("npm", `
-for arg do package="$arg"; done
-case "$package" in
-  @anthropic-ai/claude-code@*) name=claude ;;
-  @github/copilot@*) name=copilot ;;
-  *) exit 1 ;;
-esac
-printf '%s\\n' "$package" >> "$INSTALL_LOG"
-touch "$INSTALL_BIN/$name"
-chmod +x "$INSTALL_BIN/$name"
+[ "$1" = ci ] || exit 1
+if grep -q '@github/copilot' package.json; then name=copilot; else name=claude; fi
+grep -q '"integrity"' package-lock.json || exit 1
+mkdir -p node_modules/.bin
+touch "node_modules/.bin/$name"
+chmod +x "node_modules/.bin/$name"
+echo "$name" >> "$INSTALL_LOG"
 `);
-  fixture("curl", `cat <<'INSTALLER'
-printf '%s\\n' "$1" >> "$INSTALL_LOG"
-touch "$INSTALL_BIN/grok"
-chmod +x "$INSTALL_BIN/grok"
-INSTALLER
-`);
+  fixture("curl", `while [ "$1" != -o ]; do shift; done
+printf 'different binary' | gzip -c > "$2"`);
   const log = join(bin, "installs");
-  const env = { PATH: `${bin}:/bin:/usr/bin`, INSTALL_BIN: bin, INSTALL_LOG: log };
-  for (const agent of ["claude", "copilot", "grok"] as const) {
+  const env = { HOME: bin, PATH: `${bin}/prefix/bin:${bin}:/bin:/usr/bin`, NPM_CONFIG_PREFIX: join(bin, "prefix"), INSTALL_LOG: log };
+  for (const agent of ["claude", "copilot"] as const) {
     ensureCli(agent, env);
     ensureCli(agent, env);
   }
+  assert.throws(() => ensureCli("grok", env), /Could not verify the Grok executable/);
+  fixture("grok", "exit 0");
+  ensureCli("grok", env);
   assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), [
-    `@anthropic-ai/claude-code@${TESTER_CLI_VERSIONS.claude}`,
-    `@github/copilot@${TESTER_CLI_VERSIONS.copilot}`,
-    TESTER_CLI_VERSIONS.grok,
+    "claude",
+    "copilot",
   ]);
   for (const version of Object.values(TESTER_CLI_VERSIONS)) assert.match(version, /^\d+\.\d+\.\d+$/);
 });
@@ -437,6 +433,55 @@ test("keys are checked with their provider; a Claude token by its form", async (
   await assert.rejects(checkAgentKey("grok", `xai-${"x".repeat(40)}`, down), (e: Error & { status?: number }) => e.status === 502 && /xAI did not answer/.test(e.message));
 });
 
+test("API: Settings uses every active orchestrator's relay configuration", async (t) => {
+  const provider = (platform: "linux" | "macos", relay?: boolean) => ({
+    spec: platform === "macos" ? "ssh" : "docker", kind: platform === "macos" ? "ssh" : "docker",
+    platform, parallel: 1, why: "fixture", logins: [], default: true, relay,
+  });
+  const beat = (instance: string, route: ReturnType<typeof provider>, relayVersion: number | undefined) => ({
+    instance, kind: route.kind, parallel: 1, why: "fixture", providers: [route], relayVersion,
+  });
+  const linux = beat("linux-relay", provider("linux", true), 1);
+  const direct = beat("linux-direct", provider("linux", false), 1);
+  const legacy = beat("old-worker", provider("linux"), undefined);
+  const mac = beat("mac-direct", provider("macos", false), 1);
+  const seen = [];
+  for (const [workers, checkMac] of [[[legacy, linux, legacy, linux], false], [[direct, linux], false], [[mac, linux], true]] as const) {
+    const db = new Db(":memory:");
+    t.after(() => db.sql.close());
+    const app = createApp({ config: loadConfig({ DATA_DIR: tmpdir(), SESSION_SECRET: "fixture-session-secret-for-settings" }), db, github: () => { throw new Error("no GitHub"); }, githubReady: () => false });
+    const u = db.upsertUser({ github_id: 1, login: "tester", name: null, avatar: null });
+    db.setAgent(u.id, { openrouter_key: "GESPANN_FIXTURE_OPENROUTER" });
+    db.createSession("s".repeat(64), u.id);
+    if (checkMac) {
+      const project = db.createProject({ owner_id: u.id, installation_id: 9, repo: "example/fixture", repo_id: 1, default_branch: "main" });
+      db.updateProject(project, { platform: "macos" });
+    }
+    const settings = async () => {
+      const res = await app.request("/api/settings", { headers: { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1" } });
+      assert.equal(res.status, 200);
+      return (await res.json()).openrouter.sandbox;
+    };
+    await settings();
+    const config = [];
+    for (let i = 0; i < workers.length; i += 2) {
+      // Both writes can land before the server looks. The second must not erase the first.
+      for (const worker of workers.slice(i, i + 2)) {
+        db.setSetting("orchestrator", JSON.stringify({ ...worker, beat: i }));
+      }
+      const placement = await settings();
+      config.push({ place: placement.place, platforms: placement.platforms });
+    }
+    seen.push(config);
+  }
+  const unknown = { place: "unknown", platforms: [{ platform: "linux", place: "unknown" }] };
+  assert.deepEqual(seen, [
+    [unknown, unknown],
+    [{ place: "in", platforms: [{ platform: "linux", place: "in" }] }],
+    [{ place: "mixed", platforms: [{ platform: "linux", place: "out" }, { platform: "macos", place: "in" }] }],
+  ]);
+});
+
 test("API: Claude Code, Copilot and Grok keys and models; setup starts once the key is there; keys never leave the server", async () => {
   const config = loadConfig({ DATA_DIR: "/tmp/gespann-test-data" });
   const db = new Db(":memory:");
@@ -487,6 +532,37 @@ test("API: Claude Code, Copilot and Grok keys and models; setup starts once the 
   assert.equal(db.agentReady(u.id), false);
   assert.equal((await post("/settings/agents/grok/key", { key: `xai-${"x".repeat(40)}` })).status, 200);
   assert.equal(db.agentReady(u.id), true);
+  // Where each account is during a test, by the installation's configuration, per platform that serves the user.
+  const placed = async (id: string) => (await get("/settings")).keyAgents.find((a: { id: string }) => a.id === id).sandbox;
+  // Where it is, apart from how long the heartbeat behind it lasts (checked once below).
+  const place = async (id: string) => {
+    const { expiresIn: _, ...where } = await placed(id);
+    return where;
+  };
+  assert.deepEqual(await place("grok"), { place: "unknown", platforms: [] }, "unknown until the orchestrator says");
+  const provider = (platform: string, relay?: boolean) => ({ spec: platform === "macos" ? "ssh" : "docker", kind: "docker", platform, parallel: 2, why: "", logins: [], default: true, ...(relay === undefined ? {} : { relay }) });
+  const say = (providers: object[], extra: object = {}) => db.setSetting("orchestrator", JSON.stringify({ kind: "docker", parallel: 2, why: "", providers, instance: "i", beat: new Date().toISOString(), relayVersion: 1, ...extra }));
+  say([provider("linux", true)]);
+  assert.deepEqual(await place("grok"), { place: "out", platforms: [{ platform: "linux", place: "out" }] }, "an API key on a relayed provider");
+  const until = (await placed("grok")).expiresIn;
+  assert.ok(until > 55_000 && until <= 60_000, `the promise lasts as long as the heartbeat: ${until}`);
+  assert.equal((await place("claude")).place, "in", "a Claude subscription token cannot go through the relay");
+  say([provider("linux", true), provider("macos", false)]);
+  assert.deepEqual(await place("grok"), { place: "mixed", platforms: [{ platform: "linux", place: "out" }, { platform: "macos", place: "in" }] }, "every platform that serves the user counts");
+  // The worker's clock does not count: a heartbeat stamped ten minutes in the past that just arrived is
+  // current, and one stamped five minutes ahead lasts no longer than any other.
+  say([provider("linux", true)], { beat: new Date(Date.now() - 10 * 60_000).toISOString() });
+  assert.equal((await place("grok")).place, "out", "a worker clock behind does not cut the promise short");
+  say([provider("linux", true)], { beat: new Date(Date.now() + 5 * 60_000).toISOString() });
+  const ahead = (await placed("grok")).expiresIn;
+  assert.ok(ahead > 0 && ahead <= 60_000, `a worker clock ahead does not lengthen it: ${ahead}`);
+  say([provider("linux", true)], { relayVersion: undefined });
+  assert.equal((await place("grok")).place, "unknown", "an orchestrator that may still fall back promises nothing");
+  say([provider("linux", false)]);
+  assert.equal((await place("grok")).place, "in", "without the relay the key goes in");
+  say([provider("linux", true)]);
+  assert.equal((await get("/settings")).codex.sandbox.place, "in", "a ChatGPT sign-in cannot go through the relay");
+  db.sql.prepare("delete from settings where key = 'orchestrator'").run();
   assert.equal((await post("/settings/agent", { agent: "copilot" })).status, 200);
   assert.equal((await post("/settings/agents/copilot/key", { key: `github_pat_${"p".repeat(30)}` })).status, 400, "a token that can read GitHub profiles without Copilot Requests does not connect");
   assert.equal(db.agentReady(u.id), false);

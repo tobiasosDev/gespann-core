@@ -1,5 +1,7 @@
 import type { CiDecision } from "./jobs.ts";
-import { TIMING_SCHEMA, waitPhase } from "./timings.ts";
+import { evidenceFilter } from "./evidence.ts";
+import { outputFilter } from "../verify/output.ts";
+import { closeTimingWriter, TIMING_SCHEMA, waitPhase } from "./timings.ts";
 import type { ProjectRole } from "./roles.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -106,6 +108,23 @@ export interface Project {
   setup: SetupState;
   setup_error: string | null;
   recipe: string | null;
+  /**
+   * The saved recipe whose `access` list is approved for stored keys: the key policy when the default
+   * branch has no committed `.gespann/verify.yml` (access-policy.ts). The server writes it only
+   * for a manager's explicit approval, a setup a manager started on this server while none is approved, or the
+   * upgrade that added it. In Lite the worker binds the first setup to its output when it saves the recipe.
+   */
+  access_recipe: string | null;
+  /** Where `access_recipe` came from (AccessOrigin); null while none is approved. */
+  access_origin: AccessOrigin | null;
+  /** The manager who approved it, or who started the setup whose list counts as approved. */
+  access_by: number | null;
+  access_at: string | null;
+  /**
+   * The owner who added the project on a server with the approved key policy, which asks for its first setup:
+   * the server records it on that setup's job when it queues it (`autoSetup`), and clears it with any setup it queues.
+   */
+  setup_request_by: number | null;
   notes: string | null;
   /** Checks Codex proposed on request, until the user takes or dismisses them. */
   suggestion: string | null;
@@ -160,6 +179,12 @@ export interface Job {
   waiting: string | null;
   /** When the server module heard that the job ended; set once, so a job is never billed twice. */
   ended_noted: string | null;
+  /**
+   * A setup job: the project manager who started it (or added the project, which asks for it), as this server
+   * recorded it in the transaction that queued the job. Null for every other setup (anyone else's, an older
+   * server's, any doubt): its list only proposes (docs/access.md#who-approves-the-list).
+   */
+  access_by: number | null;
 }
 
 /** One of a project's sandboxes. A job holds one at a time, so parallel jobs never share a checkout. */
@@ -173,6 +198,14 @@ export interface Slot {
   /** 1: made for one run of a PR from a fork, never reused, deleted when that job ends. */
   fork: number;
 }
+
+/**
+ * How the approved access list came about: a manager approved it on the Setup page ("manager"), it is the
+ * result of a setup a manager started ("first-setup"), or the upgrade that added the policy carried the saved
+ * recipe's list over without review ("carried"; "carried-setup" when setup last wrote that recipe,
+ * "carried-repair" when a repair on a pull request did).
+ */
+export type AccessOrigin = "manager" | "first-setup" | "carried" | "carried-setup" | "carried-repair";
 
 export interface Run {
   id: number;
@@ -216,6 +249,17 @@ export interface Run {
   conflict: string | null;
   /** 1 when the PR comes from a fork: the run never gets the project's keys for outside services (docs/access.md). */
   fork: number;
+  /**
+   * "legacy-worker": a worker from before the approved key policy ran it, so the PR's recipe decided its keys
+   * (worker-protocol.ts).
+   */
+  access_mode: string | null;
+  /**
+   * The target branch's commit the server recorded when it queued the run (GitHub's base of the PR, or the
+   * local branch in Lite): the base of the changed files that decide which keys the run gets. Only the server
+   * writes it; the worker may test on a newer target tip (`base`), never on one without this commit.
+   */
+  access_base: string | null;
   /** Lite: the branch this run tests (its `pr` is a stable number per branch); null for a pull request. */
   branch: string | null;
   /** Lite: the calling agent's summary of the change, which the tester reads as the PR text. */
@@ -247,6 +291,36 @@ export interface Release {
 export const LITE_GITHUB_ID = 0;
 
 export const MAX_PUBLICATION_ATTEMPTS = 12;
+
+// Also installed by the orchestrator, so either deploy order captures old and new workers' writes.
+// The stamp changes on every write even if the worker's own clock repeats a timestamp.
+const ORCHESTRATOR_BEATS_SCHEMA = `
+create table if not exists orchestrator_beats (
+    instance text primary key, value text not null, stamp text not null default (lower(hex(randomblob(16))))
+);
+create trigger if not exists orchestrator_beat_insert after insert on settings when new.key = 'orchestrator'
+begin
+    insert into orchestrator_beats (instance, value)
+    values (coalesce(json_extract(case when json_valid(new.value) then new.value end, '$.instance'), 'legacy'), new.value)
+    on conflict(instance) do update set value = excluded.value, stamp = excluded.stamp;
+end;
+create trigger if not exists orchestrator_beat_update after update of value on settings when new.key = 'orchestrator'
+begin
+    insert into orchestrator_beats (instance, value)
+    values (coalesce(json_extract(case when json_valid(new.value) then new.value end, '$.instance'), 'legacy'), new.value)
+    on conflict(instance) do update set value = excluded.value, stamp = excluded.stamp;
+end;
+insert or ignore into orchestrator_beats (instance, value)
+select coalesce(json_extract(case when json_valid(value) then value end, '$.instance'), 'legacy'), value
+from settings where key = 'orchestrator';
+`;
+
+export interface OrchestratorBeat {
+  instance: string;
+  value: string;
+  stamp: string;
+  latest: number;
+}
 
 const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
@@ -298,6 +372,10 @@ create trigger if not exists ignore_duplicate_run_job before insert on jobs
 create table if not exists run_publications (
   run_id integer primary key references runs(id) on delete cascade,
   tries integer not null default 0, due text not null default '', error text);
+-- A finished CI skip's check that still needs its final write, by ID only. Older servers ignore it.
+create table if not exists run_check_writes (
+  run_id integer primary key references runs(id) on delete cascade,
+  check_id integer not null, tries integer not null default 0, due text not null default '', error text);
 create table if not exists webhook_deliveries (
   id text primary key, event text not null, body text, run_id integer references runs(id),
   tries integer not null default 0, due text default '', error text, created text not null default '');
@@ -315,7 +393,7 @@ end;
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
-  test_head text, test_by text, wait_head text, wait_check integer, scan_head text, scan text,
+  test_head text, test_by text, access_owner integer, wait_head text, wait_check integer, scan_head text, scan text,
   primary key (project_id, pr));
 create table if not exists pulls (
   project_id integer not null references projects(id), pr integer not null,
@@ -407,6 +485,8 @@ export interface Hold {
   /** A fork PR's head a maintainer let gespann test with `/gespann test`, and who; a new push needs a new one. */
   test_head: string | null;
   test_by: string | null;
+  /** Project owner who explicitly authorized this test head’s access policy. */
+  access_owner: number | null;
   /** The head whose gespann check says it waits for a maintainer (or why forks are not tested), and that check. */
   wait_head: string | null;
   wait_check: number | null;
@@ -417,7 +497,7 @@ export interface Hold {
   target_branch: string | null;
 }
 
-type HoldFields = "held" | "approved_by" | "approved_head" | "comment_id" | "test_head" | "test_by" | "wait_head" | "wait_check" | "scan_head" | "scan";
+type HoldFields = "held" | "approved_by" | "approved_head" | "comment_id" | "test_head" | "test_by" | "access_owner" | "wait_head" | "wait_check" | "scan_head" | "scan";
 
 export const now = () => new Date().toISOString();
 
@@ -441,15 +521,21 @@ export interface BoxTime {
   jobs: number;
 }
 
+const filterLog = outputFilter();
+
 export class Db {
   readonly sql: DatabaseSync;
 
+  evidenceSeed?: string;
+  openEvidenceSecret?: (sealed: string) => string;
+  evidence(run: number) { return evidenceFilter(this, run, this.openEvidenceSecret); }
   readonly path: string;
-  constructor(path: string) {
+  constructor(path: string, options: { exclusive?: boolean } = {}) {
     this.path = path;
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.sql = new DatabaseSync(path);
     try {
+      if (options.exclusive) this.sql.exec("pragma locking_mode = exclusive");
       this.sql.exec("pragma busy_timeout = 5000; pragma journal_mode = wal; pragma foreign_keys = on;");
       // Both the server and orchestrator acquire the write lock before reading the schema.
       this.sql.exec("begin immediate");
@@ -462,8 +548,19 @@ export class Db {
     }
   }
 
+  /** Stop the timing writer before closing the main connection used by in-flight work. */
+  async close(): Promise<void> {
+    try {
+      const stopping = closeTimingWriter(this);
+      if (stopping) await stopping;
+    } finally {
+      if (this.sql.isOpen) this.sql.close();
+    }
+  }
+
   private migrate(): void {
     this.sql.exec(SCHEMA);
+    this.sql.exec(ORCHESTRATOR_BEATS_SCHEMA);
     if (!this.sql.prepare("select 1 from pragma_table_info('oauth_grants') where name = 'scope'").get()) {
       this.sql.exec("alter table oauth_grants add column scope text not null default 'read write'");
     }
@@ -534,6 +631,22 @@ export class Db {
     // Existing projects start private: stored repository lists may be old. The next job's live check, sign-in or webhook sets the real value.
     if (!pcols.has("private")) this.sql.exec("alter table projects add column private integer not null default 1");
     if (!pcols.has("branches")) this.sql.exec("alter table projects add column branches text");
+    // Which manager started a setup (Job.access_by).
+    const setupCols = new Set((this.sql.prepare("pragma table_info(jobs)").all() as { name: string }[]).map((c) => c.name));
+    if (!setupCols.has("access_by")) this.sql.exec("alter table jobs add column access_by integer");
+    if (!pcols.has("access_recipe")) {
+      this.sql.exec("alter table projects add column access_recipe text");
+      this.sql.exec("alter table projects add column access_origin text");
+      this.sql.exec("alter table projects add column access_by integer");
+      this.sql.exec("alter table projects add column access_at text");
+      this.carryAccessOver();
+    }
+    if (!pcols.has("setup_request_by")) this.sql.exec("alter table projects add column setup_request_by integer");
+    // Any first recipe write consumes Lite's one-time setup request, including an older worker's.
+    // Only the current setup writer can bind its own bytes to that request in the same transaction.
+    this.sql.exec(`create trigger if not exists consume_lite_setup after update of recipe on projects
+      when new.source is not null and new.setup_request_by is not null and new.recipe is not null
+      begin update projects set setup_request_by = null where id = new.id; end`);
     if (!pcols.has("gate")) {
       // New projects start with the gate off; projects from before the setting keep the gate they had.
       this.sql.exec("alter table projects add column gate integer not null default 0");
@@ -566,6 +679,8 @@ export class Db {
     if (!rcols.has("automatic")) this.sql.exec("alter table runs add column automatic integer not null default 0");
     if (!rcols.has("obsolete")) this.sql.exec("alter table runs add column obsolete integer not null default 0");
     if (!rcols.has("fork")) this.sql.exec("alter table runs add column fork integer not null default 0");
+    if (!rcols.has("access_mode")) this.sql.exec("alter table runs add column access_mode text");
+    if (!rcols.has("access_base")) this.sql.exec("alter table runs add column access_base text");
     if (!pcols.has("jira_legacy_scope")) this.migrateJiraScope();
     const scols = new Set((this.sql.prepare("pragma table_info(slots)").all() as { name: string }[]).map((c) => c.name));
     if (!scols.has("fork")) this.sql.exec("alter table slots add column fork integer not null default 0");
@@ -593,12 +708,24 @@ export class Db {
             error = case when due = '9999' then null else error end,
             due = case when due = '9999' then '' else due end;
       end`);
+    // A CI skip's check gets its own check-only write, queued in the transaction that ends the run, whoever ends it:
+    // the server for an older worker, or the worker under its job lease. A stale worker changes no run, so queues nothing.
+    this.sql.exec(`
+      drop trigger if exists queue_ci_skip_check;
+      create trigger queue_ci_skip_check after update of status on runs
+      when old.status != new.status and new.status = 'done' and new.outcome = 'SKIP' and new.verdict is null
+        and new.branch is null and new.check_run_id is not null
+        and (new.error glob 'the PR''s other checks failed first*' or new.error glob 'could not read the PR''s other checks*')
+      begin
+        insert into run_check_writes (run_id, check_id) values (new.id, new.check_run_id) on conflict do nothing;
+      end`);
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
     if (!hcols.has("target_branch")) this.sql.exec("alter table holds add column target_branch text");
     if (!hcols.has("comment_id")) this.sql.exec("alter table holds add column comment_id integer");
     for (const [name, def] of [
       ["test_head", "text"],
       ["test_by", "text"],
+      ["access_owner", "integer"],
       ["wait_head", "text"],
       ["wait_check", "integer"],
       ["scan_head", "text"],
@@ -680,7 +807,7 @@ export class Db {
       return { state, ...progress };
     };
     const keyed = Object.fromEntries(
-      KEY_AGENTS.map((a) => [a, { connected: !!r[`${a}_has`] || (a === "grok" && !!r.grok_signed_in), label: s(`${a}_label`), model: s(`${a}_model`), login: login(a) }]),
+      KEY_AGENTS.map((a) => [a, { connected: !!r[`${a}_has`] || (a === "grok" && !!r.grok_signed_in && s("grok_login_state") !== "failed"), label: s(`${a}_label`), model: s(`${a}_model`), login: login(a) }]),
     ) as Record<KeyAgent, KeyAgentState>;
     const agent = AGENT_PROVIDERS.find((p) => p === r.agent) ?? "codex";
     return { agent, openrouter: !!r.has_key, openrouter_label: s("openrouter_label"), openrouter_model: s("openrouter_model"), openrouter_context: typeof r.openrouter_context === "number" ? r.openrouter_context : null, ready: !!r.ready, ...keyed };
@@ -745,12 +872,28 @@ export class Db {
     return Number(this.sql.prepare(q).run(...p).lastInsertRowid);
   }
 
+  /** The gespann user of a GitHub account, e.g. a comment's signed sender; undefined without an account. */
+  userByGithubId(githubId: number): User | undefined {
+    return this.one<User>("select * from users where github_id = ?", githubId);
+  }
+
   setting(key: string): string | undefined {
     return this.one<{ value: string }>("select value from settings where key = ?", key)?.value;
   }
 
   setSetting(key: string, value: string): void {
     this.run("insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value", key, value);
+  }
+
+  orchestratorBeats(): OrchestratorBeat[] {
+    return this.all<OrchestratorBeat>(`select beat.instance, beat.value, beat.stamp, coalesce(beat.value = settings.value, 0) as latest
+      from orchestrator_beats beat left join settings on settings.key = 'orchestrator'`);
+  }
+
+  forgetOrchestratorBeat({ instance, stamp }: OrchestratorBeat): void {
+    // A publish or a change to the legacy mirror may have raced the server's last look.
+    this.run(`delete from orchestrator_beats where instance = ? and stamp = ?
+      and not exists (select 1 from settings where key = 'orchestrator' and value = orchestrator_beats.value)`, instance, stamp);
   }
 
   ciRetryAt(installationId: number): number {
@@ -860,8 +1003,12 @@ export class Db {
     this.run("update alert_streaks set mailed = 0 where project_id = ? and category = ? and mailed = ?", projectId, category, -jobId);
   }
 
+  private sessionId(token: string): string {
+    return this.setting("session_hashes") === "1" ? `sha256:${tokenHash(token)}` : token;
+  }
+
   createSession(id: string, userId: number, days = 7): void {
-    this.run("insert into sessions (id, user_id, created, expires) values (?, ?, ?, ?)", id, userId, now(), new Date(Date.now() + days * 86_400_000).toISOString());
+    this.run("insert into sessions (id, user_id, created, expires) values (?, ?, ?, ?)", this.sessionId(id), userId, now(), new Date(Date.now() + days * 86_400_000).toISOString());
   }
 
   user(id: number): User | undefined {
@@ -869,11 +1016,11 @@ export class Db {
   }
 
   sessionUser(id: string): User | undefined {
-    return this.one<User>("select u.* from sessions s join users u on u.id = s.user_id where s.id = ? and s.expires > ?", id, now());
+    return this.one<User>("select u.* from sessions s join users u on u.id = s.user_id where s.id = ? and s.expires > ?", this.sessionId(id), now());
   }
 
   deleteSession(id: string): void {
-    this.run("delete from sessions where id = ?", id);
+    this.run("delete from sessions where id = ?", this.sessionId(id));
   }
 
   /** The user a module's sign-in (provider, subject) is linked to. */
@@ -1074,12 +1221,13 @@ export class Db {
     let repo = base;
     for (let n = 2; this.one("select 1 from projects where repo = ?", repo); n++) repo = `${base}-${n}`;
     return this.run(
-      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, source, created) values (?, 0, ?, 0, ?, ?, ?)",
+      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, source, created, setup_request_by) values (?, 0, ?, 0, ?, ?, ?, ?)",
       p.owner_id,
       repo,
       p.default_branch,
       p.source,
       now(),
+      p.owner_id,
     );
   }
 
@@ -1169,9 +1317,21 @@ export class Db {
     // Lite projects prepare their environment in their first run (no separate setup job).
     for (const p of this.projects(ownerId)) {
       if (p.owner_id !== ownerId || p.setup !== "none" || p.source) continue;
-      this.updateProject(p.id, { setup: "queued", setup_error: null });
-      this.enqueue(p.id, "setup");
+      // The owner who added the project on this server asked for its first setup: recorded on that job, and only
+      // when no setup of the project was ever queued before (an older server may have queued one, recording nothing).
+      this.write(() => {
+        const first = !this.one("select 1 from jobs where project_id = ? and kind = 'setup'", p.id);
+        this.queueSetup(p.id, first && p.setup_request_by === p.owner_id ? p.owner_id : null);
+      });
     }
+  }
+
+  /** Queues a setup, recording the manager who asked for it (Job.access_by); clears the project's request. */
+  private queueSetup(projectId: number, manager: number | null): number {
+    this.run("update projects set setup = 'queued', setup_error = null, setup_request_by = null where id = ?", projectId);
+    const job = this.enqueue(projectId, "setup");
+    if (manager !== null) this.run("update jobs set access_by = ? where id = ?", manager, job);
+    return job;
   }
 
   enqueue(projectId: number, kind: JobKind, runId: number | null = null): number {
@@ -1263,6 +1423,98 @@ export class Db {
   }
 
   /**
+   * A manager's approval on the Setup page (docs/access.md#who-approves-the-list): the saved recipe's
+   * proposed list (`list` "proposed"), or the approved list as it stands ("approved", e.g. one carried over
+   * at the upgrade). Only while the recipe text is the one the page showed; false when it changed meanwhile.
+   */
+  approveAccess(projectId: number, list: "proposed" | "approved", recipe: string, userId: number): boolean {
+    const sql = list === "proposed"
+      ? "update projects set access_recipe = recipe, access_origin = 'manager', access_by = ?, access_at = ? where id = ? and recipe = ?"
+      : "update projects set access_origin = 'manager', access_by = ?, access_at = ? where id = ? and access_recipe = ?";
+    return Number(this.sql.prepare(sql).run(userId, now(), projectId, recipe).changes) > 0;
+  }
+
+  /**
+   * A person starts a setup explicitly (the Setup page, `prepare_project`). `manager`: the project manager who
+   * did, recorded on the job in the transaction that queues it; null for anyone else, whose setup only proposes.
+   * A setup that already ended is settled before, so this one never takes its place.
+   */
+  startSetup(projectId: number, manager: number | null): number {
+    return this.write(() => {
+      this.settleFirstSetup(projectId);
+      return this.queueSetup(projectId, manager);
+    });
+  }
+
+  /** The setup jobs whose list will count as approved when they end (`settleFirstSetup`), while none is approved. */
+  private approvingSetups(p: Project): Job[] {
+    return this.all<Job>("select * from jobs where project_id = ? and kind = 'setup' and access_by = ? order by id", p.id, p.owner_id);
+  }
+
+  /** A setup a manager started is queued or running while no list is approved (the Setup page says so). */
+  firstSetupPending(projectId: number): boolean {
+    const p = this.project(projectId);
+    if (!p || p.source || p.access_recipe !== null || p.access_origin !== null) return false;
+    return this.approvingSetups(p).some((j) => j.status === "queued" || j.status === "running");
+  }
+
+  /** The recipe a current worker saved with this setup job, in the transaction that saved the project's (journal step `saved-recipe`). */
+  private savedRecipe(jobId: number): string | null {
+    if (!this.one("select 1 from sqlite_master where type = 'table' and name = 'job_steps'")) return null;
+    const step = this.one<{ result: string }>("select result from job_steps where job_id = ? and key = 'saved-recipe'", jobId);
+    const recipe = step ? (JSON.parse(step.result) as unknown) : null;
+    return typeof recipe === "string" ? recipe : null;
+  }
+
+  /**
+   * A setup's list becomes the approved one in exactly one case (docs/access.md#who-approves-the-list): no list
+   * is approved yet, this server recorded on the job that a project manager started it (`queueSetup`), and the
+   * worker that ran it is current: it saved the recipe with the job (`savedRecipe`), so the server knows exactly
+   * which recipe that setup produced, whatever wrote the project's recipe since. Every other setup (an older
+   * worker, a setup nobody with that role started, any repair) only proposes: the Setup page asks a manager to
+   * approve it. Called when a setup ends, before a new one is queued, and before every key decision. Lite: the
+   * only user's first saved recipe counts as approved by them. Idempotent; true when it approved a list now.
+   */
+  settleFirstSetup(projectId: number): boolean {
+    return this.write(() => {
+      const p = this.project(projectId);
+      if (!p || p.access_recipe !== null || p.access_origin !== null) return false;
+      // Lite records its first setup in the worker transaction that saves it.
+      if (p.source) return false;
+      for (const job of this.approvingSetups(p)) {
+        const recipe = job.status === "done" && job.finished ? this.savedRecipe(job.id) : null;
+        if (recipe === null) continue;
+        this.run(
+          "update projects set access_recipe = ?, access_origin = 'first-setup', access_by = ?, access_at = ? where id = ? and access_recipe is null and access_origin is null",
+          recipe, job.access_by, now(), projectId,
+        );
+        return true;
+      }
+      return false;
+    });
+  }
+
+  /**
+   * The upgrade that added the approved key policy: each project keeps its saved recipe's list, which was in
+   * force until then, marked as not reviewed. What last wrote that recipe is told by the jobs: a setup, or a
+   * run whose repair kept its fixed recipe for the project (a label only). A project without a saved recipe gets
+   * none: whatever setup ends later only proposes.
+   */
+  private carryAccessOver(): void {
+    const projects = this.all<{ id: number }>("select id from projects where recipe is not null");
+    for (const p of projects) {
+      const last = this.one<{ kind: string; log: string }>(
+        `select kind, log from jobs where project_id = ? and status = 'done' and finished is not null
+           and (kind = 'setup' or (kind = 'run' and (log like '%is kept for the project%' or log like '%preparing the environment again before the test%')))
+         order by finished desc, id desc limit 1`,
+        p.id,
+      );
+      const origin = !last ? "carried" : last.kind === "run" && last.log.includes("is kept for the project") ? "carried-repair" : "carried-setup";
+      this.run("update projects set access_recipe = recipe, access_origin = ?, access_at = ? where id = ?", origin, now(), p.id);
+    }
+  }
+
+  /**
    * Moves the project to another platform and resets what belonged to the old one (setup, recipe, its
    * sandbox), unless a job of it is queued or running. In one statement, so no job starts in between.
    */
@@ -1350,7 +1602,9 @@ export class Db {
   }
 
   appendLog(id: number, line: string): void {
-    this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${line}\n`, id);
+    const run = this.one<{ run_id: number | null }>("select run_id from jobs where id=?", id)?.run_id;
+    const filter = run ? this.evidence(run) : filterLog;
+    this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${filter(line)}\n`, id);
   }
 
   private write<T>(fn: () => T): T {
@@ -1484,6 +1738,46 @@ export class Db {
     });
   }
 
+  /** Publishes a finished run's check again; a holder of the older publication no longer owns it. */
+  republishRun(id: number): void {
+    this.run(`insert into run_publications (run_id, revision) values (?, 1) on conflict(run_id) do update set
+      revision = revision + 1, tries = tries + 1, due = case when due = '9999' then due else '' end`, id);
+  }
+
+  /** Writes a finished CI skip's check again soon, e.g. after a late progress write reopened it. */
+  queueCheckWrite(id: number, checkId: number): void {
+    this.run("insert into run_check_writes (run_id, check_id) values (?, ?) on conflict do update set due = '', tries = tries + 1", id, checkId);
+  }
+
+  hasCheckWrite(id: number): boolean {
+    return !!this.one("select 1 from run_check_writes where run_id = ?", id);
+  }
+
+  /** The check no longer shows the skip (e.g. it was neutralized as obsolete): nothing left to write. */
+  dropCheckWrite(id: number): void {
+    this.run("delete from run_check_writes where run_id = ?", id);
+  }
+
+  dueCheckWrites(): number[] {
+    return this.all<{ run_id: number }>("select run_id from run_check_writes where due <= ? order by due, run_id limit 20", now()).map((row) => row.run_id);
+  }
+
+  takeCheckWrite(id: number): { tries: number; check_id: number } | undefined {
+    return this.one("update run_check_writes set tries = tries + 1, due = ? where run_id = ? and due <= ? returning tries, check_id", new Date(Date.now() + 120_000).toISOString(), id, now());
+  }
+
+  ownsCheckWrite(id: number, tries: number): boolean {
+    return !!this.one("select 1 from run_check_writes where run_id = ? and tries = ?", id, tries);
+  }
+
+  finishCheckWrite(id: number, tries: number): void {
+    this.run("delete from run_check_writes where run_id = ? and tries = ?", id, tries);
+  }
+
+  retryCheckWrite(id: number, tries: number, due: number, error: string): void {
+    this.run("update run_check_writes set due = ?, error = ? where run_id = ? and tries = ?", new Date(due).toISOString(), error.slice(0, 400), id, tries);
+  }
+
   retryRunPublication(id: number, tries: number, error: string, blocked: boolean): void {
     const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
     this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ? and due != '9999' and due > ?", blocked ? "9999" : new Date(Date.now() + delay).toISOString(), error, id, tries, now());
@@ -1493,13 +1787,21 @@ export class Db {
     return this.one<{ error: string | null }>("select error from run_publications where run_id = ? and due = '9999'", id)?.error ?? null;
   }
 
+  /** Records the target commit of a run an older server queued without one; the first recorded value stays. */
+  pinAccessBase(runId: number, target: string): string {
+    this.run("update runs set access_base = ? where id = ? and access_base is null", target, runId);
+    return this.run_(runId)?.access_base ?? target;
+  }
+
   createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null }): number {
     const id = this.run(
-      "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork, automatic, branch, summary) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+      // `access_base` is the server's own record of the target the keys are decided against; the worker may move `base` on.
+      "insert into runs (project_id, pr, title, head, base, access_base, base_ref, status, token, created, fork, automatic, branch, summary) values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
       r.project_id,
       r.pr,
       r.title,
       r.head,
+      r.base,
       r.base,
       r.base_ref,
       r.token,
@@ -1557,7 +1859,8 @@ export class Db {
     return this.all<Run>(
       `select r.* from runs r join projects p on p.id = r.project_id
        where r.id > ? and r.status = 'done' and r.outcome = 'SKIP'
-       and (r.ci_failed is not null or (r.verdict is null and r.error glob 'the PR''s other checks failed first (*); gespann tests once they pass'))
+       and (r.ci_failed is not null or (r.verdict is null and (r.error glob 'the PR''s other checks failed first (*); gespann tests once they pass'
+         or r.error glob 'could not read the PR''s other checks for an hour (*)')))
        and p.source is null and p.active = 1 and p.setup = 'ready' and p.recipe is not null
        and not exists (select 1 from pulls c where c.project_id = r.project_id and c.pr = r.pr)
        and not exists (select 1 from runs n where n.project_id = r.project_id and n.pr = r.pr and n.id > r.id)
@@ -1641,10 +1944,10 @@ export class Db {
   }
 
   setHold(projectId: number, pr: number, fields: Partial<Pick<Hold, HoldFields>>): void {
-    const h = this.hold(projectId, pr) ?? { held: 0, approved_by: null, approved_head: null, comment_id: null, test_head: null, test_by: null, wait_head: null, wait_check: null, scan_head: null, scan: null };
-    const next = { ...h, ...fields };
+    const h = this.hold(projectId, pr) ?? { held: 0, approved_by: null, approved_head: null, comment_id: null, test_head: null, test_by: null, access_owner: null, wait_head: null, wait_check: null, scan_head: null, scan: null };
+    const next = { ...h, ...(fields.test_head !== undefined ? { access_owner: null } : {}), ...fields };
     this.run(
-      "insert into holds (project_id, pr, held, approved_by, approved_head, comment_id, test_head, test_by, wait_head, wait_check, scan_head, scan, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (project_id, pr) do update set held = excluded.held, approved_by = excluded.approved_by, approved_head = excluded.approved_head, comment_id = excluded.comment_id, test_head = excluded.test_head, test_by = excluded.test_by, wait_head = excluded.wait_head, wait_check = excluded.wait_check, scan_head = excluded.scan_head, scan = excluded.scan, updated = excluded.updated",
+      "insert into holds (project_id, pr, held, approved_by, approved_head, comment_id, test_head, test_by, access_owner, wait_head, wait_check, scan_head, scan, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (project_id, pr) do update set held = excluded.held, approved_by = excluded.approved_by, approved_head = excluded.approved_head, comment_id = excluded.comment_id, test_head = excluded.test_head, test_by = excluded.test_by, access_owner = excluded.access_owner, wait_head = excluded.wait_head, wait_check = excluded.wait_check, scan_head = excluded.scan_head, scan = excluded.scan, updated = excluded.updated",
       projectId,
       pr,
       next.held,
@@ -1653,6 +1956,7 @@ export class Db {
       next.comment_id,
       next.test_head,
       next.test_by,
+      next.access_owner,
       next.wait_head,
       next.wait_check,
       next.scan_head,

@@ -62,6 +62,9 @@ fn screen_scripts_match() {
     }
 }
 
+/// The install no longer matches the TypeScript worker's: it re-checks a warm sandbox's runner every job
+/// (the commit the worker resolved, fetched from the URL itself, hooks off, changes discarded). An older
+/// sandbox's checkout is simply checked out again.
 #[test]
 fn install_script_matches() {
     for row in rows(&fixture(), "install") {

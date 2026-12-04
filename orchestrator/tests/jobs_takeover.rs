@@ -54,6 +54,8 @@ struct State {
     default_recipe_only: bool,
     invalid_repo_recipe: bool,
     missing_saved_recipe: bool,
+    /// How the run-data cleanup answers: "error" (its script fails), "transport" (no answer) or "full".
+    prune_fault: Option<&'static str>,
     /// The provider fails to delete sandboxes.
     fail_remove: bool,
     fail_start: bool,
@@ -67,12 +69,14 @@ struct State {
     claim: Option<bool>,
     /// The second test's tester runs until this is unset.
     hold_second: bool,
+    cancel_at_key_file: bool,
     broken_second_json: bool,
     stall_timing: bool,
     fail_base_checkout: bool,
     cancel_base: bool,
     /// What the first test's result is (`judged`), instead of the one `gap` and `mixed` give.
     first: Option<serde_json::Value>,
+    timing_detail: Option<String>,
     /// What the second test's result is (`judged`), instead of a PASS.
     second: Option<serde_json::Value>,
     /// The second test's finish writes no result.
@@ -81,6 +85,8 @@ struct State {
     db: Option<Db>,
     /// The bundle of each of the project's sandboxes when the repair agent started.
     agent_bundles: Vec<i64>,
+    /// The fetched target branch does not contain the target commit the server recorded for the run.
+    target_rewritten: bool,
 }
 
 #[derive(Default)]
@@ -191,7 +197,18 @@ impl Sandboxes for FakeSandboxes {
             s.execs.push(command.into());
             s.exec_ids.push(id.into());
         });
+        if command.contains("umask 077") && self.state(|s| s.cancel_at_key_file) {
+            self.state(|s| s.db.clone().unwrap()).with(|c| c.execute("update runs set status='cancelled' where id=1", []))?;
+        }
         if command.contains("timings.jsonl") && self.state(|s| s.stall_timing) { std::future::pending::<()>().await; }
+        if command.contains("tornDown") {
+            match self.state(|s| s.prune_fault) {
+                Some("transport") => anyhow::bail!("sandbox service POST /exec: connection reset"),
+                Some("error") => return Ok(CommandResult { exit_code: Some(1), stdout: String::new(), stderr: "EACCES: permission denied".into(), timed_out: false }),
+                Some("full") => return Ok(CommandResult { exit_code: Some(3), stdout: String::new(), stderr: "less than 128 MiB free".into(), timed_out: false }),
+                _ => {}
+            }
+        }
         if command.contains("2>&1 && git clean -fdq 2>&1") && self.state(|s| s.fail_base_checkout) {
             if let Some(db) = self.state(|s| if s.cancel_base { s.db.clone() } else { None }) {
                 db.with(|c| c.execute("update runs set status='cancelled',error='superseded by a newer push' where id=1", []))?;
@@ -214,6 +231,9 @@ impl Sandboxes for FakeSandboxes {
             } else {
                 ok("{\"ok\":true,\"timeout\":30,\"prompt\":null}\n")
             }
+        } else if command.contains("gespann verify access-format") {
+            // The sandbox runner reads the worker's `{ policy, keys }` file.
+            ok("2\n")
         } else if command.contains("curl -s -o /dev/null") {
             ok("200")
         } else if command.contains("git cat-file -e HEAD:.gespann/verify.yml") {
@@ -223,7 +243,9 @@ impl Sandboxes for FakeSandboxes {
             } else {
                 CommandResult { exit_code: Some(3), ..ok("") }
             }
-        } else if command.contains("test -f") && (command.contains("state.json") || (command.contains("/project/verify.yml") && self.state(|s| s.missing_saved_recipe))) {
+        } else if (command.contains("test -f") && (command.contains("state.json") || (command.contains("/project/verify.yml") && self.state(|s| s.missing_saved_recipe))))
+            || (command.contains("merge-base --is-ancestor") && self.state(|s| s.target_rewritten))
+        {
             CommandResult { exit_code: Some(1), ..ok("") }
         } else if command.contains("rev-parse --verify") {
             // main moved on since GitHub's base commit of the PR.
@@ -262,7 +284,7 @@ impl Sandboxes for FakeSandboxes {
                     ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
                 }
             } else if command.contains("verify prepare") {
-                let start = serde_json::json!({"key":"12345678-1234-1234-1234-123456789abc","phase":"Prepare step","detail":"Build","started":chrono::Utc::now().timestamp_millis()});
+                let start = serde_json::json!({"key":"12345678-1234-1234-1234-123456789abc","phase":"Prepare step","detail":s.timing_detail.as_deref().unwrap_or("Build"),"started":chrono::Utc::now().timestamp_millis()});
                 let mut end = start.clone();
                 end["ended"] = start["started"].clone();
                 end["outcome"] = "ok".into();
@@ -414,8 +436,11 @@ async fn ui_stub(refuse: Option<&'static str>, bundle: String, slow_ci: bool) ->
                     r#"{"token":"ghs_test"}"#.to_string()
                 } else if path.ends_with("/bundle") {
                     serde_json::json!({ "file": bundle }).to_string()
+                } else if path.contains("/access-policy") {
+                    let policy = serde_json::json!({"access": [], "grant": [], "uses": [], "instruction": "review access"});
+                    serde_json::json!({"pr": policy, "base": policy}).to_string()
                 } else if path.ends_with("/context") {
-                    r##"{"prText":"# Title\n\nBody\n","issues":[],"issuesMd":"","unread":null}"##.to_string()
+                    r##"{"prText":"# Title\n\nBody\n","issues":[],"issuesMd":"","unread":null,"accessFormat":2}"##.to_string()
                 } else {
                     "{}".to_string()
                 };
@@ -802,6 +827,7 @@ async fn an_unavailable_start_and_an_ambiguous_stop_leave_no_metered_time() {
         let job = w.ctx.db.job(1).unwrap().unwrap();
         jobs::process(w.ctx.clone(), job).await;
         let counts = w.ctx.db.with(|c| c.query_row("select count(*), count(elapsed_ms) from sandbox_intervals", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))).unwrap();
+        assert_eq!(w.ctx.db.step_get(1, "admit").unwrap().as_deref(), Some(r#"{"sandboxIntervals":true}"#));
         assert_eq!(counts, (i64::from(!fail_start), 0));
         assert_eq!(outbox_ended(&w), 1);
         assert_eq!(w.ctx.db.outbox_due().unwrap().iter().filter(|o| o.kind == "sandbox_ready").count(), usize::from(!fail_start));
@@ -960,6 +986,40 @@ async fn a_run_job_that_cannot_tell_whether_its_pr_comes_from_a_fork_fails_witho
 fn verdict_of(w: &World) -> serde_json::Value {
     let raw: String = w.ctx.db.with(|c| c.query_row("select verdict from runs where id = 1", [], |r| r.get(0))).unwrap();
     serde_json::from_str(&raw).unwrap()
+}
+
+/// The server decides the run's keys from the files changed since the target commit it recorded when it queued
+/// the run. The worker tests on a newer tip of the target only when that tip contains the recorded commit.
+async fn recorded_target_run(rewritten: bool) -> World {
+    let w = world("run", None).await;
+    w.ctx.db.with(|c| c.execute_batch(&format!("alter table runs add column access_base text; update runs set access_base = '{}' where id = 1", "e".repeat(40)))).unwrap();
+    w.sb.state(|s| {
+        s.target_rewritten = rewritten;
+        s.tester_done = true;
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    w
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_target_that_contains_the_recorded_commit_is_tested_as_it_is_now() {
+    let w = recorded_target_run(false).await;
+    let (recorded, tip) = ("e".repeat(40), "d".repeat(40));
+    assert_eq!(w.sb.executed(&format!("git merge-base --is-ancestor '{recorded}' '{tip}'")), 1, "the worker checked the fetched target");
+    assert_eq!(w.sb.executed(&format!("git checkout --quiet --force --detach {tip} && git clean -fdq && {{ git -c user.name=gespann")), 1, "merged onto the newer tip");
+    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().base, tip);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_target_without_the_commit_the_server_recorded_is_never_what_the_pr_is_merged_onto() {
+    let w = recorded_target_run(true).await;
+    let (recorded, tip) = ("e".repeat(40), "d".repeat(40));
+    assert_eq!(w.sb.executed(&format!("git checkout --quiet --force --detach {tip} && git clean -fdq && {{ git -c user.name=gespann")), 0, "not merged onto the tip the sandbox reported");
+    assert_eq!(w.sb.executed(&format!("git checkout --quiet --force --detach {recorded} && git clean -fdq && {{ git -c user.name=gespann")), 1, "merged onto the recorded target");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("main at dddddddddddd does not contain eeeeeeeeeeee, the target gespann recorded for this run: testing on eeeeeeeeeeee"), "{log}");
+    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().base, recorded, "the run records the target it was tested on");
 }
 
 /// A failed check the tester put down to main runs on a copy of main without the PR; `same`: it fails there the same way.
@@ -1160,6 +1220,7 @@ async fn a_cold_run_uses_its_committed_recipe_without_agent_setup() {
         assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("PASS"), "{log}");
         assert_eq!(w.sb.started("verify prepare --recipe /sb/1/gespann/repo-recipe/verify.yml "), 1);
         assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 0);
+        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/access-policy")).count(), 0, "keyless run requested the policy");
         if lite {
             assert_eq!(w.ctx.db.project(1).unwrap().unwrap().setup, "ready");
         }
@@ -1370,6 +1431,23 @@ async fn a_sandbox_that_cannot_stop_does_not_go_back_to_the_pool() {
     assert_eq!(recovered.sandbox_id, SB, "only the confirmed stop makes the slot reusable");
 }
 
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_sandbox_of_a_job_loses_its_private_run_files_even_when_another_cannot_be_quarantined() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.fail_stop = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let task = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester is polled", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    // The job holds a second sandbox, and recording the failed stop of the first fails.
+    w.ctx.db.add_slot(1, "/sb/extra", 1).unwrap();
+    w.ctx.db.with(|c| c.execute_batch("create trigger no_quarantine before insert on slot_cleanup begin select raise(abort, 'disk I/O error'); end;")).unwrap();
+    w.sb.state(|s| s.tester_done = true);
+    tokio::time::timeout(Duration::from_secs(60), task).await.expect("the job ends").unwrap();
+    let cleaned = |id: &str| w.sb.state(|s| s.execs.iter().zip(&s.exec_ids).any(|(c, at)| at == id && c.contains("recording.raw.mp4")));
+    assert!(cleaned(SB), "the run's own sandbox is cleaned");
+    assert!(cleaned("/sb/extra"), "so is every other sandbox the job holds");
+}
 
 async fn retry_cleanup(w: &World) {
     w.ctx.db.with(|c| c.execute("update slot_cleanup set next_try = ?", [now()])).unwrap();
@@ -1594,4 +1672,84 @@ async fn rerouted_ssh_slot_is_kept_until_shared_host_verifies_cleanup() {
     retry_cleanup(&w).await;
     assert!(w.ctx.db.slot(slot.id).unwrap().is_none());
     assert_eq!(w.sb.state(|s| s.removes.clone()), [slot.sandbox_id]);
+}
+
+#[tokio::test]
+async fn run_evidence_and_checkout_credentials_are_filtered_before_the_verdict_is_stored() {
+    let w = world("run", None).await;
+    let token = format!("ghp_{}", "A".repeat(36));
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.timing_detail = Some("Build ghs_test".into());
+        s.first = Some(serde_json::json!({
+            "outcome": "PASS", "problems": [], "verdict": {
+                "verdict": "PASS", "summary": "checkout says ghs_test",
+                "checks": [{ "expect": "normal output", "observed": token, "result": "pass", "proof": ["a.png"] }],
+                "proof": ["a.png"]
+            }
+        }));
+    });
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let (outcome, result) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("PASS"));
+    assert!(regex::Regex::new(r"^checkout says \[redacted run credential [0-9a-f]{12}\]$").unwrap().is_match(result["verdict"]["summary"].as_str().unwrap()));
+    assert_eq!(result["verdict"]["checks"][0]["observed"], "[redacted GitHub token]");
+    until("filtered sandbox span", 10, || w.ctx.db.with(|c| c.query_row(
+        "select count(*) from run_spans where phase='Prepare step' and detail like 'Build [redacted run credential %'",
+        [], |r| r.get::<_, i64>(0))).unwrap() > 0).await;
+}
+
+#[tokio::test]
+async fn a_completed_test_reclaims_its_bulky_work_after_collecting_proof() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.tester_done = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    process(w.ctx.clone(), job).await;
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+    let commands = w.sb.state(|s| s.execs.clone());
+    let cleanup = commands.iter().find(|cmd| cmd.contains("rm -rf") && cmd.contains("recording.raw.mp4")).unwrap();
+    assert!(cleanup.contains("work/codex.jsonl") && cleanup.contains("work/*.log"), "{cleanup}");
+    assert!(!cleanup.contains("work/state.json"), "state is needed after a worker takeover");
+}
+
+#[tokio::test]
+async fn a_failed_run_data_cleanup_does_not_fail_the_run() {
+    for fault in ["error", "transport"] {
+        let w = world("run", None).await;
+        w.sb.state(|s| {
+            s.tester_done = true;
+            s.prune_fault = Some(fault);
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        process(w.ctx.clone(), job).await;
+        assert_eq!(result_of(&w).0.as_deref(), Some("PASS"), "{fault}");
+        assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{fault}");
+        let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+        assert!(log.contains("could not reclaim old run data in the sandbox; the next run tries again"), "{fault}: {log}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_fits_in_a_low_sandbox_disk_passes_and_the_job_log_warns() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.prune_fault = Some("full");
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    process(w.ctx.clone(), job).await;
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"), "a run main completes is not refused");
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done");
+    assert_eq!(w.sb.started("codex exec"), 1);
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("less than 128 MiB free") && log.contains("The run goes on"), "{log}");
+}
+
+#[tokio::test]
+async fn cancellation_during_key_file_creation_stops_the_write() {
+    let w = cold_world("run", false, false).await;
+    w.sb.state(|s| { s.cancel_at_key_file = true; s.db = Some(w.ctx.db.clone()); });
+    jobs::process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    assert!(w.sb.executed("umask 077") > 0);
+    assert!(!w.sb.state(|s| s.files.keys().any(|name| name.ends_with("/keys.json"))));
 }

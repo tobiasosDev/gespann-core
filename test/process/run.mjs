@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { until, waitMs } from "./child.mjs";
+import { listen, until, waitMs } from "./child.mjs";
 import { a, c } from "./github.mjs";
 import { png } from "./sandbox.mjs";
-import { world } from "./world.mjs";
+import { recipe, world } from "./world.mjs";
+import { parseRecipe } from "../../src/verify/recipe.ts";
+import { finish } from "../../src/verify/run.ts";
 
 const cases = [
+  { name: "legacy worker during the explicit transition", scoped: "transition", outcomes: ["PASS"], conclusion: "success" },
+  { name: "scoped worker through publication", scoped: "only", outcomes: ["PASS"], conclusion: "success" },
   {
     name: "BLOCKED, then one data repair and a passing retest",
     outcomes: ["BLOCKED", "PASS"], conclusion: "success",
@@ -48,15 +56,21 @@ const cases = [
     },
   },
   {
-    name: "PASS", outcomes: ["PASS"], conclusion: "success",
+    name: "PASS with approved project access on the remote sandbox provider", realRunner: true, outcomes: ["PASS"], conclusion: "success",
+    accessRecipe: recipe + 'access: [{ name: SHOP_KEY, about: Shop, paths: ["cart.html"], proxy: openai }]',
+
     assertPublished(w) {
       const log = w.job().log;
       assert.doesNotMatch(log, /finish did not confirm teardown|the copy did not go down cleanly/);
       assert.match(log, /verdict judged and copy down/);
       assert.match(w.sb.prepares[0]?.command ?? "", /--recipe \/home\/user\/gespann\/project\/verify\.yml\b/);
+      const grant = w.sb.prepares[0].access;
+      assert.deepEqual(grant.keys, { SHOP_KEY: "GESPANN_FIXTURE_SHOP" });
+      assert.equal(grant.policy.access[0].proxy.upstream, "https://api.openai.com/v1");
       assert.doesNotMatch(log, /recipe: \.gespann\/verify\.yml of this PR/);
     },
   },
+  { name: "proof basename matches a runner credential", image: "PASS.png", realRunner: true, outcomes: ["PASS"], conclusion: "success" },
   { name: "FAIL with the gate off", outcomes: ["FAIL"], conclusion: "neutral" },
   { name: "tester crash without a verdict", outcomes: ["crash"], conclusion: "neutral" },
   {
@@ -178,17 +192,21 @@ async function assertVerdict(w, run, outcome) {
   assert.deepEqual(w.gh.writes, ["POST"]);
   const seconds = Math.round((Date.parse(run.finished) - Date.parse(run.started)) / 1000);
   assert.ok(seconds >= 0);
-  const expected = readFileSync(new URL(`fixtures/${outcome.toLowerCase()}-comment.md`, import.meta.url), "utf8").trimEnd()
+  let expected = readFileSync(new URL(`fixtures/${outcome.toLowerCase()}-comment.md`, import.meta.url), "utf8").trimEnd()
     .replaceAll("{{token}}", run.token).replaceAll("{{run}}", String(run.id)).replaceAll("{{head}}", run.head.slice(0, 7)) + `\n\nTest duration: ${seconds} s.`;
+  if (w.realRunner) expected = expected.replace("<details><summary>1 screenshot", "<details><summary>How the test copy was set up: fakes stood in for fixture</summary>\n\n**Tested against a fake:** fixture. What the app does with this service was tested, not the real one; a key on the project's Setup page tests the real one on PRs that change its code.\n\n</details>\n\n<details><summary>1 screenshot");
+  expected = expected.replaceAll("cart.png", w.image);
   assert.deepEqual(w.gh.comments, [expected]);
-  assert.deepEqual(JSON.parse(run.files).sort(), ["cart.png", "verdict.json"]);
+  assert.deepEqual(JSON.parse(run.files).sort(), [w.image, "verdict.json"].sort());
   const proofUrl = `${w.origin}/proof/${run.token}`;
-  const proof = await fetch(`${proofUrl}/cart.png`, { signal: AbortSignal.timeout(waitMs) });
+  const proof = await fetch(`${proofUrl}/${w.image}`, { signal: AbortSignal.timeout(waitMs) });
   assert.equal(proof.status, 200);
   assert.deepEqual(Buffer.from(await proof.arrayBuffer()), png);
   const verdict = await fetch(`${proofUrl}/verdict.json`, { signal: AbortSignal.timeout(waitMs) });
   assert.equal(verdict.status, 200);
-  assert.deepEqual(await verdict.json(), JSON.parse(run.verdict).verdict);
+  // `untestedFlags` is derived by the runner's judge (#202), never written into the tester's verdict.json.
+  const { untestedFlags: _derived, ...stored } = JSON.parse(run.verdict).verdict;
+  assert.deepEqual(await verdict.json(), stored);
   return expected;
 }
 
@@ -216,7 +234,7 @@ async function assertRetry(t, w) {
   await until(() => !publication(w), "delivered publication to leave the queue");
 }
 
-test("signed GitHub webhook through the real server and worker", { concurrency: true }, async (t) => {
+test("signed GitHub webhook through the real server and worker", { concurrency: 4 }, async (t) => {
   await Promise.all(cases.map((scenario) => t.test(scenario.name, { timeout: 120_000 }, async (t) => {
     const gate = Promise.withResolvers();
     const blocked = { entered: false, release: gate.resolve };
@@ -287,4 +305,75 @@ test("retarget during a test with a delayed webhook and a publication-time outag
   assert.equal(w.sql.prepare("select obsolete from runs where id = ?").get(original.id).obsolete, 1);
   assert.equal(w.gh.checks.get(original.check_run_id).conclusion, "neutral");
   assert.ok(!w.gh.history.some(event => event.conclusion === "success"));
+});
+
+test("exit 1 after a clean model call preserves the verdict from verify finish", { timeout: 120_000 }, async (t) => {
+  const key = "GESPANN_FIXTURE_EXIT_ONE";
+  const upstream = await listen(t, (method, url, _body, headers) => {
+    assert.equal(method, "POST");
+    assert.equal(url.pathname, "/responses");
+    assert.equal(headers.authorization, `Bearer ${key}`);
+    return { body: { ok: true } };
+  });
+  const portFinder = createServer().listen(0, "127.0.0.1");
+  await once(portFinder, "listening");
+  const port = portFinder.address().port;
+  await new Promise((resolve) => portFinder.close(resolve));
+  const relay = `http://127.0.0.1:${port}`;
+
+  async function run(relayed, binary) {
+    let finished;
+    const w = await world(t, {
+      testerExitCode: 1,
+      relayProbe: async () => {
+        const r = await fetch(`${relay}/model/healthz`, { signal: AbortSignal.timeout(waitMs) });
+        assert.equal(await r.text(), "ready");
+        return ["", 0];
+      },
+      async modelCall(command, env) {
+        const base = command.match(/base_url="([^"]+)"/)?.[1];
+        const token = env.match(/^export GESPANN_CODEX_KEY='([^']+)'$/m)?.[1];
+        assert.ok(base && token);
+        assert.equal(token === key, !relayed);
+        // The worker advertises an HTTPS URL. The fixture reaches its listener on loopback directly.
+        const r = await fetch(`${base.replace(/^https:/, "http:")}/responses`, {
+          method: "POST", body: "{}", headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(waitMs),
+        });
+        assert.deepEqual(await r.json(), { ok: true });
+      },
+      async finishRun(runId, files) {
+        const dir = mkdtempSync(join(tmpdir(), "gespann-finish-exit-"));
+        try {
+          const ctx = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: a, base: a, run: runId, work: join(dir, "work"), out: join(dir, "out") };
+          mkdirSync(ctx.work);
+          mkdirSync(ctx.out);
+          const runDir = `/home/user/gespann/runs/${runId}`;
+          for (const file of ["out/verdict.json", "out/cart.png"]) writeFileSync(join(dir, file), files.get(`${runDir}/${file}`));
+          writeFileSync(join(ctx.work, "state.json"), JSON.stringify({ services: [], alongside: [] }));
+          finished = await finish(ctx, parseRecipe(recipe), 0);
+          files.set(`${runDir}/work/result.json`, Buffer.from(readFileSync(join(ctx.work, "result.json"))));
+          return finished;
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    });
+    await w.server();
+    await w.gh.send(w.origin);
+    await w.worker({ binary, env: {
+      LITE: "1", CODEX_BASE_URL: upstream, CODEX_API_KEY: key, CODEX_MODEL: "fixture-model",
+      MODEL_RELAY_PORT: relayed ? String(port) : "0",
+      ...(relayed && { MODEL_RELAY_URL: relay.replace(/^http:/, "https:"), MODEL_RELAY_BIND: "127.0.0.1" }),
+    } });
+    const job = await finishedJob(w);
+    assert.equal(finished?.outcome, "PASS", job.log);
+    assert.match(job.log, /the tester finished \(exit 1\)/);
+    assert.equal(w.run().outcome, "PASS", job.log);
+    const recorded = JSON.parse(w.run().verdict).verdict;
+    assert.deepEqual(recorded, finished.judged.verdict);
+    return recorded;
+  }
+
+  const direct = await run(false, process.env.TEST_MAIN_ORCHESTRATOR);
+  assert.deepEqual(await run(true), direct);
 });

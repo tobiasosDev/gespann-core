@@ -468,8 +468,8 @@ const PREFLIGHT_LIMIT: usize = 8;
 /// Queued jobs looked at per pass for one whose provider has room.
 const CANDIDATES: u32 = 500;
 
-/// `settings.orchestrator`: the default provider's size at the top (what Settings read before several
-/// providers), and every provider with whom it serves.
+/// The heartbeat is still published to `settings.orchestrator` for older servers. A database trigger
+/// keeps each instance's latest value for credential placement, including writes by older workers.
 fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
     let all = ctx.pool.routes();
     let linux = |p: &&crate::sandbox::pool::Route| p.platform == crate::sandbox::Platform::Linux;
@@ -485,6 +485,9 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
             "parallel": provider.map_or(0, |p| p.parallel.jobs),
             "why": provider.map_or("Waiting for the sandbox provider to respond", |p| p.parallel.why.as_str()),
             "logins": p.logins, "default": p.default, "forks": ctx.cfg.forks_on(&p.spec), "available": provider.is_some(),
+            // Configuration: the API keys of its sandboxes' testers stay outside them (model_relay.rs
+            // `address`). Read with `relayVersion`.
+            "relay": crate::model_relay::address(&ctx.cfg, &p.spec).is_some(),
         });
         if provider.is_some_and(|p| degraded.iter().any(|key| p.matches_cleanup_key(key))) {
             state["degraded"] = "SSH cleanup is unconfirmed. Affected jobs fail until cleanup is confirmed.".into();
@@ -496,6 +499,11 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
         "parallel": main.map(|p| p.parallel.jobs),
         "why": main.map(|p| p.parallel.why.clone()),
         "providers": providers,
+        // 1: `relay` and `endpointKey` say what this worker is configured to do, and a configured relay
+        // never falls back to putting keys in (model_relay.rs). Servers treat anything else as unknown.
+        "relayVersion": 1,
+        // The instance's own Codex endpoint has a key (none: nothing goes into sandboxes for it).
+        "endpointKey": ctx.cfg.codex_api.as_ref().is_some_and(|api| api.key.is_some()),
         "instance": instance,
         "beat": crate::db::now(),
     })
@@ -552,7 +560,7 @@ async fn deliver_one(db: &crate::db::Db, ui: &crate::ui::Ui, item: crate::db::Ou
             _ => None,
         }
     };
-    let (permanent, error) = match tokio::time::timeout(OUTBOX_TIMEOUT, attempt).await {
+    let (permanent, error) = match tokio::time::timeout(OUTBOX_TIMEOUT, crate::authority::delivery(item.id, attempt)).await {
         Ok(Some(Ok(()))) => return (item.id, db.outbox_done(item.id)),
         Ok(Some(Err(e))) => (e.is::<crate::ui::MissingTarget>(), format!("{e:#}")),
         Ok(None) => (true, "Unrecognized event kind or missing job/run ID. Check the outbox payload.".to_string()),

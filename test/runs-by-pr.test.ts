@@ -190,7 +190,7 @@ test("a sync snapshot cannot restore a closure another server already cleared", 
       await syncClosedPrs(deps);
       snapshot = { ...snapshot, state: "open", closed_at: null };
       await syncClosedPrs(deps);
-      db.sql.close();
+      await db.close();
       parentPort.postMessage(true);
     })().catch((err) => { throw err; });
   `, { eval: true, workerData: {
@@ -202,7 +202,7 @@ test("a sync snapshot cannot restore a closure another server already cleared", 
     release();
     await sync;
     await worker.terminate();
-    db.sql.close();
+    await db.close();
     rmSync(dir, { force: true, recursive: true });
   });
   await new Promise((resolve, reject) => {

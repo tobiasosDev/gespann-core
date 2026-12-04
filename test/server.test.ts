@@ -1,3 +1,4 @@
+import { seal } from "../src/server/openrouter.ts";
 import assert from "node:assert/strict";
 import { createHmac, generateKeyPairSync, createVerify } from "node:crypto";
 import { test } from "node:test";
@@ -138,7 +139,7 @@ test("API: a signed-in user sees own projects through every step, not others'", 
   assert.equal(db.codex(u.id)?.codex_state, "pending", "the orchestrator runs the sign-in");
   db.setCodex(u.id, { codex_state: "pending", codex_login: JSON.stringify({ url: "https://auth.openai.com/codex/device", code: "ABCD-12345", lines: "" }) });
   assert.equal((await (await get("/settings")).json()).codex.login.code, "ABCD-12345");
-  db.setCodex(u.id, { codex_state: "connected", codex_account: "tobi@example.test", codex_login: null, codex_auth: "sealed" });
+  db.setCodex(u.id, { codex_state: "connected", codex_account: "tobi@example.test", codex_login: null, codex_auth: seal(config.sessionSecret, JSON.stringify({ tokens: { access_token: "synthetic-test-value" } })) });
   const detail = await (await get(`/projects/${p}`)).json();
   assert.equal(detail.codex, "connected");
   assert.equal(detail.codex_model, null);

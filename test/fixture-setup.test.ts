@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseRecipe } from "../src/verify/recipe.ts";
-// @ts-expect-error The Docker fixture runs as plain JavaScript.
 import { setupKitNames, withFixtureKits } from "../.gespann/fixture-setup.mjs";
 
 test("fixture Setup adds requested blocks and drops them when the choice changes", (t) => {

@@ -58,6 +58,9 @@ pub struct Run {
     pub conflict: Option<String>,
     /// The PR comes from a fork: the run never gets the project's keys for outside services (docs/access.md).
     pub fork: bool,
+    /// The target commit the server recorded when it queued the run: the server decides the run's keys from
+    /// the files changed since it. None from a server older than the approved key policy.
+    pub access_base: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -265,6 +268,19 @@ create table if not exists slot_cleanup (
   teardown text, next_try text not null, attempts integer not null default 0, project_id integer,
   primary key (slot_id, sandbox_id));
 create index if not exists slot_cleanup_due on slot_cleanup(next_try);
+create table if not exists model_grants (
+    job integer not null references jobs(id) on delete cascade, step text not null, launch text not null, provider text not null,
+    upstream text not null, credential text not null, token_hash text not null, sealed_token text not null,
+    expires integer not null, fault text, transport_fault text, reached integer not null default 0,
+    calls integer not null default 0, settled integer not null default 0, completed integer not null default 0, primary key (job, step)
+);
+create table if not exists credential_writes (
+    id integer primary key autoincrement, job integer not null references jobs(id) on delete cascade, key text not null, what text not null,
+    class text not null, state text not null
+);
+create index if not exists credential_writes_job on credential_writes (job, key);
+create table if not exists credential_leases (job integer not null references jobs(id) on delete cascade, restarts integer not null, primary key (job, restarts));
+create table if not exists login_renewals (user_id integer not null, provider text not null, holder text not null, expires integer not null, primary key (user_id, provider));
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
 
@@ -324,6 +340,8 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
         conflict: r.get("conflict")?,
         // The UI adds the column; before it, no run came from a fork (the UI refused them).
         fork: r.get::<_, Option<i64>>("fork").ok().flatten().unwrap_or(0) != 0,
+        // The server adds the column with the approved key policy.
+        access_base: r.get::<_, Option<String>>("access_base").ok().flatten(),
     })
 }
 
@@ -421,10 +439,39 @@ fn add_columns<'a>(
     Ok(())
 }
 
+/// Also installed by the server, so either deploy order captures old and new workers' writes.
+const ORCHESTRATOR_BEATS_SCHEMA: &str = "
+create table if not exists orchestrator_beats (
+    instance text primary key, value text not null, stamp text not null default (lower(hex(randomblob(16))))
+);
+create trigger if not exists orchestrator_beat_insert after insert on settings when new.key = 'orchestrator'
+begin
+    insert into orchestrator_beats (instance, value)
+    values (coalesce(json_extract(case when json_valid(new.value) then new.value end, '$.instance'), 'legacy'), new.value)
+    on conflict(instance) do update set value = excluded.value, stamp = excluded.stamp;
+end;
+create trigger if not exists orchestrator_beat_update after update of value on settings when new.key = 'orchestrator'
+begin
+    insert into orchestrator_beats (instance, value)
+    values (coalesce(json_extract(case when json_valid(new.value) then new.value end, '$.instance'), 'legacy'), new.value)
+    on conflict(instance) do update set value = excluded.value, stamp = excluded.stamp;
+end;
+insert or ignore into orchestrator_beats (instance, value)
+select coalesce(json_extract(case when json_valid(value) then value end, '$.instance'), 'legacy'), value
+from settings where key = 'orchestrator';
+";
+
 /// The orchestrator's tables and the worker columns an older UI may lack.
 fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // An unreleased build kept one credential_writes row per step (a retry overwrote it). Its rows move
+    // aside; the jobs they belong to have no lease rows either, so their runs stay unknown.
+    let one_row_per_step: i64 = tx.query_row("select count(*) from pragma_table_info('credential_writes') where name = 'key' and not exists (select 1 from pragma_table_info('credential_writes') where name = 'id')", [], |r| r.get(0))?;
+    if one_row_per_step > 0 {
+        tx.execute_batch("drop table if exists credential_writes_unreleased; alter table credential_writes rename to credential_writes_unreleased;")?;
+    }
     tx.execute_batch(OWN_SCHEMA)?;
+    tx.execute_batch(ORCHESTRATOR_BEATS_SCHEMA)?;
     add_columns(&tx, "jobs", ["owner text"])?;
     add_columns(
         &tx,
@@ -434,6 +481,9 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
             .chain(AGENT_COLUMNS),
     )?;
     add_columns(&tx, "outbox", ["parked text", "last_error text"])?;
+    // A sentence when a tester credential was written into the run's sandbox; 1 when the run's worker
+    // records that (credential_note.rs).
+    add_columns(&tx, "runs", ["credential_note text", "credential_record integer"])?;
     add_columns(&tx, "users", ["codex_login_request text", "copilot_login_request text", "grok_login_request text"])?;
     for (state, progress, request) in [
         ("codex_state", "codex_login", "codex_login_request"),
@@ -455,6 +505,8 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
          ) where project_id is null;
          create index if not exists slot_cleanup_project on slot_cleanup(project_id);",
     )?;
+    // Model calls whose whole answer reached the client (model_relay.rs), on a table an earlier build made.
+    add_columns(&tx, "model_grants", ["completed integer not null default 0", "transport_fault text"])?;
     tx.commit()
 }
 
@@ -468,6 +520,19 @@ fn pragmas(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 pub struct Db {
     conn: Arc<Mutex<rusqlite::Connection>>,
     pub(crate) timings: crate::timing::Writer,
+}
+
+/// A rotating login can be renewed by only one worker at a time. If the worker
+/// exits, the lease outlasts the HTTP request timeout and can then be reclaimed.
+pub struct RenewalLease {
+    db: Db,
+    holder: String,
+}
+
+impl Drop for RenewalLease {
+    fn drop(&mut self) {
+        let _ = self.db.with(|c| c.execute("delete from login_renewals where holder=?", [&self.holder]));
+    }
 }
 
 // A queued run that has never started needs preflight until its head has a fresh CI decision from the
@@ -523,6 +588,28 @@ impl Db {
     pub fn update_project(&self, id: i64, fields: Fields) -> Result<()> {
         self.with(|c| update(c, "projects", id, fields))
     }
+    /// A setup's result: the project's fields with its recipe, and the recipe once more under the job
+    /// (journal step `saved-recipe`), in one transaction. The server reads the job's own copy to approve a first
+    /// setup's list, whatever wrote the project's recipe since (db.ts `settleFirstSetup`).
+    pub fn save_setup_recipe(&self, project_id: i64, job_id: i64, recipe: &str, fields: Fields) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Lite prepares the project inside its first run. Only this save knows the recipe's origin.
+        // A worker may share the previous server's schema, where the approval columns do not exist.
+        let current: bool = tx.query_row("select exists(select 1 from pragma_table_info('projects') where name = 'access_recipe')", [], |r| r.get(0))?;
+        if current {
+            tx.execute(
+                "update projects set access_recipe = ?1, access_origin = 'first-setup', access_by = owner_id, access_at = ?2
+                 where id = ?3 and source is not null and recipe is null and access_recipe is null and access_origin is null
+                 and setup_request_by = owner_id",
+                rusqlite::params![recipe, now(), project_id],
+            )?;
+        }
+        update(&tx, "projects", project_id, fields)?;
+        tx.execute("insert or replace into job_steps (job_id, key, result) values (?, 'saved-recipe', ?)", rusqlite::params![job_id, serde_json::Value::String(recipe.into()).to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn run(&self, id: i64) -> Result<Option<Run>> {
         self.with(|c| c.query_row("select * from runs where id = ?", [id], run_row).optional())
     }
@@ -539,6 +626,43 @@ impl Db {
             }
             Ok(live)
         })?.unwrap_or(false))
+    }
+
+    /// Serialize rotation across workers sharing this database.
+    pub async fn renewal_lease(&self, user: i64, provider: &str) -> Result<RenewalLease> {
+        let holder = hex::encode(rand::random::<[u8; 16]>());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(65);
+        loop {
+            let claimed = self.with(|c| c.execute(
+                "insert into login_renewals values (?1,?2,?3,unixepoch()+60)
+                 on conflict(user_id,provider) do update set holder=excluded.holder,expires=excluded.expires
+                 where login_renewals.expires<=unixepoch()",
+                rusqlite::params![user, provider, holder],
+            ))?;
+            if claimed == 1 {
+                return Ok(RenewalLease { db: self.clone(), holder });
+            }
+            anyhow::ensure!(std::time::Instant::now() < until, "Could not test: another worker is still renewing the {provider} login. Retry the run.");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The vendor rejected the owner's stored sign-in `sealed` (Codex or Grok): Settings shows it as
+    /// failed with `lines`, once. A sign-in started or stored since is left alone. True when marked now.
+    pub fn login_rejected(&self, owner_id: i64, provider: Provider, sealed: &str, lines: &str) -> Result<bool> {
+        let (state, progress, auth) = match provider {
+            Provider::Codex => ("codex_state", "codex_login", "codex_auth"),
+            Provider::Grok => ("grok_login_state", "grok_login", "grok_auth"),
+            _ => anyhow::bail!("{} has no stored sign-in", provider.agent_name()),
+        };
+        let progress_json = serde_json::json!({ "url": null, "code": null, "lines": lines }).to_string();
+        let n = self.with(|c| {
+            c.execute(
+                &format!("update users set {state} = 'failed', {progress} = ?1 where id = ?2 and {auth} = ?3 and coalesce({state}, '') not in ('failed', 'pending')"),
+                rusqlite::params![progress_json, owner_id, sealed],
+            )
+        })?;
+        Ok(n == 1)
     }
 
     /// The owner's sealed Codex sign-in.
@@ -715,7 +839,13 @@ impl Db {
         self.with_job_lease(job, |tx| {
             let at = now();
             tx.execute("update jobs set status = ?, finished = ?, error = ?, owner = null where id = ?", rusqlite::params![status, at, error, id])?;
+            // What went into the run's sandbox is known only once its job ended here (credential_note.rs). A
+            // record that cannot be written stays unknown; it never keeps the job from ending.
+            if let Err(e) = tx.execute(crate::credential_note::RECORD_AT_END, [id]) {
+                crate::log("warn", &format!("could not record what went into the sandbox of job {id}; its run's record stays unknown: {e}"));
+            }
             queue_outbox(tx, "ended", serde_json::json!({ "jobId": id }), &at)?;
+            tx.execute("delete from job_steps where job_id = ? and key = ?", rusqlite::params![id, crate::journal::OUTPUT_CREDENTIALS])?;
             if let Some((kind, payload)) = also {
                 tx.execute("insert into outbox (kind, payload, created, next_try) values (?, ?, ?, ?)", rusqlite::params![kind, payload, at, at])?;
             }
@@ -823,6 +953,22 @@ impl Db {
         Ok(Some(result))
     }
 
+    /// Save the reason and schedule publication together, guarded against cancellation or a stale worker.
+    pub(crate) fn block_for_policy(&self, job: &Job, run_id: i64, judged: &str, publish: bool) -> Result<()> {
+        self.with_job_lease(job, |tx| {
+            let changed = tx.execute(
+                "update runs set status='done', outcome='BLOCKED', verdict=?1, files='[\"verdict.json\"]', finished=?2
+                 where id=?3 and status in ('queued','running') and obsolete=0",
+                rusqlite::params![judged, now(), run_id],
+            )?;
+            if changed == 1 && publish {
+                tx.execute("insert into run_publications (run_id) values (?) on conflict do nothing", [run_id])?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Ends a cancelled job that has not taken a sandbox.
     pub fn cancel_unstarted(&self, job: &Job) -> Result<()> {
         self.with_job_lease(job, |tx| tx.execute(
@@ -883,7 +1029,7 @@ impl Db {
             rusqlite::params![job.id, job.owner, job.restarts],
         )?;
         if released == 1 {
-            tx.execute("delete from job_steps where job_id = ?", [job.id])?;
+            tx.execute("delete from job_steps where job_id = ? and key not in ('keys.plan', 'install.runner')", [job.id])?;
             tx.execute("delete from job_procs where job_id = ?", [job.id])?;
         }
         tx.commit()?;
@@ -912,7 +1058,7 @@ impl Db {
         })?.unwrap_or(false))
     }
 
-    /// A CI wait releases the lease, records the next check and discards preflight's journal atomically.
+    /// A CI wait releases the lease, records the next check and clears transient preflight steps atomically. The run keeps its key decision.
     pub fn defer_ci(&self, job: &Job, wait_ms: i64, line: &str) -> Result<bool> {
         let until = ts(chrono::Utc::now() + chrono::Duration::milliseconds(wait_ms.clamp(1, 3_600_000)));
         Ok(self.with_job_lease(job, |tx| {
@@ -923,7 +1069,7 @@ impl Db {
                 rusqlite::params![until, line, log_line(line), job.id, job.run_id],
             )?;
             if moved == 1 {
-                tx.execute("delete from job_steps where job_id = ?", [job.id])?;
+                tx.execute("delete from job_steps where job_id = ? and key not in ('keys.plan', 'install.runner')", [job.id])?;
                 tx.execute("delete from job_procs where job_id = ?", [job.id])?;
             }
             Ok(moved == 1)
@@ -968,7 +1114,7 @@ impl Db {
             rusqlite::params![until, reason, line, log_line(&line), id, priority, owner],
         )?;
         if moved == 1 {
-            tx.execute("delete from job_steps where job_id = ?", [id])?;
+            tx.execute("delete from job_steps where job_id = ? and key not in ('keys.plan', 'install.runner')", [id])?;
             tx.execute("delete from job_procs where job_id = ?", [id])?;
         }
         tx.commit()?;
@@ -1409,6 +1555,40 @@ impl Db {
         })
     }
 
+    /// Use the existing disposable-slot queue so older workers also exclude a dirty slot.
+    pub(crate) fn mark_slot_disposable(&self, slot: &Slot, job: i64) -> Result<()> {
+        self.with(|c| c.execute("update slots set fork=1 where id=? and sandbox_id=? and job_id=?",
+            rusqlite::params![slot.id, slot.sandbox_id, job]).map(|_| ()))
+    }
+
+    /// A second slot is held only while the worker reads the project's pre-bundle recipe.
+    pub(crate) fn claim_recipe_source(&self, slot: &Slot, job: &Job, provider: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let claimed = tx.execute("update slots set job_id=?1 where id=?2 and sandbox_id=?3 and project_id=?4 and fork=0
+            and (provider=?5 or provider is null) and not exists(select 1 from jobs where id=slots.job_id and status in ('queued','running'))
+            and exists(select 1 from jobs where id=?1 and owner is ?6 and restarts=?7 and status='running')",
+            rusqlite::params![job.id, slot.id, slot.sandbox_id, job.project_id, provider, job.owner, job.restarts])? == 1;
+        if claimed {
+            tx.execute("insert into job_steps(job_id,key,result) values(?,'recipe.source',?)", (job.id, slot.id.to_string()))?;
+        }
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    pub(crate) fn release_recipe_source(&self, job: &Job) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let owned: bool = tx.query_row("select exists(select 1 from jobs where id=? and owner is ? and restarts=?)",
+            rusqlite::params![job.id, job.owner, job.restarts], |r| r.get(0))?;
+        if owned {
+            tx.execute("update slots set job_id=null where job_id=?1 and id=(select result from job_steps where job_id=?1 and key='recipe.source')", [job.id])?;
+            tx.execute("delete from job_steps where job_id=? and key='recipe.source'", [job.id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn release_slots(&self, job_id: i64) -> Result<()> {
         self.with(|c| c.execute(
             "update slots set job_id = null where job_id = ? and fork = 0
@@ -1558,6 +1738,35 @@ mod tests {
     }
 
     #[test]
+    fn an_unreleased_one_row_per_step_credential_table_moves_aside() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        pragmas(&conn).unwrap();
+        conn.execute_batch(UI_SCHEMA).unwrap();
+        conn.execute_batch("create table credential_writes (job integer not null, key text not null, what text not null, class text not null, state text not null, primary key (job, key)); insert into credential_writes values (1, 'a.key', 'x', 'reusable', 'pending');").unwrap();
+        ensure_own(&mut conn).unwrap();
+        let has_id: i64 = conn.query_row("select count(*) from pragma_table_info('credential_writes') where name = 'id'", [], |r| r.get(0)).unwrap();
+        let kept: i64 = conn.query_row("select count(*) from credential_writes_unreleased", [], |r| r.get(0)).unwrap();
+        assert_eq!((has_id, kept), (1, 1));
+        // A second start changes nothing.
+        ensure_own(&mut conn).unwrap();
+    }
+
+    #[test]
+    fn lite_approves_only_the_first_setups_own_saved_recipe() {
+        let db = Db::memory().unwrap();
+        db.with(|c| c.execute_batch("alter table projects add column access_recipe text;
+            alter table projects add column access_origin text; alter table projects add column access_by integer;
+            alter table projects add column access_at text; alter table projects add column setup_request_by integer")).unwrap();
+        let (_, project, _) = owner(&db, 1, "fixture");
+        set(&db, "update projects set source='/repo', setup_request_by=owner_id where id=?", [project]);
+        set(&db, "insert into jobs (id, project_id, kind, status, created) values (1, ?, 'run', 'running', 'now')", [project]);
+        db.save_setup_recipe(project, 1, "setup", &[("recipe", text("setup"))]).unwrap();
+        db.update_project(project, &[("recipe", text("repair"))]).unwrap();
+        let approved: Option<String> = db.with(|c| c.query_row("select access_recipe from projects where id=?", [project], |r| r.get(0))).unwrap();
+        assert_eq!(approved.as_deref(), Some("setup"));
+    }
+
+    #[test]
     fn a_run_says_whether_its_pr_comes_from_a_fork() {
         let db = Db::memory().unwrap();
         let (_, a, _) = owner(&db, 1, "t");
@@ -1702,7 +1911,7 @@ mod tests {
     }
 
     #[test]
-    fn next_job_honours_max_jobs() {
+    fn github_burst_candidates_respect_max_jobs() {
         let db = Db::memory().unwrap();
         let (t, ta, tb) = owner(&db, 1, "tobi");
         let (_, ea, _) = owner(&db, 2, "eve");
@@ -1750,11 +1959,13 @@ mod tests {
         let j = db.enqueue(a, "run", None).unwrap();
         assert!(db.claim_job(j, "me").unwrap());
         db.step_put(j, "checks", "\"go\"").unwrap();
+        db.step_put(j, "keys.plan", r#"{"mode":"empty"}"#).unwrap();
         db.wait_for_module(j, Some("me"), 60_000, "free starts are used", 0).unwrap();
         db.wait_for_module(j, Some("me"), 60_000, "free starts are used", 0).unwrap();
         let job = db.job(j).unwrap().unwrap();
         assert_eq!((job.status.as_str(), job.owner), ("queued", None));
         assert!(db.step_get(j, "checks").unwrap().is_none(), "the PR's checks are asked again");
+        assert!(db.step_get(j, "keys.plan").unwrap().is_some(), "the same run keeps its bounded decision");
         let (waiting, log): (String, String) = db.with(|c| c.query_row("select waiting, log from jobs where id = ?", [j], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
         assert_eq!(waiting, "free starts are used");
         assert_eq!(log.matches("waits for a sandbox start: free starts are used").count(), 1, "the second wait found the job queued");
@@ -1775,7 +1986,7 @@ mod tests {
     }
 
     #[test]
-    fn next_job_honours_the_server_modules_cap() {
+    fn github_burst_candidates_respect_job_cap() {
         let db = Db::memory().unwrap();
         let (t, a, b) = owner(&db, 1, "tobi");
         set(&db, "update users set job_cap = 1 where id = ?", [t]);
@@ -1830,7 +2041,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_ready_claims_respect_both_owner_caps() {
+    fn github_burst_concurrent_claims_respect_owner_caps() {
         for cap in ["max_jobs", "job_cap"] {
             let (_dir, a, b) = claim_database();
             let (user, one, two) = owner(&a, 1, "tester");
@@ -2031,6 +2242,33 @@ mod tests {
         assert!(db.slot(slot.id).unwrap().is_none());
         assert!(db.orphan_creates("provider-b").unwrap().is_empty());
         assert_eq!(db.orphan_creates("provider-a").unwrap()[0].sandbox_id.as_deref(), Some("sandbox-a"));
+    }
+
+    #[test]
+    fn a_private_cleanup_failure_excludes_the_slot_from_future_jobs() {
+        let db = Db::memory().unwrap();
+        let (_, p, _) = owner(&db, 1, "tester");
+        let job = db.enqueue(p, "run", None).unwrap();
+        let slot = db.add_slot(p, "unclean", job).unwrap();
+        db.mark_slot_disposable(&slot, job).unwrap();
+        db.release_slots(job).unwrap();
+        assert!(db.take_slot(p, job + 1).unwrap().is_none());
+        assert!(db.slot(slot.id).unwrap().unwrap().fork);
+    }
+
+    #[test]
+    fn a_recipe_source_is_claimed_until_the_read_finishes() {
+        let db = Db::memory().unwrap();
+        let (_, p, _) = owner(&db, 1, "tester");
+        let job = db.enqueue(p, "run", None).unwrap();
+        db.claim_job(job, "worker").unwrap();
+        let job = db.job(job).unwrap().unwrap();
+        let slot = db.add_slot(p, "source", job.id).unwrap();
+        db.release_slots(job.id).unwrap();
+        assert!(db.claim_recipe_source(&slot, &job, "linux").unwrap());
+        assert!(db.take_slot(p, job.id + 1).unwrap().is_none());
+        db.release_recipe_source(&job).unwrap();
+        assert_eq!(db.take_slot(p, job.id + 1).unwrap().unwrap().id, slot.id);
     }
 
     #[test]

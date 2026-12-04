@@ -1,0 +1,9 @@
+{
+  "version": "1.0.92",
+  "sha256": {
+    "macos-x86_64": "66b7a3ef1d647280ac649b68d89b5a3d4800b1ae9df76707c011e2d400858ea9",
+    "linux-x86_64": "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb",
+    "linux-aarch64": "8c74f1dc6cdc1befff6b9faada06bec4cf6759d04f2a60cdc28ece5ff696b44f",
+    "macos-aarch64": "8b5f67b24f2cc9a4341d8e2eb7f67e3228d7d647ed04752a4f932f7133e5ab08"
+  }
+}

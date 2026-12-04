@@ -93,6 +93,13 @@ pub struct CreateOpts {
     pub ttl_seconds: Option<u64>,
 }
 
+/// Where sandboxes reach the worker's model relay: `host` in their address, `bind` the worker's listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayRoute {
+    pub host: String,
+    pub bind: std::net::IpAddr,
+}
+
 /// A sandbox provider: Docker, SSH, or a sandbox service over HTTP (`remote`).
 /// Recovery of a quarantined directory on a shared host.
 #[derive(Clone, Copy)]
@@ -106,6 +113,12 @@ pub enum SharedCleanup {
 pub trait Sandboxes: Send + Sync {
     /// "ssh", "docker" or the sandbox service's own name, for logs.
     fn kind(&self) -> &str;
+    /// What the model relay's configuration is decided for (`model_relay::address`): the provider's type as
+    /// the operator configured it ("docker", "ssh", "remote"), never a name the provider reports itself. A
+    /// sandbox service that calls itself "docker" is not this worker's Docker engine.
+    fn relay_kind(&self) -> &str {
+        self.kind()
+    }
     /// The new sandbox's id (SSH: its absolute directory; Docker: the container name).
     async fn create(&self, opts: CreateOpts) -> Result<String>;
     /// Whether this provider can recover an allocation after a create reply is lost.
@@ -156,6 +169,11 @@ pub trait Sandboxes: Send + Sync {
     /// Remote providers have already checked their connection when reading /info.
     async fn check_connection(&self) -> Result<()> {
         Ok(())
+    }
+    /// How this provider's sandboxes reach a relay on the worker's own machine, found at start; None: they
+    /// cannot, and only `MODEL_RELAY_URL` relays them.
+    async fn relay_route(&self) -> Result<Option<RelayRoute>> {
+        Ok(None)
     }
     /// CPUs and memory in GB of the machine sandboxes run on, when the provider can tell.
     async fn capacity(&self) -> Result<Option<(u32, f64)>>;
@@ -218,7 +236,7 @@ pub async fn from_spec(cfg: &Config, platform: Platform, spec: &str) -> Result<O
             Ok(Some(Arc::new(if cfg.docker_isolated() { docker } else { docker.trusted_code() })))
         }
         "ssh" => Ok(Some(Arc::new(ssh::Ssh::new(ssh_options(&cfg.data_dir, dir, ssh)?)))),
-        "remote" => Ok(Some(Arc::new(remote::Remote::connect(&remote.url, &remote.token).await?))),
+        "remote" => Ok(Some(Arc::new(remote::Remote::connect(&remote.url, &remote.token).await?.with_signing_secret(&cfg.session_secret)))),
         _ => Ok(None),
     }
 }

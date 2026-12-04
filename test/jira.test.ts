@@ -359,11 +359,11 @@ test("upgrading a connected Jira project preserves projects used in recent runs"
   remember(7, "AWAY-1", "https://other.atlassian.net");
   old.sql.exec(`alter table projects drop column tracker_policy; alter table projects drop column jira_legacy_scope;
     alter table runs drop column tracker_context; alter table runs drop column tracker_notice`);
-  old.sql.close();
+  await old.close();
 
   const db = new Db(path);
-  t.after(() => {
-    db.sql.close();
+  t.after(async () => {
+    await db.close();
     rmSync(dir, { recursive: true, force: true });
   });
   const run = makeRun(db, current.number);

@@ -79,6 +79,8 @@ export interface RunRow {
   conflict: string | null;
   /** 1 when the PR comes from a fork: every outside service ran as a fake. */
   fork?: number;
+  /** "legacy-worker": an older worker ran it, so the PR's own recipe decided its keys. */
+  access_mode?: string | null;
   /** The run has a video of just the change; set in a project's run list. */
   clip?: boolean;
   /** Lite: the local branch this run tests; its `pr` is only a number per branch. */
@@ -122,6 +124,17 @@ export interface KeyAgent {
   label: string | null;
   model: string | null;
   login: { state: "pending" | "connected" | "failed" | string; url: string | null; code: string | null; lines: string } | null;
+  /** Where the account is during a test, by the installation's configuration. Missing from older servers. */
+  sandbox?: SandboxPlacement;
+}
+
+/** Where a tester account is during a test, by the installation's configuration (server `sandboxPlacement`). */
+export type SandboxPlace = "out" | "in" | "keyless" | "unknown";
+export interface SandboxPlacement {
+  place: SandboxPlace | "mixed";
+  platforms: { platform: "linux" | "macos"; place: SandboxPlace }[];
+  /** Milliseconds from the answer until the heartbeat this rests on is too old; then nothing is promised. */
+  expiresIn?: number;
 }
 
 /** A model the OpenRouter picker offers; the field takes any other OpenRouter id too. */
@@ -136,7 +149,7 @@ export interface OpenRouterModel {
 
 export interface Settings {
   agent: AgentProvider;
-  openrouter: { connected: boolean; label: string | null; model: string | null };
+  openrouter: { connected: boolean; label: string | null; model: string | null; sandbox?: SandboxPlacement };
   keyAgents: KeyAgent[];
   linear: { workspace: { name: string; urlKey: string } | null };
   jira: { site: { url: string; title: string; deployment: "Cloud" | "Server"; user: string } | null };
@@ -146,6 +159,7 @@ export interface Settings {
     /** Codex runs against CODEX_BASE_URL: no ChatGPT sign-in. */
     endpoint?: boolean;
     model: string | null;
+    sandbox?: SandboxPlacement;
     models: CodexModel[];
     login: { url: string | null; code: string | null; lines: string } | null;
   };
@@ -263,7 +277,37 @@ export interface AccessEntry {
   listed: boolean;
   key: { hint: string; updated: string } | null;
   /** Behind gespann's recording proxy: recorded answers first; with a key, a call without one may reach the real service. */
-  proxy?: { live: "miss" | "never"; budget: number };
+  proxy?: { live: "miss" | "never"; budget: number; upstream?: string };
+}
+
+/** One entry of an approved or proposed access list: where its key may go. */
+export interface AccessPolicyEntry {
+  name: string;
+  about: string;
+  paths: string[];
+  /** The hosts the key is sent to (a proxied service's upstream); empty when the app uses the key itself. */
+  hosts: string[];
+  proxy?: { upstream: string; url: string; auth: string; live: "miss" | "never"; budget: number; ready: string | null };
+}
+
+/** The approved access list (docs/access.md#who-approves-the-list). */
+export interface AccessPolicyInfo {
+  /** How it came about; null while none is approved. "carried…": carried over at the upgrade, not reviewed. */
+  origin: "manager" | "first-setup" | "carried" | "carried-setup" | "carried-repair" | null;
+  /** The manager who approved it or started the first setup. */
+  by: string | null;
+  at: string | null;
+  /** Carried over, and a repair on a pull request (not setup) last wrote the saved recipe. */
+  repair: boolean;
+  entries: AccessPolicyEntry[] | null;
+  /** A manager confirms a carried-over list with this token. */
+  confirm: { token: string } | null;
+  /** Setup or a repair proposes another list; a manager approves it with this token. */
+  proposed: { token: string; entries: AccessPolicyEntry[] } | null;
+  /** A manager's first setup is under way: its list will count as their approval. */
+  first_setup: boolean;
+  /** Set while a worker older than the server lets each pull request's recipe decide its keys. */
+  legacy_worker: string | null;
 }
 
 /** One building block of gespann's catalog (docs/kits.md). */
@@ -348,6 +392,8 @@ export interface ProjectDetail extends ProjectRow {
   proof: boolean;
   /** Outside services the copy fakes, and the keys stored for them. */
   access: AccessEntry[];
+  /** The approved access list, where it came from, and a proposal waiting for a manager (docs/access.md#who-approves-the-list). */
+  access_policy: AccessPolicyInfo;
   /** Building blocks: the catalog, the team's choices and what the recipe uses. */
   kits: Kits;
   /** The newest 50 runs; older ones come from `/projects/:id/runs` (RunsPage). */

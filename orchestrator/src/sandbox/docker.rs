@@ -354,6 +354,43 @@ impl Sandboxes for Docker {
         self.o.home.clone()
     }
 
+    /// Where this machine's engine lets every container reach the worker, found once at start and never
+    /// asked inside a sandbox; no container needs a mapping for it, so older containers reach it too.
+    async fn relay_route(&self) -> Result<Option<super::RelayRoute>> {
+        if self.lite {
+            // Lite's worker and its sandboxes share Docker's default bridge: the worker's own address there.
+            let sock = std::net::UdpSocket::bind("0.0.0.0:0")?;
+            sock.connect("192.0.2.1:9")?;
+            let ip = sock.local_addr()?.ip();
+            return Ok(Some(super::RelayRoute { host: ip.to_string(), bind: ip }));
+        }
+        let endpoint = self.must(&args(&["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]), "context inspect", Duration::from_secs(30)).await?;
+        ensure!(
+            endpoint.starts_with("unix://") || endpoint.starts_with("npipe://"),
+            "the Docker engine is at {endpoint}, not on this machine, so its sandboxes cannot reach the relay's port here. Set MODEL_RELAY_URL to an HTTPS address they reach, or MODEL_RELAY_PORT=0 to keep API keys in sandboxes"
+        );
+        let info: Value = serde_json::from_str(&self.must(&args(&["info", "--format", "{{json .}}"]), "info", Duration::from_secs(60)).await?).context("invalid docker info")?;
+        let os = info["OperatingSystem"].as_str().unwrap_or("");
+        let rootless = info["SecurityOptions"].as_array().is_some_and(|o| o.iter().any(|v| v.as_str().is_some_and(|s| s.contains("name=rootless"))));
+        ensure!(
+            !rootless,
+            "rootless Docker keeps its containers' network apart from this machine's, so sandboxes cannot reach the relay's port. Set MODEL_RELAY_URL to an HTTPS address they reach, or MODEL_RELAY_PORT=0 to keep API keys in sandboxes"
+        );
+        // Docker Desktop and OrbStack (every engine on macOS and Windows) run in a VM whose
+        // host.docker.internal leads to this machine's loopback.
+        if cfg!(not(target_os = "linux")) || os.contains("Docker Desktop") || os.contains("OrbStack") {
+            return Ok(Some(super::RelayRoute { host: "host.docker.internal".into(), bind: std::net::Ipv4Addr::LOCALHOST.into() }));
+        }
+        // A Linux engine: the default bridge's gateway is an address of this machine that every container
+        // reaches (its own network routes there through the host), and nothing outside the machine does.
+        let gateway = self.must(&args(&["network", "inspect", "bridge", "--format", "{{range .IPAM.Config}}{{.Gateway}} {{end}}"]), "network inspect bridge", Duration::from_secs(30)).await?;
+        let ip: std::net::Ipv4Addr = gateway
+            .split_whitespace()
+            .find_map(|g| g.parse().ok())
+            .with_context(|| format!("Docker's default bridge has no IPv4 gateway ({gateway:?}); set MODEL_RELAY_BIND and MODEL_RELAY_URL, or MODEL_RELAY_PORT=0"))?;
+        Ok(Some(super::RelayRoute { host: ip.to_string(), bind: ip.into() }))
+    }
+
     async fn matches_image(&self, id: &str) -> Result<bool> {
         if !self.lite || !self.o.image.starts_with("sha256:") {
             return Ok(true);

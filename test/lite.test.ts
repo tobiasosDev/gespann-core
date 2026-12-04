@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createSocket } from "node:dgram";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildArgs, CONTAINER, createArgs, type Docker, IMAGE, liteCommand, liteOptions, SANDBOX_IMAGE, startedText } from "../src/lite.ts";
+import { buildArgs, CONTAINER, createArgs, DEFAULT_PORT, type Docker, IMAGE, liteCommand, liteOptions, SANDBOX_IMAGE, startedText } from "../src/lite.ts";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
@@ -241,7 +243,7 @@ test("internal API for a lite run: no GitHub, the summary as PR text, a bundle o
   assert.deepEqual((await internal("POST", `/internal/runs/${run}/skip-closed`)).body, { skipped: false });
   assert.deepEqual((await internal("POST", `/internal/runs/${run}/ci-decision`, { jobId: job, protocol: 2 })).body, { kind: "go" });
   assert.deepEqual((await internal("POST", `/internal/runs/${run}/check`, { title: "t", summary: "s" })).body, {});
-  assert.deepEqual((await internal("GET", `/internal/runs/${run}/context`)).body, { prText: "# Add pay button\n\nAdd pay button\n\nThe cart shows Pay.\n", issues: [], issuesMd: "", references: [], unread: null });
+  assert.deepEqual((await internal("GET", `/internal/runs/${run}/context`)).body, { prText: "# Add pay button\n\nAdd pay button\n\nThe cart shows Pay.\n", issues: [], issuesMd: "", references: [], unread: null, accessFormat: 2 });
   assert.deepEqual((await internal("POST", `/internal/runs/${run}/report`, { jobId: job, judged: null, files: [] })).body, {});
   assert.equal((await internal("POST", `/internal/projects/${p}/git-token`)).status, 409);
   assert.deepEqual((await internal("POST", `/internal/jobs/${job}/admit`)).body, { refused: null });
@@ -310,12 +312,16 @@ test("launcher: options and docker arguments; secrets go by name only", () => {
   const env = { CODEX_BASE_URL: "https://llm.example.com/v1", CODEX_API_KEY: "sk-secret", CODEX_MODEL: " ", HOME: "/h" };
   const args = createArgs({ port: 4000, root: "/Users/me" }, SANDBOX_IMAGE, IMAGE, "start-id", env);
   assert.deepEqual(args, [
-    "create", "--name", "gespann-lite-next", "-p", "127.0.0.1:4000:3000",
+    "create", "--name", "gespann-lite-next", "--add-host", "host.docker.internal:host-gateway", "-p", "127.0.0.1:4000:3000",
     "-v", "gespann-lite-data:/data", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", "/Users/me:/Users/me:ro",
     "-e", "BASE_URL=http://localhost:4000", "-e", "LITE_ROOT=/Users/me", "-e", "SANDBOX_IMAGE=gespann-lite-sandbox", "-e", "LITE_START_ID=start-id", "-e", "CODEX_BASE_URL", "-e", "CODEX_API_KEY", "gespann-lite",
   ]);
   assert.ok(!args.join(" ").includes("sk-secret"), "the key never appears on the command line");
   assert.ok(!createArgs({ port: 1, root: "/r" }, SANDBOX_IMAGE, IMAGE, "start-id", {}).includes("CODEX_BASE_URL"));
+  for (const [name, value] of [["MODEL_RELAY_PORT", "3741"], ["MODEL_RELAY_URL", "https://relay.example"]] as const) {
+    const enabled = createArgs({ port: 1, root: "/r" }, SANDBOX_IMAGE, IMAGE, "start-id", { [name]: value });
+    assert.deepEqual(enabled.slice(-3), ["-e", name, IMAGE], "the operator can turn the model relay on");
+  }
   const text = startedText(4000, "/Users/me", {});
   assert.match(text, /claude mcp add --transport http gespann http:\/\/localhost:4000\/mcp/);
   assert.match(text, /codex mcp add gespann --url http:\/\/localhost:4000\/mcp/);
@@ -354,7 +360,7 @@ test("launcher: build both images and replace the old container only after readi
     assert.equal(port, 3737);
     assert.ok(calls.find(([verb]) => verb === "create")?.includes(`LITE_START_ID=${id}`));
     return true;
-  });
+  }, 0);
   assert.ok(!calls.some(([verb]) => verb === "rm"));
   assert.ok(!out.some((s) => s.includes("lite runs")));
   await pending;
@@ -367,7 +373,26 @@ test("launcher: build both images and replace the old container only after readi
   assert.match(out.at(-1)!, /claude mcp add/);
 });
 
+test("launcher: an injected lock port works while the default port is occupied", async (t) => {
+  const socket = createSocket("udp4");
+  t.after(() => new Promise<void>((resolve) => socket.close(resolve)));
+  socket.bind(DEFAULT_PORT, "127.0.0.1");
+  await once(socket, "listening").catch((err: NodeJS.ErrnoException) => {
+    // Another process holding the port is enough for this regression test.
+    if (err.code !== "EADDRINUSE") throw err;
+  });
+  const fake: Docker = () => ({ status: 0, stdout: "" });
+  const out: string[] = [];
+  await liteCommand("stop", {}, (message) => out.push(message), fake, undefined, 0);
+  assert.deepEqual(out, [`${CONTAINER} is not running`]);
+});
+
 test("launcher: start and stop cannot mutate a live replacement", async () => {
+  const socket = createSocket("udp4");
+  socket.bind(0, "127.0.0.1");
+  await once(socket, "listening");
+  const port = socket.address().port;
+  await new Promise<void>((resolve) => socket.close(resolve));
   const fake: Docker = (args) => ({
     status: 0,
     stdout: args[0] === "image" ? `build sha256:${args.at(-1)}`
@@ -383,17 +408,17 @@ test("launcher: start and stop cannot mutate a live replacement", async () => {
   const start = liteCommand("start", flags, say, fake, () => {
     enter();
     return ready;
-  });
-  await entered;
+  }, port);
+  await Promise.race([entered, start]);
   try {
     const unexpected: Docker = () => assert.fail("a second launcher must not reach Docker");
-    await assert.rejects(async () => liteCommand("start", flags, say, unexpected), /another Lite command/);
-    await assert.rejects(async () => liteCommand("stop", {}, say, unexpected), /another Lite command/);
+    await assert.rejects(async () => liteCommand("start", flags, say, unexpected, undefined, port), /another Lite command/);
+    await assert.rejects(async () => liteCommand("stop", {}, say, unexpected, undefined, port), /another Lite command/);
   } finally {
     finish(true);
     await start;
   }
-  await liteCommand("stop", {}, say, fake);
+  await liteCommand("stop", {}, say, fake, undefined, port);
 });
 
 test("launcher: prints Docker's start error or service logs and restores the old container", async () => {
@@ -417,7 +442,7 @@ test("launcher: prints Docker's start error or service logs and restores the old
       return { status: 0, stdout: "" };
     };
     const out: string[] = [];
-    await assert.rejects(async () => liteCommand("start", { source: liteSource(), root: "/Users/me" }, (s) => out.push(s), fake), new RegExp(error));
+    await assert.rejects(async () => liteCommand("start", { source: liteSource(), root: "/Users/me" }, (s) => out.push(s), fake, undefined, 0), new RegExp(error));
     assert.deepEqual(calls.slice(-2), [["start", "old"], ["rm", "next"]]);
     assert.ok(!out.some((s) => s.includes("lite runs")));
   }
@@ -485,7 +510,7 @@ for (const { phase, current, pending, previous, restore, legacy } of [
       return { status: 0, stdout: "" };
     };
 
-    await liteCommand("start", { source: liteSource(), root: "/Users/me" }, () => undefined, fake, async () => true);
+    await liteCommand("start", { source: liteSource(), root: "/Users/me" }, () => undefined, fake, async () => true, 0);
     const recovery = calls.slice(0, calls.findIndex(([verb]) => verb === "create"));
     assert.equal(recovery.some(([verb, id]) => verb === "start" && id === oldId), !!restore);
     if (previous && !pending) assert.ok(recovery.some(([verb, id]) => verb === "rm" && id === oldId));
@@ -504,13 +529,13 @@ test("launcher: source validation and stop keeps the data", async () => {
     };
   };
   const out: string[] = [];
-  await assert.rejects(async () => liteCommand("start", { source: join(liteSource(), "nope"), root: "/Users/me" }, () => undefined, fake), /no lite\/Dockerfile/);
-  await liteCommand("stop", {}, (s) => out.push(s), fake);
+  await assert.rejects(async () => liteCommand("start", { source: join(liteSource(), "nope"), root: "/Users/me" }, () => undefined, fake, undefined, 0), /no lite\/Dockerfile/);
+  await liteCommand("stop", {}, (s) => out.push(s), fake, undefined, 0);
   assert.match(out.at(-1)!, new RegExp(`${CONTAINER} is not running`));
   have = true;
   await liteCommand("status", {}, (s) => out.push(s), fake);
   assert.match(out.at(-1)!, /unfinished start; run gespann lite start to recover/);
-  await liteCommand("stop", {}, (s) => out.push(s), fake);
+  await liteCommand("stop", {}, (s) => out.push(s), fake, undefined, 0);
   assert.deepEqual(calls.slice(-2), [["rm", "-f", pendingId], ["rm", "-f", oldId]]);
   assert.match(out.at(-1)!, /volume gespann-lite-data\) and the sandboxes stay/);
   assert.throws(() => liteCommand("restart", {}, () => undefined, fake), /usage: gespann lite/);

@@ -5,7 +5,8 @@
 //!
 //! Grok: `grok login --device-auth` writes `~/.grok/auth.json`, an OIDC access token that lasts 6 hours
 //! and a refresh token. gespann keeps the file sealed, refreshes it itself (one refresh per owner at a
-//! time) when it would run out within a step, and writes it into the sandbox only while a step runs.
+//! time) when it would run out within a step, and writes an access-only copy (`grok_access_only`) into
+//! the sandbox only while a step runs.
 
 use std::future::Future;
 use std::time::Duration;
@@ -15,8 +16,11 @@ use futures::future::BoxFuture;
 use rusqlite::{types::Value, OptionalExtension};
 use serde_json::{json, Value as Json};
 
-use crate::codex::{login_progress, open, seal, Provider};
+use crate::codex::{login_progress, seal, Backoff, Provider, ACCESS_MARGIN_MS};
+use crate::codex_refresh::RenewError;
 use crate::db::{opt_text, text, Db, Fields};
+use crate::credential_note::Note;
+use crate::delivery::{decide, Decision, Delivery, Secret};
 use crate::journal::Journal;
 use crate::sandbox::scripts::q;
 use crate::sandbox::{run_long, CreateOpts, Purpose, Sandboxes, WaitOpts};
@@ -24,34 +28,23 @@ use crate::Ctx;
 
 /// Grok's sign-in in the sandbox's home while a step runs.
 pub const GROK_AUTH_FILE: &str = ".grok/auth.json";
-/// A Grok sign-in that runs out within this is refreshed before a step: longer than the longest step.
-pub const GROK_REFRESH_WITHIN_MS: i64 = 3 * 3_600_000;
-/// Before a fork run's step, earlier: its sandbox never hands a sign-in back, so the CLI must have no
-/// reason to refresh in there. An access token lasts 6 hours; one with less than 5 left is refreshed
-/// here at xAI, where no PR code runs.
-pub const GROK_FORK_REFRESH_WITHIN_MS: i64 = 5 * 3_600_000;
-
-/// How long before it runs out a Grok sign-in is refreshed before a step whose limit is `step_ms`. A fork
-/// step needs its access token to outlast the step by `FORK_MARGIN_MS`.
-pub fn grok_refresh_within(fork: bool, step_ms: i64) -> i64 {
-    if fork {
-        GROK_FORK_REFRESH_WITHIN_MS.max(step_ms + crate::codex::FORK_MARGIN_MS)
-    } else {
-        GROK_REFRESH_WITHIN_MS
-    }
+/// Leave room for CLI renewal and for the entire agent step.
+pub fn grok_refresh_within(step_ms: i64) -> i64 {
+    (5 * 3_600_000).max(step_ms + crate::codex::ACCESS_MARGIN_MS)
 }
 const XAI_TOKEN_ENDPOINT: &str = "https://auth.x.ai/oauth2/token";
 
 /// The shell command of the sign-in: installs the CLI in the login sandbox if needed, then waits for the code.
-fn login_command(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Codex => "codex login --device-auth 2>&1",
-        // Without a keychain Copilot stores the token only when its settings allow plaintext.
-        Provider::Copilot => {
-            r#"mkdir -p ~/.copilot && printf '{"storeTokenPlaintext": true}\n' > ~/.copilot/settings.json && { command -v copilot >/dev/null 2>&1 || npm install -g --no-audit --no-fund @github/copilot >/dev/null 2>&1; } && copilot login --device-code 2>&1"#
-        }
-        _ => r#"export PATH="$HOME/.grok/bin:$PATH"; { command -v grok >/dev/null 2>&1 || curl -fsSL https://x.ai/cli/install.sh | bash >/dev/null 2>&1; } && grok login --device-auth 2>&1"#,
-    }
+fn login_command(provider: Provider) -> String {
+    if matches!(provider, Provider::Codex) { return "codex login --device-auth 2>&1".into(); }
+    let (name, lock, setup, flags) = if matches!(provider, Provider::Copilot) {
+        ("copilot", include_str!("../../src/verify/toolchain/copilot/package-lock.json"),
+         r#"mkdir -p ~/.copilot && printf '{"storeTokenPlaintext": true}\n' > ~/.copilot/settings.json"#, "--device-code")
+    } else {
+        ("grok", include_str!("../../src/verify/toolchain/grok.json"), r#"export PATH="$HOME/.grok/bin:$PATH""#, "--device-auth")
+    };
+    let installer = format!("{}\ninstallTool('{}', {}, process.env);", include_str!("../../src/verify/install-tool.mjs"), name, lock);
+    format!("{setup} && {{ command -v {name} >/dev/null 2>&1 || node --input-type=module -e {}; }} && {name} login {flags} 2>&1", q(&installer))
 }
 
 /// The GitHub token and login in Copilot's `~/.copilot/config.json` (JSON with `//` comment lines).
@@ -108,89 +101,134 @@ pub fn grok_refreshed(auth: &str, answer: &Json, now_ms: i64) -> Result<String> 
 }
 
 /// Exchanges the sign-in's refresh token at xAI's token endpoint (a public OIDC client, as Grok's CLI does).
-pub async fn refresh_grok(endpoint: &str, auth: &str, now_ms: i64) -> Result<String> {
-    let (_, e) = grok_entry(auth).ok_or_else(|| anyhow!("not a Grok sign-in"))?;
+pub async fn refresh_grok(endpoint: &str, auth: &str, now_ms: i64) -> Result<String, RenewError> {
+    let (_, e) = grok_entry(auth).ok_or(RenewError::Revoked)?;
     let refresh = e.get("refresh_token").and_then(|t| t.as_str()).unwrap_or("");
     let client = e.get("oidc_client_id").and_then(|t| t.as_str()).unwrap_or("");
     let res = crate::http()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
-        .build()?
+        .build()
+        .map_err(|e| RenewError::Unavailable(format!("{e}")))?
         .post(endpoint)
         .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh), ("client_id", client)])
         .send()
         .await
-        .map_err(|e| anyhow!("xAI did not answer: {e}"))?;
+        .map_err(|e| RenewError::Unavailable(if e.is_timeout() { "xAI did not answer within 30 seconds".into() } else { "xAI could not be reached".into() }))?;
     let status = res.status();
     let answer: Json = res.json().await.unwrap_or(Json::Null);
-    if !status.is_success() {
-        let why = answer.get("error_description").or_else(|| answer.get("error")).and_then(|s| s.as_str()).unwrap_or("");
-        bail!("xAI refused to refresh the Grok sign-in ({status}{}); sign in with xAI again in Settings", if why.is_empty() { String::new() } else { format!(": {why}") });
+    // OAuth: an unknown, used or revoked refresh token is `invalid_grant` (RFC 6749 5.2).
+    if status == reqwest::StatusCode::UNAUTHORIZED || (status == reqwest::StatusCode::BAD_REQUEST && answer.get("error").and_then(|e| e.as_str()) == Some("invalid_grant")) {
+        return Err(RenewError::Revoked);
     }
-    grok_refreshed(auth, &answer, now_ms)
+    if !status.is_success() {
+        return Err(RenewError::Unavailable(format!("xAI answered {status}")));
+    }
+    grok_refreshed(auth, &answer, now_ms).map_err(|e| RenewError::Unavailable(format!("{e}")))
 }
 
-/// The owner's Grok sign-in, refreshed first when it would run out within a step. One refresh per
-/// owner at a time: xAI may hand out each refresh token once.
-pub async fn fresh_grok_auth(ctx: &Ctx, owner_id: i64, within_ms: i64) -> Result<String> {
+/// The job message when xAI rejects the stored Grok sign-in.
+pub const GROK_REVOKED: &str = "Could not test: xAI no longer accepts the Grok sign-in (it expired or was revoked). Sign in with xAI again in Settings.";
+
+/// The stored Grok sign-in, as it is, can serve a step of up to `step_ms` that starts now.
+pub fn grok_step_covered(auth: &str, now_ms: i64, step_ms: i64) -> bool {
+    grok_expires_at(auth).saturating_sub(now_ms) >= step_ms.saturating_add(ACCESS_MARGIN_MS)
+}
+
+/// The owner's Grok sign-in for a step of up to `step_ms`, refreshed first when it would run out within
+/// `grok_refresh_within(step_ms)`. One refresh per owner at a time: xAI may hand out each refresh token
+/// once. When the refresh fails, a stored sign-in that still covers the step is used; one that does not
+/// fails the step with the cause.
+pub async fn fresh_grok_auth(ctx: &Ctx, owner_id: i64, step_ms: i64) -> Result<String> {
+    const GROK: &str = "grok";
     let current = || -> Result<(String, String)> {
         let sealed = ctx.db.grok_auth(owner_id)?.ok_or_else(|| anyhow!("Sign in with xAI or add an xAI API key in Settings first: the tester runs in the Grok CLI on it."))?;
-        let auth = open(&ctx.cfg.session_secret, &sealed)?;
+        let auth = ctx.cfg.open_stored_secret(&sealed)?;
         Ok((sealed, auth))
     };
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = || chrono::Utc::now().timestamp_millis();
+    let fresh = |auth: &str| grok_expires_at(auth) - now() > grok_refresh_within(step_ms);
+    let covered = |auth: &str| grok_step_covered(auth, now(), step_ms);
+    let backed_off = |auth: &str| -> Option<Result<String>> {
+        match ctx.refresh_backoff.get(owner_id, GROK, grok_created_at(auth), now())? {
+            Backoff::Revoked => Some(Err(anyhow!(GROK_REVOKED))),
+            Backoff::Failed => covered(auth).then(|| Ok(auth.to_string())),
+        }
+    };
     let (_, auth) = current()?;
-    if grok_expires_at(&auth) - now > within_ms {
+    if fresh(&auth) {
         return Ok(auth);
     }
-    let _guard = ctx.locks.lock("grok-refresh", owner_id).await;
+    if let Some(r) = backed_off(&auth) {
+        return r;
+    }
+    let lease = ctx.db.renewal_lease(owner_id, GROK).await;
     // Another job of the owner may have refreshed it meanwhile.
     let (sealed, auth) = current()?;
-    let now = chrono::Utc::now().timestamp_millis();
-    if grok_expires_at(&auth) - now > within_ms {
+    if fresh(&auth) {
         return Ok(auth);
     }
+    let _guard = match lease {
+        Ok(guard) => guard,
+        Err(_) if covered(&auth) => return Ok(auth),
+        Err(e) => return Err(e),
+    };
+    if let Some(r) = backed_off(&auth) {
+        return r;
+    }
     let endpoint = if ctx.cfg.xai_token_url.is_empty() { XAI_TOKEN_ENDPOINT } else { &ctx.cfg.xai_token_url };
-    let fresh = refresh_grok(endpoint, &auth, now).await?;
-    // Stored only over the sign-in it came from: a sign-out or a new sign-in meanwhile wins.
-    if ctx.db.update_user_if(owner_id, &[("grok_auth", text(seal(&ctx.cfg.session_secret, &fresh)))], "grok_auth", Some(&sealed))? {
-        return Ok(fresh);
+    match refresh_grok(endpoint, &auth, now()).await {
+        Ok(fresh) => {
+            ctx.refresh_backoff.clear(owner_id, GROK);
+            // Stored only over the sign-in it came from: a sign-out or a new sign-in meanwhile wins.
+            if ctx.db.update_user_if(owner_id, &[("grok_auth", text(seal(&ctx.cfg.session_secret, &fresh)))], "grok_auth", Some(&sealed))? {
+                return Ok(fresh);
+            }
+            Ok(current()?.1)
+        }
+        Err(e) => {
+            // A worker of another version may have refreshed it meanwhile.
+            let (_, latest) = current()?;
+            if latest != auth && covered(&latest) {
+                return Ok(latest);
+            }
+            let revoked = matches!(e, RenewError::Revoked);
+            ctx.refresh_backoff.record(owner_id, GROK, grok_created_at(&auth), revoked, now());
+            if revoked {
+                ctx.db.login_rejected(owner_id, Provider::Grok, &sealed, "xAI no longer accepts this sign-in (it expired or was revoked). Sign in with xAI again.")?;
+                bail!(GROK_REVOKED);
+            }
+            crate::log("warn", &format!("could not renew the Grok sign-in of user {owner_id}: {e}"));
+            if covered(&auth) {
+                return Ok(auth);
+            }
+            bail!("Could not test: the Grok sign-in had to be renewed for this step, and xAI did not renew it ({e}). Retry the run later.")
+        }
     }
-    Ok(current()?.1)
-}
-
-/// Keeps a Grok sign-in that the CLI refreshed during a step, unless the stored one is newer.
-pub fn keep_grok(ctx: &Ctx, owner_id: i64, auth: &str) -> Result<bool> {
-    let Some(sealed) = ctx.db.grok_auth(owner_id)? else { return Ok(false) };
-    let stored = open(&ctx.cfg.session_secret, &sealed)?;
-    if auth == stored || grok_entry(auth).is_none() || grok_created_at(auth) <= grok_created_at(&stored) {
-        return Ok(false);
-    }
-    // A copy of another xAI account (the owner signed in again with another one) never replaces the current one.
-    // Only a copy that names the same account: without a user id it is not kept.
-    let user = |a: &str| grok_entry(a).and_then(|(_, e)| e.get("user_id").and_then(|u| u.as_str()).filter(|u| !u.is_empty()).map(str::to_string));
-    if user(auth).is_none() || user(auth) != user(&stored) {
-        return Ok(false);
-    }
-    ctx.db.update_user_if(owner_id, &[("grok_auth", text(seal(&ctx.cfg.session_secret, auth)))], "grok_auth", Some(&sealed))
 }
 
 fn auth_file(sb: &dyn Sandboxes, id: &str) -> String {
     format!("{}/{GROK_AUTH_FILE}", sb.home(id))
 }
 
-/// The copy of a Grok sign-in a fork run's sandbox gets, built from an allowlist: the selected
-/// account's entry alone, with only its access token and when it was made and runs out (`key`,
-/// `create_time`, `expires_at`). No refresh token, no other account's entry, no other field.
+/// What of a Grok sign-in entry a project sandbox gets: the access token and when it was made and runs
+/// out, and the non-secret fields Grok CLI 1.0.100 needs to read the file (without `auth_mode` or
+/// `user_id` it reports "Not signed in"; with these it loads it, also without a refresh token).
+pub const GROK_ACCESS_FIELDS: [&str; 8] = ["key", "create_time", "expires_at", "auth_mode", "user_id", "email", "oidc_issuer", "oidc_client_id"];
+
+/// The copy of a Grok sign-in a project sandbox gets, built from an allowlist: the selected
+/// account's entry alone, with only `GROK_ACCESS_FIELDS`. No refresh token, no other account's
+/// entry, no other field.
 pub fn grok_access_only(auth: &str) -> Result<String> {
     let (k, e) = grok_entry(auth).ok_or_else(|| anyhow!("not a Grok sign-in"))?;
-    let kept: serde_json::Map<String, Json> = ["key", "create_time", "expires_at"].iter().filter_map(|f| e.get(*f).map(|v| (f.to_string(), v.clone()))).collect();
+    let kept: serde_json::Map<String, Json> = GROK_ACCESS_FIELDS.iter().filter_map(|f| e.get(*f).map(|v| (f.to_string(), v.clone()))).collect();
     Ok(json!({ k: kept }).to_string())
 }
 
 /// Runs `f` (a Grok step whose limit is `step_ms`) with the owner's Grok sign-in in the sandbox. Under
 /// the journal key `key`: written once per step, so a takeover attaches to the running step without
-/// writing it again. A fork step gets `grok_access_only`, refreshed at xAI first to outlast the step,
-/// and does not start when it cannot. After a takeover, a fork step whose process (`launch` in the
+/// writing it again. Each step gets `grok_access_only`, refreshed at xAI first to outlast the step,
+/// and does not start when it cannot. After a takeover, a step whose process (`launch` in the
 /// journal) is not confirmed running starts afresh: its copy is checked, refreshed and written again;
 /// one still running keeps the copy it started with.
 #[allow(clippy::too_many_arguments)]
@@ -205,34 +243,29 @@ where
     }
     let file = auth_file(sb, sandbox_id);
     let attached = !launch.is_empty() && ctx.db.proc_get(j.job_id, launch)?.is_some_and(|p| p.acked);
-    let rewrite = j.fork && !attached && j.step_done(&format!("{key}.grok"))?;
+    let rewrite = !attached && j.step_done(&format!("{key}.grok"))?;
+    let step = format!("{key}.grok");
     let write = || async {
-        let auth = fresh_grok_auth(ctx, owner_id, grok_refresh_within(j.fork, step_ms)).await?;
-        let need = step_ms + crate::codex::FORK_MARGIN_MS;
-        if j.fork && grok_expires_at(&auth) - chrono::Utc::now().timestamp_millis() < need {
-            bail!("the Grok sign-in's access token does not last this step ({} hours with margin), and a fork run never gets its refresh token", need / 3_600_000);
+        let auth = fresh_grok_auth(ctx, owner_id, step_ms).await?;
+        if !grok_step_covered(&auth, chrono::Utc::now().timestamp_millis(), step_ms) {
+            bail!("Could not test: the Grok sign-in's access token does not last this step ({} hours with margin). Shorten the step's timeout or choose another agent in Settings.", (step_ms + ACCESS_MARGIN_MS) / 3_600_000);
         }
-        let auth = if j.fork { grok_access_only(&auth)? } else { auth };
-        sb.exec(sandbox_id, &format!("mkdir -p ~/.grok && umask 077 && : > {}", q(&file)), 30).await?;
-        sb.write_file(sandbox_id, &file, auth.as_bytes()).await?;
+        let auth = grok_access_only(&auth)?;
+        j.remember_output(crate::output::auth_values(&auth).iter().map(String::as_str))?;
+        let Decision::Direct(signin) = decide(&ctx.cfg, sb.relay_kind(), Secret::GrokSignin { auth, access_only: true }) else {
+            bail!("an xAI sign-in cannot go through the model relay");
+        };
+        crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, Delivery::Direct(&signin), Some(&Note { db: &ctx.db, job: j.job_id, key: &step })).await?;
         Ok(true)
     };
     let outcome = async {
-        j.step(&format!("{key}.grok"), write).await?;
+        j.step(&step, write).await?;
         if rewrite {
             write().await?;
         }
         f().await
     }
     .await;
-    // A fork run's file is not even read (its size is the PR's to choose): only deleted.
-    if !j.fork {
-        if let Ok(Some(after)) = sb.read_file(sandbox_id, &file).await {
-            if let Err(e) = keep_grok(ctx, owner_id, &after) {
-                crate::log("warn", &format!("could not keep the refreshed Grok sign-in of user {owner_id}: {e:#}"));
-            }
-        }
-    }
     let _ = sb.exec(sandbox_id, &format!("rm -f {}", q(&file)), 30).await;
     if outcome.is_ok() {
         j.step(&done, || async { Ok(true) }).await?;
@@ -327,7 +360,7 @@ async fn login(ctx: &Ctx, sb: &dyn Sandboxes, request: &DeviceLogin<'_>, provide
     };
     let cancelled = || !request.active().unwrap_or(true);
     let opts = WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::minutes(15), cancelled: &cancelled, on_tick: Some(&tick), poll: Duration::from_secs(2), done: None };
-    let result = run_long(sb, &id, login_command(provider), opts).await?;
+    let result = run_long(sb, &id, &login_command(provider), opts).await?;
     // The command can finish in the same poll that sees a disconnect. The final write also checks
     // the request in case it is replaced while the worker reads or seals the credential.
     if !request.active()? {

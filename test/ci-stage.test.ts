@@ -8,9 +8,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { type GithubApp, loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import { runComment } from "../src/server/gate.ts";
-import { type CheckRun, Github, GithubRateLimited, type OtherChecks, otherChecks, type PullRequest } from "../src/server/github.ts";
-import { awaitChecks, CI_GRACE_MS, CI_MAX_WAIT_MS, CI_POLL_MS, ciStep, report } from "../src/server/jobs.ts";
+import { neutralizeObsoleteCheck, runComment } from "../src/server/gate.ts";
+import { type CheckRun, Github, GithubError, GithubRateLimited, type OtherChecks, otherChecks, type PullRequest } from "../src/server/github.ts";
+import { awaitChecks, CHECK_WRITE_GIVE_UP_MS, CI_GRACE_MS, CI_MAX_WAIT_MS, CI_POLL_MS, ciStep, drainRunPublications, pendingCheck, report } from "../src/server/jobs.ts";
 import { judge } from "../src/verify/verdict.ts";
 import { startJob } from "./jobs.ts";
 
@@ -186,7 +186,7 @@ test("ci stage: a run whose other checks passed may take a sandbox", async () =>
 
 test("github: a source GitHub refuses for good (404) counts as none; a 502 throws so the run asks again", async (t) => {
   const db = new Db(":memory:");
-  t.after(() => db.sql.close());
+  t.after(async () => { await db.close(); });
   const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   let statusCode = 404;
   const fetchImpl = (async (url: string) => {
@@ -229,8 +229,8 @@ test("ci stage: an installation cooldown cannot hold the job past its one-hour f
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
   const s = setup(none);
-  t.after(() => {
-    s.db.sql.close();
+  t.after(async () => {
+    await s.db.close();
     rmSync(s.deps.config.dataDir, { recursive: true, force: true });
   });
   const deadline = now + 60_000;
@@ -605,10 +605,10 @@ test("CI recovery holds a write lock from its claim through creation of the repl
   const fixture = setup({ ...none, failed: ["build"] }, true);
   const other = new Db(fixture.path);
   other.sql.exec("pragma busy_timeout = 0");
-  t.after(() => {
-    other.sql.close();
-    fixture.db.sql.close();
-    rmSync(fixture.deps.config.dataDir, { force: true, recursive: true });
+  t.after(async () => {
+    await Promise.all([other.close(), fixture.db.close()]);
+    // The timing worker may finish opening its SQLite file during fixture teardown.
+    rmSync(fixture.deps.config.dataDir, { force: true, recursive: true, maxRetries: 3 });
   });
   await fixture.ask();
   fixture.setChecks(otherChecks([run("build", "completed", "success")], []));
@@ -673,4 +673,379 @@ test("dispatch skips a recovered test when its author makes the PR a draft", asy
     body: JSON.stringify({ jobId }),
   });
   assert.deepEqual(await res.json(), { step: "skipped" });
+});
+
+// A CI wait that ends without a test (red CI, or CI unreadable for the whole wait) must complete the
+// check and test the same head once its checks recover. Seen live: checks left "queued" for hours.
+const UNREAD = new Error("GitHub is rate limiting this installation");
+function skipAfterHour(checks: OtherChecks | Error, shared = false) {
+  const t = setup(checks, shared);
+  t.db.updateRun(t.id, { created: new Date(Date.now() - CI_MAX_WAIT_MS).toISOString() });
+  return t;
+}
+const checkWrites = (db: Db) => db.sql.prepare("select run_id, check_id, tries from run_check_writes order by run_id").all() as { run_id: number; check_id: number; tries: number }[];
+/** The retry is due now, as it is after its backoff. */
+const due = (db: Db) => db.sql.exec("update run_check_writes set due = ''");
+const APPROVED = "Approved by @maintainer without a passing test";
+
+for (const [way, checks] of [["red CI", { ...none, failed: ["build"] }], ["unreadable CI", UNREAD]] as [string, OtherChecks | Error][]) {
+  test(`ci recovery (${way}): a skip whose check write fails completes the check later instead of leaving it queued`, async () => {
+    const t = skipAfterHour(checks);
+    const github = t.deps.github();
+    const write = github.updateCheck;
+    github.updateCheck = async () => { throw UNREAD; };
+    assert.equal(await t.ask(), "skipped");
+    assert.equal(t.updates.length, 0);
+    assert.deepEqual(checkWrites(t.db).map((w) => w.check_id), [11], "the check write is retried from SQLite");
+    await drainRunPublications(t.deps);
+    assert.equal(t.updates.length, 0, "it waits for its backoff");
+    github.updateCheck = write;
+    due(t.db);
+    await drainRunPublications(t.deps);
+    assert.equal(t.updates.at(-1)?.status, "completed");
+    assert.equal(t.updates.at(-1)?.conclusion, "skipped");
+    assert.match(t.updates.at(-1)?.summary ?? "", way === "red CI" ? /build.*when those checks pass/s : /could not read the PR's other checks/i);
+    assert.deepEqual(checkWrites(t.db), []);
+    assert.equal(t.db.hasPendingRunPublication(t.id), false, "no comment, draft or label write rides along");
+  });
+}
+
+test("ci recovery (unreadable CI): the check says what starts a test and when, without promising an immediate one", async () => {
+  const t = skipAfterHour(UNREAD);
+  assert.equal(await t.ask(), "skipped");
+  const summary = t.updates.at(-1)?.summary ?? "";
+  assert.match(summary, /by itself once it can read all of them and they passed, while the commit is still the PR's head and target and the draft and fork rules allow it/);
+  assert.match(summary, /about once a minute/);
+  assert.match(summary, /`\/gespann test` comment requests a new test, which also waits for CI first/);
+  assert.doesNotMatch(summary, /To test it now/);
+});
+
+test("ci recovery (unreadable CI): the skip is tested once its checks can be read and are green, once, on the same head", async () => {
+  const t = skipAfterHour(UNREAD);
+  assert.equal(await t.ask(), "skipped");
+  assert.equal(t.updates.at(-1)?.title, "Skipped: could not read CI results");
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1, "still unreadable: no run");
+  t.setChecks({ ...none, failed: ["build"] });
+  await recoverCiSkippedRuns(t.deps, 0);
+  t.setChecks({ ...none, pending: ["build"] });
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1, "red or running CI: no run");
+  t.setChecks({ ...none, passed: ["build"] });
+  await Promise.all([recoverCiSkippedRuns(t.deps, 0), recoverCiSkippedRuns(t.deps, 0)]);
+  const [newer, skipped] = t.db.runsOfPr(1, 4);
+  assert.equal(t.db.runsOfPr(1, 4).length, 2, "two sweeps at once start one run");
+  assert.equal(newer?.head, "h");
+  assert.equal(newer?.status, "queued");
+  assert.equal(skipped?.id, t.id);
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 2, "a later sweep starts nothing more");
+});
+
+test("ci recovery (unreadable CI): a read missing one source is not green for the sweep", async () => {
+  const t = skipAfterHour(UNREAD);
+  assert.equal(await t.ask(), "skipped");
+  // Check runs green; commit statuses refused (a hidden red Buildkite status, say).
+  const partial: OtherChecks = { ...none, passed: ["build"], statuses: false, complete: false };
+  t.setChecks(partial);
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1, "an incomplete read starts nothing");
+  t.setChecks({ ...none, passed: ["build"], complete: true });
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 2, "a complete green read starts the replacement");
+});
+
+test("ci stage: a run of the same head after an unreadable-CI skip keeps the ordinary rule when the app may not read commit statuses", async () => {
+  const t = skipAfterHour(UNREAD);
+  assert.equal(await t.ask(), "skipped");
+  // A label, ready-for-review or reopen event queues an automatic run of the same head and target.
+  const again = t.db.createRun({ project_id: 1, pr: 4, title: "t", head: "h", base: "b", base_ref: "main", token: "2".repeat(32), automatic: true });
+  const job = t.db.job(t.db.enqueue(1, "run", again))!;
+  startJob(t.db, job.id);
+  t.setChecks({ ...none, passed: ["build"], statuses: false, complete: false });
+  assert.equal(await awaitChecks(t.deps, t.db.job(job.id)!, t.db.project(1)!, t.db.run_(again)!, () => {}), "go", "tested on check runs alone, as before");
+});
+
+test("ci stage: an ordinary run still goes when the app may not read commit statuses", async () => {
+  const t = setup({ ...none, passed: ["build"], statuses: false, complete: false });
+  assert.equal(await t.ask(), "go");
+});
+
+test("ci recovery: a check retry never replaces a maintainer's approval, also one recorded while the retry is on its way", async () => {
+  for (const during of [false, true]) {
+    const t = setup({ ...none, failed: ["build"] });
+    const github = t.deps.github();
+    const write = github.updateCheck;
+    github.updateCheck = async () => { throw new GithubError(503, "unavailable"); };
+    assert.equal(await t.ask(), "skipped");
+    const approve = () => {
+      t.db.setHold(1, 4, { approved_by: "maintainer", approved_head: "h" });
+      t.updates.push({ status: "completed", conclusion: "neutral", title: APPROVED });
+    };
+    if (!during) approve();
+    github.updateCheck = async (...args) => {
+      await write(...args);
+      if (during && t.db.hold(1, 4)?.approved_by !== "maintainer") approve(); // its write lands first, then ours
+    };
+    due(t.db);
+    await drainRunPublications(t.deps);
+    assert.equal(t.updates.at(-1)?.title, APPROVED, during ? "repaired after the race" : "the stored approval wins");
+    assert.equal(t.updates.at(-1)?.conclusion, "neutral");
+    assert.deepEqual(checkWrites(t.db), []);
+  }
+});
+
+/** The worker saves a red-CI skip under its job lease, as the orchestrator's skip_ci does. */
+const workerSkip = (db: Db, id: number) => db.sql.prepare("update runs set status = 'done', outcome = 'SKIP', finished = ?, error = ?, ci_failed = ? where id = ?")
+  .run(new Date().toISOString(), "the PR's other checks failed first (build); gespann tests once they pass", JSON.stringify(["build"]), id);
+const NO_LONGER = "Test no longer applies";
+
+test("ci recovery: a skip's check write never replaces \"Test no longer applies\" after a retarget in the same tick", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  workerSkip(t.db, t.id);
+  t.pull.base.ref = "release"; // retargeted before the next tick
+  await drainRunPublications(t.deps);
+  assert.deepEqual(t.updates.map((u) => u.title), [NO_LONGER]);
+  assert.deepEqual(checkWrites(t.db), []);
+});
+
+test("ci recovery: a backed-off check write is dropped when a retarget neutralizes the check", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  const github = t.deps.github();
+  const write = github.updateCheck;
+  github.updateCheck = async () => { throw new GithubError(503, "unavailable"); };
+  assert.equal(await t.ask(), "skipped");
+  assert.equal(checkWrites(t.db).length, 1, "the write backs off");
+  github.updateCheck = write;
+  // The retarget webhook: the old result no longer applies.
+  t.db.invalidateTestsAgainstOtherBranches(1, 4, "release");
+  await neutralizeObsoleteCheck(t.deps, t.db.project(1)!, t.db.run_(t.id)!, "the pull request changed target branch");
+  due(t.db);
+  await drainRunPublications(t.deps);
+  assert.deepEqual(t.updates.map((u) => u.title), [NO_LONGER]);
+  assert.deepEqual(checkWrites(t.db), []);
+});
+
+test("ci recovery: a publication retry never replaces a maintainer's approval with the skip", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  const github = t.deps.github();
+  const read = github.pull;
+  github.pull = async () => { throw new GithubError(503, "unavailable"); };
+  workerSkip(t.db, t.id);
+  await drainRunPublications(t.deps);
+  assert.match(t.updates.at(-1)?.title ?? "", /^Skipped/, "the check write lands");
+  assert.deepEqual(checkWrites(t.db), []);
+  assert.equal(t.db.hasPendingRunPublication(t.id), true, "the publication backs off");
+  t.db.setHold(1, 4, { approved_by: "maintainer", approved_head: "h" });
+  t.updates.push({ status: "completed", conclusion: "neutral", title: APPROVED });
+  github.pull = read;
+  t.db.sql.exec("update run_publications set due = ''");
+  await drainRunPublications(t.deps);
+  assert.equal(t.db.hasPendingRunPublication(t.id), false);
+  assert.equal(t.updates.at(-1)?.title, APPROVED);
+  assert.equal(t.updates.at(-1)?.conclusion, "neutral");
+});
+
+test("ci recovery: a check retry leaves a newer test of the head alone and writes no PR comment", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  t.db.updateProject(1, { gate: 1 });
+  const github = t.deps.github();
+  const write = github.updateCheck;
+  let pulls = 0;
+  let comments = 0;
+  const writes: number[] = [];
+  github.pull = async () => { pulls++; return t.pull as unknown as PullRequest; };
+  github.comment = async () => { comments++; return 1; };
+  github.updateCheck = async () => { throw new GithubError(503, "unavailable"); };
+  assert.equal(await t.ask(), "skipped");
+  pulls = 0;
+  comments = 0;
+  // Another replica tests the same head and publishes its PASS on check 12.
+  const newer = t.db.createRun({ project_id: 1, pr: 4, title: "t", head: "h", base: "b", base_ref: "main", token: "1".repeat(32) });
+  t.db.updateRun(newer, { check_run_id: 12, status: "done", outcome: "PASS" });
+  t.db.sql.prepare("delete from run_publications where run_id = ?").run(newer); // that replica's publication is done
+  github.updateCheck = async (i, r, id, f) => { writes.push(id); await write(i, r, id, f); };
+  due(t.db);
+  await drainRunPublications(t.deps);
+  assert.deepEqual(writes, [11], "check 12 is untouched");
+  assert.equal(t.updates.at(-1)?.title, "Superseded by a newer test");
+  assert.equal(t.updates.at(-1)?.conclusion, "neutral");
+  assert.equal(pulls, 0, "no PR read");
+  assert.equal(comments, 0, "no PR comment");
+  assert.deepEqual(checkWrites(t.db), []);
+});
+
+test("ci recovery: a newer run that was cancelled before it got a check does not mark the old check superseded", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  const github = t.deps.github();
+  const write = github.updateCheck;
+  github.updateCheck = async () => { throw new GithubError(503, "unavailable"); };
+  assert.equal(await t.ask(), "skipped");
+  const newer = t.db.createRun({ project_id: 1, pr: 4, title: "t", head: "h", base: "b", base_ref: "main", token: "3".repeat(32) });
+  t.db.updateRun(newer, { status: "cancelled" });
+  github.updateCheck = write;
+  due(t.db);
+  await drainRunPublications(t.deps);
+  assert.notEqual(t.updates.at(-1)?.title, "Superseded by a newer test", "there is no newer check to point at");
+  assert.equal(t.updates.at(-1)?.conclusion, "skipped");
+  assert.deepEqual(checkWrites(t.db), []);
+});
+
+test("ci recovery: the skip and its pending check write are stored before GitHub is asked; a crash mid-write is drained without a PR read", async () => {
+  const t = skipAfterHour(UNREAD, true);
+  const github = t.deps.github();
+  let release!: () => void;
+  github.updateCheck = () => new Promise<void>((done) => { release = done; });
+  const skipping = t.ask();
+  await new Promise((done) => setTimeout(done, 20));
+  // Another server process, as after a crash of this one.
+  const fresh = new Db(t.path);
+  assert.equal(fresh.run_(t.id)?.outcome, "SKIP");
+  assert.deepEqual(checkWrites(fresh).map((w) => w.check_id), [11]);
+  const updates = [] as { title?: string; status?: string }[];
+  const other = {
+    pull: async () => { throw new GithubError(403, "Resource not accessible by integration"); },
+    updateCheck: async (_i: number, _r: string, _id: number, f: { title?: string; status?: string }) => void updates.push(f),
+  } as unknown as Github;
+  await drainRunPublications({ ...t.deps, db: fresh, github: () => other });
+  assert.equal(updates.length, 0, "the first writer still holds it");
+  due(fresh); // its two minutes passed: the other server takes the write over
+  const drained = drainRunPublications({ ...t.deps, db: fresh, github: () => other });
+  release(); // in this test both servers share one process lock
+  assert.equal(await skipping, "skipped");
+  await drained;
+  assert.equal(updates.at(-1)?.status, "completed");
+  assert.equal(updates.at(-1)?.title, "Skipped: could not read CI results");
+  assert.deepEqual(checkWrites(fresh), []);
+  fresh.sql.close();
+});
+
+test("ci recovery: check retries end; 200 dead rows cost no requests after their one answer", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  const github = t.deps.github();
+  let requests = 0;
+  let answer: () => never = () => { throw new GithubError(422, "Unprocessable Entity"); };
+  github.updateCheck = async () => { requests++; answer(); };
+  const finished = new Date().toISOString();
+  const dead = (n: number, at = finished) => {
+    for (let i = 0; i < n; i++) {
+      const id = t.db.createRun({ project_id: 1, pr: 100 + i, title: "t", head: `h${i}`, base: "b", base_ref: "main", token: String(i).padStart(32, "0") });
+      t.db.updateRun(id, { check_run_id: 1000 + i, status: "done", outcome: "SKIP", error: "could not read the PR's other checks for an hour (x)", finished: at });
+      t.db.queueCheckWrite(id, 1000 + i);
+    }
+  };
+  const drainAll = async () => {
+    for (let i = 0; i < 20 && t.db.dueCheckWrites().length; i++) await drainRunPublications(t.deps);
+  };
+  dead(200);
+  await drainAll();
+  assert.equal(requests, 200, "one answer each");
+  assert.deepEqual(checkWrites(t.db), [], "a permanent answer retires the row");
+  requests = 0;
+  due(t.db);
+  await drainAll();
+  assert.equal(requests, 0, "an hour later: zero");
+
+  // A removed installation: nothing to ask.
+  dead(200);
+  t.db.updateProject(1, { installation_id: 0 });
+  await drainAll();
+  assert.equal(requests, 0);
+  assert.deepEqual(checkWrites(t.db), []);
+  t.db.updateProject(1, { installation_id: 9 });
+
+  // Rate-limited: GitHub's Retry-After holds every row of the installation.
+  answer = () => { throw new GithubError(403, "API rate limit exceeded", new Headers({ "retry-after": "3600" })); };
+  dead(200);
+  await drainAll();
+  assert.ok(requests <= 20, `at most one batch reaches GitHub before the cooldown is known (${requests})`);
+  assert.ok(t.db.ciRetryAt(9) > Date.now() + 3_000_000, "the installation's cooldown follows Retry-After");
+  const before = requests;
+  due(t.db);
+  await drainAll();
+  assert.equal(requests, before, "during the cooldown: zero");
+  assert.equal(checkWrites(t.db).length, 200, "kept for after the cooldown");
+  t.db.sql.exec("delete from run_check_writes");
+  t.db.sql.exec("delete from github_ci_backoff");
+
+  // A recoverable failure stops after 24 hours.
+  requests = 0;
+  answer = () => { throw new GithubError(503, "unavailable"); };
+  dead(1, new Date(Date.now() - CHECK_WRITE_GIVE_UP_MS - 60_000).toISOString());
+  await drainAll();
+  assert.equal(requests, 0);
+  assert.deepEqual(checkWrites(t.db), []);
+});
+
+test("ci recovery: a closed PR's failing check write is retired, not retried", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  t.deps.github().updateCheck = async () => { throw new GithubError(503, "unavailable"); };
+  t.db.setPrClosed(1, 4, { at: new Date().toISOString(), merged: false });
+  assert.equal(await t.ask(), "skipped");
+  assert.deepEqual(checkWrites(t.db), []);
+});
+
+test("ci recovery: no run for a head that is no longer the PR's head", async () => {
+  const t = skipAfterHour(UNREAD);
+  await t.ask();
+  t.pull.head.sha = "newer";
+  t.setChecks({ ...none, passed: ["build"] });
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1);
+});
+
+test("ci recovery: a CI read during an installation cooldown asks GitHub nothing else", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  await t.ask();
+  const github = t.deps.github();
+  let pulls = 0;
+  const pull = github.pull;
+  github.pull = async (...args) => { pulls++; return pull(...args); };
+  github.otherChecks = async () => { throw new GithubRateLimited(Date.now() + 60_000); };
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(pulls, 0, "red or unreadable CI costs no PR read");
+  assert.equal(t.db.runsOfPr(1, 4).length, 1);
+});
+
+test("ci stage: a late waiting write cannot reopen the check of a run that was already skipped", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  const waiting = t.db.run_(t.id)!;
+  assert.equal(await t.ask(), "skipped");
+  const completed = t.updates.length;
+  await pendingCheck(t.deps, t.db.project(1)!, waiting, { status: "queued", title: "Waiting for the other checks", summary: "stale" });
+  assert.equal(t.updates.length, completed, "no queued write after the skip");
+});
+
+test("ci stage: a progress write that lands after another server's final write is followed by the final write again", async () => {
+  const t = setup(UNREAD);
+  const github = t.deps.github();
+  const write = github.updateCheck;
+  let release!: () => void;
+  github.updateCheck = async (...args) => {
+    await new Promise<void>((done) => { release = done; });
+    await write(...args);
+  };
+  t.db.updateRun(t.id, { status: "running" });
+  const progress = pendingCheck(t.deps, t.db.project(1)!, t.db.run_(t.id)!, { status: "in_progress", title: "Testing", summary: "step 3" });
+  await new Promise((done) => setTimeout(done, 10));
+  // Another server finishes the run and completes its check while the progress write is held.
+  t.db.updateRun(t.id, { status: "done", outcome: "SKIP", error: "could not read the PR's other checks for an hour (x)", finished: new Date().toISOString() });
+  t.updates.push({ status: "completed", conclusion: "skipped", title: "Skipped: could not read CI results" });
+  github.updateCheck = write;
+  release();
+  await progress;
+  assert.equal(t.updates.at(-2)?.status, "in_progress", "the late progress write landed");
+  assert.equal(t.updates.at(-1)?.status, "completed", "and the final write followed it");
+  assert.equal(t.updates.at(-1)?.title, "Skipped: could not read CI results");
+});
+
+test("ci stage: green CI from the start goes without a check write, a publication or a skip", async () => {
+  const t = setup({ ...none, passed: ["build"] });
+  assert.equal(await t.ask(), "go");
+  assert.deepEqual(t.updates, []);
+  assert.equal(t.db.hasPendingRunPublication(t.id), false);
+  assert.deepEqual(checkWrites(t.db), []);
+  assert.equal(t.db.run_(t.id)?.status, "queued");
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1);
 });

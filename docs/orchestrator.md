@@ -15,9 +15,15 @@ either: every long step runs as a background process on the sandbox host, and th
 the job up where it was (see [Picking a job up again](#picking-a-job-up-again)).
 
 The recipe runner inside the sandbox (`gespann verify prepare|finish`, prompts, recipe checks) stays the
-TypeScript CLI that the orchestrator installs into every sandbox at `GESPANN_REF`.
+TypeScript CLI shipped with the orchestrator. Set `GESPANN_REF` to explicitly install a different revision.
 
 The UI runs no jobs itself: without the orchestrator, jobs stay queued and Settings refuses a Codex sign-in until it runs again.
+
+## GitHub checkout
+
+The orchestrator resolves [checkout transport settings](self-host.md#github-checkout-transport) from its environment at startup and selects the settings for the job's actual sandbox provider. Only the project's clone and fetch commands receive the allowlisted Git options. The repository keeps the canonical GitHub.com origin. System and global Git config stay disabled, the checkout config is rebuilt before network operations, and the fetch keeps hooks, redirects, and interactive credential prompts disabled.
+
+The UI grants a fresh, repository-scoped read-only token. Git receives it only for direct GitHub HTTPS checkout. A configured mirror serves the same refs from its own base URL without receiving that token. The orchestrator requests revocation after each command, including a failed fetch.
 
 ## Picking a job up again
 
@@ -60,9 +66,23 @@ once it is reachable again.
 
 ## Internal API (UI side)
 
-All under `/internal/`, `Authorization: Bearer <token>` with
-`token = hex(sha256("gespann-internal:" + SESSION_SECRET))`. Missing or invalid credentials get 401.
-When the UI uses the generated local secret, it also requires a loopback Host header. Other hosts get 403.
+The server authenticates requests under `/internal/` with a bearer token.
+Set distinct random `GESPANN_CONTROL_TOKEN` and `GESPANN_CHECKOUT_TOKEN` values
+of at least 32 characters on the server and orchestrator. The checkout token
+covers only issuing and revoking repository tokens and creating local bundles.
+The control token covers job and run coordination.
+
+For an existing installation, first deploy the server with the two tokens and
+`GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN=1`. Then deploy the orchestrator with both
+new tokens. Once all workers have switched and you have verified checkout and
+admission, explicitly set `GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN=0` on every
+server. Keep this value and both credentials configured. Adding scoped credentials
+alone preserves compatibility with the running worker. An installation that omits both scoped settings
+still uses the legacy bearer derived from `SESSION_SECRET`. When the server
+uses the generated local secret, requests also require a loopback Host header.
+Keep Docker-network HTTP on the same isolated host. Use a verified HTTPS
+endpoint across hosts.
+
 The orchestrator calls `UI_URL` (default `BASE_URL`). Ordinary calls retry with backoff while the UI
 is down, up to 20 minutes per call. Each outbox delivery for an ended job or run report makes one
 request with a ten-second deadline. The durable outbox row schedules later attempts.
@@ -83,6 +103,8 @@ request with a ten-second deadline. The durable outbox row schedules later attem
 | `POST /internal/projects/:id/bundle` | – | `{ "file" }` | Lite only: `git -C <source> bundle create <DATA_DIR>/projects/<id>/source.bundle --branches` (written under a temporary name, then renamed), the file's absolute path. 409 for a GitHub project, 502 `{ "error" }` when git fails. |
 
 During a rolling upgrade, the worker uses `/await-checks` if `/ci-decision` returns 404. A worker that does not send `"protocol": 2` gets the `/await-checks` answer from `/ci-decision` as well: the server applies the wait or the skip (BLOCKED, failed checks) under that worker's claim and answers the same terminal result again when the worker retries. CI decisions therefore work with the server or the orchestrator upgraded first ([Upgrading](self-host.md#upgrading)).
+
+On admission the worker journals whether it measures sandbox intervals. At job end a module receives the measured intervals, including an empty list for a start that never reached a sandbox. An older worker's first journaled sandbox process confirms use but has no duration. In that case the server delivers `sandboxReady` using the first observed process time, then sends one interval from that process until the test finished (the earlier of run and job finish, or job finish alone for jobs without a run). Its duration is null if the job restarted or another worker took it over. Module callbacks must tolerate replay after a restart.
 
 The orchestrator also writes `settings.orchestrator` = `{"kind","parallel","why","providers","instance","beat"}`
 every 10 s. `kind`, `parallel` and `why` are the default provider's (`SANDBOX_PROVIDER`); `providers` lists
@@ -124,6 +146,10 @@ key in `~/.gespann-agent-key` for the start of the step. Copilot and Grok also s
 token lands in `copilot_key`, Grok's auth.json sealed in `grok_auth`, which `with_grok_auth` refreshes and writes into the
 sandbox for a step. `AGENT_READY` (in both `db.ts` and `db.rs`) says whether an owner's agent can run;
 setup, suggest and the automatic first setup wait for it.
+Every tester credential goes into a sandbox through `delivery::deliver` alone, and only as a `Direct` that
+`delivery::decide` made because the [tester model relay](self-host.md#tester-model-relay) does not carry
+it there; otherwise the sandbox gets the step's relay token (`orchestrator/src/delivery.rs`). A test lists
+every other sandbox write, so a new credential path cannot go around it.
 
 Codex sign-in: the UI only sets the user's `codex_state` to `pending` (`codex_login` null). The
 orchestrator runs the sign-in for every pending user and writes `codex_login`, then `codex_auth`
@@ -237,3 +263,14 @@ The web service commits a queued run and its worker job together. After a restar
 Webhook deliveries for connected projects are stored before acknowledgement. Ordinary PR comments are ignored. Failed deliveries are retried after a restart. The server discards payloads when a delivery succeeds or runs out of retries, and keeps IDs for up to seven days to recognize redeliveries.
 
 A saved verdict queues publication to GitHub in the same SQLite transaction. The web service retries a failed check or PR update without holding a sandbox. The web service stops after 12 attempts or when GitHub permanently rejects the update. If publication stopped while the run was queued, finishing the run starts a fresh set of attempts for its verdict. The run page shows the error so an operator can resolve it and rerun the test.
+
+Scoped requests carry a 30-second proof of their route and assignment. A job
+must still own the lease for the target project or run. Queued publication and
+billing events use their own outbox assignment. Server and worker keep the same
+instance key. During a rolling server upgrade, leave existing credentials in
+place until all replicas have updated. Change worker credentials only after
+that, and disable legacy access after the last old worker exits.
+
+Use verified HTTPS for worker endpoints across hosts. For services on one
+machine, set `GESPANN_SAME_HOST_HTTP_ORIGIN` to the exact private HTTP origin
+(scheme, hostname and port). Loopback HTTP works without a setting.

@@ -1,0 +1,8 @@
+{
+  "name": "gespann-sandbox-toolchain",
+  "private": true,
+  "dependencies": {
+    "@openai/codex": "0.173.0",
+    "@playwright/mcp": "0.0.86"
+  }
+}

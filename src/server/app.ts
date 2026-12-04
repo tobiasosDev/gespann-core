@@ -1,10 +1,12 @@
+import { filterArtifact, filterEvidence } from "../verify/output.ts";
+import { APP_SECRETS, openStoredSecret } from "./rotate-secrets.ts";
 import { readRunSnapshot, checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot, type RunSnapshot } from "./observations.ts";
 import { logTimings, publishPhase, recordPush, runSpans } from "./timings.ts";
 import { sizeVideoNotices } from "./size-video-notices.ts";
 import { installationEvent } from "./installations.ts";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { GRANT_CHECK_MESSAGE, GrantCheckError, grantResolver, permits, roleNeeded, type ProjectRole } from "./roles.ts";
-import { createReadStream, existsSync, rmSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +19,8 @@ import { parseProgress } from "../verify/progress.ts";
 import { DEFAULT_CHECKS } from "../verify/prompt.ts";
 import { catalog, KITS } from "../verify/kits.ts";
 import { ACCESS_NAME_RE, parseRecipe, type Access, type Trigger } from "../verify/recipe.ts";
+import { accessPending, approvedSaved, managesAccess, savedAccess } from "./access-policy.ts";
+import { legacyWorker, LEGACY_WORKER } from "./worker-protocol.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches, targetsBase } from "./branches.ts";
 import type { Config, GithubApp } from "./config.ts";
@@ -29,14 +33,14 @@ import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tra
 import { appManifest, CHECK_NAME, convertManifest, Github, githubUnavailable, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
-import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
-import { publishRun } from "./jobs.ts";
+import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, servesMacos, unservedBy } from "./internal.ts";
+import { completeRead, publishRun, unreadCiSkip } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
 import { mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
 import { mountOAuth } from "./oauth.ts";
 import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INFO, KEY_AGENTS } from "./agentkeys.ts";
-import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, open, seal, suggestModels } from "./openrouter.ts";
+import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
 import { readPrState } from "./pulls.ts";
 import { bodyTooLarge, boundedBody, readBoundedBody } from "./request-body.ts";
@@ -113,7 +117,6 @@ export interface AppDeps {
 }
 
 /** The GitHub App's secrets: in the settings table they are sealed with SESSION_SECRET, like every other secret. */
-const APP_SECRETS = ["privateKey", "webhookSecret", "clientSecret"] as const;
 type StoredApp = Partial<GithubApp> & { sealed?: boolean };
 
 export function saveGithubApp(config: Config, db: Db, app: Partial<GithubApp>): void {
@@ -135,7 +138,7 @@ export function githubApp(config: Config, db: Db): GithubApp | null {
   const stored = db.setting("github_app");
   const { sealed, ...row } = stored ? (JSON.parse(stored) as StoredApp) : {};
   // A secret the environment sets is never opened, so it still works when SESSION_SECRET changed.
-  if (sealed) for (const k of APP_SECRETS) if (row[k] && !config.github[k]) row[k] = open(config.sessionSecret, row[k]);
+  if (sealed) for (const k of APP_SECRETS) if (row[k] && !config.github[k]) row[k] = openStoredSecret(config, row[k]);
   const merged = { ...row, ...config.github };
   return merged.appId && merged.privateKey && merged.webhookSecret && merged.clientId && merged.clientSecret && merged.slug ? (merged as GithubApp) : null;
 }
@@ -187,6 +190,8 @@ const WEBHOOK_BODY_BYTES = 4 * 1024 * 1024;
 
 export function createApp(d: AppDeps): Hono<Env> {
   const { config, db } = d;
+  db.evidenceSeed = config.sessionSecret;
+  db.openEvidenceSecret = (sealed) => openStoredSecret(config, sealed);
   const app = new Hono<Env>();
   const secure = config.baseUrl.startsWith("https://");
   // ALLOWED_USERS closes the instance to everyone else, including users who signed in before.
@@ -399,9 +404,9 @@ export function createApp(d: AppDeps): Hono<Env> {
     const run = db.run_(Number(c.req.param("id")));
     if (!run) throw new HttpError(404, "run not found");
     const job = db.jobs(run.project_id, 500).find((j) => j.run_id === run.id);
-    return c.json({ ...run, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), job: job ? { status: job.status, error: job.error, log: job.log } : null });
+    return c.json(filterEvidence({ ...run, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), job: job ? { status: job.status, error: job.error, log: job.log } : null }, db.evidence(run.id)));
   });
-  app.get("/ops/projects/:id/jobs", (c) => c.json(db.jobs(Number(c.req.param("id")), 20)));
+  app.get("/ops/projects/:id/jobs", (c) => c.json(db.jobs(Number(c.req.param("id")), 20).map((job) => job.run_id ? filterEvidence(job, db.evidence(job.run_id)) : job)));
 
   app.get("/api/me", (c) => {
     const u = c.get("user");
@@ -425,10 +430,18 @@ export function createApp(d: AppDeps): Hono<Env> {
     const agent = db.agent(me(c).id);
     const linear = db.linear(me(c).id);
     const jira = db.jira(me(c).id);
+    // Where each account is during a test, by this installation's configuration (docs/access.md).
+    const { present, now } = readBeats(db);
+    const placement = (account: "key" | "other" | "endpoint") => sandboxPlacement(present, me(c).login, account, now);
+    const relayable = (a: (typeof KEY_AGENTS)[number], label: string | null) =>
+      (a === "claude" && !label?.startsWith("Claude subscription token")) || (a === "grok" && !!label?.startsWith("xAI key"));
     return c.json({
       agent: agent?.agent ?? "codex",
-      openrouter: { connected: !!agent?.openrouter, label: agent?.openrouter_label ?? null, model: agent?.openrouter_model ?? null },
-      keyAgents: KEY_AGENTS.map((a) => ({ ...KEY_AGENT_INFO[a], ...(agent?.[a] ?? { connected: false, label: null, model: null, login: null }) })),
+      openrouter: { connected: !!agent?.openrouter, label: agent?.openrouter_label ?? null, model: agent?.openrouter_model ?? null, ...(agent?.openrouter ? { sandbox: placement("key") } : {}) },
+      keyAgents: KEY_AGENTS.map((a) => {
+        const row = agent?.[a] ?? { connected: false, label: null, model: null, login: null };
+        return { ...KEY_AGENT_INFO[a], ...row, ...(row.connected ? { sandbox: placement(relayable(a, row.label) ? "key" : "other") } : {}) };
+      }),
       linear: { workspace: linear?.linear_key && linear.linear_workspace ? JSON.parse(linear.linear_workspace) : null },
       jira: { site: jira?.jira_token && jira.jira_site ? (JSON.parse(jira.jira_site) as JiraSite) : null },
       codex: {
@@ -437,6 +450,8 @@ export function createApp(d: AppDeps): Hono<Env> {
         /** Codex runs against CODEX_BASE_URL: nothing to sign in or out of here. */
         endpoint: config.codexEndpoint,
         model: codex?.codex_model ?? null,
+        // The instance's own endpoint: keyless only while a current orchestrator that knows says so.
+        sandbox: placement(config.codexEndpoint ? "endpoint" : "other"),
         models: CODEX_MODELS,
         login: codex?.codex_login ? JSON.parse(codex.codex_login) : null,
       },
@@ -749,7 +764,12 @@ export function createApp(d: AppDeps): Hono<Env> {
     const existing = db.projectByRepoId(repo.repo_id);
     if (!existing && repo.role !== "manage") throw new HttpError(403, roleNeeded.add);
     const id = existing?.id ?? db.createProject({ owner_id: me(c).id, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
-    if (!existing) db.autoSetup(me(c).id);
+    // Adding the project asks for its first setup: recorded, so that setup's list counts as the owner's approval
+    // (db.settleFirstSetup, docs/access.md#who-approves-the-list).
+    if (!existing) {
+      db.updateProject(id, { setup_request_by: me(c).id });
+      db.autoSetup(me(c).id);
+    }
     return c.json({ id });
   });
 
@@ -770,9 +790,37 @@ export function createApp(d: AppDeps): Hono<Env> {
       return k ? { hint: k.hint, updated: k.updated } : null;
     };
     return [
-      ...listed.map((a) => ({ name: a.name, about: a.about, paths: a.paths, listed: true, key: key(a.name), ...(a.proxy ? { proxy: { live: a.proxy.live, budget: a.proxy.budget } } : {}) })),
+      ...listed.map((a) => ({ name: a.name, about: a.about, paths: a.paths, listed: true, key: key(a.name), ...(a.proxy ? { proxy: { live: a.proxy.live, budget: a.proxy.budget, upstream: a.proxy.upstream } } : {}) })),
       ...[...stored.values()].filter((k) => !listed.some((a) => a.name === k.name)).map((k) => ({ name: k.name, about: "", paths: [] as string[], listed: false, key: key(k.name) })),
     ];
+  };
+
+  /**
+   * What the Setup page shows about the approved access list (docs/access.md#who-approves-the-list): where it
+   * came from, its entries with the hosts their keys go to, a proposal that differs from it, and whether an
+   * older worker still lets each pull request's recipe decide. Never a key.
+   */
+  const accessPolicyOf = (p: Project) => {
+    const entry = (a: Access) => ({
+      name: a.name,
+      about: a.about,
+      paths: a.paths,
+      hosts: a.proxy ? [hostOf(a.proxy.upstream)] : [],
+      ...(a.proxy ? { proxy: { upstream: a.proxy.upstream, url: a.proxy.url, auth: a.proxy.auth, live: a.proxy.live, budget: a.proxy.budget, ready: a.proxy.ready ?? null } } : {}),
+    });
+    const carried = !!p.access_origin?.startsWith("carried");
+    return {
+      origin: p.access_origin,
+      by: p.access_by !== null && (p.access_origin === "manager" || p.access_origin === "first-setup") ? (db.user(p.access_by)?.login ?? null) : null,
+      at: p.access_at,
+      /** Where the server can tell: a repair on a pull request, not setup, last wrote the carried-over recipe. */
+      repair: p.access_origin === "carried-repair",
+      entries: p.access_recipe ? approvedSaved(p).map(entry) : null,
+      confirm: carried && p.access_recipe ? { token: recipeToken(p.access_recipe) } : null,
+      proposed: accessPending(p) && p.recipe ? { token: recipeToken(p.recipe), entries: (savedAccess(p) ?? []).map(entry) } : null,
+      first_setup: db.firstSetupPending(p.id),
+      legacy_worker: legacyWorker(db) ? LEGACY_WORKER : null,
+    };
   };
 
   /**
@@ -792,10 +840,19 @@ export function createApp(d: AppDeps): Hono<Env> {
   // clip: the run has change.mp4, the part of its recording that shows what the PR changes.
   const runRows = (projectId: number, runs: Run[]) => {
     const ciWait = db.runsWaitingForChecks(projectId);
-    return runs.map((r) => ({ ...r, publicationError: db.publicationError(r.id), waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") }));
+    return runs.map((r) => {
+      const filter = db.evidence(r.id);
+      const safe = filterEvidence(r, filter);
+      for (const key of ["verdict", "progress", "files", "conflict", "tracker_context", "ci_failed"] as const) {
+        if (r[key]) Object.assign(safe, { [key]: JSON.stringify(filterEvidence(JSON.parse(r[key]!), filter, key === "verdict" ? "judged" : key === "progress" ? "progress" : "metadata")) });
+      }
+      return { ...safe, publicationError: db.publicationError(r.id), waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") };
+    });
   };
 
   app.get("/api/projects/:id", async (c) => {
+    // A first setup that ended since the last look becomes the approved list now (db.settleFirstSetup).
+    db.settleFirstSetup((await project(c)).id);
     const p = await project(c);
     const { codex_login: _unused, codex: _old, tracker_policy: policy, jira_legacy_scope: legacyScope, ...rest } = p;
     const owner = db.codex(p.owner_id);
@@ -826,6 +883,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       recipe_branches: recipeTrigger(p.recipe)?.branches ?? [],
       proof: existsSync(join(config.dataDir, "projects", String(p.id), "setup-proof.png")),
       access: accessOf(p),
+      access_policy: accessPolicyOf(p),
       kits: kitsOf(p),
       trackerPolicy: p.owner_id === me(c).id ? trackerPolicy : null,
       trackerNotice: jira && jira.jira_url && jira.jira_token && !trackerPolicy.jiraProjects.length
@@ -922,6 +980,21 @@ export function createApp(d: AppDeps): Hono<Env> {
     return c.json({ ok: true, hint });
   });
 
+  // The approved access list decides which stored keys runs get and where they go, when the default branch has
+  // no committed recipe (docs/access.md#who-approves-the-list). Only a manager changes it, and only to the list
+  // the page showed: the saved recipe's proposal, or the approved list as it stands (one carried over at the upgrade).
+  app.post("/api/projects/:id/access-approve", async (c) => {
+    const body = await c.req.json<{ token?: unknown; list?: unknown }>();
+    const p = await project(c, "manage");
+    if (!managesAccess(db, p, me(c).id)) throw new HttpError(403, "only a project manager (the person who added this project) approves the access list");
+    const list = body.list === "approved" ? "approved" : "proposed";
+    const recipe = list === "approved" ? p.access_recipe : p.recipe;
+    const stale = "the list changed since the page loaded; reload, check it and approve again";
+    if (!recipe || body.token !== recipeToken(recipe)) throw new HttpError(409, stale);
+    if (!db.approveAccess(p.id, list, recipe, me(c).id)) throw new HttpError(409, stale);
+    return c.json({ ok: true });
+  });
+
   app.post("/api/projects/:id/access/:name/remove", async (c) => {
     const p = await project(c, "manage");
     db.deleteAccessKey(p.id, c.req.param("name"));
@@ -957,10 +1030,9 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/api/projects/:id/setup", async (c) => {
     const p = await project(c, "manage");
     if (!agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
-    if (p.setup !== "running" && p.setup !== "queued") {
-      db.updateProject(p.id, { setup: "queued", setup_error: null });
-      db.enqueue(p.id, "setup");
-    }
+    // A manager's setup approves its list while none is approved yet (docs/access.md#who-approves-the-list); any
+    // other setup proposes.
+    if (p.setup !== "running" && p.setup !== "queued") db.startSetup(p.id, managesAccess(db, p, me(c).id) ? me(c).id : null);
     return c.json({ ok: true });
   });
 
@@ -1033,7 +1105,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const files = JSON.parse(run.files) as string[];
     const log = job?.log ?? "";
     const notices = (run.status === "done" || run.status === "failed") && !run.media_cleared ? sizeVideoNotices(log, files) : [];
-    return c.json({ ...run, role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting });
+    return c.json(filterEvidence({ ...run, role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting }, db.evidence(run.id)));
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {
@@ -1310,17 +1382,29 @@ export function createApp(d: AppDeps): Hono<Env> {
   // Screenshots and recordings: public behind an unguessable token, so PR comments can embed them.
   app.get("/proof/:token{[0-9a-f]{32}}/:file{[A-Za-z0-9._-]+}", (c) => {
     const run = db.runByToken(c.req.param("token"));
-    const file = c.req.param("file");
-    if (!run || !(JSON.parse(run.files) as string[]).includes(file)) return c.text("Not found", 404);
+    if (!run) return c.text("Not found", 404);
+    const filter = db.evidence(run.id);
+    const file = (JSON.parse(run.files) as string[]).find((name) => filter(name) === c.req.param("file"));
+    if (!file || !/^[a-zA-Z0-9._-]+$/.test(file) || file === "." || file === "..") return c.text("Not found", 404);
     const p = db.project(run.project_id);
     const judged = run.verdict ? JSON.parse(run.verdict) as Judged : null;
     if (!p) return c.text("Not found", 404);
-    if (trackerTitles(p, run, judged)) {
+    const path = join(config.dataDir, "runs", String(run.id), file);
+    const text = /\.(?:jsonl?|txt|log)$/i.test(file);
+    // The unguessable link is shareable for media the verdict explicitly publishes.
+    // Other originals require a viewer who can read the project.
+    const published = judged?.verdict;
+    const listed = published && [published.proof, ...published.checks.map((c) => c.proof), ...(published.goals ?? []).map((g) => g.proof), ...(published.references ?? []).map((r) => r.proof)].some((names) => names?.includes(file));
+    if ((!text && !listed) || trackerTitles(p, run, judged)) {
       const user = c.get("user");
       if (!user || !db.canSee(user.id, p)) return c.text("Not found", 404);
-      return sendFile(c, join(config.dataDir, "runs", String(run.id), file), "private, no-store");
     }
-    return sendFile(c, join(config.dataDir, "runs", String(run.id), file), "private, max-age=3600");
+    if (!text) return sendFile(c, path, "private, no-store");
+    if (!existsSync(path)) return c.text("Not found", 404);
+    const raw = readFileSync(path, "utf8");
+    c.header("Cache-Control", "private, no-store");
+    c.header("X-Content-Type-Options", "nosniff");
+    return new Response(filterArtifact(file, raw, filter), { headers: { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "Content-Type": file.endsWith(".json") ? "application/json" : "text/plain; charset=utf-8" } });
   });
 
   app.post("/github/webhook", async (c) => {
@@ -1719,7 +1803,23 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, deli
       await approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
       return;
     }
-    await testOnRequest(d, p, pr, sender.login, body, reply, delivery);
+    const access = /^\s*\/gespann\s+test\s+([0-9a-f]{40})\s+with access\s*$/i.exec(body);
+    if (access && !isFork(pr)) {
+      // The comment's signed sender, as a gespann user: only a project manager approves a commit's key access.
+      const manager = sender.id ? d.db.userByGithubId(sender.id) : undefined;
+      if (!manager || !managesAccess(d.db, p, manager.id) || access[1]?.toLowerCase() !== pr.head.sha) {
+        await d.github().comment(p.installation_id, p.repo, pr.number, "Access approval requires a project manager and the current full commit SHA.");
+        return;
+      }
+      d.db.writeRunChange(() => {
+        checkRunSnapshot(d.db, p.id, pr);
+        d.db.setHold(p.id, pr.number, { test_head: pr.head.sha, test_by: sender.login, access_owner: manager.id });
+      });
+      // What the manager granted, in the PR's own record (docs/access.md#who-approves-the-list).
+      await d.github().comment(p.installation_id, p.repo, pr.number, `@${sender.login} approved commit ${pr.head.sha} with access. Runs of exactly this commit receive the stored keys its committed \`.gespann/verify.yml\` access list grants, and its code can use them and send them anywhere. A new push needs a new approval.`);
+    }
+    // "with access" is the approval above; the test request itself is the plain command.
+    await testOnRequest(d, p, pr, sender.login, access ? body.replace(/[ \t]+with access\s*$/i, "") : body, reply, delivery);
   }));
 }
 
@@ -1821,11 +1921,14 @@ export async function recoverCiSkippedRuns(d: AppDeps, after: number): Promise<n
     const p = d.db.project(run.project_id);
     if (!p) continue;
     await withPrLock(p, run.pr, () => retryRunSnapshot(async () => {
-      const before = await readRunSnapshot(d, p, run.pr);
+      // CI first: it honours the installation's rate-limit cooldown, and red or running CI needs no PR read.
       const checks = await d.github().otherChecks(p.installation_id, p.repo, run.head, d.db, run.base_ref, d.db.ciRevision(p.repo_id, run.head));
       if (checks.pending.length || checks.failed.length) return;
       const failed = failedCiChecks(run);
-      if (!failed.length || !failed.every((check) => recovered(checks, check))) return;
+      // A skip because CI could not be read has no failed check to wait for: a complete read of both sources, all green.
+      const unread = !failed.length && unreadCiSkip(run);
+      if (unread ? !completeRead(checks) : !failed.length || !failed.every((check) => recovered(checks, check))) return;
+      const before = await readRunSnapshot(d, p, run.pr);
       if (!sameRepository(p, before) || before.state !== "open") return;
       const project = d.db.project(p.id);
       if (!project?.active || project.setup !== "ready" || !project.recipe) return;
@@ -1876,3 +1979,15 @@ export function kitChoices(raw: string | null | undefined): Record<string, "use"
     return {};
   }
 }
+
+/** The host a proxied service's key goes to, as the Setup page names it. */
+const hostOf = (url: string) => {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+};
+
+/** Names one saved recipe text, so an approval applies to the list the page showed and no later one. */
+const recipeToken = (recipe: string | null) => createHash("sha256").update(recipe ?? "").digest("hex").slice(0, 32);

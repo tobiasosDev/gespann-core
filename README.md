@@ -4,7 +4,7 @@ Acceptance testing for pull requests. Gespann starts a production-near copy of y
 
 **Start at [app.gespann.app](https://app.gespann.app):** sign in with GitHub, connect your agent once in Settings, add a repository. Once the environment is ready, select **Start testing** on the project page to test PRs that match the project's branch, path and label rules. Ordinary drafts are skipped, and fork rules also apply.
 
-- Sandboxes: projects can reuse sandbox capacity between jobs. Parallel PR tests use separate sandbox slots. Settings shows your running sandboxes and your sandbox time per month, and lets you run fewer jobs at once. PRs waiting for upstream CI leave sandbox lanes free for ready jobs.
+- Sandboxes: projects can reuse sandbox capacity between jobs. Parallel PR tests use separate sandbox slots. Sandbox run data is pruned when a slot is reused. Settings shows your running sandboxes and your sandbox time per month, and lets you run fewer jobs at once. PRs waiting for upstream CI leave sandbox lanes free for ready jobs.
 - Agent: Codex on each user's own ChatGPT plan (`codex login --device-auth`) or via OpenRouter with a model that supports tools and images (the user's OpenRouter key); or Claude Code (an Anthropic API key or the `claude setup-token` token of a Claude Pro or Max plan), the GitHub Copilot CLI (a GitHub token of an account with Copilot) or the Grok CLI (an xAI API key). Every option runs on the user's own account, so there is no model bill from gespann.
   Claude Code, Copilot and Grok report failures of optional MCP integrations in the tester log and keep the test result. See [tester setup](docs/models.md#bringing-another-tester) for required browser tools.
 - Environment: gespann validates and runs the recipe committed in `.gespann/verify.yml` from the first test. Repositories without one can use a recipe the selected tester generates during setup. `gespann verify prepare|finish` bounds startup and gives each cleanup command time to stop the copy. It checks that the copy answers and its declared health probes pass before testing. Setup and repair can verify a seeded login and a representative flow with a recipe command. Without one, they require an HTTP entry page to return 2xx or 3xx. See [docs/recipe.md](docs/recipe.md).
@@ -13,7 +13,7 @@ Acceptance testing for pull requests. Gespann starts a production-near copy of y
 - A failed check blamed on the base branch still counts against the PR if teardown prevents a test on the base branch.
 - Every started check and every check in the final plan needs a result under its original ID, even if the progress file is removed. Testers can reword checks in the verdict. Older testers can omit IDs, but still need matching results for completed checks.
 - Building blocks: a database, Redis, a mail inbox and an OAuth sign-in provider start from one line in the recipe (`uses: [postgres, mail]`), and the Setup page chooses which ones a project uses: [docs/kits.md](docs/kits.md).
-- Outside services (a payment provider, a third-party account, a Mac) run as fakes, and the run says so. Store a key on the Setup page and PRs that change that service's code test the real one: [docs/access.md](docs/access.md).
+- Outside services (a payment provider, a third-party account, a Mac) run as fakes, and the run says so. Store a key on the Setup page. Runs use the access rules on the default branch, the list a project manager approved, or the exact PR commit a manager approves, never the PR's own: [docs/access.md](docs/access.md).
 - If CI fails first, gespann waits for a successful CI retry on the same pull request and starts a fresh acceptance test.
 - Pull requests from forks on [eligible sandbox providers](docs/self-host.md#pull-requests-from-forks): every new head waits until a repository writer or project creator reads it and comments `/gespann test <full commit SHA>` (the check shows the exact command), which approves exactly that commit. Before that, gespann scans the diff for code that reaches for sign-ins and keys and shows the maintainer what to read closely. Fork runs never get the project's keys, run in a fresh sandbox that is deleted afterwards, and their outside services always run as fakes: [docs/access.md](docs/access.md#pull-requests-from-forks).
 - Changing a pull request's target branch invalidates the earlier result. If the new target qualifies for testing, gespann starts a fresh test. Drafts can be tested on request.
@@ -30,7 +30,7 @@ Acceptance testing for pull requests. Gespann starts a production-near copy of y
 - Run timing: the run page shows where each attempt spent its time, and the weekly report shows median and p90 push-to-verdict time.
 - Weekly report: the project's Weekly report page shows test activity, verdicts and why runs failed or were blocked, as described in [docs/measure.md](docs/measure.md). Monday emails require activity, configured mail delivery and an owner who opts in and has an email address.
 - Release notes: pick a period on a project's Release notes page, and tested changes can include screenshots and short videos when available. Untested and skipped PRs appear under other changes. Your agent rewrites the tester's notes for your users and picks the screenshots that show each change; you edit, then publish a public page or copy it as Markdown. The media are copied into the notes, so they stay after [run media retention](docs/self-host.md) clears the original files.
-- Agents read results over MCP: status, issues, the review and any available screenshots or recording. They can also rerun a PR, for example after a run failed on something outside the PR (at most 3 runs of the same commit); they cannot cancel or approve anything. The server also hands agents the skill `gespann` (over the MCP skills extension, and as the resource `skill://gespann/SKILL.md` for other clients): after a PR the agent waits for the result, fixes what the tester found, and then shows you the result in the chat with the tester's screenshots, so you do not have to open GitHub. Sign in once in the browser (OAuth) or use a token from Settings → Agent access:
+- Agents read results over MCP: status, issues, the review and any available screenshots or recording. They can also rerun a PR, for example after a run failed on something outside the PR (at most 3 runs of the same commit); they cannot cancel runs. When an agent adds or prepares a project you manage that has no approved key list, that setup’s list counts as approved by you. Other approvals need a person. The server also hands agents the skill `gespann` (over the MCP skills extension, and as the resource `skill://gespann/SKILL.md` for other clients): after a PR the agent waits for the result, fixes what the tester found, and then shows you the result in the chat with the tester's screenshots, so you do not have to open GitHub. Sign in once in the browser (OAuth) or use a token from Settings → Agent access:
 
   ```bash
   claude mcp add --transport http gespann https://app.gespann.app/mcp   # then /mcp → gespann → Authenticate
@@ -86,6 +86,8 @@ Up to `v0.2.0` gespann was a rule loop (observe sessions, propose and approve ve
 
 Repository access controls who can view proof, run tests, and change setup. Existing sessions check missing permissions with GitHub on first use. See [project roles](docs/access.md#project-roles).
 
+Codex and Grok steps use an access-only copy of a connected login. The orchestrator handles renewal before a step starts. See [tester credentials](docs/access.md).
+
 ## Develop
 
 ```bash
@@ -101,7 +103,9 @@ Development listens on loopback by default. On first start, the UI or orchestrat
 
 The UI (TypeScript) serves the web app, MCP and the GitHub webhook; the orchestrator (Rust, `orchestrator/`) runs every job in the sandboxes. Server modules can read each job’s confirmed sandbox intervals separately from its total elapsed time. Both share the database under `DATA_DIR`. One orchestrator at a time holds the queue for that database. Unreachable sandbox providers are retried independently so healthy queues can start. Jobs can start in free sandbox slots while other jobs await recovery. Docker and SSH allocations can be recovered after an interrupted create. See [docs/orchestrator.md](docs/orchestrator.md).
 
-Each GitHub checkout uses a fresh read-only token for the repository under test. Gespann requests revocation before running the recipe. [Checkout access](docs/access.md#github-checkout)
+Direct GitHub checkouts use a fresh read-only token for the repository under test. Gespann requests revocation before running the recipe. Run text filters credentials. Keep credentials out of the screens used for proof. [Checkout access](docs/access.md#github-checkout) · [Proxy, CA and mirror settings](docs/self-host.md#github-checkout-transport)
+
+Container builds use reviewed image and tool pins. See [Refresh build inputs](CONTRIBUTING.md#refresh-build-inputs).
 
 Contributions are welcome, also from forks: [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately: [SECURITY.md](SECURITY.md).
 
@@ -118,3 +122,5 @@ We support the hosted service only. Self-hosted instances get no help with setup
 [FSL-1.1-ALv2](LICENSE) (Functional Source License, Apache-2.0 future license). Versions up to v0.2.0: Apache-2.0.
 
 Web bundle notices are in `dist/web/licenses/` (`/licenses/` when served). The UI and Lite images carry the project license at `/app/LICENSE`. The orchestrator's dependency notices are under `/usr/local/share/doc/gespann-orchestrator/third-party/` in both the orchestrator and Lite images. Both images also carry the [Docker CLI license and notice](https://github.com/docker/cli/tree/v28.5.2) in `/usr/local/share/doc/docker-cli/`.
+
+Self-hosted operators can [rotate the instance secret](docs/self-host.md#rotate-the-instance-secret) and optionally sign out all browser sessions.

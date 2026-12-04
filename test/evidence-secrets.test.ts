@@ -1,0 +1,117 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createApp } from "../src/server/app.ts";
+import { loadConfig } from "../src/server/config.ts";
+import { Db } from "../src/server/db.ts";
+import { seal } from "../src/server/openrouter.ts";
+
+// Every stored secret the run evidence filter opens (src/server/evidence.ts), in the shape its writer stores it.
+// Put together from parts, so the repository's secret scan does not take a fixture for a real credential.
+const fake = (...parts: string[]) => parts.join("-");
+const PLAIN = {
+  codex: fake("codex", "access", "token", "0f9e8d7c"),
+  grok: fake("grok", "session", "key", "1a2b3c4d"),
+  claude: fake("sk", "ant", "oat01", "claude", "fixture", "5e6f7a8b"),
+  grokKey: fake("xai", "grok", "fixture", "key", "9c0d1e2f"),
+  copilot: `gho_${fake("copilotfixturetoken", "3a4b5c6d").replace("-", "")}`,
+  openrouter: fake("sk", "or", "v1", "openrouter", "fixture", "7e8f9a0b"),
+  access: fake("maps", "access", "fixture", "value", "1c2d3e4f"),
+  output: fake("checkout", "token", "fixture", "5a6b7c8d"),
+};
+const WRONG_KEY = "w".repeat(48);
+
+function setup(t: { after: (fn: () => void) => void }) {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-evidence-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = loadConfig({ DATA_DIR: dir, SESSION_SECRET: "s".repeat(48) });
+  const db = new Db(":memory:");
+  const sealed = (plain: string) => seal(config.sessionSecret, plain);
+  const owner = db.upsertUser({ github_id: 1, login: "tobi", name: "T", avatar: null });
+  db.setRepos(owner.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.createSession("o".repeat(64), owner.id);
+  const p = db.createProject({ owner_id: owner.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
+  // Codex and Grok keep their sign-in file (JSON), the others the bare key: orchestrator codex.rs, agent_auth.rs; app.ts.
+  db.sql.prepare("update users set codex_state='connected', codex_auth=?, grok_auth=?, claude_key=?, grok_key=?, copilot_key=?, openrouter_key=? where id=?").run(
+    sealed(JSON.stringify({ tokens: { access_token: PLAIN.codex } })),
+    sealed(JSON.stringify({ "https://accounts.x.ai": { key: PLAIN.grok, email: "a@b.c" } })),
+    sealed(PLAIN.claude), sealed(PLAIN.grokKey), sealed(PLAIN.copilot), sealed(PLAIN.openrouter), owner.id);
+  db.setAccessKey(p, "MAPS_API_KEY", sealed(PLAIN.access), "…3e4f");
+  const at = new Date().toISOString();
+  const all = Object.values(PLAIN).join(" ");
+  const run = Number(db.sql.prepare("insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished, error) values (?, 7, ?, ?, ?, 'main', 'done', 'PASS', ?, ?, '[]', ?, ?, ?, ?)").run(
+    p, `uses ${all}`, "b".repeat(40), "a".repeat(40),
+    JSON.stringify({ outcome: "PASS", problems: [], verdict: { verdict: "PASS", summary: `saw ${all}`, checks: [], proof: [] } }), "0".repeat(32), at, at, at, all,
+  ).lastInsertRowid);
+  // The orchestrator's journal (orchestrator/src/journal.rs): the run's credentials, sealed as one JSON list.
+  db.sql.exec("create table if not exists job_steps (job_id integer not null, key text not null, result text not null, primary key (job_id, key))");
+  const job = Number(db.sql.prepare("insert into jobs (project_id, kind, status, run_id, created) values (?, 'run', 'done', ?, ?)").run(p, run, at).lastInsertRowid);
+  db.sql.prepare("insert into job_steps (job_id, key, result) values (?, 'output.credentials', ?)").run(job, sealed(JSON.stringify([PLAIN.output])));
+  const server = createApp({ config, db, github: () => { throw new Error("no github in this test"); }, githubReady: () => false });
+  const pages = async () => {
+    const answers: { path: string; status: number; body: string }[] = [];
+    for (const path of [`/api/projects/${p}`, `/api/projects/${p}/runs`, `/api/runs/${run}`]) {
+      const res = await server.request(path, { headers: { Cookie: `gs=${"o".repeat(64)}`, "x-gespann": "1" } });
+      answers.push({ path, status: res.status, body: await res.text() });
+    }
+    return answers;
+  };
+  return { db, p, run, job, pages, owner };
+}
+
+test("the project, its runs and a run load with every kind of stored secret, and none of them shows", async (t) => {
+  const { pages } = setup(t);
+  for (const { path, status, body } of await pages()) {
+    assert.equal(status, 200, path);
+    for (const [kind, plain] of Object.entries(PLAIN)) assert.equal(body.includes(plain), false, `${path} shows the ${kind} secret`);
+  }
+});
+
+// A value no writer stores, one sealed with another key, and a sealed sign-in that is not the JSON its writer stores.
+const UNREADABLE: { kind: keyof typeof PLAIN; what: RegExp; spoil: (s: ReturnType<typeof setup>) => void }[] = [
+  ...(["codex_auth", "grok_auth", "claude_key", "grok_key", "copilot_key", "openrouter_key"] as const).flatMap((column) => {
+    const kind = ({ codex_auth: "codex", grok_auth: "grok", claude_key: "claude", grok_key: "grokKey", copilot_key: "copilot", openrouter_key: "openrouter" } as const)[column];
+    const what = new RegExp(`${column} of user`);
+    return [
+      { kind, what, spoil: (s: ReturnType<typeof setup>) => s.db.sql.prepare(`update users set ${column}='sealed-fixture-value' where id=?`).run(s.owner.id) },
+      { kind, what, spoil: (s: ReturnType<typeof setup>) => s.db.sql.prepare(`update users set ${column}=? where id=?`).run(seal(WRONG_KEY, "x".repeat(20)), s.owner.id) },
+    ];
+  }),
+  { kind: "codex", what: /codex_auth of user/, spoil: (s) => s.db.sql.prepare("update users set codex_auth=? where id=?").run(seal("s".repeat(48), "not json"), s.owner.id) },
+  { kind: "access", what: /project access MAPS_API_KEY of project/, spoil: (s) => s.db.sql.prepare("update project_access set sealed='sealed-fixture-value'").run() },
+  { kind: "access", what: /project access MAPS_API_KEY of project/, spoil: (s) => s.db.sql.prepare("update project_access set sealed=?").run(seal(WRONG_KEY, PLAIN.access)) },
+  { kind: "output", what: /output\.credentials/, spoil: (s) => s.db.sql.prepare("update job_steps set result='sealed-fixture-value'").run() },
+  { kind: "output", what: /output\.credentials/, spoil: (s) => s.db.sql.prepare("update job_steps set result=?").run(seal("s".repeat(48), "{not a list")) },
+];
+
+test("one unreadable stored secret leaves the pages up, the other secrets hidden, and names itself in the server log", async (t) => {
+  const named = new Set<string>();
+  for (const [index, { kind, what, spoil }] of UNREADABLE.entries()) {
+    const s = setup(t);
+    spoil(s);
+    const logged: string[] = [];
+    const error = t.mock.method(console, "error", (line: unknown) => { logged.push(String(line)); });
+    try {
+      for (const { path, status, body } of await s.pages()) {
+        assert.equal(status, 200, `case ${index} (${kind}): ${path} answered ${status}: ${body.slice(0, 200)}`);
+        for (const [other, plain] of Object.entries(PLAIN)) {
+          if (other !== kind) assert.equal(body.includes(plain), false, `case ${index} (${kind}): ${path} shows the ${other} secret`);
+        }
+      }
+    } finally {
+      error.mock.restore();
+    }
+    // Logged once per stored value and server process: only the first case of each value is guaranteed a line.
+    for (const line of logged) {
+      const entry = JSON.parse(line) as { level: string; at: string; stored: string; message: string };
+      assert.equal(entry.at, "evidence filter");
+      assert.match(entry.stored, what);
+      named.add(what.source);
+      assert.match(entry.message, /could not be opened/);
+      for (const plain of Object.values(PLAIN)) assert.equal(line.includes(plain), false, "the log never holds a secret");
+    }
+  }
+  assert.equal(named.size, new Set(UNREADABLE.map((c) => c.what.source)).size, "every kind of stored value is named in the log");
+});

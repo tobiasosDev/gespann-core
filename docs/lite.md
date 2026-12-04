@@ -66,9 +66,13 @@ Codex runs the tester. Two ways:
 
   `CODEX_API_KEY` and `CODEX_MODEL` are optional. The launcher passes the variables to the container by name, so the key does not appear on a command line. Settings then shows Codex as connected ("own endpoint"). A model set on a project or in Settings takes precedence over `CODEX_MODEL`.
 
+  Set `MODEL_RELAY_PORT=3741` or `MODEL_RELAY_URL` when starting Lite to enable the [tester model relay](self-host.md#tester-model-relay). With the relay on, Lite's container must reach the endpoint, and the sandbox gets a step token for supported API keys. With the relay off, the API key goes into the sandbox as before.
+
+  Put the endpoint's credential in `CODEX_API_KEY`. Lite refuses a `CODEX_BASE_URL` that includes a user name or password.
+
 For a service running on your machine, use `host.docker.internal` in the sandbox recipe or model URL. With Docker Desktop or OrbStack, this can reach host loopback services. On Linux Docker Engine, it resolves to the Docker host gateway. Bind the service to a host address reachable from Docker (a loopback-only listener is unreachable). For commands running in containers launched by the sandbox’s own Docker, pass the outer sandbox’s host address or hostname mapping to those containers as well.
 
-Set `GESPANN_REF` when starting Lite to run a different version of the runner. Jobs fetch the requested ref from GitHub and may install npm dependencies. Older or custom sandbox images without the bundled runner use the same Git install path, with `main` as the default ref.
+Set `GESPANN_REF` when starting Lite to run a different version of the runner. Jobs fetch the requested ref from GitHub and may install npm dependencies. Older or custom sandbox images without the bundled runner receive the runner bundled in the worker unless an explicit Git override is set.
 
 ## What lite does not have
 

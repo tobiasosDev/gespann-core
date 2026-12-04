@@ -1,4 +1,5 @@
 import { collaboratorRole, githubRole } from "./roles.ts";
+import { openStoredSecret } from "./rotate-secrets.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -8,7 +9,7 @@ import type { Db, User, UserRepo } from "./db.ts";
 import type { SignInMethod } from "./extension.ts";
 import { type Github, GithubError, githubUnavailable, type UserToken } from "./github.ts";
 import { afterSignIn } from "./oauth.ts";
-import { open, seal } from "./openrouter.ts";
+import { seal } from "./openrouter.ts";
 
 /**
  * Sign-in through a server module's methods (`ServerModule.signIn`), next to GitHub. gespann reads
@@ -167,7 +168,7 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
     const signal = AbortSignal.timeout(5_000);
     try {
       const gh = d.github();
-      let token = JSON.parse(open(config.sessionSecret, sealed)) as UserToken;
+      let token = JSON.parse(openStoredSecret(config, sealed)) as UserToken;
       let u;
       if (!rotate) {
         try {

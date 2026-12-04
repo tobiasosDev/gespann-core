@@ -1,10 +1,16 @@
+import { randomBytes } from "node:crypto";
 import { localSpan, snapshotTimings } from "./timings.ts";
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { Socket } from "node:net";
 import type { Readable } from "node:stream";
+import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
+import { filterEvidence, outputFilter } from "./output.ts";
 import { matchesAny } from "../glob.ts";
+import { accessUses, proxyMode, type AccessPolicy } from "./access.ts";
+export { accessUses, proxyMode, FORK_WHY } from "./access.ts";
 import { DIFF_LINES, FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
 import { judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
@@ -36,7 +42,8 @@ export interface RunContext {
   previousAttempt?: string;
 }
 
-interface ProcessGroup { name: string; pid: number }
+/** `piped`: started by `background`. Its leader is the command itself; its log readers share the group, run as `LOG_READER`, and outlive it by a moment. */
+interface ProcessGroup { name: string; pid: number; piped?: boolean }
 
 /** Only required processes are watched for startup failures. Teardown tracks all groups. */
 interface WatchedService { name: string; child: ChildProcess; proxyLog?: string }
@@ -58,6 +65,7 @@ export interface Prepared {
   mirror?: string;
   error?: string;
   prepareFailure?: PrepareFailure;
+  accessNotice?: string;
 }
 
 export interface Finished {
@@ -75,7 +83,7 @@ const envFile = (ctx: RunContext) => join(ctx.work, "env");
 const logFile = (ctx: RunContext) => join(ctx.work, "run.log");
 
 function log(ctx: RunContext, line: string): void {
-  appendFileSync(logFile(ctx), `${new Date().toISOString()} ${line}\n`);
+  appendFileSync(logFile(ctx), `${new Date().toISOString()} ${scrub(line)}\n`);
 }
 
 export const ACCESS_FILE = "access.json";
@@ -83,43 +91,55 @@ export const ACCESS_FILE = "access.json";
 export const DATA_FILE = "data.json";
 
 /** The recipe's outside services, for this process. */
-let services: Access[] = [];
+let serviceVariables: Record<string, string | undefined> = {};
 /** Keys this prepare hands to the recipe's commands, by variable; they never reach a file. */
 let keyEnv: Record<string, string> = {};
 
 /** Command output with every key handed out replaced, before it reaches a log the tester or a user reads. */
-function scrub(text: string): string {
-  let out = text;
-  for (const v of Object.values(keyEnv)) if (v.length >= 8) out = out.split(v).join("[key]");
-  return out;
+let scrub = outputFilter();
+let outputSeed = "";
+
+/**
+ * Read and consume the managed grant or a standalone CI key map. Without a file, CI supplies
+ * the named keys in the environment.
+ */
+export function takeKeys(file: string | undefined, names: string[], environ: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  return readRunKeys(file, names, environ).keys;
 }
 
 /**
- * The keys stored for this run. From `--keys`, a JSON object `{NAME: key}` the orchestrator writes just
- * before: read and deleted at once, so nothing the tester runs later finds it. Without the file (a CI
- * runner), the process environment holds them.
+ * Current workers send the approved plan and its keys, or an explicit keyless decision.
+ * Previous workers send a plain map, which retains its original semantics.
  */
-export function takeKeys(file: string | undefined, names: string[], environ: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const keys: Record<string, string> = {};
-  if (file === undefined) {
-    for (const n of names) if (environ[n]) keys[n] = environ[n] as string;
-    return keys;
-  }
-  let raw: unknown = {};
-  try {
-    raw = JSON.parse(readFileSync(file, "utf8"));
-  } catch {
-    // no file: nothing stored
-  } finally {
-    rmSync(file, { force: true });
-  }
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    for (const n of names) {
-      const v = (raw as Record<string, unknown>)[n];
-      if (typeof v === "string" && v) keys[n] = v;
+function readRunKeys(file: string | undefined, names: string[], environ = process.env): { keys: Record<string, string>; policy?: AccessPolicy; legacy?: boolean } {
+  let values: Record<string, unknown> = environ;
+  let policy: AccessPolicy | undefined;
+  let legacy = false;
+  if (file !== undefined) {
+    try {
+      const raw = JSON.parse(readFileSync(file, "utf8"));
+      if (raw?.policy) {
+        policy = raw.policy as AccessPolicy;
+        names = policy.grant;
+        values = raw.keys;
+      } else if (raw?.noStoredKeys === true) {
+        values = {};
+      } else {
+        values = raw ?? {};
+        legacy = !!raw && typeof raw === "object" && !Array.isArray(raw);
+      }
+    } catch {
+      values = {};
+    } finally {
+      rmSync(file, { force: true });
     }
   }
-  return keys;
+  const keys: Record<string, string> = {};
+  for (const n of names) {
+    const v = values?.[n];
+    if (typeof v === "string" && v) keys[n] = v;
+  }
+  return { keys, policy, ...(legacy ? { legacy } : {}) };
 }
 
 /** Files the PR changes (`base...head`); null when git cannot tell. */
@@ -129,43 +149,24 @@ export function changedFiles(root: string, base: string, head: string): string[]
   return r.status === 0 ? r.stdout.split("\0").filter(Boolean) : null;
 }
 
-/** Why a fork PR runs every service as a fake. */
-export const FORK_WHY = "the PR comes from a fork, which never gets the project's keys";
-
-/**
- * Which services run for real: a key is stored and the PR changes a file of that service's code. Never
- * for a PR from a fork: its code would run next to the key.
- */
-export function accessUses(access: Access[], keys: Record<string, string>, changed: string[] | null, fork = false): AccessUse[] {
-  return access.map((a) => {
-    const use = { name: a.name, about: a.about };
-    if (fork) return { ...use, real: false, why: FORK_WHY };
-    if (!keys[a.name]) return { ...use, real: false, why: "no key stored" };
-    if (changed === null) return { ...use, real: false, why: "the PR's changed files could not be read" };
-    const hits = changed.filter((f) => matchesAny(f, a.paths));
-    if (!hits.length) return { ...use, real: false, why: "the PR does not change its code" };
-    const shown = hits.slice(0, 3).join(", ");
-    return { ...use, real: true, why: `the PR changes ${shown}${hits.length > 3 ? ` and ${hits.length - 3} more` : ""}` };
-  });
-}
-
 /**
  * Sets what this process's commands see of the outside services: the keys `prepare` decided to hand out
  * (`real` in access.json) and no variable for the others. A later process (finish, a flag switch) has
  * no orchestrator file any more; it finds keys only in its own environment, as a CI runner sets them.
  */
-function useAccess(ctx: RunContext, r: Recipe, keys: Record<string, string>): void {
-  services = r.access;
+function useAccess(ctx: RunContext, r: Recipe, keys: Record<string, string>, proposed: Access[] = []): void {
+  serviceVariables = Object.fromEntries([
+    ...proposed.filter((a) => !r.access.some((entry) => entry.proxy?.url === a.name)).map((a) => [a.name, undefined]),
+    ...r.access.map((a) => [a.name, a.proxy ? PLACEHOLDER : undefined]),
+  ]);
   const real = new Set(readAccess(ctx.work).filter((a) => a.real).map((a) => a.name));
   const proxied = new Set(r.access.filter((a) => a.proxy).map((a) => a.name));
   keyEnv = Object.fromEntries(Object.entries(keys).filter(([n]) => real.has(n) && !proxied.has(n)));
-}
-
-/** What a service's proxy does in this run: every call real, only calls without a recording, or none. */
-export function proxyMode(a: Access, use: AccessUse, keys: Record<string, string>, fork: boolean): ProxyConfig["live"] {
-  if (!a.proxy || fork || !keys[a.name]) return "none";
-  if (use.real) return "all";
-  return a.proxy.live === "miss" ? "miss" : "none";
+  const seedFile = join(ctx.work, ".output-seed");
+  try { writeFileSync(seedFile, randomBytes(32).toString("hex"), { mode: 0o600, flag: "wx" }); }
+  catch (err) { if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err; }
+  outputSeed = readFileSync(seedFile, "utf8");
+  scrub = outputFilter(Object.values(keys), outputSeed);
 }
 
 /** Why a proxied service ran as it did, before any call. */
@@ -234,14 +235,14 @@ async function proxiesUp(ctx: RunContext, r: Recipe, state: State, watched: Watc
     const urlFile = proxyFile(ctx, a, "url");
     writeFileSync(config, `${JSON.stringify(cfg, null, 2)}\n`);
     rmSync(urlFile, { force: true });
-    const fd = openSync(proxyFile(ctx, a, "log"), "a");
+    const fd = openSync(proxyFile(ctx, a, "log"), "a", 0o600);
     // Not even a CI runner's own copy of a key lands in the proxy's environment: it comes over stdin.
     const quiet = { ...process.env, ...Object.fromEntries(r.access.map((x) => [x.name, undefined])) };
-    const child = spawn(process.execPath, [bin, "verify", "proxy", "--config", config, "--url-file", urlFile], { cwd: ctx.root, env: quiet, detached: true, stdio: ["pipe", fd, fd] });
+    const child = spawn(process.execPath, [bin, "verify", "proxy", "--config", "-", "--url-file", urlFile], { cwd: ctx.root, env: quiet, detached: true, stdio: ["pipe", fd, fd] });
     closeSync(fd);
     child.on("error", (error) => log(ctx, `✗ proxy ${a.name}: ${error.message}`));
     child.stdin?.on("error", () => { /* a proxy that exits early never publishes its URL */ });
-    child.stdin?.end(mode === "none" ? "" : (keys[a.name] ?? ""));
+    child.stdin?.end(JSON.stringify({ cfg, secret: mode === "none" ? "" : (keys[a.name] ?? "") }));
     child.unref();
     if (!child.pid) {
       ready(false);
@@ -309,7 +310,6 @@ export function expand(text: string, env: Record<string, string | undefined>): s
 function env(ctx: RunContext): NodeJS.ProcessEnv {
   // A service without a key handed out sees no variable, whatever the machine's environment holds: it runs the fake.
   // A service behind gespann's proxy gets a placeholder: its SDK starts, and the proxy holds the key.
-  const unset = Object.fromEntries(services.map((a) => [a.name, a.proxy ? PLACEHOLDER : undefined]));
   return {
     ...process.env,
     GESPANN_PR: ctx.pr,
@@ -322,7 +322,7 @@ function env(ctx: RunContext): NodeJS.ProcessEnv {
     GESPANN_PROJECT: dirname(resolve(ctx.recipeFile)),
     ...readEnvFile(envFile(ctx)),
     // Last: a step's $GESPANN_ENV line cannot hand out a key gespann withheld, or replace the stored one.
-    ...unset,
+    ...serviceVariables,
     ...keyEnv,
   };
 }
@@ -486,13 +486,65 @@ async function runStep(ctx: RunContext, step: Step, timeoutMs: number, state?: S
   return { ok, timedOut: expired, stdout: scrub(r.stdout), status };
 }
 
+/** A background command's log stays under `bytes`: its first `headBytes` and its newest output. */
+export const serviceLog = { bytes: 16 * 1024 * 1024, headBytes: 256 * 1024 };
+
+// Reads the command's output and appends it to the log. Once the log passes its limit, the middle
+// goes: the head stays for context, then a line says how much was dropped, then the newest output,
+// where a crash leaves its error. Never exits early, so a noisy service keeps running. Teardown signals it only
+// after the end of the output (stopGroups); a SIGTERM to the whole group does not end it either.
+const LOG_DRAIN = `const fs = require("fs");
+process.on("SIGTERM", () => {});
+const [file, cap, head] = [process.argv[1], Number(process.argv[2]), Number(process.argv[3])];
+const keep = Math.max(4096, Math.floor((cap - head) / 2));
+const fd = fs.openSync(file, "a+");
+let size = fs.fstatSync(fd).size, dropped = 0, marker = 0;
+process.stdin.on("data", (chunk) => {
+  try {
+    fs.writeSync(fd, chunk);
+    size += chunk.length;
+    if (size <= cap) return;
+    const start = Math.max(head + marker, size - keep);
+    const tail = Buffer.alloc(size - start);
+    fs.readSync(fd, tail, 0, tail.length, start);
+    const newline = tail.indexOf(10);
+    const cut = newline >= 0 && newline < 4096 ? newline + 1 : 0;
+    dropped += start + cut - head - marker;
+    const note = Buffer.from("\\n[gespann: " + dropped + " bytes of this log were dropped here to keep it under " + Math.round(cap / 1048576) + " MiB; the newest output follows]\\n");
+    fs.ftruncateSync(fd, head);
+    fs.writeSync(fd, note);
+    fs.writeSync(fd, tail.subarray(cut));
+    marker = note.length;
+    size = head + marker + tail.length - cut;
+  } catch {}
+});
+process.stdin.on("error", () => {});`;
+
+const OUTPUT_FILTER = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./output-pipe.ts" : "./output-pipe.js", import.meta.url));
+
+/** The name the log readers run under, and the launcher until it becomes the service: teardown leaves them be until the end of the output. */
+const LOG_READER = "gespann-log";
+
+/** The group leader becomes the service itself. Its log reader can outlive it when a descendant
+ * inherits the output. Only the reader inherits the original stdout, which closes after drain.
+ * The reader first filters the credentials named in `names` (output-pipe), then keeps the log bounded;
+ * the service itself runs without the filter's seed. */
+export function loggedCommand(command: string, file: string, names: string[] = []): string[] {
+  const bounded = `exec env -u GESPANN_OUTPUT_SEED bash -c "$1" > >(exec -a ${LOG_READER} "$2" "$7" "$4" "\${@:8}" | exec -a ${LOG_READER} "$2" -e "$3" "$4" "$5" "$6") 2>&1`;
+  const limits = [String(serviceLog.bytes), String(Math.min(serviceLog.headBytes, serviceLog.bytes))];
+  return ["-c", bounded, "gespann-log", command, process.execPath, LOG_DRAIN, file, ...limits, OUTPUT_FILTER, ...names];
+}
+
 /** Starts a long-running command in its own process group so teardown can stop all of it. */
 function background(ctx: RunContext, name: string, command: string): ChildProcess {
   const up = localSpan(ctx.work, "Prepare step", scrub(name));
   const file = join(ctx.work, `${stepFileName(name)}.log`);
   const fd = openSync(file, "a");
-  const child = spawn("bash", ["-c", command], { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
+  const child = spawn("bash", loggedCommand(command, file, Object.keys(keyEnv)), { cwd: ctx.root, env: { ...env(ctx), GESPANN_OUTPUT_SEED: outputSeed }, detached: true, stdio: ["ignore", "pipe", fd], argv0: LOG_READER });
   closeSync(fd);
+  // A healthy service and its logger stay up after the prepare CLI exits.
+  child.stdout?.resume();
+  if (child.stdout instanceof Socket) child.stdout.unref();
   child.on("error", (error) => log(ctx, `✗ ${name}: ${error.message}`));
   child.unref();
   up(!!child.pid);
@@ -571,15 +623,111 @@ function groupsStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
   return present.filter(({ pid }) => running.has(pid));
 }
 
+/**
+ * The services among `groups` that still run, for the flag-switch notes. A piped group's log readers outlive its
+ * command by a moment, so its leader (the command itself) decides; teardown still stops the whole group.
+ * When `ps` cannot answer (timed out, missing, or a `ps` without `-p`), the leader still decides, by a signal 0.
+ */
+function servicesStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
+  const piped = groups.filter((g) => g.piped);
+  const ps = piped.length ? spawnSync("ps", ["-o", "pid=,stat=", "-p", piped.map((g) => g.pid).join(",")], { encoding: "utf8", timeout: 200 }) : undefined;
+  // procps exits 1 when none of the processes exists, which the signal 0 says just as well.
+  const leaders = ps?.status === 0 ? new Set(ps.stdout.split("\n").flatMap((line) => {
+    const m = /^\s*(\d+)\s+([^Z\s])/.exec(line);
+    return m ? [Number(m[1])] : [];
+  })) : undefined;
+  const plain = new Set(groupsStillRunning(groups.filter((g) => !g.piped)));
+  return groups.filter((g) => (g.piped ? (leaders ? leaders.has(g.pid) : alive(g.pid)) : plain.has(g)));
+}
+
+/** A process that still runs: it answers signal 0 and, where /proc says so without a spawn, is no zombie. */
+function running(pid: number): boolean {
+  if (!alive(pid)) return false;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat[stat.lastIndexOf(")") + 2] !== "Z";
+  } catch {
+    return true;
+  }
+}
+
+/** Of one group, its processes that still run (`all`) and of those the service's (`service`): all but the log readers. */
+interface Members { all: number[]; service: number[] }
+
+/**
+ * One process listing for `groups`: a group without a running process is missing. The leader always counts as the
+ * service's (also before it becomes the service). Undefined when `ps` cannot say: missing, failed (BusyBox without
+ * `-o`), slower than 200 ms, or not one row it prints can be read.
+ */
+function listMembers(groups: ProcessGroup[]): Map<number, Members> | undefined {
+  const ps = spawnSync("ps", ["-A", "-o", "pid=,pgid=,stat=,args="], { encoding: "utf8", timeout: 200 });
+  if (ps.status !== 0) return undefined;
+  const wanted = new Set(groups.map(({ pid }) => pid));
+  const found = new Map<number, Members>();
+  let rows = 0;
+  for (const line of ps.stdout.split("\n")) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
+    if (!m) continue;
+    rows++;
+    const [pid, pgid, args] = [Number(m[1]), Number(m[2]), m[4] ?? ""];
+    if (m[3]?.startsWith("Z") || !wanted.has(pgid)) continue;
+    const members = found.get(pgid) ?? { all: [], service: [] };
+    found.set(pgid, members);
+    members.all.push(pid);
+    if (pid === pgid || (args !== LOG_READER && !args.startsWith(`${LOG_READER} `))) members.service.push(pid);
+  }
+  return rows ? found : undefined;
+}
+
+/**
+ * Stops the groups, at most KILL_GRACE_MS + DRAIN_MS + 2 s plus a few listings. A service gets SIGTERM, after
+ * KILL_GRACE_MS SIGKILL; a piped group's log readers get no signal until they had DRAIN_MS to read the service's last
+ * words to the end of its output, then SIGKILL ends whatever is left of every group. One `ps` listing says which
+ * processes are the service's; when `ps` cannot say, only the leader gets the service's signals, by process id, and
+ * its children end with the group. The waits watch those processes by signal 0 and list again only when something
+ * is still up at a deadline, or when only processes the listing did not know keep a group open.
+ */
 async function stopGroups(groups: ProcessGroup[]): Promise<ProcessGroup[]> {
-  let pending = groupsStillRunning(groups);
+  const present = groups.filter(({ pid }) => signalGroup(pid, 0));
+  let listed = present.length ? listMembers(present) : new Map<number, Members>();
+  let pending = present.filter(({ pid }) => !listed || listed.has(pid));
+  const known = (pgid: number) => listed?.get(pgid)?.all.some(running) ?? false;
+  // A plain group is signalled whole; a piped group's service by process id, so its log readers keep reading.
+  const targets = (g: ProcessGroup) => (!g.piped ? [-g.pid] : listed ? listed.get(g.pid)?.service ?? [] : [g.pid]);
+  const up = (target: number) => (target > 0 ? running(target) : signalGroup(-target, 0) && (!listed || known(-target)));
   for (const [signal, wait] of [["SIGTERM", KILL_GRACE_MS], ["SIGKILL", 1000]] as const) {
-    for (const { pid } of pending) signalGroup(pid, signal);
-    const until = performance.now() + wait;
-    while (pending.length && left(until)) {
-      await sleep(Math.min(50, left(until)));
-      pending = groupsStillRunning(pending);
+    const sent = pending.flatMap(targets);
+    for (const target of sent) {
+      try {
+        process.kill(target, signal);
+      } catch {
+        // already gone
+      }
     }
+    const until = performance.now() + wait;
+    while (sent.some(up) && left(until)) await sleep(Math.min(25, left(until)));
+    if (!sent.some(up)) break;
+    // Still up at the deadline: list again, so SIGKILL also reaches a child the service started meanwhile.
+    if (listed) listed = listMembers(pending);
+  }
+  // The services are gone: their log readers reach the end of the output and end by themselves.
+  const until = performance.now() + DRAIN_MS;
+  let relist = 0;
+  for (;;) {
+    pending = pending.filter(({ pid }) => signalGroup(pid, 0));
+    if (listed && pending.length && !pending.some(({ pid }) => known(pid)) && performance.now() >= relist) {
+      // Only processes the listing did not know (or zombies) still answer: ask `ps` at most every 250 ms.
+      pending = groupsStillRunning(pending);
+      relist = performance.now() + 250;
+    }
+    if (!pending.length || !left(until)) break;
+    await sleep(Math.min(25, left(until)));
+  }
+  for (const { pid } of pending) signalGroup(pid, "SIGKILL");
+  const end = performance.now() + 1000;
+  while (pending.length && left(end)) {
+    await sleep(Math.min(50, left(end)));
+    pending = groupsStillRunning(pending);
   }
   return pending;
 }
@@ -594,7 +742,7 @@ async function mirrorUp(ctx: RunContext, state: State, url: string, viewports: V
   const command = [process.execPath, bin, "mirror", "--url", url, "--sizes", viewports.map((v) => v.id).join(","), "--notes", join(ctx.work, "mirror-notes.txt"), "--layout", join(ctx.work, MIRROR_LAYOUT), "--out", out];
   const { pid } = background(ctx, "mirror", `exec ${command.map(shellQuote).join(" ")}`);
   if (!pid) return undefined;
-  state.services.push({ name: "mirror", pid });
+  state.services.push({ name: "mirror", pid, piped: true });
   save(ctx, state);
   const until = performance.now() + 15_000;
   for (; left(until) && alive(pid); await sleep(Math.min(200, left(until)))) {
@@ -627,13 +775,14 @@ async function startService(ctx: RunContext, state: State, watched: WatchedServi
   const child = background(ctx, s.name, s.run);
   const { pid } = child;
   if (!pid) return `service "${s.name}" could not start`;
-  state.services.push({ name: s.name, pid });
+  state.services.push({ name: s.name, pid, piped: true });
   watched.push({ name: s.name, child });
   save(ctx, state);
   if (!s.ready) return undefined;
   const ready = localSpan(ctx.work, "Readiness", scrub(s.name));
   const until = performance.now() + s.readyTimeout * 1000;
   let last = "";
+  let interval = 50;
   const canServe = () => child.exitCode === 0 || alive(pid);
   while (left(until) && canServe()) {
     const check = await captureSetup(ctx, state, `${s.name} readiness check`, ["-c", s.ready], env(ctx), Math.max(100, Math.min(30_000, left(until))), 4096);
@@ -644,14 +793,36 @@ async function startService(ctx: RunContext, state: State, watched: WatchedServi
     }
     last = `${check.stdout}${check.stderr}`.trim();
     if (!canServe()) break;
-    await sleep(Math.min(1000, left(until)));
+    await sleep(Math.min(interval, left(until)));
+    interval = Math.min(1000, interval * 2);
   }
   ready(false);
   if (last) appendFileSync(logFile(ctx), `${scrub(last)}\n`);
-  return canServe() ? `service "${s.name}" was not ready within ${s.readyTimeout} s` : `service "${s.name}" stopped before it was ready (log ${join(ctx.work, `${stepFileName(s.name)}.log`)})`;
+  if (canServe()) return `service "${s.name}" was not ready within ${s.readyTimeout} s`;
+  // Its last words ("pull access denied") must be in the log before the failure is reported and teardown runs.
+  await logged(child);
+  return `service "${s.name}" stopped before it was ready (log ${join(ctx.work, `${stepFileName(s.name)}.log`)})`;
 }
 
-function serviceFailure(ctx: RunContext, r: Recipe, watched: WatchedService[]): PrepareFailure | undefined {
+/**
+ * Waits until a stopped service's log readers have written all its output: they hold the service's original
+ * stdout until their end of file. At most DRAIN_MS, so a descendant that keeps the pipe open holds up nothing.
+ */
+async function logged(child: ChildProcess): Promise<void> {
+  const drain = child.stdout;
+  if (!drain || drain.readableEnded || drain.destroyed) return;
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      drain.off("close", done);
+      resolve();
+    };
+    const timer = setTimeout(done, DRAIN_MS);
+    drain.once("close", done);
+  });
+}
+
+async function serviceFailure(ctx: RunContext, r: Recipe, watched: WatchedService[]): Promise<PrepareFailure | undefined> {
   const stopped = watched.find(({ child, proxyLog }) => {
     if (child.signalCode !== null) return true;
     if (child.exitCode !== null) return child.exitCode !== 0 || proxyLog !== undefined;
@@ -659,6 +830,9 @@ function serviceFailure(ctx: RunContext, r: Recipe, watched: WatchedService[]): 
   });
   if (!stopped) return undefined;
   const { name, child, proxyLog } = stopped;
+  // The exit is already authoritative. Give the drain time to write the last buffered bytes,
+  // but never wait for a descendant that kept the pipe open.
+  if (!proxyLog) await logged(child);
   const declared = r.env.readiness?.find((check) => check.name === name);
   const address = declared?.url ? expand(declared.url, env(ctx)) : "";
   const url = httpUrl(address) ?? tcpUrl(address);
@@ -672,7 +846,8 @@ function serviceFailure(ctx: RunContext, r: Recipe, watched: WatchedService[]): 
       const buffer = Buffer.alloc(Math.min(size, 4096));
       const read = readSync(fd, buffer, 0, buffer.length, size - buffer.length);
       const lines = buffer.toString("utf8", 0, read).trimEnd().split("\n");
-      if (size > buffer.length) lines.shift(); // The first line may have been read only in part.
+      // The first line may have been read only in part. A sole line stays: its end is the error.
+      if (size > buffer.length && lines.length > 1) lines.shift();
       logTail = scrub(lines.slice(-8).join("\n")).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").slice(-800);
     } finally {
       closeSync(fd);
@@ -720,7 +895,7 @@ async function checkReadiness(ctx: RunContext, r: Recipe, watched: WatchedServic
     }
     origins.add(allowed.origin);
   }
-  const stopped = serviceFailure(ctx, r, watched);
+  const stopped = await serviceFailure(ctx, r, watched);
   if (stopped) return stopped;
   const until = performance.now() + READINESS_MS;
   const checks: Promise<PrepareFailure | undefined>[] = targets.map(async (target): Promise<PrepareFailure | undefined> => {
@@ -742,7 +917,7 @@ async function checkReadiness(ctx: RunContext, r: Recipe, watched: WatchedServic
     })());
   }
   const results = await Promise.all(checks);
-  return serviceFailure(ctx, r, watched) ?? results.find((failure) => failure !== undefined);
+  return await serviceFailure(ctx, r, watched) ?? results.find((failure) => failure !== undefined);
 }
 
 function readinessMessage(failure: PrepareFailure): string {
@@ -757,11 +932,13 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   mkdirSync(ctx.work, { recursive: true });
   mkdirSync(ctx.out, { recursive: true });
   const names = r.access.map((a) => a.name);
-  const stored = takeKeys(keysFile, names);
+  const { keys: stored, policy, legacy } = readRunKeys(keysFile, names);
+  const proposed = r.access;
+  if (policy) r = { ...r, access: policy.access };
   const keys = fork ? {} : stored;
   for (const file of [preparedFile(ctx), join(ctx.work, "result.json"), join(ctx.out, "verdict.json")]) rmSync(file, { force: true });
   if (existsSync(stateFile(ctx))) {
-    useAccess(ctx, r, {});
+    useAccess(ctx, r, {}, proposed);
     const errors = await teardown(ctx, r);
     if (errors.length) return { ok: false, error: `could not reuse the run directory: ${errors.join("; ")}. Use a fresh run directory after checking the previous copy.` };
     // Only a reused directory is emptied. The orchestrator stages inputs and carried proof before
@@ -780,12 +957,28 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   save(ctx, state);
   // `gespann verify flag` runs recipe commands for this run later, from the work dir alone.
   writeJson(join(ctx.work, "context.json"), ctx);
-  const plain = accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
+  // The run log says which access list applied: under the approved policy always, also when it grants
+  // nothing; with keys sent the old way (an older part of gespann), that the policy is not in force.
+  const accessNotice = [
+    policy && !fork ? `Key policy in force: ${policy.source ?? "the approved access list"}.` : undefined,
+    policy?.notice ?? (policy && !isDeepStrictEqual(proposed, policy.access) ? `The access list in this run's recipe is not the approved one and does not apply. ${policy.instruction}` : undefined),
+    legacy && !fork ? "The approved key policy is not in force for this run: an older part of gespann handed the keys out without it, so this run's own recipe decides which stored keys it uses and where they go. Upgrade every part of gespann to the same release (docs/self-host.md#upgrading)." : undefined,
+  ].filter(Boolean).join(" ") || undefined;
+  if (policy) writeJson(join(ctx.work, "approved-access.json"), policy.access);
+  if (accessNotice) log(ctx, accessNotice);
+  const plain = policy && !fork
+    ? policy.uses.map((u) => u.real && !keys[u.name] ? { ...u, real: false, why: "no key available" } : u)
+    : accessUses(r.access, keys, r.access.length && Object.keys(keys).length ? changedFiles(ctx.root, ctx.base, ctx.head) : [], fork);
   const modes = new Map(r.access.map((a, i) => [a.name, proxyMode(a, plain[i] as AccessUse, keys, fork)]));
   const uses = plain.map((u, i) => (r.access[i]?.proxy ? proxyWhy(r.access[i] as Access, u, modes.get(u.name) ?? "none", !!ctx.previousAttempt) : u));
+  for (const denied of policy?.withheld ?? []) {
+    const i = uses.findIndex((u) => u.name === denied.name);
+    if (i < 0) uses.push(denied);
+    else uses[i] = denied;
+  }
   writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(uses, null, 2)}\n`);
   for (const u of uses) log(ctx, `${u.real ? "real" : "fake"} ${u.about} (${u.name}): ${u.why}`);
-  useAccess(ctx, r, keys);
+  useAccess(ctx, r, keys, proposed);
   const deadline = performance.now() + r.timeout * 60_000;
   // Each foreground command gets the remaining time or one second, whichever is greater.
   // Readiness has its own limits. The recipe's finite list of stages bounds the total wait.
@@ -798,7 +991,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     log(ctx, `✗ ${error}`);
     const errors = await teardown(ctx, r);
     for (const note of errors) log(ctx, `✗ ${note}`);
-    const prepared: Prepared = { ok: false, error, ...(prepareFailure ? { prepareFailure } : {}) };
+    const prepared: Prepared = { ok: false, error, ...(accessNotice ? { accessNotice } : {}), ...(prepareFailure ? { prepareFailure } : {}) };
     writeJson(preparedFile(ctx), prepared);
     return prepared;
   };
@@ -832,7 +1025,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   for (const s of r.services) {
     const error = await startService(ctx, state, watched, s);
     if (error) {
-      const stopped = serviceFailure(ctx, r, watched);
+      const stopped = await serviceFailure(ctx, r, watched);
       return stopped ? failReadiness(stopped) : fail(error);
     }
   }
@@ -840,7 +1033,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   if (r.flags) {
     const f = await runStep(ctx, { name: "feature flags", run: r.flags.run }, stepTime(), state);
     if (!f.ok) return fail(`the feature-flag step ${f.timedOut ? "timed out" : "failed"}`);
-    writeFileSync(join(ctx.work, "flags.md"), f.stdout);
+    writeFileSync(join(ctx.work, "flags.md"), scrub(f.stdout));
   }
 
   state.upDone = true;
@@ -889,13 +1082,13 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   const mirrorSpan = viewports.length > 1 && httpUrl(url) ? localSpan(ctx.work, "Readiness", "Viewport mirror") : null;
   const mirror = mirrorSpan ? await mirrorUp(ctx, state, url, viewports) : undefined;
   mirrorSpan?.(!!mirror);
-  const stopped = serviceFailure(ctx, r, watched);
+  const stopped = await serviceFailure(ctx, r, watched);
   if (stopped) return failReadiness(stopped);
   for (const { name, child } of watched) {
     if (child.exitCode === 0) log(ctx, `✓ ${name} exited successfully`);
   }
   log(ctx, `✓ copy is up at ${url}`);
-  const prepared: Prepared = { ok: true, url, ...(mirror ? { mirror } : {}) };
+  const prepared: Prepared = { ok: true, url, ...(accessNotice ? { accessNotice } : {}), ...(mirror ? { mirror } : {}) };
   writeJson(preparedFile(ctx), prepared);
   return prepared;
 }
@@ -995,17 +1188,29 @@ async function teardown(ctx: RunContext, r: Recipe): Promise<string[]> {
   return errors;
 }
 
+function resumeAccess(ctx: RunContext, r: Recipe): Recipe {
+  const file = join(ctx.work, "approved-access.json");
+  if (existsSync(file)) {
+    const proposed = r.access;
+    r = { ...r, access: JSON.parse(readFileSync(file, "utf8")) as Access[] };
+    useAccess(ctx, r, {}, proposed);
+  } else {
+    useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
+  }
+  return r;
+}
+
 export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): Promise<Finished> {
   mkdirSync(ctx.work, { recursive: true });
   const timing = snapshotTimings(ctx.work);
-  useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
+  r = resumeAccess(ctx, r);
   const state = load(ctx);
   if (state?.prepareFailure) {
     const prepareFailure = state.prepareFailure;
     const teardownErrors = await timing.during(() => teardown(ctx, r));
     const judged: Judged = { verdict: null, outcome: "BLOCKED", problems: [readinessMessage(prepareFailure)] };
     const result: Finished = { judged, outcome: "BLOCKED", alongside: [], teardownErrors, prepareFailure };
-    writeJson(join(ctx.work, "result.json"), { ...result, timing: timing.result() });
+    writeJson(join(ctx.work, "result.json"), filterEvidence({ ...result, timing: timing.result() }, scrub, "finish"));
     return result;
   }
   const checks = state?.alongside ?? [];
@@ -1059,10 +1264,25 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   proxyCounts(ctx, r);
   const access = readAccess(ctx.work);
   if (access.length) judged.access = access;
+  // A blocked check is part of the evidence both current and previous workers reconcile.
+  // No repair hint: changing the copy cannot approve a key. A genuine failure still stands.
+  const withheld = access.filter((u) => u.withheld);
+  if (judged.verdict && withheld.length) {
+    for (const u of withheld) {
+      const expect = `Test the change with the real ${u.about} service (${u.name})`;
+      const observed = `The service ran as a fake. ${u.why}`;
+      if (!judged.verdict.checks.some((c) => c.expect === expect && c.result === "blocked" && c.observed === observed)) {
+        judged.verdict.checks.push({ expect, result: "blocked", observed });
+      }
+    }
+    if (outcome !== "FAIL") outcome = "BLOCKED";
+    judged.verdict.verdict = judged.outcome = outcome;
+    writeJson(file, judged.verdict);
+  }
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
   const result: Finished = { judged, alongside, outcome, teardownErrors };
-  writeJson(join(ctx.work, "result.json"), { ...result, timing: timing.result() });
+  writeJson(join(ctx.work, "result.json"), filterEvidence({ ...result, timing: timing.result() }, scrub, "finish"));
   return result;
 }
 
@@ -1113,8 +1333,8 @@ export function contextOf(work: string): RunContext {
  * environment plus GESPANN_FLAG and GESPANN_FLAG_STATE. The tester calls it as `gespann verify flag`.
  */
 export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state: "on" | "off"): Promise<{ ok: boolean; output: string }> {
+  r = resumeAccess(ctx, r);
   if (!r.flags?.switch) return { ok: false, output: "the recipe has no flags.switch" };
-  useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
   // The orchestrator's keys went with prepare: a switch that restarts the app restarts it on the fake.
   // The copy came up real; the result says once that what follows a switch may not have been.
   const NOTE = "; a feature-flag switch ran without the key, so checks after it may have used the fake";
@@ -1127,7 +1347,7 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   }
   // The services gespann started, before and after the switch: the result notes a switch that stopped or replaced one.
   const switches = afterLastSwitch(ctx.work);
-  const before = groupsStillRunning(load(ctx)?.services ?? []);
+  const before = servicesStillRunning(load(ctx)?.services ?? []);
   log(ctx, `▶ flag ${key} ${state}`);
   // A switch that restarts the app leaves it running: no pipes it could hold.
   const res = await runCaptured("bash", ["-c", r.flags.switch], { cwd: ctx.root, env: { ...env(ctx), GESPANN_FLAG: key, GESPANN_FLAG_STATE: state }, timeout: 10 * 60_000 });
@@ -1135,7 +1355,7 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   if (output) appendFileSync(logFile(ctx), output);
   const ok = !res.error && res.status === 0;
   log(ctx, `${ok ? "✓" : "✗"} flag ${key} ${state}${ok ? "" : ` (exit ${res.status ?? res.signal ?? res.error?.message})`}`);
-  const running = groupsStillRunning(before);
+  const running = servicesStillRunning(before);
   const stopped = [...new Set(before.filter((g) => !running.some((x) => x.pid === g.pid)).map((g) => g.name))];
   const done: FlagSwitch = { flag: key, state, ok, stopped, running };
   writeJson(join(ctx.work, FLAG_SWITCHES), [...switches, done]);
@@ -1173,7 +1393,7 @@ function afterLastSwitch(work: string): FlagSwitch[] {
   const switches = readFlagSwitches(work);
   const last = switches.at(-1);
   if (last) {
-    const alive = groupsStillRunning(last.running);
+    const alive = servicesStillRunning(last.running);
     const gone = last.running.filter((g) => !alive.some((a) => a.pid === g.pid)).map((g) => g.name);
     last.later = [...new Set([...(last.later ?? []), ...gone])];
   }

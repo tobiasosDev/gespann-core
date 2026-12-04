@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -8,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { probe } from "../src/verify/readiness.ts";
 import { VIEWPORTS } from "../src/verify/viewports.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
-import { finish, prepare, type RunContext } from "../src/verify/run.ts";
+import { finish, loggedCommand, prepare, serviceLog, type RunContext } from "../src/verify/run.ts";
 
 function context(t: TestContext): RunContext {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gespann-readiness-")));
@@ -119,6 +120,132 @@ services:
       assert.equal(p.prepareFailure?.code, "service-exited");
     });
   }
+});
+
+test("a surviving stdout writer cannot hide the service leader's exit", async (t) => {
+  const c = context(t);
+  const web = await server(t, (_, res) => res.end("healthy"));
+  const r = parseRecipe(recipe(web, `  readiness:
+    - {name: Worker, url: ${web}/health}
+services:
+  - name: Worker
+    run: 'touch "$GESPANN_WORK/ready"; while [ ! -f "$GESPANN_WORK/up" ]; do sleep 0.02; done; sleep 15 & echo FATAL >&2; exit 3'
+    ready: 'test -f "$GESPANN_WORK/ready"'
+`).replace('touch "$GESPANN_WORK/up"', 'touch "$GESPANN_WORK/up"; sleep 0.2'));
+  const p = await prepare(c, r);
+  const f = await finish(c, r, 0);
+  assert.equal(p.ok, false);
+  assert.deepEqual(p.prepareFailure, {
+    stage: "readiness", name: "Worker", url: `${web}/health`, code: "service-exited",
+    reason: "background service exited before testing (exit 3)", logTail: "FATAL",
+  });
+  assert.equal(f.outcome, "BLOCKED");
+});
+
+test("a noisy service that crashes past the log limit still reports its last lines", async (t) => {
+  const limits = { ...serviceLog };
+  Object.assign(serviceLog, { bytes: 256 * 1024, headBytes: 16 * 1024 });
+  t.after(() => Object.assign(serviceLog, limits));
+  const web = await server(t, (_, res) => { res.end("ok"); });
+  const c = context(t);
+  const r = parseRecipe(recipe(web, `  readiness:
+    - {name: Worker, url: ${web}/worker/health}
+services:
+  - name: Worker
+    run: 'touch "$GESPANN_WORK/ready"; while [ ! -f "$GESPANN_WORK/up" ]; do sleep 0.02; done; seq -f "noise line %g" 1 60000; echo "FATAL: database connection refused" >&2; exit 3'
+    ready: 'test -f "$GESPANN_WORK/ready"'
+`).replace('touch "$GESPANN_WORK/up"', 'touch "$GESPANN_WORK/up"; sleep 1'));
+  const p = await prepare(c, r);
+  assert.equal(p.prepareFailure?.code, "service-exited");
+  assert.match(p.error ?? "", /exit 3.*FATAL: database connection refused/s);
+  const log = readFileSync(join(c.work, "Worker.log"), "utf8");
+  assert.ok(Buffer.byteLength(log) <= 256 * 1024, `the log stays under its limit: ${Buffer.byteLength(log)} bytes`);
+  assert.ok(log.startsWith("noise line 1\n"), "the head stays for context");
+  assert.match(log, /\[gespann: \d+ bytes of this log were dropped here/);
+  assert.ok(log.trimEnd().endsWith("FATAL: database connection refused"), "the end of the log is kept");
+});
+
+test("a short crash drains its final line and reports the leader's exit status", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "gespann-log-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (let i = 0; i < 4; i++) {
+    const file = join(root, `run-${i}.log`);
+    const child = spawn("bash", loggedCommand('echo "FATAL: database connection refused" >&2; exit 3', file), { stdio: ["ignore", "pipe", "ignore"] });
+    child.stdout.resume();
+    const status = await new Promise<number | null>((resolve) => child.on("close", resolve));
+    assert.equal(status, 3, "the command's own status");
+    assert.equal(existsSync(file) ? readFileSync(file, "utf8") : "", "FATAL: database connection refused\n", `run ${i + 1}`);
+  }
+});
+
+/** The log readers are Node processes: on a loaded machine they start well after the service. A preload holds them up. */
+function slowLogReaders(t: TestContext, dir: string): void {
+  const slow = join(dir, "slow-start.cjs");
+  writeFileSync(slow, "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);\n");
+  const saved = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `--require ${JSON.stringify(slow)}`;
+  t.after(() => {
+    if (saved === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = saved;
+  });
+}
+
+test("teardown keeps what a service writes while it stops, however slowly its log readers start", async (t) => {
+  const web = await server(t, (_, res) => { res.end("ok"); });
+  const c = context(t);
+  slowLogReaders(t, c.root);
+  const r = parseRecipe(recipe(web, `services:
+  - name: Worker
+    run: 'trap "echo stopping cleanly; exit 0" TERM; touch "$GESPANN_WORK/ready"; while :; do sleep 0.05; done'
+    ready: 'test -f "$GESPANN_WORK/ready"'
+`));
+  assert.equal((await prepare(c, r)).ok, true);
+  await finish(c, r, 0);
+  // Bash may first report its foreground sleep's SIGTERM.
+  assert.match(readFileSync(join(c.work, "Worker.log"), "utf8"), /stopping cleanly\n$/);
+});
+
+for (const [broken, script] of [["fails", "exit 1"], ["answers too late", "exec sleep 1"]] as const) {
+  test(`teardown keeps a service's log and leaves nothing running when ps ${broken}, however slowly the log readers start`, async (t) => {
+    const web = await server(t, (_, res) => { res.end("ok"); });
+    const c = context(t);
+    slowLogReaders(t, c.root);
+    const r = parseRecipe(recipe(web, `services:
+  - name: Worker
+    run: 'echo $$ > "$GESPANN_WORK/pid"; trap "echo last words; exit 0" TERM; echo first; sleep 600 & touch "$GESPANN_WORK/ready"; while :; do sleep 0.05; done'
+    ready: 'test -f "$GESPANN_WORK/ready"'
+`));
+    assert.equal((await prepare(c, r)).ok, true);
+    // Only teardown meets the broken ps: prepare's readiness and flag notes are tested elsewhere.
+    const bin = join(c.root, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "ps"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    t.after(() => { process.env.PATH = path; });
+    const group = Number(readFileSync(join(c.work, "pid"), "utf8"));
+    await finish(c, r, 0);
+    assert.equal(readFileSync(join(c.work, "Worker.log"), "utf8").replace(/^.*Terminated.*\n/gm, ""), "first\nlast words\n");
+    assert.throws(() => process.kill(-group, 0), { code: "ESRCH" }, "the service, its child and its log readers are gone");
+  });
+}
+
+test("a service whose last output is one line longer than the tail it reads still reports its end", async (t) => {
+  const limits = { ...serviceLog };
+  Object.assign(serviceLog, { bytes: 256 * 1024, headBytes: 16 * 1024 });
+  t.after(() => Object.assign(serviceLog, limits));
+  const web = await server(t, (_, res) => { res.end("ok"); });
+  const c = context(t);
+  const r = parseRecipe(recipe(web, `  readiness:
+    - {name: Worker, url: ${web}/worker/health}
+services:
+  - name: Worker
+    run: 'touch "$GESPANN_WORK/ready"; while [ ! -f "$GESPANN_WORK/up" ]; do sleep 0.02; done; head -c 524288 /dev/zero | tr "\\0" x; echo " FATAL: database connection refused"; exit 3'
+    ready: 'test -f "$GESPANN_WORK/ready"'
+`).replace('touch "$GESPANN_WORK/up"', 'touch "$GESPANN_WORK/up"; sleep 1'));
+  const p = await prepare(c, r);
+  assert.equal(p.prepareFailure?.code, "service-exited");
+  assert.match(p.prepareFailure?.logTail ?? "", /x FATAL: database connection refused$/);
 });
 
 test("a hung probe reports the URL when its own deadline runs out", async (t) => {

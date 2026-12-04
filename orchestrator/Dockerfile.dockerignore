@@ -2,8 +2,17 @@
 *
 !LICENSE
 !licenses/docker-cli
+!licenses/codex
 !orchestrator/Cargo.toml
 !orchestrator/Cargo.lock
 !orchestrator/collect-licenses.sh
 !orchestrator/src
 !orchestrator/assets/replay/*.png
+!src/verify/output-patterns.json
+
+
+!orchestrator/build.rs
+!src
+!docs
+!package.json
+!package-lock.json

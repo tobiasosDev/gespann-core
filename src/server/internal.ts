@@ -1,4 +1,11 @@
 import { waitPhase } from "./timings.ts";
+import { outputFilter } from "../verify/output.ts";
+import { seal } from "./openrouter.ts";
+import { openStoredSecret } from "./rotate-secrets.ts";
+import { assignedRoute, workerAssignment } from "./assignment.ts";
+import { managesAccess, PolicyUnavailable, projectAccessPolicy } from "./access-policy.ts";
+import { noteWorker } from "./worker-protocol.ts";
+import { ACCESS_FORMAT, ACCESS_FORMAT_HEADER } from "../verify/access.ts";
 import { checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { readPrState } from "./pulls.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -6,7 +13,7 @@ import { join } from "node:path";
 import type { Context, Hono } from "hono";
 import type { AppDeps, Env } from "./app.ts";
 import { isLoopbackHostname } from "./config.ts";
-import type { Db, Project, Run } from "./db.ts";
+import type { Db, Job, OrchestratorBeat, Project, Run } from "./db.ts";
 import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, withPrLock } from "./gate.ts";
 import { sameRepository } from "./fork.ts";
 import { GithubError } from "./github.ts";
@@ -14,7 +21,6 @@ import { isWait, priorityFor } from "./extension.ts";
 import { awaitChecks, CI_DECISION_PROTOCOL, ciDecision, ended, issuesText, pendingCheck, prContext, publishCiWait, publishRun, refusal } from "./jobs.ts";
 import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
 import { type ImageNet, saveImages } from "./references.ts";
-import { open } from "./openrouter.ts";
 import { liteContext, writeBundle } from "./local.ts";
 import { removeTrackerInputs } from "./retention.ts";
 
@@ -45,6 +51,11 @@ export interface OrchestratorProvider {
    * Whether the orchestrator allows fork PRs on this provider. Missing from orchestrators before fork PRs (no).
    */
   forks?: boolean;
+  /**
+   * Configuration: the orchestrator relays its sandboxes' tester API keys, so they never go in (read only with
+   * `relayVersion` 1). Missing from orchestrators before the relay.
+   */
+  relay?: boolean;
 }
 
 /** The provider that serves this user's projects on `platform`, as the orchestrator picks it (`Pool::index_for`). */
@@ -63,9 +74,122 @@ export interface OrchestratorState {
   why: string | null;
   /** Every provider; missing from orchestrators before several providers. */
   providers?: OrchestratorProvider[];
+  /** 1: `relay` and `endpointKey` describe what the orchestrator is configured to do. Anything else: unknown. */
+  relayVersion?: number;
+  /** The instance's own Codex endpoint has a key; read with `relayVersion` 1. */
+  endpointKey?: boolean;
   instance: string;
   /** Its last beat: an ISO time, or milliseconds since 1970. */
   beat: string | number;
+}
+
+/** Where a tester account is during a test, by this installation's configuration (not a run's record). */
+export type SandboxPlace = "out" | "in" | "keyless" | "unknown";
+
+export interface SandboxPlacement {
+  /** "mixed": out on some platforms, in on others. */
+  place: SandboxPlace | "mixed";
+  /** Each sandbox platform that serves this user, and the place there. */
+  platforms: { platform: "linux" | "macos"; place: SandboxPlace }[];
+  /**
+   * When the place rests on the orchestrator's heartbeat: milliseconds from this answer until that heartbeat
+   * is too old. The page then says the installation has not said, also without a new answer.
+   */
+  expiresIn?: number;
+}
+
+/**
+ * A worker that could still be present. Its last heartbeat was written no earlier than `written`
+ * (unknown for rows already there when this server started).
+ */
+interface PresentBeat {
+  state: OrchestratorState | null;
+  written: number | undefined;
+}
+
+/** Date every instance by this server's monotonic clock. A heartbeat appeared between two looks. */
+export class BeatWatch {
+  private seen = new Map<string, PresentBeat & { stamp: string; observed: number }>();
+  private lastLook: number | undefined;
+
+  look(rows: OrchestratorBeat[], now: number, started = now): { present: PresentBeat[]; expired: OrchestratorBeat[] } {
+    const seen = new Map<string, PresentBeat & { stamp: string; observed: number }>();
+    const present: PresentBeat[] = [];
+    const expired: OrchestratorBeat[] = [];
+    for (const row of rows) {
+      const before = this.seen.get(row.instance);
+      const beat = before?.stamp === row.stamp ? before : {
+        stamp: row.stamp, observed: now, written: this.lastLook, state: stateOf(row.value),
+      };
+      seen.set(row.instance, beat);
+      // An uncertain or older worker can still prevent a promise until the latest it could have
+      // written is outside the window. Positive claims expire from the earliest time it could have.
+      if (now - beat.observed < PRESENT_MS) present.push(beat);
+      else if (!row.latest) expired.push(row);
+    }
+    this.seen = seen;
+    this.lastLook = started;
+    return { present, expired };
+  }
+}
+
+const beatWatches = new WeakMap<Db, BeatWatch>();
+/** How often the server looks at the heartbeat; a look is also taken with every Settings answer. */
+export const BEAT_LOOK_MS = 2_000;
+
+export function readBeats(db: Db) {
+  let watch = beatWatches.get(db);
+  if (!watch) beatWatches.set(db, watch = new BeatWatch());
+  const started = performance.now();
+  const rows = db.orchestratorBeats();
+  const now = performance.now();
+  return { ...watch.look(rows, now, started), now };
+}
+
+/** Looks at the heartbeats now and every `BEAT_LOOK_MS` and discards expired rows. */
+export function watchBeats(db: Db): void {
+  const look = () => {
+    const { expired } = readBeats(db);
+    for (const row of expired) {
+      try {
+        db.forgetOrchestratorBeat(row);
+      } catch (err) {
+        console.warn("Could not remove an expired orchestrator heartbeat", err);
+      }
+    }
+  };
+  look();
+  setInterval(look, BEAT_LOOK_MS).unref();
+}
+
+/**
+ * Placement across every worker that may serve this user. A key stays out of a platform only if
+ * every route to it relays the key. An unversioned or undated heartbeat makes key placement unknown.
+ */
+export function sandboxPlacement(beats: PresentBeat[], login: string, account: "key" | "other" | "endpoint", now: number): SandboxPlacement {
+  let expiresIn = beats.length ? PRESENT_MS : 0;
+  for (const { state, written } of beats) {
+    const remaining = written === undefined || state?.relayVersion !== 1 ? 0 : written + PRESENT_MS - now;
+    expiresIn = Math.min(expiresIn, remaining);
+  }
+  const keyless = account === "endpoint" && beats.some(({ state }) => state?.endpointKey === false);
+  if (keyless && expiresIn > 0 && beats.every(({ state }) => state?.endpointKey === false)) {
+    return { place: "keyless", platforms: [], expiresIn };
+  }
+
+  const platforms = (["linux", "macos"] as const).flatMap((platform) => {
+    const routes = beats.map(({ state }) => providerFor(state, login, platform)).filter((p) => p !== null);
+    if (!routes.length) return [];
+    const place: SandboxPlace = account === "other" ? "in" :
+      expiresIn <= 0 || keyless || routes.some((p) => typeof p.relay !== "boolean") ? "unknown" :
+      routes.every((p) => p.relay) ? "out" : "in";
+    return [{ platform, place }];
+  });
+  const places = new Set(platforms.map((p) => p.place));
+  const only = places.size === 1 ? [...places][0] : undefined;
+  const place = places.size === 0 || places.has("unknown") ? (account === "other" ? "in" : "unknown") : (only ?? "mixed");
+  // A sign-in goes in whatever the orchestrator says; everything else lasts as long as its heartbeat.
+  return account === "other" || place === "unknown" ? { place, platforms } : { place, platforms, expiresIn };
 }
 
 /** How many jobs at once the Linux sandbox provider of this user runs; null when none serves them or the orchestrator has not said. */
@@ -92,8 +216,13 @@ export function unservedBy(s: OrchestratorState | null, login: string): boolean 
 }
 
 export function orchestratorState(db: Db): OrchestratorState | null {
+  return stateOf(db.setting("orchestrator") ?? null);
+}
+
+/** The stored heartbeat `raw`, read. */
+export function stateOf(raw: string | null): OrchestratorState | null {
   try {
-    const s = JSON.parse(db.setting("orchestrator") ?? "null") as OrchestratorState | null;
+    const s = JSON.parse(raw ?? "null") as OrchestratorState | null;
     return s && typeof s === "object" ? s : null;
   } catch {
     return null;
@@ -111,7 +240,7 @@ function linearKeyOf(d: AppDeps, p: Project): string | Error | null {
   const sealed = d.db.linear(p.owner_id)?.linear_key;
   if (!sealed) return null;
   try {
-    return open(d.config.sessionSecret, sealed);
+    return openStoredSecret(d.config, sealed);
   } catch {
     return new Error("the Linear key cannot be opened with this SESSION_SECRET; connect Linear again in Settings");
   }
@@ -122,7 +251,7 @@ function jiraOf(d: AppDeps, p: Project): JiraAccess | Error | null {
   const j = d.db.jira(p.owner_id);
   if (!j?.jira_token || !j.jira_url) return null;
   try {
-    return { url: j.jira_url, user: j.jira_user ?? "", token: open(d.config.sessionSecret, j.jira_token) };
+    return { url: j.jira_url, user: j.jira_user ?? "", token: openStoredSecret(d.config, j.jira_token) };
   } catch {
     return new Error("the Jira token cannot be opened with this SESSION_SECRET; connect Jira again in Settings");
   }
@@ -155,6 +284,18 @@ function isOwnProof(baseUrl: string, u: URL): boolean {
 
 export function mountInternal(app: Hono<Env>, d: AppDeps): void {
   const { db, config } = d;
+  /** The approved key policy of one run (docs/access.md#which-policy-a-run-uses). Throws PolicyUnavailable. */
+  const policyOf = (found: { p: Project; run: Run }, signal: AbortSignal) => {
+    db.settleFirstSetup(found.p.id);
+    const p = db.project(found.p.id) ?? found.p;
+    const { run } = found;
+    const hold = db.hold(p.id, run.pr);
+    // A manager approved this exact head's access list with the documented comment (app.ts onIssueComment).
+    const head = !p.source && !run.fork && hold?.test_head === run.head && hold.access_owner !== null && managesAccess(db, p, hold.access_owner)
+      ? { by: db.user(hold.access_owner)?.login ?? hold.test_by ?? "a project manager" }
+      : null;
+    return projectAccessPolicy(p, run, db.accessKeys(p.id).map((k) => k.name), head, d.github, config.liteRoot, (id) => db.user(id)?.login, (target) => db.pinAccessBase(run.id, target), `${config.baseUrl}/projects/${p.id}`, signal);
+  };
   if (config.usesGeneratedSessionSecret) {
     app.use("/internal/*", async (c, next) => {
       // Check Host itself: the request URL and forwarded headers can come from a proxy.
@@ -163,10 +304,26 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       return next();
     });
   }
-  const want = Buffer.from(`Bearer ${internalToken(config.sessionSecret)}`);
+  const legacy = Buffer.from(`Bearer ${internalToken(config.sessionSecret)}`);
+  const scoped = config.internalTokens;
+  const control = scoped && Buffer.from(`Bearer ${scoped.control}`);
+  const checkout = scoped && Buffer.from(`Bearer ${scoped.checkout}`);
   app.use("/internal/*", async (c, next) => {
     const got = Buffer.from(c.req.header("authorization") ?? "");
-    if (!config.sessionSecret || got.length !== want.length || !timingSafeEqual(got, want)) return c.json({ error: "unauthorized" }, 401);
+    const matches = (want: Buffer | undefined) => want && got.length === want.length && timingSafeEqual(got, want);
+    let path: string;
+    try {
+      path = decodeURI(c.req.path);
+    } catch {
+      return c.json({ error: "invalid path" }, 400);
+    }
+    const git = path === "/internal/git-token/revoke" || /^\/internal\/projects\/[^/]+\/(?:git-token|bundle)$/.test(path);
+    if (matches(git ? checkout : control) && scoped) {
+      const assignment = workerAssignment(c.req.header("x-gespann-assignment"), config.sessionSecret, git ? scoped.checkout : scoped.control, c.req.method, path);
+      if (!assignedRoute(db, assignment, path)) return c.json({ error: "worker assignment expired or does not cover this request" }, 403);
+    } else if (!(config.sessionSecret && (!scoped || scoped.allowLegacy) && matches(legacy))) {
+      return c.json({ error: "unauthorized" }, 401);
+    }
     return next();
   });
 
@@ -250,7 +407,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const { p, run } = found;
     const { jobId, protocol } = await c.req.json<{ jobId?: number; protocol?: number }>();
     const job = db.job(Number(jobId));
-    if (!job || job.run_id !== run.id) return notFound(c, "job");
+    if (!job || job.run_id !== run.id || job.project_id !== p.id) return notFound(c, "job for this run");
     // A worker that does not announce protocol 2 saves every CI skip as a plain SKIP. It gets the legacy
     // handler: the server applies the wait or the skip (BLOCKED, failed checks) under the worker's claim.
     const legacy = route === "legacy" || protocol !== CI_DECISION_PROTOCOL;
@@ -323,12 +480,21 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     if (!p) return notFound(c, "project");
     if (p.source) return c.json({ error: `project ${p.id} is a local repository: fetch its bundle instead` }, 409);
     try {
-      return c.json({ token: await d.github().checkoutToken(p.installation_id, p.repo_id) }, 200, { "Cache-Control": "no-store" });
+      const token = await d.github().checkoutToken(p.installation_id, p.repo_id);
+      // Older workers request a token by project. Protect evidence for concurrent runs on that project.
+      if (db.sql.prepare("select 1 from sqlite_master where name='job_steps' and type='table'").get()) {
+        const forms = [token, Buffer.from(`x-access-token:${token}`).toString("base64")];
+        const key = "output.checkout." + createHash("sha256").update(token).digest("hex");
+        db.sql.prepare("insert or ignore into job_steps(job_id,key,result) select id,?,? from jobs where project_id=? and run_id is not null and status='running'").run(key, seal(config.sessionSecret, JSON.stringify(forms)), p.id);
+      }
+      return c.json({ token }, 200, { "Cache-Control": "no-store" });
     } catch (err) {
       // JSON parser errors can quote the response body, which may contain a credential.
       const message = err instanceof SyntaxError ? "GitHub returned invalid JSON"
         : err instanceof Error ? err.message : String(err);
-      console.error(JSON.stringify({ level: "error", at: "checkout token", project: p.id, message }));
+      const run = db.sql.prepare("select run_id from jobs where project_id=? and status='running' and run_id is not null limit 1").get(p.id);
+      const safe = run ? db.evidence(Number(run.run_id))(message) : outputFilter()(message);
+      console.error(JSON.stringify({ level: "error", at: "checkout token", project: p.id, message: safe }));
       if (err instanceof GithubError) {
         if (err.status >= 500 || [408, 429].includes(err.status) || err.rateLimited) {
           return c.json({ error: "GitHub is temporarily unable to issue a checkout token." }, 502);
@@ -357,11 +523,26 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }
   });
 
+  app.get("/internal/runs/:id/access-policy", async (c) => {
+    const found = runOf(c);
+    if (!found) return notFound(c, "run");
+    try {
+      return c.json(await policyOf(found, AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(10_000)])));
+    } catch (err) {
+      if (err instanceof PolicyUnavailable) return c.json({ error: err.message }, err.status);
+      throw err;
+    }
+  });
+
   app.get("/internal/runs/:id/context", async (c) => {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
+    // A worker from before the approved key policy sends no ACCESS_FORMAT: its run goes on exactly as
+    // before, and the run, the Setup page and the server log say that the policy is not in force.
+    noteWorker(db, c.req.header(ACCESS_FORMAT_HEADER), found.run.id);
+    // `accessFormat` tells a current worker that this server serves the approved key policy.
     // The calling agent's summary stands in for the PR text; a local branch links no issues.
-    if (found.p.source) return c.json({ prText: liteContext(found.run), issues: [], issuesMd: "", references: [], unread: null });
+    if (found.p.source) return c.json({ prText: liteContext(found.run), issues: [], issuesMd: "", references: [], unread: null, accessFormat: ACCESS_FORMAT });
     try {
       const linear = found.run.fork === 1 ? null : linearKeyOf(d, found.p);
       const jira = found.run.fork === 1 ? null : jiraOf(d, found.p);
@@ -374,7 +555,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       // Saved next to the run's screenshots; the orchestrator hands them to the tester.
       const saved = await saveImages(join(config.dataDir, "runs", String(found.run.id)), ctx.images, imageNet(d, linear, jira), (u) => isOwnProof(config.baseUrl, u), !found.p.private);
       const unread = [ctx.unread, ...saved.failed.map((f) => `could not read ${f}`)].filter(Boolean).join("; ") || null;
-      return c.json({ prText, issues, issuesMd: issuesText(issues), references: saved.images, unread });
+      return c.json({ prText, issues, issuesMd: issuesText(issues), references: saved.images, unread, accessFormat: ACCESS_FORMAT });
     } catch (err) {
       return upstream(c, err);
     }
@@ -386,8 +567,11 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     // No check, no comment, no gate: the calling agent reads the result over MCP.
     if (found.p.source) return c.json({});
     const body = await c.req.json<{ jobId?: number }>();
-    const jobId = Number(body.jobId);
-    const log = (s: string) => (Number.isInteger(jobId) && jobId > 0 ? db.appendLog(jobId, s) : undefined);
+    const job = body.jobId === undefined ? undefined : db.job(Number(body.jobId));
+    if (body.jobId !== undefined && (!job || job.run_id !== found.run.id || job.project_id !== found.p.id)) {
+      return notFound(c, "job for this run");
+    }
+    const log = (s: string) => { if (job) db.appendLog(job.id, s); };
     await publishRun(d, found.run.id, false, log);
     return c.json({});
   });
@@ -404,3 +588,5 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }
   });
 }
+
+/** Another delivery of the same end queued the automatic rerun first. */

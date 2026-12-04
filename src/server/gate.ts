@@ -39,6 +39,7 @@ export const matchesPull = (run: Pick<Run, "head" | "base_ref">, pr: Pick<PullRe
 export const automaticTestAllowed = (db: Db, p: Project, pr: PullRequest) => !offTarget(p, pr) && (!pr.draft || db.hold(p.id, pr.number)?.held === 1);
 
 export async function neutralizeObsoleteCheck(d: Pick<GateDeps, "db" | "github">, p: Project, run: Run, reason: string): Promise<void> {
+  d.db.dropCheckWrite(run.id); // the neutral check replaces a CI skip's pending write
   if (!run.check_run_id || approvedHead(d.db, p, run.pr, run.head)) return;
   await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, {
     status: "completed", conclusion: "neutral", title: "Test no longer applies", summary: `This test no longer applies because ${reason}.`,
@@ -261,7 +262,7 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, {
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
   if (run && !run.obsolete && matchesPull(run, pr)) {
     const judged = run.verdict ? (JSON.parse(run.verdict) as Judged) : null;
-    await upsertComment(d, p, pr.number, runComment(d.baseUrl, run, judged, JSON.parse(run.files) as string[], line, d.db.jobOfRun(run.id)?.log, trackerTitles(d.db.project(p.id) ?? p, run, judged), d.db)).catch(() => undefined);
+    await upsertComment(d, p, pr.number, d.db.evidence(run.id)(runComment(d.baseUrl, run, judged, JSON.parse(run.files) as string[], line, d.db.jobOfRun(run.id)?.log, trackerTitles(d.db.project(p.id) ?? p, run, judged), d.db))).catch(() => undefined);
   } else if (retargeted && commentId) {
     const next = offTarget(p, pr) ? "Automatic testing does not cover this branch." : "Waiting for a test result for this target branch.";
     await upsertComment(d, p, pr.number, [`The target branch changed to \`${pr.base.ref}\`. The earlier result no longer applies. ${next}`, line].filter(Boolean).join("\n\n")).catch(() => undefined);

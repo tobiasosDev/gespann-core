@@ -139,6 +139,27 @@ test("a call without a recording goes to the provider with the key, is recorded 
   }
 });
 
+test("proxy evidence excludes encoded request credentials while preserving normal responses", async (t) => {
+  const d = dir();
+  const key = "synthetic-provider-fixture";
+  const encoded = Buffer.from(key).toString("base64url");
+  const url = await serve(t, (req, res) => res.end(req.url === "/ordinary" ? "healthy" : encoded));
+  const proxy = await startProxy(config(url, d), key);
+  t.after(proxy.close);
+  assert.equal(await (await fetch(proxy.url + "/echo")).text(), encoded);
+  assert.deepEqual(readdirSync(join(d, "rec")), []);
+  assert.equal(await (await fetch(proxy.url + "/ordinary")).text(), "healthy");
+  assert.equal(readdirSync(join(d, "rec")).length, 1);
+
+  const offline = await startProxy(config(url, d, { live: "none" }), key);
+  t.after(offline.close);
+  assert.equal((await fetch(offline.url + "/" + encoded)).status, 400);
+  const misses = join(d, "misses");
+  const diagnostic = readFileSync(join(misses, readdirSync(misses)[0]!), "utf8");
+  assert.ok(!diagnostic.includes(encoded));
+  assert.ok(!JSON.stringify(events(d)).includes(encoded));
+});
+
 test("the proxy replays reordered queries in sequence and keeps response variants separate", async (t) => {
   const p = await provider();
   t.after(p.close);
@@ -816,4 +837,35 @@ test("setup and repair learn to put an HTTP API behind the proxy", () => {
   const text = setupPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", criteria: "" });
   assert.match(text, /give the entry a `proxy`/);
   assert.match(text, /presets: anthropic, openai, openrouter, mistral/);
+});
+
+test("managed runs send each provider its approved key even when the proposed upstream differs", async (t) => {
+  const first = await providerProcess();
+  const second = await providerProcess();
+  t.after(first.close);
+  t.after(second.close);
+  const c = repo("lib/ai/client.ts");
+  const proposed = parseRecipe(recipe(second.url));
+  const other = { ...parseRecipe(recipe(first.url)).access[0]!, name: "SEARCH_KEY" };
+  other.proxy = { ...other.proxy!, url: "SEARCH_URL" };
+  proposed.access.push(other);
+  proposed.env.up += '\ncurl -s "$SEARCH_URL/search" > "$GESPANN_WORK/search"';
+  const approved = structuredClone(proposed.access);
+  approved[0]!.proxy!.upstream = first.url;
+  approved[1]!.proxy!.upstream = second.url;
+  const keys = join(c.root, "keys.json");
+  const uses = approved.map(({ name, about }) => ({ name, about, real: true, why: "the PR changes lib/ai/client.ts" }));
+  const searchKey = "GESPANN_FIXTURE_SEARCH";
+  writeFileSync(keys, JSON.stringify({ policy: { access: approved, uses, grant: ["AI_KEY", "SEARCH_KEY"], instruction: "Review the access change." }, keys: { AI_KEY: KEY, SEARCH_KEY: searchKey } }));
+  const prepared = await prepare(c, proposed, [], keys);
+  try {
+    assert.ok(prepared.ok, prepared.error);
+    assert.match(prepared.accessNotice ?? "", /not the approved one and does not apply/);
+    assert.deepEqual(first.calls().map((call) => call.headers["x-api-key"]), [KEY]);
+    assert.deepEqual(second.calls().map((call) => call.headers["x-api-key"]), [searchKey]);
+    assert.ok(readFileSync(join(c.work, "seen"), "utf8").includes(PLACEHOLDER));
+  } finally {
+    writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "done", checks: [], proof: [] }));
+    await finish(c, proposed, 1000);
+  }
 });

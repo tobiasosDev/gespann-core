@@ -21,11 +21,11 @@ export async function until(read, description, timeout = waitMs) {
   }
 }
 
-export function start(t, command, args, env, { pause = false } = {}) {
+export function start(t, command, args, env, { pause = false, cwd = root } = {}) {
   // Pass only the fixture's settings. No inherited deployment config, model keys or proxies.
   const child = spawn(command, args, {
-    cwd: root,
-    env: { PATH: process.env.PATH, SESSION_SECRET: sessionSecret, TOKIO_WORKER_THREADS: "2", ...env },
+    cwd,
+    env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, SESSION_SECRET: sessionSecret, TOKIO_WORKER_THREADS: "2", ...env },
     stdio: [pause ? "pipe" : "ignore", "pipe", "pipe"],
   });
   const lines = [];
@@ -73,6 +73,7 @@ export async function listen(t, handle) {
       const content = answer.body;
       res.writeHead(answer.status ?? 200, {
         "content-type": Buffer.isBuffer(content) ? "application/octet-stream" : "application/json",
+        ...answer.headers,
       });
       res.end(Buffer.isBuffer(content) ? content : JSON.stringify(content));
     } catch (error) {

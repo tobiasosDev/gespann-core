@@ -56,7 +56,7 @@ impl Cx<'_> {
 
     /// `Sandboxes::public`: an error as users may read it (job log, run error, setup error).
     pub fn public(&self, text: &str) -> String {
-        self.sb.public(text)
+        self.jr.text(&self.sb.public(text))
     }
 
     /// The job tests a PR from a fork: it gets a fresh sandbox of its own, deleted when it ends, and
@@ -101,14 +101,14 @@ enum Flow {
 /// Never panics on job errors: they end the job as failed, as in TypeScript.
 pub async fn process(ctx: Arc<Ctx>, job: Job) {
     let journal = Journal::new(ctx.db.clone(), job.id);
-    process_with_journal(ctx, job, journal).await;
+    crate::authority::job(&job, process_with_journal(ctx, job.clone(), journal)).await;
 }
 
 /// Runs the same job loop with shorter process polling in sandbox tests.
 #[doc(hidden)]
 pub async fn process_with_poll(ctx: Arc<Ctx>, job: Job, poll: Duration) {
     let journal = Journal::new(ctx.db.clone(), job.id).with_poll(poll);
-    process_with_journal(ctx, job, journal).await;
+    crate::authority::job(&job, process_with_journal(ctx, job.clone(), journal)).await;
 }
 
 async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
@@ -133,6 +133,11 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
             return;
         }
     };
+    // This worker records what it writes into the job's sandbox (credential_note.rs): said before it can
+    // write anything, for this start or takeover. Without the row the run's record stays unknown.
+    if let Err(e) = crate::credential_note::record_lease(&ctx.db, job.id, job.restarts) {
+        crate::log("warn", &format!("job {}: could not record that this worker runs it; its run's credential record stays unknown: {e:#}", job.id));
+    }
     // Takeovers also pass here, even if the scheduler's slot is already occupied.
     let _mac_job = if !job.is_preflight() && ctx.pool.key_of(sb.as_ref()).as_deref() == Some("macos:ssh") {
         Some(ctx.locks.lock("macos-ssh-job", 0).await)
@@ -146,6 +151,13 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
         Some(Ok(Some(run))) => Ok(run.fork),
         Some(Ok(None)) => Err(anyhow!("run gone")),
         Some(Err(e)) => Err(anyhow!("could not tell whether the run's pull request comes from a fork: {e:#}")),
+    };
+    let journal = match journal.with_output(&ctx.cfg) {
+        Ok(journal) => journal,
+        Err(_) => {
+            let _ = ctx.db.finish_job(&job, "failed", Some("The worker could not read this job’s output filter. Restore the previous instance secret and rerun."));
+            return;
+        }
     };
     let cx = Cx { ctx, jr: journal.with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb, interval: Mutex::default() };
     match fork {
@@ -164,7 +176,7 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
             Ok(Flow::Ended) => return,
             Ok(Flow::Done) => {
                 // Stopped and freed while the job still counts as running, so no other job takes a sandbox mid-stop.
-                release_slots(&cx).await;
+                if !release_slots(&cx).await { return; }
                 finish(&cx, if cx.stopped() { "cancelled" } else { "done" }, None);
             }
             Err(e) => failed(&cx, &p, &format!("{e:#}")).await,
@@ -175,6 +187,7 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
 
 async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
     let (ctx, job) = (cx.ctx, cx.job);
+    if job.restarts > 0 { ctx.db.release_recipe_source(job)?; }
     if job.restarts > worker::MAX_TAKEOVERS {
         return Err(anyhow!("the orchestrator restarted during this job {} times; it does not start again", job.restarts));
     }
@@ -229,6 +242,8 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
                         }
                         if cx.stopped() {
                             ctx.db.cancel_unstarted(job)?;
+                        } else if !run::key_preflight(cx, p, &run, false).await? {
+                            return Ok(Flow::Done);
                         } else {
                             ctx.db.preflight_ready(job, &run.head, revision, checked_at, note.map(|line| cx.public(&line)).as_deref())?;
                         }
@@ -264,6 +279,10 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             }
             if run.fork {
                 crate::codex::check_fork_endpoint(ctx, true)?;
+            }
+            // Old queue entries and takeovers may precede the current preflight.
+            if !cx.stopped() && !run::key_preflight(cx, p, &run, started).await? {
+                return Ok(Flow::Done);
             }
             let admitted = admit(cx).await;
             // Closed or superseded while GitHub (or the server module) answered.
@@ -307,7 +326,7 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
     if !ctx.db.owns_job(job).unwrap_or(false) {
         return;
     }
-    release_slots(cx).await;
+    if !release_slots(cx).await { return; }
     if job.kind == "run" && cx.stopped() {
         return finish(cx, "cancelled", None);
     }
@@ -344,7 +363,8 @@ async fn admit(cx: &Cx<'_>) -> Result<bool> {
     }
     match ctx.ui.admit(id).await {
         Ok(Admission::Go) => {
-            ctx.db.step_put(id, "admit", "null")?;
+            // The server reads this admission even if a different process delivers the end.
+            ctx.db.step_put(id, "admit", r#"{"sandboxIntervals":true}"#)?;
             Ok(true)
         }
         Ok(Admission::Later { wait_ms, reason, priority }) => {
@@ -364,18 +384,44 @@ fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
     }
 }
 
-/// Only a confirmed stop returns a slot to the pool. A fork slot must be deleted.
-async fn release_slots(cx: &Cx<'_>) {
+/// Only a confirmed stop returns a slot to the pool. A fork slot must be deleted. A sandbox whose private run
+/// files could not be removed is retired like a fork's (marked disposable first, so older workers exclude it
+/// too). False when the job must not end yet: the slots, the run or the retirement could not be read or saved.
+async fn release_slots(cx: &Cx<'_>) -> bool {
     if !cx.ctx.db.owns_job(cx.job).unwrap_or(false) {
-        return;
+        return false;
     }
-    let result = async {
-        let db = &cx.ctx.db;
+    let db = &cx.ctx.db;
+    let slots = match db.slots(cx.job.project_id) {
+        Ok(slots) => slots,
+        Err(e) => { cx.log(&format!("could not read slots for cleanup: {e:#}")); return false; }
+    };
+    let result: Result<bool> = async {
         let scope = cx.ctx.sandbox_scope_of(cx.sb())?;
-        for s in db.slots(cx.job.project_id)?.into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
-            if s.provider.as_ref().is_some_and(|provider| provider != &scope) {
-                continue;
+        let mut mine: Vec<db::Slot> = slots.into_iter()
+            .filter(|s| s.job_id == Some(cx.job.id) && s.provider.as_ref().is_none_or(|provider| provider == &scope))
+            .collect();
+        // Every slot's private run files go, or its sandbox is marked for retirement, before any slot is stopped:
+        // a failed stop or quarantine write of one slot must not leave another's files for the next job.
+        if !mine.is_empty() {
+            let run = match cx.job.run_id.map(|id| db.run(id)).transpose() {
+                Ok(run) => run.flatten(),
+                Err(e) => { cx.log(&format!("could not read the run for cleanup: {e:#}")); return Ok(false); }
+            };
+            if let Some(run) = run {
+                for s in &mut mine {
+                    if let Err(err) = run::drop_proof(cx, &boxes::sbx(cx, s.clone()), &run).await {
+                        cx.log(&format!("could not clean private run files: {err:#}"));
+                        if let Err(e) = db.mark_slot_disposable(s, cx.job.id) {
+                            cx.log(&format!("could not persist sandbox retirement: {e:#}"));
+                            return Ok(false);
+                        }
+                        s.fork = true;
+                    }
+                }
             }
+        }
+        for s in mine {
             if s.fork {
                 // Preserve any recorded SSH teardown prerequisite for the retry worker.
                 if !db.slot_needs_teardown(s.id, &s.sandbox_id)? {
@@ -385,10 +431,17 @@ async fn release_slots(cx: &Cx<'_>) {
                 boxes::stop_slot(cx, &s).await?;
             }
         }
-        db.release_slots(cx.job.id)
+        Ok(true)
     }.await;
-    if let Err(e) = result {
-        cx.log(&format!("✗ could not release the job's sandboxes: {e:#}"));
+    match result {
+        Ok(false) => false,
+        // Not freed: the job does not end, so a takeover cleans up again.
+        Ok(true) => match db.release_slots(cx.job.id) {
+            Ok(()) => true,
+            Err(e) => { cx.log(&format!("✗ could not release the job's sandboxes: {e:#}")); false }
+        },
+        // A stop or a deletion that failed is quarantined and retried by the sweep: the job still ends.
+        Err(e) => { cx.log(&format!("✗ could not release the job's sandboxes: {e:#}")); true }
     }
 }
 

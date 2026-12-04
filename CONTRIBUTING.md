@@ -17,6 +17,15 @@ cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets -- -D warning
 
 Buildkite runs these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/check.sh) and [.buildkite/jobs/orchestrator.sh](.buildkite/jobs/orchestrator.sh), plus a secret scan of new commits and `npm audit` for runtime dependencies. Run them before you push. [README.md](README.md#develop) shows how to start the UI and the orchestrator locally.
 
+The orchestrator suite includes a 15-PR burst through the real webhook and
+worker, with local GitHub and sandbox fakes. Run the burst and the independent
+owner-limit checks with
+`cargo test --manifest-path orchestrator/Cargo.toml --locked github_burst -- --nocapture`.
+The database tests check that the candidate query skips an owner at capacity
+and that two connections competing for the last slot can claim only one job.
+The process test takes about 90 seconds and prints upstream CI wait, sandbox
+queue wait, execution time, rate-limit requests and terminal result counts.
+
 The secret scan uses the pinned base branch's detection policy and ignore rules. It checks
 new commits, merge resolutions and the final CI merge for changes introduced by the PR.
 
@@ -124,3 +133,15 @@ Issues, PRs, commits, logs and screenshots in this repository are public. Do not
 For synthetic values in test code, use an unmistakable placeholder. If a test needs a key-like value, prefix it with `GESPANN_FIXTURE_` and use only letters, digits, underscores or hyphens after the prefix. The scan allows this marker for generic API-key findings under `test/`, `tests/`, `orchestrator/tests/`, `.gespann/fakes/` and `.gespann/fixtures/`. Provider-specific secret formats are still scanned there. If a fixture must match a provider's exact format, generate it at test runtime.
 
 Found a security problem? Do not open an issue: see [SECURITY.md](SECURITY.md).
+
+## Refresh build inputs
+
+Run `node scripts/refresh-build-pins.mjs` from the repo root. It resolves the
+existing Docker image tags to multi-platform digests, updates sandbox CLI
+versions and their npm integrity lock, and refreshes the Docker archive key
+checksum. The Grok manifest hashes decompressed executables on Linux and macOS.
+Update those four hashes when changing Grok. Review the dated signed Debian
+snapshot, Docker package revisions and both Linux browser archive manifests.
+The browser installer checks each archive against both the npm-locked browser
+revision and its SHA-256. Fixture and Lite builders select the local images
+produced from their checkout. External image inputs should use a digest.

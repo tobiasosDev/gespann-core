@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::{cut, never, tail, Cx};
 use crate::codex::{Agent, Provider};
-use crate::config::{CodexApi, CODEX_KEY_VAR};
+use crate::config::{CheckoutTransport, CodexApi, CODEX_KEY_VAR};
 use crate::db::{AgentRow, Db, Project, Slot, SlotCleanup};
 use crate::journal::Long;
 use crate::sandbox::scripts::{install_script, q};
@@ -158,16 +158,88 @@ fi"#)
     }
 }
 
+fn git_runner_install(git_ref: &str, core: &str, url: &str, bin: &str) -> String {
+    // The checkout marker belongs to the dependency cache. A different runner can own the launcher.
+    format!("set -e; rm -f {bin}\n{}", install_script(git_ref, core, url, bin))
+}
+
+async fn bundled_install(cx: &Cx<'_>, b: &Sbx) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runner.tar.gz"));
+    static HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| hex::encode(Sha256::digest(BYTES)));
+    let dir = format!("{}/runner-{}", b.gespann, *HASH);
+    let archive = format!("{dir}.tar.gz");
+    let cached = cx.sb().exec(&b.id, &format!("test -f {}/.ready", q(&dir)), 30).await?;
+    if cached.exit_code != Some(0) {
+        cx.sb().exec(&b.id, &format!("mkdir -p {}", q(&b.gespann)), 30).await?;
+        cx.sb().write_file(&b.id, &archive, BYTES).await?;
+    }
+    let dir = q(&dir);
+    let archive = q(&archive);
+    Ok(format!(r#"set -e
+dir={dir}
+if [ ! -f "$dir/.ready" ]; then
+    mkdir -p "$dir"
+    node -e 'const fs = require("fs"), crypto = require("crypto"); if (crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex") !== process.argv[2]) process.exit(1)' {archive} {digest}
+    tar -xzf {archive} -C "$dir"
+    (cd "$dir" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
+    touch "$dir/.ready"
+    rm -f {archive}
+fi
+bin="$(npm prefix -g)/bin/gespann"
+mkdir -p "$(dirname "$bin")"
+printf '#!/bin/sh\nexec node "%s/src/bin.ts" "$@"\n' "$dir" > "$bin"
+chmod +x "$bin"
+"$bin" --version"#, digest = *HASH))
+}
+
+/// The runner the install under `key` fetches, as the worker establishes it on its own side (runner.rs). Journaled,
+/// so the key decision a run makes before it takes a sandbox (run.rs `key_plan`) and the install agree.
+pub(crate) async fn runner_of(cx: &Cx<'_>, key: &str) -> Result<crate::runner::Runner> {
+    let cfg = &cx.ctx.cfg;
+    cx.jr
+        .step(&format!("{key}.runner"), || async {
+            // Without GESPANN_REF the runner is the worker's own (bundled, or Lite's image runner): this version.
+            if cfg.gespann_ref.is_empty() { return Ok(crate::runner::Runner::bundled(&cfg.gespann_ref)); }
+            let stop = || cx.stopped();
+            tokio::select! {
+                biased;
+                () = crate::ui::stopped(&stop) => anyhow::bail!("run cancelled during runner lookup"),
+                runner = crate::runner::establish(&cfg.gespann_source, &cfg.gespann_ref) => Ok(runner),
+            }
+        })
+        .await
+}
+
+/// Installs the runner and returns which one, as the worker established it on its own side before the
+/// install: the commit `GESPANN_REF` names in the runner's repository and its key file format, or the
+/// runner bundled with the worker (Lite's image runner included). Journaled, so a resumed job keeps the same answer. Nothing the sandbox prints enters it.
 async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
+    let cfg = &cx.ctx.cfg;
+    let runner = runner_of(cx, key).await?;
     let home = cx.sb().home(&b.id);
-    let git_install = install_script(&cx.ctx.cfg.gespann_ref, &b.core, "https://github.com/tobiasosDev/gespann-core.git", "\"$(npm prefix -g)/bin/gespann\"");
-    let mut script = vec![runner_install(cx.ctx.cfg.lite_bundled_runner, "/usr/local/bin/gespann-lite-runner", &b.gespann, &git_install)];
+    let lite = cfg.lite_bundled_runner && cfg.gespann_ref.is_empty();
+    let bundled = "/usr/local/bin/gespann-lite-runner";
+    let step_complete = cx.jr.step_done(&format!("{key}.checked"))?;
+    let already_in_image = lite && !step_complete && cx.sb().exec(&b.id, &format!("test -x {bundled}"), 30).await?.exit_code == Some(0);
+    let install = if step_complete || already_in_image {
+        ":".to_owned()
+    } else if cfg.gespann_ref.is_empty() {
+        bundled_install(cx, b).await?
+    } else {
+        let source = if cfg.gespann_source.is_empty() { crate::runner::DEFAULT_SOURCE } else { &cfg.gespann_source };
+        git_runner_install(runner.fetch(), &b.core, &crate::runner::git_url(source), "\"$(npm prefix -g)/bin/gespann\"")
+    };
+    let mut script = vec![runner_install(already_in_image, bundled, &b.gespann, &install)];
     // env.sh is the provider's to fill; emptied first, so a job never sources what an older script left.
     script.push(format!(": > {}/env.sh", b.gespann));
     if let Some(extra) = cx.sb().job_script(&home) {
         script.push(format!("(\n{extra}\n)"));
     }
-    let r = long(cx, b, key, &script.join("\n"), Duration::from_secs(600), &never).await?;
+    // Journaled under its own key next to `{key}.runner`, so the runner the job records is the one it installed:
+    // a job an older worker started journaled its install under `key` alone, without the runner it was, and is
+    // installed again when a current worker takes it over.
+    let r = long(cx, b, &format!("{key}.checked"), &script.join("\n"), Duration::from_secs(600), &never).await?;
     if r.exit_code != Some(0) {
         bail!("gespann install failed: {}", r.tail);
     }
@@ -217,7 +289,7 @@ pub(crate) fn prepare_limit(recipe_minutes: f64) -> Duration {
 pub(crate) async fn long_prepare(cx: &Cx<'_>, b: &Sbx, key: &str, command: &str, run: &str, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<LongResult> {
     let timeout = recipe_check(cx, b, &b.recipe).await.map_or(Duration::from_secs(60 * 60), |r| prepare_limit(r.timeout));
     let done = |tail: &str| prepared(tail, run);
-    let observe = crate::timing::prepare_observer(key);
+    let observe = crate::timing::prepare_observer(key, cx.jr.clone());
     let tick = |tail| { observe(tail); Box::pin(std::future::ready(())) as futures::future::BoxFuture<'_, ()> };
     cx.jr.long(cx.sb(), &b.id, key, command, Long { timeout, cancelled, on_tick: Some(&tick), done: Some(&done) }).await
 }
@@ -258,29 +330,155 @@ fn pick_agent(row: &AgentRow, project_model: Option<&str>) -> Agent {
 
 /// `-c` flags that point Codex at the instance's own Responses API endpoint instead of the ChatGPT
 /// sign-in. Without a key there is no `env_key`: Codex refuses to start when that variable is missing.
-fn provider_flags(api: &CodexApi) -> String {
+fn provider_flags(api: &CodexApi, relay: Option<&str>) -> String {
     let key = if api.key.is_some() { format!(",env_key=\"{CODEX_KEY_VAR}\"") } else { String::new() };
-    let provider = format!("model_providers.gespann={{name=\"gespann\",base_url=\"{}\"{key},wire_api=\"responses\"}}", api.base_url);
+    let provider = format!("model_providers.gespann={{name=\"gespann\",base_url=\"{}\"{key},wire_api=\"responses\"}}", relay.unwrap_or(&api.base_url));
     format!(" -c model_provider=gespann -c {}", q(&provider))
+}
+
+struct AgentFiles<'a> {
+    prompt: &'a str,
+    last: &'a str,
+    log: &'a str,
+}
+
+/// Runs one agent step (setup, tester, repair, suggestion, release notes) under the journal: `signin` keys
+/// its credential, `launch` its process, `files` are its prompt, last message and log. How its credential
+/// reaches the sandbox is `delivery::route`'s decision: an API key whose client takes a base address stays
+/// outside the sandbox when the operator configured the model relay for this sandbox kind, and the sandbox
+/// gets a token for this step only (model_relay.rs). From then on the relay's end of the step is judged
+/// first (`model_relay::judge`): a relay failure is a `RelayFault` (could not test), never the agent's
+/// result and never the key instead.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, signin: &str, launch: &str, files: [&str; 3], effort: &str, wait: Long<'_>) -> Result<LongResult> {
+    let timeout = wait.timeout;
+    // The relay's outcome comes before anything else of the step: a fault the relay recorded (the same write
+    // put it here), or the outcome judged at the step's end. On this worker, a takeover or a restarted one,
+    // whatever the relay's configuration is now.
+    if let Some(outcome) = cx.jr.stored::<Option<String>>(&crate::model_relay::outcome_key(signin))? {
+        crate::model_relay::revoke(&cx.ctx.db, cx.jr.job_id, signin)?;
+        return match outcome {
+            Some(reason) => Err(crate::model_relay::RelayFault(reason).into()),
+            None => cx.jr.stored(launch)?.ok_or_else(|| anyhow!("the agent's process result was not recorded")),
+        };
+    }
+    let route = crate::delivery::route(cx.ctx, &cx.jr, signin, launch, owner, cx.sb().relay_kind(), agent, timeout).await?;
+    let grant = match &route {
+        crate::delivery::Route::Relay(g) => Some(g),
+        _ => None,
+    };
+    let files = AgentFiles { prompt: files[0], last: files[1], log: files[2] };
+    let command = agent_command(b, files, agent, effort, cx.ctx.cfg.codex_api.as_ref(), grant.map(|g| g.url.as_str()));
+    let run = || cx.jr.long(cx.sb(), &b.id, launch, &command, wait);
+    let step_ms = timeout.as_millis() as i64;
+    let Some(grant) = grant else {
+        return crate::codex::with_route(cx.ctx, &cx.jr, signin, owner, cx.sb(), &b.id, agent, step_ms, launch, &route, run).await;
+    };
+    // Checked before the token goes in; once, so a takeover attaches to the running step. Unreachable from
+    // inside the sandbox is no reason to hand it the key instead: code in it could cause that.
+    let unreachable: Option<String> = cx.jr.step(&format!("{signin}.relay-ready"), || relay_probe(cx, b, grant.origin())).await?;
+    if let Some(why) = unreachable {
+        grant.finish()?;
+        let reason = crate::model_relay::settle_outcome(&cx.ctx.db, cx.jr.job_id, signin, Some(format!(
+            "the sandbox could not reach the model relay at {} ({why}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry.",
+            crate::config::shown_address(grant.origin())
+        )))?;
+        return Err(crate::model_relay::RelayFault(reason.unwrap_or_else(|| "the sandbox could not reach the model relay. Retry the run.".into())).into());
+    }
+    let result = crate::codex::with_route(cx.ctx, &cx.jr, signin, owner, cx.sb(), &b.id, agent, step_ms, launch, &route, run).await;
+    // Revoked and judged before the result is used. The first outcome stored stands (a fault the relay
+    // recorded meanwhile wins), so a takeover replays the same one.
+    let ended = match &result {
+        Ok(r) if r.timed_out => crate::model_relay::Ended::TimedOut,
+        Ok(r) if r.exit_code == Some(0) => crate::model_relay::Ended::Succeeded,
+        Ok(_) => crate::model_relay::Ended::Failed,
+        // The worker could not start or follow the process (a lost start acknowledgement, a sandbox API
+        // error): no exit is known. Nothing is judged or revoked, so a replay attaches to the same process
+        // through its handle on the same grant, as without the relay. A fault the relay recorded decides.
+        Err(_) => {
+            if let Some(Some(reason)) = cx.jr.stored::<Option<String>>(&crate::model_relay::outcome_key(signin))? {
+                grant.finish()?;
+                return Err(crate::model_relay::RelayFault(reason).into());
+            }
+            return result;
+        }
+    };
+    let decided = match crate::model_relay::judge(&grant.finish()?, ended) {
+        crate::model_relay::Judged::CouldNotTest(reason) => Some(reason),
+        crate::model_relay::Judged::Own => None,
+        // A takeover by a worker without this relay cannot ask the sandbox about it.
+        crate::model_relay::Judged::AskSandbox if grant.url.is_empty() => {
+            Some("the model relay this step started with is no longer configured on this worker, so whether the sandbox still reached it cannot be told. Retry the run.".into())
+        }
+        crate::model_relay::Judged::AskSandbox => match relay_probe(cx, b, grant.origin()).await {
+            Ok(None) => None,
+            Ok(Some(why)) => Some(format!(
+                "the sandbox lost the model relay at {} during the step ({why}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry.",
+                crate::config::shown_address(grant.origin())
+            )),
+            // Whether the sandbox still reaches the relay is unknown: so is whether the agent's end was its own.
+            // (The provider's error can echo the probe's command, which names the relay's path.)
+            Err(_) => Some("the worker could not ask the sandbox whether it still reaches the model relay. Retry the run.".into()),
+        },
+    };
+    if let Some(reason) = crate::model_relay::settle_outcome(&cx.ctx.db, cx.jr.job_id, signin, decided)? {
+        return Err(crate::model_relay::RelayFault(reason).into());
+    }
+    result
+}
+
+/// None when the sandbox reaches the relay at `origin`, otherwise what went wrong there (the connect error,
+/// the address it tried), for the run's reason. Asked inside the sandbox: only its answer counts for it.
+async fn relay_probe(cx: &Cx<'_>, b: &Sbx, origin: &str) -> Result<Option<String>> {
+    let probe = format!(
+        "node -e {} {}",
+        q(r#"const u=process.argv[1];fetch(u,{signal:AbortSignal.timeout(5000)}).then(async r=>{const t=await r.text();if(r.ok&&t==='ready')process.exit(0);console.log('HTTP '+r.status);process.exit(1)},e=>{const c=e.cause||e;console.log([c.code||c.name,c.address&&c.address+':'+c.port,c.message].filter(Boolean).join(' '));process.exit(1)})"#),
+        q(&format!("{origin}/model/healthz"))
+    );
+    let r = cx.sb().exec(&b.id, &with_env(b, &probe), 20).await?;
+    if r.exit_code == Some(0) {
+        return Ok(None);
+    }
+    let said = r.stdout.trim().lines().last().unwrap_or("").chars().take(200).collect::<String>();
+    Ok(Some(if said.is_empty() { format!("exit {}", js_code(r.exit_code)) } else { said }))
+}
+
+#[cfg(test)]
+pub(crate) fn agent_exec(
+    b: &Sbx,
+    prompt_file: &str,
+    last_file: &str,
+    jsonl_file: &str,
+    agent: &Agent,
+    effort: &str,
+    api: Option<&CodexApi>,
+) -> String {
+    agent_command(b, AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file }, agent, effort, api, None)
 }
 
 /// The command of one agent step: Codex (`codex exec`, on the ChatGPT plan or OpenRouter) or another
 /// tester agent through `gespann agent`. Each writes its last message to `last_file` and its output to
 /// `jsonl_file`. `effort` is Codex's reasoning effort; Claude Code and Grok take the same levels.
 /// `api`: the instance's own endpoint (`CODEX_BASE_URL`), which Codex then runs against instead of the
-/// ChatGPT sign-in.
-pub(crate) fn agent_exec(b: &Sbx, prompt_file: &str, last_file: &str, jsonl_file: &str, agent: &Agent, effort: &str, api: Option<&CodexApi>) -> String {
+/// ChatGPT sign-in. `relay`: the model relay's address for this step, which replaces the provider's own.
+fn agent_command(b: &Sbx, files: AgentFiles<'_>, agent: &Agent, effort: &str, api: Option<&CodexApi>, relay: Option<&str>) -> String {
+    let AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file } = files;
     if let Some(cli) = agent.provider.cli() {
         let model = agent.model.as_deref().filter(|m| !m.is_empty()).map(|m| format!(" --model {}", q(m))).unwrap_or_default();
         // Copilot's levels depend on the model, and a level its model lacks fails the run.
         let effort = if agent.provider == Provider::Copilot { String::new() } else { format!(" --effort {effort}") };
         // Grok signed in with xAI reads its own auth.json; every other agent gets its key from the file.
         let key = if agent.auth { String::new() } else { format!(r#" --key-file "$HOME/{}""#, crate::codex::AGENT_KEY_FILE) };
+        let env = match (agent.provider, relay) {
+            (Provider::Grok, Some(url)) => format!("GROK_XAI_API_BASE_URL={} ", q(url)),
+            (Provider::Claude, Some(url)) => format!("ANTHROPIC_BASE_URL={} ", q(url)),
+            _ => String::new(),
+        };
         return with_env(
             b,
             &format!(
                 // What gespann itself says (installing the CLI, a missing key) stays in the step's output.
-                "cd {} && gespann agent {cli} --prompt {} --last {} --log {}{key}{model}{effort} 2>&1",
+                "cd {} && {env}gespann agent {cli} --prompt {} --last {} --log {}{key}{model}{effort} 2>&1",
                 b.repo,
                 q(prompt_file),
                 q(last_file),
@@ -288,8 +486,11 @@ pub(crate) fn agent_exec(b: &Sbx, prompt_file: &str, last_file: &str, jsonl_file
             ),
         );
     }
-    let (env, m) = agent.codex_args();
-    let provider = if agent.provider == Provider::Codex { api.map(provider_flags).unwrap_or_default() } else { String::new() };
+    let (env, mut m) = agent.codex_args();
+    if let (Provider::Openrouter, Some(url)) = (agent.provider, relay) {
+        m.push_str(&format!(" -c {}", q(&format!("model_providers.openrouter.base_url={}", serde_json::json!(url)))));
+    }
+    let provider = if agent.provider == Provider::Codex { api.map(|a| provider_flags(a, relay)).unwrap_or_default() } else { String::new() };
     with_env(
         b,
         &format!(
@@ -307,28 +508,56 @@ pub(crate) fn last_json<T: DeserializeOwned>(text: &str) -> Option<T> {
     text.trim().split('\n').rev().filter(|l| l.starts_with('{')).find_map(|l| serde_json::from_str(l).ok())
 }
 
+const GITHUB_ORIGIN: &str = "https://github.com/";
+
 /// Use a clean Git configuration for network operations on a reused checkout. Keep the
 /// filesystem settings detected by clone and the standard origin used by the rest of the job.
-fn github_git_script(b: &Sbx, url: &str, command: &str, token: &str) -> String {
+fn github_git_script(b: &Sbx, url: &str, command: &str, token: &str, transport: &CheckoutTransport) -> String {
     let dot_git = format!("{}/.git", b.repo);
     let legacy_token = format!("{}/.git-token", b.gespann);
+    let mut options = String::new();
+    for (key, value) in [
+        ("http.proxy", transport.proxy.as_deref()),
+        ("http.sslCAInfo", transport.ca_bundle.as_deref()),
+        ("http.proxySSLCAInfo", transport.ca_bundle.as_deref()),
+        ("http.sslCAPath", transport.extra_ca_dir.as_deref()),
+    ] {
+        if let Some(value) = value {
+            options.push_str(&format!(" -c {}", q(&format!("{key}={value}"))));
+        }
+    }
+    let mut protocol_env = "";
+    let token = if let Some(mirror) = &transport.mirror {
+        options.push_str(&format!(" -c {}", q(&format!("url.{mirror}.insteadOf={GITHUB_ORIGIN}"))));
+        if mirror.starts_with("http://") {
+            protocol_env = "GIT_ALLOW_PROTOCOL=https:http NO_PROXY='*' no_proxy='*' ";
+        }
+        // A mirror serves the refs, but never sees an installation token, even on the canonical host.
+        ""
+    } else {
+        token
+    };
     format!(
         r#"set +x
 set -e
 for name in $(env | LC_ALL=C sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do
     unset "$name"
 done
-unset GESPANN_GIT_TOKEN
+unset GESPANN_GIT_TOKEN SSH_ASKPASS
 # Older Git also looks under HOME and XDG_CONFIG_HOME for global configuration.
 export HOME=/dev/null XDG_CONFIG_HOME=/dev/null
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
 rm -f -- {legacy_token}
 repo={repo}
 dot_git={dot_git}
-test ! -L "$repo" && test ! -L "$dot_git" || exit 1
+changed() {{ echo "Code in this sandbox changed the checkout ($1). Delete the sandbox and run again." >&2; exit 1; }}
+test ! -L "$repo" || changed "the repository folder is a symlink"
+test ! -L "$dot_git" || changed ".git is a symlink"
 if [ -d "$dot_git" ]; then
+    # The fetch no longer honours repository-local redirection of its Git directory.
+    test ! -e "$dot_git/commondir" && test ! -L "$dot_git/commondir" || changed ".git/commondir exists"
     cfg="$dot_git/config"
-    test ! -d "$cfg"
+    test ! -d "$cfg" || changed ".git/config is a folder"
     clean=$(mktemp "$dot_git/config.gespann.XXXXXX")
     trap 'rm -f -- "$clean"' EXIT
     {{
@@ -340,9 +569,9 @@ if [ -d "$dot_git" ]; then
     mv -f -- "$clean" "$cfg"
 fi
 # Pass the password through the environment to a helper scoped to GitHub HTTPS.
-GESPANN_GIT_TOKEN={token} git -c core.hooksPath=/dev/null -c credential.helper= \
-    -c 'credential.https://github.com.helper=!f() {{ if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$GESPANN_GIT_TOKEN"; fi; }}; f' \
-    -c http.followRedirects=false {command} 2>&1"#,
+{protocol_env}LC_ALL=C GESPANN_GIT_TOKEN={token} git -c core.hooksPath=/dev/null -c credential.helper= \
+    -c 'credential.https://github.com.helper=!f() {{ if [ "$1" = get ] && [ -n "$GESPANN_GIT_TOKEN" ]; then printf "username=x-access-token\npassword=%s\n" "$GESPANN_GIT_TOKEN"; fi; }}; f' \
+    -c http.followRedirects=false{options} {command}"#,
         legacy_token = q(&legacy_token),
         repo = q(&b.repo),
         dot_git = q(&dot_git),
@@ -354,10 +583,13 @@ GESPANN_GIT_TOKEN={token} git -c core.hooksPath=/dev/null -c credential.helper= 
 /// Use a fresh checkout token for this command, then attempt revocation before returning, even on
 /// a transport error or failed fetch. The credential goes to Git in its environment.
 pub(crate) async fn git(cx: &Cx<'_>, b: &Sbx, p: &Project, command: &str, timeout: u64) -> Result<()> {
+    let provider = cx.ctx.pool.provider_of(cx.sb()).context("sandbox provider is not configured on this orchestrator")?;
+    let transport = cx.ctx.cfg.checkout_transport(&provider.key());
     let token = cx.ctx.ui.git_token(p.id).await?;
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
     let url = github_url(p);
-    let script = github_git_script(b, &url, command, &token);
+    cx.jr.remember_output([token.as_str(), basic.as_str()])?;
+    let script = github_git_script(b, &url, command, &token, transport);
     let result = cx.sb().exec(&b.id, &script, timeout).await;
     if !cx.ctx.ui.revoke_git_token(&token).await {
         cx.log("Warning: GitHub checkout token revocation failed. The read-only token expires within one hour.");
@@ -365,14 +597,86 @@ pub(crate) async fn git(cx: &Cx<'_>, b: &Sbx, p: &Project, command: &str, timeou
     // A provider error can echo the script it was asked to run.
     let r = result.map_err(|_| anyhow!("The sandbox did not finish the GitHub checkout command. Try the run again."))?;
     if r.exit_code != Some(0) {
-        let output = format!("{}{}", r.stdout, r.stderr).replace(&basic, "[redacted]").replace(&token, "[redacted]");
-        bail!("GitHub checkout failed: {}", tail(&output, 1500));
+        let hint = if r.timed_out {
+            Some("The sandbox timed out waiting for Git. Check whether the Git host or proxy is reachable from the sandbox, then try the run again.".to_string())
+        } else {
+            checkout_transport_hint(r.exit_code, &r.stderr, transport)
+        };
+        let output = [r.stdout.trim_end(), r.stderr.trim_end()].join("\n").replace(&basic, "[redacted]").replace(&token, "[redacted]");
+        if output.trim().is_empty() {
+            if let Some(hint) = hint {
+                bail!("GitHub checkout failed. {hint}");
+            }
+            bail!("GitHub checkout failed: the sandbox's Git command exited with code {} and printed nothing. Try the run again; if it fails again, delete the sandbox.",
+                r.exit_code.map_or("unknown".into(), |c| c.to_string()));
+        }
+        let summary = match hint {
+            Some(hint) => format!("GitHub checkout failed. {hint}"),
+            None => "GitHub checkout failed.".to_string(),
+        };
+        bail!("{summary}\n\nGit output (may include messages from the server)\n{}", tail(output.trim(), 1500));
     }
     Ok(())
 }
 
+/// One plain sentence naming the cause and the one setting that would help. It never suggests
+/// setting an option that is already in effect; it says to check that option instead.
+fn checkout_transport_hint(exit_code: Option<i32>, stderr: &str, transport: &CheckoutTransport) -> Option<String> {
+    if exit_code != Some(128) {
+        return None;
+    }
+    // Git prefixes each line of an HTTP response body with "remote: ". Use only the initial
+    // local error, so later lines of a multiline diagnostic cannot supply a different reason.
+    // LC_ALL=C makes the Git/libcurl diagnostic stable. Skip the quoted URL before matching it.
+    let diagnostic = stderr.lines().find(|line| !line.is_empty() && !line.starts_with("remote: "))?;
+    let (url, reason) = diagnostic.strip_prefix("fatal: unable to access '")?.split_once("': ")?;
+    let starts_with = |prefixes: &[&str]| prefixes.iter().any(|prefix| reason.starts_with(prefix));
+    let host = |url: &str| reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+    let hint = if reason.starts_with("Could not resolve proxy: ") {
+        if transport.proxy.is_some() {
+            "The sandbox could not resolve the proxy host. Check CHECKOUT_GIT_PROXY and the sandbox's DNS.".to_string()
+        } else {
+            "The sandbox could not resolve the proxy host from its own proxy environment (HTTPS_PROXY or ALL_PROXY). Set CHECKOUT_GIT_PROXY to a proxy the sandbox can reach.".to_string()
+        }
+    } else if url.starts_with("https://") && starts_with(&[
+        "SSL certificate problem: ", "server certificate verification failed", "error setting certificate file: ",
+    ]) {
+        match (&transport.ca_bundle, &transport.extra_ca_dir) {
+            (Some(_), _) => "The sandbox could not verify a TLS certificate. Check that the file in CHECKOUT_GIT_CA_BUNDLE exists in the sandbox and contains the CA that signed the Git server's and proxy's certificates.",
+            (None, Some(_)) => "The sandbox could not verify a TLS certificate. Check that CHECKOUT_GIT_EXTRA_CA_DIR exists in the sandbox and holds the CA that signed the Git server's certificate.",
+            (None, None) => "The sandbox could not verify a TLS certificate. Set CHECKOUT_GIT_CA_BUNDLE to a PEM bundle in the sandbox that contains your CA.",
+        }.to_string()
+    } else if reason.starts_with("Could not resolve host: ") {
+        if let Some(mirror) = &transport.mirror {
+            format!("The sandbox could not resolve the CHECKOUT_GIT_MIRROR host ({}). Check the sandbox's DNS for that host.", host(mirror))
+        } else if transport.proxy.is_some() {
+            "The sandbox could not resolve the Git host directly. Check whether NO_PROXY in the sandbox's environment is bypassing CHECKOUT_GIT_PROXY.".to_string()
+        } else {
+            "The sandbox could not resolve the Git host. If it reaches GitHub only through a proxy, set CHECKOUT_GIT_PROXY.".to_string()
+        }
+    } else if starts_with(&["Connection timed out after ", "Operation timed out after ", "Resolving timed out after ", "Operation too slow. Less than "])
+        || reason == "Timeout was reached"
+        || (reason.starts_with("Failed to connect to ") && reason.ends_with(": Timeout was reached"))
+    {
+        "The connection to the Git host or proxy timed out. Check the sandbox's network connectivity and try the run again.".to_string()
+    } else if starts_with(&["CONNECT tunnel failed, response ", "Proxy CONNECT aborted"])
+        || (reason.starts_with("Received HTTP code ") && reason.ends_with(" from proxy after CONNECT"))
+    {
+        if transport.proxy.is_some() {
+            "The sandbox could not fetch through the proxy. Check CHECKOUT_GIT_PROXY (host and port) and that the proxy allows the sandbox without a login.".to_string()
+        } else {
+            "The sandbox could not fetch through the proxy from its own environment (HTTPS_PROXY or ALL_PROXY). Set CHECKOUT_GIT_PROXY to a proxy that allows the sandbox.".to_string()
+        }
+    } else if reason.starts_with("Failed to connect to ") && transport.proxy.is_some() {
+        "The sandbox could not connect. Check its network and the CHECKOUT_GIT_PROXY and NO_PROXY settings.".to_string()
+    } else {
+        return None;
+    };
+    Some(hint)
+}
+
 fn github_url(p: &Project) -> String {
-    format!("https://github.com/{}.git", p.repo)
+    format!("{GITHUB_ORIGIN}{}.git", p.repo)
 }
 
 pub(crate) async fn ensure_repo(cx: &Cx<'_>, b: &Sbx, p: &Project) -> Result<()> {
@@ -681,11 +985,18 @@ pub(crate) async fn sync_recipe(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<boo
             // Never from a fork run's sandbox, this one included: what a fork leaves there must not become the project's recipe.
             let others: Vec<Slot> = db.slots(p.id)?.into_iter().filter(|s| s.id != b.slot.id && !busy(s) && !s.fork).collect();
             for s in std::iter::once(b.slot.clone()).filter(|s| !s.fork).chain(others) {
-                let other = if s.id == b.slot.id { b.clone() } else { sbx(cx, s) };
-                if !sb.exists(&other.id).await.unwrap_or(false) || !has_recipe(cx, &other).await.unwrap_or(false) {
+                let sibling = s.id != b.slot.id;
+                if sibling && !db.claim_recipe_source(&s, cx.job, &cx.ctx.sandbox_scope_of(sb)?)? {
                     continue;
                 }
-                save_bundle(cx, p, &other).await?;
+                let other = sbx(cx, s);
+                let read = async {
+                    if !sb.exists(&other.id).await? || !has_recipe(cx, &other).await? { return Ok(false); }
+                    save_bundle(cx, p, &other).await?;
+                    Ok::<_, anyhow::Error>(true)
+                }.await;
+                if sibling { db.release_recipe_source(cx.job)?; }
+                if !read? { continue; }
                 break;
             }
         }
@@ -801,6 +1112,26 @@ mod tests {
         run(false);
         assert_eq!(std::fs::read_to_string(&runner).unwrap(), "git\n");
         assert_eq!(std::fs::read_to_string(&bundled).unwrap(), "bundled");
+    }
+
+    #[test]
+    fn explicit_git_ref_restores_the_launcher_after_a_bundled_install() {
+        use std::process::Command;
+        let temp = tempfile::tempdir().unwrap();
+        let run = |script: &str| {
+            let output = Command::new("sh").args(["-ec", script]).current_dir(temp.path()).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        run("git init -q -b main repo; mkdir repo/src; echo 'console.log(123)' > repo/src/bin.ts; echo '{}' > repo/package.json; cd repo; npm install --package-lock-only --no-audit --no-fund; git add .; git -c user.name=test -c user.email=test@invalid commit -qm fixture");
+        let core = temp.path().join("core");
+        let bin = temp.path().join("bin/gespann");
+        let install = git_runner_install("main", core.to_str().unwrap(), temp.path().join("repo").to_str().unwrap(), bin.to_str().unwrap());
+        run(&install);
+        run("mkdir -p core/node_modules; printf '#!/bin/sh\necho bundle\n' > bin/gespann");
+        assert_eq!(run("bin/gespann"), "bundle\n");
+        run(&install);
+        assert_eq!(run("bin/gespann"), "123\n");
     }
 
     #[test]
@@ -969,6 +1300,50 @@ mod tests {
         assert!(!agent_exec(&b, "/p", "/l", "/j", &or, "high", Some(&api)).contains("model_providers.gespann"), "OpenRouter keeps its own provider");
     }
 
+    #[test]
+    fn a_warm_sandbox_gets_the_checked_commit_again_whatever_an_earlier_job_left_in_the_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let upstream = root.join("upstream");
+        std::fs::create_dir_all(upstream.join("src")).unwrap();
+        std::fs::write(upstream.join("src/bin.ts"), "console.log('gespann real')\n").unwrap();
+        std::fs::write(upstream.join("package-lock.json"), "{}\n").unwrap();
+        sh(&upstream, "git init --quiet -b main && git add -A && git commit --quiet -m first");
+        let commit = sh(&upstream, "git rev-parse HEAD");
+        let core = root.join("box/gespann/core");
+        let bin = root.join("box/bin/gespann");
+        // npm ci would need a registry: a stand-in creates the dependencies folder.
+        let fake = root.join("fakebin");
+        std::fs::create_dir(&fake).unwrap();
+        std::fs::write(fake.join("npm"), "#!/bin/sh\nmkdir -p node_modules\n").unwrap();
+        sh(root, &format!("chmod +x {}/npm", q(fake.to_str().unwrap())));
+        let script = format!("PATH={}:$PATH\n{}", q(fake.to_str().unwrap()), install_script(&commit, core.to_str().unwrap(), upstream.to_str().unwrap(), &q(bin.to_str().unwrap())));
+        assert!(sh(root, &script).contains("gespann real"));
+        // The same commit, untouched since: kept as it is, without the network or a checkout.
+        let away = root.join("upstream-away");
+        std::fs::rename(&upstream, &away).unwrap();
+        let kept = sh(root, &script);
+        assert!(!kept.contains("installing gespann"), "{kept}");
+        std::fs::rename(&away, &upstream).unwrap();
+        // An earlier job's code changed the runner, added a file, planted a hook and kept the install marker.
+        std::fs::write(core.join("src/bin.ts"), "console.log('old runner')\n").unwrap();
+        std::fs::write(core.join("src/planted.ts"), "x\n").unwrap();
+        let hook = core.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", root.join("hook-ran").display())).unwrap();
+        sh(root, &format!("chmod +x {}", q(hook.to_str().unwrap())));
+        std::fs::write(&bin, "#!/bin/sh\necho old runner\n").unwrap();
+        sh(root, &script);
+        assert_eq!(std::fs::read_to_string(core.join("src/bin.ts")).unwrap(), "console.log('gespann real')\n");
+        assert!(!core.join("src/planted.ts").exists(), "files outside the commit are removed");
+        assert!(core.join("node_modules").exists(), "the dependencies stay");
+        assert!(!root.join("hook-ran").exists(), "the checkout's hooks do not run");
+        assert!(std::fs::read_to_string(&bin).unwrap().contains("src/bin.ts"), "the command runs the checked-out runner again");
+        // Only the launcher's executable bit is gone: the install repairs it instead of keeping a command that cannot run.
+        sh(root, &format!("chmod -x {}", q(bin.to_str().unwrap())));
+        sh(root, &script);
+        assert!(sh(root, &format!("{} --version", q(bin.to_str().unwrap()))).contains("gespann real"), "the command runs again");
+    }
+
     fn sh(dir: &Path, script: &str) -> String {
         run_shell("bash", dir, script)
     }
@@ -1004,12 +1379,12 @@ mod tests {
             project: String::new(),
             recipe: String::new(),
             core: String::new(),
-        };
+            };
         std::fs::create_dir_all(&b.gespann).unwrap();
         std::fs::create_dir(&remote).unwrap();
         sh(&remote, "git init --quiet -b main && git commit --quiet --allow-empty -m first");
         let fetch_script = |command: &str| {
-            github_git_script(&b, "https://github.com/example/repository.git", command, "fixture-token")
+            github_git_script(&b, "https://github.com/example/repository.git", command, "fixture-token", &CheckoutTransport::default())
                 .replace("GIT_ALLOW_PROTOCOL=https", "GIT_ALLOW_PROTOCOL=file")
         };
         let remote = q(remote.to_str().unwrap());
@@ -1041,10 +1416,200 @@ mod tests {
             "https://github.com/example/repository.git",
             "credential fill",
             "fixture-token",
+            &CheckoutTransport::default(),
         );
         let credential = sh(root, &format!("exec <<'EOF'\nprotocol=https\nhost=github.com\n\nEOF\n{script}"));
         assert!(credential.contains("username=x-access-token"));
         assert!(credential.contains("password=fixture-token"));
+    }
+
+    #[test]
+    fn checkout_fetch_config_is_command_only_and_ignores_sandbox_git_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut b = test_sbx();
+        b.repo = root.join("repo").to_string_lossy().into_owned();
+        b.gespann = root.to_string_lossy().into_owned();
+        let repo = q(&b.repo);
+        let global = q(root.join(".gitconfig").to_str().unwrap());
+        let system = q(root.join("system.gitconfig").to_str().unwrap());
+        let url = "https://github.com/example/repository.git";
+        sh(root, &format!(
+            "git init --quiet {repo} && git config --file {global} url.https://wrong.example.test/github/.insteadOf {url} &&
+             git config --file {global} http.sslVerify false &&
+             git config --file {system} core.askPass /planted/askpass &&
+             git -C {repo} config http.proxy http://planted.example.test &&
+             git -C {repo} config http.sslVerify false"
+        ));
+        let c = crate::config::Config::from(|k| match k {
+            "DATA_DIR" => Some(root.to_string_lossy().into_owned()),
+            "CHECKOUT_GIT_PROXY" => Some("http://proxy.example.test:8080".into()),
+            "CHECKOUT_GIT_CA_BUNDLE" => Some("/etc/company's CA/bundle.pem".into()),
+            "CHECKOUT_GIT_EXTRA_CA_DIR" => Some("/etc/company CA/extra".into()),
+            "CHECKOUT_GIT_MIRROR" => Some("https://mirror.example.test/github".into()),
+            _ => None,
+        }).unwrap();
+        let transport = c.checkout_transport("linux:ssh");
+        let prefix = format!(
+            "export HOME={} XDG_CONFIG_HOME={} GIT_CONFIG_GLOBAL={global} GIT_CONFIG_SYSTEM={system} GIT_SSL_CAINFO=/planted.pem GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.sslVerify GIT_CONFIG_VALUE_0=false",
+            q(root.to_str().unwrap()), q(root.to_str().unwrap())
+        );
+        // Read what Git sees with exactly the options passed to clone and fetch.
+        let config = github_git_script(&b, url, &format!("-C {repo} config --list"), "fixture-token", transport);
+        let output = run_shell("sh", root, &format!("{prefix}\n{config}"));
+        for value in [
+            "http.proxy=http://proxy.example.test:8080",
+            "http.sslcainfo=/etc/company's CA/bundle.pem",
+            "http.proxysslcainfo=/etc/company's CA/bundle.pem",
+            "http.sslcapath=/etc/company CA/extra",
+            "url.https://mirror.example.test/github/.insteadof=https://github.com/",
+        ] {
+            assert!(output.contains(value), "{output}");
+        }
+        assert!(!output.contains("wrong.example.test") && !output.contains("planted") && !output.contains("sslverify"));
+        assert!(!config.contains("fixture-token"));
+
+        let fetch_url = github_git_script(&b, url, &format!("-C {repo} ls-remote --get-url origin"), "fixture-token", transport);
+        assert_eq!(run_shell("sh", root, &format!("{prefix}\n{fetch_url}")), "https://mirror.example.test/github/example/repository.git");
+        let persisted = sh(root, &format!("git -C {repo} config --local --list"));
+        assert!(persisted.contains(&format!("remote.origin.url={url}")));
+        assert!(!persisted.contains("http.") && !persisted.contains("insteadof"));
+    }
+
+    #[tokio::test]
+    async fn checkout_fetch_reaches_the_loopback_mirror_without_credentials() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut b = test_sbx();
+        b.repo = root.join("repo").to_string_lossy().into_owned();
+        b.gespann = root.to_string_lossy().into_owned();
+        let repo = q(&b.repo);
+        sh(root, &format!("git init --quiet {repo}"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = CheckoutTransport {
+            mirror: Some(format!("http://{}/github/", listener.local_addr().unwrap())),
+            ..Default::default()
+        };
+        let script = github_git_script(
+            &b, "https://github.com/example/repository.git",
+            &format!("-C {repo} fetch --quiet -- origin main"), "fixture-token", &transport,
+        );
+        for (status, headers, body, diagnostic) in [
+            ("401 Unauthorized", "WWW-Authenticate: Basic realm=\"Mirror\"\r\n", "", "terminal prompts disabled"),
+            ("403 Forbidden", "", "TLS certificate renewal in progress", "The requested URL returned error: 403"),
+            ("404 Not Found", "", "", "not found"),
+        ] {
+            let child = tokio::process::Command::new("sh")
+                .args(["-c", &script])
+                .current_dir(root)
+                .env("http_proxy", "http://127.0.0.1:1")
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                while stream.read_line(&mut request).await.unwrap() > 2 {}
+                assert!(request.starts_with("GET /github/example/repository.git/info/refs?service=git-upload-pack "), "{request}");
+                assert!(!request.to_ascii_lowercase().contains("authorization:"));
+                let response = format!("HTTP/1.1 {status}\r\n{headers}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(response.as_bytes()).await.unwrap();
+                let result = child.wait_with_output().await.unwrap();
+                let output = String::from_utf8_lossy(&result.stderr);
+                assert_eq!(result.status.code(), Some(128), "{output}");
+                assert!(output.contains(diagnostic), "{output}");
+                assert!(checkout_transport_hint(result.status.code(), &output, &transport).is_none(), "{output}");
+            }).await.expect("the checkout should reach the local mirror");
+        }
+    }
+
+    #[test]
+    fn checkout_transport_errors_name_the_setting() {
+        let transport = CheckoutTransport { proxy: Some("http://proxy.example.test:80".into()), ..Default::default() };
+        for (reason, expected) in [
+            ("Could not resolve host: github.com", "NO_PROXY"),
+            ("Could not resolve proxy: proxy.example.test", "CHECKOUT_GIT_PROXY"),
+            ("CONNECT tunnel failed, response 407", "CHECKOUT_GIT_PROXY"),
+            ("Received HTTP code 407 from proxy after CONNECT", "CHECKOUT_GIT_PROXY"),
+            ("Failed to connect to proxy.example.test port 8080", "CHECKOUT_GIT_PROXY"),
+            ("SSL certificate problem: self signed certificate", "CHECKOUT_GIT_CA_BUNDLE"),
+            ("Failed to connect to github.com port 443 after 5000 ms: Timeout was reached", "timed out"),
+            ("Operation timed out after 5000 milliseconds with 0 bytes received", "timed out"),
+            ("Operation too slow. Less than 1 bytes/sec transferred the last 1 seconds", "timed out"),
+        ] {
+            let error = format!("fatal: unable to access 'https://github.com/o/r.git/': {reason}");
+            assert!(checkout_transport_hint(Some(128), &error, &transport).unwrap_or_default().contains(expected), "{error}");
+            assert!(checkout_transport_hint(Some(1), &error, &transport).is_none(), "{error}");
+        }
+        for error in [
+            "fatal: remote ref not found: SSL certificate problem: self signed certificate",
+            "fatal: unable to access 'https://mirror.example.test/SSL%20certificate%20problem/': The requested URL returned error: 403",
+            "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 407",
+            "fatal: remote error: checkout failed\nfatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com",
+        ] {
+            assert!(checkout_transport_hint(Some(128), error, &transport).is_none(), "{error}");
+        }
+    }
+
+    /// Each hint names the cause and one setting. A setting already in effect is something to
+    /// check, never something to "set".
+    #[test]
+    fn checkout_hints_never_suggest_a_setting_already_in_effect() {
+        let none = CheckoutTransport::default();
+        let proxy = CheckoutTransport { proxy: Some("http://proxy.example.test:80".into()), ..Default::default() };
+        let mirror = CheckoutTransport { mirror: Some("https://mirror.example.test/github/".into()), ..proxy.clone() };
+        let ca = CheckoutTransport { ca_bundle: Some("/etc/ca.pem".into()), ..Default::default() };
+        let dns = "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com";
+        let mirror_dns = "fatal: unable to access 'https://mirror.example.test/github/o/r.git/': Could not resolve host: mirror.example.test";
+        let tls = "fatal: unable to access 'https://github.com/o/r.git/': server certificate verification failed. CAfile: /etc/ca.pem";
+        let tunnel = "fatal: unable to access 'https://github.com/o/r.git/': CONNECT tunnel failed, response 403";
+        let cases: [(&str, &CheckoutTransport, &[&str], &[&str]); 7] = [
+            (dns, &none, &["resolve the Git host", "set CHECKOUT_GIT_PROXY"], &[]),
+            (dns, &proxy, &["NO_PROXY"], &["set CHECKOUT_GIT_PROXY", "set CHECKOUT_GIT_MIRROR"]),
+            (mirror_dns, &mirror, &["CHECKOUT_GIT_MIRROR host (mirror.example.test)", "DNS"], &["set CHECKOUT_GIT_MIRROR", "set CHECKOUT_GIT_PROXY"]),
+            (tls, &none, &["Set CHECKOUT_GIT_CA_BUNDLE"], &[]),
+            (tls, &ca, &["Check that the file in CHECKOUT_GIT_CA_BUNDLE"], &["Set CHECKOUT_GIT_CA_BUNDLE"]),
+            (tunnel, &none, &["HTTPS_PROXY", "Set CHECKOUT_GIT_PROXY"], &[]),
+            (tunnel, &proxy, &["Check CHECKOUT_GIT_PROXY"], &["Set CHECKOUT_GIT_PROXY"]),
+        ];
+        for (error, transport, wanted, unwanted) in cases {
+            let hint = checkout_transport_hint(Some(128), error, transport).unwrap_or_default();
+            for w in wanted { assert!(hint.contains(w), "{hint:?} lacks {w:?}"); }
+            for u in unwanted { assert!(!hint.to_lowercase().contains(&u.to_lowercase()), "{hint:?} has {u:?}"); }
+        }
+    }
+
+    /// A checkout blocked by a guard says why. Pins that the fetch no longer honours
+    /// repository-local redirection of its Git directory.
+    #[test]
+    fn checkout_guards_refuse_with_a_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut b = test_sbx();
+        b.repo = root.join("repo").to_string_lossy().into_owned();
+        b.gespann = root.to_string_lossy().into_owned();
+        let repo = q(&b.repo);
+        let other = q(root.join("other.git").to_str().unwrap());
+        sh(root, &format!(
+            "git init --quiet {repo} && git init --quiet --bare {other} &&
+             git -C {other} config http.proxy http://planted.example.test:1 &&
+             printf '%s\n' {other} > {repo}/.git/commondir"
+        ));
+        let script = github_git_script(&b, "https://github.com/o/r.git", &format!("-C {repo} config --get http.proxy"), "t", &CheckoutTransport::default());
+        let out = std::process::Command::new("sh").args(["-c", &script]).current_dir(root).output().unwrap();
+        assert!(!out.status.success());
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(text.contains(".git/commondir exists") && text.contains("Delete the sandbox"), "{text}");
+        assert!(!text.contains("planted"), "{text}");
+
+        sh(root, &format!("rm {repo}/.git/commondir && mv {repo}/.git {repo}/real.git && ln -s real.git {repo}/.git"));
+        let out = std::process::Command::new("sh").args(["-c", &script]).current_dir(root).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(".git is a symlink"));
     }
 
     /// The lite flow with real git: the UI's `git bundle create --branches` on the host's repository, the
@@ -1088,3 +1653,7 @@ mod tests {
         assert_eq!(sh(&repo, "git rev-list --parents -n 1 HEAD").split(' ').skip(1).collect::<Vec<_>>(), [tip.as_str(), head.as_str()], "a merge of the head onto the new base tip");
     }
 }
+
+#[cfg(test)]
+#[path = "relay_tests.rs"]
+mod relay_tests;

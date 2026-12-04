@@ -88,16 +88,19 @@ test("a PR that changes the service's code runs against the real service; the ke
   const c = repo("orchestrator/src/sandbox/macos.rs");
   const r = parseRecipe(recipe(ACCESS));
   const file = keysFile(c);
-  assert.ok((await prepare(c, r, [], file)).ok);
+  const prepared = await prepare(c, r, [], file);
+  assert.ok(prepared.ok);
+  // A plain key map comes from a worker older than the approved policy: the run says so instead of staying silent.
+  assert.match(prepared.accessNotice ?? "", /approved key policy is not in force for this run: an older part of gespann handed the keys out without it/);
   assert.equal(existsSync(file), false, "prepare deletes the keys at once");
   assert.equal(readFileSync(join(c.work, "seen"), "utf8"), `up saw ${KEY}\n`);
   const access = JSON.parse(readFileSync(join(c.work, "access.json"), "utf8"));
   assert.deepEqual(access, [{ name: "MAC_PROVIDER_TOKEN", about: "Mac sandbox provider", real: true, why: "the PR changes orchestrator/src/sandbox/macos.rs" }]);
   const log = readFileSync(join(c.work, "run.log"), "utf8");
-  assert.ok(log.includes("token is [key]"), log);
+  assert.match(log, /token is \[redacted run credential [a-f0-9]{12}\]/);
   assert.equal(log.includes(KEY), false, "the key never reaches the run log the tester reads");
   for (const f of ["env", "state.json", "context.json"]) assert.equal(existsSync(join(c.work, f)) && readFileSync(join(c.work, f), "utf8").includes(KEY), false, f);
-  assert.equal(readFileSync(join(c.work, "flags.md"), "utf8"), "flags with [key]\n", "the flag sheet the tester reads has no key");
+  assert.match(readFileSync(join(c.work, "flags.md"), "utf8"), /^flags with \[redacted run credential [a-f0-9]{12}\]\n$/, "the flag sheet the tester reads has no key");
   // A later process (a flag switch, finish) has no key file: there the key is gone, and the result says
   // that checks after the switch may have used the fake.
   assert.match((await switchFlag(c, r, "x", "on")).output, /switch saw nothing/);
@@ -147,6 +150,30 @@ for (const mode of MODES) test(`a flag switch that ${mode} keeps the result; a n
   assert.deepEqual(f.judged.flagNotes, expected);
   const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["off.png", "on.png"], fileUrl: (x) => x, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
   assert.equal(body.includes("- Note: "), !!expected);
+});
+
+// A service's log readers share its group, so a `ps` that cannot answer must not hand the decision to the group.
+for (const ps of ["has no -p", "does not answer"] as const) test(`a flag switch notes a service that exited when ps ${ps}`, async () => {
+  const c = repo("orchestrator/src/sandbox/macos.rs");
+  const r = parseRecipe(recipe(ACCESS));
+  // A helper in the service's group outlives it, like the log readers do for a moment.
+  r.services.push({ name: "cache", run: "sleep 60 & echo $$ > cache.pid; exec sleep 60", ready: "test -s cache.pid", readyTimeout: 5 });
+  r.flags!.switch = 'kill "$(cat cache.pid)"';
+  assert.ok((await prepare(c, r, [], keysFile(c))).ok);
+  const bin = join(c.root, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "ps"), ps === "has no -p" ? "#!/bin/sh\necho 'ps: unrecognized option: p' >&2\nexit 1\n" : "#!/bin/sh\nexec sleep 5\n", { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  let switched;
+  try {
+    switched = await switchFlag(c, r, "new-cart", "on");
+  } finally {
+    process.env.PATH = path;
+  }
+  assert.ok(switched.output.includes("Note: While the command switching the feature flag new-cart on ran, cache (started by gespann) exited or restarted"), switched.output);
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
+  await finish(c, r, 1000);
 });
 
 test("a failed flag scan is named in the result", async () => {
@@ -270,5 +297,49 @@ test("API: the owner stores a key sealed, the project shows only its end, and re
   assert.deepEqual((await detail()).access, []);
   // A service behind the recording proxy: the page says when its key reaches the real service.
   db.updateProject(p, { recipe: recipe(`${ACCESS}    proxy: { preset: anthropic, budget: 7 }\n`) });
-  assert.deepEqual(((await detail()).access[0] as { proxy: unknown }).proxy, { live: "miss", budget: 7 });
+  assert.deepEqual(((await detail()).access[0] as { proxy: unknown }).proxy, { live: "miss", budget: 7, upstream: "https://api.anthropic.com" });
+});
+
+test("a managed run uses the approved service list even when the recipe proposes a new service", async () => {
+  const c = repo("orchestrator/src/sandbox/macos.rs");
+  const file = join(c.root, "project-keys.json");
+  writeFileSync(file, JSON.stringify({ policy: { access: [], uses: [], grant: [], instruction: "Review the policy on the default branch." }, keys: {} }));
+  assert.ok((await prepare(c, parseRecipe(recipe(ACCESS)), [], file)).ok);
+  assert.deepEqual(JSON.parse(readFileSync(join(c.work, "access.json"), "utf8")), []);
+  assert.equal(readFileSync(join(c.work, "seen"), "utf8"), "up saw nothing\n");
+});
+
+test("lite reads the local default branch policy even when the first run targets another branch", async () => {
+  const c = repo("lib/file.ts");
+  const { localPolicySource } = await import("../src/server/local.ts");
+  git(c.root, "branch", "release", c.base);
+  git(c.root, "switch", "-qc", "feature");
+  mkdirSync(join(c.root, ".gespann"));
+  writeFileSync(join(c.root, ".gespann", "verify.yml"), recipe(ACCESS));
+  git(c.root, "add", ".gespann");
+  git(c.root, "commit", "-qm", "proposed policy");
+  const sha = git(c.root, "rev-parse", "HEAD");
+  const source = () => localPolicySource(c.root, c.root, "release", c.base, sha);
+  assert.equal(await (await source()).recipe(), null);
+  assert.deepEqual(await (await source()).changed(), [".gespann/verify.yml", "lib/file.ts"]);
+  // A run an older server queued has no recorded target: the target branch's tip on the host, recorded once.
+  const pinned: string[] = [];
+  const unpinned = await localPolicySource(c.root, c.root, "release", null, sha, (t) => (pinned.push(t), t));
+  assert.deepEqual(await unpinned.changed(), [".gespann/verify.yml", "lib/file.ts"]);
+  assert.deepEqual(pinned, [c.base]);
+  git(c.root, "switch", "-q", "main");
+  git(c.root, "merge", "--ff-only", "feature");
+  assert.deepEqual(parseRecipe((await (await source()).recipe())!).access, parseRecipe(recipe(ACCESS)).access);
+});
+
+test("a keyless run from an older worker says the approved policy is not in force; a fork's empty file says nothing", async () => {
+  for (const fork of [false, true]) {
+    const c = repo("orchestrator/src/sandbox/macos.rs");
+    const file = join(c.root, "keys.json");
+    writeFileSync(file, "{}");
+    const prepared = await prepare(c, parseRecipe(recipe(ACCESS)), [], file, fork);
+    assert.ok(prepared.ok);
+    if (fork) assert.doesNotMatch(prepared.accessNotice ?? "", /not in force/);
+    else assert.match(prepared.accessNotice ?? "", /approved key policy is not in force for this run/);
+  }
 });

@@ -9,7 +9,11 @@ export const webhookSecret = "local-test-webhook-secret";
 export const repo = { full_name: "example/shop", id: 42, private: false };
 const prefix = `/repos/${repo.full_name}`;
 
-export async function github(t, { fork = false, failPublication = false, beforeCreate, beforeRetry, pullUnavailable } = {}) {
+/**
+ * `policyDown()`: while true, GitHub does not answer the committed recipe, so the server cannot read the key policy.
+ * `headRecipe`: the recipe committed at the PR head; without it the head has none.
+ */
+export async function github(t, { fork = false, failPublication = false, accessRecipe, headRecipe, beforeCreate, beforeRetry, pullUnavailable, ciRead, count = 1, policyDown } = {}) {
   const checks = new Map();
   const history = [];
   const comments = [];
@@ -20,7 +24,18 @@ export async function github(t, { fork = false, failPublication = false, beforeC
     head: { sha: a, ref: "cart", repo: fork ? { full_name: "outsider/shop", id: 43 } : repo },
     base: { sha: b, ref: "main", repo }, html_url: "https://github.com/example/shop/pull/7",
   };
+  const pulls = Array.from({ length: count }, (_, i) => {
+    if (i === 0) return pr;
+    const number = pr.number + i;
+    return {
+      ...pr, number, node_id: `PR_${number}`, html_url: `https://github.com/example/shop/pull/${number}`,
+      head: { ...pr.head, ref: `branch-${number}`, sha: number.toString(16).padStart(40, "0") },
+    };
+  });
+  const pullsByNumber = new Map(pulls.map(pull => [pull.number, pull]));
+  const commentsByPr = new Map(pulls.map(pull => [pull.number, []]));
   let terminalAttempts = 0;
+  let policyReads = 0;
   const url = await listen(t, async (method, { pathname: path, searchParams }, body, headers) => {
     const json = (body, status) => ({ body, status });
     if (method === "POST" && path === "/app/installations/9/access_tokens") {
@@ -37,15 +52,34 @@ export async function github(t, { fork = false, failPublication = false, beforeC
     }
     assert.equal(headers.authorization, "Bearer fixture-installation-token");
     if (method === "GET" && path === `${prefix}/activity`) return json([]);
-    if (method === "GET" && path === `${prefix}/pulls/7`) return pullUnavailable?.() ? json({ message: "read temporarily unavailable" }, 503) : json(pr);
-    if (method === "GET" && path === `${prefix}/pulls/7/files`) return json([{ filename: "cart.html" }]);
+    const pullRoute = path.slice(prefix.length).match(/^\/pulls\/(\d+)(\/files)?$/);
+    if (method === "GET" && path.startsWith(prefix) && pullRoute) {
+      const pull = pullsByNumber.get(Number(pullRoute[1]));
+      assert.ok(pull, `unknown PR ${pullRoute[1]}`);
+      if (pullRoute[2]) return json([{ filename: "cart.html" }]);
+      return pullUnavailable?.() ? json({ message: "read temporarily unavailable" }, 503) : json(pull);
+    }
     if (method === "GET" && path.startsWith(`${prefix}/compare/`)) {
       return json({ files: [{ filename: "cart.html", status: "modified", patch: "+Cart total" }] });
     }
     if (method === "POST" && path === "/graphql" && body.query.includes("closingIssuesReferences")) {
       return json({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [] } } } } });
     }
+    if (method === "GET" && path === `/repositories/${repo.id}/contents/.gespann/verify.yml`) {
+      policyReads++;
+      const failure = await policyDown?.();
+      if (failure) return json({ message: "fixture outage" }, typeof failure === "number" ? failure : 503);
+      // Without `headRecipe` the PR head has no committed recipe: the default branch's (no ref) is the policy.
+      const committed = searchParams.has("ref") ? headRecipe : accessRecipe;
+      return committed ? json({ type: "file", encoding: "base64", content: Buffer.from(committed).toString("base64") }) : json({ message: "Not Found" }, 404);
+    }
+    if (method === "GET" && path === `/repositories/${repo.id}/git/ref/heads/main`) return json({ object: { sha: b } });
+    if (method === "GET" && path.startsWith(`/repositories/${repo.id}/compare/${b}...`)) return json({ files: [{ filename: "cart.html" }] });
     if (method === "GET" && path === `/repositories/${repo.id}`) return json(repo);
+    if (method === "GET" && (path.endsWith("/status") || path.endsWith("/check-runs") && !searchParams.has("check_name"))) {
+      const limited = ciRead?.(path);
+      if (limited) return limited;
+    }
     if (method === "GET" && path.endsWith("/status")) return json({ statuses: [{ context: "fixture/ci", state: "success" }] });
     if (method === "GET" && path.endsWith("/statuses")) return json([{ context: "fixture/ci", state: "success" }]);
     if (method === "GET" && path.endsWith("/check-runs")) {
@@ -74,12 +108,17 @@ export async function github(t, { fork = false, failPublication = false, beforeC
       history.push({ head: previous.head_sha, status: body.status, ...(body.conclusion && { conclusion: body.conclusion }) });
       return json({ id });
     }
-    if (method === "GET" && path === `${prefix}/issues/7/comments`) {
-      return json(comments.map((body, i) => ({ id: i + 1, body, user: { login: "fixture[bot]" } })));
-    }
-    if (method === "POST" && path === `${prefix}/issues/7/comments`) {
-      writes.push(method);
-      return json({ id: comments.push(body.body) }, 201);
+    const commentsRoute = path.slice(prefix.length).match(/^\/issues\/(\d+)\/comments$/);
+    if (path.startsWith(prefix) && commentsRoute) {
+      const ids = commentsByPr.get(Number(commentsRoute[1]));
+      assert.ok(ids);
+      if (method === "GET") return json(ids.map(id => ({ id, body: comments[id - 1], user: { login: "fixture[bot]" } })));
+      if (method === "POST") {
+        writes.push(method);
+        const id = comments.push(body.body);
+        ids.push(id);
+        return json({ id }, 201);
+      }
     }
     if (method === "PATCH" && path.startsWith(`${prefix}/issues/comments/`)) {
       const id = Number(path.split("/").at(-1));
@@ -91,11 +130,13 @@ export async function github(t, { fork = false, failPublication = false, beforeC
     assert.fail(`Unexpected GitHub request ${method} ${path}`);
   });
   return {
-    url, checks, history, comments, writes, pr,
+    url, checks, history, comments, writes, pr, pulls, commentsByPr,
     get terminalAttempts() { return terminalAttempts; },
+    get policyReads() { return policyReads; },
     async send(origin, action = "opened", deliver = {}) {
+      const pull = deliver.pull ?? pr;
       const body = JSON.stringify({
-        action, number: pr.number, pull_request: pr, repository: repo,
+        action, number: pull.number, pull_request: pull, repository: repo,
         installation: { id: 9 }, sender: { login: "contributor", type: "User" }, ...deliver.payload,
       });
       const sig = createHmac("sha256", webhookSecret).update(body).digest("hex");

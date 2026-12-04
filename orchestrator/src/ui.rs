@@ -72,12 +72,18 @@ pub struct Context {
     /// Images that may show the intended result; the tester decides which do.
     #[serde(default)]
     pub references: Vec<Reference>,
+    /// The key protocol the server speaks (`ACCESS_FORMAT`); 0 from a server older than the approved key
+    /// policy, which serves no policy: the run then hands keys out as before (docs/self-host.md#upgrading).
+    #[serde(default)]
+    pub access_format: u32,
 }
 
 #[derive(Clone)]
 pub struct Ui {
     base: String,
     token: String,
+    checkout_token: Option<String>,
+    signing_secret: String,
     http: reqwest::Client,
     /// How long a call keeps retrying while the UI does not answer.
     patience: std::time::Duration,
@@ -107,6 +113,30 @@ impl std::fmt::Display for MissingTarget {
 
 impl std::error::Error for MissingTarget {}
 
+/// A safe, actionable reason for a policy failure. Details from HTTP clients stay out of the verdict.
+#[derive(Debug)]
+pub(crate) struct PolicyError(pub &'static str);
+
+impl std::fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+}
+
+impl std::error::Error for PolicyError {}
+
+/// The key protocol this worker speaks (`ACCESS_FORMAT` in src/verify/access.ts): it asks the server for
+/// the approved key policy and writes `{ policy, keys }` for the sandbox runner. Sent with every call, so
+/// the server can tell an older worker, which hands keys out the old way, from this one.
+pub const ACCESS_FORMAT: &str = "2";
+/// `ACCESS_FORMAT` as a number, to compare with what the server and the sandbox runner announce.
+pub const ACCESS_FORMAT_NUMBER: u32 = 2;
+const ACCESS_FORMAT_HEADER: &str = "x-gespann-access-format";
+
+/// Resolves when the job is cancelled or superseded, including during network requests.
+pub(crate) async fn stopped(stop: &(dyn Fn() -> bool + Send + Sync)) {
+    while !stop() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// One request; the UI answers within this or the attempt counts as a connection error.
@@ -114,8 +144,16 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Ui {
     pub fn new(base: &str, session_secret: &str) -> Ui {
-        let http = crate::http().timeout(REQUEST_TIMEOUT).build().unwrap_or_default();
-        Ui { base: base.trim_end_matches('/').to_string(), token: internal_token(session_secret), http, patience: std::time::Duration::from_secs(20 * 60) }
+        let http = crate::http().redirect(reqwest::redirect::Policy::none()).timeout(REQUEST_TIMEOUT).build().expect("worker HTTP client");
+        Ui { base: base.trim_end_matches('/').to_string(), token: internal_token(session_secret), checkout_token: None, signing_secret: session_secret.into(), http, patience: std::time::Duration::from_secs(20 * 60) }
+    }
+
+    pub fn with_internal_tokens(mut self, tokens: Option<&(String, String)>) -> Self {
+        if let Some((control, checkout)) = tokens {
+            self.token.clone_from(control);
+            self.checkout_token = Some(checkout.clone());
+        }
+        self
     }
 
     /// For tests: give up sooner.
@@ -127,7 +165,13 @@ impl Ui {
     async fn attempt(&self, post: bool, path: &str, body: &Value) -> std::result::Result<Value, Failure> {
         let url = format!("{}{path}", self.base);
         let req = if post { self.http.post(&url).json(body) } else { self.http.get(&url) };
-        let res = req.bearer_auth(&self.token).send().await.map_err(|e| Failure::Retry(anyhow!("{} {path}: {e}", if post { "POST" } else { "GET" })))?;
+        let checkout = path == "/internal/git-token/revoke"
+            || (path.starts_with("/internal/projects/") && (path.ends_with("/git-token") || path.ends_with("/bundle")));
+        let token = if checkout { self.checkout_token.as_ref().unwrap_or(&self.token) } else { &self.token };
+        let req = if self.checkout_token.is_some() {
+            req.header("x-gespann-assignment", crate::authority::proof(&self.signing_secret, token, if post { "POST" } else { "GET" }, path))
+        } else { req };
+        let res = req.bearer_auth(token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT).send().await.map_err(|e| Failure::Retry(anyhow!("{} {path}: {e}", if post { "POST" } else { "GET" })))?;
         let status = res.status();
         let text = res.text().await.map_err(|e| Failure::Retry(anyhow!("{path}: reading the answer: {e}")))?;
         if status.is_success() {
@@ -277,6 +321,41 @@ impl Ui {
             _ => bail!("{path} answered no file: {v}"),
         }
     }
+    /// One request. Only a missing route can indicate an older server; the caller verifies its context.
+    pub async fn access_policy(&self, run_id: i64) -> Result<Option<Value>> {
+        let path = format!("/internal/runs/{run_id}/access-policy");
+        let res = self.http.get(format!("{}{path}", self.base)).bearer_auth(&self.token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT).send().await?;
+        // A previous server's catch-all GET serves the web app (or its build notice).
+        // Its authenticated context must still confirm the previous protocol.
+        let html = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/html"));
+        match res.status().as_u16() {
+            200 if html => Ok(None),
+            503 => {
+                if res.text().await? == "The web app is not built. Run npm run build." { Ok(None) }
+                else { Err(PolicyError("repository unavailable. Rerun the pull request.").into()) }
+            }
+            200 => {
+                let v: Value = res.json().await?;
+                for plan in [&v["pr"], &v["base"]] {
+                    if !(plan["grant"].is_array() && plan["access"].is_array() && plan["uses"].is_array() && plan["instruction"].is_string()) {
+                        bail!("invalid policy response");
+                    }
+                }
+                Ok(Some(v))
+            }
+            404 => {
+                if res.json::<Value>().await.is_ok_and(|v| v["error"] == "run not found") {
+                    return Err(MissingTarget(anyhow!("run not found")).into());
+                }
+                Ok(None)
+            }
+            401 | 403 => Err(PolicyError("permission denied. Give the GitHub App Contents read access to this repository.").into()),
+            408 | 504 => Err(PolicyError("timeout. Rerun the pull request.").into()),
+            429 => Err(PolicyError("rate limit. Rerun the pull request.").into()),
+            _ => Err(PolicyError("repository unavailable. Rerun the pull request.").into()),
+        }
+    }
+
     pub async fn context(&self, run_id: i64) -> Result<Context> {
         let v = self.get(&format!("/internal/runs/{run_id}/context")).await?;
         Ok(serde_json::from_value(v)?)

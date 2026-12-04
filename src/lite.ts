@@ -22,8 +22,10 @@ export const DEFAULT_PORT = 3737;
 const NEXT = `${CONTAINER}-next`;
 const PREVIOUS_LABEL = "org.gespann.lite.previous";
 const previousName = (id: string) => `${CONTAINER}-previous-${id.slice(0, 12)}`;
-/** Passed through only when the caller has them set: Codex against an own Responses API endpoint. */
-export const PASS_THROUGH = ["CODEX_BASE_URL", "CODEX_API_KEY", "CODEX_MODEL", "GESPANN_REF"] as const;
+/**
+ * Passed through by name only when set, including the opt-in tester model relay (docs/lite.md).
+ */
+export const PASS_THROUGH = ["CODEX_BASE_URL", "CODEX_API_KEY", "CODEX_MODEL", "GESPANN_REF", "MODEL_RELAY_PORT", "MODEL_RELAY_URL"] as const;
 
 export interface LiteOptions {
   /** A folder with a gespann-core checkout, or a git URL docker can build from (`<url>#<ref>`). */
@@ -69,6 +71,8 @@ export function createArgs(o: Pick<LiteOptions, "port" | "root">, sandboxImage: 
     "create",
     "--name",
     NEXT,
+    "--add-host",
+    "host.docker.internal:host-gateway",
     "-p",
     `127.0.0.1:${o.port}:3000`,
     "-v",
@@ -159,17 +163,17 @@ async function waitReady(id: string, port: number, startId: string, run: Docker,
 
 // Lite uses the local Docker engine. A loopback UDP bind serializes its launchers across users
 // and working directories, and the OS releases it on exit, including SIGKILL or a reboot.
-async function withLock<T>(action: () => Promise<T> | T): Promise<T> {
+async function withLock<T>(port: number, action: () => Promise<T> | T): Promise<T> {
   const socket = createSocket("udp4");
   try {
     await new Promise<void>((ready, reject) => {
       socket.once("error", reject);
-      socket.bind(DEFAULT_PORT, "127.0.0.1", ready);
+      socket.bind(port, "127.0.0.1", ready);
     });
     return await action();
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "EADDRINUSE") {
-      throw new Error("another Lite command is running or UDP port 3737 is in use; free the port or wait, then try again");
+      throw new Error(`another Lite command is running or UDP port ${port} is in use; free the port or wait, then try again`);
     }
     throw e;
   } finally {
@@ -312,7 +316,7 @@ export function liteHelp(sub?: string): string {
 }
 
 /** Runs one `gespann lite` command. */
-export function liteCommand(sub: string | undefined, flags: Record<string, string | boolean>, say: (s: string) => void, run: Docker = docker, probe: Probe = probePort): Promise<void> | void {
+export function liteCommand(sub: string | undefined, flags: Record<string, string | boolean>, say: (s: string) => void, run: Docker = docker, probe: Probe = probePort, lockPort = DEFAULT_PORT): Promise<void> | void {
   const usage = liteHelp(sub);
   const options: Record<string, string> = liteFlags[sub as keyof typeof liteFlags] ?? {};
   for (const [key, value] of Object.entries(flags)) {
@@ -322,9 +326,9 @@ export function liteCommand(sub: string | undefined, flags: Record<string, strin
   }
   switch (sub) {
     case "start":
-      return withLock(() => start(liteOptions(flags), say, run, probe));
+      return withLock(lockPort, () => start(liteOptions(flags), say, run, probe));
     case "stop":
-      return withLock(() => {
+      return withLock(lockPort, () => {
         const all = containers(run);
         if (!all.length) return say(`${CONTAINER} is not running`);
         for (const { id } of all) must(run(["rm", "-f", id], quiet), `stopping ${CONTAINER}`);

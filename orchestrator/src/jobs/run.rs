@@ -14,11 +14,10 @@ use rusqlite::types::Value as Sql;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::boxes::{agent_for, agent_exec, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, quarantine_teardown, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_step, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, quarantine_teardown, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::repair::{keep_fixed, repair};
 use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
-use crate::codex::with_agent_for;
 use crate::db::{now, opt_text, text, Db, Project, Run};
 use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
@@ -260,6 +259,13 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         })
         .await?;
     check(cx, run, "check.testing", "Testing the change", "An agent is testing this PR on a production-near copy.").await;
+    // A cancelled takeover still owns its running tester. Continue to the normal teardown for that slot.
+    if cx.stopped() && !db.slots(p.id)?.iter().any(|s| s.job_id == Some(cx.job.id)) {
+        bail!("run cancelled before sandbox");
+    }
+    // For a run an older server queued, the server records the target commit while it decides; the checkout must contain it.
+    let pinned = Run { access_base: run.access_base.clone().or(db.run(run.id)?.and_then(|r| r.access_base)), ..run.clone() };
+    let run = &pinned;
     let mut b = ensure_sandbox(cx, p, "install").await?;
     // A recovery already under way on the old job order still owns the checkout.
     if db.step_get(cx.job.id, "recover.sync")?.as_deref() == Some("false") && db.step_get(cx.job.id, "merge")?.is_none() {
@@ -326,6 +332,14 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         }
         None => &b,
     };
+    if !cancelled() {
+        let base = base_id(run);
+        // Housekeeping never fails or refuses the run: a run that fits in the space left passes as
+        // before, and one that does not fails on its own write. The next run's prune tries again.
+        if let Err(e) = cx.jr.step("prune.runs", || prune_runs(cx, b, [&first, &again, &base])).await {
+            cx.log(&format!("could not reclaim old run data in the sandbox; the next run tries again: {e:#}"));
+        }
+    }
     let first_dir = format!("{}/runs/{first}", b.gespann);
     let mut dir = first_dir.clone();
     let mut a = Attempt::failed(true);
@@ -474,8 +488,10 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     if cancelled() {
         return stop(cx, b, run).await;
     }
-    if col.complete {
-        drop_proof(cx, b, run).await?;
+    if col.complete && a.clean {
+        if let Err(e) = drop_proof(cx, b, run).await {
+            cx.log(&format!("could not reclaim sandbox run data; the next run will retry: {e:#}"));
+        }
     }
     let judged = a.judged.map(|j| with_aliases(&j, &col.alias));
     let (judged, files, unread) = (&judged, &col.files, pr.as_ref().and_then(|c| c.unread.as_ref()));
@@ -608,10 +624,8 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
             let _ = sb.kill(&p.sandbox_id, p.pid).await;
         }
     }
-    if let Some(owner) = cx.ctx.db.project(cx.job.project_id)?.map(|p| p.owner_id) {
-        if let Err(e) = crate::codex::give_back(cx.ctx, &cx.jr, owner, cx.sb(), &b.id).await {
-            cx.log(&format!("✗ {e:#}"));
-        }
+    if let Err(e) = crate::codex::give_back(cx.ctx, &cx.jr, cx.sb(), &b.id).await {
+        cx.log(&format!("✗ {e:#}"));
     }
     let (first, again) = gespann_ids(run);
     for (n, id) in [(1, first), (2, again), (ON_BASE, base_id(run))] {
@@ -629,6 +643,7 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
             cx.log(&format!("✗ the copy did not go down cleanly: {e:#}"));
         }
     }
+    drop_proof(cx, b, run).await?;
     stop_sandbox(cx, b).await;
     Ok(())
 }
@@ -644,14 +659,20 @@ fn fetch_command(repo: &str, run: &Run, tracking: &str) -> String {
     )
 }
 
-/// The project's keys for prepare, by variable, and the services whose stored key does not open. None
-/// for a PR from a fork: its code runs as the sandbox's user and could read them (docs/access.md).
-fn run_keys(fork: bool, stored: Vec<(String, String)>, open: impl Fn(&str) -> Result<String>) -> (serde_json::Map<String, Value>, Vec<String>) {
+/// The run log line for a run whose keys follow the pull request's own recipe, as before the approved key policy.
+fn legacy_line(why: &str) -> String {
+    format!("key rules from the pull request still apply in this run: {why}, so the approved key policy is not in force and this run's own recipe decides which stored keys it uses and where they go. Upgrade every part of gespann to the same release (docs/self-host.md#upgrading).")
+}
+
+/// The project's keys for prepare, by variable, and the services whose stored key does not open: those
+/// the grant names, or every stored key when `grant` is None (the old protocol). A PR from a fork never
+/// gets here: its code runs as the sandbox's user and could read them (docs/access.md).
+fn run_keys(grant: Option<&[String]>, stored: Vec<(String, String)>, open: impl Fn(&str) -> Result<String>) -> (serde_json::Map<String, Value>, Vec<String>) {
     let (mut keys, mut unopened) = (serde_json::Map::new(), vec![]);
-    if fork {
-        return (keys, unopened);
-    }
     for (name, sealed) in stored {
+        if grant.is_some_and(|g| !g.contains(&name)) {
+            continue;
+        }
         match open(&sealed) {
             Ok(key) => {
                 keys.insert(name, Value::String(key));
@@ -660,6 +681,19 @@ fn run_keys(fork: bool, stored: Vec<(String, String)>, open: impl Fn(&str) -> Re
         }
     }
     (keys, unopened)
+}
+
+/// The policy as the worker hands it to the runner: its grant only names services of its own access list,
+/// so a runner given it cannot be led to use a key for a service the approved list does not describe. The
+/// keys the worker writes are the grant's and nothing else (`run_keys`).
+fn granted_only(policy: &Value) -> Value {
+    let listed: Vec<&str> = policy["access"].as_array().map(|a| a.iter().filter_map(|e| e["name"].as_str()).collect()).unwrap_or_default();
+    let mut policy = policy.clone();
+    let grant: Vec<Value> = policy["grant"].as_array().map(|g| g.iter().filter(|n| n.as_str().is_some_and(|n| listed.contains(&n))).cloned().collect()).unwrap_or_default();
+    if policy.is_object() {
+        policy["grant"] = Value::Array(grant);
+    }
+    policy
 }
 
 /// Use the saved recipe only when the merged checkout has none. One run at a time recovers a
@@ -757,6 +791,27 @@ async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<
         if read.exit_code != Some(0) || tip.len() != 40 || !tip.chars().all(|c| c.is_ascii_hexdigit()) {
             bail!("could not read {} after fetching it: {}", run.base_ref, tail(&read.stdout, 300));
         }
+        // The server decides the run's keys from the files changed since the target commit it recorded when it
+        // queued the run, never from the commit read here, which the sandbox reports. The checkout must contain
+        // that commit, so the code tested is the code the keys were decided for: a newer target tip does; one
+        // without it (the target branch was rewritten, or the checkout does not answer truthfully) does not, and
+        // the PR is merged onto the recorded commit instead.
+        let tip = match run.access_base.as_deref().filter(|pin| *pin != tip) {
+            Some(pin) => {
+                let contains = sb.exec(&b.id, &format!("cd {} && git merge-base --is-ancestor {} {}", b.repo, q(pin), q(&tip)), 30).await?;
+                if contains.exit_code == Some(0) {
+                    tip
+                } else {
+                    let found = sb.exec(&b.id, &format!("git -C {} cat-file -e {}", b.repo, q(&format!("{pin}^{{commit}}"))), 30).await?;
+                    if found.exit_code != Some(0) && p.source.is_none() {
+                        git(cx, b, p, &format!("-C {} fetch --quiet origin {}", q(&b.repo), q(pin)), 600).await?;
+                    }
+                    cx.log(&format!("{} at {} does not contain {}, the target gespann recorded for this run: testing on {}", run.base_ref, cut(&tip, 12), cut(pin, 12), cut(pin, 12)));
+                    pin.to_string()
+                }
+            }
+            None => tip,
+        };
         if tip != run.base {
             cx.log(&format!("testing on {} at {}, newer than {} from GitHub", run.base_ref, &tip[..12], cut(&run.base, 12)));
             cx.ctx.db.update_run(run.id, &[("base", text(tip.clone()))])?;
@@ -771,7 +826,15 @@ async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<
         }
         Ok(tip)
     });
-    let context_fut = cx.jr.step("context", || async move {
+    let context_fut = context_step(cx, run);
+    let (base, c): (Result<String>, Result<Context>) = tokio::join!(merge_fut, context_fut);
+    let base = base?;
+    Ok((c?, base))
+}
+
+/// The context read to identify a previous server is reused during checkout.
+async fn context_step(cx: &Cx<'_>, run: &Run) -> Result<Context> {
+    cx.jr.step("context", || async move {
         let c = cx.ctx.ui.context(run.id).await?;
         // The issues the PR resolves set its goal. When GitHub does not list them, the tester judges from
         // diff and PR text alone, as for a PR without issues, and the run says so.
@@ -783,15 +846,97 @@ async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<
             cx.log(&format!("linked {}: {refs}", if c.issues.len() == 1 { "issue" } else { "issues" }));
         }
         Ok(c)
-    });
-    let (base, c): (Result<String>, Result<Context>) = tokio::join!(merge_fut, context_fut);
-    let base = base?;
-    Ok((c?, base))
+    })
+    .await
+}
+
+/// How a run hands the project's keys to the sandbox (`key_plan`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum KeyPlan {
+    /// A keyless project or a legacy fork. The sandbox gets no stored values.
+    Empty,
+    /// As before the approved key policy, because a part of this installation is older.
+    Legacy { why: String },
+    /// The approved key policy as the server answered it: the plans for the PR and for the base.
+    Policy { policy: Value },
+    Blocked { reason: String },
+}
+
+async fn key_plan(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<KeyPlan> {
+    cx.jr.step("keys.plan", || async {
+        if run.fork { cx.log("The PR comes from a fork. Its outside services run as fakes."); }
+        if cx.ctx.db.access_keys(p.id)?.is_empty() {
+            cx.log("This project has no stored keys.");
+            return Ok(KeyPlan::Empty);
+        }
+        let decide = async {
+            let policy = cx.ctx.ui.access_policy(run.id).await?;
+            let format = if policy.is_some() { crate::ui::ACCESS_FORMAT_NUMBER } else { context_step(cx, run).await?.access_format };
+            if policy.is_none() && format >= crate::ui::ACCESS_FORMAT_NUMBER {
+                bail!("missing policy on a server that implements it");
+            }
+            let installed = super::boxes::runner_of(cx, "install").await?;
+            if let Some(why) = installed.unknown.as_deref().filter(|_| format >= crate::ui::ACCESS_FORMAT_NUMBER) {
+                cx.log(&format!("could not establish which runner {} installs ({why}): this run gets the approved key policy, and a runner older than this worker uses no project key", installed.describe()));
+            }
+            match crate::runner::key_mode(format, &installed) {
+                crate::runner::KeyMode::Legacy(why) => {
+                    cx.log(&legacy_line(&why));
+                    Ok(if run.fork { KeyPlan::Empty } else { KeyPlan::Legacy { why } })
+                }
+                crate::runner::KeyMode::Policy => Ok(KeyPlan::Policy { policy: policy.ok_or_else(|| anyhow!("policy unavailable. Rerun the pull request."))? }),
+            }
+        };
+        let stop = || cx.stopped();
+        let decision: Result<KeyPlan> = tokio::select! {
+            biased;
+            () = crate::ui::stopped(&stop) => bail!("run cancelled during the key decision"),
+            result = tokio::time::timeout(Duration::from_secs(10), decide) =>
+                result.unwrap_or_else(|_| Err(crate::ui::PolicyError("timeout. Rerun the pull request.").into())),
+        };
+        match decision {
+            Ok(plan) => Ok(plan),
+            Err(e) if e.is::<crate::ui::MissingTarget>() || stop() => Err(e),
+            Err(e) => {
+                let detail = e.downcast_ref::<crate::ui::PolicyError>().map_or("server unavailable. Rerun the pull request.", |reason| reason.0);
+                Ok(KeyPlan::Blocked { reason: format!("gespann could not read which keys this pull request may use: {detail}") })
+            }
+        }
+    }).await
+}
+
+/// False when the policy failure ended this run. The server's durable publication queue
+/// reports its saved result, even if the server was unreachable throughout the decision.
+pub(super) async fn key_preflight(cx: &Cx<'_>, p: &Project, run: &Run, started: bool) -> Result<bool> {
+    // A test an older worker started has its keys already, handed out the old way, and no journaled plan.
+    // Deciding now could end a running test for a policy that never applied to it: keep the old way, also
+    // for a repair attempt.
+    if started && cx.ctx.db.step_get(cx.job.id, "keys.plan")?.is_none() {
+        let why = "the test was started by an older worker".to_string();
+        let plan = if run.fork || cx.ctx.db.access_keys(p.id)?.is_empty() { KeyPlan::Empty } else { KeyPlan::Legacy { why: why.clone() } };
+        if matches!(plan, KeyPlan::Legacy { .. }) {
+            cx.log(&legacy_line(&why));
+        }
+        cx.ctx.db.step_put(cx.job.id, "keys.plan", &serde_json::to_string(&plan)?)?;
+        return Ok(true);
+    }
+    let KeyPlan::Blocked { reason } = key_plan(cx, p, run).await? else { return Ok(true); };
+    let verdict = json!({"verdict":"BLOCKED", "summary":reason, "checks":[{"expect":"Read project key policy", "result":"blocked", "observed":reason}], "proof":[]});
+    let judged = json!({"outcome":"BLOCKED", "problems":[], "verdict":verdict});
+    let dir = std::path::Path::new(&cx.ctx.cfg.data_dir).join("runs").join(run.id.to_string());
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("verdict.json"), serde_json::to_vec_pretty(&verdict)?)?;
+    cx.ctx.db.block_for_policy(cx.job, run.id, &judged.to_string(), p.source.is_none())?;
+    cx.log(&reason);
+    Ok(false)
 }
 
 #[derive(Debug, Deserialize)]
 struct Prepared {
     ok: bool,
+    #[serde(rename = "accessNotice")]
+    access_notice: Option<String>,
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
@@ -817,7 +962,11 @@ fn plan_snapshot(raw: &str) -> Option<Value> {
 
 /// Keep observed plans in the job journal so a takeover or a missing final file cannot erase them.
 async fn read_tester(cx: &Cx<'_>, b: &Sbx, live_run: Option<i64>, file: &str, key: &str, attempt: u32) -> Result<()> {
-    let raw = cx.sb().read_file(&b.id, file).await.ok().flatten();
+    let raw = cx.sb().read_file(&b.id, file).await.ok().flatten().and_then(|raw| {
+        let mut progress: Value = serde_json::from_str(&raw).ok()?;
+        cx.jr.json(&mut progress, "progress");
+        Some(progress.to_string())
+    });
     if let Some(plan) = raw.as_deref().and_then(plan_snapshot) {
         let (db, job_id) = (&cx.ctx.db, cx.jr.job_id);
         let mut observed: Vec<Value> = db.step_get(job_id, key)?.map(|raw| serde_json::from_str(&raw)).transpose()?.unwrap_or_default();
@@ -843,8 +992,10 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let k = |s: &str| format!("a{n}.{s}");
     let (mut recording, mut retest) = (false, false);
     let mut error = None;
+    let mut relay_fault = false;
     if let Err(e) = attempt_tester(cx, p, run, b, gid, dir, pr, n, data, claims, settled, &mut recording, &mut retest).await {
         cx.log(&format!("✗ {e:#}"));
+        relay_fault = crate::model_relay::is_fault(&e);
         let e = cut(&cx.public(&format!("{e:#}")), 4000);
         // The test on the base branch only says why it could not confirm a mark; the run's error stays the PR's.
         if claims.is_some() {
@@ -905,6 +1056,10 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     if cx.stopped() {
         return Ok(Attempt::failed(clean));
     }
+    // The model relay failed under the tester: what it got to is no verdict on the PR.
+    if relay_fault {
+        return Ok(Attempt { error, ..Attempt::failed(clean) });
+    }
     if let Err(e) = saved_plan {
         cx.log(&format!("✗ could not preserve the tester's plan for verdict validation: {e:#}"));
         let error = "Could not preserve the tester's plan for verdict validation.";
@@ -916,12 +1071,13 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let parsed: Option<Result<Value>> = result.map(|r| Ok(serde_json::from_str(&r)?));
     let timing = parsed.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r.get("timing"));
     if let Some(raw) = timing.and_then(|t| t["events"].as_str()) {
-        crate::timing::sandbox_events(raw, n);
+        crate::timing::sandbox_events(raw, n, cx.jr.clone());
     }
     if !timing.is_some_and(|t| t["complete"] == true) {
         crate::timing::incomplete();
     }
-    let judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
+    let mut judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
+    if let Some(judged) = &mut judged { cx.jr.json(judged, "judged"); }
     crate::timing::verdict_checks(n, judged.as_ref());
     let mut videos = None;
     // A job taken over from an orchestrator that still made them alongside finish: made already.
@@ -1134,20 +1290,47 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     // once: a takeover attaches to the running prepare, which has taken the file already.
     let keys_file = format!("{dir}/keys.json");
     let keys_file = &keys_file;
-    // Always written, `{}` without keys: without `--keys` prepare would take keys from the sandbox's own environment.
-    // A PR from a fork gets `{}` and `--fork`: every outside service runs as a fake.
+    // Always pass --keys so prepare never takes credentials from the sandbox environment.
+    // A fork can receive missing-coverage information, but never a stored key.
     cx.jr
         .step(&k("keys"), || async move {
-            let stored = if run.fork { vec![] } else { db.access_keys(p.id)? };
-            let (keys, unopened) = run_keys(run.fork, stored, |sealed| crate::codex::open(&cx.ctx.cfg.session_secret, sealed));
-            if run.fork {
-                cx.log("the PR comes from a fork: it never gets the project's keys, every outside service runs as a fake");
-            }
+            let open = |sealed: &str| cx.ctx.cfg.open_stored_secret(sealed);
+            // Decided before the run took its sandbox (`key_plan`); journaled, so this reads it back.
+            let (payload, unopened) = match key_plan(cx, p, run).await? {
+                KeyPlan::Empty if run.fork => (json!({}), vec![]),
+                KeyPlan::Empty => (json!({ "noStoredKeys": true }), vec![]),
+                KeyPlan::Legacy { .. } => {
+                    let (keys, unopened) = run_keys(None, db.access_keys(p.id)?, open);
+                    cx.jr.remember_output(keys.values().filter_map(Value::as_str))?;
+                    (Value::Object(keys), unopened)
+                }
+                KeyPlan::Policy { policy } => {
+                    let policy = granted_only(&policy[if claims.is_some() { "base" } else { "pr" }]);
+                    let grant: Vec<String> = serde_json::from_value(policy["grant"].clone()).unwrap_or_default();
+                    let stored = if run.fork || grant.is_empty() { vec![] } else { db.access_keys(p.id)? };
+                    let (keys, unopened) = run_keys(Some(&grant), stored, open);
+                    cx.jr.remember_output(keys.values().filter_map(Value::as_str))?;
+                    let payload = if run.fork && policy["withheld"].as_array().is_none_or(Vec::is_empty) { json!({}) } else { json!({ "policy": policy, "keys": keys }) };
+                    (payload, unopened)
+                }
+                KeyPlan::Blocked { reason } => bail!("{reason}"),
+            };
             for name in unopened {
                 cx.log(&format!("✗ the key for {name} cannot be opened; that service runs as a fake. Store it again on the Setup page."));
             }
-            sb.exec(&b.id, &format!("umask 077 && : > {}", q(keys_file)), 30).await?;
-            sb.write_file(&b.id, keys_file, Value::Object(keys).to_string().as_bytes()).await?;
+            // A run cancelled or superseded meanwhile gets no key.
+            if cx.stopped() {
+                bail!("the run was cancelled before its keys were handed over");
+            }
+            let path = q(keys_file);
+            let created = sb.exec(&b.id, &format!("rm -f {path} && (umask 077 && set -C && : > {path})"), 30).await?;
+            if created.exit_code != Some(0) {
+                bail!("could not create the private project access file; check sandbox storage and rerun");
+            }
+            if cx.stopped() {
+                bail!("the run was cancelled before its keys were handed over");
+            }
+            sb.write_file(&b.id, keys_file, payload.to_string().as_bytes()).await?;
             Ok(())
         })
         .await?;
@@ -1164,6 +1347,9 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
     let prep = prep?;
     let prepared = last_json::<Prepared>(&prep.tail);
+    if let Some(notice) = prepared.as_ref().and_then(|p| p.access_notice.as_ref()) {
+        cx.log(notice);
+    }
     let (url, mirror) = match &prepared {
         Some(Prepared { ok: true, url: Some(url), mirror, .. }) => (url.clone(), mirror.clone()),
         _ => bail!("the copy did not come up: {}", prepared.and_then(|l| l.error).unwrap_or_else(|| tail(&prep.tail, 800))),
@@ -1285,13 +1471,25 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         }
     }.boxed();
     let agent = agent_for(cx, p).await?;
-    let command = agent_exec(b, &format!("{dir}/work/prompt.txt"), &format!("{dir}/work/last.txt"), &format!("{dir}/work/codex.jsonl"), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
-    let tester_key = k("tester");
-    // The tester's limit grows with the screen sizes: in a fork run its access-only sign-in has to outlast it.
+    // Keep the agent's expected paths, but discard transcripts that have no consumer.
+    let last_file = format!("{dir}/work/last.txt");
+    let transcript = format!("{dir}/work/codex.jsonl");
+    let sinks = sb.exec(&b.id, &format!("ln -sf /dev/null {} && ln -sf /dev/null {}", q(&last_file), q(&transcript)), 30).await?;
+    if sinks.exit_code != Some(0) {
+        bail!("could not prepare the tester's transcript files: {}", sinks.stderr.trim());
+    }
     if claims.is_none() { crate::timing::planning(n); }
-    let tester = with_agent_for(cx.ctx, &cx.jr, &k("signin"), p.owner_id, cx.sb(), &b.id, &agent, (minutes * 60_000.0).ceil() as i64, &tester_key, || {
-        cx.jr.long(sb, &b.id, &tester_key, &command, Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: Some(&tick), done: None })
-    })
+    let tester = agent_step(
+        cx,
+        b,
+        p.owner_id,
+        &agent,
+        &k("signin"),
+        &k("tester"),
+        [&format!("{dir}/work/prompt.txt"), &last_file, &transcript],
+        "medium",
+        Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: Some(&tick), done: None },
+    )
     .await;
     tick(String::new()).await;
     if recording {
@@ -1386,16 +1584,16 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     }
     let valid = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     // A tester's file must not replace an image of the PR or its issues on the server.
-    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json" || f == PROXY_EVENTS)).collect();
+    let all: Vec<String> = small.into_iter().filter(|f| valid(f) && !is_given(f) && (is_image(f) || is_video(f) || f == "verdict.json" || f == PROXY_EVENTS) ).collect();
     // The GIF of the tester's path is no screenshot: it never stands in for one.
     let images: Vec<String> = all.iter().filter(|f| is_image(f) && *f != GIF).cloned().collect();
     let thumbs = if dedupe && !images.is_empty() { sb.exec(&b.id, &format!("cd {} && {{ {}; }}", q(out), thumb_command(&images)), 120).await.ok() } else { None };
-    let alias = same_screens(&parse_thumbs(thumbs.as_ref().map_or("", |t| t.stdout.as_str())));
-    if !alias.is_empty() {
-        cx.log(&format!("{} of {} screenshots show the same screen as another one; kept one of each", alias.len(), images.len()));
+    let duplicate = same_screens(&parse_thumbs(thumbs.as_ref().map_or("", |t| t.stdout.as_str())));
+    if !duplicate.is_empty() {
+        cx.log(&format!("{} of {} screenshots show the same screen as another one; kept one of each", duplicate.len(), images.len()));
     }
     // The recording first, then its GIF: the run's main proof must not fall behind a long list of screenshots.
-    let mut names: Vec<String> = all.into_iter().filter(|f| !alias.contains_key(f)).collect();
+    let mut names: Vec<String> = all.iter().filter(|f| !duplicate.contains_key(*f)).cloned().collect();
     // The repaired verdict may still report checks from the first attempt.
     if out != first_out {
         let first_events = format!("{first_out}/{PROXY_EVENTS}");
@@ -1409,6 +1607,21 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     names.sort_by_key(|f| (!is_video(f), f != GIF));
     let dir = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
     std::fs::create_dir_all(&dir)?;
+    // Derive a collision-resistant public name before persisting an alias or a manifest.
+    let public_name = |name: &str| {
+        let filtered = cx.jr.text(name);
+        if filtered == name { return name.to_owned(); }
+        use sha2::{Digest, Sha256};
+        let suffix = name.rsplit('.').next().unwrap_or("bin");
+        let digest = Sha256::digest(format!("{}:{}:{name}", cx.ctx.cfg.session_secret, run.id).as_bytes());
+        format!("proof-{}.{}", hex::encode(&digest[..12]), suffix)
+    };
+    let mut alias = BTreeMap::new();
+    for name in &all {
+        let kept = public_name(duplicate.get(name).unwrap_or(name));
+        let from = cx.jr.text(name);
+        if from != kept { alias.insert(from, kept); }
+    }
     let downloads: Vec<(String, Result<Vec<u8>>)> = stream::iter(names.iter().take(MAX_FILES).cloned())
         .map(|f| async move {
             let path = if f == FIRST_PROXY_EVENTS { format!("{first_out}/{PROXY_EVENTS}") } else { format!("{out}/{f}") };
@@ -1421,9 +1634,23 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     let mut saved = vec![];
     for (f, res) in downloads {
         // The downloadable verdict.json names the kept screenshots, as the reported verdict does.
-        let res = res.map(|bytes| if f == "verdict.json" { aliased_verdict(&bytes, &alias).unwrap_or(bytes) } else { bytes });
-        match res.and_then(|bytes| Ok(std::fs::write(format!("{dir}/{f}"), bytes)?)) {
-            Ok(()) => saved.push(f),
+        let res = res.and_then(|bytes| match f.as_str() {
+            "verdict.json" => {
+                let mut verdict: Value = serde_json::from_slice(&bytes)?;
+                cx.jr.json(&mut verdict, "verdict");
+                let filtered = serde_json::to_vec(&verdict)?;
+                Ok(aliased_verdict(&filtered, &alias).unwrap_or(filtered))
+            }
+            PROXY_EVENTS | FIRST_PROXY_EVENTS => {
+                let raw = std::str::from_utf8(&bytes)?;
+                let filtered = cx.jr.text(raw).into_bytes();
+                Ok(filtered)
+            }
+            _ => Ok(bytes),
+        });
+        let filename = public_name(&f);
+        match res.and_then(|bytes| Ok(std::fs::write(format!("{dir}/{filename}"), bytes)?)) {
+            Ok(()) => saved.push(filename),
             Err(e) => cx.log(&format!("could not copy {f}: {e:#}")),
         }
     }
@@ -1435,17 +1662,49 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     Ok(Collected { complete, files: saved, alias })
 }
 
-/// The server now has the proof: the sandbox's copy of it goes, of both attempts, and a recording a
-/// video script moved to `work` and left there (cut off, or clips only). The work folders stay; their
-/// state.json says what may still be up.
-async fn drop_proof(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
+/// Before using the slot for a new run, reclaim old, torn-down run directories. The
+/// current attempt directories stay intact even when recovering after a worker restart.
+async fn prune_runs(cx: &Cx<'_>, b: &Sbx, active: [&str; 3]) -> Result<()> {
+    let [first, again, base] = active.map(q);
+    let command = format!("node -e {} {} {first} {again} {base}", q(include_str!("prune-runs.cjs")), q(&b.gespann));
+    let r = cx.sb().exec(&b.id, &with_env(b, &command), 30).await?;
+    match r.exit_code {
+        Some(0) => Ok(()),
+        Some(3) => {
+            cx.log(LOW_DISK);
+            Ok(())
+        }
+        _ => bail!("the cleanup script failed: {}", tail(&format!("{}{}", r.stdout, r.stderr), 400)),
+    }
+}
+
+/// The sandbox disk stays almost full after old run data went: a warning, the run goes on.
+const LOW_DISK: &str = "warning: the sandbox disk has less than 128 MiB free, even after old run data was removed. The run goes on; if it fails for lack of space, the sandbox disk needs more space: on a self-hosted instance, check the sandbox's disk; on app.gespann.app, contact support.";
+
+/// The server now has the proof: the sandbox's copy of it goes, of both attempts, with the bulky data (the
+/// tester's transcript, logs, a raw recording) and every other private run file. Only state.json stays in
+/// each work folder: it says what may still be up and what a worker that takes over needs. Symlinked run
+/// folders are skipped. Also run when the job's slots are released, where a failure retires the sandbox.
+pub(super) async fn drop_proof(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
     cx.jr
-        .step("drop", || async move {
+        // One step per sandbox: a job that holds several cleans each of them.
+        .step(&format!("drop.{}", b.id), || async move {
             let (first, again) = gespann_ids(run);
-            let ids = [first, again, base_id(run)];
-            let outs = ids.iter().map(|id| format!("{}/runs/{id}/out", b.gespann)).collect::<Vec<_>>().join(" ");
-            let raws = ids.iter().map(|id| format!("{}/runs/{id}/work/recording.raw.mp4", b.gespann)).collect::<Vec<_>>().join(" ");
-            let _ = cx.sb().exec(&b.id, &format!("rm -rf {outs} {raws}"), 120).await;
+            let root = q(&format!("{}/runs", b.gespann));
+            let dirs = [first, again, base_id(run)].iter().map(|id| q(id)).collect::<Vec<_>>().join(" ");
+            let command = format!(r#"set -e
+if [ -L {root} ] || [ ! -d {root} ]; then exit 0; fi
+cd {root}
+for d in {dirs}; do
+    if [ -L "$d" ] || [ -L "$d/work" ] || [ ! -d "$d" ]; then continue; fi
+    rm -rf -- "$d/out"
+    rm -f -- "$d/work/codex.jsonl" "$d/work/recording.raw.mp4" "$d"/work/*.log
+    [ ! -d "$d/work" ] || find "$d/work" -mindepth 1 -maxdepth 1 ! -name state.json -exec rm -rf {{}} +
+done"#);
+            let r = cx.sb().exec(&b.id, &command, 120).await?;
+            if r.exit_code != Some(0) {
+                bail!("could not clean private run files");
+            }
             Ok(())
         })
         .await
@@ -1556,14 +1815,29 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_run_gets_no_keys() {
+    fn the_policy_handed_to_the_runner_grants_only_services_it_lists() {
+        assert!(legacy_line("x").starts_with("key rules from the pull request still apply in this run"));
+        let policy = json!({ "access": [{ "name": "SHOP_KEY", "proxy": { "upstream": "https://api.openai.com/v1" } }], "grant": ["SHOP_KEY", "OTHER_KEY"], "uses": [] });
+        let given = granted_only(&policy);
+        assert_eq!(given["grant"], json!(["SHOP_KEY"]));
+        assert_eq!(given["access"], policy["access"], "the hosts come from the approved list unchanged");
+        assert_eq!(granted_only(&json!({ "access": [], "grant": ["X"] }))["grant"], json!([]));
+        assert_eq!(granted_only(&json!({}))["grant"], json!([]));
+    }
+
+    #[test]
+    fn only_granted_keys_are_opened() {
         let stored = || vec![("MAC_PROVIDER_TOKEN".to_string(), "sealed-mac".to_string()), ("BROKEN".to_string(), "bad".to_string())];
         let open = |s: &str| if s == "bad" { bail!("does not open") } else { Ok(format!("key-of-{s}")) };
-        let (keys, unopened) = run_keys(false, stored(), open);
+        let (keys, unopened) = run_keys(Some(&["MAC_PROVIDER_TOKEN".into(), "BROKEN".into()]), stored(), open);
         assert_eq!(Value::Object(keys), json!({ "MAC_PROVIDER_TOKEN": "key-of-sealed-mac" }));
         assert_eq!(unopened, ["BROKEN"]);
-        let (keys, unopened) = run_keys(true, stored(), |_| panic!("a fork run opens no key"));
+        let (keys, unopened) = run_keys(Some(&[]), stored(), |_| panic!("an empty grant opens no key"));
         assert!(keys.is_empty() && unopened.is_empty());
+        // The old protocol: every stored key, as a worker before the approved key policy handed them out.
+        let (keys, unopened) = run_keys(None, stored(), open);
+        assert_eq!(Value::Object(keys), json!({ "MAC_PROVIDER_TOKEN": "key-of-sealed-mac" }));
+        assert_eq!(unopened, ["BROKEN"]);
     }
 
     #[test]
