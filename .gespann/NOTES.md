@@ -204,14 +204,17 @@ On revisions that look up visibility at job admission, choose **Change for next 
 ### GitHub fixture repository access
 
 Cells list REST metadata / REST content reads / HTTPS Git / GraphQL linked issues / GraphQL draft writes.
+The old REST name follows the transfer to the current repository. Those rows list metadata and content reads only.
 The GraphQL probe uses HTTP 404/403 for missing targets and denied writes, which GitHub can also report in the GraphQL errors array. A denied draft write on a visible repository is forbidden.
-For Git, the product sends a scoped checkout credential. It uses user tokens for sign-in and installation listings, so the personal Git and draft-write cases describe GitHub permissions and are outside the copy's product paths.
+For Git, the product sends a scoped checkout credential. It uses user tokens for sign-in and installation listings, so the personal Git and draft-write cases describe GitHub permissions and are outside the copy's product paths. The personal draft cells apply to non-authors. A PR author can also change its draft state with suitable token permissions and continued access.
 Public visibility does not grant installation listings, scoped checkout token issuance, or write access.
 
 | Repository | Anonymous | Installation with repo | Installation without repo (including after transfer/removal) | Suspended / deleted installation token | Collaborator | Removed collaborator |
 | --- | --- | --- | --- | --- | --- | --- |
 | Public | OK / OK / OK / 403 / 403 | OK / OK / OK / OK / OK | OK / OK / OK / OK / 403 | 403 / 403 / 401 / 403 / 403 (suspended), 401 throughout (deleted) | OK / OK / OK / OK / write required | OK / OK / OK / OK / 403 |
 | Private | 404 / 404 / 401 / 403 / 403 | OK / OK / OK / OK / OK | 404 / 404 / 404 / 404 / 404 | 403 / 403 / 401 / 403 / 403 (suspended), 401 throughout (deleted) | OK / OK / OK / OK / write required | 404 / 404 / 404 / 404 / 404 |
+| Public (old REST name) | OK / OK | OK / OK | OK / OK | 403 / 403 (suspended), 401 / 401 (deleted) | OK / OK | OK / OK |
+| Private (old REST name) | 404 / 404 | OK / OK | 404 / 404 | 403 / 403 (suspended), 401 / 401 (deleted) | OK / OK | 404 / 404 |
 
 
 The seeded Codex account has an expired invented access token and a fixture refresh token. Before the first fork agent step, the production orchestrator refreshes it in a separate login sandbox using the local Codex stand-in, stores the renewed sign-in, and sends only the access token to the fork sandbox. Device sign-ins use the same refreshable fixture. Set `CODEX_AUTH_JSON` to a real Codex auth.json to install the real CLI and use that account instead; this is reserved for changes to the Codex integration. Revisions without fork refresh support continue to use the fixture normally.

@@ -23,6 +23,7 @@ const password = "gespann-fixture-password";
 const installation = 501;
 const installationToken = "fixture-installation-token";
 const demoRepo = `${owner}/gespann-demo`;
+const originalDemoApi = `/repos/${demoRepo}`;
 const upstreamContext = "fixture/ci";
 const gateLabel = { id: 601, name: "gespann" };
 
@@ -172,21 +173,29 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   const tokenForInstallation = (id) => id === installation ? installationToken : `${installationToken}-${id}`;
   /*
    * Cells list REST metadata / REST content reads / HTTPS Git / GraphQL linked issues / GraphQL draft writes.
+   * Old-name rows cover only REST metadata and content, resolved against the current repository.
    * The fixture reports GraphQL missing targets and denied writes as HTTP 404/403.
    * GitHub can signal these denials in the GraphQL errors array.
    * Git checkout uses a scoped installation credential. The product uses user tokens
    * for sign-in and installation listings. Personal Git and draft writes are outside
-   * those product paths.
+   * those product paths. Personal draft cells apply to non-authors.
    * Public visibility does not grant installation listings, scoped checkout token issuance, or write access.
    * | Repository | Anonymous | Installation with repo | Installation without repo (including after transfer/removal) | Suspended / deleted installation token | Collaborator | Removed collaborator |
    * | --- | --- | --- | --- | --- | --- | --- |
    * | Public | OK / OK / OK / 403 / 403 | OK / OK / OK / OK / OK | OK / OK / OK / OK / 403 | 403 / 403 / 401 / 403 / 403 (suspended), 401 throughout (deleted) | OK / OK / OK / OK / write required | OK / OK / OK / OK / 403 |
    * | Private | 404 / 404 / 401 / 403 / 403 | OK / OK / OK / OK / OK | 404 / 404 / 404 / 404 / 404 | 403 / 403 / 401 / 403 / 403 (suspended), 401 throughout (deleted) | OK / OK / OK / OK / write required | 404 / 404 / 404 / 404 / 404 |
+   * | Public (old REST name) | OK / OK | OK / OK | OK / OK | 403 / 403 (suspended), 401 / 401 (deleted) | OK / OK | OK / OK |
+   * | Private (old REST name) | 404 / 404 | OK / OK | 404 / 404 | 403 / 403 (suspended), 401 / 401 (deleted) | OK / OK | 404 / 404 |
    */
   async function api(target, options = {}) {
     const url = new URL(target);
-    const path = url.pathname;
     const method = options.method ?? "GET";
+    // The injected fetch returns the result after following a repository transfer redirect.
+    if (url.origin === "https://api.github.com" && method === "GET" && demoPull.repo !== demoRepo &&
+        (url.pathname === originalDemoApi || url.pathname.startsWith(`${originalDemoApi}/`))) {
+      url.pathname = demoPull.apiRepo + url.pathname.slice(originalDemoApi.length);
+    }
+    const path = url.pathname;
     const data = options.body === undefined ? {} : JSON.parse(options.body);
 
     if (url.origin === "https://github.com" && path === "/login/oauth/access_token" && method === "POST") {
@@ -320,14 +329,14 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     if (pull === demoPull && method === "GET" && path === `${apiRepo}/pulls/46/files`) return json([{ filename: "operator-settings.mjs" }]);
     if (method === "GET" && path === `${apiRepo}/issues/42` && supportsReferences) return json({ body_html: imagesEnabled ? '<p>Expected design:</p><img alt="Expected demo page" src="https://fixture-images.gespann.invalid/target.png"><p>Before:</p><img alt="Old unrelated setup screen" src="https://fixture-images.gespann.invalid/before.png">' : "" });
     if (supportsBranches && method === "GET" && path === `${apiRepo}/branches`) {
-      if (scopedPull(pull) && process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
+      if (scopedPull(pull) && process.env.GITHUB_COMPARE_TOKEN) return fetch(url.href, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
       return json(Number(url.searchParams.get("page") ?? 1) === 1 ? [{ name: "main" }, { name: "release" }] : []);
     }
     if (method === "GET" && path === `${apiRepo}/pulls/42`) return json(pr);
     if (method === "GET" && path === `${apiRepo}/pulls/42/files`) return json([{ filename: "index.html" }, ...(providerChanged ? [{ filename: "provider-client.mjs" }] : [])]);
     const compare = path.slice(apiRepo.length).match(/^\/compare\/([a-f0-9]{40})\.\.\.([a-f0-9]{40})$/);
     if (method === "GET" && compare) {
-      if (scopedPull(pull) && process.env.GITHUB_COMPARE_TOKEN) return fetch(target, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
+      if (scopedPull(pull) && process.env.GITHUB_COMPARE_TOKEN) return fetch(url.href, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
       try { return json({ files: compareDemo(compare[1], compare[2]) }); }
       catch { return json({ message: "Not Found" }, 404); }
     }

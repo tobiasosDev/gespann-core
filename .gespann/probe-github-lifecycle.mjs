@@ -15,9 +15,9 @@ const origin = "http://127.0.0.1:3000";
 const dir = mkdtempSync(join(tmpdir(), "fixture-lifecycle-"));
 try {
   writeFileSync(join(dir, "state.json"), JSON.stringify({ issueLinked: true }));
-  const createFixture = () => createGithubFixture(origin, {
+  const createFixture = (stateFile = join(dir, "state.json")) => createGithubFixture(origin, {
     head: "b".repeat(40), base: "a".repeat(40), quoteHeads: {}, scenarioHeads: {},
-  }, join(dir, "state.json"), {});
+  }, stateFile, {});
   const fixture = createFixture();
   const generateKey = () => generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
   const privateKey = generateKey();
@@ -53,8 +53,8 @@ try {
   const gitStatus = (token, repo) => checkout.gitStatus(
     token && `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`, repo,
   );
-  const visibility = async (value, repo = demo.full_name) => {
-    const result = await fixture.browser(new Request(`${origin}/fixture/github/visibility`, {
+  const visibility = async (value, repo = demo.full_name, current = fixture) => {
+    const result = await current.browser(new Request(`${origin}/fixture/github/visibility`, {
       method: "POST", headers: { origin }, body: new URLSearchParams({ action: "change", repo, visibility: value }),
     }), {});
     assert.equal(result.status, 303);
@@ -245,6 +245,38 @@ try {
   assert.equal((await appApi(tokenPath(503), jwt(), "POST")).status, 201);
   assert.equal(gitStatus(beforeDelete, transferredRepo), 401);
   assert.equal(gitStatus(await github.checkoutToken(503, demo.repo_id), transferredRepo), 200);
+
+  const signInOnly = createFixture(join(mkdtempSync(join(dir, "sign-in-only-")), "state.json"));
+  const client = signInOnly.github(settings);
+  await visibility("public", demo.full_name, signInOnly);
+  const transfer = await signInOnly.browser(new Request(`${origin}/fixture/github/lifecycle`, {
+    method: "POST", headers: { origin },
+    body: new URLSearchParams({ action: "transfer", account: user.login, "sign-in-only": "1" }),
+  }), { deliver: () => assert.fail("Sign-in-only transfer sent a webhook") });
+  assert.equal(transfer.status, 303);
+
+  for (const repo of [transferredRepo, demo.full_name]) {
+    const metadata = await client.asInstallation(501, "GET", `/repos/${repo}`);
+    assert.equal(metadata.id, demo.repo_id);
+    assert.equal(metadata.full_name, transferredRepo);
+    assert.equal(metadata.private, false);
+    const pull = await client.pull(501, repo, 42);
+    assert.equal(pull.number, 42);
+    assert.equal(pull.base.repo.full_name, transferredRepo);
+  }
+  await visibility("private", transferredRepo, signInOnly);
+  for (const repo of [transferredRepo, demo.full_name]) {
+    const path = `/repos/${repo}`;
+    await assert.rejects(client.asInstallation(501, "GET", path), { status: 404 });
+    await assert.rejects(client.pull(501, repo, 42), { status: 404 });
+    const metadata = await client.asInstallation(502, "GET", path);
+    assert.equal(metadata.id, demo.repo_id);
+    assert.equal(metadata.full_name, transferredRepo);
+    assert.equal(metadata.private, true);
+    const pull = await client.pull(502, repo, 42);
+    assert.equal(pull.number, 42);
+    assert.equal(pull.base.repo.full_name, transferredRepo);
+  }
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
