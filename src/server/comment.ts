@@ -1,5 +1,5 @@
 import { sizeFile, sizeOfFile } from "../verify/sizes.ts";
-import { preExisting, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
+import { preExisting, untestedFlagFix, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
 import type { TrackerIssueTitle } from "./tracker-policy.ts";
 import { VIEWPORTS, type Viewport } from "../verify/viewports.ts";
 
@@ -235,12 +235,18 @@ function stateMark(checks: Check[], flag: string, state: "off" | "on"): Status {
   return own.some((c) => c.result !== "not_applicable") ? MARK.pass : UNKNOWN;
 }
 
-/** One line per feature flag the PR touches: off (no user notices the PR) and on (the change works). */
+/**
+ * One line per feature flag the PR touches: off (no user notices the PR) and on (the change works). A flag the
+ * runner derived as untested (`untestedFlags`: never switched on, no valid exception) says so with its fix; a
+ * runner from before that rule writes no `untestedFlags`, and its flags read as it judged them.
+ */
 function flagLines(base: string, v: Verdict): string[] {
   return (v.flags ?? []).map((f) =>
     f.tested
       ? `- Feature flag \`${cell(f.flag, 60)}\`: off ${icon(base, stateMark(v.checks, f.flag, "off"))} behaves as before the PR · on ${icon(base, stateMark(v.checks, f.flag, "on"))} the change works`
-      : `- Feature flag \`${cell(f.flag, 60)}\`: not tested, ${cell(f.why ?? "", 160)}`,
+      : v.untestedFlags?.includes(f.flag)
+        ? `- Feature flag \`${cell(f.flag, 60)}\`: ${icon(base, MARK.blocked)} never switched on in the test copy, and no exception quoting the diff applies: ${cell(f.why ?? "", 160)}.<br>**Missing in the test copy:** ${untestedFlagFix(cell(f.flag, 60))}`
+        : `- Feature flag \`${cell(f.flag, 60)}\`: not tested, ${cell(f.why ?? "", 160)}`,
   );
 }
 
@@ -322,6 +328,8 @@ const cap = (s: string) => `${s[0]?.toUpperCase() ?? ""}${s.slice(1)}`;
 export function stopCause(error: string): { title: string; what: string } {
   const e = error.toLowerCase();
   const rerun = "then use Rerun on the run page";
+  const ssh = /^Sandbox cleanup on the (Linux SSH host \(SSH_HOST\)|macOS SSH host \(MACOS_SSH_HOST\)) failed/.exec(error)?.[1];
+  if (ssh) return { title: `Could not test: cleanup failed on the ${ssh}`, what: `Ask the operator to confirm cleanup on the SSH host, ${rerun}.` };
   if (/spending limit|test minutes|trial (has )?ended|billing/.test(e)) return { title: "Could not test: the plan's test minutes are used up", what: `Raise the spending limit or change the plan in gespann's Settings, ${rerun}.` };
   if (/sandbox|\bvm\b|out of memory|\boom\b|no space left|docker/.test(e)) return { title: "Could not test: the test machine failed", what: `This is usually brief: use Rerun on the run page. If it fails again, the run page shows the log.` };
   if (/codex|claude|openrouter|anthropic|openai|sign-?in|usage limit|rate limit|\b429\b|unauthori[sz]ed|\b401\b/.test(e)) return { title: "Could not test: the tester could not run", what: `Check the tester's sign-in and usage limit in gespann's Settings, ${rerun}.` };
@@ -499,6 +507,9 @@ export function renderComment(c: CommentInput): string {
   top.push(...compared.lines);
   const sideBySide = v ? flagShots(v, c) : { lines: [], shown: new Set<string>() };
   if (v?.flags?.length) top.push("", ...flagLines(base, v), ...sideBySide.lines);
+  // Neutral notes about the flags (a failed scan, a switch that restarted services): they change no outcome.
+  const flagNotes = v ? (c.judged?.flagNotes ?? []) : [];
+  if (flagNotes.length) top.push("", ...flagNotes.map((n) => `- Note: ${cell(n, 300)}`));
   const parts: Part[] = [{ lines: top }];
   if (inapplicable.length) parts.push({ lines: ["", "<h3>Not applicable</h3>", "", ...table(base, inapplicable)] });
 

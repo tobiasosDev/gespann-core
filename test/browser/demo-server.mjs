@@ -44,7 +44,7 @@ export const mergedDay = "2026-11-20";
 export const runTitle = "Show a welcome heading";
 export const releaseTitle = "What's new in gespann-demo";
 
-export async function startDemoServer() {
+export async function startDemoServer({ role = "manage" } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), "gespann-browser-"));
   const server = createServer();
   const config = loadConfig({ DATA_DIR: dataDir });
@@ -73,7 +73,7 @@ export async function startDemoServer() {
     const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
     const github = fixture.github({ ...githubAppSettings, privateKey });
     const owner = db.upsertUser({ github_id: user.id, login: user.login, name: user.name, avatar: user.avatar_url });
-    db.setRepos(owner.id, repoAccess);
+    db.setRepos(owner.id, repoAccess.map((repo) => ({ ...repo, role })));
     db.setCodex(owner.id, { codex_state: "connected", codex_account: "Local Codex fixture" });
     db.setPendingEmail(owner.id, "acceptance-tester@example.test");
     db.confirmEmail(owner.id, "acceptance-tester@example.test");

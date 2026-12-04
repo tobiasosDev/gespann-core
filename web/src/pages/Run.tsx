@@ -1,4 +1,5 @@
 import { Timeline } from "../components/Timeline.tsx";
+import { canRun } from "../api.ts";
 import { ChevronLeft, ChevronRight, CircleDot, Database, ExternalLink, Flag, Image, ListChecks, Play, Plug, RotateCw, SquareTerminal } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
 import { ago, api, attempt, changeLabel, duration, type Check, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
@@ -542,6 +543,28 @@ export function Run({ id }: { id: number }) {
         </Section>
       )}
 
+      {/* Flags never switched on, without a valid exception: they keep the run from passing (untestedFlags in src/verify/verdict.ts). */}
+      {v?.untestedFlags?.length ? (
+        <Section icon={<Flag className="size-4" />} title={v.untestedFlags.length === 1 ? "Feature flag never switched on" : "Feature flags never switched on"} count="blocks the result">
+          {v.untestedFlags.map((flag) => (
+            <p key={flag} className="pb-1 pl-6.5 text-small">
+              <Mono>{flag}</Mono>: {v.flags?.find((f) => f.flag === flag)?.why ?? "not tested"}.{" "}
+              <span className="text-muted-foreground">Missing in the test copy: add a flags.switch command to the recipe that switches {flag} on the copy.</span>
+            </p>
+          ))}
+        </Section>
+      ) : null}
+
+      {r.verdict?.flagNotes?.length ? (
+        <Section icon={<Flag className="size-4" />} title={r.verdict.flagNotes.length === 1 ? "Note on feature flags" : "Notes on feature flags"} count="does not change the result">
+          {r.verdict.flagNotes.map((n) => (
+            <p key={n} className="pb-1 pl-6.5 text-small text-muted-foreground">
+              {n}
+            </p>
+          ))}
+        </Section>
+      ) : null}
+
       {loose.length > 0 && (
         <Section icon={<Image className="size-4" />} title="Other screenshots" count={loose.length}>
           {items.map((it) =>
@@ -561,7 +584,7 @@ export function Run({ id }: { id: number }) {
               {fakes.map((a) => a.about).join(", ")}.{" "}
               {r.fork ? (
                 <>The PR comes from a fork, and gespann never hands the project's keys to code from a fork.</>
-              ) : (
+              ) : r.role !== "manage" ? "Ask a project manager to store a key." : (
                 <>
                   <Link to={`/projects/${r.project.id}/setup?access=${fakes[0]?.name ?? ""}`} className="text-info hover:underline">
                     Store a key
@@ -701,7 +724,8 @@ export function Run({ id }: { id: number }) {
               Pull request <ExternalLink className="size-3.5" />
             </LinkButton>
           )}
-          {!live && (
+          {!live && !canRun(r.role) && <span className="text-small text-muted-foreground">GitHub write access is required to rerun.</span>}
+          {!live && canRun(r.role) && (
             <Button
               size="sm"
               variant="outline"
@@ -762,6 +786,7 @@ export function Run({ id }: { id: number }) {
         <Card className="mb-4 px-4 py-3 text-body">{r.tracker_notice}</Card>
       )}
       {r.error && <Log text={r.error} className="mb-4 border-bad/40 text-bad" />}
+      {r.publicationError && <Log text={r.publicationError} className="mb-4 border-bad/40 text-bad" />}
       {r.verdict?.problems.length ? (
         <Card className="mb-4 border-bad/40">
           <CardHeader title="Verdict rejected" description="The tester's verdict broke the rules, so the run counts as FAIL." />

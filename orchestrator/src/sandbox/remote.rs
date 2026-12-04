@@ -349,3 +349,6 @@ impl Sandboxes for Remote {
         Duration::from_secs(self.info.poll_seconds.unwrap_or(0).min(60))
     }
 }
+
+#[cfg(test)]
+mod hosted_contract;

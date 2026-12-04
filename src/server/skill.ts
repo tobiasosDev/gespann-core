@@ -28,7 +28,7 @@ Opening a PR or pushing to it starts a gespann run (the check \`gespann/verify\`
 - Otherwise wait once with \`gh pr checks <pr> --watch\`. Do not write a polling loop.
 - On every wake, call \`get_run\` with repo and pr. Go on to step 2 only when its \`head\` is the commit you pushed and its \`status\` is \`done\`. A run that is \`queued\` or \`running\`, or one for an older commit, means wait again; another check may have woken you.
 - If gespann has no run of the PR yet, keep waiting: a first run can take a moment to appear. When every other check of the PR has finished and it still has no \`gespann/verify\` check, tell the user that no gespann test has appeared (gespann skips drafts and PRs outside the recipe's triggers); do not claim it passed. If an earlier commit was tested but yours started no run, call \`rerun\` once.
-- If the \`gespann/verify\` check says it waits for a maintainer, the PR comes from a fork by someone without access to the repository: gespann tests it only after a maintainer reads the change and comments \`/gespann test <full commit SHA>\` with the exact command the check names, again after each push (with \` anyway\` appended when gespann's scan says the commit looks malicious). \`rerun\` cannot start it. Tell the user and stop waiting.
+- If the \`gespann/verify\` check says it waits for a maintainer, the PR comes from a fork: gespann tests it only after a maintainer reads the change and comments \`/gespann test <full commit SHA>\` with the exact command the check names, again after each push (with \` anyway\` appended when gespann's scan says the commit looks malicious). \`rerun\` cannot start it. Tell the user and stop waiting.
 
 ## 2. Act on it
 
@@ -37,7 +37,7 @@ Read \`outcome\` and \`issues\` from \`get_run\`. Look at gespann's own problems
 - **PASS**: go to step 3.
 - **FAIL** (\`check_failed\`, \`goal_missed\`, \`target_missed\`): the tester saw the change not work, or not look like the target image in the PR or its issue (its \`proof\` names the target first, then the copy's screenshot). Read \`observed\`; when the text is not enough, look at the screenshot with \`get_run_file\`. Fix the cause in the product code, run the repo's own checks and push. The push starts a new run: back to step 1. After two fix rounds, stop and tell the user what is still open.
 - When you are sure the tester is wrong (it misread the PR or the app), do not change code to please it. Say so in step 3 and show the screenshot.
-- **BLOCKED** (\`check_blocked\`, \`goal_blocked\`): the tester could not test, mostly because the copy of the app lacks something (a fake service, seed data, a flag), not because of the PR. Never change product code to get around the test environment. If the cause looks transient (a timeout, a sandbox that did not start), call \`rerun\` once; otherwise report it.
+- **BLOCKED** (\`check_blocked\`, \`goal_blocked\`, \`flag_untested\`): the tester could not test, mostly because the copy of the app lacks something (a fake service, seed data, a flag), not because of the PR. Never change product code to get around the test environment. If the cause looks transient (a timeout, a sandbox that did not start), call \`rerun\` once; otherwise report it.
 - **pre_existing**: gespann ran it on the base branch without the PR and it failed there the same way. Mention it; fix it only when the PR is meant to.
 - **merge_conflict**: the PR was not tested. Resolve the conflict, push, back to step 1.
 - **SKIP**: the PR changes nothing gespann tests. Say so in one sentence.

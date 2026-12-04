@@ -14,7 +14,7 @@ use rusqlite::types::Value as Sql;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::boxes::{agent_for, agent_step, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_step, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, quarantine_teardown, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::repair::{keep_fixed, repair};
 use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
@@ -23,7 +23,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -252,7 +252,9 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         .step("started", || async move {
             let started = now();
             let progress = serde_json::to_string(&start_stage(&empty_progress(), Stage::Sandbox, &started, None))?;
-            db.update_run(run.id, &[("status", text("running")), ("started", text(started)), ("progress", text(progress))])?;
+            if !db.update_live_run(cx.job, &[("status", text("running")), ("started", text(started)), ("progress", text(progress))])? {
+                bail!("run was cancelled or its job was taken over before it could start");
+            }
             Ok(())
         })
         .await?;
@@ -403,7 +405,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     match (settled.as_ref().filter(|_| second.retest), second.judged.as_ref()) {
                         // The second test ran only what the copy blocked: the result is both tests' together.
                         (Some(s), Some(judged)) => {
-                            let merged = merge_settled(&s.verdict, judged);
+                            let merged = with_flag_notes(a.judged.as_ref(), Some(judged), merge_settled(&s.verdict, judged));
                             let outcome = merged["outcome"].as_str().unwrap_or("FAIL").to_string();
                             cx.note("a2.log.merged", &format!("verdict: {outcome}, both tests together")).await;
                             let (from, to, verdict) = (&format!("{first_dir}/out"), &format!("{again_dir}/out"), &merged["verdict"]);
@@ -419,8 +421,10 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                         _ => {
                             // A failure the first test found stays in the result, with its screenshots.
                             let combined = a.judged.as_ref().zip(second.judged.as_ref()).and_then(|(f, s)| combine(f, s));
+                            let first_judged = a.judged.take();
                             a = second;
-                            if let Some((judged, carried)) = combined {
+                            a.judged = a.judged.take().map(|j| with_flag_notes(first_judged.as_ref(), None, j));
+                            if let Some((judged, carried)) = combined.map(|(j, c)| (with_flag_notes(first_judged.as_ref(), a.judged.as_ref(), j), c)) {
                                 cx.log(&format!("verdict: FAIL, the second test ended {} but the first one found a fault in the change", a.outcome));
                                 let (from, to, files, verdict) = (&format!("{dir}/out"), &format!("{again_dir}/out"), &carried, &judged);
                                 // Once: after a takeover the sandbox's proof may already be gone.
@@ -483,8 +487,8 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
             }
             let error = db.run(run.id)?.and_then(|r| r.error).filter(|e| !e.is_empty());
             let status = if error.is_some() && !has_verdict(judged.as_ref()) { "failed" } else { "done" };
-            db.update_run(
-                run.id,
+            let saved = db.update_live_run(
+                cx.job,
                 &[
                     ("status", text(status)),
                     ("outcome", opt_text(outcome)),
@@ -493,7 +497,12 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     ("finished", text(now())),
                 ],
             )?;
-            Ok(())
+            // The verdict may already be durable when a restart interrupts the journal write.
+            if saved || (db.owns_job(cx.job)? && db.run(run.id)?.is_some_and(|r| r.status == status)) {
+                Ok(())
+            } else {
+                bail!("run was cancelled or its job was taken over before its verdict could be saved");
+            }
         })
         .await?;
     // Without a recipe to keep, the sandbox goes before the report: the next job may want it.
@@ -613,10 +622,10 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
         }
         let dir = format!("{}/runs/{id}", b.gespann);
         let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {head} --base {} --run {id} --dir {dir} --wait 0", b.repo, b.recipe, run.pr, run.base));
-        match long(cx, b, &format!("stop.{id}"), &command, Duration::from_secs(20 * 60), &never).await {
-            Ok(r) if r.exit_code == Some(0) => {}
-            Ok(r) => cx.log(&format!("✗ the copy did not go down cleanly: {}", tail(&r.tail, 800))),
-            Err(e) => cx.log(&format!("could not take the copy down: {e:#}")),
+        let result = long(cx, b, &format!("stop.{id}"), &command, Duration::from_secs(20 * 60), &never).await.and_then(|r| confirm_teardown(&r, Some(&id)));
+        if let Err(e) = result {
+            quarantine_teardown(cx, b, &command, Some(&id))?;
+            cx.log(&format!("✗ the copy did not go down cleanly: {e:#}"));
         }
     }
     stop_sandbox(cx, b).await;
@@ -887,6 +896,8 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let clean = match confirm_teardown(&fin, Some(gid)) {
         Ok(()) => true,
         Err(e) => {
+            let retry = command.strip_suffix(" --wait 600").map(|base| format!("{base} --wait 0"));
+            quarantine_teardown(cx, b, retry.as_deref().unwrap_or(&command), Some(gid))?;
             cx.log(&format!("✗ {e:#}"));
             false
         }

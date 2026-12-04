@@ -107,6 +107,59 @@ test("a PR that changes the service's code runs against the real service; the ke
   assert.deepEqual(f.judged.access, [{ name: "MAC_PROVIDER_TOKEN", about: "Mac sandbox provider", real: true, why: "the PR changes orchestrator/src/sandbox/macos.rs; a feature-flag switch ran without the key, so checks after it may have used the fake" }]);
 });
 
+// The note says when a service gespann started exited (while the switch command ran, or after it), never that the
+// switch stopped it: gespann sees the exit, not its cause (batch-89 D4). It appears exactly when such an exit was seen.
+const MODES = ["leaves the services alone", "restarts a service", "stops a service after it returns", "fails while a service exits", "runs while something else stops a service"] as const;
+for (const mode of MODES) test(`a flag switch that ${mode} keeps the result; a note says only when a service exited`, async () => {
+  const c = repo("orchestrator/src/sandbox/macos.rs");
+  const r = parseRecipe(recipe(ACCESS));
+  r.services.push({ name: "cache", run: "echo $$ > cache.pid; exec sleep 60", ready: "test -s cache.pid", readyTimeout: 5 });
+  if (mode === "restarts a service") r.flags!.switch = 'kill "$(cat cache.pid)"';
+  if (mode === "stops a service after it returns") r.flags!.switch = '(sleep 0.3; kill "$(cat cache.pid)") >/dev/null 2>&1 &';
+  if (mode === "fails while a service exits") r.flags!.switch = 'kill "$(cat cache.pid)"; exit 3';
+  if (mode === "runs while something else stops a service") r.flags!.switch = "sleep 1";
+  assert.ok((await prepare(c, r, [], keysFile(c))).ok);
+  // batch-89 D4: the test harness, not the switch, stops the cache while the switch command sleeps.
+  const other = mode === "runs while something else stops a service" ? setTimeout(() => process.kill(Number(readFileSync(join(c.root, "cache.pid"), "utf8")), "SIGTERM"), 300) : undefined;
+  const switched = await switchFlag(c, r, "new-cart", "on");
+  clearTimeout(other);
+  assert.equal(switched.ok, mode !== "fails while a service exits");
+  const during = {
+    "restarts a service": "While the command switching the feature flag new-cart on ran, cache (started by gespann) exited or restarted, so the flag states may not have run against the same services.",
+    "runs while something else stops a service": "While the command switching the feature flag new-cart on ran, cache (started by gespann) exited or restarted, so the flag states may not have run against the same services.",
+    "fails while a service exits": "While the failed command to switch the feature flag new-cart on ran, cache (started by gespann) exited or restarted, so the flag states may not have run against the same services.",
+  }[mode as string];
+  if (during) assert.ok(switched.output.includes(`Note: ${during} Say so in your report, naming them.`), switched.output);
+  else assert.doesNotMatch(switched.output, /Note:/);
+  assert.doesNotMatch(switched.output, /switching new-cart on stopped|stopped or restarted cache/, "never says the switch stopped it");
+  if (mode === "stops a service after it returns") await new Promise((done) => setTimeout(done, 800));
+  const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+  for (const f of ["off.png", "on.png"]) writeFileSync(join(c.out, f), png);
+  const off = { expect: "[new-cart off] the cart looks as on main", observed: "same cart", result: "pass", proof: ["off.png"], flag: "new-cart", state: "off" };
+  const on = { expect: "[new-cart on] the new cart opens", observed: "it opens", result: "pass", proof: ["on.png"], flag: "new-cart", state: "on" };
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "s", checks: [off, on], flags: [{ flag: "new-cart", tested: true, how: "flags.switch" }], proof: ["off.png", "on.png"] }));
+  const f = await finish(c, r, 1000);
+  assert.deepEqual(f.judged.problems, []);
+  assert.equal(f.outcome, "PASS", "a note never changes the outcome");
+  assert.deepEqual(f.judged.verdict?.checks.map((x) => x.result), ["pass", "pass"]);
+  const later = mode === "stops a service after it returns" ? "After the command switching the feature flag new-cart on returned, cache (started by gespann) exited or restarted before the next switch or the end of the test, so the flag states may not have run against the same services." : undefined;
+  const expected = during ? [during] : later ? [later] : undefined;
+  assert.deepEqual(f.judged.flagNotes, expected);
+  const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["off.png", "on.png"], fileUrl: (x) => x, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
+  assert.equal(body.includes("- Note: "), !!expected);
+});
+
+test("a failed flag scan is named in the result", async () => {
+  const c = repo("web/src/pages/Run.tsx");
+  const r = parseRecipe(recipe(ACCESS));
+  assert.ok((await prepare(c, r, [], keysFile(c))).ok);
+  writeFileSync(join(c.work, "flag-changes.json"), "null\n");
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
+  const f = await finish(c, r, 1000);
+  assert.equal(f.outcome, "SKIP");
+  assert.match(f.judged.flagNotes?.join(" ") ?? "", /could not scan the PR diff for feature flags/);
+});
+
 test("every other PR runs against the fake, even when the machine's environment has the variable", async () => {
   const c = repo("web/src/pages/Run.tsx");
   const r = parseRecipe(recipe(ACCESS));
@@ -187,7 +240,7 @@ test("API: the owner stores a key sealed, the project shows only its end, and re
   const server = createApp({ config, db, github: () => { throw new Error("no github in this test"); }, githubReady: () => false });
   const owner = db.upsertUser({ github_id: 1, login: "tobi", name: "T", avatar: null });
   const mate = db.upsertUser({ github_id: 2, login: "mate", name: "M", avatar: null });
-  for (const u of [owner, mate]) db.setRepos(u.id, [{ repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  for (const u of [owner, mate]) db.setRepos(u.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
   db.createSession("o".repeat(64), owner.id);
   db.createSession("m".repeat(64), mate.id);
   const p = db.createProject({ owner_id: owner.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });

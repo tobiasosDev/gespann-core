@@ -73,13 +73,16 @@ request with a ten-second deadline. The durable outbox row schedules later attem
 | `POST /internal/jobs/:id/ended` | – | `{}` or 503 | The server module's `jobEnded`, once per job: `jobs.ended_noted` is set after it went through, so a second call does nothing; 503 when it failed (the orchestrator sends it again). |
 | `GET /internal/runs/:id/pull` | – | `{ "pull": { "state": "open"\|"closed", "merged": bool, "head": sha } \| null }` | The run's PR on GitHub; null when GitHub does not answer. |
 | `POST /internal/runs/:id/skip-closed` | – | `{ "skipped": bool }` | Under the PR lock: `skipClosedRuns` for this run when the PR is still merged or closed; `false` when it reopened or GitHub did not answer (the run goes ahead). |
-| `POST /internal/runs/:id/await-checks` | `{ "jobId" }` | `{ "step": "go"\|"later"\|"skipped" }` | The PR's other checks first (`awaitChecks`): `later` put the job back into the queue until `not_before`, `skipped` ended the run as SKIP (the orchestrator then ends the job unstarted). |
+| `POST /internal/runs/:id/ci-decision` | `{ "jobId", "protocol": 2 }` | `{ "kind": "go", "note"?: string }`, `{ "kind": "wait", "ms": number, "line": string }`, or `{ "kind": "skip", "reason": string, "blocked"?: true, "failed"?: CheckIdentity[] }` | Reads the other checks. The job owner applies the result under its lease: `blocked` saves BLOCKED instead of SKIP, `failed` the failed checks that CI recovery waits for. Without `"protocol": 2` it answers and acts like `/await-checks`. |
+| `POST /internal/runs/:id/await-checks` | `{ "jobId" }` | `{ "step": "go"\|"later"\|"skipped" }` | Previous worker protocol. The server applies waits and skips. Kept for one release. |
 | `POST /internal/runs/:id/check` | `{ "title", "summary" }` | `{}` | Moves the run's GitHub check to in progress with this text (nothing without a check). |
 | `POST /internal/projects/:id/git-token` | – | `{ "token" }` | A fresh installation token scoped to read the project's repository. |
 | `POST /internal/git-token/revoke` | `{ "token" }` | 204 | Revoke the checkout token after its Git command. |
 | `GET /internal/runs/:id/context` | – | `{ "prText", "issues": [{ref,title,url,body}], "issuesMd", "unread": string \| null }` | PR title and body as the tester reads them (`# title\n\nbody\n`), the issues it resolves, `issuesText(issues)`, and the note when GitHub did not list them. |
 | `POST /internal/runs/:id/report` | `{ "jobId", "judged": Judged \| null, "files": string[] }` | `{}` | Gate, check and PR comment for the run as the database has it now (outcome, error, conflict). Lines for the job log go into `jobId`'s log. |
 | `POST /internal/projects/:id/bundle` | – | `{ "file" }` | Lite only: `git -C <source> bundle create <DATA_DIR>/projects/<id>/source.bundle --branches` (written under a temporary name, then renamed), the file's absolute path. 409 for a GitHub project, 502 `{ "error" }` when git fails. |
+
+During a rolling upgrade, the worker uses `/await-checks` if `/ci-decision` returns 404. A worker that does not send `"protocol": 2` gets the `/await-checks` answer from `/ci-decision` as well: the server applies the wait or the skip (BLOCKED, failed checks) under that worker's claim and answers the same terminal result again when the worker retries. CI decisions therefore work with the server or the orchestrator upgraded first ([Upgrading](self-host.md#upgrading)).
 
 The orchestrator also writes `settings.orchestrator` = `{"kind","parallel","why","providers","instance","beat"}`
 every 10 s. `kind`, `parallel` and `why` are the default provider's (`SANDBOX_PROVIDER`); `providers` lists
@@ -145,6 +148,7 @@ prepares the environment (`auto_setup` skips projects with a `source`). The UI a
 |---|---|
 | `GET /internal/runs/:id/pull` | `{ "pull": null }` |
 | `POST /internal/runs/:id/skip-closed` | `{ "skipped": false }` |
+| `POST /internal/runs/:id/ci-decision` | `{ "kind": "go" }` |
 | `POST /internal/runs/:id/await-checks` | `{ "step": "go" }` |
 | `POST /internal/runs/:id/check` | `{}`, nothing sent |
 | `GET /internal/runs/:id/context` | `{ "prText": "# <title>\n\n<summary>\n", "issues": [], "issuesMd": "", "references": [], "unread": null }` |
@@ -235,3 +239,5 @@ It returns 503 while the queue is waiting or draining. With Docker: [self-host.m
 The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions. For fresh legacy runs, GitHub check recovery gives the previous server two minutes to finish its request. Recovery finds checks by the run URL, then publishes any verdict or cancellation already saved.
 
 Webhook deliveries for connected projects are stored before acknowledgement. Ordinary PR comments are ignored. Failed deliveries are retried after a restart. The server discards payloads when a delivery succeeds or runs out of retries, and keeps IDs for up to seven days to recognize redeliveries.
+
+A saved verdict queues publication to GitHub in the same SQLite transaction. The web service retries a failed check or PR update without holding a sandbox. The web service stops after 12 attempts or when GitHub permanently rejects the update. If publication stopped while the run was queued, finishing the run starts a fresh set of attempts for its verdict. The run page shows the error so an operator can resolve it and rerun the test.

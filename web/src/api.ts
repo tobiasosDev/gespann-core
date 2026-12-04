@@ -314,7 +314,12 @@ export interface AccessUse {
   why: string;
 }
 
+export type ProjectRole = "read" | "run" | "manage";
+
+export const canRun = (role: ProjectRole) => role === "run" || role === "manage";
+
 export interface ProjectDetail extends ProjectRow {
+  role: ProjectRole;
   /** Merge gate: a FAIL fails the check, and PRs with the label gespann stay drafts until they pass. */
   gate: number;
   /** Target images: images of the intended result in the PR or its issues are compared with the copy. */
@@ -440,10 +445,12 @@ export interface RunDetail extends RunRow {
   tracker_notice: string | null;
   spans: RunSpan[];
   timingPending: boolean;
+  role: ProjectRole;
+  publicationError?: string | null;
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string; source?: string | null };
-  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; proof: string[] } | null; problems: string[]; access?: AccessUse[]; data?: DataState[] } | null;
+  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null; problems: string[]; access?: AccessUse[]; data?: DataState[]; flagNotes?: string[] } | null;
   files: string[];
   token: string;
   progress: Progress | null;
@@ -455,7 +462,7 @@ export interface RunDetail extends RunRow {
 export interface RepoGroup {
   account: string;
   installation: number;
-  repos: { id: number; full_name: string; private: boolean; project: number | null }[];
+  repos: { id: number; full_name: string; private: boolean; canAdd: boolean | null; project: number | null }[];
 }
 
 export class ApiError extends Error {
@@ -552,6 +559,7 @@ export interface ReleaseContent {
 }
 
 export interface ReleaseDetail {
+  role: ProjectRole;
   id: number;
   project_id: number;
   start_day: string;

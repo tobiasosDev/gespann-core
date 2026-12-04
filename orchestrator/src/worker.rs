@@ -156,9 +156,13 @@ pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio
     } else {
         None // Isolated in-memory database in tests.
     };
+    if let Err(e) = reconcile_ssh_on_startup(&ctx) {
+        crate::log("error", &format!("could not reconcile SSH quarantines at startup: {e:#}"));
+    }
+
     // Holding the queue lock means the previous worker can no longer use its sign-in sandboxes.
     ctx.db.retire_abandoned_logins()?;
-    let sandbox_cleanup = tokio::spawn({
+    let allocation_cleanup = tokio::spawn({
         let (ctx, shutdown) = (ctx.clone(), shutdown.clone());
         async move {
             let mut every = tokio::time::interval(Duration::from_secs(60));
@@ -203,6 +207,20 @@ pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = crate::codex::sweep_doomed(&ctx) => {}
+                }
+            }
+        }
+    });
+    let sandbox_cleanup = tokio::spawn({
+        let ctx = ctx.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            let mut every = tokio::time::interval(Duration::from_secs(60));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = every.tick() => crate::jobs::sweep_sandboxes(&ctx).await,
                 }
             }
         }
@@ -290,16 +308,39 @@ pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio
     // sandbox host, and the next orchestrator attaches to them.
     ready.store(false, Ordering::Relaxed);
     let _ = probes.await;
-    let _ = sandbox_cleanup.await;
     let n = running.jobs.len();
     running.tasks.shutdown().await;
     logins.shutdown().await;
     outbox.abort();
+    sandbox_cleanup.abort();
+    allocation_cleanup.abort();
+    let _ = sandbox_cleanup.await;
+    let _ = allocation_cleanup.await;
     let _ = outbox.await;
     let _ = sweep.await;
     match ctx.db.release_leases(&instance) {
         Ok(()) => crate::log("info", &format!("orchestrator {instance} stopped; {n} running jobs released for the next instance")),
         Err(e) => crate::log("error", &format!("could not release the leases of {instance}: {e:#}")),
+    }
+    Ok(())
+}
+
+/// Forget quarantines of removed SSH hosts before admitting jobs. Their directories are on
+/// the old host, so drop the matching slots without issuing a delete on the replacement.
+fn reconcile_ssh_on_startup(ctx: &Ctx) -> anyhow::Result<()> {
+    for (work, attempts) in ctx.db.ssh_slot_cleanups()? {
+        let connected = ctx.pool.providers().find(|p| p.matches_cleanup_key(&work.provider));
+        if let Some(provider) = connected.filter(|p| work.scope.as_ref().is_none_or(|scope| ctx.sandbox_scope(p) == *scope)) {
+            if attempts >= crate::jobs::SLOT_CLEANUP_ATTEMPTS {
+                crate::log("error", &format!("SSH host {} is still degraded at startup. Sandbox {}: {}",
+                    provider.cleanup_key(), work.sandbox_id, crate::jobs::SSH_CLEANUP_ACTION));
+            }
+        } else if connected.is_some() || ctx.pool.ssh_destination_removed(&ctx.cfg, &work.provider) {
+            ctx.db.slot_cleanup_done(&work, true)?;
+            crate::log("error", &format!("Dropped quarantine for sandbox {} on removed SSH provider {}. Check the old host for leftover processes, containers and ports.", work.sandbox_id, work.provider));
+        } else {
+            crate::log("warn", &format!("Keeping quarantine for sandbox {} on SSH provider {} until cleanup can be confirmed.", work.sandbox_id, work.provider));
+        }
     }
     Ok(())
 }
@@ -312,6 +353,17 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running, periodic: bool) -
     // waits for the next scheduled recovery, so it cannot exhaust takeovers in a loop.
     if periodic {
         ctx.db.release_untracked(instance, &live)?;
+    }
+    let attempts = crate::jobs::SLOT_CLEANUP_ATTEMPTS;
+    for key in ctx.db.degraded_ssh_providers(attempts)? {
+        let Some(provider) = ctx.pool.providers().find(|p| p.matches_cleanup_key(&key)) else { continue };
+        // Identify the host by config field on GitHub. The address belongs in the operator log.
+        let host = match provider.platform {
+            crate::sandbox::Platform::Linux => "Linux SSH host (SSH_HOST)",
+            crate::sandbox::Platform::Macos => "macOS SSH host (MACOS_SSH_HOST)",
+        };
+        let error = format!("Sandbox cleanup on the {host} failed after {attempts} attempts. {}", crate::jobs::SSH_CLEANUP_ACTION);
+        ctx.db.fail_jobs_for_ssh_cleanup(&key, attempts, &error)?;
     }
     // By project: its owner and its platform pick the provider.
     let mut projects: HashMap<i64, Option<usize>> = HashMap::new();
@@ -422,9 +474,13 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
     let all = ctx.pool.routes();
     let linux = |p: &&crate::sandbox::pool::Route| p.platform == crate::sandbox::Platform::Linux;
     let main = all.iter().find(|p| linux(p) && p.default).or(all.iter().find(linux)).or(all.first()).and_then(|p| p.provider());
+    let degraded = ctx.db.degraded_ssh_providers(crate::jobs::SLOT_CLEANUP_ATTEMPTS).unwrap_or_else(|e| {
+        crate::log("error", &format!("could not read SSH cleanup health: {e:#}"));
+        Vec::new()
+    });
     let providers: Vec<serde_json::Value> = all.iter().map(|p| {
         let provider = p.provider();
-        serde_json::json!({
+        let mut state = serde_json::json!({
             "spec": p.spec, "platform": p.platform.as_str(), "kind": provider.map_or(p.spec.as_str(), |p| p.sb.kind()),
             "parallel": provider.map_or(0, |p| p.parallel.jobs),
             "why": provider.map_or("Waiting for the sandbox provider to respond", |p| p.parallel.why.as_str()),
@@ -432,7 +488,11 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
             // Configuration: the API keys of its sandboxes' testers stay outside them (model_relay.rs
             // `address`). Read with `relayVersion`.
             "relay": crate::model_relay::address(&ctx.cfg, &p.spec).is_some(),
-        })
+        });
+        if provider.is_some_and(|p| degraded.iter().any(|key| p.matches_cleanup_key(key))) {
+            state["degraded"] = "SSH cleanup is unconfirmed. Affected jobs fail until cleanup is confirmed.".into();
+        }
+        state
     }).collect();
     serde_json::json!({
         "kind": main.map(|p| p.sb.kind().to_string()),

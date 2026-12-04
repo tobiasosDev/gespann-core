@@ -137,6 +137,7 @@ async fn ci_falls_back_to_legacy_server_only_when_the_new_endpoint_is_missing() 
         assert_eq!(n.load(Ordering::SeqCst), 2);
         let seen = seen.lock().unwrap();
         assert!(seen[0].starts_with("POST /internal/runs/9/ci-decision "));
+        assert!(seen[0].contains(r#""protocol":2"#), "the server needs the protocol to send BLOCKED and failed checks");
         assert!(seen[1].starts_with("POST /internal/runs/9/await-checks "));
         assert!(seen[1].contains(r#""jobId":4"#));
     }

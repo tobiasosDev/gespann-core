@@ -7,12 +7,12 @@ use futures::{stream, StreamExt};
 use sha2::{Digest, Sha256};
 
 use crate::db::{SandboxCreate, Slot};
-use crate::sandbox::{pool::Provider, CreateOpts, Platform, Sandboxes};
+use crate::sandbox::{pool::Provider, CreateOpts, Platform, Sandboxes, SharedCleanup};
 use crate::Ctx;
 
 impl Ctx {
     /// The backend that owns these IDs. No connection credentials are stored in the database.
-    fn sandbox_scope(&self, provider: &Provider) -> String {
+    pub(crate) fn sandbox_scope(&self, provider: &Provider) -> String {
         let mac = provider.platform == Platform::Macos;
         let ssh = if mac { &self.cfg.macos.ssh } else { &self.cfg.ssh };
         let remote = if mac { &self.cfg.macos.remote } else { &self.cfg.remote };
@@ -115,7 +115,7 @@ impl Ctx {
                 }
             };
             match owners.as_slice() {
-                [provider] => self.db.retire_slot(&slot, &self.sandbox_scope(provider))?,
+                [provider] => self.retire_idle_slot(&slot, provider, &self.sandbox_scope(provider))?,
                 [] => {}
                 _ => {
                     let matches = owners.iter().map(|provider| provider.key()).collect::<Vec<_>>().join(", ");
@@ -124,6 +124,14 @@ impl Ctx {
             }
         }
         Ok(())
+    }
+
+    fn retire_idle_slot(&self, slot: &Slot, provider: &Provider, scope: &str) -> Result<()> {
+        if provider.spec == "ssh" {
+            self.db.quarantine_idle_ssh_slot(slot, scope, &provider.cleanup_key())
+        } else {
+            self.db.retire_slot(slot, scope)
+        }
     }
 
     async fn sweep_provider_creates(&self, provider: &Provider) -> Result<()> {
@@ -136,7 +144,7 @@ impl Ctx {
                 None
             };
             if slot.fork || routed.is_some_and(|p| self.sandbox_scope(p) != scope) {
-                self.db.retire_slot(&slot, &scope)?;
+                self.retire_idle_slot(&slot, provider, &scope)?;
             }
         }
         let recoverable = sb.recoverable_creates();
@@ -152,6 +160,11 @@ impl Ctx {
                         None => None,
                     };
                     if let Some(id) = id {
+                        if provider.spec == "ssh" {
+                            // An older allocation sweep may already have detached a project slot.
+                            sb.reconcile_shared_host(&id, None, SharedCleanup::Terminate).await?;
+                            sb.reconcile_shared_host(&id, None, SharedCleanup::Verify).await?;
+                        }
                         sb.remove(&id).await?;
                         self.db.forget_create(&create.key)?;
                     } else if expired(&create) {

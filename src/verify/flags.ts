@@ -34,16 +34,35 @@ const IGNORED = /(?:^|\/)(?:tests?|__tests__|e2e|spec|fixtures|docs?)\/|\.(?:tes
 /** Settings of the flag system itself (`FEATURE_FLAGS`, `FEATURE_FLAG_REFRESH_MS`) and values that only look like flags. */
 const NOT_A_FLAG = /FLAGS|_FLAG_|_(?:MS|URL|KEY|TOKEN|SECRET|PATH|TIMEOUT|INTERVAL|TTL|SECONDS|DAYS)$/;
 
-/** The keys on one line; `env` marks a name found only as an environment variable, not as a key the code asks for. */
-function keysOf(line: string, file: string): { key: string; env: boolean }[] {
-  const keys: { key: string; env: boolean }[] = [];
-  for (const re of [CALL, INDEX]) for (const m of line.matchAll(re)) if (m[1]) keys.push({ key: m[1], env: false });
-  if (REGISTRY_FILE.test(file)) {
-    for (const re of REGISTRY) for (const m of line.matchAll(re)) if (m[1]) keys.push({ key: m[1], env: false });
-    for (const m of line.matchAll(REGISTRY_NAME)) if (m[1]) keys.push({ key: m[1], env: /^[A-Z0-9_]+$/.test(m[1]) });
+/** Match each side of a hunk, keeping candidates whose expression touches a changed line. */
+function keysOf(lines: { text: string; changed: boolean }[], file: string): { key: string; env: boolean }[] {
+  const ranges: { start: number; end: number }[] = [];
+  let offset = 0;
+  for (const { text, changed } of lines) {
+    if (changed) ranges.push({ start: offset, end: offset + text.length + 1 });
+    offset += text.length + 1;
   }
-  for (const m of line.matchAll(ENV)) if (m[1] && !NOT_A_FLAG.test(m[1]) && !keys.some((k) => k.key === m[1])) keys.push({ key: m[1], env: true });
-  return keys;
+  if (!ranges.length) return [];
+  const source = lines.map(({ text }) => text).join("\n");
+  const keys: { key: string; env: boolean; index: number }[] = [];
+  const find = (re: RegExp, env: (key: string) => boolean, accept = (_key: string) => true) => {
+    let i = 0;
+    for (const match of source.matchAll(re)) {
+      const start = match.index;
+      while (i < ranges.length && ranges[i]!.end <= start) i++;
+      const key = match[1];
+      if (key && ranges[i] && ranges[i]!.start < start + match[0].length && accept(key)) {
+        keys.push({ key, env: env(key), index: start });
+      }
+    }
+  };
+  for (const re of [CALL, INDEX]) find(re, () => false);
+  if (REGISTRY_FILE.test(file)) {
+    for (const re of REGISTRY) find(re, () => false);
+    find(REGISTRY_NAME, (key) => /^[A-Z0-9_]+$/.test(key));
+  }
+  find(ENV, () => true, (key) => !NOT_A_FLAG.test(key));
+  return keys.sort((a, b) => a.index - b.index);
 }
 
 /** One name for a flag's key and its environment variable: `new-checkout`, `NEXT_PUBLIC_FEATURE_NEW_CHECKOUT` and `NEW_CHECKOUT_ENABLED` are all `NEW_CHECKOUT`. */
@@ -60,31 +79,43 @@ function canonical(key: string): string {
 export function flagChanges(diff: string): FlagChange[] {
   const seen = new Map<string, { added: boolean; removed: boolean; env: boolean; files: Set<string> }>();
   let file = "";
+  type DiffLine = { text: string; changed: boolean };
+  const sides: Record<"-" | "+", DiffLine[]> = { "-": [], "+": [] };
+  const flush = () => {
+    if (!file || file === "/dev/null" || IGNORED.test(file)) return;
+    for (const sign of ["-", "+"] as const) {
+      for (const { key, env } of keysOf(sides[sign], file)) {
+        const e = seen.get(key) ?? { added: false, removed: false, env: true, files: new Set<string>() };
+        e.env &&= env;
+        if (sign === "+") e.added = true;
+        else e.removed = true;
+        e.files.add(file);
+        seen.set(key, e);
+      }
+    }
+    sides["-"] = [];
+    sides["+"] = [];
+  };
   // `---`/`+++` name the file only in a file's header: in a hunk they are a deleted `-- comment` or an added `++x`.
   let header = false;
   for (const line of diff.split("\n")) {
     if (line.startsWith("diff --git ")) {
+      flush();
       [file, header] = ["", true];
-      continue;
-    }
-    if (header) {
-      if (line.startsWith("--- ")) file = line.slice(4).replace(/^a\//, "");
+    } else if (line.startsWith("@@")) {
+      flush();
+      header = false;
+    } else if (header) {
+      if (line.startsWith("--- ")) file = line.slice(4).replace(/^a\//, "").split("\t")[0] ?? "";
       // A deleted file has `+++ /dev/null`: the old name stays.
-      else if (line.startsWith("+++ ") && line !== "+++ /dev/null") file = line.slice(4).replace(/^b\//, "");
-      else if (line.startsWith("@@")) header = false;
-      continue;
-    }
-    const sign = line[0];
-    if ((sign !== "+" && sign !== "-") || !file || file === "/dev/null" || IGNORED.test(file)) continue;
-    for (const { key, env } of keysOf(line.slice(1), file)) {
-      const e = seen.get(key) ?? { added: false, removed: false, env: true, files: new Set<string>() };
-      e.env &&= env;
-      if (sign === "+") e.added = true;
-      else e.removed = true;
-      e.files.add(file);
-      seen.set(key, e);
+      else if (line.startsWith("+++ ") && line !== "+++ /dev/null") file = line.slice(4).replace(/^b\//, "").split("\t")[0] ?? "";
+    } else if (file && !IGNORED.test(file)) {
+      const sign = line[0];
+      if (sign === " " || sign === "-") sides["-"].push({ text: line.slice(1), changed: sign === "-" });
+      if (sign === " " || sign === "+") sides["+"].push({ text: line.slice(1), changed: sign === "+" });
     }
   }
+  flush();
   // A key and its environment variable are one flag, named by the key the code asks for. Two keys stay
   // two flags, even when they differ only in spelling: a renamed flag is a new one.
   const groups = new Map<string, { names: string[]; added: boolean; removed: boolean; files: Set<string> }>();
@@ -110,8 +141,23 @@ export function flagChanges(diff: string): FlagChange[] {
   });
 }
 
-/** The candidates of the PR checked out in `repo`; none when git cannot read the diff. */
-export function flagChangesIn(repo: string, base: string, head: string): FlagChange[] {
-  const r = spawnSync("git", ["-C", repo, "diff", "--no-color", "--no-ext-diff", "-U0", `${base}...${head}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 60_000 });
-  return r.status === 0 ? flagChanges(r.stdout) : [];
+/** The PR's diff in `repo` (its base merged with its head), with three lines of context; null when git cannot read it. */
+export function prDiff(repo: string, base: string, head: string): string | null {
+  const r = spawnSync("git", ["-C", repo, "diff", "--no-color", "--no-ext-diff", "-U3", `${base}...${head}`, "--"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 60_000 });
+  return r.status === 0 ? r.stdout : null;
+}
+
+/** The PR's added and deleted lines, in the work dir: what a flag exception has to quote (`exceptionHolds` in verdict.ts). */
+export const DIFF_LINES = "diff-lines.json";
+
+/** Every added or deleted line of a diff, without its sign, once each; file headers are no lines. */
+export function changedLines(diff: string): string[] {
+  const lines = new Set<string>();
+  let header = false;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) header = true;
+    else if (line.startsWith("@@")) header = false;
+    else if (!header && (line[0] === "+" || line[0] === "-") && line.slice(1).trim()) lines.add(line.slice(1).trim());
+  }
+  return [...lines];
 }

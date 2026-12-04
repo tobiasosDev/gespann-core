@@ -8,7 +8,7 @@ use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::scripts::{prelude, q};
+use super::scripts::{lite_screen_script, prelude, q};
 use super::shell::{head, sandbox_name, spawn_collect, Ran, ShellSandboxes};
 use super::{CommandResult, CreateOpts, ProcessStatus, Sandboxes};
 use crate::config::DockerConfig;
@@ -400,7 +400,14 @@ impl Sandboxes for Docker {
     }
 
     async fn ensure_running(&self, id: &str) -> Result<()> {
-        self.wait_running(id, false).await
+        self.wait_running(id, false).await?;
+        if self.lite {
+            let screen = self.shell(id, &lite_screen_script(&self.o.home), None, Duration::from_secs(15)).await?;
+            if screen.code != Some(0) {
+                bail!("could not configure the Lite display: {}", head(screen.err().trim(), 400));
+            }
+        }
+        Ok(())
     }
 
     async fn keep_alive(&self, _id: &str) -> Result<()> {
@@ -483,5 +490,62 @@ impl Sandboxes for Docker {
 
     async fn stop_recording(&self, id: &str) -> Result<()> {
         ShellSandboxes::stop_recording(self, id).await
+    }
+}
+
+#[cfg(test)]
+mod lite_screen_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and a local image with bash, Xvfb, xdpyinfo and ffmpeg"]
+    async fn lite_captures_the_large_desktop_and_restores_the_default() -> Result<()> {
+        let image = std::env::var("GESPANN_X11_TEST_IMAGE").context("set GESPANN_X11_TEST_IMAGE to the viewport proof image")?;
+        let docker = Docker::new(DockerConfig {
+            image,
+            args: args(&["--network", "none", "-e", "DISPLAY=:99"]),
+            command: args(&["Xvfb", ":99", "-screen", "0", "1440x900x24", "-nolisten", "tcp"]),
+            home: "/tmp".into(),
+            ..Default::default()
+        }).with_lite_checks(true);
+        let sandbox: &dyn Sandboxes = &docker;
+        let id = sandbox.create(CreateOpts {
+            name: "gespann-vr-lite-screen".into(),
+            purpose: crate::sandbox::Purpose::Project,
+            labels: vec![],
+            ttl_seconds: None,
+        }).await?;
+        let result = async {
+            let ready = sandbox.exec(&id, "for i in {1..50}; do xdpyinfo >/dev/null 2>&1 && exit 0; sleep .05; done; exit 1", 5).await?;
+            ensure!(ready.exit_code == Some(0), "Xvfb did not start: {:?}", ready);
+            let capture = r#"ffmpeg -nostdin -v error -f x11grab -i "$DISPLAY" -frames:v 1 -threads 1 -y /tmp/proof.png && ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of 'csv=p=0:s=x' /tmp/proof.png"#;
+            let size = crate::verify::screen_for(&crate::verify::viewports_of("desktop-l")).unwrap();
+            let mirror = crate::verify::screen_for(&crate::verify::viewports_of("phone-s,desktop-l")).unwrap();
+            let runs = [
+                (None, "1440x900"),
+                (Some(size.as_str()), "1940x1200"),
+                (Some(size.as_str()), "1940x1200"),
+                (Some(mirror.as_str()), "2363x1352"),
+                (None, "1440x900"),
+            ];
+            for (requested, expected) in runs {
+                if let Some(requested) = requested {
+                    sandbox.write_file(&id, "/tmp/.gespann-screen", format!("{requested}\n").as_bytes()).await?;
+                } else {
+                    sandbox.exec(&id, "rm -f /tmp/.gespann-screen", 5).await?;
+                }
+                let start = Instant::now();
+                sandbox.ensure_running(&id).await?;
+                let elapsed = start.elapsed();
+                let frame = sandbox.exec(&id, capture, 10).await?;
+                ensure!(frame.exit_code == Some(0), "capture failed: {:?}", frame);
+                let actual = frame.stdout.trim();
+                eprintln!("requested {requested:?}, captured {actual}, display ready in {} ms", elapsed.as_millis());
+                ensure!(actual == expected, "expected captured frame {expected}, got {actual}");
+            }
+            Ok(())
+        }.await;
+        let removed = sandbox.remove(&id).await;
+        result.and(removed)
     }
 }
