@@ -140,6 +140,7 @@ pub struct Config {
     pub db_path: String,
     pub session_secret: String,
     pub previous_session_secret: Option<String>,
+    pub internal_tokens: Option<(String, String)>,
     /// "docker", "ssh", "remote" or "" for none: everyone's provider, unless `sandbox_provider_by_user` names them.
     pub sandbox_provider: String,
     /// `SANDBOX_PROVIDER_BY_USER`: lower-case GitHub login → provider spec.
@@ -202,7 +203,7 @@ impl Config {
         let production = get("NODE_ENV") == "production";
         let data_dir = env("DATA_DIR").unwrap_or_else(|| if production { "/data".into() } else { ".data".into() });
         let base_url = env("BASE_URL").unwrap_or_else(|| "http://localhost:3000".into()).trim_end_matches('/').to_string();
-        let ui_url = env("UI_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| base_url.clone());
+        let ui_url = env("UI_URL").filter(|s| !s.trim().is_empty()).map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| base_url.clone());
         let explicit_secret = get("SESSION_SECRET");
         let secret = explicit_secret.trim();
         let public_instance = !loopback_url(&base_url) || !loopback_url(&ui_url);
@@ -253,6 +254,10 @@ impl Config {
             "" => {}
             other => bail!("SANDBOX_PROVIDER_MACOS {other} is not ssh or remote"),
         }
+        let local_origin = get("GESPANN_SAME_HOST_HTTP_ORIGIN");
+        check_transport(&ui_url, &local_origin)?;
+        if uses("remote") { check_transport(&remote.url, &local_origin)?; }
+        if macos.provider == "remote" { check_transport(&macos.remote.url, &local_origin)?; }
         let sandbox_allow_unsafe_sharing = get("SANDBOX_ALLOW_UNSAFE_SHARING") == "1";
         let lite = get("LITE") == "1";
         let mut shared = Vec::new();
@@ -340,6 +345,16 @@ impl Config {
         ].into_iter().map(|(key, prefix)| Ok((key, CheckoutTransport::from(&env, prefix)?)))
             .collect::<Result<_>>()?;
         let session_secret = if secret.is_empty() { local_session_secret(Path::new(&db_path))? } else { explicit_secret };
+        let control = get("GESPANN_CONTROL_TOKEN").trim().to_string();
+        let checkout = get("GESPANN_CHECKOUT_TOKEN").trim().to_string();
+        let internal_tokens = if control.is_empty() && checkout.is_empty() {
+            None
+        } else {
+            if control.chars().count() < 32 || checkout.chars().count() < 32 || control == checkout {
+                bail!("Set GESPANN_CONTROL_TOKEN and GESPANN_CHECKOUT_TOKEN to distinct random values of at least 32 characters.");
+            }
+            Some((control, checkout))
+        };
         Ok(Config {
             ui_url,
             db_path,
@@ -347,6 +362,7 @@ impl Config {
             data_dir,
             session_secret,
             previous_session_secret: env("SESSION_SECRET_PREVIOUS").filter(|s| !s.is_empty()),
+            internal_tokens,
             sandbox_provider,
             sandbox_provider_by_user,
             docker,
@@ -443,6 +459,16 @@ fn local_session_secret(db_path: &Path) -> Result<String> {
         Ok(secret)
     };
     read_or_create().with_context(|| format!("Could not load a local session secret from {}. Check the file and directory or set SESSION_SECRET for both processes.", path.display()))
+}
+
+fn check_transport(value: &str, local_origin: &str) -> Result<()> {
+    let url = reqwest::Url::parse(value)?;
+    let origin = url.origin().ascii_serialization();
+    if url.username().is_empty() && url.password().is_none() && (url.scheme() == "https" ||
+        (url.scheme() == "http" && (loopback_url(value) || origin == local_origin.trim_end_matches('/')))) {
+        return Ok(());
+    }
+    bail!("Worker endpoints need verified HTTPS. For containers on the same host set GESPANN_SAME_HOST_HTTP_ORIGIN to their private HTTP origin.");
 }
 
 fn loopback_url(value: &str) -> bool {
@@ -643,9 +669,17 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_is_limited_to_loopback_or_the_named_same_host_origin() {
+        assert!(check_transport("http://remote.example/jobs", "").is_err());
+        assert!(check_transport("http://remote.example/jobs", "http://private:3000").is_err());
+        assert!(check_transport("http://private:3000/jobs", "http://private:3000").is_ok());
+        assert!(check_transport("https://remote.example/jobs", "").is_ok());
+    }
+
+    #[test]
     fn providers_by_user() {
         let token = "t".repeat(32);
-        let c = cfg(&[("SANDBOX_PROVIDER", "remote"), ("SANDBOX_REMOTE_URL", "http://app:3000/sandboxes/"), ("SANDBOX_REMOTE_TOKEN", &token), ("SANDBOX_PROVIDER_BY_USER", " TobiasosDev=ssh , ops=ssh"), ("SANDBOX_ALLOW_UNSAFE_SHARING", "1"), ("SSH_HOST", "ci@ci")]).unwrap();
+        let c = cfg(&[("SANDBOX_PROVIDER", "remote"), ("GESPANN_SAME_HOST_HTTP_ORIGIN", "http://app:3000"), ("SANDBOX_REMOTE_URL", "http://app:3000/sandboxes/"), ("SANDBOX_REMOTE_TOKEN", &token), ("SANDBOX_PROVIDER_BY_USER", " TobiasosDev=ssh , ops=ssh"), ("SANDBOX_ALLOW_UNSAFE_SHARING", "1"), ("SSH_HOST", "ci@ci")]).unwrap();
         assert_eq!(c.sandbox_provider, "remote");
         assert_eq!(c.sandbox_provider_by_user, vec![("tobiasosdev".to_string(), "ssh".to_string()), ("ops".to_string(), "ssh".to_string())]);
         assert_eq!(c.remote.url, "http://app:3000/sandboxes");
@@ -667,7 +701,7 @@ mod tests {
     #[test]
     fn macos_sandboxes_read_their_own_variables() {
         let token = "m".repeat(32);
-        let c = cfg(&[("SANDBOX_PROVIDER", "ssh"), ("SSH_HOST", "ci@linux"), ("SANDBOX_TRUSTED_OWNER", "ops"), ("SANDBOX_PROVIDER_MACOS", "remote"), ("MACOS_SANDBOX_REMOTE_URL", "http://app:3000/macs/"), ("MACOS_SANDBOX_REMOTE_TOKEN", &token), ("MACOS_MAX_PARALLEL_JOBS", "3")]).unwrap();
+        let c = cfg(&[("SANDBOX_PROVIDER", "ssh"), ("SSH_HOST", "ci@linux"), ("SANDBOX_TRUSTED_OWNER", "ops"), ("SANDBOX_PROVIDER_MACOS", "remote"), ("GESPANN_SAME_HOST_HTTP_ORIGIN", "http://app:3000"), ("MACOS_SANDBOX_REMOTE_URL", "http://app:3000/macs/"), ("MACOS_SANDBOX_REMOTE_TOKEN", &token), ("MACOS_MAX_PARALLEL_JOBS", "3")]).unwrap();
         assert_eq!(c.ssh.host, "ci@linux");
         assert_eq!(c.macos.provider, "remote");
         assert_eq!(c.macos.remote.url, "http://app:3000/macs");

@@ -12,6 +12,7 @@ export interface Config {
   sessionSecret: string;
   previousSessionSecret?: string;
   browserSessionRevocationId?: string;
+  internalTokens?: { control: string; checkout: string; allowLegacy: boolean };
   /** Startup allows a generated secret only for a loopback development instance. */
   usesGeneratedSessionSecret: boolean;
   /** `SERVER_MODULE`: path of a module that adds pages and a say over jobs; "" for none. */
@@ -82,6 +83,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const dbPath = env.DATABASE_PATH ?? join(dataDir, "gespann.sqlite");
   const mediaRetentionDays = days(env, "MEDIA_RETENTION_DAYS", "10");
   const mediaRetentionMergedDays = days(env, "MEDIA_RETENTION_MERGED_DAYS", "90");
+  const control = env.GESPANN_CONTROL_TOKEN?.trim() ?? "";
+  const checkout = env.GESPANN_CHECKOUT_TOKEN?.trim() ?? "";
+  const retirement = env.GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN?.trim();
+  if (retirement !== undefined && !["0", "1"].includes(retirement)) throw new Error("GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN must be 0 or 1.");
+  if (retirement === "0" && (!control || !checkout)) throw new Error("Keep both scoped credentials configured when legacy access is disabled.");
+  if ((control || checkout) && (control.length < 32 || checkout.length < 32 || control === checkout)) {
+    throw new Error("Set GESPANN_CONTROL_TOKEN and GESPANN_CHECKOUT_TOKEN to distinct random values of at least 32 characters.");
+  }
   const usesGeneratedSessionSecret = secretLength === 0;
   return {
     baseUrl,
@@ -93,6 +102,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     previousSessionSecret: env.SESSION_SECRET_PREVIOUS || undefined,
     browserSessionRevocationId: env.BROWSER_SESSION_REVOCATION_ID?.trim() || undefined,
     usesGeneratedSessionSecret,
+    internalTokens: control ? { control, checkout, allowLegacy: retirement !== "0" } : undefined,
     serverModule: (env.SERVER_MODULE ?? "").trim(),
     mediaRetentionDays,
     mediaRetentionMergedDays,

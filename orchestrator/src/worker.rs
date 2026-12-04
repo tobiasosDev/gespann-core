@@ -560,7 +560,7 @@ async fn deliver_one(db: &crate::db::Db, ui: &crate::ui::Ui, item: crate::db::Ou
             _ => None,
         }
     };
-    let (permanent, error) = match tokio::time::timeout(OUTBOX_TIMEOUT, attempt).await {
+    let (permanent, error) = match tokio::time::timeout(OUTBOX_TIMEOUT, crate::authority::delivery(item.id, attempt)).await {
         Ok(Some(Ok(()))) => return (item.id, db.outbox_done(item.id)),
         Ok(Some(Err(e))) => (e.is::<crate::ui::MissingTarget>(), format!("{e:#}")),
         Ok(None) => (true, "Unrecognized event kind or missing job/run ID. Check the outbox payload.".to_string()),

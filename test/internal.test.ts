@@ -2,7 +2,7 @@ import { drainRunPublications, publishRun } from "../src/server/jobs.ts";
 import { seal } from "../src/server/openrouter.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -846,6 +846,47 @@ test("a legacy CI response cannot defer a job adopted while GitHub answered", as
   assert.equal(db.job(jobId)?.not_before, null);
 });
 
+test("internal credentials are split by purpose and legacy retirement is explicit during upgrade", async () => {
+  const control = "c".repeat(40);
+  const checkout = "x".repeat(40);
+  for (const legacy of [false, true]) {
+    const t = setup({ env: {
+      GESPANN_CONTROL_TOKEN: control, GESPANN_CHECKOUT_TOKEN: checkout, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: legacy ? "1" : "0",
+    } });
+    t.db.sql.exec("alter table jobs add column owner text");
+    const job = t.db.enqueue(t.p, "run", t.run);
+    t.db.sql.prepare("update jobs set owner='fixture', status='running', heartbeat=? where id=?").run(new Date().toISOString(), job);
+    const status = async (token: string, path: string, method = "GET", assignment = job) => {
+      const payload = Buffer.from(JSON.stringify([["job", assignment, "fixture", 0], Math.floor(Date.now()/1000)+30, method, path])).toString("base64url");
+      const tag = createHmac("sha256", SECRET).update(`gespann-request-v1:${token}:${payload}`).digest("hex");
+      return (await t.server.request(path, { method, headers: { Authorization: `Bearer ${token}`, "x-gespann-assignment": `${payload}.${tag}` } })).status;
+    };
+    const pull = `/internal/runs/${t.run}/pull`;
+    const git = `/internal/projects/${t.p}/git-token`;
+    assert.equal(await status(control, pull, "GET", job+1), 403);
+    assert.equal(await status(checkout, git, "POST", job+1), 403);
+    assert.equal(await status(control, pull), 200);
+    assert.equal(await status(checkout, pull), 401);
+    assert.equal(await status(checkout, git, "POST"), 200);
+    assert.equal(await status(control, git, "POST"), 401);
+    assert.equal(await status(control, git.replace("git-token", "%67it-token"), "POST"), 401);
+    assert.equal(await status(internalToken(SECRET), pull), legacy ? 200 : 401);
+    assert.equal(await status(internalToken(SECRET), git, "POST"), legacy ? 200 : 401);
+    t.db.sql.close();
+  }
+});
+
+test("an internal run request cannot use another run's job ID", async () => {
+  const t = setup();
+  const other = t.db.createRun({ project_id: t.p, pr: 5, title: "other", head: "1".repeat(40), base: "2".repeat(40), base_ref: "main", token: "3".repeat(32) });
+  const jobId = t.db.enqueue(t.p, "run", other);
+  for (const route of ["await-checks", "report"]) {
+    const response = await t.call("POST", `/internal/runs/${t.run}/${route}`, { jobId });
+    assert.equal(response.status, 404);
+  }
+  t.db.sql.close();
+});
+
 test("an old worker's stored evidence uses the owning project's current secret at publication", async () => {
   const { db, p, run, config, gh, call, server } = setup();
   const value = "synthetic opaque project credential";
@@ -881,4 +922,11 @@ test("old proof names containing an issued value have a stable downloadable alia
   const answer = await server.request(`${proof}/${alias}`);
   assert.equal(answer.status, 200);
   assert.doesNotMatch(await answer.text(), /synthetic-filename-value/);
+});
+
+test("provisioning scoped keys leaves a running legacy worker connected until retirement", async () => {
+  const credentials = { GESPANN_CONTROL_TOKEN: "control-".repeat(5), GESPANN_CHECKOUT_TOKEN: "checkout-".repeat(5) };
+  const t = setup({ env: credentials });
+  assert.equal((await t.call("GET", `/internal/runs/${t.run}/pull`)).status, 200);
+  assert.throws(() => loadConfig({ SESSION_SECRET: SECRET, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: "0" }), /Keep both scoped/);
 });

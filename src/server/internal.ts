@@ -2,6 +2,7 @@ import { waitPhase } from "./timings.ts";
 import { outputFilter } from "../verify/output.ts";
 import { seal } from "./openrouter.ts";
 import { openStoredSecret } from "./rotate-secrets.ts";
+import { assignedRoute, workerAssignment } from "./assignment.ts";
 import { checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { readPrState } from "./pulls.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -288,10 +289,26 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       return next();
     });
   }
-  const want = Buffer.from(`Bearer ${internalToken(config.sessionSecret)}`);
+  const legacy = Buffer.from(`Bearer ${internalToken(config.sessionSecret)}`);
+  const scoped = config.internalTokens;
+  const control = scoped && Buffer.from(`Bearer ${scoped.control}`);
+  const checkout = scoped && Buffer.from(`Bearer ${scoped.checkout}`);
   app.use("/internal/*", async (c, next) => {
     const got = Buffer.from(c.req.header("authorization") ?? "");
-    if (!config.sessionSecret || got.length !== want.length || !timingSafeEqual(got, want)) return c.json({ error: "unauthorized" }, 401);
+    const matches = (want: Buffer | undefined) => want && got.length === want.length && timingSafeEqual(got, want);
+    let path: string;
+    try {
+      path = decodeURI(c.req.path);
+    } catch {
+      return c.json({ error: "invalid path" }, 400);
+    }
+    const git = path === "/internal/git-token/revoke" || /^\/internal\/projects\/[^/]+\/(?:git-token|bundle)$/.test(path);
+    if (matches(git ? checkout : control) && scoped) {
+      const assignment = workerAssignment(c.req.header("x-gespann-assignment"), config.sessionSecret, git ? scoped.checkout : scoped.control, c.req.method, path);
+      if (!assignedRoute(db, assignment, path)) return c.json({ error: "worker assignment expired or does not cover this request" }, 403);
+    } else if (!(config.sessionSecret && (!scoped || scoped.allowLegacy) && matches(legacy))) {
+      return c.json({ error: "unauthorized" }, 401);
+    }
     return next();
   });
 
@@ -375,7 +392,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const { p, run } = found;
     const { jobId, protocol } = await c.req.json<{ jobId?: number; protocol?: number }>();
     const job = db.job(Number(jobId));
-    if (!job || job.run_id !== run.id) return notFound(c, "job");
+    if (!job || job.run_id !== run.id || job.project_id !== p.id) return notFound(c, "job for this run");
     // A worker that does not announce protocol 2 saves every CI skip as a plain SKIP. It gets the legacy
     // handler: the server applies the wait or the skip (BLOCKED, failed checks) under the worker's claim.
     const legacy = route === "legacy" || protocol !== CI_DECISION_PROTOCOL;
@@ -520,8 +537,11 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     // No check, no comment, no gate: the calling agent reads the result over MCP.
     if (found.p.source) return c.json({});
     const body = await c.req.json<{ jobId?: number }>();
-    const jobId = Number(body.jobId);
-    const log = (s: string) => (Number.isInteger(jobId) && jobId > 0 ? db.appendLog(jobId, s) : undefined);
+    const job = body.jobId === undefined ? undefined : db.job(Number(body.jobId));
+    if (body.jobId !== undefined && (!job || job.run_id !== found.run.id || job.project_id !== found.p.id)) {
+      return notFound(c, "job for this run");
+    }
+    const log = (s: string) => { if (job) db.appendLog(job.id, s); };
     await publishRun(d, found.run.id, false, log);
     return c.json({});
   });

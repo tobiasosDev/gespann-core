@@ -66,9 +66,23 @@ once it is reachable again.
 
 ## Internal API (UI side)
 
-All under `/internal/`, `Authorization: Bearer <token>` with
-`token = hex(sha256("gespann-internal:" + SESSION_SECRET))`. Missing or invalid credentials get 401.
-When the UI uses the generated local secret, it also requires a loopback Host header. Other hosts get 403.
+The server authenticates requests under `/internal/` with a bearer token.
+Set distinct random `GESPANN_CONTROL_TOKEN` and `GESPANN_CHECKOUT_TOKEN` values
+of at least 32 characters on the server and orchestrator. The checkout token
+covers only issuing and revoking repository tokens and creating local bundles.
+The control token covers job and run coordination.
+
+For an existing installation, first deploy the server with the two tokens and
+`GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN=1`. Then deploy the orchestrator with both
+new tokens. Once all workers have switched and you have verified checkout and
+admission, explicitly set `GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN=0` on every
+server. Keep this value and both credentials configured. Adding scoped credentials
+alone preserves compatibility with the running worker. An installation that omits both scoped settings
+still uses the legacy bearer derived from `SESSION_SECRET`. When the server
+uses the generated local secret, requests also require a loopback Host header.
+Keep Docker-network HTTP on the same isolated host. Use a verified HTTPS
+endpoint across hosts.
+
 The orchestrator calls `UI_URL` (default `BASE_URL`). Ordinary calls retry with backoff while the UI
 is down, up to 20 minutes per call. Each outbox delivery for an ended job or run report makes one
 request with a ten-second deadline. The durable outbox row schedules later attempts.
@@ -247,3 +261,14 @@ The web service commits a queued run and its worker job together. After a restar
 Webhook deliveries for connected projects are stored before acknowledgement. Ordinary PR comments are ignored. Failed deliveries are retried after a restart. The server discards payloads when a delivery succeeds or runs out of retries, and keeps IDs for up to seven days to recognize redeliveries.
 
 A saved verdict queues publication to GitHub in the same SQLite transaction. The web service retries a failed check or PR update without holding a sandbox. The web service stops after 12 attempts or when GitHub permanently rejects the update. If publication stopped while the run was queued, finishing the run starts a fresh set of attempts for its verdict. The run page shows the error so an operator can resolve it and rerun the test.
+
+Scoped requests carry a 30-second proof of their route and assignment. A job
+must still own the lease for the target project or run. Queued publication and
+billing events use their own outbox assignment. Server and worker keep the same
+instance key. During a rolling server upgrade, leave existing credentials in
+place until all replicas have updated. Change worker credentials only after
+that, and disable legacy access after the last old worker exits.
+
+Use verified HTTPS for worker endpoints across hosts. For services on one
+machine, set `GESPANN_SAME_HOST_HTTP_ORIGIN` to the exact private HTTP origin
+(scheme, hostname and port). Loopback HTTP works without a setting.
