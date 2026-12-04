@@ -121,6 +121,51 @@ test("a failing setup step tears down and reports, without env.down for a copy n
   assert.equal(readFileSync(join(c.work, "order"), "utf8"), "cleanup\n");
 });
 
+test("without --proof-manifest finish is the previous runner; with it, the worker decides on the manifest", async (t) => {
+  const c = ctx();
+  t.after(() => rmSync(c.root, { recursive: true, force: true }));
+  const r = parseRecipe(RECIPE);
+  const shot = readFileSync(new URL("fixtures/screenshot.png", import.meta.url));
+  mkdirSync(join(c.out, "shots"), { recursive: true });
+  writeFileSync(join(c.out, "shots", "cart.png"), shot);
+  writeFileSync(join(c.out, "home.png"), shot);
+  writeFileSync(join(c.out, "trace.txt"), "trace");
+  const pass = (proof: string[]) => JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass", proof }], proof });
+  for (const [proof, problem] of [
+    [["shots/cart.png"], "proof files missing: shots/cart.png"],
+    [["gone.png"], "proof files missing: gone.png"],
+    [["home.png", "trace.txt"], null],
+  ] as const) {
+    writeFileSync(join(c.out, "verdict.json"), pass([...proof]));
+    const result = await finish(c, r, 0);
+    assert.equal(result.outcome, problem ? "FAIL" : "PASS", proof.join());
+    assert.deepEqual(result.judged.problems, problem ? [problem] : []);
+    assert.equal(result.judged.proofManifest, undefined);
+    assert.equal(existsSync(join(c.out, ".gespann-proof.json")), false, "no manifest without the worker's switch");
+  }
+  // With the switch the runner judges the verdict but leaves proof to the worker: it lists what is there.
+  writeFileSync(join(c.out, "verdict.json"), pass(["shots/cart.png", "trace.txt", "gone.png"]));
+  const asked = await finish(c, r, 0, true);
+  assert.equal(asked.outcome, "PASS");
+  assert.deepEqual(asked.judged.problems, []);
+  const entry = (path: string) => asked.judged.proofManifest?.entries.find((e) => e.path === path);
+  assert.equal(entry("shots/cart.png")?.size, shot.length);
+  assert.equal(entry("trace.txt")?.reason, undefined);
+  assert.equal(entry("gone.png")?.reason, "file is missing");
+  assert.ok(existsSync(join(c.out, ".gespann-proof.json")));
+  // A FAIL stays a FAIL with the switch.
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "FAIL", summary: "broken", checks: [{ expect: "e", observed: "o", result: "fail", proof: ["gone.png"] }], proof: ["gone.png"] }));
+  assert.equal((await finish(c, r, 0, true)).outcome, "FAIL");
+  // No manifest (the folder is taken): the verdict stands as judged; the worker then requires every cited file.
+  rmSync(join(c.out, ".gespann-proof.json"));
+  mkdirSync(join(c.out, ".gespann-proof.json"));
+  writeFileSync(join(c.out, ".gespann-proof.json", "occupied"), "");
+  writeFileSync(join(c.out, "verdict.json"), pass(["gone.png"]));
+  const unlisted = await finish(c, r, 0, true);
+  assert.equal(unlisted.outcome, "PASS");
+  assert.equal(unlisted.judged.proofManifest, undefined);
+});
+
 test("a fake screenshot does not count as proof", async () => {
   const { proofOk } = await import("../src/verify/run.ts");
   const c = ctx();

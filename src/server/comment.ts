@@ -337,6 +337,9 @@ type TitleInput = Pick<CommentInput, "outcome" | "judged" | "error" | "conflict"
 /** A run skipped because the PR's other checks failed first (src/server/jobs.ts). */
 export const SKIPPED_FOR_CHECKS = `${WORDS.skip}: other checks failed first`;
 
+/** Cited proof that did not reach gespann: the worker blocks a PASS for it (orchestrator/src/jobs/proof.rs). */
+const proofGaps = (j: Judged | null | undefined) => j?.problems.filter((p) => p.startsWith("Missing proof ")) ?? [];
+
 /**
  * The outcome in words with the one count that matters: the one source of the comment's title and the check's
  * title, also for a short report that leaves out the details. A run gespann could not finish is never a verdict.
@@ -364,6 +367,7 @@ export function headline(c: TitleInput): { status: Status; text: string } {
       return { status, text: "Failed" };
     }
     case "BLOCKED":
+      if (proofGaps(c.judged).length) return { status, text: `Proof incomplete: ${proofGaps(c.judged)[0]}` };
       return { status, text: blocked.length ? `${WORDS.blocked}: ${blocked.length} of ${count(checks.length, "check")}` : "Blocked: not everything could be tested" };
     case "PASS":
       if (onBase.length) return { status, text: `Passed: ${count(passed.length, "check")}, ${onBase.length} already broken on ${c.baseRef}` };
@@ -483,6 +487,9 @@ export function renderComment(c: CommentInput): string {
     top.push("", `${cap(cell(c.error ?? "gespann did not test this head", 300))}.`.replace(/\.\.$/, "."));
   } else if (!v) {
     top.push("", `**This is not a verdict on the PR:** gespann could not finish its test. ${stopCause(c.error ?? "").what}`);
+  } else if (c.outcome === "BLOCKED" && proofGaps(c.judged).length) {
+    top.push("", `**Proof incomplete:** ${proofGaps(c.judged).map((p) => cell(p, 200)).join(" ")} Use Rerun on the run page for a new test.`);
+    if (v.summary.trim()) top.push("", `The tester wrote: ${sentences(v.summary, 200)}`);
   } else if (c.judged?.problems.length) {
     // The tester's own words may say it passed: they come after why the report does not count.
     top.push("", `**Why it counts as failed:** gespann rejected the tester's report: ${c.judged.problems.map((p) => cell(p, 200).replace(/[.!?]+$/, "")).join("; ")}. Use Rerun on the run page for a new report.`);

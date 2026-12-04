@@ -103,6 +103,14 @@ test("a rejected report says why it counts as failed before the tester's own wor
   assert.match(body, /\*\*Why it counts as failed:\*\* gespann rejected the tester's report: PASS needs a screenshot for every passed check\. Use Rerun on the run page for a new report\.\n\nThe tester wrote: All good\./);
 });
 
+test("a PASS the worker blocked for missing proof says so, not that it failed", () => {
+  const j: Judged = { outcome: "BLOCKED", problems: ['Missing proof "cart.png": file is missing.'], verdict: { verdict: "BLOCKED", summary: "All good.", checks: [{ expect: "a", observed: "b", result: "pass", proof: [] }], proof: [] } };
+  const body = renderComment(input({ outcome: "BLOCKED", judged: j }));
+  assert.match(body, /> Proof incomplete: Missing proof &quot;cart.png&quot;: file is missing\.<\/h2>/);
+  assert.match(body, /\*\*Proof incomplete:\*\* Missing proof "cart\.png": file is missing\. Use Rerun on the run page for a new test\.\n\nThe tester wrote: All good\./);
+  assert.doesNotMatch(body, /counts as failed/);
+});
+
 test("a huge run stays under GitHub's comment limit: the essentials stay, folded parts give way to the run page", () => {
   const long = "x".repeat(400);
   const checks: Check[] = [

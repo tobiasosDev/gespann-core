@@ -61,6 +61,7 @@
     "@hono/node-server": "^2.1.11",
     "hono": "^4.13.21",
     "nodemailer": "^10.6.1",
+    "sharp": "^0.35.6",
     "smol-toml": "^1.9.1",
     "yaml": "^2.9.1"
   }

@@ -767,7 +767,11 @@ export function Run({ id }: { id: number }) {
       {r.publicationError && <Log text={r.publicationError} className="mb-4 border-bad/40 text-bad" />}
       {r.verdict?.problems.length ? (
         <Card className="mb-4 border-bad/40">
-          <CardHeader title="Verdict rejected" description="The tester's verdict broke the rules, so the run counts as FAIL." />
+          {r.outcome === "BLOCKED" && r.verdict.problems.some((p) => p.startsWith("Missing proof ")) ? (
+            <CardHeader title="Proof incomplete" description="Files the verdict cites did not reach gespann, so the run counts as BLOCKED." />
+          ) : (
+            <CardHeader title="Verdict rejected" description="The tester's verdict broke the rules, so the run counts as FAIL." />
+          )}
           <ul className="list-disc px-8 py-3 text-body text-bad">
             {r.verdict.problems.map((p) => (
               <li key={p}>{p}</li>

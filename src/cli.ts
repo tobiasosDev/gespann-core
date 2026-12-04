@@ -1,4 +1,6 @@
 import { writeProgress } from "./verify/timings.ts";
+import { writeProofManifest } from "./verify/proof-files.ts";
+import type { Judged } from "./verify/verdict.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -219,7 +221,8 @@ async function cmdVerify(root: string, args: Args) {
   if (sub === "finish") {
     const ctx = runContext(root, args, false);
     const wait = Number(str(args, "wait") ?? 600);
-    const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000);
+    // Only a worker that collects proof by the manifest passes --proof-manifest=1 (see finish).
+    const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000, args.flags["proof-manifest"] === "1" || args.flags["proof-manifest"] === true);
     say(JSON.stringify({ outcome: f.outcome, problems: f.judged.problems, notes: f.judged.notes, alongside: f.alongside, teardownErrors: f.teardownErrors, ...(f.prepareFailure ? { prepareFailure: f.prepareFailure } : {}), run: ctx.run }));
     if (f.outcome === "FAIL" || f.teardownErrors.length) process.exitCode = 1;
     return;
@@ -254,7 +257,9 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
                                          data for this run on the running copy, data.json next to it)
                  [--run id] [--dir d]
   verify finish [--recipe f] [--pr n --head sha --base sha] [--run id] [--dir d] [--wait s]
-                                         wait for alongside checks, judge verdict.json, tear down
+                [--proof-manifest=1]     wait for alongside checks, judge verdict.json, tear down
+                                         (--proof-manifest=1: the orchestrator collects proof by the
+                                         manifest; without it, proof is judged as before)
   verify recipe --recipe f               check a recipe; prints {"ok","timeout","prompt"} or {"ok":false,"error"}
   verify flag <key> on|off --work dir    switch one feature flag on the running copy (for the tester)
   verify prompt <tester|base|setup|repair|suggest|release> --input f.json
@@ -316,6 +321,12 @@ export async function main(argv: string[]): Promise<void> {
     return (await import("./verify/mirror-video.ts")).trackMirrorVideo(timeline, clock, prefix, Number(from), Number(length), Number(width), Number(height), tiles, Number(args.flags["recording-duration"]));
   }
   if (cmd === "proxy") return cmdProxy(args, false);
+  if (cmd === "verify" && args._[1] === "proof-manifest") {
+    const dir = need(str(args, "dir"), "--dir");
+    const judged = JSON.parse(readFileSync(join(dir, "work", "collection.json"), "utf8")) as Judged;
+    await writeProofManifest(join(dir, "out"), judged.verdict, judged.proofManifest, str(args, "first-out"));
+    return;
+  }
   if (cmd === "verify" && args._[1] === "proxy") return cmdProxy(args, true);
   if (cmd === "verify" && (args._[1] === "recipe" || args._[1] === "prompt")) return cmdVerifyTool(args);
   if (cmd === "agent") {

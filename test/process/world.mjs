@@ -3,7 +3,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { Db } from "../../src/server/db.ts";
 import { seal } from "../../src/server/openrouter.ts";
@@ -31,7 +31,14 @@ export function dataDirectory() {
   return { dir, path: join(dir, "gespann.sqlite"), remove: () => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) };
 }
 
-export function startServer(t, dir, { port = 0, githubUrl, preload } = {}) {
+/**
+ * Real binaries of the previous release for mixed-version cases: an orchestrator built from origin/main, and a
+ * checkout of origin/main with its runtime dependencies for the server. Without them those cases are skipped.
+ */
+export const previousWorker = process.env.TEST_OLD_ORCHESTRATOR;
+export const previousServer = process.env.TEST_OLD_SERVER;
+
+export function startServer(t, dir, { port = 0, githubUrl, preload, cwd } = {}) {
   const imports = ["test/process/github-fetch.mjs", ...(preload ? [preload] : [])];
   const args = imports.flatMap((file) => ["--import", fileURLToPath(new URL(file, root))]);
   return start(t, process.execPath, [...args, "src/bin.ts", "serve"], {
@@ -39,12 +46,12 @@ export function startServer(t, dir, { port = 0, githubUrl, preload } = {}) {
     GITHUB_APP_ID: "1", GITHUB_APP_SLUG: "fixture", GITHUB_APP_PRIVATE_KEY: privateKey,
     GITHUB_WEBHOOK_SECRET: webhookSecret, TEST_GITHUB_URL: githubUrl ?? "",
     GITHUB_CLIENT_ID: "fixture-client", GITHUB_CLIENT_SECRET: "fixture-client-secret",
-  }, { pause: !!preload });
+  }, { pause: !!preload, cwd });
 }
 
-export function startWorker(t, dir, { origin = "", sandboxUrl = "" } = {}) {
-  assert.ok(workerBinary, "Run through cargo test --test process_integration");
-  return start(t, workerBinary, [], {
+export function startWorker(t, dir, { origin = "", sandboxUrl = "", binary = workerBinary } = {}) {
+  assert.ok(binary, "Run through cargo test --test process_integration");
+  return start(t, binary, [], {
     DATA_DIR: dir, BASE_URL: baseUrl, UI_URL: origin, HEALTH_PORT: "0",
     ...(sandboxUrl && { SANDBOX_PROVIDER: "remote", SANDBOX_REMOTE_URL: sandboxUrl, SANDBOX_REMOTE_TOKEN: sandboxToken, MAX_PARALLEL_JOBS: "1" }),
   });
@@ -53,15 +60,20 @@ export function startWorker(t, dir, { origin = "", sandboxUrl = "" } = {}) {
 export async function world(t, scenario) {
   const data = dataDirectory();
   const gh = await github(t, scenario);
-  const sb = await sandbox(t, scenario);
+  const sb = await sandbox(t, { ...scenario, recipe, ...(scenario.previousRunner && { runnerRoot: previousServer }) });
+  // The previous server seeds with its own schema, so none of this release's triggers exist.
+  const old = scenario.previousServer ? {
+    Db: (await import(pathToFileURL(join(previousServer, "src/server/db.ts")).href)).Db,
+    seal: (await import(pathToFileURL(join(previousServer, "src/server/openrouter.ts")).href)).seal,
+  } : null;
   // Keep the Sqlite connection open for read-only observations across both children.
-  const seeded = new Db(data.path);
+  const seeded = new (old?.Db ?? Db)(data.path);
   const u = seeded.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null });
   const exp = Math.floor(Date.now() / 1000) + 86400 * 5;
   const access_token = `e30.${Buffer.from(JSON.stringify({ exp })).toString("base64url")}.sig`;
   seeded.setCodex(u.id, {
     codex_state: "connected",
-    codex_auth: seal(sessionSecret, JSON.stringify({
+    codex_auth: (old?.seal ?? seal)(sessionSecret, JSON.stringify({
       last_refresh: new Date().toISOString(),
       tokens: { access_token, refresh_token: "fake-refresh", id_token: "fake-id", account_id: "fake-account" },
     })),
@@ -79,18 +91,21 @@ export async function world(t, scenario) {
     sql.close();
     data.remove();
   });
-  let port = 0;
+  // Each server version keeps its port across restarts; the worker keeps talking to the first one started.
+  const ports = new Map();
   let origin;
-  async function server() {
-    const child = startServer(t, data.dir, { port, githubUrl: gh.url });
+  async function server({ previous = !!scenario.previousServer } = {}) {
+    const child = startServer(t, data.dir, { port: ports.get(previous) ?? 0, githubUrl: gh.url, ...(previous && { cwd: previousServer }) });
     children.push(child);
     const [, bound] = await child.wait(/gespann listening on (\d+)/);
-    port = Number(bound);
-    origin = `http://127.0.0.1:${port}`;
+    ports.set(previous, Number(bound));
+    child.origin = `http://127.0.0.1:${bound}`;
+    origin ??= child.origin;
+    if (ports.size === 1) origin = child.origin;
     return child;
   }
   async function worker() {
-    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url });
+    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, ...(scenario.previousWorker && { binary: previousWorker }) });
     children.push(child);
     await child.wait(/orchestrator \w+ started/);
     await until(() => sql.prepare("select value from settings where key = 'orchestrator'").get(), "worker to advertise sandbox capabilities");
