@@ -18,6 +18,31 @@ pub mod scripts;
 pub mod shell;
 pub mod ssh;
 
+/// A bounded temporary file. Hash exactly the chunks successfully written to disk.
+pub struct ProofSink<'a> {
+    file: &'a mut tokio::fs::File,
+    hash: Option<sha2::Sha256>,
+    remaining: u64,
+}
+
+impl<'a> ProofSink<'a> {
+    pub fn new(file: &'a mut tokio::fs::File, limit: u64, verify: bool) -> Self {
+        Self { file, remaining: limit, hash: verify.then(sha2::Sha256::default) }
+    }
+    pub async fn write(&mut self, chunk: &[u8]) -> Result<()> {
+        use sha2::Digest;
+        use tokio::io::AsyncWriteExt;
+        self.remaining = self.remaining.checked_sub(chunk.len() as u64).context("proof exceeds the listed size")?;
+        self.file.write_all(chunk).await?;
+        if let Some(hash) = &mut self.hash { hash.update(chunk); }
+        Ok(())
+    }
+    pub fn digest(self) -> Option<String> {
+        use sha2::Digest;
+        self.hash.map(|h| hex::encode(h.finalize()))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommandResult {
     /// None when the command timed out.
@@ -156,6 +181,11 @@ pub trait Sandboxes: Send + Sync {
     /// Remote providers have already checked their connection when reading /info.
     async fn check_connection(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// Streams a proof file into a temporary file, stopping before it can exceed `limit`.
+    async fn download_to(&self, _id: &str, _root: &str, _path: &str, _dest: &mut ProofSink<'_>, _limit: u64) -> Result<u64> {
+        anyhow::bail!("the sandbox provider does not support streamed proof downloads")
     }
     /// CPUs and memory in GB of the machine sandboxes run on, when the provider can tell.
     async fn capacity(&self) -> Result<Option<(u32, f64)>>;

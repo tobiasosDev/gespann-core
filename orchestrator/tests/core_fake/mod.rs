@@ -130,6 +130,11 @@ impl Sandboxes for Fake {
     async fn download(&self, _: &str, _: &str) -> Result<Vec<u8>> {
         Ok(vec![])
     }
+    async fn download_to(&self, id: &str, root: &str, path: &str, dest: &mut gespann_orchestrator::sandbox::ProofSink<'_>, _: u64) -> Result<u64> {
+        let bytes = self.download(id, &format!("{root}/{path}")).await?;
+        dest.write(&bytes).await?;
+        Ok(bytes.len() as u64)
+    }
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
         Ok(*self.capacity.lock().unwrap())
     }

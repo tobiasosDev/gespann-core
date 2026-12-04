@@ -503,9 +503,9 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         let deadline = cx.jr.step("proof.retry_until", || async { Ok(chrono::Utc::now().timestamp() + 300) }).await?;
         match previous {
             Some(col) if col.complete || cx.jr.step_done("finished")? || chrono::Utc::now().timestamp() >= deadline => col,
-            _ => {
+            previous => {
                 let mut plan = plan;
-                let mut files = plan.collect(cx.sb(), &b.id, &out, &format!("{first_dir}/out"), &dir_on_host).await?;
+                let mut files = plan.collect(cx.sb(), &b.id, &out, &format!("{first_dir}/out"), &dir_on_host, previous.as_ref().and_then(|c| c.manifest.as_ref())).await?;
                 for reason in plan.omissions() { cx.log(&format!("Proof omitted: {reason}")); }
                 files.extend(public_references(&dir_on_host)?);
                 let col = Collected { complete: plan.complete(), manifest: Some(plan), files, alias: BTreeMap::new() };
@@ -1504,22 +1504,27 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     names.sort_by_key(|f| (!is_video(f), f != GIF));
     let dir = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
     std::fs::create_dir_all(&dir)?;
-    let downloads: Vec<(String, Result<Vec<u8>>)> = stream::iter(names.iter().take(MAX_FILES).cloned())
-        .map(|f| async move {
-            let path = if f == FIRST_PROXY_EVENTS { format!("{first_out}/{PROXY_EVENTS}") } else { format!("{out}/{f}") };
-            let data = sb.download(&b.id, &path).await;
-            (f, data)
-        })
-        .buffered(4)
-        .collect()
-        .await;
+    let downloads = stream::iter(names.iter().take(MAX_FILES).cloned()).map(|name| {
+        let first = name == FIRST_PROXY_EVENTS;
+        let dest = std::path::Path::new(&dir).join(&name);
+        let alias = &alias;
+        async move {
+            let (root, path) = if first { (first_out, PROXY_EVENTS) } else { (out, name.as_str()) };
+            proof::legacy_transfer(sb, &b.id, root, path, &dest).await?;
+            if name == "verdict.json" && !alias.is_empty() {
+                let bytes = tokio::fs::read(&dest).await?;
+                if let Some(rewritten) = aliased_verdict(&bytes, alias) {
+                    tokio::fs::write(dest, rewritten).await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(name)
+        }
+    }).buffered(4).collect::<Vec<_>>().await;
     let mut saved = vec![];
-    for (f, res) in downloads {
-        // The downloadable verdict.json names the kept screenshots, as the reported verdict does.
-        let res = res.map(|bytes| if f == "verdict.json" { aliased_verdict(&bytes, &alias).unwrap_or(bytes) } else { bytes });
-        match res.and_then(|bytes| Ok(std::fs::write(format!("{dir}/{f}"), bytes)?)) {
-            Ok(()) => saved.push(f),
-            Err(e) => cx.log(&format!("could not copy {f}: {e:#}")),
+    for result in downloads {
+        match result {
+            Ok(name) => saved.push(name),
+            Err(e) => cx.log(&format!("could not copy proof: {e:#}")),
         }
     }
     let complete = ls.exit_code == Some(0) && saved.len() == names.len();

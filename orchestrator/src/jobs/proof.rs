@@ -12,6 +12,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::{HashMap, HashSet}, path::Path};
 use tokio::fs;
+use tokio::sync::Semaphore;
+use tokio::time::{Duration, Instant};
+use futures::{stream, StreamExt};
+use std::sync::Mutex;
 
 pub(super) const MAX_FILE: u64 = 100 * 1024 * 1024;
 pub(super) const MAX_FILES: usize = 120;
@@ -57,7 +61,7 @@ pub(super) async fn finalized(cx: &Cx<'_>, b: &Sbx, dir: &str, first: &str, judg
     Ok(serde_json::from_str(&raw)?)
 }
 
-fn source_path(out: &str, first: &str, entry: &Entry) -> Result<String> {
+fn validate_source(entry: &Entry) -> Result<()> {
     let path = &entry.path;
     if path.split('/').any(|s| s.is_empty() || s.starts_with('.')) || path.contains(['\\', '\0', '\r', '\n']) {
         bail!("invalid relative output path");
@@ -65,7 +69,7 @@ fn source_path(out: &str, first: &str, entry: &Entry) -> Result<String> {
     if entry.first && (path != "proxy-events.jsonl" || !matches!(entry.role, Role::Artifact)) {
         bail!("invalid first-attempt artifact");
     }
-    Ok(format!("{}/{path}", if entry.first { first } else { out }))
+    Ok(())
 }
 
 fn public_name(entry: &Entry, index: usize, used: &mut HashSet<String>) -> String {
@@ -89,25 +93,122 @@ fn public_name(entry: &Entry, index: usize, used: &mut HashSet<String>) -> Strin
     format!("file-{index}.{}", if media { ext } else { "bin" })
 }
 
-async fn transfer(sb: &dyn Sandboxes, id: &str, src: &str, dest: &Path, size: u64, hash: &str) -> Result<()> {
-    let bytes = sb.download(id, src).await?;
-    if bytes.len() as u64 != size || hex::encode(Sha256::digest(&bytes)) != hash {
-        bail!("contents changed after the tester finished");
+const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+struct Slots { total: Semaphore, optional: Semaphore }
+impl Slots {
+    const fn new() -> Self { Self { total: Semaphore::const_new(8), optional: Semaphore::const_new(4) } }
+}
+static SLOTS: Slots = Slots::new();
+
+/// Run-wide wall time during which at least one transfer is active.
+struct Budget {
+    remaining: Duration,
+    since: Option<Instant>,
+    active: usize,
+}
+
+impl Budget {
+    fn new() -> Self { Self { remaining: Duration::from_secs(300), since: None, active: 0 } }
+    fn begin(&mut self) -> Duration {
+        self.active += 1;
+        self.remaining.saturating_sub(self.since.get_or_insert_with(Instant::now).elapsed())
     }
-    let tmp = dest.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
-    fs::write(&tmp, bytes).await?;
-    let result = fs::rename(&tmp, dest).await;
-    if result.is_err() { let _ = fs::remove_file(&tmp).await; }
-    Ok(result?)
+    fn end(&mut self) {
+        self.active -= 1;
+        if self.active == 0 {
+            self.remaining = self.remaining.saturating_sub(self.since.take().unwrap().elapsed());
+        }
+    }
+}
+
+async fn admitted<T>(slots: &Slots, cited: bool, budget: Option<&Mutex<Budget>>, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    let _optional = if cited { None } else { Some(slots.optional.acquire().await?) };
+    let _permit = slots.total.acquire().await?;
+    let remaining = budget.map_or(TRANSFER_TIMEOUT, |b| b.lock().unwrap().begin());
+    if remaining.is_zero() {
+        if let Some(b) = budget { b.lock().unwrap().end(); }
+        bail!("proof collection deadline reached");
+    }
+    let result = tokio::time::timeout(remaining.min(TRANSFER_TIMEOUT), work).await;
+    if let Some(b) = budget { b.lock().unwrap().end(); }
+    result.context("proof download timed out")?
+}
+
+async fn digest(path: &Path) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut file = fs::File::open(path).await?;
+    let mut hash = Sha256::new();
+    let mut buf = [0; 32 * 1024];
+    loop {
+        let read = file.read(&mut buf).await?;
+        if read == 0 { break; }
+        hash.update(&buf[..read]);
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+async fn transfer(sb: &dyn Sandboxes, id: &str, root: &str, src: &str, dest: &Path, limit: u64, hash: Option<&str>) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let (file, temp) = tempfile::NamedTempFile::new_in(dest.parent().context("missing output directory")?)?.into_parts();
+    let mut file = fs::File::from_std(file);
+    let mut sink = crate::sandbox::ProofSink::new(&mut file, limit, hash.is_some());
+    let bytes = sb.download_to(id, root, src, &mut sink, limit).await?;
+    let actual = sink.digest();
+    file.flush().await?;
+    drop(file);
+    if bytes > limit { bail!("download exceeded the byte limit"); }
+    if let Some(hash) = hash {
+        if bytes != limit || actual.as_deref() != Some(hash) {
+            bail!("contents changed after the tester finished");
+        }
+    }
+    temp.persist(dest)?;
+    Ok(())
+}
+
+pub(super) async fn legacy_transfer(sb: &dyn Sandboxes, id: &str, root: &str, path: &str, dest: &Path) -> Result<()> {
+    admitted(&SLOTS, false, None, transfer(sb, id, root, path, dest, MAX_FILE, None)).await
+}
+
+struct PlannedFile {
+    index: usize,
+    name: String,
+    size: u64,
+    hash: String,
+    reuse: bool,
+    root: String,
+    path: String,
+    cited: bool,
+}
+
+impl PlannedFile {
+    async fn copy(&self, sb: &dyn Sandboxes, id: &str, dir: &Path, budget: &Mutex<Budget>) -> Result<()> {
+        let dest = dir.join(&self.name);
+        if self.reuse && digest(&dest).await.is_ok_and(|actual| actual == self.hash) { return Ok(()); }
+        let attempts = if self.cited { 3 } else { 1 };
+        for attempt in 1..=attempts {
+            let copy = transfer(sb, id, &self.root, &self.path, &dest, self.size, Some(&self.hash));
+            match admitted(&SLOTS, self.cited, Some(budget), copy).await {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt == attempts => return Err(err),
+                Err(_) => tokio::time::sleep(Duration::from_millis(100 * attempt)).await,
+            }
+        }
+        unreachable!()
+    }
 }
 
 impl Manifest {
-    pub(super) async fn collect(&mut self, sb: &dyn Sandboxes, id: &str, out: &str, first: &str, dir: &Path) -> Result<Vec<String>> {
+    pub(super) async fn collect(&mut self, sb: &dyn Sandboxes, id: &str, out: &str, first: &str, dir: &Path, previous: Option<&Manifest>) -> Result<Vec<String>> {
         if self.version != 1 { bail!("unsupported proof manifest version {}", self.version); }
         fs::create_dir_all(dir).await?;
         // Only what this worker copies and checks below counts as collected.
         for e in &mut self.entries { e.published = None; }
         self.entries.sort_by_key(|e| !matches!(e.role, Role::Proof));
+        let collected: HashMap<_, _> = previous.into_iter().flat_map(|m| &m.entries)
+            .filter_map(|e| Some(((e.first, e.path.as_str()), e.published.as_deref()?))).collect();
+        let budget = Mutex::new(Budget::new());
+        let mut plan = vec![];
         let mut used = HashSet::new();
         let mut identities = HashSet::new();
         let mut saved = vec![];
@@ -116,9 +217,9 @@ impl Manifest {
         for (index, e) in self.entries.iter_mut().enumerate() {
             if !identities.insert((e.first, e.path.clone())) { bail!("duplicate entry in sandbox proof manifest"); }
             if e.reason.is_some() { continue; }
-            let result = async {
-                let src = source_path(out, first, e)?;
-                let hash = e.sha256.as_ref().context("manifest has no content hash")?;
+            let result = (|| -> Result<_> {
+                validate_source(e)?;
+                let hash = e.sha256.clone().context("manifest has no content hash")?;
                 let size = e.size.context("manifest has no file size")?;
                 if size > MAX_FILE { bail!("file exceeds the {MAX_FILE}-byte limit"); }
                 if size > remaining { bail!("run exceeds the {MAX_TOTAL}-byte limit"); }
@@ -126,20 +227,28 @@ impl Manifest {
                 count += 1;
                 remaining -= size;
                 let name = public_name(e, index, &mut used);
-                let dest = dir.join(&name);
-                let attempts = if matches!(e.role, Role::Proof) { 3 } else { 1 };
-                for attempt in 1..=attempts {
-                    match transfer(sb, id, &src, &dest, size, hash).await {
-                        Ok(()) => return Ok(name),
-                        Err(err) if attempt == attempts => return Err(err),
-                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await,
-                    }
-                }
-                unreachable!()
-            }.await;
+                let reuse = collected.get(&(e.first, e.path.as_str())) == Some(&name.as_str());
+                Ok(PlannedFile {
+                    index, name, size, hash, reuse, root: if e.first { first } else { out }.into(),
+                    path: e.path.clone(), cited: matches!(e.role, Role::Proof),
+                })
+            })();
             match result {
-                Ok(name) => { saved.push(name.clone()); e.published = Some(name); }
+                Ok(item) => plan.push(item),
                 Err(err) => e.reason = Some(sb.public(&err.to_string())),
+            }
+        }
+        let mut downloads = stream::iter(plan).map(|item| {
+            let budget = &budget;
+            async move {
+                let result = item.copy(sb, id, dir, budget).await;
+                (item.index, item.name, result)
+            }
+        }).buffered(4);
+        while let Some((index, name, result)) = downloads.next().await {
+            match result {
+                Ok(()) => { self.entries[index].published = Some(name.clone()); saved.push(name); }
+                Err(err) => self.entries[index].reason = Some(sb.public(&err.to_string())),
             }
         }
         Ok(saved)
@@ -243,9 +352,11 @@ mod tests {
             let exe = tmp.path().join("sandbox");
             // Execute the provider's quoted command locally. The marker simulates the provider
             // removing the output directory immediately after its first successful download.
-            std::fs::write(&exe, format!("#!/bin/bash\nbash -c \"${{!#}}\"\ns=$?\nif test -f {0}/disappear; then rm -rf {0}/out; fi\nexit $s\n", q(tmp.path().to_str().unwrap()))).unwrap();
+            std::fs::write(&exe, format!("#!/bin/bash\nif [[ \"${{!#}}\" == *two.png* ]] && test -f {0}/disappear; then while test -d {0}/out; do sleep .01; done; fi\nbash -c \"${{!#}}\"\ns=$?\nif test -f {0}/disappear; then rm -rf {0}/out; fi\nexit $s\n", q(tmp.path().to_str().unwrap()))).unwrap();
             std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let sb = Docker::with_bin(DockerConfig { home: tmp.path().display().to_string(), ..Default::default() }, exe.to_str().unwrap());
+            let home = tmp.path().join("mounted-home");
+            std::os::unix::fs::symlink(tmp.path(), &home).unwrap();
+            let sb = Docker::with_bin(DockerConfig { home: home.display().to_string(), ..Default::default() }, exe.to_str().unwrap());
             Self { tmp, sb }
         }
         fn put(&self, root: &str, path: &str, bytes: &[u8]) {
@@ -255,8 +366,8 @@ mod tests {
         }
         async fn collect(&self, entries: Vec<Entry>) -> Manifest {
             let mut manifest = Manifest { version: 1, signature_only: false, entries };
-            let dir = self.tmp.path();
-            manifest.collect(&self.sb, "gsp-isolated-v1-test", dir.join("out").to_str().unwrap(), dir.join("first").to_str().unwrap(), &dir.join("saved")).await.unwrap();
+            let dir = self.tmp.path().join("mounted-home");
+            manifest.collect(&self.sb, "gsp-isolated-v1-test", dir.join("out").to_str().unwrap(), dir.join("first").to_str().unwrap(), &dir.join("saved"), None).await.unwrap();
             manifest
         }
     }
@@ -297,6 +408,75 @@ mod tests {
         assert!(plan.entries[0].published.is_none());
         let j = json!({ "outcome": "PASS", "problems": [], "verdict": { "verdict": "PASS", "summary": "", "proof": ["absent.png"], "checks": [] } });
         assert_eq!(plan.decide(&j)["outcome"], "BLOCKED");
+    }
+
+    #[tokio::test]
+    async fn thirty_downloads() {
+        let local = Local::new();
+        let dir = local.tmp.path();
+        let exe = dir.join("sandbox");
+        let original = std::fs::read_to_string(&exe).unwrap();
+        let monitor = format!(r#"#!/bin/bash
+active={}/active.$$
+touch "$active"
+trap 'rm -f "$active"' EXIT
+running=({}/active.*)
+echo "${{#running[@]}}" >> {}/counts
+sleep 0.2"#, dir.display(), dir.display(), dir.display());
+        std::fs::write(exe, original.replace("#!/bin/bash", &monitor)).unwrap();
+        let entries = (0..30).map(|i| {
+            let name = format!("proof-{i}.png");
+            local.put("out", &name, b"proof");
+            entry(&name, b"proof")
+        }).collect();
+        assert!(local.collect(entries).await.complete());
+        let counts = std::fs::read_to_string(dir.join("counts")).unwrap();
+        let max_active = counts.lines().map(|line| line.parse::<usize>().unwrap()).max().unwrap();
+        // Never more than four at once. Fewer can overlap on a loaded machine, or while the other proof tests
+        // in this binary hold permits of the process-wide transfer limit.
+        assert!((2..=4).contains(&max_active), "{max_active} downloads ran at once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_citations_keep_their_full_budget() {
+        let slots = Slots::new();
+        let busy = slots.total.acquire_many(8).await.unwrap();
+        let budget = Mutex::new(Budget::new());
+        let proof = admitted(&slots, true, Some(&budget), async { Ok(()) });
+        tokio::pin!(proof);
+        tokio::select! {
+            result = &mut proof => panic!("unexpected transfer {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(301)) => {}
+        }
+        drop(busy);
+        proof.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn eight_optional_downloads_leave_capacity_for_citations() {
+        let slots = Slots::new();
+        let optional = futures::future::join_all((0..8).map(|_| admitted(&slots, false, None, std::future::pending::<Result<()>>())));
+        tokio::pin!(optional);
+        assert!(futures::poll!(&mut optional).is_pending());
+        assert_eq!(slots.total.available_permits(), 4);
+        assert!(futures::poll!(Box::pin(admitted(&slots, true, None, async { Ok(()) }))).is_ready());
+    }
+
+    #[tokio::test]
+    async fn linked_roots_directories_and_files_are_omitted() {
+        use std::os::unix::fs::symlink;
+        let local = Local::new();
+        local.put("other", "sample.log", b"fixture");
+        local.put("out/deep", "plain.log", b"ok");
+        let dir = local.tmp.path();
+        symlink(dir.join("other"), dir.join("out/deep/link")).unwrap();
+        symlink(dir.join("other/sample.log"), dir.join("out/leaf")).unwrap();
+        let plan = local.collect(vec![entry("deep/link/sample.log", b"fixture"), entry("leaf", b"fixture"), entry("deep/plain.log", b"ok")]).await;
+        assert!(plan.entries[..2].iter().all(|e| e.reason.is_some() && e.published.is_none()));
+        assert!(plan.entries[2].published.is_some());
+        std::fs::remove_dir_all(dir.join("out")).unwrap();
+        symlink(dir.join("other"), dir.join("out")).unwrap();
+        assert!(!local.collect(vec![entry("sample.log", b"fixture")]).await.complete());
     }
 
     #[tokio::test]
