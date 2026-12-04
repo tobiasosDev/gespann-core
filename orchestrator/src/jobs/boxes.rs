@@ -283,9 +283,12 @@ pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, 
     // The relay's outcome comes before anything else of the step: a fault the relay recorded (the same write
     // put it here), or the outcome judged at the step's end. On this worker, a takeover or a restarted one,
     // whatever the relay's configuration is now.
-    if let Some(Some(reason)) = cx.jr.stored::<Option<String>>(&crate::model_relay::outcome_key(signin))? {
+    if let Some(outcome) = cx.jr.stored::<Option<String>>(&crate::model_relay::outcome_key(signin))? {
         crate::model_relay::revoke(&cx.ctx.db, cx.jr.job_id, signin)?;
-        return Err(crate::model_relay::RelayFault(reason).into());
+        return match outcome {
+            Some(reason) => Err(crate::model_relay::RelayFault(reason).into()),
+            None => cx.jr.stored(launch)?.ok_or_else(|| anyhow!("the agent's process result was not recorded")),
+        };
     }
     let route = crate::delivery::route(cx.ctx, &cx.jr, signin, launch, owner, cx.sb().relay_kind(), agent, timeout).await?;
     let grant = match &route {
@@ -321,8 +324,8 @@ pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, 
     let decided = match crate::model_relay::judge(&grant.finish()?, ended) {
         crate::model_relay::Judged::CouldNotTest(reason) => Some(reason),
         crate::model_relay::Judged::Own => None,
-        crate::model_relay::Judged::AskSandbox { otherwise } => match relay_probe(cx, b, grant.origin()).await {
-            Ok(None) => otherwise,
+        crate::model_relay::Judged::AskSandbox => match relay_probe(cx, b, grant.origin()).await {
+            Ok(None) => None,
             Ok(Some(why)) => Some(format!(
                 "the sandbox lost the model relay at {} during the step ({why}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry.",
                 crate::config::shown_address(grant.origin())

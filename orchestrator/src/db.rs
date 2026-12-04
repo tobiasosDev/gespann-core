@@ -268,7 +268,7 @@ create index if not exists slot_cleanup_due on slot_cleanup(next_try);
 create table if not exists model_grants (
     job integer not null references jobs(id) on delete cascade, step text not null, launch text not null, provider text not null,
     upstream text not null, credential text not null, token_hash text not null, sealed_token text not null,
-    expires integer not null, fault text, reached integer not null default 0,
+    expires integer not null, fault text, transport_fault text, reached integer not null default 0,
     calls integer not null default 0, settled integer not null default 0, completed integer not null default 0, primary key (job, step)
 );
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
@@ -462,7 +462,7 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
          create index if not exists slot_cleanup_project on slot_cleanup(project_id);",
     )?;
     // Model calls whose whole answer reached the client (model_relay.rs), on a table an earlier build made.
-    add_columns(&tx, "model_grants", ["completed integer not null default 0"])?;
+    add_columns(&tx, "model_grants", ["completed integer not null default 0", "transport_fault text"])?;
     tx.commit()
 }
 

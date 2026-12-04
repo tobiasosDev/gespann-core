@@ -66,7 +66,9 @@ Codex runs the tester. Two ways:
 
   `CODEX_API_KEY` and `CODEX_MODEL` are optional. The launcher passes the variables to the container by name, so the key does not appear on a command line. Settings then shows Codex as connected ("own endpoint"). A model set on a project or in Settings takes precedence over `CODEX_MODEL`.
 
-  With a key, Lite's own container calls the endpoint for the sandbox: the sandbox gets a token for one agent step instead of the key ([tester model relay](self-host.md#tester-model-relay)). So the endpoint has to be reachable from Lite's container; Lite's log says at start when it is not. API keys for OpenRouter, Claude Code and Grok in Settings go the same way. If the relay fails, the run could not test; the key never goes into the sandbox instead. `MODEL_RELAY_PORT=0 gespann lite start` turns the relay off. A `CODEX_BASE_URL` with a user name or password in it is refused: the key goes into `CODEX_API_KEY`.
+  Set `MODEL_RELAY_PORT=3741` or `MODEL_RELAY_URL` when starting Lite to enable the [tester model relay](self-host.md#tester-model-relay). With the relay on, Lite's container must reach the endpoint, and the sandbox gets a step token for supported API keys. With the relay off, the API key goes into the sandbox as before.
+
+  Put the endpoint's credential in `CODEX_API_KEY`. Lite refuses a `CODEX_BASE_URL` that includes a user name or password.
 
 For a service running on your machine, use `host.docker.internal` in the sandbox recipe or model URL. With Docker Desktop or OrbStack, this can reach host loopback services. On Linux Docker Engine, it resolves to the Docker host gateway. Bind the service to a host address reachable from Docker (a loopback-only listener is unreachable). For commands running in containers launched by the sandbox’s own Docker, pass the outer sandbox’s host address or hostname mapping to those containers as well.
 

@@ -20,7 +20,7 @@ function verdict(outcome) {
 
 // Same script and result protocol as jobs_takeover.rs, over the real remote provider.
 // Commands are matched as data. This fake never runs a shell or launches a model.
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 } = {}) {
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun } = {}) {
   const processes = new Map();
   const boxes = new Map();
   const latestRun = new Map();
@@ -30,7 +30,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
   const kills = [];
   const removed = [];
   let nextBox = 0;
-  const url = await listen(t, (method, { pathname: path, searchParams }, body, headers) => {
+  const url = await listen(t, async (method, { pathname: path, searchParams }, body, headers) => {
     assert.equal(headers.authorization, `Bearer ${sandboxToken}`);
     const ok = (body = {}) => ({ body });
     const missing = { status: 404, body: {} };
@@ -70,6 +70,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
     if (method === "POST" && route === "exec") {
       const command = body.command;
       const result = (stdout = "", exitCode = 0) => ok({ stdout, exitCode, timedOut: false });
+      if (relayProbe && command.includes("/model/healthz")) return result(...await relayProbe());
       if (command.includes("tar -czf /home/user/gespann/project.tgz")) {
         files.set("/home/user/gespann/project.tgz", Buffer.from("fixture recipe archive"));
         return result();
@@ -135,13 +136,14 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
       if (process.work) {
         if (!process.released && !kills.includes(pid)) return ok({ state: "running" });
         if (kills.includes(pid) || process.outcome === "crash") return exited("", 1);
+        await (process.model ??= modelCall?.(process.command, files.get("/home/user/gespann/env.sh")?.toString() ?? ""));
         const outcome = process.outcome;
         const result = verdict(outcome);
         const out = `${process.work.slice(0, -"/work".length)}/out`;
         files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
         files.set(`${process.work}/result.json`, Buffer.from(JSON.stringify({ outcome, judged: { outcome, problems: [], verdict: result } })));
         if (outcome !== "BLOCKED") files.set(`${out}/cart.png`, png);
-        return exited();
+        return exited("", testerExitCode);
       }
       if (repairs.includes(process)) {
         files.set("/home/user/gespann/run-data/data.sh", Buffer.from("echo seeded"));
@@ -149,7 +151,10 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1 }
         return exited();
       }
       if (process.prepare) return exited(JSON.stringify({ ok: true, url: "http://127.0.0.1:4000/", run: process.prepare }));
-      if (process.finish) return exited(JSON.stringify({ outcome: "PASS", teardownErrors: [], run: process.finish }));
+      if (process.finish) {
+        const result = await (process.result ??= finishRun?.(process.finish, files));
+        return exited(JSON.stringify({ outcome: "PASS", teardownErrors: [], ...result, run: process.finish }));
+      }
       return exited();
     }
     assert.fail(`Unexpected sandbox request ${method} ${path}`);

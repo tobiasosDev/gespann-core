@@ -105,8 +105,8 @@ pub struct Config {
     /// `MODEL_RELAY_URL`: the HTTPS address under which sandboxes reach the model relay (every sandbox kind).
     pub model_relay_url: Option<String>,
     /// The relay's port on this worker (`MODEL_RELAY_PORT`); 0: no relay. Only the operator turns the relay
-    /// on (`MODEL_RELAY_URL` or `MODEL_RELAY_PORT`; Lite: on unless `MODEL_RELAY_PORT=0`) or off. Once on, a
-    /// step whose relay fails could not test: its API key never goes into the sandbox instead.
+    /// on (`MODEL_RELAY_URL` or `MODEL_RELAY_PORT`) or off. Once on, the API key stays out of the sandbox
+    /// even when the relay fails.
     pub model_relay_port: u16,
     /// `MODEL_RELAY_BIND`: the address the relay listens on; None: chosen at start (model_relay.rs `bind_for`).
     pub model_relay_bind: Option<std::net::IpAddr>,
@@ -256,10 +256,9 @@ impl Config {
         };
         let containerized = Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
         // Off unless the operator turns it on: an installation that never set it runs exactly as before.
-        // Lite configures it itself (its sandboxes reach its container on Docker's default bridge).
         let model_relay_port = match nonempty("MODEL_RELAY_PORT") {
             Some(p) => p.parse().map_err(|_| anyhow::anyhow!("MODEL_RELAY_PORT {p} is not a port"))?,
-            None if model_relay_url.is_some() || lite => 3741,
+            None if model_relay_url.is_some() => 3741,
             None => 0,
         };
         anyhow::ensure!(model_relay_port != 0 || model_relay_url.is_none(), "MODEL_RELAY_URL needs the relay's port: remove MODEL_RELAY_PORT=0, or MODEL_RELAY_URL to turn the relay off");
@@ -589,6 +588,20 @@ mod tests {
         for bad in ["llm.local/v1", "http://a\"b", "https://a b"] {
             assert!(cfg(&[("LITE", "1"), ("CODEX_BASE_URL", bad)]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn lite_requires_the_operator_to_enable_the_model_relay() {
+        let vars = [("LITE", "1"), ("CODEX_BASE_URL", "http://127.0.0.1:8080/v1"), ("CODEX_API_KEY", "GESPANN_FIXTURE_ENDPOINT")];
+        let off = cfg(&vars).unwrap();
+        assert_eq!(off.model_relay_port, 0);
+        assert!(crate::model_relay::address(&off, "docker").is_none());
+        assert_eq!(off.codex_api.unwrap().key.as_deref(), Some("GESPANN_FIXTURE_ENDPOINT"));
+        let port = cfg(&[vars.as_slice(), &[("MODEL_RELAY_PORT", "4741")]].concat()).unwrap();
+        assert_eq!(port.model_relay_port, 4741);
+        let url = cfg(&[vars.as_slice(), &[("MODEL_RELAY_URL", "https://relay.example")]].concat()).unwrap();
+        assert_eq!(url.model_relay_port, 3741);
+        assert_eq!(crate::model_relay::address(&url, "docker").as_deref(), Some("https://relay.example"));
     }
 
     #[test]

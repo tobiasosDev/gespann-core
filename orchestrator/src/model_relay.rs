@@ -5,8 +5,8 @@
 //!
 //! Whether a step uses the relay is the operator's configuration alone (`address`): relay configured for
 //! this installation and the sandbox's kind, yes or no. Once it is, nothing at run time hands the sandbox
-//! the key instead: a relay the sandbox cannot reach, a listener that stopped, a broken stream all make the
-//! step a `RelayFault` (could not test, never a verdict on the PR).
+//! the key instead. Relay integrity failures are always "could not test". A provider connection or stream
+//! failure is "could not test" when the agent did not succeed.
 //!
 //! The relay forwards only the provider's model routes, never follows a redirect, passes only typed
 //! response headers, takes the key out of every answer it passes on, bounds request size, rate, idle
@@ -133,11 +133,19 @@ fn granted_key(step: &str) -> String {
     format!("{step}.relay")
 }
 
-/// Records that the relay failed under the step `step` of `job`: the grant's fault and, in the same
-/// transaction, the step's outcome "could not test" in its journal, unless an outcome was decided
-/// before. From then on every reader of the step's result (this worker, a takeover, a restarted worker)
-/// finds that outcome first, whatever the relay's configuration is by then.
-pub(crate) fn record_fault(db: &Db, job: i64, step: &str, reason: &str) -> Result<()> {
+#[derive(Clone, Copy)]
+enum FaultKind {
+    Integrity,
+    Transport,
+}
+
+/// An integrity fault also journals "could not test" in the same transaction. A transport fault stays
+/// in the grant until the worker judges the step's exit, including after a takeover.
+fn record_fault(db: &Db, job: i64, step: &str, kind: FaultKind, reason: &str) -> Result<()> {
+    if matches!(kind, FaultKind::Transport) {
+        db.with(|c| c.execute("update model_grants set transport_fault = coalesce(transport_fault, ?1) where job = ?2 and step = ?3", params![reason, job, step]))?;
+        return Ok(());
+    }
     let outcome = serde_json::to_string(&Some(reason))?;
     db.with(|c| {
         let tx = c.unchecked_transaction()?;
@@ -264,6 +272,20 @@ struct Relay {
     in_flight: Arc<Semaphore>,
 }
 
+enum ReadError {
+    Transport(&'static str),
+    Revoked,
+}
+
+impl ReadError {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Transport(why) => why,
+            Self::Revoked => "outlived its step",
+        }
+    }
+}
+
 #[derive(Default)]
 struct Use {
     running: usize,
@@ -384,21 +406,21 @@ impl Relay {
         }
     }
 
-    fn fault(&self, c: &Call, reason: &str) {
+    fn fault(&self, c: &Call, kind: FaultKind, reason: &str) {
         crate::log("warn", &format!("model relay: job {} step {}: {reason}", c.job, c.step));
-        if let Err(e) = record_fault(&self.db, c.job, &c.step, reason) {
+        if let Err(e) = record_fault(&self.db, c.job, &c.step, kind, reason) {
             crate::log("error", &format!("model relay: job {} step {}: could not record the fault: {e:#}", c.job, c.step));
         }
     }
 
-    fn fault_response(&self, c: &Call, reason: &str) -> Response {
-        self.fault(c, reason);
-        (StatusCode::BAD_GATEWAY, format!("gespann model relay: {reason}")).into_response()
+    fn fault_response(&self, c: &Call, kind: FaultKind, reason: &str) -> Response {
+        self.fault(c, kind, reason);
+        bad_gateway(reason)
     }
 
     /// Up to `max` bytes of an answer the relay reads itself, within `READ_DEADLINE` and while the step
     /// runs; the bool: there was more.
-    async fn read(self: &Arc<Self>, c: &Arc<Call>, answer: reqwest::Response, max: usize) -> Result<(Vec<u8>, bool), &'static str> {
+    async fn read(self: &Arc<Self>, c: &Arc<Call>, answer: reqwest::Response, max: usize) -> Result<(Vec<u8>, bool), ReadError> {
         let read = async move {
             let mut body = Vec::new();
             let mut chunks = answer.bytes_stream();
@@ -412,16 +434,20 @@ impl Relay {
                         }
                     }
                     Ok(None) => return Ok((body, false)),
-                    Ok(Some(Err(_))) => return Err("broke off"),
-                    Err(_) => return Err("went silent"),
+                    Ok(Some(Err(_))) => return Err(ReadError::Transport("broke off")),
+                    Err(_) => return Err(ReadError::Transport("went silent")),
                 }
             }
         };
         tokio::select! {
-            r = tokio::time::timeout(READ_DEADLINE, read) => r.unwrap_or(Err("took too long")),
-            _ = self.clone().revoked(c.clone()) => Err("outlived its step"),
+            r = tokio::time::timeout(READ_DEADLINE, read) => r.unwrap_or(Err(ReadError::Transport("took too long"))),
+            _ = self.clone().revoked(c.clone()) => Err(ReadError::Revoked),
         }
     }
+}
+
+fn bad_gateway(reason: &str) -> Response {
+    (StatusCode::BAD_GATEWAY, format!("gespann model relay: {reason}")).into_response()
 }
 
 fn busy() -> Response {
@@ -491,7 +517,7 @@ fn answer_stream(relay: Arc<Relay>, call: Arc<Call>, upstream: ByteStream, key: 
                     }
                 }
                 Some(Err(e)) => {
-                    st.relay.fault(&st.call, "the model response stopped before it was complete.");
+                    st.relay.fault(&st.call, FaultKind::Transport, "the model response stopped before it was complete.");
                     st.upstream = None;
                     return Some((Err(e), st));
                 }
@@ -511,6 +537,7 @@ fn answer_stream(relay: Arc<Relay>, call: Arc<Call>, upstream: ByteStream, key: 
 }
 
 async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, path)): Path<(i64, String, String, String)>, request: Request) -> Response {
+    use FaultKind::{Integrity, Transport};
     let query = request.uri().query();
     let Some(kind) = classify(&provider, request.method(), &path).filter(|_| matches!(query, None | Some("beta=true"))) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -538,7 +565,7 @@ async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, pat
     };
     let Some(mut slot) = relay.take(permit, &call.hash, owner) else { return busy() };
     let Ok(key) = open(&relay.secret, &credential) else {
-        return relay.fault_response(&call, "the relay could not open the model credential. Check that every worker uses the same SESSION_SECRET.");
+        return relay.fault_response(&call, Integrity, "the relay could not open the model credential. Check that every worker uses the same SESSION_SECRET.");
     };
     let model_call = kind == CallKind::Model;
     if model_call {
@@ -573,13 +600,13 @@ async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, pat
             slot.completed();
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
-        Err(_) => return relay.fault_response(&call, &format!("the model API at {host} did not answer within {} minutes.", ANSWER_TIMEOUT.as_secs() / 60)),
-        Ok(Err(e)) if e.is_connect() => return relay.fault_response(&call, &format!("the relay could not connect to the model API at {host}.")),
-        Ok(Err(_)) => return relay.fault_response(&call, &format!("the connection to the model API at {host} failed.")),
+        Err(_) => return relay.fault_response(&call, Transport, &format!("the model API at {host} did not answer within {} minutes.", ANSWER_TIMEOUT.as_secs() / 60)),
+        Ok(Err(e)) if e.is_connect() => return relay.fault_response(&call, Transport, &format!("the relay could not connect to the model API at {host}.")),
+        Ok(Err(_)) => return relay.fault_response(&call, Transport, &format!("the connection to the model API at {host} failed.")),
     };
     let status = upstream.status();
     if status.is_redirection() {
-        return relay.fault_response(&call, &format!("the model API at {host} answered with a redirect (HTTP {}), which the relay does not follow.", status.as_u16()));
+        return relay.fault_response(&call, Integrity, &format!("the model API at {host} answered with a redirect (HTTP {}), which the relay does not follow.", status.as_u16()));
     }
     let encoded = upstream.headers().get(header::CONTENT_ENCODING).is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
     let mut reply = Response::builder().status(status);
@@ -604,22 +631,31 @@ async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, pat
                     clean.truncate(MAX_ERROR_BODY);
                     String::from_utf8_lossy(&clean).into_owned()
                 }
-                Err(why) => format!("gespann model relay: the model API at {host} answered HTTP {}, and its answer {why}.", status.as_u16()),
+                Err(error) => {
+                    let reason = format!("the model API at {host} answered HTTP {}, and its answer {}.", status.as_u16(), error.reason());
+                    if matches!(error, ReadError::Transport(_)) {
+                        relay.fault(&call, Transport, &reason);
+                    }
+                    format!("gespann model relay: {reason}")
+                }
             }
         };
         return reply.header(header::CONTENT_LENGTH, HeaderValue::from(text.len())).body(Body::from(text)).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
     }
     if encoded {
-        return relay.fault_response(&call, &format!("the model API at {host} sent a compressed answer, which the relay does not pass on."));
+        return relay.fault_response(&call, Integrity, &format!("the model API at {host} sent a compressed answer, which the relay does not pass on."));
     }
     if call.provider == "grok" && path == "api-key" {
         // The CLI checks only that the key works; the key's name and owner stay with the relay.
+        let unreadable = "the model API returned unreadable key information.";
         let metadata = match relay.read(&call, upstream, MAX_ERROR_BODY).await {
             Ok((body, false)) => serde_json::from_slice::<serde_json::Value>(&body).ok(),
-            _ => None,
+            Ok((_, true)) => None,
+            Err(ReadError::Transport(why)) => return relay.fault_response(&call, Transport, &format!("the model API's key information {why}.")),
+            Err(ReadError::Revoked) => return bad_gateway(unreadable),
         };
         let Some(metadata) = metadata else {
-            return relay.fault_response(&call, "the model API returned unreadable key information.");
+            return relay.fault_response(&call, Transport, unreadable);
         };
         let status = serde_json::json!({
             "name": "gespann tester",
@@ -629,7 +665,6 @@ async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, pat
         return ([(header::CONTENT_TYPE, "application/json")], status.to_string()).into_response();
     }
     if model_call {
-        // A fault before stays: the step suffered it, whatever came after.
         let _ = relay.db.with(|db| db.execute("update model_grants set reached = 1 where job = ?1 and step = ?2 and token_hash = ?3", params![call.job, call.step, call.hash]));
     }
     let stream = answer_stream(relay.clone(), call, guarded(upstream.bytes_stream(), None, Arc::new(AtomicBool::new(false))), key, slot);
@@ -639,8 +674,10 @@ async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, pat
 /// How a step's grant ended (`Grant::finish`).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Finished {
-    /// A fault the relay met during the step (the first one; a later call that went through does not undo it).
+    /// The first integrity fault the relay met during the step.
     pub fault: Option<RelayFault>,
+    /// The first provider transport fault, including on a call for metadata.
+    pub transport_fault: Option<String>,
     /// A model call the relay started was never settled: the relay itself stopped under it.
     pub interrupted: bool,
     /// A model call ended before the client had its whole answer.
@@ -664,19 +701,15 @@ pub enum Judged {
     /// The agent's own result, as without the relay.
     Own,
     /// The relay saw nothing wrong, but the agent did not succeed: a sandbox that no longer reaches the relay
-    /// could not test; one that does gets `otherwise` (None: the agent's own result).
-    AskSandbox { otherwise: Option<String> },
+    /// could not test; one that still reaches it gets the agent's own result.
+    AskSandbox,
 }
 
 /// The one decision on a relayed step's end, made before anything reads the agent's result:
-/// - a relay fault, or a model call the relay was cut off under, is "could not test", however the agent
-///   ended (also after a timeout or a worker error);
-/// - an agent that failed is "could not test" too: whether one of its model calls broke off, or never
-///   reached the relay at all (a name or route outage in front of it), the relay cannot rule out, and an
-///   agent's failure is no answer anyway;
-/// - an agent that ran out of time with a model call that broke off is "could not test"; one whose calls all
-///   completed keeps its own result if its sandbox still reaches the relay;
-/// - an agent that succeeded keeps its own result: it got the answers it needed (also after a call it retried).
+/// - Integrity faults and a relay interrupted during a call always mean "could not test".
+/// - A successful agent keeps its result after a failed or unfinished provider call.
+/// - A failed or timed-out agent keeps its recorded checks when its grant is clean and its sandbox
+///   still reaches the relay.
 pub fn judge(finished: &Finished, ended: Ended) -> Judged {
     if let Some(fault) = &finished.fault {
         return Judged::CouldNotTest(fault.0.clone());
@@ -684,14 +717,14 @@ pub fn judge(finished: &Finished, ended: Ended) -> Judged {
     if finished.interrupted {
         return Judged::CouldNotTest("the model relay stopped while a model call of the step was under way. Retry the run.".into());
     }
+    if let Some(reason) = finished.transport_fault.as_ref().filter(|_| ended != Ended::Succeeded) {
+        return Judged::CouldNotTest(reason.clone());
+    }
     match ended {
         Ended::Succeeded => Judged::Own,
         Ended::Failed if finished.unfinished => Judged::CouldNotTest("a model call of the step broke off before its answer was complete, and the agent failed. Retry the run.".into()),
         Ended::TimedOut if finished.unfinished => Judged::CouldNotTest("a model call of the step broke off before its answer was complete, and the agent ran out of time. Retry the run.".into()),
-        Ended::Failed => Judged::AskSandbox {
-            otherwise: Some("the agent failed, and the model relay cannot tell whether one of its model calls failed on the way to the relay. Retry the run.".into()),
-        },
-        Ended::TimedOut => Judged::AskSandbox { otherwise: None },
+        Ended::Failed | Ended::TimedOut => Judged::AskSandbox,
     }
 }
 
@@ -710,16 +743,14 @@ impl Grant {
     /// Revokes the token and forgets the credential, before the step's result is used. The row stays at least a
     /// day, and until the step's outcome is in its journal (`issue` sweeps older ones).
     pub fn finish(&self) -> Result<Finished> {
-        let row: Option<(Option<String>, bool, bool)> = self.db.with(|c| {
+        self.db.with(|c| {
             c.query_row(
-                "update model_grants set expires = min(expires, unixepoch()), credential = '', sealed_token = '' where job = ?1 and step = ?2 returning fault, calls > settled, calls > completed",
+                "update model_grants set expires = min(expires, unixepoch()), credential = '', sealed_token = '' where job = ?1 and step = ?2 returning fault, transport_fault, calls > settled, calls > completed",
                 params![self.job, self.step],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok(Finished { fault: r.get::<_, Option<String>>(0)?.map(RelayFault), transport_fault: r.get(1)?, interrupted: r.get(2)?, unfinished: r.get(3)? }),
             )
             .optional()
-        })?;
-        let (fault, interrupted, unfinished) = row.unwrap_or((None, false, false));
-        Ok(Finished { fault: fault.map(RelayFault), interrupted, unfinished })
+        }).map(|row| row.unwrap_or_default())
     }
 
     /// The relay's own address, without the step's path.
@@ -1012,10 +1043,10 @@ mod tests {
         assert_eq!(judge(&unfinished, Ended::Succeeded), Judged::Own, "a call the agent retried successfully");
         assert!(matches!(judge(&unfinished, Ended::Failed), Judged::CouldNotTest(_)));
         assert!(matches!(judge(&unfinished, Ended::TimedOut), Judged::CouldNotTest(_)), "a timeout after a disconnect");
-        // All calls complete: a success is the agent's; a failure is never a verdict, whatever the probe says.
+        // All calls complete: a clean failure or timeout still asks whether the sandbox can reach the relay.
         assert_eq!(judge(&clean, Ended::Succeeded), Judged::Own);
-        assert!(matches!(judge(&clean, Ended::Failed), Judged::AskSandbox { otherwise: Some(_) }));
-        assert_eq!(judge(&clean, Ended::TimedOut), Judged::AskSandbox { otherwise: None }, "a tester that ran out of time on a working relay");
+        assert_eq!(judge(&clean, Ended::Failed), Judged::AskSandbox);
+        assert_eq!(judge(&clean, Ended::TimedOut), Judged::AskSandbox);
     }
 
     #[test]
