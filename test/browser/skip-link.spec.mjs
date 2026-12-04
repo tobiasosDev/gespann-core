@@ -12,7 +12,7 @@ const test = base.extend({
   }, { scope: "worker" }],
 });
 
-// Settings has one heading for phones and one for wider screens; only one of them shows.
+// Settings has one page heading at every width.
 const pages = [
   { name: "settings", path: () => "/settings", heading: "Settings" },
   // The run page's h1 is its verdict, the first thing to read.

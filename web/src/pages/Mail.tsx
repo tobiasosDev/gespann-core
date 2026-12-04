@@ -83,7 +83,7 @@ export function MailSection() {
               });
             }}
           >
-            <Input className="max-w-72" type="email" autoComplete="email" placeholder="you@example.com" value={draft} onChange={(e) => setDraft(e.target.value)} disabled={!data.sends} />
+            <Input className="max-w-72" type="email" aria-label="Email address" autoComplete="email" placeholder="you@example.com" value={draft} onChange={(e) => setDraft(e.target.value)} disabled={!data.sends} />
             <Button type="submit" disabled={busy || !draft.trim() || !data.sends}>
               Send confirmation link
             </Button>

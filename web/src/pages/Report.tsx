@@ -2,7 +2,7 @@ import { spanTime } from "../components/Timeline.tsx";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { Cause, Outcome, WeeklyReport } from "../api.ts";
 import { PageState } from "../components/states.tsx";
-import { Badge, Card, CardHeader, Empty, OutcomeIcon } from "../components/ui.tsx";
+import { Badge, Card, CardHeader, EmptyState, OutcomeIcon, PageHeader } from "../components/ui.tsx";
 import { OUTCOMES as OUTCOME_WORDS, verdictKey } from "../outcome.ts";
 import { useResource } from "../live.ts";
 import { Link } from "../nav.tsx";
@@ -31,7 +31,7 @@ function Tile({ label, value, of, note }: { label: string; value: number; of?: n
   return (
     <div className="rounded-lg border border-border bg-card px-4 py-3">
       <div className="text-small text-muted-foreground">{label}</div>
-      <div className="mt-1 font-mono text-title font-semibold tabular-nums">
+      <div className="mt-1 text-title font-semibold tabular-nums">
         {value}
         {of !== undefined && <span className="text-body font-normal text-muted-foreground"> / {of}</span>}
       </div>
@@ -51,8 +51,9 @@ export function Report({ id, week }: { id: number; week: string | null }) {
   const link = (w: string) => `/projects/${id}/report?week=${w}`;
   return (
     <>
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-        <h1 className="font-display text-display">Weekly report</h1>
+      <PageHeader
+        title="Weekly report"
+        actions={
         <div className="flex items-center gap-1">
           <Link to={link(shift(r.week, -7))} className="rounded-md p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="Week before" title="Week before">
             <ChevronLeft className="size-4" />
@@ -71,7 +72,8 @@ export function Report({ id, week }: { id: number; week: string | null }) {
           )}
           {r.partial && <Badge tone="info">so far</Badge>}
         </div>
-      </div>
+        }
+      />
 
       {r.timing && <Card className="mb-6">
         <CardHeader title="Push to verdict" description={r.timing.samples ? `Median ${spanTime(r.timing.median_ms)} · p90 ${spanTime(r.timing.p90_ms)} · ${r.timing.samples} measured ${r.timing.samples === 1 ? "push" : "pushes"}` : "No measured pushes this week."} />
@@ -79,7 +81,7 @@ export function Report({ id, week }: { id: number; week: string | null }) {
       </Card>}
       {r.runs === 0 ? (
         <Card>
-          <Empty>No test ended this week.{r.merged ? ` ${r.merged} ${r.merged === 1 ? "PR was" : "PRs were"} merged.` : ""}</Empty>
+          <EmptyState title="No test ended this week">{r.merged ? `${r.merged} ${r.merged === 1 ? "PR was" : "PRs were"} merged. ` : ""}Tests run when a pull request is opened or pushed to; pick an earlier week with the arrows above.</EmptyState>
         </Card>
       ) : (
         <>
