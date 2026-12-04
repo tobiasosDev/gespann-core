@@ -42,11 +42,12 @@ export function startServer(t, dir, { port = 0, githubUrl, preload } = {}) {
   }, { pause: !!preload });
 }
 
-export function startWorker(t, dir, { origin = "", sandboxUrl = "" } = {}) {
-  assert.ok(workerBinary, "Run through cargo test --test process_integration");
-  return start(t, workerBinary, [], {
+export function startWorker(t, dir, { origin = "", sandboxUrl = "", binary = workerBinary, env = {} } = {}) {
+  assert.ok(binary, "Run through cargo test --test process_integration");
+  return start(t, binary, [], {
     DATA_DIR: dir, BASE_URL: baseUrl, UI_URL: origin, HEALTH_PORT: "0",
     ...(sandboxUrl && { SANDBOX_PROVIDER: "remote", SANDBOX_REMOTE_URL: sandboxUrl, SANDBOX_REMOTE_TOKEN: sandboxToken, MAX_PARALLEL_JOBS: "1" }),
+    ...env,
   });
 }
 
@@ -89,8 +90,8 @@ export async function world(t, scenario) {
     origin = `http://127.0.0.1:${port}`;
     return child;
   }
-  async function worker() {
-    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url });
+  async function worker(options) {
+    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, ...options });
     children.push(child);
     await child.wait(/orchestrator \w+ started/);
     await until(() => sql.prepare("select value from settings where key = 'orchestrator'").get(), "worker to advertise sandbox capabilities");
