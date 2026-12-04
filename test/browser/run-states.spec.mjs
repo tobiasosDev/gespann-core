@@ -74,7 +74,16 @@ const test = base.extend({
 
 const reader = base.extend({
   demo: [async ({}, use) => {
-    const demo = await startDemoServer({ role: "read", seed });
+    // The project's owner always manages it, so another user owns it here and the demo user only reads the repository.
+    const demo = await startDemoServer({
+      role: "read",
+      seed: async (ctx) => {
+        const ids = await seed(ctx);
+        const lead = ctx.db.upsertUser({ github_id: 990_001, login: "project-lead", name: null, avatar: null });
+        ctx.db.sql.prepare("update projects set owner_id = ? where id = ?").run(lead.id, ctx.projectId);
+        return ids;
+      },
+    });
     try {
       await use(demo);
     } finally {

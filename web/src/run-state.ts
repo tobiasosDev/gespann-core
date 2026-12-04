@@ -468,7 +468,9 @@ export function bandOf(r: RunDetail): Band {
       if (flags.length && !lacking.length && !unconfirmed.length) {
         // The run passed or skipped, but the copy never switched on a flag the PR touches (src/verify/verdict.ts).
         band.kicker = `Not a verdict on your code: the test copy never switched on ${flags.length === 1 ? "the feature flag" : `${flags.length} feature flags`} the PR touches, so the result cannot pass.`;
-        band.lacked = `a flags.switch command in the recipe that switches ${flags.join(", ")} on the copy.`;
+        // The tester's reason per flag, as the run's flag list gives it.
+        const why = flags.map((f) => `${f}: ${v?.flags?.find((x) => x.flag === f)?.why ?? "not tested"}.`).join(" ");
+        band.lacked = `a flags.switch command in the recipe that switches ${flags.join(", ")} on the copy. ${why}`;
         band.primary = { kind: "setup", label: "Fix the test copy", section: "environment" };
         band.secondary = [rerun, ...open];
         flagsLead = true;

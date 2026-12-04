@@ -122,7 +122,7 @@ test("a flag the copy never switched on leads a blocked band; on a failed run it
   const flags = [{ flag: "new_cart", tested: false, why: "the recipe has no flags.switch" }];
   const blocked = bandOf(run({}, { verdict: "BLOCKED", checks: [c("pass")] }, { verdict: { verdict: "BLOCKED", summary: "Passed, but a flag was never on.", checks: [c("pass")], flags, untestedFlags: ["new_cart"], proof: [] } as Judged["verdict"] }));
   assert.match(blocked.kicker, /never switched on the feature flag the PR touches/);
-  assert.equal(blocked.lacked, "a flags.switch command in the recipe that switches new_cart on the copy.");
+  assert.equal(blocked.lacked, "a flags.switch command in the recipe that switches new_cart on the copy. new_cart: the recipe has no flags.switch.");
   assert.deepEqual(blocked.primary, { kind: "setup", label: "Fix the test copy", section: "environment" });
   assert.ok(!blocked.notes.some((n) => n.kind === "flag-untested"));
   const failed = bandOf(run({}, { verdict: "FAIL", checks: [c("fail")] }, { verdict: { verdict: "FAIL", summary: "x", checks: [c("fail")], flags, untestedFlags: ["new_cart"], proof: [] } as Judged["verdict"], flagNotes: ["The flag scan found old_banner in a test file only."] }));
