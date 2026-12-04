@@ -20,9 +20,10 @@ test("repository reader cannot add a project", async ({ page, context }, info) =
   try {
     await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
     await page.goto(demo.baseURL + "/projects/new");
-    const denied = page.getByRole("button", { name: "Admin access required", exact: true }).first();
+    // A fact in readable text, not a disabled button.
+    const denied = page.getByText("Admin access required", { exact: true }).first();
     await expect(denied).toBeVisible();
-    await expect(denied).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Admin access required" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Add", exact: true })).toHaveCount(0);
     // The longer label wraps below the repository name on a phone: no width scrolls sideways, in either theme.
     for (const width of [375, 768, 1280, 1920]) {
