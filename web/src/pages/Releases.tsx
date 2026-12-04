@@ -2,7 +2,7 @@ import { ArrowDown, ArrowUp, Copy, ExternalLink, Loader2, Sparkles, Trash2, X } 
 import { useState } from "react";
 import { ago, api, canRun, type ProjectRole, type ReleaseContent, type ReleaseDetail, type ReleaseRow } from "../api.ts";
 import { PageState } from "../components/states.tsx";
-import { Badge, Button, Card, CardHeader, Empty, Input, MediaImage, MediaVideo, Textarea } from "../components/ui.tsx";
+import { Badge, Button, Card, CardHeader, EmptyState, Field, Input, LinkButton, MediaImage, MediaVideo, Notice, PageHeader, Textarea } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { Link } from "../nav.tsx";
 
@@ -45,32 +45,29 @@ export function Releases({ id }: { id: number }) {
 
   return (
     <>
-      <h1 className="mb-5 font-display text-display">Release notes</h1>
+      <PageHeader title="Release notes" />
       {canRun(data.role) ? <Card className="mb-6">
         <CardHeader
           title="New release notes"
           description={`Every pull request merged in the period becomes a feature, with the screenshots and the video of its gespann test.${data.agentReady ? " Your agent then rewrites the tester's notes for your users; you review and publish." : " Connect an agent in Settings to have the text rewritten for your users."}`}
         />
         <div className="grid gap-3 px-4 py-4 sm:grid-cols-[auto_auto_1fr] sm:items-end">
-          <label className="grid gap-1 text-small text-muted-foreground">
-            From
+          <Field label="From">
             <Input type="date" value={start} max={end} onChange={(e) => setStart(e.target.value)} />
-          </label>
-          <label className="grid gap-1 text-small text-muted-foreground">
-            To
+          </Field>
+          <Field label="To">
             <Input type="date" value={end} min={start} onChange={(e) => setEnd(e.target.value)} />
-          </label>
-          <label className="grid gap-1 text-small text-muted-foreground">
-            For the agent (optional)
+          </Field>
+          <Field label="For the agent (optional)">
             <Input placeholder="e.g. in German, for teachers, friendly tone" value={instructions} maxLength={1000} onChange={(e) => setInstructions(e.target.value)} disabled={!data.agentReady} />
-          </label>
+          </Field>
         </div>
         <div className="flex flex-wrap items-center gap-3 border-t border-border px-4 py-3">
           <Button onClick={() => void create()} disabled={busy || !start || !end}>
             {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" /> : <Sparkles className="size-4" />}
             Create release notes
           </Button>
-          {failed && <span className="text-body text-bad">{failed}</span>}
+          {failed && <Notice tone="bad">{failed}</Notice>}
         </div>
       </Card> : <p className="mb-4 text-body text-muted-foreground">GitHub write access is required to create release notes.</p>}
 
@@ -92,7 +89,7 @@ export function Releases({ id }: { id: number }) {
             ))}
           </ul>
         ) : (
-          <Empty>No release notes yet.</Empty>
+          <EmptyState title="No release notes yet">{canRun(data.role) ? "Pick a period above and create the first ones." : "Someone with GitHub write access can create them."}</EmptyState>
         )}
       </Card>
     </>
@@ -171,12 +168,20 @@ export function Release({ id }: { id: number }) {
 
       {!canRun(r.role) && <p className="mb-4 text-body text-muted-foreground">GitHub write access is required to edit or publish these notes.</p>}
       {r.writing && (
-        <p className="mb-4 flex items-center gap-2 rounded-md border border-info/30 bg-info/10 px-3 py-2 text-body text-info">
+        <p className="mb-4 flex items-center gap-2 rounded-md border border-info/30 bg-info-soft px-3 py-2 text-body text-info">
           <Loader2 className="size-4 shrink-0 animate-spin motion-reduce:animate-none" /> Your agent rewrites the text for your users. This takes a few minutes; the page updates by itself.
         </p>
       )}
-      {r.error && !r.writing && <p className="mb-4 rounded-md border border-bad/30 bg-bad/10 px-3 py-2 text-body text-bad">The agent could not write the text: {r.error}</p>}
-      {failed && <p className="mb-4 text-body text-bad">{failed}</p>}
+      {r.error && !r.writing && (
+        <Notice tone="bad" className="mb-4 rounded-md border border-bad/30 bg-bad-soft px-3 py-2">
+          The agent could not write the text: {r.error}
+        </Notice>
+      )}
+      {failed && (
+        <Notice tone="bad" className="mb-4">
+          {failed}
+        </Notice>
+      )}
 
       <Card className="mb-6">
         <CardHeader
@@ -204,9 +209,9 @@ export function Release({ id }: { id: number }) {
                   <Button size="sm" variant="outline" disabled={!!draft} title={draft ? "Save your changes first" : undefined} onClick={() => void markdown()}>
                     <Copy className="size-4" /> {copied ? "Copied" : "Copy Markdown"}
                   </Button>
-                  <a className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-body font-medium hover:bg-accent" href={r.url ?? "#"} target="_blank" rel="noreferrer">
+                  <LinkButton size="sm" variant="outline" href={r.url ?? "#"} target="_blank" rel="noreferrer">
                     <ExternalLink className="size-4" /> Open page
-                  </a>
+                  </LinkButton>
                   <Button size="sm" variant="ghost" disabled={locked} onClick={() => void call("/publish", { on: false })}>
                     Unpublish
                   </Button>
@@ -229,14 +234,12 @@ export function Release({ id }: { id: number }) {
         />
         {r.published && r.url && <p className="border-b border-border px-4 py-2 font-mono text-small break-all text-muted-foreground">{r.url}</p>}
         <div className="grid gap-3 px-4 py-4">
-          <label className="grid gap-1 text-small text-muted-foreground">
-            Title
+          <Field label="Title">
             <Input value={c.title} maxLength={200} disabled={locked} onChange={(e) => change({ title: e.target.value })} />
-          </label>
-          <label className="grid gap-1 text-small text-muted-foreground">
-            Introduction
+          </Field>
+          <Field label="Introduction">
             <Textarea className="min-h-20 font-sans" value={c.intro} maxLength={4000} disabled={locked} placeholder="A few sentences on what this release brings." onChange={(e) => change({ intro: e.target.value })} />
-          </label>
+          </Field>
         </div>
       </Card>
 
@@ -300,7 +303,11 @@ export function Release({ id }: { id: number }) {
         </Card>
       )}
 
-      {!c.features.length && !c.others.length && <Empty>Nothing left in these notes.</Empty>}
+      {!c.features.length && !c.others.length && (
+        <Card>
+          <EmptyState title="Nothing left in these notes" />
+        </Card>
+      )}
 
       <div className="mt-8 flex items-center gap-3 text-small text-muted-foreground">
         <span>Saved {ago(r.updated)}</span>
@@ -326,8 +333,8 @@ export function Release({ id }: { id: number }) {
 
 function RemoveButton({ label, disabled, onClick }: { label: string; disabled: boolean; onClick: () => void }) {
   return (
-    <button type="button" aria-label={label} title={label} disabled={disabled} onClick={onClick} className="absolute top-2 right-2 grid size-7 cursor-pointer place-items-center rounded-full bg-stage/60 text-stage-foreground hover:bg-stage/80 disabled:opacity-40">
+    <Button variant={null} size="icon-sm" aria-label={label} title={label} disabled={disabled} onClick={onClick} className="absolute top-2 right-2 rounded-full bg-stage/60 text-stage-foreground hover:bg-stage/80">
       <X className="size-4" />
-    </button>
+    </Button>
   );
 }

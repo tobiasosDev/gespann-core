@@ -138,7 +138,7 @@ export function SignIn({ me }: { me: Me }) {
               </div>
             ) : (
               <div className="space-y-3">
-                <p className="text-body text-warn">This instance has no GitHub App yet, so nobody can sign in.</p>
+                <Notice tone="warn">This instance has no GitHub App yet, so nobody can sign in.</Notice>
                 <LinkButton href="/setup" variant="outline">
                   Set up this instance
                 </LinkButton>

@@ -24,6 +24,16 @@ export function PageHeader({ title, meta, actions, back, className }: { title: R
  * A titled part of a page. `level` 2 for the parts of a page, 3 for the parts of a part. The
  * description says what the part is for in one sentence; `action` sits on the right of the title.
  */
+/**
+ * A side column that stays in view while the page beside it scrolls (Settings' section list). Use it as the grid
+ * item itself: a sticky element only moves inside its parent, so a wrapper as tall as it leaves it no room. Below
+ * `lg` the phone header (h-14) sits on top. Taller than the window, it scrolls on its own instead of losing its
+ * top or bottom; focus rings sit inside so that scroll box does not cut them. Sticks from `md` up.
+ */
+export function StickyAside({ className, children }: { className?: string; children: ReactNode }) {
+  return <div className={cn("focus-inset md:sticky md:top-20 md:max-h-[calc(100dvh-6rem)] md:overflow-y-auto md:overscroll-contain lg:top-6 lg:max-h-[calc(100dvh-3rem)]", className)}>{children}</div>;
+}
+
 export function Section({ title, description, action, level = 2, className, children }: { title: ReactNode; description?: ReactNode; action?: ReactNode; level?: 2 | 3; className?: string; children?: ReactNode }) {
   const H = level === 2 ? "h2" : "h3";
   return (
