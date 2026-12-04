@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync, execFileSync, spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -245,7 +246,21 @@ function attachRecording(screenshot, recording) {
 }
 
 const args = process.argv.slice(2);
-if (args[0] === "login") {
+if (args[0] === "app-server") {
+  for await (const line of createInterface({ input: process.stdin })) {
+    const message = JSON.parse(line);
+    if (message.method === "account/read") {
+      const path = join(process.env.CODEX_HOME, "auth.json");
+      const login = JSON.parse(readFileSync(path, "utf8"));
+      if (!login.fixture || login.tokens.refresh_token !== "fixture-refresh-token") throw new Error("Invalid fixture login");
+      const claims = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 86400 })).toString("base64url");
+      login.tokens.access_token = `fixture.${claims}.fixture`;
+      login.last_refresh = new Date().toISOString();
+      writeFileSync(path, JSON.stringify(login));
+    }
+    if (message.id) console.log(JSON.stringify({ id: message.id, result: {} }));
+  }
+} else if (args[0] === "login") {
   if (args[1] === "--device-auth") {
     const dir = join(homedir(), ".codex");
     mkdirSync(dir, { recursive: true });

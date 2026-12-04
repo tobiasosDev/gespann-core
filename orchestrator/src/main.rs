@@ -72,6 +72,9 @@ async fn run() -> i32 {
         shutdown.cancelled().await;
         return 0;
     }
+    if cfg.codex_api.is_none() && !gespann_orchestrator::codex_refresh::client_available(&cfg) {
+        log("warn", "the Codex CLI (`codex`) is not on PATH: ChatGPT sign-ins cannot be renewed, so Codex steps fail once a sign-in is 7 days old. Install @openai/codex on the orchestrator.");
+    }
     if !pool.serves(sandbox::Platform::Macos) {
         log("info", "no SANDBOX_PROVIDER_MACOS: jobs of macOS projects stay queued");
     }

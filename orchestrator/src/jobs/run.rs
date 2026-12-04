@@ -607,10 +607,8 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
             let _ = sb.kill(&p.sandbox_id, p.pid).await;
         }
     }
-    if let Some(owner) = cx.ctx.db.project(cx.job.project_id)?.map(|p| p.owner_id) {
-        if let Err(e) = crate::codex::give_back(cx.ctx, &cx.jr, owner, cx.sb(), &b.id).await {
-            cx.log(&format!("✗ {e:#}"));
-        }
+    if let Err(e) = crate::codex::give_back(cx.ctx, &cx.jr, cx.sb(), &b.id).await {
+        cx.log(&format!("✗ {e:#}"));
     }
     let (first, again) = gespann_ids(run);
     for (n, id) in [(1, first), (2, again), (ON_BASE, base_id(run))] {

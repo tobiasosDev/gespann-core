@@ -736,7 +736,7 @@ export class Db {
       return { state, ...progress };
     };
     const keyed = Object.fromEntries(
-      KEY_AGENTS.map((a) => [a, { connected: !!r[`${a}_has`] || (a === "grok" && !!r.grok_signed_in), label: s(`${a}_label`), model: s(`${a}_model`), login: login(a) }]),
+      KEY_AGENTS.map((a) => [a, { connected: !!r[`${a}_has`] || (a === "grok" && !!r.grok_signed_in && s("grok_login_state") !== "failed"), label: s(`${a}_label`), model: s(`${a}_model`), login: login(a) }]),
     ) as Record<KeyAgent, KeyAgentState>;
     const agent = AGENT_PROVIDERS.find((p) => p === r.agent) ?? "codex";
     return { agent, openrouter: !!r.has_key, openrouter_label: s("openrouter_label"), openrouter_model: s("openrouter_model"), openrouter_context: typeof r.openrouter_context === "number" ? r.openrouter_context : null, ready: !!r.ready, ...keyed };

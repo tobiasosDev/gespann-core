@@ -86,6 +86,8 @@ Up to `v0.2.0` gespann was a rule loop (observe sessions, propose and approve ve
 
 Repository access controls who can view proof, run tests, and change setup. Existing sessions check missing permissions with GitHub on first use. See [project roles](docs/access.md#project-roles).
 
+Codex and Grok steps use an access-only copy of a connected login. The orchestrator handles renewal before a step starts. See [tester credentials](docs/access.md).
+
 ## Develop
 
 ```bash

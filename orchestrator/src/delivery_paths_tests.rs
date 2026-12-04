@@ -289,18 +289,11 @@ const READS: &[(&str, &str, &str)] = &[
     ("delivery::route", "reads open", "the decision for an agent step's key"),
     ("delivery::route", "reads the endpoint key", "the decision for the instance endpoint's key"),
     // ChatGPT and xAI sign-ins: the copy for the sandbox is `decide`d and written by `deliver`.
-    ("codex::with_codex_signin", "reads codex_auth", "a ChatGPT sign-in, written only by deliver"),
-    ("codex::with_codex_signin", "reads open", "a ChatGPT sign-in, written only by deliver"),
-    ("codex::refresh_in_own_sandbox", "reads codex_auth", "the Codex refresh in its own login sandbox, written only by deliver"),
-    ("codex::refresh_in_own_sandbox", "reads open", "the Codex refresh in its own login sandbox, written only by deliver"),
+    ("codex::step_sign_in", "reads codex_auth", "renews a ChatGPT sign-in on the worker and returns its access-only copy to with_codex_signin, written only by deliver"),
+    ("codex::step_sign_in", "reads open", "renews a ChatGPT sign-in on the worker and returns its access-only copy to with_codex_signin, written only by deliver"),
     ("agent_auth::with_grok_auth", "reads fresh_grok_auth", "an xAI sign-in, written only by deliver"),
     ("agent_auth::fresh_grok_auth", "reads grok_auth", "refreshes an xAI sign-in on the worker and returns it to with_grok_auth"),
     ("agent_auth::fresh_grok_auth", "reads open", "refreshes an xAI sign-in on the worker and returns it to with_grok_auth"),
-    // Sign-ins a sandbox gave back, compared on the worker with the stored one; nothing goes into a sandbox.
-    ("codex::keep", "reads codex_auth", "compares a returned sign-in on the worker"),
-    ("codex::keep", "reads open", "compares a returned sign-in on the worker"),
-    ("agent_auth::keep_grok", "reads grok_auth", "compares a returned sign-in on the worker"),
-    ("agent_auth::keep_grok", "reads open", "compares a returned sign-in on the worker"),
     // Only whether the endpoint has a key, or the key hidden.
     ("codex::check_fork_endpoint", "reads the endpoint key", "whether a key exists: fork runs refuse a shared key"),
     ("jobs::boxes::provider_flags", "reads the endpoint key", "whether a key exists: Codex then reads it from env.sh, written by deliver"),
@@ -342,14 +335,12 @@ const WRITES: &[(&str, &str, &str)] = &[
 ];
 
 /// The only callers of `deliver`: first delivery, takeover, retry and the relay token (`with_key`,
-/// `with_api_key`), a ChatGPT sign-in also on a fork step's rewrite, an xAI sign-in, the Codex refresh sandbox.
-const DELIVERS: [&str; 5] = ["agent_auth::with_grok_auth", "codex::refresh_in_own_sandbox", "codex::with_api_key", "codex::with_codex_signin", "codex::with_key"];
+/// `with_api_key`), a ChatGPT sign-in also on a step's rewrite after a takeover, an xAI sign-in.
+const DELIVERS: [&str; 4] = ["agent_auth::with_grok_auth", "codex::with_api_key", "codex::with_codex_signin", "codex::with_key"];
 
 /// What a function that reads a credential may send into a sandbox itself, beyond `deliver`.
 const READ_AND_SEND: &[(&str, &str, &str)] = &[
     ("agent_auth::with_grok_auth", "sends exec & format ! (\"rm -f {}\" , q (& file))", "removes the sign-in again"),
-    ("codex::with_codex_signin", "sends exec \"rm -f ~/.codex/auth.json\"", "removes the sign-in again"),
-    ("codex::refresh_in_own_sandbox", "sends exec \"codex exec --json --skip-git-repo-check -c model_reasoning_effort=low 'Reply with OK.' < /dev/null > /dev/null 2>&1\"", "a fixed command, in the login sandbox"),
     ("jobs::boxes::git", "sends exec & script", "the checkout token in Git's environment for one command (see READS)"),
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -f {}\" , q (& file))", "no secret"),
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -f {}\" , q (keys_file))", "no secret"),

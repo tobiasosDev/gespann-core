@@ -277,6 +277,7 @@ create table if not exists credential_writes (
 );
 create index if not exists credential_writes_job on credential_writes (job, key);
 create table if not exists credential_leases (job integer not null references jobs(id) on delete cascade, restarts integer not null, primary key (job, restarts));
+create table if not exists login_renewals (user_id integer not null, provider text not null, holder text not null, expires integer not null, primary key (user_id, provider));
 create table if not exists refresh_sandboxes (provider text not null, sandbox_id text not null, owner text not null, lease_until text not null, created text not null, primary key (provider, sandbox_id));
 ";
 
@@ -516,6 +517,19 @@ pub struct Db {
     pub(crate) timings: crate::timing::Writer,
 }
 
+/// A rotating login can be renewed by only one worker at a time. If the worker
+/// exits, the lease outlasts the HTTP request timeout and can then be reclaimed.
+pub struct RenewalLease {
+    db: Db,
+    holder: String,
+}
+
+impl Drop for RenewalLease {
+    fn drop(&mut self) {
+        let _ = self.db.with(|c| c.execute("delete from login_renewals where holder=?", [&self.holder]));
+    }
+}
+
 // A queued run that has never started needs preflight until its head has a fresh CI decision from the
 // current webhook revision. Use SQLite's clock so a claim waiting on a writer still checks expiry.
 const NEEDS_PREFLIGHT: &str = "j.kind = 'run' and j.started is null and not exists (
@@ -585,6 +599,43 @@ impl Db {
             }
             Ok(live)
         })?.unwrap_or(false))
+    }
+
+    /// Serialize rotation across workers sharing this database.
+    pub async fn renewal_lease(&self, user: i64, provider: &str) -> Result<RenewalLease> {
+        let holder = hex::encode(rand::random::<[u8; 16]>());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(65);
+        loop {
+            let claimed = self.with(|c| c.execute(
+                "insert into login_renewals values (?1,?2,?3,unixepoch()+60)
+                 on conflict(user_id,provider) do update set holder=excluded.holder,expires=excluded.expires
+                 where login_renewals.expires<=unixepoch()",
+                rusqlite::params![user, provider, holder],
+            ))?;
+            if claimed == 1 {
+                return Ok(RenewalLease { db: self.clone(), holder });
+            }
+            anyhow::ensure!(std::time::Instant::now() < until, "Could not test: another worker is still renewing the {provider} login. Retry the run.");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The vendor rejected the owner's stored sign-in `sealed` (Codex or Grok): Settings shows it as
+    /// failed with `lines`, once. A sign-in started or stored since is left alone. True when marked now.
+    pub fn login_rejected(&self, owner_id: i64, provider: Provider, sealed: &str, lines: &str) -> Result<bool> {
+        let (state, progress, auth) = match provider {
+            Provider::Codex => ("codex_state", "codex_login", "codex_auth"),
+            Provider::Grok => ("grok_login_state", "grok_login", "grok_auth"),
+            _ => anyhow::bail!("{} has no stored sign-in", provider.agent_name()),
+        };
+        let progress_json = serde_json::json!({ "url": null, "code": null, "lines": lines }).to_string();
+        let n = self.with(|c| {
+            c.execute(
+                &format!("update users set {state} = 'failed', {progress} = ?1 where id = ?2 and {auth} = ?3 and coalesce({state}, '') not in ('failed', 'pending')"),
+                rusqlite::params![progress_json, owner_id, sealed],
+            )
+        })?;
+        Ok(n == 1)
     }
 
     /// The owner's sealed Codex sign-in.
