@@ -71,7 +71,7 @@ export function Segmented<V extends string>({ label, options, value, defaultValu
             className={cn(
               "ui-hit relative inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[5px] whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-40",
               size === "sm" ? "h-7 px-2.5 text-small" : "h-8 px-3 text-body",
-              on ? "bg-accent font-medium text-foreground shadow-[inset_0_0_0_1px_var(--color-border)]" : "text-muted-foreground hover:text-foreground",
+              on ? "ui-selected bg-accent font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
             )}
           >
             {o.label}

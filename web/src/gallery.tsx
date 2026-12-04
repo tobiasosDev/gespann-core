@@ -1,5 +1,5 @@
 // Dev-only gallery of every primitive in every state: http://localhost:5173/ui/ (npm run dev:web).
-// Add `?theme=light` to see the light tokens. Never built into the app (web/ui/index.html is not a build input).
+// The theme switch in the header shows both themes. Never built into the app (web/ui/index.html is not a build input).
 import { GitPullRequest, Inbox, Plus, RotateCw } from "lucide-react";
 import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -12,12 +12,16 @@ import {
   Chip,
   DataTable,
   Dialog,
+  Drawer,
   EmptyState,
   ErrorState,
+  Fold,
   Field,
   Input,
   LinkButton,
   List,
+  MediaFrame,
+  MediaImage,
   ListRow,
   Loading,
   Log,
@@ -26,6 +30,7 @@ import {
   OutcomeBadge,
   OutcomeIcon,
   PageHeader,
+  Picker,
   RadioList,
   Section,
   Segmented,
@@ -35,13 +40,14 @@ import {
   Tabs,
   Textarea,
   Toolbar,
+  VerdictBand,
   VerdictMark,
 } from "./components/ui.tsx";
 import { OUTCOMES, type OutcomeKey, VERDICTS } from "./outcome.ts";
 import "./index.css";
+import { ThemeSwitch } from "./components/ThemeSwitch.tsx";
+import sample from "./assets/chariot-race.png";
 
-const theme = new URLSearchParams(location.search).get("theme");
-if (theme === "light") document.documentElement.classList.remove("dark");
 
 const ALL = Object.keys(OUTCOMES) as OutcomeKey[];
 
@@ -59,6 +65,8 @@ const PRS: Pr[] = [
   { pr: 404, title: "Retry webhooks", outcome: "running", took: "1 min 10 s" },
 ];
 
+const PICKS = ["acme/admin-console", "acme/checkout-web", "acme/payments-api", "labs/checkout-web", "labs/search-service"];
+
 function Spec({ id, name, use, children }: { id: string; name: string; use: string; children: React.ReactNode }) {
   return (
     <section id={id} aria-labelledby={`${id}-h`} className="scroll-mt-6 border-t border-border pt-6 pb-10">
@@ -74,6 +82,7 @@ function Spec({ id, name, use, children }: { id: string; name: string; use: stri
 }
 
 const SECTIONS = [
+  ["band", "Verdict band"],
   ["outcomes", "Outcomes"],
   ["buttons", "Button"],
   ["badges", "Badge"],
@@ -86,7 +95,10 @@ const SECTIONS = [
   ["tabs", "Tabs"],
   ["states", "States"],
   ["dialog", "Dialog"],
+  ["picker", "Picker"],
+  ["drawer", "Drawer"],
   ["text", "Mono, Log"],
+  ["media", "MediaImage, MediaFrame"],
 ] as const;
 
 function Gallery() {
@@ -99,9 +111,12 @@ function Gallery() {
   const [tick, setTick] = useState(true);
   const [tab, setTab] = useState<"shots" | "video" | "log">("shots");
   const [dialog, setDialog] = useState(false);
+  const [picker, setPicker] = useState(false);
+  const [pick, setPick] = useState("");
+  const [picked, setPicked] = useState("");
+  const [drawer, setDrawer] = useState(false);
   const [filter, setFilter] = useState("");
   const [submitted, setSubmitted] = useState("");
-  const light = theme === "light";
   return (
     <div className="min-h-screen px-4 py-8 md:px-8">
       <div className="mx-auto max-w-5xl">
@@ -112,11 +127,7 @@ function Gallery() {
               Every shared control in every state. Pages compose these and add only layout. Rules: <Mono>web/DESIGN.md</Mono>.
             </>
           }
-          actions={
-            <LinkButton variant="outline" size="sm" href={light ? "?" : "?theme=light"}>
-              {light ? "Dark tokens" : "Light tokens"}
-            </LinkButton>
-          }
+          actions={<ThemeSwitch />}
         />
         <nav aria-label="Primitives" className="mb-8 flex flex-wrap gap-x-4 gap-y-1 text-small">
           {SECTIONS.map(([id, label]) => (
@@ -125,6 +136,19 @@ function Gallery() {
             </a>
           ))}
         </nav>
+
+        <Spec id="band" name="VerdictBand, Fold" use="The top of a run: the verdict word, whose problem it is, the counts, the reason and one primary action. The form says whose problem it is without colour: solid for a verdict on the PR, a hatched edge when the test copy lacked something, a dashed outline when nothing was judged.">
+          <div className="flex flex-col gap-4">
+            <VerdictBand level={2} outcome="fail" form="verdict" word="Failed" kicker="Your PR broke something the tester checked." counts="27 of 30 checks passed, 2 failed, 1 blocked." reason="The coupon is applied twice when the user presses Enter quickly." actions={<><Button>Open pull request</Button><Button variant="outline"><RotateCw className="size-4" /> Rerun</Button></>} />
+            <VerdictBand level={2} outcome="blocked" form="copy" word="Blocked" kicker="Not a verdict on your code: the test copy of the app lacked something the tester needed." counts="1 of 2 checks passed, 1 blocked." actions={<Button>Fix the test copy</Button>} />
+            <VerdictBand level={2} outcome="error" form="untested" word="Could not test" kicker="gespann could not test this PR. This is not a verdict on the PR." reason="The copy of your app did not start." actions={<Button>Rerun</Button>} />
+            <VerdictBand level={2} outcome="pass" form="verdict" word="Passed" kicker="Everything the tester checked in this change worked." counts="2 of 2 checks passed." />
+            <VerdictBand level={2} outcome="running" form="live" word="Running" kicker="The tester is working through the change now." counts="2 of 4 checks done." />
+            <Fold title="27 passed checks" meta="Show">
+              <p className="px-4 py-3 text-body">Each passed check with its screenshot.</p>
+            </Fold>
+          </div>
+        </Spec>
 
         <Spec id="outcomes" name="VerdictMark, OutcomeBadge, OutcomeIcon" use="How a run, PR or check stands. Words, tones and icons come from outcome.ts only.">
           <div className="grid gap-3 sm:grid-cols-2">
@@ -438,11 +462,58 @@ function Gallery() {
           )}
         </Spec>
 
+        <Spec id="picker" name="Picker" use="Find one of many by typing and jump to it (the project switcher). Arrows, Page keys, Enter, Escape; focus goes back where it was.">
+          <div className="flex flex-wrap items-center gap-3">
+            <Button variant="outline" onClick={() => setPicker(true)}>
+              Find a project…
+            </Button>
+            {picked && <span className="text-body text-muted-foreground">Opened {picked}</span>}
+          </div>
+          {picker && (
+            <Picker
+              label="Switch project"
+              field="Find a project"
+              placeholder="Find a project"
+              query={pick}
+              onQuery={setPick}
+              status={`${PICKS.filter((r) => r.includes(pick.trim().toLowerCase())).length} projects`}
+              empty="Nothing is called that. Try part of the repository name."
+              groups={[{ key: "all", title: null, items: PICKS.filter((r) => r.includes(pick.trim().toLowerCase())).map((r) => ({ id: r, label: r, current: r === "acme/checkout-web", end: r === "acme/admin-console" ? <span className="text-small text-bad">Failed</span> : undefined })) }]}
+              footer="↑ ↓ to move, Enter to open, Esc to close."
+              onPick={(id) => {
+                setPicked(id);
+                setPicker(false);
+              }}
+              onClose={() => setPicker(false)}
+            />
+          )}
+        </Spec>
+
+        <Spec id="drawer" name="Drawer" use="Navigation over the page on narrow screens. Escape, the close button and a tap beside it close it; so does every link inside.">
+          <Button variant="outline" onClick={() => setDrawer(true)}>
+            Open the drawer
+          </Button>
+          {drawer && (
+            <Drawer label="Navigation" className="night p-4 pt-14" onClose={() => setDrawer(false)}>
+              <p className="text-body">The sidebar's content goes here.</p>
+            </Drawer>
+          )}
+        </Spec>
+
         <Spec id="text" name="Mono, Log" use="Mono for what users copy (branches, ids). Log for raw output.">
           <p className="text-body">
             The run tested <Mono>4f2a9c1</Mono> of <Mono>feature/coupons</Mono>.
           </p>
           <Log className="mt-3" text={"$ npm ci\nnpm ERR! code ERESOLVE\nnpm ERR! ERESOLVE could not resolve\nnpm ERR! While resolving: checkout-web@1.4.0\nnpm ERR! Found: react@19.3.1"} />
+        </Spec>
+
+        <Spec id="media" name="MediaImage, MediaFrame" use="Every customer screenshot and recording, on the neutral mat in both themes. MediaFrame as a button when the frame opens the viewer.">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <MediaImage src={sample} alt="A screenshot on its own mat" className="h-auto w-full" />
+            <MediaFrame as="button" type="button" aria-label="View full screen" className="cursor-zoom-in hover:border-info/60">
+              <MediaImage src={sample} alt="A screenshot in a frame that opens the viewer" className="h-auto w-full" />
+            </MediaFrame>
+          </div>
         </Spec>
       </div>
     </div>

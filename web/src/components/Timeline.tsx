@@ -18,7 +18,7 @@ export function Timeline({ spans }: { spans: RunSpan[] }) {
   return (
     <Card className="mb-4 min-w-0">
       <details>
-        <summary className="cursor-pointer px-4 py-3 text-body font-medium">
+        <summary className="min-h-11 cursor-pointer px-4 py-3 text-body font-medium focus-visible:-outline-offset-2">
           Run timeline
           {spans.some(s => s.phase === "Timing incomplete") && <span className="ml-2 text-small text-muted-foreground">Timing incomplete</span>}
           {slow && (
@@ -56,7 +56,7 @@ export function Timeline({ spans }: { spans: RunSpan[] }) {
                     />
                   )}
                 </div>
-                <span className="col-start-2 row-start-1 text-right font-mono tabular-nums sm:col-start-3 sm:row-start-auto">{spanTime(s.elapsed_ms)}</span>
+                <span className="col-start-2 row-start-1 text-right tabular-nums sm:col-start-3 sm:row-start-auto">{spanTime(s.elapsed_ms)}</span>
               </li>
             );
           })}

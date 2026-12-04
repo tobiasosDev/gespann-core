@@ -1,6 +1,16 @@
 # Web app design system
 
-Read this before you change anything in `web/`. Pages compose the primitives below and add only layout (grid, flex, gap, width). Every primitive is in the gallery: `npm run dev:web`, then open `http://localhost:5173/ui/` (add `?theme=light` for the light tokens). The gallery is dev only and never ships.
+Read this before you change anything in `web/`. Pages compose the primitives below and add only layout (grid, flex, gap, width). Every primitive is in the gallery: `npm run dev:web`, then open `http://localhost:5173/ui/` (its theme switch shows both themes). The gallery is dev only and never ships.
+
+## Look: paper and night
+
+The app wears the look of gespann.app, so the landing page and the product read as one system (cloud `docs/DESIGN.md` describes the landing side). By day cool paper, after dark indigo night; the sidebar is night indigo in both. Indigo is the one accent. Archivo carries the text, Geist Pixel only the page titles gespann names ("Projects", "Settings") and verdict words ("Failed" in a run's verdict band, the mark in `VerdictMark`), Fragment Mono what users copy. A user's own words (a PR title, a repository name) stay in Archivo.
+
+The theme follows the system. The switch at the foot of the sidebar (also in the phone's drawer) picks light or dark and is remembered in this browser (`localStorage` key `gespann-theme`, `web/src/theme.ts`). `web/public/theme.js` runs in the `<head>` before the first paint and sets the `dark` class, so a reload never flashes the other theme; it is a file, not inline, because the CSP allows no inline script. Changing the theme has no transition, so it also respects reduced motion.
+
+Customer media never sit straight on the tinted paper or night: every screenshot, recording, GIF, size cut, "all sizes" view, thumbnail and setup screenshot sits on a neutral `mat` (white by day, neutral grey by night) inside a `border-border` frame, and so does the gap before it loads, its letterbox bars and a broken file. One frame does this for all of them: `MediaImage`, `MediaVideo` and `MediaFrame` (`components/ui/media.tsx`); a new kind of media uses them and cannot land on the wrong ground. The public release notes page (`src/server/releases.ts`) uses the same mat. `test/browser/media.spec.mjs` walks every image and video of a completed run and of the notes page in both themes and checks the ground against the two mat values.
+
+The full-screen screenshot viewer is the one exception, on purpose: it is the dark `stage` in both themes, because a screenshot at full size reads best on dark and the dark surround does not compete with the customer's colours. It carries the `dark` class, so its status icons and text use the night values in both themes, and its frames say `surface="stage"`.
 
 ## Tokens
 
@@ -9,14 +19,59 @@ All in `web/src/index.css`. Use them by name; never write a colour or a font siz
 | Kind | Tokens |
 |---|---|
 | Surfaces | `background` (page), `card` (raised surface), `muted` (quiet fill), `accent` (hover, selected) |
-| Text | `foreground`, `muted-foreground` (secondary text), `primary` / `primary-foreground` (main button) |
-| Lines | `border`, `input` (field border) |
-| Status | `ok`, `bad`, `warn`, `info`; tints with opacity, e.g. `bg-ok/10`, `border-bad/30` |
-| Type | `text-title` (page and dialog titles), `text-body` (almost everything), `text-small` (secondary text, column headers, code), `text-label` (badges, chart ticks) |
-| Fonts | `font-sans` (Geist), `font-mono` (Geist Mono: only what users copy, such as branches, ids, commands) |
-| Breakpoints | Tailwind's `sm` `md` `lg`, plus `sidebar` (90rem) and `panel` (112.5rem) |
+| Text | `foreground`, `muted-foreground` (secondary text), `primary` / `primary-foreground` (main button, the open page in the sidebar) |
+| Lines | `border`, `input` (field border, 3:1 against `card`) |
+| Status | `ok`, `bad`, `warn`, `info`, each with a `-soft` fill (`bg-bad-soft text-bad`): the status colour reads at 4.5:1 or more on its soft fill, on `background` and on `card`, in both themes. Opacity tints (`border-bad/30`) are for lines only. |
+| Media | `mat` (the frame around customer media, through `MediaFrame`), `stage` / `stage-foreground` (the full-screen viewer, controls over media), `scrim` (behind a dialog or the mobile drawer, with opacity: `bg-scrim/50`) |
+| Art | `art`, `art-ink`: the two colours of the dithered sign-in art and its credit line, the same in both themes. In dark the art itself swaps to `chariot-race-night.png` (paper turned night ink), so it is not the brightest thing on a dark screen. |
+| Type | `text-display` (gespann's page titles, with `font-display`), `text-title` (titles of a user's thing, dialog titles, parts of a page), `text-body` (almost everything), `text-small` (secondary text, column headers, code), `text-label` (badges, chart ticks) |
+| Fonts | `font-sans` (Archivo), `font-display` (Geist Pixel: page titles and verdict words only), `font-mono` (Fragment Mono: only what users copy, such as branches, ids, commands) |
+| Breakpoints | Tailwind's `sm` `md` `lg` (from `lg`, 1024 px, the sidebar shows), plus `panel` (112.5rem) |
 
-Light and dark use the same token names (`:root` and `.dark`), so a component never says which theme it is in.
+Light and dark use the same token names (`:root` and `.dark`), so a component never says which theme it is in. A scope can give its subtree other values under the same names: `.night` (the sidebar and the mobile drawer) does, so the sidebar's rows use `text-foreground`, `bg-accent` and `bg-primary` like any other. This works because the colours are declared `@theme inline`.
+
+### Where you are, and what is selected
+
+A state never rests on colour alone, and the cue that carries it measures 3:1 or more against what it sits on, in both themes:
+
+- The open page (a sidebar row) is filled with `primary` and carries the `ui-current` bar in `info` on its left edge (`components/ui/ui.css`): 4.5:1 against the fill by day, 5.5:1 by night. The open run in "Needs a look" and the "Projects" heading while the project list is open carry the same bar on `accent` (6.2:1 by day, 6.8:1 by night).
+- The current project's row is in semibold, named "open now" for screen readers, and has the `ui-selected` ring (7.9:1 against the night sidebar by day, 7.8:1 by night). In the switcher the open project has the ring (7.5:1 / 6.8:1 on `card`, 6.2:1 / 5.9:1 on the highlighted row), a check and semibold.
+- The selected option of a `Segmented` (and of the building-block choice) has the 1.5 px `info` ring of `ui-selected` inside its fill (5.9:1 or more in every theme and in the sidebar).
+- Status marks have a shape as well as a colour: the badges' glyphs (✓ ✕ –) also sit inside a PR's run squares, and a project's mark in the sidebar is a cross (failed, setup failed), a bar (blocked), a ring around a dot (waiting for approval, preparing, running) or an empty ring (could not test, paused, not set up); its word joins the row's accessible name. "Needs a look" rows say their state in words too.
+- At most one filled `primary` button per view: the step that moves the user on, and none where that step happens elsewhere. A selection is never a filled button; use `Segmented`, `Chip` or `RadioList`.
+
+Customer media (screenshots, videos, thumbnails) are never dimmed, tinted or filtered to show a state, in either theme: mark the selected one with a ring and a stronger caption.
+
+Fonts are bundled from npm (`@fontsource-variable/archivo`, `@fontsource-variable/geist-pixel`, `@fontsource/fragment-mono`): no request leaves the instance, and the CSP allows fonts only from `'self'` (Vite never inlines them as `data:` URLs). The Latin files are preloaded from the HTML, and each family falls back to a local font resized to its metrics (`size-adjust`, `ascent-override`, measured in Chromium), so text does not move when the fonts arrive. `test/browser/theme.spec.mjs` checks the layout shift.
+
+### Adding a colour
+
+1. Ask whether an existing token says it. Most "new colours" are a state (`ok`, `bad`, `warn`, `info`) or a surface (`card`, `muted`, `accent`).
+2. If not, add the value to `:root` (light) and `.dark`, and to `.night` if the sidebar can show it; then map it in `@theme inline` as `--color-<name>: var(--<name>)`. Name it by what it is for (`mat`, `scrim`), never by its hue.
+3. Check every text pair it makes in both themes: 4.5:1 for text, 3:1 for lines and icons. The browser suite runs axe on every page at four widths in both themes and fails on a new contrast problem; the accessibility allowlist (`test/browser/allowlist.tsv`) is empty and stays so.
+4. If a server-rendered page needs it (release notes, setup, agent sign-in), add it to `PAGE_TOKENS` in `src/server/page-style.ts`; `test/page-style.test.ts` fails when the two drift.
+
+Pages never set colours: no hex, no `rgb()`, no palette colours (`bg-black`, `text-white`), not even for overlays on media. `ui-lint` (below) fails on them.
+
+### Outside the app
+
+- Server-rendered pages (published release notes, instance setup, the agent sign-in for MCP clients) use `src/server/page-style.ts`: the same tokens, light or dark as the system says, and the app's own font files. They hold no colour of their own: no inline `style`, no hex, only `var(--token)`. `test/page-style.test.ts` scans `src/` for it, and the browser suite runs axe on the published notes and the agent sign-in's Cancelled page in both themes.
+- The favicon is the black mark on a white tile, the same file as gespann.app, so it reads in light and dark tab strips.
+- The PR comment's buttons (`web/public/badges/`, drawn by `commentBadges()` in `web/src/brand.ts`, rendered with `node scripts/render-brand.ts`) are indigo: filled "View in gespann", outlined video buttons, each with a `-dark` twin for GitHub's dark theme. The status icons keep GitHub's colours, which read on both of GitHub's backgrounds.
+- Mails are plain text.
+
+## Sidebar
+
+From 1024 px (`lg`) the sidebar is always there, 248 px wide, with names. Below that a top bar holds the menu (the same sidebar as a `Drawer`), the project switcher and "Needs a look" with its count, each one tap away. Below `lg` everything in the top bar, the drawer and the switcher is 44 px or more (`Button` sizes `touch`, `icon-touch`; tablets are touch screens too), and the browser's Back closes the drawer or the switcher and stays on the page (`pushLayer` in `live.ts`); Forward does not reopen them. What the project area shows grows with the user:
+
+| Projects | Project area |
+|---|---|
+| none | "Add your first repository" |
+| 1 | the project's name and its four pages, no switcher |
+| 2 to 12 | every project, folding its pages in and out; a block per GitHub owner when there is more than one |
+| 13 and more | the switcher (search, recent projects first, `⌘K` on Apple devices, `Ctrl K` elsewhere), the open project's pages, "All N projects" |
+
+"Needs a look" lists what wants a person now across projects, newest first, from `GET /api/attention` (`src/server/attention.ts`): pull requests whose latest run failed, was blocked or could not test, fork PRs that wait for a maintainer, failed setups. Paused projects and closed PRs are left out. Its heading sticks to the sidebar's edge while the list is out of view; at the bottom edge it shows a line on top and an arrow by the count, and the rows behind it fade out, so it reads as the way down to the list. A project shows a mark only when something is not as usual. The list is not polled while the tab is hidden; it loads once when the tab shows again. The theme switch and the account stay at the foot.
 
 ## Primitives
 
@@ -24,13 +79,15 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 
 | Primitive | Use it for |
 |---|---|
-| `Button`, `LinkButton` | Actions. `default` for the one main action of a view, `outline` for a second, `ghost` in rows and toolbars, `danger` to delete or stop. `size`: `md`, `sm`, `icon`, `icon-sm` (give icon buttons an `aria-label`). `md` and `icon` are 44 px high on phones. |
+| `Button`, `LinkButton` | Actions. `default` for the one main action of a view, `outline` for a second, `ghost` in rows and toolbars, `danger` to delete or stop. `size`: `md`, `sm`, `icon`, `icon-sm` (give icon buttons an `aria-label`). `md` and `icon` are 44 px high on phones; `touch` and `icon-touch` up to 1023 px, for the top bar and the drawer. `size={null}` sets no height, for a button whose content sets it (two lines). |
 | `Badge` | A short state next to a name ("in the recipe"). Not for run or PR states. |
-| `OutcomeBadge` | How a run, PR or job stands, in the words of `outcome.ts`. |
-| `VerdictMark` | The verdict itself, the first thing to read on a run. The only place capitals are used. |
+| `OutcomeBadge` | How a run, PR or job stands, in the words of `outcome.ts`, with its glyph. `verdict` makes it the large one beside a run's title, the word in Geist Pixel. |
+| `VerdictBand` | The top of a run page: the verdict word (the page's h1), whose problem it is, the counts, a detail (what the copy lacked, why a report was not accepted), the reason, notes and the actions. See "The run page" below. |
+| `Fold` | A part that starts closed and says what it holds ("27 passed checks"). Opens for printing; `open` and `onOpenChange` let a link open it. |
+| `VerdictMark` | A verdict in a small space (lists, the gallery). The only place capitals are used. |
 | `OutcomeIcon` | The outcome's glyph in its tone, e.g. in front of each check. |
 | `Card`, `CardHeader` | A bordered surface for one thing (a setup step, a report). Not for every block. |
-| `PageHeader` | The top of every page: the only `h1`, a line of context, the page's actions (they wrap on phones). |
+| `PageHeader` | The top of every page: the only `h1` (in `font-display`), a line of context, the page's actions (they wrap on phones). |
 | `Section` | A titled part of a page (`level` 2) or of a part (`level` 3), with an optional description and action. |
 | `Toolbar` | The row above a list: filters left, actions right; wraps on phones. |
 | `List`, `ListRow` | A bordered list of rows of different shape. A badge in `end` stays beside the text; set `stack` when `end` holds buttons. |
@@ -43,12 +100,18 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `Switch` | On or off, applied at once (a mail, the merge gate). Never a "Turn on" button. A native checkbox with `role="switch"`, so it also works in a form. |
 | `Checkbox` | A box saved with its form. Takes every native input attribute (`name`, `value`, `defaultChecked`, `required`, `form`). |
 | `Tabs` | Switches what one area shows (screenshots, video, log). For moving between pages use links. |
+| `Picker` | Find one of many by typing and jump to it: a search field over a list of options in a modal (the project switcher). The caller filters and says how many match in `status`. |
+| `Drawer` | Navigation over the page below 1024 px, from the left. Every link inside closes it; `focus` names what takes focus first, scrolled so no row is cut at the top. |
 | `Dialog` | A modal question. Render it only while open; `required` stops Escape from closing it. On close, focus goes back to the element that opened it. |
 | `Notice` | One sentence about what happened or what is in the way, inline: replaces `<p className="text-bad">`. |
 | `EmptyState` | Nothing here yet, and the one action that fills it. |
 | `ErrorState` | Loading failed, said by its HTTP `status`: offline and server errors get Try again (amber, never red), a 401 "You are signed out" with Sign in again, a 404 or 403 the way back you pass in `back`. `what` names the thing with its article ("the run", "your settings"); `page` makes it the page's `h1`. |
 | `Loading` | Placeholder lines, invisible for the first 300 ms. Replaces "Loading…". `page` is the shape of a whole page. |
 | `Mono`, `Log` | Something to copy inline; raw output in a scrolling block. |
+| `MediaImage`, `MediaVideo` | Every customer screenshot, GIF and recording. Alone each brings its mat frame; inside a `MediaFrame` it uses that one. `className` sizes the media, `frameClassName` the frame it brings. |
+| `MediaFrame` | The mat frame itself, when the frame is the control: `as="button"` (opens the viewer), `as="a"`. `surface="stage"` only inside the full-screen viewer. |
+| `VideoLength` | Reads a recording's length without showing it (a tab label). |
+| `Artwork` | gespann's own pictures and people's avatars: no mat, because they are not customer media. |
 
 ## Outcome vocabulary
 
@@ -70,10 +133,40 @@ One source: `web/src/outcome.ts` (`OUTCOMES`, `outcomeOf(run)`, `countText`). It
 
 Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Capitals appear only as the mark inside `VerdictMark`. A gespann error is never red: red means the PR is broken. It shows the hollow dashed grey ring (`CircleDashed`, the comment's `untested` icon), never the Skipped icon, which is a verdict.
 
+## The run page
+
+People land on a run from the PR's check, mostly because something failed. The page answers in this order: did my PR break something, what exactly, where is the proof, what do I do next. `web/src/run-state.ts` (no React, tested in `test/run-state.test.ts`) decides what the band says for each state; `pages/Run.tsx` lays it out.
+
+- The page says only what gespann knows. A sentence that puts the cause on the PR, the test copy or gespann needs a result that shows it: a check that failed with the change, a prerequisite the tester named, a comparison on the base branch, an error gespann wrote. Otherwise it states the fact. Two runs of the same commit with different results read "This commit passed in run 37. The two results differ; run 37 is the newer one." (with the base commits when they differ), never "likely a false alarm".
+- The band's form follows what was judged, not the stored verdict word, so it reads without colour too. `bandKeyOf` is the one place that decides it, and `BANDS` is the table:
+
+| State | Form | Word | Filled action |
+|---|---|---|---|
+| Passed (also with a failure on the base branch) | solid | Passed | none |
+| Failed (checks, issue goals or target images that failed with the change; also when the report broke a rule besides) | solid | Failed | none |
+| Skipped | solid | Skipped | none |
+| Blocked, the tester named what the copy lacked | hatched edge | Blocked | the setting: "Add the Twint key" (`?access=`), "Add the test data" or "Fix the test copy" (`#environment`) |
+| Blocked, a failure the tester put down to the base branch where the comparison gave no answer | hatched edge | Blocked | Rerun |
+| Blocked, nothing named; or on a fork for a key; or a newer run of the same commit got further; or the result no longer counts | hatched edge | Blocked | none |
+| Report not accepted (rules), screenshots missing, tester stopped before it finished | dashed grey | Not judged | Rerun |
+| Could not test | dashed grey | Could not test | Rerun, or Open setup when there is no setup |
+| PR's other checks failed first, Merge conflict | dashed grey | Waiting for checks, Merge conflict | none |
+| Superseded | dashed grey | Superseded | Open run N (the run that replaced it) |
+| Cancelled (draft, retarget, by hand) / closed | dashed grey | Cancelled | Rerun / none |
+| Running, Queued, Waiting for checks | live | the state | none |
+
+- A filled button appears only where this page offers the real next step. After a verdict the next step (fix and push) happens elsewhere, so Failed and Passed have none; "Open pull request" and "Rerun" are outlined.
+- The band names what it counts ("2 checks and 1 issue goal failed"), and the headings below use the same words ("What failed: 2 checks and 1 issue goal"). Blocked puts the first thing the copy lacked in the band; a report gespann did not accept lists why in the band, grouped by cause.
+- Notes under the band have a `kind`. A kind the page does not know (from a newer server or runner) shows as a plain note: never dropped, never given another meaning.
+- Below the title come only what failed, what was blocked and what is already broken on the base branch, each as a card with its proof. Passed checks fold away with their count; with nothing to look at they open by themselves. Six or more to look at get a short index first, grouped by Failed and Blocked (folded on phones). The run timeline comes after the findings.
+- Proof is readable where it stands: the cut of the size the check names ("[Laptop 1280x800] …"), else the smallest, at 3/4 of its own pixels or more, cropped from the top left (the proof lens in `components/ui/ui.css`). A phone-shaped shot stands beside the text, a wide one takes the card's width. The frame has its height before the image loads. The full screenshot and every size are one click away.
+- Every check, goal, target, flag and loose screenshot has its own address (`#check-5`); a link opens the fold it sits in, jumps to it (no smooth scroll, in either motion setting), holds it there while the page settles and moves focus there. The browser suite checks both motion settings. The link button on each card copies it.
+- A screenshot the verdict cites but the server does not have shows a dashed frame that says so; the finding stands.
+
 ## Rules
 
-1. Colours, font sizes and radii come from tokens. No hex, `rgb()`, Tailwind palette colours (`bg-red-500`, `text-white`) or `text-sm`/`text-xl`/`text-[…]` outside `index.css`.
-2. Pages build no controls of their own: no raw `<button>`, `<input>`, `<select>`, `<textarea>`, `<dialog>` or `role="tab|radio|switch"`. If a primitive is missing, add it to `components/ui/` with a gallery entry, then use it.
+1. Colours, font sizes and radii come from tokens. No hex, `rgb()`, Tailwind palette colours (`bg-red-500`, `text-white`, `bg-black/50`) or `text-sm`/`text-xl`/`text-[…]` outside `index.css`. Media overlays use `stage`, `stage-foreground` and `scrim`.
+2. Pages build no controls of their own: no raw `<button>`, `<input>`, `<select>`, `<textarea>`, `<dialog>` or `role="tab|radio|switch"`, and no raw `<img>` or `<video>` (customer media go through `MediaImage` / `MediaVideo`, our own pictures through `Artwork`). If a primitive is missing, add it to `components/ui/` with a gallery entry, then use it.
 3. Arbitrary values and properties (`w-[…]`, `pl-[…]`, `bg-foreground/[0.04]`, `[overflow-wrap:anywhere]`) belong in primitives, not in pages. Grid templates (`grid-cols-[…]`) and container-query breakpoints (`@min-[40rem]:`) are layout and fine in pages.
 4. Every page and block that loads has all three states: `Loading`, `ErrorState` (with Try again), and an `EmptyState` that says what to do. A page or block that reads one `useResource` path gets the first two from `PageState` (`components/states.tsx`) in one line; `NotFound` is the page for an address that shows nothing.
 5. Every primitive works from 320 px to wide screens, by keyboard, with the visible focus ring (`index.css`), and with reduced motion. On phones everything a thumb taps is at least 44 × 44 px: fields and `md` buttons grow, smaller controls carry the invisible hit area `ui-hit` (`ui.css`).

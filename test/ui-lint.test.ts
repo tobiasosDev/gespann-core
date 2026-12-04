@@ -21,6 +21,11 @@ test("raw colours, off-scale sizes, arbitrary values and hand-built controls are
   assert.deepEqual(rules(`<button onClick={go}>Go</button><input type="checkbox" /><div role="tablist"><span role="radio" /></div>`), ["control <button", "control <input", "control role=\"tablist\"", "control role=\"radio\""]);
 });
 
+test("raw images and videos are found, the media primitives are not", () => {
+  assert.deepEqual(rules(`<img src={a} alt="" /><video src={b} controls />`), ["media <img", "media <video"]);
+  assert.deepEqual(rules(`<MediaImage src={a} alt="" /><MediaVideo src={b} /><Artwork src={c} alt="" /><VideoLength src={d} onLength={f} />`), []);
+});
+
 test("arbitrary properties are found, with or without a variant", () => {
   assert.deepEqual(rules(`<p className="min-w-0 [overflow-wrap:anywhere] sm:[mask-type:luminance] hover:[--gap:4px]" />`), [
     "arbitrary [overflow-wrap:anywhere]",

@@ -55,18 +55,23 @@ function statusIcon(color: string, glyph: string): string {
 
 const stroke = (d: string) => `<path d="${d}" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`;
 
+/**
+ * The app's indigo (web/src/index.css `--primary`) in each GitHub theme: a filled button to open the run,
+ * outlined ones for the videos, as gespann.app draws the comment. Text is 7:1 or more on the fill and on
+ * GitHub's own page colours (#ffffff, #0d1117). The status icons keep GitHub's colours, which read on both.
+ */
+const INDIGO = { light: { fill: "#3a27e8", text: "#ffffff" }, dark: { fill: "#a597ff", text: "#0c0b1c" } } as const;
+
 export function commentBadges(): Record<string, string> {
-  const light = { fill: "#ffffff", stroke: "#d0d7de", text: "#1f2328" };
-  const dark = { fill: "#21262d", stroke: "#3d444d", text: "#f0f6fc" };
   const video = (label: string, width: number) => ({
-    light: button(width, label, light.fill, light.stroke, light.text, play(light.text)),
-    dark: button(width, label, dark.fill, dark.stroke, dark.text, play(dark.text)),
+    light: button(width, label, "none", INDIGO.light.fill, INDIGO.light.fill, play(INDIGO.light.fill)),
+    dark: button(width, label, "none", INDIGO.dark.fill, INDIGO.dark.fill, play(INDIGO.dark.fill)),
   });
   const change = video("Watch the change", 156);
   const recording = video("Watch recording", 148);
   return {
-    view: button(142, "View in gespann", "#0a0a0a", "#0a0a0a", "#fafafa", badgeMark("#fafafa")),
-    "view-dark": button(142, "View in gespann", "#ededed", "#ededed", "#0a0a0a", badgeMark("#0a0a0a")),
+    view: button(142, "View in gespann", INDIGO.light.fill, INDIGO.light.fill, INDIGO.light.text, badgeMark(INDIGO.light.text)),
+    "view-dark": button(142, "View in gespann", INDIGO.dark.fill, INDIGO.dark.fill, INDIGO.dark.text, badgeMark(INDIGO.dark.text)),
     change: change.light,
     "change-dark": change.dark,
     recording: recording.light,

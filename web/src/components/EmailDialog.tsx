@@ -36,7 +36,7 @@ export function EmailDialog({ onDone }: { onDone: () => void }) {
       aria-labelledby="email-title"
       // Escape does not close it: the address is needed.
       onCancel={(e) => e.preventDefault()}
-      className="m-auto w-[min(26rem,calc(100vw-2rem))] rounded-lg border border-border bg-card p-0 text-foreground shadow-xl backdrop:bg-black/50"
+      className="m-auto w-[min(26rem,calc(100vw-2rem))] rounded-lg border border-border bg-card p-0 text-foreground shadow-xl backdrop:bg-scrim/50"
     >
       {sent ? (
         <div className="space-y-3 p-5">

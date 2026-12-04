@@ -1,8 +1,8 @@
-import { ExternalLink, Lock } from "lucide-react";
+import { ExternalLink, Lock, UserLock } from "lucide-react";
 import { useState } from "react";
 import { api, type RepoGroup, type Settings } from "../api.ts";
 import { PageState } from "../components/states.tsx";
-import { Button, Card, CardHeader, Input, LinkButton, Log } from "../components/ui.tsx";
+import { Button, Card, CardHeader, Input, LinkButton, Log, Notice } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { agentReady } from "./Settings.tsx";
 
@@ -26,7 +26,7 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
   };
   return (
     <>
-      <h1 className="mb-1 text-title font-semibold">Add project</h1>
+      <h1 className="mb-1 font-display text-display">Add project</h1>
       <p className="mb-4 text-body text-muted-foreground">Repositories where the gespann GitHub App is installed. Adding one starts its setup.</p>
       {settings && !agentReady(settings) && (
         // Adding works without a tester, but its setup waits for one: say so before the click, not after.
@@ -67,7 +67,7 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
           </div>
         )
       )}
-      {addError && <p role="alert" className="mb-3 text-bad">{addError}</p>}
+      {addError && <Notice tone="bad" className="mb-3">{addError}</Notice>}
       <div className="space-y-4">
         {data?.groups.map((g) => (
           <Card key={g.installation}>
@@ -75,7 +75,7 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
             {g.repos
               .filter((r) => r.full_name.toLowerCase().includes(filter.toLowerCase()))
               .map((r) => (
-                // On a phone a long button label moves below the name, so the name is never clipped.
+                // On a phone a long label moves below the name, so the name is never clipped.
                 <div key={r.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border px-4 py-2.5 last:border-0">
                   <span className="min-w-0 flex-1 basis-40 wrap-anywhere sm:truncate">{r.full_name}</span>
                   <span className="ml-auto flex items-center gap-3">
@@ -84,9 +84,15 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
                       <Button variant="ghost" size="sm" onClick={() => navigate(`/projects/${r.project}`)}>
                         Open
                       </Button>
+                    ) : r.canAdd === false ? (
+                      // A fact, not a control: readable text, not a disabled button. The person-and-lock icon keeps it apart from the private lock.
+                      <span className="flex items-center gap-1.5 text-small text-muted-foreground">
+                        <UserLock className="size-3.5 shrink-0" aria-hidden="true" />
+                        Admin access required
+                      </span>
                     ) : (
-                      <Button variant="outline" size="sm" disabled={busy !== null || r.canAdd === false} onClick={() => void add(g.installation, r.id)}>
-                        {r.canAdd === false ? "Admin access required" : busy === r.id ? "Adding…" : "Add"}
+                      <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void add(g.installation, r.id)}>
+                        {busy === r.id ? "Adding…" : "Add"}
                       </Button>
                     )}
                   </span>
@@ -104,7 +110,7 @@ export function LiteNewProject() {
   const mcp = `${location.origin}/mcp`;
   return (
     <>
-      <h1 className="mb-1 text-title font-semibold">Add project</h1>
+      <h1 className="mb-1 font-display text-display">Add project</h1>
       <p className="mb-4 text-body text-muted-foreground">A repository on this machine becomes a project the first time your coding agent asks gespann to verify one of its branches.</p>
       <Card>
         <CardHeader title="Connect your coding agent" description="Once per agent. Then ask it to commit its change and call the gespann tool verify." />

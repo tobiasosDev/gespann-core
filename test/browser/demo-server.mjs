@@ -43,9 +43,15 @@ async function loadGithubFixture(dataDir) {
 export const releaseToken = "0".repeat(32);
 export const mergedDay = "2026-11-20";
 export const runTitle = "Show a welcome heading";
+export const blockedTitle = "Greet signed-in users by name";
 export const releaseTitle = "What's new in gespann-demo";
 
-export async function startDemoServer({ role = "manage" } = {}) {
+/**
+ * `role`: the demo user's access to the repository. `extraProjects`: that many more repositories and projects for the same user (`acme/service-01` …, every
+ * third one under `labs`), each with one run; every fourth failed. For the sidebar's switcher.
+ * `seed` adds rows for one spec: it gets the database and the demo project, and what it returns comes back as `seeded`.
+ */
+export async function startDemoServer({ role = "manage", extraProjects = 0, seed } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), "gespann-browser-"));
   const server = createServer();
   const config = loadConfig({ DATA_DIR: dataDir });
@@ -81,6 +87,19 @@ export async function startDemoServer({ role = "manage" } = {}) {
     const session = randomUUID();
     db.createSession(session, owner.id);
 
+    const extraRepos = Array.from({ length: extraProjects }, (_, i) => {
+      const n = String(i + 1).padStart(2, "0");
+      return { repo_id: 90_000 + i, installation_id: repoAccess[0].installation_id, account: i % 3 === 2 ? "labs" : "acme", full_name: `${i % 3 === 2 ? "labs" : "acme"}/service-${n}`, private: true, default_branch: "main" };
+    });
+    if (extraRepos.length) db.setRepos(owner.id, [...repoAccess, ...extraRepos].map((repo) => ({ ...repo, role })));
+    for (const [i, r] of extraRepos.entries()) {
+      const id = db.createProject({ owner_id: owner.id, installation_id: r.installation_id, repo: r.full_name, repo_id: r.repo_id, default_branch: "main" });
+      db.updateProject(id, { active: 1, setup: "ready" });
+      const when = `${mergedDay}T${String(10 + (i % 10)).padStart(2, "0")}:00:00.000Z`;
+      db.sql.prepare("insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, token, files, created, started, finished) values (?, ?, ?, ?, ?, 'main', 'done', ?, ?, '[]', ?, ?, ?)")
+        .run(id, 100 + i, `Change ${i + 1}`, head, base, i % 4 === 0 ? "FAIL" : "PASS", randomUUID().replaceAll("-", ""), when, when, when);
+    }
+
     const [repo] = repoAccess;
     // The GitHub fake detects branch support under /app in the acceptance container.
     github.branches = async () => [repo.default_branch, "release"];
@@ -115,7 +134,21 @@ export async function startDemoServer({ role = "manage" } = {}) {
     const { lastInsertRowid: runId } = db.sql.prepare(
       "insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 41, ?, ?, ?, 'main', 'done', 'PASS', ?, ?, ?, ?, ?, ?)",
     ).run(projectId, runTitle, head, base, JSON.stringify(verdict), proofToken, JSON.stringify(["welcome.png", "recording.webm"]), at, at, at);
+    const finished = Date.parse(at);
+    db.sql.prepare("insert into run_spans (run_id, attempt, phase, started, ended, outcome) values (?, 1, 'Test the change', ?, ?, 'ok')")
+      .run(runId, finished - 60_000, finished);
+    db.sql.prepare("insert into run_clocks (run_id, pushed, published) values (?, ?, ?)")
+      .run(runId, finished - 90_000, finished);
     db.setPrClosed(projectId, 41, { at, merged: true, title: runTitle });
+    // A newer, blocked run, so the warn tone (the "Blocked" badge in the lists) is checked for contrast too.
+    const later = `${mergedDay}T13:00:00.000Z`;
+    const blocked = {
+      verdict: { verdict: "BLOCKED", summary: "The copy has no test user, so the tester could not sign in.", checks: [{ expect: "A signed-in user sees the welcome heading.", observed: "No test user exists in the copy.", result: "blocked", proof: [] }], proof: [] },
+      outcome: "BLOCKED", problems: [],
+    };
+    db.sql.prepare(
+      "insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 42, ?, ?, ?, 'main', 'done', 'BLOCKED', ?, ?, '[]', ?, ?, ?)",
+    ).run(projectId, blockedTitle, head, base, JSON.stringify(blocked), randomUUID().replaceAll("-", ""), later, later, later);
     const proofDir = join(dataDir, "runs", String(runId));
     mkdirSync(proofDir, { recursive: true });
     copyFileSync(new URL("reference-target.png", fixtureDir), join(proofDir, "welcome.png"));
@@ -127,13 +160,14 @@ export async function startDemoServer({ role = "manage" } = {}) {
     });
     db.sql.prepare("update releases set created = ? where id = ?").run(at, releaseId);
     db.updateRelease(releaseId, { content: JSON.stringify(copyMedia(dataDir, releaseId, plan)), published: at });
+    const seeded = seed ? await seed({ db, projectId, dataDir, fixtureDir, proofDir: (id) => join(dataDir, "runs", String(id)) }) : undefined;
     const app = createApp({
       config, db, github: () => github, githubReady: () => true,
       mailer: { sends: true, send: async () => { throw new Error("Mail is unavailable in the browser fixture"); } },
       fetch: async () => { throw new Error("External requests are unavailable in the browser fixture"); },
     });
     server.on("request", getRequestListener(app.fetch));
-    return { baseURL, session, projectId, runId, releaseId, close };
+    return { baseURL, session, projectId, runId, releaseId, seeded, close };
   } catch (error) {
     await close();
     throw error;

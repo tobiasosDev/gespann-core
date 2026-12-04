@@ -249,6 +249,30 @@ export interface ProjectRow {
   last?: RunRow;
 }
 
+/** What wants a person now, across the user's projects: the sidebar's "Needs a look" (src/server/attention.ts). */
+export type AttentionKind = "fail" | "blocked" | "error" | "approval" | "setup";
+
+export interface AttentionItem {
+  kind: AttentionKind;
+  project: number;
+  repo: string;
+  run?: number;
+  pr?: number;
+  branch?: string | null;
+  title?: string | null;
+  at: string;
+}
+
+export interface Attention {
+  /** Newest first, at most 50. */
+  items: AttentionItem[];
+  total: number;
+  /** Per project id: how many items, and the heaviest kind. */
+  projects: Record<string, { count: number; worst: AttentionKind }>;
+  /** Something runs, so the list may change soon. */
+  busy: boolean;
+}
+
 export interface JobRow {
   id: number;
   kind: "login" | "setup" | "run" | "suggest" | "release";
@@ -421,6 +445,10 @@ export interface Check {
   proof?: string[];
   /** A failed check that fails the same way on the base branch: how the tester confirmed it. */
   pre_existing?: string;
+  /** For a blocked check: what the copy of the app lacked. */
+  fix?: string;
+  /** For a blocked check with a fix: whether the copy lacked part of its setup or data (newer runners). */
+  gap?: "setup" | "data";
   /** A check of a feature flag the PR touches: its key, and the state the copy ran it in. */
   flag?: string;
   state?: "off" | "on";
@@ -474,7 +502,64 @@ export interface RunSpan {
   id:number; attempt:number; phase:string; detail:string | null; started:number | null; ended:number | null;
   elapsed_ms:number | null; outcome:string | null; cache:string | null;
 }
+/** Another run of the same PR, for the notes on the run page. */
+export interface RunBrief {
+  id: number;
+  head: string;
+  status: RunRow["status"];
+  outcome: Outcome | null;
+  conflict: boolean;
+  /** The base commit it was merged onto (newer servers). */
+  base?: string;
+}
+
+/** The PR's other runs, as far as the run page needs them (newer servers; absent before). */
+export interface RunHistory {
+  /** The PR's newest run when it is newer than this one. */
+  newest: RunBrief | null;
+  /** The PR's other runs of the same head commit, newest first. */
+  sameHead: RunBrief[];
+  /** A fork's newest head that waits for a maintainer's `/gespann test`. */
+  awaitingApproval: string | null;
+}
+
+/** A check the tester got through before it stopped, from a result that is not complete (newer runners). */
+export interface PartialCheck {
+  expect: string;
+  result: Check["result"] | null;
+  observed?: string;
+}
+
+/** A notice on a run that newer runners or servers may add: its kind decides where it goes; an unknown kind shows as a plain note. */
+export interface RunNotice {
+  kind: string;
+  text: string;
+}
+
+/** The run's result as gespann judged the tester's report. */
+export interface Judged {
+  verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null;
+  problems: string[];
+  /** Screenshots that were valid in the sandbox but could not be shown later: the verdict stands. */
+  proofWarnings?: string[];
+  /** Plain notes on the result, such as a feature-flag scan that failed. */
+  notes?: string[];
+  notices?: RunNotice[];
+  /** false when the tester stopped before it finished; `partialChecks` holds what it got through. */
+  complete?: boolean;
+  partialChecks?: PartialCheck[];
+  access?: AccessUse[];
+  data?: DataState[];
+  /** Notes on feature flags that do not change the result (src/verify/verdict.ts). */
+  flagNotes?: string[];
+}
+
 export interface RunDetail extends RunRow {
+  history?: RunHistory;
+  /** JSON list of the PR's other checks that failed before gespann could start. */
+  ci_failed?: string | null;
+  /** 1 when the PR changed its target branch after this run: the result no longer counts. */
+  obsolete?: number;
   sizeVideoNotices?: string[];
   tracker_notice: string | null;
   spans: RunSpan[];
@@ -484,7 +569,9 @@ export interface RunDetail extends RunRow {
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string; source?: string | null };
-  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null; problems: string[]; access?: AccessUse[]; data?: DataState[]; flagNotes?: string[] } | null;
+  verdict: Judged | null;
+  /** A long-lived tester credential was inside the sandbox during this run, in one sentence (newer servers). */
+  credential_note?: string | null;
   files: string[];
   token: string;
   progress: Progress | null;

@@ -12,7 +12,7 @@ import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { html } from "hono/html";
+import { html, raw } from "hono/html";
 import { matchesTriggerPath, triggerByMetadata } from "../verify/plan.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { parseProgress } from "../verify/progress.ts";
@@ -26,6 +26,7 @@ import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches,
 import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
+import { attention } from "./attention.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
 import { APPROVE, applyGate, approve, GATE_LABEL, gated, matchesPull, neutralizeObsoleteCheck, offTarget, reconcileGateReleases, refreshComment, releaseAll, trackerTitles, withPrLock } from "./gate.ts";
@@ -45,6 +46,7 @@ import { type Mailer, validEmail } from "./mail.ts";
 import { readPrState } from "./pulls.ts";
 import { bodyTooLarge, boundedBody, readBoundedBody } from "./request-body.ts";
 import { validWeek, weekOf, weeklyReport } from "./report.ts";
+import { pageCss, pageFonts } from "./page-style.ts";
 import { applyEdit, copyMedia, LIMITS, mediaOf, periodOf, planRelease, releaseDir, releaseMarkdown, releasePage, removeMedia, type ReleaseContent, validDate } from "./releases.ts";
 import { afterGithub, landingAfterSignIn, linkTag, mountSignIn, signInMethods, syncRepos } from "./signin.ts";
 
@@ -77,6 +79,18 @@ const MODEL_HINT = "model: letters, digits, . _ : / - only";
 
 /** The built React app: dist/web, next to dist/server when built, or ../../dist/web from src. */
 const WEB = [new URL("../web/", import.meta.url), new URL("../../dist/web/", import.meta.url)].map((u) => fileURLToPath(u)).find((p) => existsSync(join(p, "index.html")));
+/** The app's fonts for the pages the server renders itself (release notes, setup, agent sign-in). */
+const PAGE_FONTS = pageFonts(WEB);
+/** Instance setup: one narrow column on the app's paper or night. */
+const SETUP_CSS = `${pageCss(PAGE_FONTS)}
+main{max-width:28rem;margin:3rem auto;padding:0 1rem}
+h1{font-size:2rem;line-height:1.15;margin:0 0 1rem}
+p{color:var(--muted-foreground)}
+input{box-sizing:border-box;width:100%;margin:.4rem 0 1rem;border:1px solid var(--input);border-radius:6px;background:var(--card);color:var(--foreground)}
+input,button{font:inherit;padding:.6rem .75rem}
+button{border:0;border-radius:6px;background:var(--primary);color:var(--primary-foreground);font-weight:600;cursor:pointer}
+p.error{display:flex;gap:.5rem;align-items:flex-start;color:var(--bad)}
+p.error svg{flex:none;margin-top:.25rem}`;
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -366,7 +380,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     c.header("Allow", "POST");
     return c.json({ error: "POST JSON-RPC messages to this endpoint" }, 405);
   });
-  mountOAuth(app, { config, db, access: (user) => access(user, false, false) });
+  mountOAuth(app, { config, db, access: (user) => access(user, false, false), fonts: PAGE_FONTS });
   // Other discovery documents: 404, not the web app.
   app.get("/.well-known/*", (c) => c.json({ error: "not found" }, 404));
 
@@ -744,6 +758,9 @@ export function createApp(d: AppDeps): Hono<Env> {
     return c.json({ projects });
   });
 
+  // The sidebar's "Needs a look": what wants a person now, across the user's projects (attention.ts).
+  app.get("/api/attention", (c) => c.json(attention(db, me(c).id)));
+
   // Repositories come from what GitHub reported for this user at sign-in; installing the app on more
   // repositories sends the user through sign-in again (the app's setup URL), which refreshes the list.
   app.get("/api/repos", (c) => {
@@ -1105,7 +1122,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const files = JSON.parse(run.files) as string[];
     const log = job?.log ?? "";
     const notices = (run.status === "done" || run.status === "failed") && !run.media_cleared ? sizeVideoNotices(log, files) : [];
-    return c.json(filterEvidence({ ...run, role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting }, db.evidence(run.id)));
+    return c.json(filterEvidence({ ...run, role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), history: runHistory(db, p, run), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting }, db.evidence(run.id)));
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {
@@ -1240,7 +1257,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.get("/notes/:token{[0-9a-f]{32}}", (c) => {
     const r = published(c);
     if (!r) return c.text("Not found", 404);
-    return c.html(releasePage(JSON.parse(r.content) as ReleaseContent, periodOf(r.start_day, r.end_day), noteFile(r), `${noteUrl(r)}/notes.md`));
+    return c.html(releasePage(JSON.parse(r.content) as ReleaseContent, periodOf(r.start_day, r.end_day), noteFile(r), `${noteUrl(r)}/notes.md`, PAGE_FONTS));
   });
   app.get("/notes/:token{[0-9a-f]{32}}/notes.md", (c) => {
     const r = published(c);
@@ -1321,17 +1338,12 @@ export function createApp(d: AppDeps): Hono<Env> {
     // Browsers send Origin: null on form submissions from a no-referrer page.
     c.header("Referrer-Policy", "same-origin");
     return c.html(html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann setup</title>
-      <style>
-      :root { color-scheme: light dark; }
-      body { font: 1rem system-ui, sans-serif; max-width: 28rem; margin: 3rem auto; padding: 0 1rem; }
-      input { box-sizing: border-box; width: 100%; margin: .4rem 0 1rem; }
-      input, button { font: inherit; padding: .6rem .75rem; }
-      </style></head><body>
-      <h1>gespann setup</h1>${status === 401 ? html`<p>The administrator token was incorrect. Try again.</p>` : ""}
+      <style>${raw(SETUP_CSS)}</style></head><body><main>
+      <h1 class="display">gespann setup</h1>${status === 401 ? html`<p class="error" role="alert"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.75 5.75l4.5 4.5m0-4.5l-4.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>The administrator token was incorrect. Check it and try again.</p>` : ""}
       <form method="post" action="${setupPath(c, "/setup/sign-in")}">
         <label>Administrator token <input type="password" name="token" required></label>
         <button type="submit">Sign in</button>
-      </form></body></html>`, status);
+      </form></main></body></html>`, status);
   };
 
   app.use("/setup/*", async (c, next) => {
@@ -1359,14 +1371,14 @@ export function createApp(d: AppDeps): Hono<Env> {
     const header = c.req.header("authorization") ?? "";
     if (!sameToken(header, `Bearer ${config.adminToken}`) && !hasSetupSession(c)) return setupSignIn(c);
     const ready = githubApp(config, db);
-    if (ready) return c.html(html`<!doctype html><meta charset="utf-8"><title>gespann setup</title><p>GitHub App <a href="https://github.com/apps/${ready.slug}">${ready.slug}</a> is connected. <a href="/">Open gespann</a></p>`);
+    if (ready) return c.html(html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann setup</title><style>${raw(SETUP_CSS)}</style></head><body><main><h1 class="display">gespann setup</h1><p>GitHub App <a href="https://github.com/apps/${ready.slug}">${ready.slug}</a> is connected.</p><p><a href="/">Open gespann</a></p></main></body></html>`);
     const state = randomBytes(16).toString("hex");
     db.setSetting("setup_state", JSON.stringify({ state, expires: Date.now() + 3600_000 }));
     const org = c.req.query("org");
     const action = `https://github.com/${org ? `organizations/${encodeURIComponent(org)}/settings/apps/new` : "settings/apps/new"}?state=${state}`;
     const manifest = JSON.stringify(appManifest(config.baseUrl, c.req.query("name") ?? "gespann"));
     return c.html(
-      html`<!doctype html><meta charset="utf-8"><title>gespann setup</title><body style="font:14px system-ui;background:#0a0a0a;color:#ededed;padding:40px"><h1>Create the GitHub App</h1><p>GitHub asks you to confirm, then sends you back here.</p><form method="post" action="${action}"><input type="hidden" name="manifest" value="${manifest}"><button type="submit">Create GitHub App</button></form></body>`,
+      html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann setup</title><style>${raw(SETUP_CSS)}</style></head><body><main><h1 class="display">Create the GitHub App</h1><p>GitHub asks you to confirm, then sends you back here.</p><form method="post" action="${action}"><input type="hidden" name="manifest" value="${manifest}"><button type="submit">Create GitHub App</button></form></main></body></html>`,
     );
   });
   app.get("/setup/github/created", async (c) => {
@@ -1991,3 +2003,19 @@ const hostOf = (url: string) => {
 
 /** Names one saved recipe text, so an approval applies to the list the page showed and no later one. */
 const recipeToken = (recipe: string | null) => createHash("sha256").update(recipe ?? "").digest("hex").slice(0, 32);
+
+/**
+ * The PR's other runs, as far as its run page needs them: the newest run when it is newer than this one (a
+ * superseded run links to it), the runs of the same head with the base each was merged onto (the page says
+ * when the same commit came to another result), and a fork's newest head that waits for a maintainer's
+ * `/gespann test`. Reads only the columns it compares, since a live run's page asks on every poll.
+ */
+export function runHistory(db: Db, p: Project, run: Run) {
+  type Brief = ReturnType<Db["runBriefsOfPr"]>[number];
+  const brief = (r: Brief) => ({ id: r.id, head: r.head, base: r.base, status: r.status, outcome: r.outcome, conflict: !!r.conflict });
+  const others = db.runBriefsOfPr(run.project_id, run.pr, 50).filter((r) => r.id !== run.id && (r.branch ?? null) === (run.branch ?? null));
+  const newest = others[0] && others[0].id > run.id ? brief(others[0]) : null;
+  const hold = p.source ? undefined : db.hold(p.id, run.pr);
+  const waits = hold?.wait_head && hold.wait_head !== hold.test_head && hold.wait_head !== run.head && !others.some((r) => r.head === hold.wait_head) ? hold.wait_head : null;
+  return { newest, sameHead: others.filter((r) => r.head === run.head).map(brief), awaitingApproval: waits };
+}

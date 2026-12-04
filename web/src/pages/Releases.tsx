@@ -2,7 +2,7 @@ import { ArrowDown, ArrowUp, Copy, ExternalLink, Loader2, Sparkles, Trash2, X } 
 import { useState } from "react";
 import { ago, api, canRun, type ProjectRole, type ReleaseContent, type ReleaseDetail, type ReleaseRow } from "../api.ts";
 import { PageState } from "../components/states.tsx";
-import { Badge, Button, Card, CardHeader, Empty, Input, Textarea } from "../components/ui.tsx";
+import { Badge, Button, Card, CardHeader, Empty, Input, MediaImage, MediaVideo, Textarea } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { Link } from "../nav.tsx";
 
@@ -45,7 +45,7 @@ export function Releases({ id }: { id: number }) {
 
   return (
     <>
-      <h1 className="mb-5 text-title font-semibold">Release notes</h1>
+      <h1 className="mb-5 font-display text-display">Release notes</h1>
       {canRun(data.role) ? <Card className="mb-6">
         <CardHeader
           title="New release notes"
@@ -81,7 +81,7 @@ export function Releases({ id }: { id: number }) {
             {data.releases.map((r) => (
               <li key={r.id} className="border-b border-border last:border-0">
                 <Link to={`/releases/${r.id}`} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3 hover:bg-accent">
-                  <span className="min-w-0 flex-1 truncate font-medium">{r.title}</span>
+                  <span className="min-w-0 basis-full font-medium break-words sm:flex-1 sm:truncate">{r.title}</span>
                   <span className="font-mono text-small text-muted-foreground">{period(r.start, r.end)}</span>
                   <span className="text-small text-muted-foreground">
                     {r.features} {r.features === 1 ? "feature" : "features"} · {ago(r.created)}
@@ -263,7 +263,7 @@ export function Release({ id }: { id: number }) {
             <Textarea aria-label="Feature text" className="min-h-24 font-sans" value={f.text} maxLength={4000} disabled={locked} onChange={(e) => changeFeature(i, { text: e.target.value })} />
             {f.video && (
               <div className="relative">
-                <video className="w-full rounded-md border border-border bg-black" src={media(f.video)} controls playsInline preload="metadata" />
+                <MediaVideo className="w-full" src={media(f.video)} controls playsInline preload="metadata" />
                 <RemoveButton disabled={locked} label="Remove the video" onClick={() => changeFeature(i, { video: null })} />
               </div>
             )}
@@ -271,7 +271,7 @@ export function Release({ id }: { id: number }) {
               <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
                 {f.shots.map((s) => (
                   <figure key={s.file} className="relative">
-                    <img className="w-full rounded-md border border-border" src={media(s.file)} alt={s.caption || f.title} loading="lazy" />
+                    <MediaImage className="w-full" src={media(s.file)} alt={s.caption || f.title} loading="lazy" />
                     <RemoveButton disabled={locked} label="Remove the screenshot" onClick={() => changeFeature(i, { shots: f.shots.filter((x) => x.file !== s.file) })} />
                     {s.caption && <figcaption className="mt-1 text-small text-muted-foreground">{s.caption}</figcaption>}
                   </figure>
@@ -326,7 +326,7 @@ export function Release({ id }: { id: number }) {
 
 function RemoveButton({ label, disabled, onClick }: { label: string; disabled: boolean; onClick: () => void }) {
   return (
-    <button type="button" aria-label={label} title={label} disabled={disabled} onClick={onClick} className="absolute top-2 right-2 grid size-7 cursor-pointer place-items-center rounded-full bg-black/60 text-white hover:bg-black/80 disabled:opacity-40">
+    <button type="button" aria-label={label} title={label} disabled={disabled} onClick={onClick} className="absolute top-2 right-2 grid size-7 cursor-pointer place-items-center rounded-full bg-stage/60 text-stage-foreground hover:bg-stage/80 disabled:opacity-40">
       <X className="size-4" />
     </button>
   );

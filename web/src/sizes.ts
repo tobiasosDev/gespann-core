@@ -31,3 +31,27 @@ export function cutsOf(files: string[], file: string | null | undefined): { size
 export const aspect = (s: Size) => s.width / s.height;
 
 export const sizeLabel = (s: Size) => `${s.name} ${s.width}x${s.height}`;
+
+/**
+ * The sizes a check names, as the tester writes them at the start of `expect` or `observed`:
+ * "[Small phone 375x667] the menu does not open", or several in one bracket. Smallest first.
+ */
+export function sizesNamed(...texts: (string | null | undefined)[]): Size[] {
+  const parts = texts.flatMap((t) => {
+    const m = /^\s*\[([^\]]+)\]/.exec(t ?? "");
+    return m?.[1] ? m[1].toLowerCase().split(/[,;]| and /).map((x) => x.trim()) : [];
+  });
+  // A part with dimensions names its size by them ("Large desktop 1920x1080" is not "Desktop"); otherwise by its name.
+  const named = (s: Size, part: string) => (/\d+\s*x\s*\d+/.test(part) ? part.replace(/\s/g, "").includes(`${s.width}x${s.height}`) : part === s.name.toLowerCase());
+  return SIZES.filter((s) => parts.some((p) => named(s, p)));
+}
+
+/**
+ * The one cut of a screenshot that proves a check best: the smallest size the check names, else the smallest
+ * size there is (a check that names none failed at every size). The screenshot itself when it was not cut.
+ */
+export function proofCut(files: string[], file: string, named: Size[] = []): { file: string; size: Size | null } {
+  const cuts = cutsOf(files, file);
+  const pick = cuts.find((c) => named.some((s) => s.id === c.size.id)) ?? cuts[0];
+  return pick ? { file: pick.file, size: pick.size } : { file, size: null };
+}

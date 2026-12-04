@@ -90,7 +90,7 @@ function KitRow({ projectId, kit, choice, used, own, onChange }: { projectId: nu
                 className={cn(
                   "h-7 cursor-pointer rounded-[5px] px-2.5 text-small whitespace-nowrap transition-colors disabled:cursor-default",
                   "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-info",
-                  on ? "bg-accent font-medium text-foreground shadow-[inset_0_0_0_1px_var(--color-border)]" : "text-muted-foreground hover:text-foreground disabled:hover:text-muted-foreground",
+                  on ? "ui-selected bg-accent font-medium text-foreground" : "text-muted-foreground hover:text-foreground disabled:hover:text-muted-foreground",
                 )}
               >
                 {c.label}

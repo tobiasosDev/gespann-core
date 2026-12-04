@@ -226,7 +226,7 @@ test("release notes: the agent is queued when one is connected; edits wait for i
     const page = await s.server.request(`/notes/${token}`);
     assert.equal(page.status, 200);
     const html = await page.text();
-    assert.match(html, /<h1>November<\/h1>/);
+    assert.match(html, /<h1>November<\/h1>/, "the title is the user's words, so it stays in Archivo");
     assert.match(html, new RegExp(`/notes/${token}/${s.passed}-receipt\\.png`));
     assert.doesNotMatch(html, /pay\.png|change\.mp4/, "removed media stay off the page");
     assert.equal((await s.server.request(`/notes/${token}/${s.passed}-receipt.png`)).status, 200);

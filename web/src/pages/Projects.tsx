@@ -2,7 +2,7 @@ import { GitPullRequest, Plus, Search } from "lucide-react";
 import { useState } from "react";
 import { ago, changeLabel, type Me, type ProjectRow } from "../api.ts";
 import { FirstRun } from "../components/FirstRun.tsx";
-import { Button, Card, EmptyState, ErrorState, Input, Loading, Mono, PageHeader, Select, Toolbar } from "../components/ui.tsx";
+import { Button, Card, Chip, EmptyState, ErrorState, Input, Loading, Mono, PageHeader, Select, Toolbar } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { landing, Link, projectsBusy, ProjectStatus, RunStatus } from "../nav.tsx";
 import { blocks, LABEL, owner, type Sort, STANDING, type Standing, standing } from "../projects.ts";
@@ -64,15 +64,15 @@ export function Projects() {
           {/* Where the projects stand, at a glance; each count also filters the list. */}
           {/* Phones: one row that scrolls sideways instead of three rows of counts above the list. */}
           <div className="-mx-4 flex gap-2 overflow-x-auto px-4 sm:mx-0 sm:flex-wrap sm:px-0" role="group" aria-label="Show projects">
-            <Button size="sm" variant={only === null ? "default" : "outline"} aria-pressed={only === null} className="h-11 shrink-0 sm:h-8" onClick={() => setOnly(null)}>
+            <Chip on={only === null} className="h-11 shrink-0 sm:h-8" onChange={() => setOnly(null)}>
               All <span className="tabular-nums opacity-70">{found.length}</span>
-            </Button>
+            </Chip>
             {STANDING.filter((s) => count(s) > 0 || only === s).map((s) => (
-              <Button key={s} size="sm" variant={only === s ? "default" : "outline"} aria-pressed={only === s} className="h-11 shrink-0 sm:h-8" onClick={() => setOnly(only === s ? null : s)}>
+              <Chip key={s} on={only === s} className="h-11 shrink-0 sm:h-8" onChange={() => setOnly(only === s ? null : s)}>
                 {s === "attention" && <span aria-hidden="true" className="size-2 rounded-full bg-bad" />}
                 {s === "running" && <span aria-hidden="true" className="size-2 rounded-full bg-info" />}
                 {LABEL[s]} <span className="tabular-nums opacity-70">{count(s)}</span>
-              </Button>
+              </Chip>
             ))}
           </div>
         </div>

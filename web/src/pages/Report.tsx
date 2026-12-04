@@ -2,7 +2,8 @@ import { spanTime } from "../components/Timeline.tsx";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { Cause, Outcome, WeeklyReport } from "../api.ts";
 import { PageState } from "../components/states.tsx";
-import { Badge, Card, CardHeader, cn, Empty } from "../components/ui.tsx";
+import { Badge, Card, CardHeader, Empty, OutcomeIcon } from "../components/ui.tsx";
+import { OUTCOMES as OUTCOME_WORDS, verdictKey } from "../outcome.ts";
 import { useResource } from "../live.ts";
 import { Link } from "../nav.tsx";
 
@@ -23,6 +24,7 @@ const OUTCOMES: { id: Outcome; tone: string }[] = [
   { id: "BLOCKED", tone: "bg-warn" },
   { id: "SKIP", tone: "bg-muted-foreground/40" },
 ];
+// The bar's parts are told apart by the gap between them and by the legend's glyphs, not only by colour.
 const BAR: Record<(typeof CAUSES)[number]["tone"], string> = { bad: "bg-bad", warn: "bg-warn", info: "bg-info", muted: "bg-muted-foreground/40" };
 
 function Tile({ label, value, of, note }: { label: string; value: number; of?: number; note: string }) {
@@ -50,7 +52,7 @@ export function Report({ id, week }: { id: number; week: string | null }) {
   return (
     <>
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-title font-semibold">Weekly report</h1>
+        <h1 className="font-display text-display">Weekly report</h1>
         <div className="flex items-center gap-1">
           <Link to={link(shift(r.week, -7))} className="rounded-md p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="Week before" title="Week before">
             <ChevronLeft className="size-4" />
@@ -73,7 +75,7 @@ export function Report({ id, week }: { id: number; week: string | null }) {
 
       {r.timing && <Card className="mb-6">
         <CardHeader title="Push to verdict" description={r.timing.samples ? `Median ${spanTime(r.timing.median_ms)} · p90 ${spanTime(r.timing.p90_ms)} · ${r.timing.samples} measured ${r.timing.samples === 1 ? "push" : "pushes"}` : "No measured pushes this week."} />
-        {!!r.timing.slowest.length && <div className="px-4 py-3 text-small">Most time spent: {r.timing.slowest.map(s => `${s.phase} (${spanTime(s.ms)})`).join(" · ")}</div>}
+        {!!r.timing.slowest.length && <div className="px-4 py-3 text-small text-muted-foreground">Most time spent: {r.timing.slowest.map(s => `${s.phase} (${spanTime(s.ms)})`).join(" · ")}</div>}
       </Card>}
       {r.runs === 0 ? (
         <Card>
@@ -92,14 +94,14 @@ export function Report({ id, week }: { id: number; week: string | null }) {
             <CardHeader title="Verdicts" description={`${r.runs} runs ended: ${v.total} with a verdict, ${r.errors} could not test, ${r.conflicts} had a merge conflict.`} />
             <div className="px-4 py-4">
               {v.total > 0 && (
-                <div className="mb-3 flex h-2.5 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-                  {OUTCOMES.map((o) => (v[o.id] ? <div key={o.id} className={o.tone} style={{ width: `${(v[o.id] / v.total) * 100}%` }} /> : null))}
+                <div className="mb-3 flex h-2.5 gap-0.5 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+                  {OUTCOMES.map((o) => (v[o.id] ? <div key={o.id} className={o.tone} title={`${OUTCOME_WORDS[verdictKey(o.id)].word}: ${v[o.id]}`} style={{ width: `${(v[o.id] / v.total) * 100}%` }} /> : null))}
                 </div>
               )}
               <div className="flex flex-wrap gap-x-6 gap-y-2 text-body">
                 {OUTCOMES.map((o) => (
                   <span key={o.id} className="flex items-center gap-2">
-                    <span className={cn("size-2 rounded-full", o.tone)} aria-hidden="true" />
+                    <OutcomeIcon outcome={verdictKey(o.id)} className="size-3.5" />
                     <span className="font-mono text-small">{o.id}</span>
                     <span className="font-mono tabular-nums">{v[o.id]}</span>
                   </span>

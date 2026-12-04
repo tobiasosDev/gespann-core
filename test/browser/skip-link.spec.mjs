@@ -1,5 +1,5 @@
 import { expect, test as base } from "@playwright/test";
-import { runTitle, startDemoServer } from "./demo-server.mjs";
+import { startDemoServer } from "./demo-server.mjs";
 
 const test = base.extend({
   demo: [async ({}, use) => {
@@ -15,7 +15,8 @@ const test = base.extend({
 // Settings has one heading for phones and one for wider screens; only one of them shows.
 const pages = [
   { name: "settings", path: () => "/settings", heading: "Settings" },
-  { name: "run", path: ({ runId }) => `/runs/${runId}`, heading: `#41 ${runTitle}` },
+  // The run page's h1 is its verdict, the first thing to read.
+  { name: "run", path: ({ runId }) => `/runs/${runId}`, heading: "Passed" },
 ];
 
 for (const width of [375, 1280]) {

@@ -1,4 +1,4 @@
-import { ChevronRight, Clapperboard, ExternalLink, Search } from "lucide-react";
+import { Check, ChevronRight, Clapperboard, ExternalLink, type LucideIcon, Minus, Search, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { ago, api, attempt, changeLabel, duration, type RunRow, type RunsPage } from "../api.ts";
 import { debounce, navigate, useResource } from "../live.ts";
@@ -19,6 +19,8 @@ const SQUARE: Record<RunResult, string> = {
   queued: "border-2 border-muted-foreground/60",
   cancelled: "border border-muted-foreground/40",
 };
+/** The verdicts carry their badge's glyph inside the square, so they differ by shape and not only by colour. */
+const GLYPH: Partial<Record<RunResult, LucideIcon>> = { pass: Check, fail: X, blocked: Minus };
 const WORD: Record<RunResult, string> = { pass: "PASS", fail: "FAIL", blocked: "BLOCKED", skip: "SKIP", conflict: "merge conflict", error: "gespann error", running: "running", queued: "queued", cancelled: "cancelled" };
 
 /** The PR's runs as squares, oldest on the left. Each opens its run. */
@@ -29,9 +31,10 @@ function History({ runs }: { runs: RunRow[] }) {
     <span className="flex w-32 flex-wrap items-center gap-1" onClick={(e) => e.stopPropagation()}>
       {shown.map((r) => {
         const res = result(r);
+        const G = GLYPH[res];
         return (
-          <Link key={r.id} to={`/runs/${r.id}`} className={cn("size-3 shrink-0 rounded-[3px] hover:opacity-70", SQUARE[res])} title={`${WORD[res]}, ${r.head.slice(0, 7)}, ${ago(r.started ?? r.created)}`} aria-label={`Run ${r.id}: ${WORD[res]}`}>
-            {null}
+          <Link key={r.id} to={`/runs/${r.id}`} className={cn("grid size-3 shrink-0 place-items-center rounded-[3px] text-card hover:opacity-70", SQUARE[res])} title={`${WORD[res]}, ${r.head.slice(0, 7)}, ${ago(r.started ?? r.created)}`} aria-label={`Run ${r.id}: ${WORD[res]}`}>
+            {G && <G className="size-2.5" strokeWidth={4} aria-hidden="true" />}
           </Link>
         );
       })}

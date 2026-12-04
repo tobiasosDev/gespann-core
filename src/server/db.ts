@@ -356,6 +356,10 @@ create table if not exists runs (
   token text not null, files text not null default '[]',
   created text not null, started text, finished text, error text, conflict text, fork integer not null default 0);
 create index if not exists runs_project on runs(project_id, id);
+-- "Needs a look" (attention.ts): each PR's latest run that was not cancelled, and whether anything runs.
+-- Partial, so they stay small, and the sidebar's poll does not scan every run of every project.
+create index if not exists runs_open on runs(project_id, pr, id) where status != 'cancelled';
+create index if not exists runs_active on runs(status) where status in ('queued', 'running');
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
   status text not null, run_id integer references runs(id),
@@ -2148,6 +2152,11 @@ export class Db {
     return this.all<Run>("select * from runs where project_id = ? and pr = ? order by id desc limit ?", projectId, pr, limit);
   }
 
+  /** A PR's runs, newest first, with only what a run page compares: no verdict, progress or files. */
+  runBriefsOfPr(projectId: number, pr: number, limit = 50): Pick<Run, "id" | "head" | "base" | "status" | "outcome" | "conflict" | "branch">[] {
+    return this.all("select id, head, base, status, outcome, conflict, branch from runs where project_id = ? and pr = ? order by id desc limit ?", projectId, pr, limit);
+  }
+
   jobOfRun(runId: number): Job | undefined {
     return this.one<Job>("select * from jobs where run_id = ? order by id desc limit 1", runId);
   }
@@ -2330,6 +2339,45 @@ export class Db {
     return Object.fromEntries(this.all<{ result: string; n: number }>(`select ${RUN_RESULT} as result, count(*) as n from runs where project_id = ?${match} group by 1`, ...args).map((r) => [r.result, r.n]));
   }
 
+  /**
+   * Of these projects, each open pull request (or lite branch) whose latest run that was not cancelled
+   * failed, was blocked, or broke off before a verdict: what the runs list puts under "Needs a look" and
+   * "Could not test" (web/src/runs.ts groupByPr), across projects, newest first. A PR that is merged or
+   * closed, or whose newest head waits for a maintainer, is not here.
+   */
+  attentionRuns(projectIds: number[]): Pick<Run, "id" | "project_id" | "pr" | "title" | "branch" | "status" | "outcome" | "conflict" | "created" | "finished">[] {
+    if (!projectIds.length) return [];
+    return this.all(ATTENTION_RUNS, JSON.stringify(projectIds));
+  }
+
+  /**
+   * Of these projects, the open pull requests whose newest head waits for a maintainer's `/gespann test`
+   * (fork.ts), with the newest title gespann knows for each. A head that has a run already does not wait.
+   */
+  approvalWaits(projectIds: number[]): { project_id: number; pr: number; title: string | null; at: string }[] {
+    if (!projectIds.length) return [];
+    return this.all(
+      `select h.project_id, h.pr, h.updated as at,
+         (select title from runs t where t.project_id = h.project_id and t.pr = h.pr and t.title is not null order by t.id desc limit 1) as title
+       from holds h
+       where h.project_id in (select value from json_each(?)) and ${WAITING}
+         and not exists (select 1 from pulls u where u.project_id = h.project_id and u.pr = h.pr)
+       order by h.updated desc`,
+      JSON.stringify(projectIds),
+    );
+  }
+
+  /** A run of these projects is queued or running. */
+  anyRunActive(projectIds: number[]): boolean {
+    if (!projectIds.length) return false;
+    return !!this.one(ANY_RUN_ACTIVE, JSON.stringify(projectIds));
+  }
+
+  /** When the project's newest setup job ended (or was queued, if it has not ended). */
+  setupEnded(projectId: number): string | null {
+    return this.one<{ at: string | null }>("select coalesce(finished, created) as at from jobs where project_id = ? and kind = 'setup' order by id desc limit 1", projectId)?.at ?? null;
+  }
+
   updateRun(id: number, fields: Partial<Omit<Run, "id">>): void {
     const keys = Object.keys(fields);
     if (!keys.length) return;
@@ -2338,8 +2386,31 @@ export class Db {
   }
 }
 
+/**
+ * The hold `h` waits for a maintainer: its head has a waiting check (app.ts waitForMaintainer) and no run yet.
+ * The run check matters because the wait is cleared only when the waiting check was created.
+ */
+const WAITING = "h.wait_head is not null and not exists (select 1 from runs w where w.project_id = h.project_id and w.pr = h.pr and w.head = h.wait_head)";
+
 /** What a run ended as, in SQL: the same order of rules as web/src/runs.ts `result`. */
 const RUN_RESULT = "(case when status in ('running', 'queued', 'cancelled') then status when coalesce(conflict, '') != '' then 'conflict' when status = 'failed' then 'error' when outcome = 'PASS' then 'pass' when outcome = 'BLOCKED' then 'blocked' when outcome = 'SKIP' then 'skip' else 'fail' end)";
+
+/**
+ * Db.attentionRuns. The latest run per PR comes from the partial index `runs_open` (its `where` must match
+ * `status != 'cancelled'` word for word); merged and closed PRs drop out before the grouping, which keeps it small.
+ */
+export const ATTENTION_RUNS = `select r.id, r.project_id, r.pr, r.title, r.branch, r.status, r.outcome, r.conflict, r.created, r.finished
+  from runs r
+  join (select g.project_id, g.pr, max(g.id) as id from runs g
+        where g.project_id in (select value from json_each(?)) and g.status != 'cancelled'
+          and not exists (select 1 from pulls u where u.project_id = g.project_id and u.pr = g.pr)
+        group by g.project_id, g.pr) l on l.id = r.id
+  where ${RUN_RESULT} in ('fail', 'blocked', 'error')
+    and not exists (select 1 from holds h where h.project_id = r.project_id and h.pr = r.pr and ${WAITING})
+  order by coalesce(r.finished, r.created) desc, r.id desc`;
+
+/** Db.anyRunActive: only queued and running runs, from the partial index `runs_active`. */
+export const ANY_RUN_ACTIVE = "select 1 from runs where status in ('queued', 'running') and project_id in (select value from json_each(?)) limit 1";
 
 /** A runs filter: `#412` or `412` also finds the PR by number; any text finds words of the title or the lite branch. */
 function runMatch(q: string, args: (string | number)[]): string {

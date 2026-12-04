@@ -9,8 +9,8 @@ import { ScreenSizes } from "../components/ScreenSizes.tsx";
 import { ShotList } from "../components/Shots.tsx";
 import { branchesSummary, TargetBranches } from "../components/TargetBranches.tsx";
 import { PageState } from "../components/states.tsx";
-import { Button, Card, CardHeader, Checkbox, Input, LinkButton, Log, Mono, Textarea } from "../components/ui.tsx";
-import { navigate, useResource } from "../live.ts";
+import { Button, Card, CardHeader, Checkbox, Input, LinkButton, Log, Mono, Segmented, Textarea } from "../components/ui.tsx";
+import { navigate, useHash, useResource } from "../live.ts";
 import { JobStatus, ProjectStatus } from "../nav.tsx";
 
 type StepState = "done" | "running" | "failed" | "todo";
@@ -22,9 +22,17 @@ function StepIcon({ state }: { state: StepState }) {
   return <Circle className="size-4 text-muted-foreground" />;
 }
 
+/**
+ * The ref of the step a link points to. Module-level, so React calls it when the step shows or the link starts
+ * pointing at it, not on every render: a poll or an action must not pull the page back to the step.
+ */
+const land = (el: HTMLElement | null) => el?.scrollIntoView({ block: "start" });
+
 function Step({ n, title, state, summary, action, children, id }: { n: number; title: string; state: StepState; summary: ReactNode; action?: ReactNode; children?: ReactNode; id?: string }) {
+  // A link to this step (a run page's "Fix the test copy" leads to #environment) lands on it once the page shows.
+  const hash = useHash();
   return (
-    <div id={id} className="scroll-mt-4 border-b border-border last:border-0">
+    <div id={id} ref={id && hash === id ? land : undefined} className="scroll-mt-16 border-b border-border last:border-0 md:scroll-mt-4">
       <div className="flex flex-wrap items-center gap-3 px-4 py-3">
         <StepIcon state={state} />
         <span className="w-4 font-mono text-small text-muted-foreground">{n}</span>
@@ -66,7 +74,7 @@ function NextStep({ setup, agent, own, manage, active, tested, busy, onStart, on
     tone = "border-bad/40";
     text = "The setup failed: the copy of your app did not come up. Environment shows what broke and what to change.";
     action = (
-      <LinkButton size="sm" href="#environment">
+      <LinkButton size="sm" variant="outline" href="#environment">
         See what broke
       </LinkButton>
     );
@@ -230,7 +238,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
           action={
             !editing && (
               <div className="flex gap-2">
-                <Button size="sm" disabled={readOnlySetup || busy || suggesting || codex !== "done"} onClick={() => void post("/suggest").catch(reportError)} title={codex !== "done" ? "Connect an agent in Settings first" : undefined}>
+                <Button size="sm" variant="outline" disabled={readOnlySetup || busy || suggesting || codex !== "done"} onClick={() => void post("/suggest").catch(reportError)} title={codex !== "done" ? "Connect an agent in Settings first" : undefined}>
                   {suggesting ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" /> : <Sparkles className="size-3.5" />} Suggest checks
                 </Button>
                 <Button size="sm" variant="outline" disabled={readOnlySetup} onClick={() => edit(p.criteria)}>
@@ -297,25 +305,21 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               : "Linux: web apps, APIs and servers, tested in Chrome."
           }
           action={
-            <div className="flex gap-1" role="group" aria-label="Platform">
-              {(["linux", "macos"] as const).map((pl) => (
-                <Button
-                  key={pl}
-                  size="sm"
-                  variant={p.platform === pl ? "default" : "outline"}
-                  aria-pressed={p.platform === pl}
-                  disabled={readOnlySetup || busy || (pl !== p.platform && pl === "macos" && !p.macos_available)}
-                  title={pl === "macos" && !p.macos_available ? "This instance has no macOS sandboxes" : undefined}
-                  onClick={() => {
-                    if (pl === p.platform) return;
-                    if (setup !== "todo" && !window.confirm("Switching the platform resets the environment: Prepare runs again in a sandbox of the new platform.")) return;
-                    void post("/platform", { platform: pl }).catch(reportError);
-                  }}
-                >
-                  {pl === "linux" ? "Web app" : "iOS app"}
-                </Button>
-              ))}
-            </div>
+            <Segmented<"linux" | "macos">
+              label="Platform"
+              size="sm"
+              value={p.platform}
+              disabled={readOnlySetup || busy}
+              options={[
+                { value: "linux", label: "Web app" },
+                { value: "macos", label: "iOS app", disabled: p.platform !== "macos" && !p.macos_available, title: p.macos_available ? undefined : "This instance has no macOS sandboxes" },
+              ]}
+              onChange={(pl) => {
+                if (pl === p.platform) return;
+                if (setup !== "todo" && !window.confirm("Switching the platform resets the environment: Prepare runs again in a sandbox of the new platform.")) return;
+                void post("/platform", { platform: pl }).catch(reportError);
+              }}
+            />
           }
         />
 
@@ -428,7 +432,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               state={start}
               summary={p.active ? "On: every matching PR gets the check gespann/verify and a comment." : setup === "done" ? "Off: new pull requests are not tested. Start to test them." : "Off. You can start once the environment is ready."}
               action={
-                <Button size="sm" variant={p.active ? "outline" : "default"} disabled={readOnlySetup || busy || setup !== "done"} onClick={() => void post("/active", { active: !p.active }).catch(reportError)}>
+                <Button size="sm" variant={p.active || setup !== "done" ? "outline" : "default"} disabled={readOnlySetup || busy || setup !== "done"} onClick={() => void post("/active", { active: !p.active }).catch(reportError)}>
                   {p.active ? "Pause" : "Start"}
                 </Button>
               }
@@ -440,7 +444,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               state={p.gate ? "done" : "todo"}
               summary={p.gate ? "On: a FAIL fails the check gespann/verify, and PRs with the label gespann stay drafts until they pass." : "Off: results are reported, the check never fails, merging stays free."}
               action={
-                <Button size="sm" variant={p.gate ? "outline" : "default"} disabled={readOnlySetup || busy} onClick={() => void post("/gate", { gate: !p.gate }).catch(reportError)}>
+                <Button size="sm" variant="outline" disabled={readOnlySetup || busy} onClick={() => void post("/gate", { gate: !p.gate }).catch(reportError)}>
                   {p.gate ? "Turn off" : "Turn on"}
                 </Button>
               }
@@ -456,7 +460,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               state={p.target_images ? "done" : "todo"}
               summary={p.target_images ? "On: a mockup or design in the PR or its issues is compared with the copy, and a PR that looks different fails." : "Off: images in the PR and its issues are not read."}
               action={
-                <Button size="sm" variant={p.target_images ? "outline" : "default"} disabled={readOnlySetup || busy} onClick={() => void post("/target-images", { on: !p.target_images }).catch(reportError)}>
+                <Button size="sm" variant="outline" disabled={readOnlySetup || busy} onClick={() => void post("/target-images", { on: !p.target_images }).catch(reportError)}>
                   {p.target_images ? "Turn off" : "Turn on"}
                 </Button>
               }

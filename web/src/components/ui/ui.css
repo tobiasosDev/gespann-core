@@ -34,3 +34,74 @@
     }
   }
 }
+
+/*
+ * Where you are: the open page in the sidebar and the rail carries a bar in --info on its left edge, so
+ * it reads by shape and not only by its fill. The bar measures 4.5:1 or more against the row's fill and
+ * 7.5:1 against the night, in both themes. The row needs `relative`.
+ */
+@layer components {
+  .ui-current::before {
+    content: "";
+    position: absolute;
+    top: 0.375rem;
+    bottom: 0.375rem;
+    left: 0;
+    width: 3px;
+    border-radius: 9999px;
+    background: var(--info);
+  }
+}
+
+/*
+ * The selected option of a Segmented (and of the building-block choice): a 1.5 px ring in --info inside its
+ * fill, so the choice reads by its outline and not only by the fill. 5.9:1 or more in both themes and in the
+ * night sidebar. In the components layer, so a utility's shadow still wins where a caller sets one.
+ */
+@layer components {
+  .ui-selected {
+    box-shadow: inset 0 0 0 1.5px var(--info);
+  }
+}
+
+/* Picker: its search field marks focus with the line under the whole row (picker.tsx). */
+.ui-picker-field:focus-visible {
+  outline: none;
+}
+
+/*
+ * The proof lens (RunProof.tsx): a screenshot shown at a scale where the app's text can be read. The image fits
+ * the frame and, if it is tall, the frame's highest height; but it never drops below 3/4 of its own CSS pixels
+ * (legible) or grows past them (sharp). What still does not fit is cropped from the top left. The frame's
+ * height comes from the shot's size (--shot-w, --shot-h, unitless CSS pixels) before the image loads, so a link
+ * that lands below it stays put; a shot of unknown size gets a 16:10 frame. Never a filter or a tint: customer
+ * media keeps its colours.
+ */
+@layer components {
+  .proof-lens {
+    container-type: inline-size;
+    --lens-max: 28rem;
+  }
+  @media (min-width: 40rem) {
+    .proof-lens {
+      --lens-max: 32rem;
+    }
+  }
+  .proof-lens.proof-lens-short {
+    --lens-max: 18rem;
+  }
+  .proof-lens-frame,
+  .proof-lens-frame > img {
+    --lens-w: clamp(calc(var(--shot-w) * 0.75px), min(calc(100cqw - 0.625rem), calc(var(--lens-max) * var(--shot-w) / var(--shot-h))), calc(var(--shot-w) * 1px));
+  }
+  .proof-lens-frame {
+    --lens-fit: calc(var(--lens-w) * var(--shot-h) / var(--shot-w));
+    height: min(var(--lens-max), var(--lens-fit, calc((100cqw - 0.625rem) * 0.625)));
+    overflow: hidden;
+  }
+  .proof-lens-frame > img {
+    width: var(--lens-w, 100%);
+    max-width: none;
+    height: auto;
+  }
+}

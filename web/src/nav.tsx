@@ -52,8 +52,8 @@ export function Lockup({ className }: { className?: string }) {
 }
 
 /** How a run stands, in the words of outcome.ts: Passed, Failed, Could not test, Merge conflict, Queued… */
-export function RunStatus({ run }: { run: Pick<RunRow, "status" | "outcome" | "conflict" | "waitingForChecks"> }) {
-  return <OutcomeBadge outcome={outcomeOf(run)} />;
+export function RunStatus({ run, verdict }: { run: Pick<RunRow, "status" | "outcome" | "conflict" | "waitingForChecks">; verdict?: boolean }) {
+  return <OutcomeBadge outcome={outcomeOf(run)} verdict={verdict} />;
 }
 
 export function ProjectStatus({ p }: { p: Pick<ProjectRow, "active" | "setup"> }) {

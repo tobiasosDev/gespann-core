@@ -24,7 +24,10 @@ test("instance setup accepts the admin token in an Authorization header or in a 
 
   const signIn = (token: string, origin: string) => app.request(`${BASE}/setup/sign-in?org=fixture`, { method: "POST", headers: { Origin: origin }, body: new URLSearchParams({ token }) });
   assert.equal((await signIn(ADMIN, "https://other.example.com")).status, 403);
-  assert.equal((await signIn("wrong", BASE)).status, 401);
+  const wrong = await signIn("wrong", BASE);
+  assert.equal(wrong.status, 401);
+  // The error reads as one: in the error colour with its icon, announced, not grey like the help text.
+  assert.match(await wrong.text(), /<p class="error" role="alert"><svg[^>]*aria-hidden="true">.*The administrator token was incorrect/);
   const response = await signIn(ADMIN, BASE);
   assert.equal(response.status, 303);
   assert.equal(response.headers.get("location"), "/setup?org=fixture");
