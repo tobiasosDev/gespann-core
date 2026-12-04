@@ -6,7 +6,7 @@ import type { Context, Hono } from "hono";
 import type { Judged } from "../verify/verdict.ts";
 import type { AppDeps, Env } from "./app.ts";
 import { isLoopbackHostname } from "./config.ts";
-import type { Db, Project, Run } from "./db.ts";
+import type { Db, OrchestratorBeat, Project, Run } from "./db.ts";
 import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, withPrLock } from "./gate.ts";
 import { sameRepository } from "./fork.ts";
 import { GithubError } from "./github.ts";
@@ -93,72 +93,97 @@ export interface SandboxPlacement {
 }
 
 /**
- * When the orchestrator's heartbeat changed, by this server's own monotonic clock: the worker's `beat`
- * timestamp never counts, so a worker clock ahead cannot lengthen a promise and one behind cannot cut it
- * short. A heartbeat this server sees for the first time was written after the look before, which still
- * saw the previous one; the first look after this server started cannot tell when its heartbeat was
- * written, so nothing rests on it until the next one arrives.
+ * A worker that could still be present. Its last heartbeat was written no earlier than `written`
+ * (unknown for rows already there when this server started).
  */
+interface PresentBeat {
+  state: OrchestratorState | null;
+  written: number | undefined;
+}
+
+/** Date every instance by this server's monotonic clock. A heartbeat appeared between two looks. */
 export class BeatWatch {
-  private raw: string | null | undefined = undefined;
-  private lastLook: number | undefined = undefined;
-  private since: number | undefined = undefined;
+  private seen = new Map<string, PresentBeat & { stamp: string; observed: number }>();
+  private lastLook: number | undefined;
 
-  /** Looks at the stored heartbeat `raw` at `now` (this server's `performance.now()`). */
-  look(raw: string | null, now: number): void {
-    if (raw !== this.raw) {
-      this.since = this.raw === undefined ? undefined : this.lastLook;
-      this.raw = raw;
+  look(rows: OrchestratorBeat[], now: number, started = now): { present: PresentBeat[]; expired: OrchestratorBeat[] } {
+    const seen = new Map<string, PresentBeat & { stamp: string; observed: number }>();
+    const present: PresentBeat[] = [];
+    const expired: OrchestratorBeat[] = [];
+    for (const row of rows) {
+      const before = this.seen.get(row.instance);
+      const beat = before?.stamp === row.stamp ? before : {
+        stamp: row.stamp, observed: now, written: this.lastLook, state: stateOf(row.value),
+      };
+      seen.set(row.instance, beat);
+      // An uncertain or older worker can still prevent a promise until the latest it could have
+      // written is outside the window. Positive claims expire from the earliest time it could have.
+      if (now - beat.observed < PRESENT_MS) present.push(beat);
+      else if (!row.latest) expired.push(row);
     }
-    this.lastLook = now;
-  }
-
-  /** The heartbeat `raw` was written no earlier than this; undefined: this server cannot tell. */
-  writtenSince(raw: string | null): number | undefined {
-    return raw === this.raw ? this.since : undefined;
+    this.seen = seen;
+    this.lastLook = started;
+    return { present, expired };
   }
 }
 
-/** This server process's view of the heartbeat. */
-export const beats = new BeatWatch();
+const beatWatches = new WeakMap<Db, BeatWatch>();
 /** How often the server looks at the heartbeat; a look is also taken with every Settings answer. */
 export const BEAT_LOOK_MS = 2_000;
 
-/** Looks at the heartbeat now and every `BEAT_LOOK_MS`, so a new one is dated within that. */
+export function readBeats(db: Db) {
+  let watch = beatWatches.get(db);
+  if (!watch) beatWatches.set(db, watch = new BeatWatch());
+  const started = performance.now();
+  const rows = db.orchestratorBeats();
+  const now = performance.now();
+  return { ...watch.look(rows, now, started), now };
+}
+
+/** Looks at the heartbeats now and every `BEAT_LOOK_MS` and discards expired rows. */
 export function watchBeats(db: Db): void {
-  const look = () => beats.look(db.setting("orchestrator") ?? null, performance.now());
+  const look = () => {
+    const { expired } = readBeats(db);
+    for (const row of expired) {
+      try {
+        db.forgetOrchestratorBeat(row);
+      } catch (err) {
+        console.warn("Could not remove an expired orchestrator heartbeat", err);
+      }
+    }
+  };
   look();
   setInterval(look, BEAT_LOOK_MS).unref();
 }
 
 /**
- * What this installation is configured to do with one tester account in this user's project sandboxes:
- * `account` "key" is an API key the model relay can carry, "other" a credential it cannot (a sign-in, a
- * Copilot or Claude subscription token), "endpoint" the instance's own Codex endpoint, which may have no
- * key. Every answer that rests on the orchestrator (out, in for a key, no key at all) needs a heartbeat
- * written less than `PRESENT_MS` ago by this server's clock (`written`, from `BeatWatch`; `now` on the same
- * clock), from an orchestrator that says it never falls back (`relayVersion` 1); otherwise unknown.
- * `expiresIn` says how long that stays so: the promise ends at most `PRESENT_MS` after the heartbeat was
- * written, whatever the worker's clock says.
+ * Placement across every worker that may serve this user. A key stays out of a platform only if
+ * every route to it relays the key. An unversioned or undated heartbeat makes key placement unknown.
  */
-export function sandboxPlacement(s: OrchestratorState | null, login: string, account: "key" | "other" | "endpoint", written: number | undefined, now: number): SandboxPlacement {
-  const current = !!s && written !== undefined && now - written < PRESENT_MS;
-  const expiresIn = current ? written + PRESENT_MS - now : undefined;
-  if (account === "endpoint") {
-    if (current && s?.relayVersion === 1 && s.endpointKey === false) return { place: "keyless", platforms: [], expiresIn };
-    account = "key";
+export function sandboxPlacement(beats: PresentBeat[], login: string, account: "key" | "other" | "endpoint", now: number): SandboxPlacement {
+  let expiresIn = beats.length ? PRESENT_MS : 0;
+  for (const { state, written } of beats) {
+    const remaining = written === undefined || state?.relayVersion !== 1 ? 0 : written + PRESENT_MS - now;
+    expiresIn = Math.min(expiresIn, remaining);
   }
+  const keyless = account === "endpoint" && beats.some(({ state }) => state?.endpointKey === false);
+  if (keyless && expiresIn > 0 && beats.every(({ state }) => state?.endpointKey === false)) {
+    return { place: "keyless", platforms: [], expiresIn };
+  }
+
   const platforms = (["linux", "macos"] as const).flatMap((platform) => {
-    const p = current ? providerFor(s, login, platform) : null;
-    if (!p) return [];
-    const place: SandboxPlace = account === "other" ? "in" : s?.relayVersion !== 1 || typeof p.relay !== "boolean" ? "unknown" : p.relay ? "out" : "in";
+    const routes = beats.map(({ state }) => providerFor(state, login, platform)).filter((p) => p !== null);
+    if (!routes.length) return [];
+    const place: SandboxPlace = account === "other" ? "in" :
+      expiresIn <= 0 || keyless || routes.some((p) => typeof p.relay !== "boolean") ? "unknown" :
+      routes.every((p) => p.relay) ? "out" : "in";
     return [{ platform, place }];
   });
   const places = new Set(platforms.map((p) => p.place));
   const only = places.size === 1 ? [...places][0] : undefined;
   const place = places.size === 0 || places.has("unknown") ? (account === "other" ? "in" : "unknown") : (only ?? "mixed");
   // A sign-in goes in whatever the orchestrator says; everything else lasts as long as its heartbeat.
-  return account === "other" || place === "unknown" || expiresIn === undefined ? { place, platforms } : { place, platforms, expiresIn };
+  return account === "other" || place === "unknown" ? { place, platforms } : { place, platforms, expiresIn };
 }
 
 /** How many jobs at once the Linux sandbox provider of this user runs; null when none serves them or the orchestrator has not said. */

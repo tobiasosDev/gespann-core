@@ -400,6 +400,28 @@ fn add_columns<'a>(
     Ok(())
 }
 
+/// Also installed by the server, so either deploy order captures old and new workers' writes.
+const ORCHESTRATOR_BEATS_SCHEMA: &str = "
+create table if not exists orchestrator_beats (
+    instance text primary key, value text not null, stamp text not null default (lower(hex(randomblob(16))))
+);
+create trigger if not exists orchestrator_beat_insert after insert on settings when new.key = 'orchestrator'
+begin
+    insert into orchestrator_beats (instance, value)
+    values (coalesce(json_extract(case when json_valid(new.value) then new.value end, '$.instance'), 'legacy'), new.value)
+    on conflict(instance) do update set value = excluded.value, stamp = excluded.stamp;
+end;
+create trigger if not exists orchestrator_beat_update after update of value on settings when new.key = 'orchestrator'
+begin
+    insert into orchestrator_beats (instance, value)
+    values (coalesce(json_extract(case when json_valid(new.value) then new.value end, '$.instance'), 'legacy'), new.value)
+    on conflict(instance) do update set value = excluded.value, stamp = excluded.stamp;
+end;
+insert or ignore into orchestrator_beats (instance, value)
+select coalesce(json_extract(case when json_valid(value) then value end, '$.instance'), 'legacy'), value
+from settings where key = 'orchestrator';
+";
+
 /// The orchestrator's tables and the worker columns an older UI may lack.
 fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -410,6 +432,7 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
         tx.execute_batch("drop table if exists credential_writes_unreleased; alter table credential_writes rename to credential_writes_unreleased;")?;
     }
     tx.execute_batch(OWN_SCHEMA)?;
+    tx.execute_batch(ORCHESTRATOR_BEATS_SCHEMA)?;
     add_columns(&tx, "jobs", ["owner text"])?;
     add_columns(
         &tx,

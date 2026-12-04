@@ -416,8 +416,8 @@ const PREFLIGHT_LIMIT: usize = 8;
 /// Queued jobs looked at per pass for one whose provider has room.
 const CANDIDATES: u32 = 500;
 
-/// `settings.orchestrator`: the default provider's size at the top (what Settings read before several
-/// providers), and every provider with whom it serves.
+/// The heartbeat is still published to `settings.orchestrator` for older servers. A database trigger
+/// keeps each instance's latest value for credential placement, including writes by older workers.
 fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
     let all = ctx.pool.routes();
     let linux = |p: &&crate::sandbox::pool::Route| p.platform == crate::sandbox::Platform::Linux;

@@ -437,6 +437,55 @@ test("keys are checked with their provider; a Claude token by its form", async (
   await assert.rejects(checkAgentKey("grok", `xai-${"x".repeat(40)}`, down), (e: Error & { status?: number }) => e.status === 502 && /xAI did not answer/.test(e.message));
 });
 
+test("API: Settings uses every active orchestrator's relay configuration", async (t) => {
+  const provider = (platform: "linux" | "macos", relay?: boolean) => ({
+    spec: platform === "macos" ? "ssh" : "docker", kind: platform === "macos" ? "ssh" : "docker",
+    platform, parallel: 1, why: "fixture", logins: [], default: true, relay,
+  });
+  const beat = (instance: string, route: ReturnType<typeof provider>, relayVersion: number | undefined) => ({
+    instance, kind: route.kind, parallel: 1, why: "fixture", providers: [route], relayVersion,
+  });
+  const linux = beat("linux-relay", provider("linux", true), 1);
+  const direct = beat("linux-direct", provider("linux", false), 1);
+  const legacy = beat("old-worker", provider("linux"), undefined);
+  const mac = beat("mac-direct", provider("macos", false), 1);
+  const seen = [];
+  for (const [workers, checkMac] of [[[legacy, linux, legacy, linux], false], [[direct, linux], false], [[mac, linux], true]] as const) {
+    const db = new Db(":memory:");
+    t.after(() => db.sql.close());
+    const app = createApp({ config: loadConfig({ DATA_DIR: tmpdir(), SESSION_SECRET: "fixture-session-secret-for-settings" }), db, github: () => { throw new Error("no GitHub"); }, githubReady: () => false });
+    const u = db.upsertUser({ github_id: 1, login: "tester", name: null, avatar: null });
+    db.setAgent(u.id, { openrouter_key: "GESPANN_FIXTURE_OPENROUTER" });
+    db.createSession("s".repeat(64), u.id);
+    if (checkMac) {
+      const project = db.createProject({ owner_id: u.id, installation_id: 9, repo: "example/fixture", repo_id: 1, default_branch: "main" });
+      db.updateProject(project, { platform: "macos" });
+    }
+    const settings = async () => {
+      const res = await app.request("/api/settings", { headers: { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1" } });
+      assert.equal(res.status, 200);
+      return (await res.json()).openrouter.sandbox;
+    };
+    await settings();
+    const config = [];
+    for (let i = 0; i < workers.length; i += 2) {
+      // Both writes can land before the server looks. The second must not erase the first.
+      for (const worker of workers.slice(i, i + 2)) {
+        db.setSetting("orchestrator", JSON.stringify({ ...worker, beat: i }));
+      }
+      const placement = await settings();
+      config.push({ place: placement.place, platforms: placement.platforms });
+    }
+    seen.push(config);
+  }
+  const unknown = { place: "unknown", platforms: [{ platform: "linux", place: "unknown" }] };
+  assert.deepEqual(seen, [
+    [unknown, unknown],
+    [{ place: "in", platforms: [{ platform: "linux", place: "in" }] }],
+    [{ place: "mixed", platforms: [{ platform: "linux", place: "out" }, { platform: "macos", place: "in" }] }],
+  ]);
+});
+
 test("API: Claude Code, Copilot and Grok keys and models; setup starts once the key is there; keys never leave the server", async () => {
   const config = loadConfig({ DATA_DIR: "/tmp/gespann-test-data" });
   const db = new Db(":memory:");

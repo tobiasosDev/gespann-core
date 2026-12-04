@@ -28,7 +28,7 @@ import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tra
 import { appManifest, CHECK_NAME, convertManifest, Github, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
-import { beats, hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, sandboxPlacement, servesMacos, stateOf, unservedBy } from "./internal.ts";
+import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, servesMacos, unservedBy } from "./internal.ts";
 import { publishRun } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
@@ -355,12 +355,8 @@ export function createApp(d: AppDeps): Hono<Env> {
     const linear = db.linear(me(c).id);
     const jira = db.jira(me(c).id);
     // Where each account is during a test, by this installation's configuration (docs/access.md).
-    // Dated by this server's clock when it changed (`BeatWatch`), never by the worker's.
-    const raw = db.setting("orchestrator") ?? null;
-    const looked = performance.now();
-    beats.look(raw, looked);
-    const state = stateOf(raw);
-    const placement = (account: "key" | "other" | "endpoint") => sandboxPlacement(state, me(c).login, account, beats.writtenSince(raw), looked);
+    const { present, now } = readBeats(db);
+    const placement = (account: "key" | "other" | "endpoint") => sandboxPlacement(present, me(c).login, account, now);
     const relayable = (a: (typeof KEY_AGENTS)[number], label: string | null) =>
       (a === "claude" && !label?.startsWith("Claude subscription token")) || (a === "grok" && !!label?.startsWith("xAI key"));
     return c.json({

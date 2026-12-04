@@ -228,6 +228,36 @@ export interface Release {
 /** The lite user's `github_id`: GitHub numbers its users from 1, so it never meets a real account. */
 export const LITE_GITHUB_ID = 0;
 
+// Also installed by the orchestrator, so either deploy order captures old and new workers' writes.
+// The stamp changes on every write even if the worker's own clock repeats a timestamp.
+const ORCHESTRATOR_BEATS_SCHEMA = `
+create table if not exists orchestrator_beats (
+    instance text primary key, value text not null, stamp text not null default (lower(hex(randomblob(16))))
+);
+create trigger if not exists orchestrator_beat_insert after insert on settings when new.key = 'orchestrator'
+begin
+    insert into orchestrator_beats (instance, value)
+    values (coalesce(json_extract(case when json_valid(new.value) then new.value end, '$.instance'), 'legacy'), new.value)
+    on conflict(instance) do update set value = excluded.value, stamp = excluded.stamp;
+end;
+create trigger if not exists orchestrator_beat_update after update of value on settings when new.key = 'orchestrator'
+begin
+    insert into orchestrator_beats (instance, value)
+    values (coalesce(json_extract(case when json_valid(new.value) then new.value end, '$.instance'), 'legacy'), new.value)
+    on conflict(instance) do update set value = excluded.value, stamp = excluded.stamp;
+end;
+insert or ignore into orchestrator_beats (instance, value)
+select coalesce(json_extract(case when json_valid(value) then value end, '$.instance'), 'legacy'), value
+from settings where key = 'orchestrator';
+`;
+
+export interface OrchestratorBeat {
+  instance: string;
+  value: string;
+  stamp: string;
+  latest: number;
+}
+
 const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
 create table if not exists github_ci_backoff (
@@ -444,6 +474,7 @@ export class Db {
 
   private migrate(): void {
     this.sql.exec(SCHEMA);
+    this.sql.exec(ORCHESTRATOR_BEATS_SCHEMA);
     if (!this.sql.prepare("select 1 from pragma_table_info('oauth_grants') where name = 'scope'").get()) {
       this.sql.exec("alter table oauth_grants add column scope text not null default 'read write'");
     }
@@ -702,6 +733,17 @@ export class Db {
 
   setSetting(key: string, value: string): void {
     this.run("insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value", key, value);
+  }
+
+  orchestratorBeats(): OrchestratorBeat[] {
+    return this.all<OrchestratorBeat>(`select beat.instance, beat.value, beat.stamp, coalesce(beat.value = settings.value, 0) as latest
+      from orchestrator_beats beat left join settings on settings.key = 'orchestrator'`);
+  }
+
+  forgetOrchestratorBeat({ instance, stamp }: OrchestratorBeat): void {
+    // A publish or a change to the legacy mirror may have raced the server's last look.
+    this.run(`delete from orchestrator_beats where instance = ? and stamp = ?
+      and not exists (select 1 from settings where key = 'orchestrator' and value = orchestrator_beats.value)`, instance, stamp);
   }
 
   ciRetryAt(installationId: number): number {

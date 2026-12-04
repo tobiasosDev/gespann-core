@@ -18,26 +18,28 @@ const state = (beatOffsetMs = 0, extra: Partial<OrchestratorState> = {}): Orches
     ...extra,
   }) as OrchestratorState;
 
+const row = (s: OrchestratorState, stamp = String(s.beat)) => ({ instance: s.instance, value: JSON.stringify(s), stamp, latest: 1 });
+const one = (state: OrchestratorState, written: number | undefined) => [{ state, written }];
+
 test("an endpoint without a key is promised only while the heartbeat is current by the server's clock", () => {
   // Written 1 s ago by the server's clock.
-  assert.deepEqual(sandboxPlacement(state(), "tester", "endpoint", 9_000, 10_000), { place: "keyless", platforms: [], expiresIn: PRESENT_MS - 1_000 });
+  assert.deepEqual(sandboxPlacement(one(state(), 9_000), "tester", "endpoint", 10_000), { place: "keyless", platforms: [], expiresIn: PRESENT_MS - 1_000 });
   // One millisecond past the heartbeat's life: a restarted worker may need a key now.
-  assert.equal(sandboxPlacement(state(), "tester", "endpoint", 0, PRESENT_MS).place, "unknown");
-  assert.equal(sandboxPlacement(state(), "tester", "endpoint", undefined, 10_000).place, "unknown", "the server cannot tell when it was written");
-  assert.equal(sandboxPlacement(null, "tester", "endpoint", 9_000, 10_000).place, "unknown");
-  assert.equal(sandboxPlacement(state(0, { relayVersion: undefined }), "tester", "endpoint", 9_000, 10_000).place, "unknown");
+  assert.equal(sandboxPlacement(one(state(), 0), "tester", "endpoint", PRESENT_MS).place, "unknown");
+  assert.equal(sandboxPlacement(one(state(), undefined), "tester", "endpoint", 10_000).place, "unknown", "the server cannot tell when it was written");
+  assert.equal(sandboxPlacement([], "tester", "endpoint", 10_000).place, "unknown");
+  assert.equal(sandboxPlacement(one(state(0, { relayVersion: undefined }), 9_000), "tester", "endpoint", 10_000).place, "unknown");
   // With a key, the endpoint is relayed like an API key.
-  assert.equal(sandboxPlacement(state(0, { endpointKey: true }), "tester", "endpoint", 9_000, 10_000).place, "out");
+  assert.equal(sandboxPlacement(one(state(0, { endpointKey: true }), 9_000), "tester", "endpoint", 10_000).place, "out");
 });
 
 test("the worker's own clock neither lengthens nor shortens the promise", () => {
   for (const skew of [5 * 60_000, -5 * 60_000, 0]) {
     const w = new BeatWatch();
-    w.look(JSON.stringify(state(-1)), 1_000);
-    const raw = JSON.stringify(state(skew));
+    w.look([row(state(-1))], 1_000);
+    const raw = row(state(skew));
     // The new heartbeat appears between the look at 1 s and the one at 3 s.
-    w.look(raw, 3_000);
-    const at = (now: number) => sandboxPlacement(state(skew), "tester", "key", w.writtenSince(raw), now);
+    const at = (now: number) => sandboxPlacement(w.look([raw], now).present, "tester", "key", now);
     assert.equal(at(3_000).place, "out", `skew ${skew}`);
     assert.equal(at(3_000).expiresIn, PRESENT_MS - 2_000, `skew ${skew}: counted from the look before it appeared`);
     // No newer heartbeat: the promise ends at most PRESENT_MS after the heartbeat was written.
@@ -48,19 +50,28 @@ test("the worker's own clock neither lengthens nor shortens the promise", () => 
 
 test("a server that just started promises nothing until the next heartbeat", () => {
   const w = new BeatWatch();
-  const old = JSON.stringify(state());
-  w.look(old, 50_000);
-  assert.equal(w.writtenSince(old), undefined, "written at some time before this server looked: unknown");
-  assert.equal(sandboxPlacement(state(), "tester", "key", w.writtenSince(old), 50_000).place, "unknown");
-  const next = JSON.stringify(state(10_000));
-  w.look(next, 52_000);
-  assert.equal(w.writtenSince(next), 50_000);
-  assert.equal(w.writtenSince(old), undefined, "an answer built from an older heartbeat rests on nothing");
+  const old = row(state());
+  const first = w.look([old], 50_000).present;
+  assert.equal(first[0]?.written, undefined, "written at some time before this server looked: unknown");
+  assert.equal(sandboxPlacement(first, "tester", "key", 50_000).place, "unknown");
+  const next = row(state(), "another publication with the same worker timestamp");
+  const fresh = w.look([next], 52_000).present;
+  assert.equal(fresh[0]?.written, 50_000);
+  assert.equal(sandboxPlacement(fresh, "tester", "key", 52_000).place, "out");
+
+  const restarted = new BeatWatch();
+  const legacy = { ...row(state(0, { instance: "older-worker", relayVersion: undefined })), latest: 0 };
+  restarted.look([legacy, old], 100_000);
+  restarted.look([legacy, next], 102_000);
+  assert.equal(sandboxPlacement(restarted.look([legacy, next], 159_999).present, "tester", "key", 159_999).place, "unknown");
+  const later = restarted.look([legacy, row(state(60_000))], 160_000);
+  assert.deepEqual(later.expired, [legacy]);
+  assert.equal(sandboxPlacement(later.present, "tester", "key", 160_000).place, "out");
 });
 
 test("every place that rests on the heartbeat says until when; a sign-in's does not", () => {
-  assert.equal(sandboxPlacement(state(), "tester", "key", 0, 20_000).expiresIn, PRESENT_MS - 20_000);
-  const signIn = sandboxPlacement(state(), "tester", "other", 0, 20_000);
+  assert.equal(sandboxPlacement(one(state(), 0), "tester", "key", 20_000).expiresIn, PRESENT_MS - 20_000);
+  const signIn = sandboxPlacement(one(state(), 0), "tester", "other", 20_000);
   assert.equal(signIn.place, "in");
   assert.equal(signIn.expiresIn, undefined);
 });
