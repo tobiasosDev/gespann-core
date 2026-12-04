@@ -358,7 +358,7 @@ const READ_AND_SEND: &[(&str, &str, &str)] = &[
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -f {}\" , q (& file))", "no secret"),
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -f {}\" , q (keys_file))", "no secret"),
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -rf {dir} && mkdir -p {dir}/work {dir}/out\")", "no secret"),
-    ("jobs::run::attempt_tester", "sends exec & format ! (\"ln -sf /dev/null {} && ln -sf /dev/null {}\" , q (& last_file) , q (& transcript))", "no secret: the tester's transcripts go to /dev/null"),
+    ("jobs::run::attempt_tester", "sends exec & format ! (\"ln -sf /dev/null {}\" , q (& transcript))", "no secret: the tester's transcript goes to /dev/null"),
     ("run", "sends start ", "model_relay::start, the worker's own relay listener, not a sandbox"),
     ("jobs::run::attempt_tester", "sends exec & format ! (\"rm -f {path} && (umask 077 && set -C && : > {path})\")", "no secret"),
     // The tester's files (see WRITES); the project keys are the one secret among them.

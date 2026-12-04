@@ -1753,3 +1753,16 @@ async fn cancellation_during_key_file_creation_stops_the_write() {
     assert!(w.sb.executed("umask 077") > 0);
     assert!(!w.sb.state(|s| s.files.keys().any(|name| name.ends_with("/keys.json"))));
 }
+
+#[tokio::test]
+async fn the_tester_passes_dev_null_directly_for_last_message_instead_of_a_symlink() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.tester_done = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    process(w.ctx.clone(), job).await;
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+    assert_eq!(w.sb.started("codex exec"), w.sb.started("-o '/dev/null'"), "codex exec -o opens with O_NOFOLLOW and fails on a symlink to /dev/null");
+    let commands = w.sb.state(|s| s.execs.clone());
+    assert!(!commands.iter().any(|c| c.contains("ln -sf /dev/null") && c.contains("last.txt")), "must not symlink last.txt to /dev/null");
+    assert!(commands.iter().any(|c| c.contains("ln -sf /dev/null") && c.contains("codex.jsonl")), "codex.jsonl stays symlinked under work/");
+}
