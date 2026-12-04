@@ -1821,11 +1821,14 @@ export async function recoverCiSkippedRuns(d: AppDeps, after: number): Promise<n
     const p = d.db.project(run.project_id);
     if (!p) continue;
     await withPrLock(p, run.pr, () => retryRunSnapshot(async () => {
-      const before = await readRunSnapshot(d, p, run.pr);
+      // CI first: it honours the installation's rate-limit cooldown, and red or running CI needs no PR read.
       const checks = await d.github().otherChecks(p.installation_id, p.repo, run.head, d.db, run.base_ref, d.db.ciRevision(p.repo_id, run.head));
       if (checks.pending.length || checks.failed.length) return;
       const failed = failedCiChecks(run);
-      if (!failed.length || !failed.every((check) => recovered(checks, check))) return;
+      // A skip because CI could not be read has no failed check to wait for: readable and green is enough.
+      const unread = !failed.length && run.ci_failed === null && run.error?.startsWith("could not read the PR's other checks") === true;
+      if (!unread && (!failed.length || !failed.every((check) => recovered(checks, check)))) return;
+      const before = await readRunSnapshot(d, p, run.pr);
       if (!sameRepository(p, before) || before.state !== "open") return;
       const project = d.db.project(p.id);
       if (!project?.active || project.setup !== "ready" || !project.recipe) return;

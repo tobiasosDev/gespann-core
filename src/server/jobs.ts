@@ -356,7 +356,7 @@ async function ciSkipCheck(d: ReportDeps, p: Project, run: Run): Promise<Paramet
   const failed = run.outcome === "SKIP" && reason.startsWith("the PR's other checks failed first");
   if (!blocked && !unread && !failed) return;
   const title = blocked ? "Blocked: incomplete CI results" : unread ? "Skipped: could not read CI results" : checkTitle({ outcome: "SKIP", judged: null, error: reason, conflict: null, baseRef: run.base_ref });
-  const action = blocked ? "Reduce the number of CI results on this commit, then start gespann again." : unread ? "Start gespann again once GitHub's CI results are available." : "gespann retries automatically when those checks pass on this pull request.";
+  const action = blocked ? "Reduce the number of CI results on this commit, then start gespann again." : unread ? "gespann tests this commit by itself once it can read them and they pass. To test it now, comment `/gespann test`." : "gespann retries automatically when those checks pass on this pull request.";
   return {
     status: "completed",
     conclusion: blocked ? (p.gate === 1 && !approvedHead(d.db, p, run.pr, run.head) ? "failure" : "neutral") : "skipped",

@@ -1557,7 +1557,8 @@ export class Db {
     return this.all<Run>(
       `select r.* from runs r join projects p on p.id = r.project_id
        where r.id > ? and r.status = 'done' and r.outcome = 'SKIP'
-       and (r.ci_failed is not null or (r.verdict is null and r.error glob 'the PR''s other checks failed first (*); gespann tests once they pass'))
+       and (r.ci_failed is not null or (r.verdict is null and (r.error glob 'the PR''s other checks failed first (*); gespann tests once they pass'
+         or r.error glob 'could not read the PR''s other checks for an hour (*)')))
        and p.source is null and p.active = 1 and p.setup = 'ready' and p.recipe is not null
        and not exists (select 1 from pulls c where c.project_id = r.project_id and c.pr = r.pr)
        and not exists (select 1 from runs n where n.project_id = r.project_id and n.pr = r.pr and n.id > r.id)

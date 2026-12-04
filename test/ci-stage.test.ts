@@ -10,7 +10,7 @@ import { type GithubApp, loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { runComment } from "../src/server/gate.ts";
 import { type CheckRun, Github, GithubRateLimited, type OtherChecks, otherChecks, type PullRequest } from "../src/server/github.ts";
-import { awaitChecks, CI_GRACE_MS, CI_MAX_WAIT_MS, CI_POLL_MS, ciStep, report } from "../src/server/jobs.ts";
+import { awaitChecks, CI_GRACE_MS, CI_MAX_WAIT_MS, CI_POLL_MS, ciStep, drainRunPublications, pendingCheck, report } from "../src/server/jobs.ts";
 import { judge } from "../src/verify/verdict.ts";
 import { startJob } from "./jobs.ts";
 
@@ -673,4 +673,94 @@ test("dispatch skips a recovered test when its author makes the PR a draft", asy
     body: JSON.stringify({ jobId }),
   });
   assert.deepEqual(await res.json(), { step: "skipped" });
+});
+
+// A CI wait that ends without a test (red CI, or CI unreadable for the whole wait) must complete the
+// check and test the same head once its checks recover. Seen live: checks left "queued" for hours.
+const UNREAD = new Error("GitHub is rate limiting this installation");
+function skipAfterHour(checks: OtherChecks | Error) {
+  const t = setup(checks);
+  t.db.updateRun(t.id, { created: new Date(Date.now() - CI_MAX_WAIT_MS).toISOString() });
+  return t;
+}
+
+for (const [way, checks] of [["red CI", { ...none, failed: ["build"] }], ["unreadable CI", UNREAD]] as [string, OtherChecks | Error][]) {
+  test(`ci recovery (${way}): a skip whose check write fails completes the check later instead of leaving it queued`, async () => {
+    const t = skipAfterHour(checks);
+    const github = t.deps.github();
+    const write = github.updateCheck;
+    github.updateCheck = async () => { throw UNREAD; };
+    assert.equal(await t.ask(), "skipped");
+    assert.equal(t.updates.length, 0);
+    assert.equal(t.db.hasPendingRunPublication(t.id), true, "the check write is retried from SQLite");
+    github.updateCheck = write;
+    await drainRunPublications(t.deps);
+    assert.equal(t.updates.at(-1)?.status, "completed");
+    assert.equal(t.updates.at(-1)?.conclusion, "skipped");
+    assert.match(t.updates.at(-1)?.summary ?? "", way === "red CI" ? /build.*when those checks pass/s : /could not read the PR's other checks.*by itself.*\/gespann test/is);
+    assert.equal(t.db.hasPendingRunPublication(t.id), false);
+  });
+}
+
+test("ci recovery (unreadable CI): the skip is tested once its checks can be read and are green, once, on the same head", async () => {
+  const t = skipAfterHour(UNREAD);
+  assert.equal(await t.ask(), "skipped");
+  assert.equal(t.updates.at(-1)?.title, "Skipped: could not read CI results");
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1, "still unreadable: no run");
+  t.setChecks({ ...none, failed: ["build"] });
+  await recoverCiSkippedRuns(t.deps, 0);
+  t.setChecks({ ...none, pending: ["build"] });
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1, "red or running CI: no run");
+  t.setChecks({ ...none, passed: ["build"] });
+  await Promise.all([recoverCiSkippedRuns(t.deps, 0), recoverCiSkippedRuns(t.deps, 0)]);
+  const [newer, skipped] = t.db.runsOfPr(1, 4);
+  assert.equal(t.db.runsOfPr(1, 4).length, 2, "two sweeps at once start one run");
+  assert.equal(newer?.head, "h");
+  assert.equal(newer?.status, "queued");
+  assert.equal(skipped?.id, t.id);
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 2, "a later sweep starts nothing more");
+});
+
+test("ci recovery (unreadable CI): no run for a head that is no longer the PR's head", async () => {
+  const t = skipAfterHour(UNREAD);
+  await t.ask();
+  t.pull.head.sha = "newer";
+  t.setChecks({ ...none, passed: ["build"] });
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1);
+});
+
+test("ci recovery: a CI read during an installation cooldown asks GitHub nothing else", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  await t.ask();
+  const github = t.deps.github();
+  let pulls = 0;
+  const pull = github.pull;
+  github.pull = async (...args) => { pulls++; return pull(...args); };
+  github.otherChecks = async () => { throw new GithubRateLimited(Date.now() + 60_000); };
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(pulls, 0, "red or unreadable CI costs no PR read");
+  assert.equal(t.db.runsOfPr(1, 4).length, 1);
+});
+
+test("ci stage: a late waiting write cannot reopen the check of a run that was already skipped", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  const waiting = t.db.run_(t.id)!;
+  assert.equal(await t.ask(), "skipped");
+  const completed = t.updates.length;
+  await pendingCheck(t.deps, t.db.project(1)!, waiting, { status: "queued", title: "Waiting for the other checks", summary: "stale" });
+  assert.equal(t.updates.length, completed, "no queued write after the skip");
+});
+
+test("ci stage: green CI from the start goes without a check write, a publication or a skip", async () => {
+  const t = setup({ ...none, passed: ["build"] });
+  assert.equal(await t.ask(), "go");
+  assert.deepEqual(t.updates, []);
+  assert.equal(t.db.hasPendingRunPublication(t.id), false);
+  assert.equal(t.db.run_(t.id)?.status, "queued");
+  await recoverCiSkippedRuns(t.deps, 0);
+  assert.equal(t.db.runsOfPr(1, 4).length, 1);
 });
