@@ -17,6 +17,7 @@ use serde_json::{json, Value as Json};
 
 use crate::codex::{login_progress, open, seal, Provider};
 use crate::db::{opt_text, text, Db, Fields};
+use crate::delivery::{decide, Decision, Delivery, Secret};
 use crate::journal::Journal;
 use crate::sandbox::scripts::q;
 use crate::sandbox::{run_long, CreateOpts, Purpose, Sandboxes, WaitOpts};
@@ -213,8 +214,10 @@ where
             bail!("the Grok sign-in's access token does not last this step ({} hours with margin), and a fork run never gets its refresh token", need / 3_600_000);
         }
         let auth = if j.fork { grok_access_only(&auth)? } else { auth };
-        sb.exec(sandbox_id, &format!("mkdir -p ~/.grok && umask 077 && : > {}", q(&file)), 30).await?;
-        sb.write_file(sandbox_id, &file, auth.as_bytes()).await?;
+        let Decision::Direct(signin) = decide(&ctx.cfg, sb.relay_kind(), Secret::GrokSignin { auth, access_only: j.fork }) else {
+            bail!("an xAI sign-in cannot go through the model relay");
+        };
+        crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, Delivery::Direct(&signin)).await?;
         Ok(true)
     };
     let outcome = async {

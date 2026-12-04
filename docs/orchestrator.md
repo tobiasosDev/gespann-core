@@ -124,6 +124,10 @@ key in `~/.gespann-agent-key` for the start of the step. Copilot and Grok also s
 token lands in `copilot_key`, Grok's auth.json sealed in `grok_auth`, which `with_grok_auth` refreshes and writes into the
 sandbox for a step. `AGENT_READY` (in both `db.ts` and `db.rs`) says whether an owner's agent can run;
 setup, suggest and the automatic first setup wait for it.
+Every tester credential goes into a sandbox through `delivery::deliver` alone, and only as a `Direct` that
+`delivery::decide` made because the [tester model relay](self-host.md#tester-model-relay) does not carry
+it there; otherwise the sandbox gets the step's relay token (`orchestrator/src/delivery.rs`). A test lists
+every other sandbox write, so a new credential path cannot go around it.
 
 Codex sign-in: the UI only sets the user's `codex_state` to `pending` (`codex_login` null). The
 orchestrator runs the sign-in for every pending user and writes `codex_login`, then `codex_auth`

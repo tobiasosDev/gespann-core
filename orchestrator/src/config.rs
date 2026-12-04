@@ -50,6 +50,15 @@ pub struct MacosConfig {
     pub max_parallel: Option<u32>,
 }
 
+/// An address as logs and errors show it: scheme, host and port only. A user name, password, path or query
+/// can hold a secret and never appears.
+pub fn shown_address(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(url) if url.has_host() => format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or_default(), url.port().map(|p| format!(":{p}")).unwrap_or_default()),
+        _ => "(not shown: not a URL with a host)".into(),
+    }
+}
+
 /// The variable Codex reads the endpoint's key from; `with_codex` exports it in the sandbox's env.sh, so
 /// the key itself never appears on a command line (`ps`, the job log, the journal).
 pub const CODEX_KEY_VAR: &str = "GESPANN_CODEX_KEY";
@@ -93,6 +102,19 @@ pub struct Config {
     /// Codex's own endpoint; None: every owner's ChatGPT sign-in.
     pub codex_api: Option<CodexApi>,
     pub health_port: u16,
+    /// `MODEL_RELAY_URL`: the HTTPS address under which sandboxes reach the model relay (every sandbox kind).
+    pub model_relay_url: Option<String>,
+    /// The relay's port on this worker (`MODEL_RELAY_PORT`); 0: no relay. Only the operator turns the relay
+    /// on (`MODEL_RELAY_URL` or `MODEL_RELAY_PORT`) or off. Once on, the API key stays out of the sandbox
+    /// even when the relay fails.
+    pub model_relay_port: u16,
+    /// `MODEL_RELAY_BIND`: the address the relay listens on; None: chosen at start (model_relay.rs `bind_for`).
+    pub model_relay_bind: Option<std::net::IpAddr>,
+    /// Where Docker sandboxes on this machine's engine reach the relay (`http://<this>:<port>`), found at
+    /// start when the relay serves them without `MODEL_RELAY_URL`; None: Docker sandboxes are not relayed.
+    pub model_relay_docker_host: Option<String>,
+    /// The orchestrator itself runs in a container.
+    pub containerized: bool,
     pub production: bool,
     /// Shared providers are restricted to this GitHub login unless sharing was explicitly enabled.
     pub sandbox_trusted_owner: Option<String>,
@@ -208,13 +230,41 @@ impl Config {
             None => None,
             // It ends up in a TOML string on Codex's command line; anything but a plain URL is a mistake.
             Some(url) if !(url.starts_with("http://") || url.starts_with("https://")) || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\') => {
-                bail!("CODEX_BASE_URL {url} is not an http(s) URL")
+                bail!("CODEX_BASE_URL {} is not an http(s) URL", shown_address(&url))
+            }
+            // A user name or password in the address is a credential that would go into every sandbox's command
+            // line (without the relay) or past the relay's key handling: the key belongs in CODEX_API_KEY.
+            Some(url) if reqwest::Url::parse(&url).map_or(true, |u| !u.username().is_empty() || u.password().is_some()) => {
+                bail!("CODEX_BASE_URL {} carries a user name or password, which would reach every sandbox. Remove it and set CODEX_API_KEY to the key instead", shown_address(&url))
             }
             Some(url) => Some(CodexApi { base_url: url.trim_end_matches('/').to_string(), key: nonempty("CODEX_API_KEY"), model: nonempty("CODEX_MODEL") }),
         };
         let health_port = match env("HEALTH_PORT") {
             Some(p) => p.parse().map_err(|_| anyhow::anyhow!("HEALTH_PORT {p} is not a port"))?,
             None => 3001,
+        };
+        let model_relay_url = match nonempty("MODEL_RELAY_URL") {
+            Some(raw) => {
+                let url = reqwest::Url::parse(&raw).map_err(|e| anyhow::anyhow!("MODEL_RELAY_URL {} is not an address: {e}", shown_address(&raw)))?;
+                anyhow::ensure!(
+                    url.scheme() == "https" && url.has_host() && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none(),
+                    "MODEL_RELAY_URL must be an HTTPS address without credentials, a query or a fragment"
+                );
+                Some(url.as_str().trim_end_matches('/').to_owned())
+            }
+            None => None,
+        };
+        let containerized = Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
+        // Off unless the operator turns it on: an installation that never set it runs exactly as before.
+        let model_relay_port = match nonempty("MODEL_RELAY_PORT") {
+            Some(p) => p.parse().map_err(|_| anyhow::anyhow!("MODEL_RELAY_PORT {p} is not a port"))?,
+            None if model_relay_url.is_some() => 3741,
+            None => 0,
+        };
+        anyhow::ensure!(model_relay_port != 0 || model_relay_url.is_none(), "MODEL_RELAY_URL needs the relay's port: remove MODEL_RELAY_PORT=0, or MODEL_RELAY_URL to turn the relay off");
+        let model_relay_bind = match nonempty("MODEL_RELAY_BIND") {
+            Some(a) => Some(a.parse().map_err(|_| anyhow::anyhow!("MODEL_RELAY_BIND {a} is not an IP address"))?),
+            None => None,
         };
         let db_path = env("DATABASE_PATH").unwrap_or_else(|| format!("{data_dir}/gespann.sqlite"));
         let session_secret = if secret.is_empty() { local_session_secret(Path::new(&db_path))? } else { explicit_secret };
@@ -235,6 +285,11 @@ impl Config {
             lite_bundled_runner: lite && nonempty("GESPANN_REF").is_none(),
             codex_api,
             health_port,
+            model_relay_url,
+            model_relay_port,
+            model_relay_bind,
+            model_relay_docker_host: None,
+            containerized,
             production,
             sandbox_trusted_owner,
             sandbox_allow_unsafe_sharing,
@@ -533,5 +588,35 @@ mod tests {
         for bad in ["llm.local/v1", "http://a\"b", "https://a b"] {
             assert!(cfg(&[("LITE", "1"), ("CODEX_BASE_URL", bad)]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn lite_requires_the_operator_to_enable_the_model_relay() {
+        let vars = [("LITE", "1"), ("CODEX_BASE_URL", "http://127.0.0.1:8080/v1"), ("CODEX_API_KEY", "GESPANN_FIXTURE_ENDPOINT")];
+        let off = cfg(&vars).unwrap();
+        assert_eq!(off.model_relay_port, 0);
+        assert!(crate::model_relay::address(&off, "docker").is_none());
+        assert_eq!(off.codex_api.unwrap().key.as_deref(), Some("GESPANN_FIXTURE_ENDPOINT"));
+        let port = cfg(&[vars.as_slice(), &[("MODEL_RELAY_PORT", "4741")]].concat()).unwrap();
+        assert_eq!(port.model_relay_port, 4741);
+        let url = cfg(&[vars.as_slice(), &[("MODEL_RELAY_URL", "https://relay.example")]].concat()).unwrap();
+        assert_eq!(url.model_relay_port, 3741);
+        assert_eq!(crate::model_relay::address(&url, "docker").as_deref(), Some("https://relay.example"));
+    }
+
+    #[test]
+    fn addresses_show_only_scheme_host_and_port() {
+        assert_eq!(shown_address("http://user:hunter2@llm.example.com:8080/v1/secret-path?key=abc#x"), "http://llm.example.com:8080");
+        assert_eq!(shown_address("https://llm.example.com/v1"), "https://llm.example.com");
+        let bad = cfg(&[("LITE", "1"), ("CODEX_BASE_URL", "https://user:hunter2@llm.example.com/v1?key=a b")]).expect_err("refused");
+        assert!(!format!("{bad:#}").contains("hunter2") && !format!("{bad:#}").contains("key="), "{bad:#}");
+        // Credentials in the endpoint's address would go into the sandbox with the address.
+        for bad in ["https://user:hunter2@llm.example.com/v1", "https://hunter2@llm.example.com/v1", "http://:hunter2@127.0.0.1:8080"] {
+            let err = cfg(&[("LITE", "1"), ("CODEX_BASE_URL", bad)]).expect_err("refused");
+            assert!(!format!("{err:#}").contains("hunter2") && format!("{err:#}").contains("CODEX_API_KEY"), "{err:#}");
+        }
+        assert!(cfg(&[("LITE", "1"), ("CODEX_BASE_URL", "http://127.0.0.1:8080/v1")]).is_ok(), "a plain address stays fine");
+        let bad = cfg(&[("MODEL_RELAY_URL", "not a url hunter2")]).expect_err("refused");
+        assert!(!format!("{bad:#}").contains("hunter2"), "{bad:#}");
     }
 }

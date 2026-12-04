@@ -258,29 +258,155 @@ fn pick_agent(row: &AgentRow, project_model: Option<&str>) -> Agent {
 
 /// `-c` flags that point Codex at the instance's own Responses API endpoint instead of the ChatGPT
 /// sign-in. Without a key there is no `env_key`: Codex refuses to start when that variable is missing.
-fn provider_flags(api: &CodexApi) -> String {
+fn provider_flags(api: &CodexApi, relay: Option<&str>) -> String {
     let key = if api.key.is_some() { format!(",env_key=\"{CODEX_KEY_VAR}\"") } else { String::new() };
-    let provider = format!("model_providers.gespann={{name=\"gespann\",base_url=\"{}\"{key},wire_api=\"responses\"}}", api.base_url);
+    let provider = format!("model_providers.gespann={{name=\"gespann\",base_url=\"{}\"{key},wire_api=\"responses\"}}", relay.unwrap_or(&api.base_url));
     format!(" -c model_provider=gespann -c {}", q(&provider))
+}
+
+struct AgentFiles<'a> {
+    prompt: &'a str,
+    last: &'a str,
+    log: &'a str,
+}
+
+/// Runs one agent step (setup, tester, repair, suggestion, release notes) under the journal: `signin` keys
+/// its credential, `launch` its process, `files` are its prompt, last message and log. How its credential
+/// reaches the sandbox is `delivery::route`'s decision: an API key whose client takes a base address stays
+/// outside the sandbox when the operator configured the model relay for this sandbox kind, and the sandbox
+/// gets a token for this step only (model_relay.rs). From then on the relay's end of the step is judged
+/// first (`model_relay::judge`): a relay failure is a `RelayFault` (could not test), never the agent's
+/// result and never the key instead.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, signin: &str, launch: &str, files: [&str; 3], effort: &str, wait: Long<'_>) -> Result<LongResult> {
+    let timeout = wait.timeout;
+    // The relay's outcome comes before anything else of the step: a fault the relay recorded (the same write
+    // put it here), or the outcome judged at the step's end. On this worker, a takeover or a restarted one,
+    // whatever the relay's configuration is now.
+    if let Some(outcome) = cx.jr.stored::<Option<String>>(&crate::model_relay::outcome_key(signin))? {
+        crate::model_relay::revoke(&cx.ctx.db, cx.jr.job_id, signin)?;
+        return match outcome {
+            Some(reason) => Err(crate::model_relay::RelayFault(reason).into()),
+            None => cx.jr.stored(launch)?.ok_or_else(|| anyhow!("the agent's process result was not recorded")),
+        };
+    }
+    let route = crate::delivery::route(cx.ctx, &cx.jr, signin, launch, owner, cx.sb().relay_kind(), agent, timeout).await?;
+    let grant = match &route {
+        crate::delivery::Route::Relay(g) => Some(g),
+        _ => None,
+    };
+    let files = AgentFiles { prompt: files[0], last: files[1], log: files[2] };
+    let command = agent_command(b, files, agent, effort, cx.ctx.cfg.codex_api.as_ref(), grant.map(|g| g.url.as_str()));
+    let run = || cx.jr.long(cx.sb(), &b.id, launch, &command, wait);
+    let step_ms = timeout.as_millis() as i64;
+    let Some(grant) = grant else {
+        return crate::codex::with_route(cx.ctx, &cx.jr, signin, owner, cx.sb(), &b.id, agent, step_ms, launch, &route, run).await;
+    };
+    // Checked before the token goes in; once, so a takeover attaches to the running step. Unreachable from
+    // inside the sandbox is no reason to hand it the key instead: code in it could cause that.
+    let unreachable: Option<String> = cx.jr.step(&format!("{signin}.relay-ready"), || relay_probe(cx, b, grant.origin())).await?;
+    if let Some(why) = unreachable {
+        grant.finish()?;
+        let reason = crate::model_relay::settle_outcome(&cx.ctx.db, cx.jr.job_id, signin, Some(format!(
+            "the sandbox could not reach the model relay at {} ({why}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry.",
+            crate::config::shown_address(grant.origin())
+        )))?;
+        return Err(crate::model_relay::RelayFault(reason.unwrap_or_else(|| "the sandbox could not reach the model relay. Retry the run.".into())).into());
+    }
+    let result = crate::codex::with_route(cx.ctx, &cx.jr, signin, owner, cx.sb(), &b.id, agent, step_ms, launch, &route, run).await;
+    // Revoked and judged before the result is used. The first outcome stored stands (a fault the relay
+    // recorded meanwhile wins), so a takeover replays the same one.
+    let ended = match &result {
+        Ok(r) if r.timed_out => crate::model_relay::Ended::TimedOut,
+        Ok(r) if r.exit_code == Some(0) => crate::model_relay::Ended::Succeeded,
+        Ok(_) => crate::model_relay::Ended::Failed,
+        // The worker could not start or follow the process (a lost start acknowledgement, a sandbox API
+        // error): no exit is known. Nothing is judged or revoked, so a replay attaches to the same process
+        // through its handle on the same grant, as without the relay. A fault the relay recorded decides.
+        Err(_) => {
+            if let Some(Some(reason)) = cx.jr.stored::<Option<String>>(&crate::model_relay::outcome_key(signin))? {
+                grant.finish()?;
+                return Err(crate::model_relay::RelayFault(reason).into());
+            }
+            return result;
+        }
+    };
+    let decided = match crate::model_relay::judge(&grant.finish()?, ended) {
+        crate::model_relay::Judged::CouldNotTest(reason) => Some(reason),
+        crate::model_relay::Judged::Own => None,
+        // A takeover by a worker without this relay cannot ask the sandbox about it.
+        crate::model_relay::Judged::AskSandbox if grant.url.is_empty() => {
+            Some("the model relay this step started with is no longer configured on this worker, so whether the sandbox still reached it cannot be told. Retry the run.".into())
+        }
+        crate::model_relay::Judged::AskSandbox => match relay_probe(cx, b, grant.origin()).await {
+            Ok(None) => None,
+            Ok(Some(why)) => Some(format!(
+                "the sandbox lost the model relay at {} during the step ({why}). Check that sandboxes can reach it (docs/self-host.md#tester-model-relay), then retry.",
+                crate::config::shown_address(grant.origin())
+            )),
+            // Whether the sandbox still reaches the relay is unknown: so is whether the agent's end was its own.
+            // (The provider's error can echo the probe's command, which names the relay's path.)
+            Err(_) => Some("the worker could not ask the sandbox whether it still reaches the model relay. Retry the run.".into()),
+        },
+    };
+    if let Some(reason) = crate::model_relay::settle_outcome(&cx.ctx.db, cx.jr.job_id, signin, decided)? {
+        return Err(crate::model_relay::RelayFault(reason).into());
+    }
+    result
+}
+
+/// None when the sandbox reaches the relay at `origin`, otherwise what went wrong there (the connect error,
+/// the address it tried), for the run's reason. Asked inside the sandbox: only its answer counts for it.
+async fn relay_probe(cx: &Cx<'_>, b: &Sbx, origin: &str) -> Result<Option<String>> {
+    let probe = format!(
+        "node -e {} {}",
+        q(r#"const u=process.argv[1];fetch(u,{signal:AbortSignal.timeout(5000)}).then(async r=>{const t=await r.text();if(r.ok&&t==='ready')process.exit(0);console.log('HTTP '+r.status);process.exit(1)},e=>{const c=e.cause||e;console.log([c.code||c.name,c.address&&c.address+':'+c.port,c.message].filter(Boolean).join(' '));process.exit(1)})"#),
+        q(&format!("{origin}/model/healthz"))
+    );
+    let r = cx.sb().exec(&b.id, &with_env(b, &probe), 20).await?;
+    if r.exit_code == Some(0) {
+        return Ok(None);
+    }
+    let said = r.stdout.trim().lines().last().unwrap_or("").chars().take(200).collect::<String>();
+    Ok(Some(if said.is_empty() { format!("exit {}", js_code(r.exit_code)) } else { said }))
+}
+
+#[cfg(test)]
+pub(crate) fn agent_exec(
+    b: &Sbx,
+    prompt_file: &str,
+    last_file: &str,
+    jsonl_file: &str,
+    agent: &Agent,
+    effort: &str,
+    api: Option<&CodexApi>,
+) -> String {
+    agent_command(b, AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file }, agent, effort, api, None)
 }
 
 /// The command of one agent step: Codex (`codex exec`, on the ChatGPT plan or OpenRouter) or another
 /// tester agent through `gespann agent`. Each writes its last message to `last_file` and its output to
 /// `jsonl_file`. `effort` is Codex's reasoning effort; Claude Code and Grok take the same levels.
 /// `api`: the instance's own endpoint (`CODEX_BASE_URL`), which Codex then runs against instead of the
-/// ChatGPT sign-in.
-pub(crate) fn agent_exec(b: &Sbx, prompt_file: &str, last_file: &str, jsonl_file: &str, agent: &Agent, effort: &str, api: Option<&CodexApi>) -> String {
+/// ChatGPT sign-in. `relay`: the model relay's address for this step, which replaces the provider's own.
+fn agent_command(b: &Sbx, files: AgentFiles<'_>, agent: &Agent, effort: &str, api: Option<&CodexApi>, relay: Option<&str>) -> String {
+    let AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file } = files;
     if let Some(cli) = agent.provider.cli() {
         let model = agent.model.as_deref().filter(|m| !m.is_empty()).map(|m| format!(" --model {}", q(m))).unwrap_or_default();
         // Copilot's levels depend on the model, and a level its model lacks fails the run.
         let effort = if agent.provider == Provider::Copilot { String::new() } else { format!(" --effort {effort}") };
         // Grok signed in with xAI reads its own auth.json; every other agent gets its key from the file.
         let key = if agent.auth { String::new() } else { format!(r#" --key-file "$HOME/{}""#, crate::codex::AGENT_KEY_FILE) };
+        let env = match (agent.provider, relay) {
+            (Provider::Grok, Some(url)) => format!("GROK_XAI_API_BASE_URL={} ", q(url)),
+            (Provider::Claude, Some(url)) => format!("ANTHROPIC_BASE_URL={} ", q(url)),
+            _ => String::new(),
+        };
         return with_env(
             b,
             &format!(
                 // What gespann itself says (installing the CLI, a missing key) stays in the step's output.
-                "cd {} && gespann agent {cli} --prompt {} --last {} --log {}{key}{model}{effort} 2>&1",
+                "cd {} && {env}gespann agent {cli} --prompt {} --last {} --log {}{key}{model}{effort} 2>&1",
                 b.repo,
                 q(prompt_file),
                 q(last_file),
@@ -288,8 +414,11 @@ pub(crate) fn agent_exec(b: &Sbx, prompt_file: &str, last_file: &str, jsonl_file
             ),
         );
     }
-    let (env, m) = agent.codex_args();
-    let provider = if agent.provider == Provider::Codex { api.map(provider_flags).unwrap_or_default() } else { String::new() };
+    let (env, mut m) = agent.codex_args();
+    if let (Provider::Openrouter, Some(url)) = (agent.provider, relay) {
+        m.push_str(&format!(" -c {}", q(&format!("model_providers.openrouter.base_url={}", serde_json::json!(url)))));
+    }
+    let provider = if agent.provider == Provider::Codex { api.map(|a| provider_flags(a, relay)).unwrap_or_default() } else { String::new() };
     with_env(
         b,
         &format!(
@@ -1088,3 +1217,7 @@ mod tests {
         assert_eq!(sh(&repo, "git rev-list --parents -n 1 HEAD").split(' ').skip(1).collect::<Vec<_>>(), [tip.as_str(), head.as_str()], "a merge of the head onto the new base tip");
     }
 }
+
+#[cfg(test)]
+#[path = "relay_tests.rs"]
+mod relay_tests;

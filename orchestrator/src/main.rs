@@ -78,6 +78,29 @@ async fn run() -> i32 {
     if pool.index_for(None, sandbox::Platform::Linux).is_none() {
         log("warn", "no default Linux sandbox provider: jobs from owners without an eligible Linux provider stay queued");
     }
+    // The model relay runs where the operator configured it, or the worker does not start: a step never
+    // gets the key because the relay is missing (model_relay.rs).
+    let mut cfg = cfg;
+    if cfg.model_relay_port != 0 {
+        match gespann_orchestrator::model_relay::start(&mut cfg, db.clone()).await {
+            Ok(listener) => {
+                tokio::spawn(async move {
+                    let why = match listener.await {
+                        Ok(Ok(())) => "it ended".to_owned(),
+                        Ok(Err(e)) => e.to_string(),
+                        Err(e) => e.to_string(),
+                    };
+                    // Steps running on it could not test; a restarted worker takes their jobs over.
+                    log("error", &format!("model relay stopped ({why}); stopping the worker"));
+                    std::process::exit(1);
+                });
+            }
+            Err(e) => {
+                log("error", &format!("model relay: {e:#}"));
+                return 1;
+            }
+        }
+    }
     let ui = Ui::new(&cfg.ui_url, &cfg.session_secret);
     let ctx = Arc::new(Ctx { db, pool, ui, cfg, locks: Locks::default(), refresh_backoff: Default::default() });
     log("info", &format!("orchestrator {instance} started"));
