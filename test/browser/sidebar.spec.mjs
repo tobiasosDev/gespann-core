@@ -286,3 +286,27 @@ test("a hidden tab does not poll what needs a look; showing it loads once at onc
   await page.clock.runFor(31_000);
   expect(calls, "and polls again").toBeGreaterThan(before + 1);
 });
+
+// Screenshots for review: the lead's sidebar at each breakpoint (a drawer below 1024 px, names from 1024 px)
+// and the switcher open, in both themes. Nothing may scroll sideways.
+test("the lead's sidebar, drawer and switcher at every width and theme", async ({ page, context, lead }, info) => {
+  for (const width of [375, 768, 1024, 1280, 1920]) {
+    for (const theme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme: theme });
+      await open(page, context, lead, `/projects/${lead.projectId}/runs`, width);
+      if (width < 1024) {
+        await page.getByRole("button", { name: "Open navigation" }).click();
+        await expect(page.getByRole("dialog", { name: "Navigation" })).toBeVisible();
+      } else {
+        await expect(sidebar(page).getByRole("link", { name: "Weekly report" })).toBeVisible();
+      }
+      await page.evaluate(() => document.fonts.ready);
+      await page.screenshot({ path: info.outputPath(`sidebar-lead-${width}-${theme}.png`), animations: "disabled" });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+      const scope = width < 1024 ? page.getByRole("dialog", { name: "Navigation" }) : aside(page);
+      await scope.getByRole("button", { name: /^Switch project/ }).click();
+      await expect(page.getByRole("dialog", { name: "Switch project" })).toBeVisible();
+      await page.screenshot({ path: info.outputPath(`switcher-lead-${width}-${theme}.png`), animations: "disabled" });
+    }
+  }
+});
