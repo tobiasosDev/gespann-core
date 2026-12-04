@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { matchesAny } from "../glob.ts";
-import { FLAG_CHANGES } from "./flags.ts";
+import { DIFF_LINES, FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
 import { judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
@@ -1010,6 +1010,9 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   while (left(until) && checks.some((a) => !a.stopped && !existsSync(a.statusFile) && alive(a.pid))) {
     await sleep(Math.min(250, left(until)));
   }
+  // Before teardown stops them: whether a service gespann started went away after the last flag switch.
+  const flagNotes = flagSwitchNotes(ctx.work);
+  if (flagScanFailed(ctx)) flagNotes.push("gespann could not scan the PR diff for feature flags; only flags the tester found in the code were judged.");
   const file = join(ctx.out, "verdict.json");
   let judged: Judged;
   let alongside: Finished["alongside"];
@@ -1029,7 +1032,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
       flagKeys(ctx),
       images.map((i) => i.file),
       focusChecks(progress),
-      { progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work) },
+      { progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work), diff: diffLines(ctx) },
     );
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {
@@ -1043,6 +1046,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   } finally {
     teardownErrors = await timing.during(() => teardown(ctx, r));
   }
+  if (flagNotes.length) judged.flagNotes = flagNotes;
   const failedRequired = alongside.filter((a) => a.required && a.exit !== 0);
   let outcome = judged.outcome;
   if (failedRequired.length) {
@@ -1118,6 +1122,9 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
     const noted = uses.map((u) => (lost(u) ? { ...u, why: `${u.why}${NOTE}` } : u));
     writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(noted, null, 2)}\n`);
   }
+  // The services gespann started, before and after the switch: the result notes a switch that stopped or replaced one.
+  const switches = afterLastSwitch(ctx.work);
+  const before = groupsStillRunning(load(ctx)?.services ?? []);
   log(ctx, `▶ flag ${key} ${state}`);
   // A switch that restarts the app leaves it running: no pipes it could hold.
   const res = await runCaptured("bash", ["-c", r.flags.switch], { cwd: ctx.root, env: { ...env(ctx), GESPANN_FLAG: key, GESPANN_FLAG_STATE: state }, timeout: 10 * 60_000 });
@@ -1125,7 +1132,60 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   if (output) appendFileSync(logFile(ctx), output);
   const ok = !res.error && res.status === 0;
   log(ctx, `${ok ? "✓" : "✗"} flag ${key} ${state}${ok ? "" : ` (exit ${res.status ?? res.signal ?? res.error?.message})`}`);
-  return { ok, output };
+  const running = groupsStillRunning(before);
+  const stopped = [...new Set(before.filter((g) => !running.some((x) => x.pid === g.pid)).map((g) => g.name))];
+  const done: FlagSwitch = { flag: key, state, ok, stopped, running };
+  writeJson(join(ctx.work, FLAG_SWITCHES), [...switches, done]);
+  if (!stopped.length) return { ok, output };
+  const note = `Note: ${duringNote(done)} Say so in your report, naming them.`;
+  log(ctx, note);
+  return { ok, output: `${output.trimEnd()}${output.trim() ? "\n" : ""}${note}\n` };
+}
+
+const FLAG_SWITCHES = "flag-switches.json";
+/**
+ * One `gespann verify flag` call: whether its command succeeded, the services gespann started that exited while it
+ * ran, those still running right after it, and those of them that exited before the next switch or the end of the
+ * test (`later`). gespann sees only when a process exited, not why: the notes say when, never that the switch did it.
+ */
+interface FlagSwitch { flag: string; state: "on" | "off"; ok?: boolean; stopped: string[]; running: ProcessGroup[]; later?: string[] }
+
+/** The command, as the notes name it: a failed one may not have switched the flag at all. */
+const switchCommand = (s: FlagSwitch) => s.ok === false ? `the failed command to switch the feature flag ${s.flag} ${s.state}` : `the command switching the feature flag ${s.flag} ${s.state}`;
+const duringNote = (s: FlagSwitch) => `While ${switchCommand(s)} ran, ${s.stopped.join(", ")} (started by gespann) exited or restarted, so the flag states may not have run against the same services.`;
+const laterNote = (s: FlagSwitch) => `After ${switchCommand(s)} returned, ${(s.later ?? []).join(", ")} (started by gespann) exited or restarted before the next switch or the end of the test, so the flag states may not have run against the same services.`;
+
+function readFlagSwitches(work: string): FlagSwitch[] {
+  const list = readRunJson<unknown>(join(work, FLAG_SWITCHES));
+  const group = (g: ProcessGroup) => typeof g?.name === "string" && Number.isSafeInteger(g.pid) && g.pid > 1;
+  const names = (v: unknown) => Array.isArray(v) && v.every((n) => typeof n === "string");
+  return Array.isArray(list)
+    ? list.filter((s): s is FlagSwitch => typeof s?.flag === "string" && (s.state === "on" || s.state === "off")
+      && (s.ok === undefined || typeof s.ok === "boolean") && names(s.stopped) && (s.later === undefined || names(s.later)) && Array.isArray(s.running) && s.running.every(group))
+    : [];
+}
+
+/** The switches so far, the last one with the services that were running after it and are gone now. */
+function afterLastSwitch(work: string): FlagSwitch[] {
+  const switches = readFlagSwitches(work);
+  const last = switches.at(-1);
+  if (last) {
+    const alive = groupsStillRunning(last.running);
+    const gone = last.running.filter((g) => !alive.some((a) => a.pid === g.pid)).map((g) => g.name);
+    last.later = [...new Set([...(last.later ?? []), ...gone])];
+  }
+  return switches;
+}
+
+/**
+ * Neutral notes for the result: services gespann started that exited while a flag switch command ran, or after it
+ * and before the next switch or the end of the test. One appears exactly when such an exit was seen, never
+ * otherwise, and it changes no outcome: a process does not tell which dependencies the app used before and after a
+ * switch (a proxied or faked service, a real one), nor whether the switch stopped it, so gespann only says when.
+ */
+function flagSwitchNotes(work: string): string[] {
+  const notes = afterLastSwitch(work).flatMap((s) => [...(s.stopped.length ? [duringNote(s)] : []), ...(s.later?.length ? [laterNote(s)] : [])]);
+  return [...new Set(notes)];
 }
 
 /** The feature flags found in the PR's diff (`flag-changes.json` in the work dir, written with the tester's prompt). */
@@ -1142,6 +1202,17 @@ function focusChecks(progress: string | undefined): string[] {
   } catch {
     return [];
   }
+}
+
+/** The PR's added and deleted lines, as the prompt tool wrote them; undefined when git could not read the diff. */
+function diffLines(ctx: RunContext): string[] | undefined {
+  const lines = readRunJson<unknown>(join(ctx.work, DIFF_LINES));
+  return Array.isArray(lines) ? lines.filter((l): l is string => typeof l === "string") : undefined;
+}
+
+/** The prompt tool writes `null` to flag-changes.json when git could not read the PR's diff. */
+function flagScanFailed(ctx: RunContext): boolean {
+  return readRunJson<unknown>(join(ctx.work, FLAG_CHANGES)) === null;
 }
 
 function flagKeys(ctx: RunContext): string[] {

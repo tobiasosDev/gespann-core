@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FLAG_CHANGES, flagChangesIn, type FlagChange } from "./flags.ts";
+import { changedLines, DIFF_LINES, FLAG_CHANGES, flagChanges, prDiff, type FlagChange } from "./flags.ts";
 import { catalog, KITS, KITS_FILE } from "./kits.ts";
 import { loadRecipe, type Recipe } from "./recipe.ts";
 import { mirrorCanvas } from "./mirror.ts";
@@ -55,7 +55,7 @@ export interface TesterInput {
   /** The mirror page showing the copy at every size at once (two sizes or more); see mirror.ts. */
   mirror?: string;
   /** Feature flags found in the PR's diff (flags.ts); the tester confirms and tests each. */
-  flags?: FlagChange[];
+  flags?: FlagChange[] | null;
   /** `macos`: an iOS app in a macOS sandbox, driven in the iOS Simulator instead of Chrome. */
   platform?: Platform;
   /** A second test after the copy was fixed: only what the copy blocked before is tested again. */
@@ -132,21 +132,25 @@ function flagRules(t: TesterInput, site: string): string[] {
   ];
   const lines = [
     "Feature flags the PR touches:",
-    ...(found.length
+    ...(t.flags === null
+      ? ["gespann could not scan the PR diff for feature flags. Inspect the changed code for flags and list the ones you find."]
+      : found.length
       ? [
           `gespann found these in the diff (also in ${t.work}/${FLAG_CHANGES}). Confirm each from the code: is it a feature flag that switches behaviour a user can see, or an operator setting (below)?`,
           ...found.map((c) => `- ${c.key}: ${c.kind === "added" ? "on new lines" : c.kind === "removed" ? "only on deleted lines" : "on new and deleted lines"}, in ${c.files.join(", ")}`),
           "A flag you find in the diff yourself that is missing here counts the same.",
         ]
       : ["gespann found none in the diff. If you find a feature flag in the diff anyway (a flag SDK call, a flag in the app's flag list, an environment variable that rolls a feature out), it counts as below."]),
+    "Follow any changed expression or constant that supplies an SDK flag key back to its definition. If the running copy cannot reach a rollout state, record a blocked check for that state and explain how to reach it.",
     "A feature flag rolls a feature out to the app's users: the team ships it off and switches it on later, for everyone or for some. With it off, the app behaves as before the PR; the change is what switching it on brings.",
     'An operator setting is no feature flag, even when it is an environment variable: a value only whoever runs an installation sets in its environment or config, such as an opt-in for something risky (`ALLOW_SIGNUPS=1`), a provider, a limit or an address. Its default is the behaviour the PR intends, often a new safe default, so with it unset the app may well differ from the base: that difference is the change under test, never a failed check. Test an operator setting like any other change: the default as the diff and the PR text intend it, and the opted-in state too when the recipe sets it or you can set it on the copy. When you cannot reach the opted-in state, it gets no check; say so in the summary. When the copy cannot show the default, that check is blocked like any other. Its checks carry no "flag" and no "state". Tell the two apart by who sets it, not by its name: a PR text or comment calling it an operator or admin setting settles it.',
     "Test each confirmed flag on this copy twice, off first. With several flags, test all of them off first, then switch them on and test all of them on:",
     `- Off, before you switch it on for the first time, so nothing the new feature writes exists yet: the app must behave exactly as on ${t.base}. Check the screens and flows the flag guards against the base code (\`git show ${t.base}:<file>\`): the old behaviour, nothing of the new feature visible, no new errors. Anything a user can notice is a failed check: with the flag off the PR must not affect any user.`,
     "- On: the change works as the diff intends, plus the neighbouring flow it could break when the diff touches code other flows share.",
     `Switch the flag ${ways.length ? ways.join(", or ") : "the way the app does it (its admin page, its flag settings)"}. When you cannot switch it on the copy, the checks of the state you cannot reach are blocked, with \`fix\` saying what the copy needs, e.g. "a flags.switch command in the recipe that switches <key> on the copy".`,
+    "If the flag command notes that the switch stopped or restarted services, say so in your summary and name them: the two states may not have run against the same services. That note alone makes no check fail or blocked.",
     `Run the checks of one state one after the other, and mark them "state" in ${t.work}/progress.json too: each state gets a short video of its own, and the run page and the PR comment show off and on side by side. Every state you can reach gets at least one screenshot in the proof of its checks, at best of the same screen in both states (e.g. \`cart-off.png\` and \`cart-on.png\`), so a reviewer compares the two pictures; off and on are always two files, even when they look alike.`,
-    'Each of these checks carries "flag" (the key) and "state" ("off" or "on"), and its expect starts with the flag and state, e.g. "[<key> off] ...". A flag gespann listed that is no feature flag (an operator setting, for instance), never reaches a user, or that the PR removes gets "tested": false and "why"; test what the PR leaves instead like any other change. An operator setting gespann did not list gets no entry in "flags".',
+    'Each of these checks carries "flag" (the key) and "state" ("off" or "on"), and its expect starts with the flag and state, e.g. "[<key> off] ...". A flag gespann listed that needs no off/on comparison gets "tested": false, "exception" and "why". The exception is "operator_setting" (no feature flag, see above), "no_user_impact" (it never reaches a user), "removed" (the PR removes it) or "not_a_flag" (ordinary code that only looks like a key). "why" must quote in backticks one whole added or deleted line of the diff that names the flag and shows the exception, e.g. "`if (process.env.ALLOW_SIGNUPS === \"1\") {` in src/auth.ts reads an operator opt-in"; for a removed flag, quote its deleted line. gespann accepts an exception only when the quote is such a line of the PR\'s diff (spacing may differ): part of a line, a file name or a sentence alone is not accepted. Test what the PR leaves instead like any other change. Being unable to reach a real rollout state is a blocked check, never an exception: a flag with "tested": false and no accepted exception keeps the run from passing (gespann reports it BLOCKED, also when you would write SKIP). An operator setting gespann did not list gets no entry in "flags".',
     "",
   ];
   return lines;
@@ -271,7 +275,7 @@ export function testerPrompt(t: TesterInput): string {
         : []),
     `4. Save one screenshot per check with \`gespann shot ${t.out}/<short-name>.png\`, at the moment that proves its result, with the changed part in view.${mirror ? " It shows the mirror with every size; scroll first so the part that proves the result is in view. When a size needs a step of its own, save that moment too." : sizes.length > 1 ? " Each check gets one screenshot per size, the size in the name (e.g. `checkout-small-phone.png`)." : ""} No screenshots of steps in between. Never save the same screen twice: when two checks end on the same screen (the same dialog with another option selected counts as the same screen), both name the same file in proof; a feature flag's off and on checks never share a file. A reviewer reads every picture, so fewer and clearer is better.`,
     `5. Write ${t.out}/verdict.json, exactly this shape:`,
-    `   {"verdict":"PASS"|"FAIL"|"BLOCKED"|"SKIP","summary":"one or two sentences","checks":[{"id":"the same ID as in progress.json","expect":"...","observed":"...","result":"pass"|"fail"|"blocked"|"not_applicable","proof":["file.png"],"fix":"only for blocked checks, see below","gap":"only for blocked checks with a fix: setup or data, see below","pre_existing":"only for failed checks that behave the same on the base, see below","focus":true only for the checks you marked focus in progress.json,"flag":"only for checks of a feature flag: its key","state":"off"|"on"}],${issues.length ? '"goals":[{"issue":"#12","goal":"what the issue asks for, one sentence","observed":"what the PR achieves of it","result":"met"|"missed"|"blocked","proof":["file.png"]}],' : ""}${t.references?.length ? '"references":[{"image":"reference-1.png","target":true,"why":"what the image shows and why it is or is not the intended result","observed":"for a target: how the copy compares with it","result":"met"|"missed"|"blocked","proof":["file.png"]}],' : ""}"flags":[{"flag":"key","tested":true,"how":"how you switched it"},{"flag":"key","tested":false,"why":"why not"}],"proof":["file names in ${t.out}"]}`,
+    `   {"verdict":"PASS"|"FAIL"|"BLOCKED"|"SKIP","summary":"one or two sentences","checks":[{"id":"the same ID as in progress.json","expect":"...","observed":"...","result":"pass"|"fail"|"blocked"|"not_applicable","proof":["file.png"],"fix":"only for blocked checks, see below","gap":"only for blocked checks with a fix: setup or data, see below","pre_existing":"only for failed checks that behave the same on the base, see below","focus":true only for the checks you marked focus in progress.json,"flag":"only for checks of a feature flag: its key","state":"off"|"on"}],${issues.length ? '"goals":[{"issue":"#12","goal":"what the issue asks for, one sentence","observed":"what the PR achieves of it","result":"met"|"missed"|"blocked","proof":["file.png"]}],' : ""}${t.references?.length ? '"references":[{"image":"reference-1.png","target":true,"why":"what the image shows and why it is or is not the intended result","observed":"for a target: how the copy compares with it","result":"met"|"missed"|"blocked","proof":["file.png"]}],' : ""}"flags":[{"flag":"key","tested":true,"how":"how you switched it"},{"flag":"key","tested":false,"exception":"operator_setting"|"removed"|"no_user_impact"|"not_a_flag","why":"why it applies, quoting the diff line in backticks"}],"proof":["file names in ${t.out}"]}`,
     "   Give every planned ID exactly one final result in verdict.json, except for checks removed before they started. Keep the same ID and report the result from the latest attempt of each check. Fill in expect and observed with nonempty text. Use not_applicable only when a check genuinely does not apply. Explain why in observed and leave out proof for that check. Use blocked when the copy cannot provide the state you need. Include a failed check as fail even if you think it is already on the base. SKIP is rejected if any check failed or was blocked, or a required result is missing.",
     `   "summary" is for a reviewer who has not read the diff: one or two plain sentences. Start with the PR's goal and whether the copy showed it reached. When the copy cannot show the goal, say so plainly, e.g. "Not tested: whether runs got faster; the copy runs on fakes, so its times say nothing.", then what was tested instead. This changes no verdict: a goal the copy cannot show is no blocked check. Do not name checks, run numbers or fixture PRs of the copy in the summary.`,
     `   "flags" has exactly one entry per key: each feature flag the PR touches${t.flags?.length ? ` and each flag gespann listed above (${t.flags.map((f) => f.key).join(", ")}), also when you judged it no feature flag` : ""}; leave it out only when there is none.`,
@@ -598,9 +602,14 @@ export function promptFor(kind: PromptKind, input: Record<string, unknown>): str
       const { recipeFile, repoDir, ...rest } = input as Omit<TesterInput, "recipe"> & { recipeFile: string; repoDir?: string };
       if (typeof recipeFile !== "string" || !recipeFile) throw new Error("tester input needs recipeFile");
       // The checkout holds the PR merged onto its base: the flags it touches are read from there.
-      const flags = rest.flags ?? (repoDir ? flagChangesIn(repoDir, rest.base, rest.head) : []);
-      if (repoDir) mkdirSync(rest.work, { recursive: true });
-      if (repoDir) writeFileSync(join(rest.work, FLAG_CHANGES), `${JSON.stringify(flags, null, 2)}\n`);
+      const diff = repoDir ? prDiff(repoDir, rest.base, rest.head) : undefined;
+      const flags = rest.flags ?? (diff === undefined ? [] : diff === null ? null : flagChanges(diff));
+      if (repoDir) {
+        mkdirSync(rest.work, { recursive: true });
+        writeFileSync(join(rest.work, FLAG_CHANGES), `${JSON.stringify(flags, null, 2)}\n`);
+        // What a flag exception has to quote; none when git could not read the diff, so no exception holds.
+        writeFileSync(join(rest.work, DIFF_LINES), `${JSON.stringify(diff ? changedLines(diff) : null)}\n`);
+      }
       return testerPrompt({ ...rest, flags, references: rest.references ?? referenceImages(rest.work), recipe: loadRecipe(recipeFile) });
     }
     case "base": {
