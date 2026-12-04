@@ -535,7 +535,7 @@ function background(ctx: RunContext, name: string, command: string): ChildProces
   const child = spawn("bash", loggedCommand(command, file), { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", "pipe", fd] });
   closeSync(fd);
   // A healthy service and its logger stay up after the prepare CLI exits.
-  child.stdout.resume();
+  child.stdout?.resume();
   if (child.stdout instanceof Socket) child.stdout.unref();
   child.on("error", (error) => log(ctx, `✗ ${name}: ${error.message}`));
   child.unref();
