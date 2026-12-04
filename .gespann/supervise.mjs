@@ -2,14 +2,17 @@ import { fork, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { setTimeout } from "node:timers/promises";
 import { startOpenRouterFixture } from "./openrouter-fixture.mjs";
 import { quoteProxySupported, startQuoteProvider } from "./fixture-quote.mjs";
+import { forkEndpointAvailable, forkEndpointEnv } from "./fixture-fork-endpoint.mjs";
 import { startSandboxFixture } from "./sandbox-fixture.mjs";
 import { isMixedRetry, mixedRetryPrefix, mixedRetrySupported, retryArmed, retryHold, retryPaused } from "./fixture-retry.mjs";
-import { decideValidation, mixedRepairSupported, pausedValidations, setupRepairSupported } from "./fixture-repair.mjs";
+import { armWriteFailure, clearWriteFailure, initializeWriteFailure, isWriteFailure } from "./fixture-write-failure.mjs";
+import { decideValidation, mixedRepairSupported, pausedValidations, restoreFailureFile, setupRepairSupported } from "./fixture-repair.mjs";
 import { generationFile, pausedJobFile, readOptional, releaseFile, sharedDisplayOnlyFile } from "./restart-state.mjs";
 
 const appSocket = "/transport/app.sock";
@@ -24,6 +27,8 @@ const captureProfile = process.env.ACCEPTANCE_CAPTURE_PROFILE;
 const external = process.env.WORKER === "external";
 const sshForksSupported = external && process.env.SANDBOX_PROVIDER === "ssh" && process.env.ACCEPTANCE_SSH_FORKS === "1";
 let sshAllowForks = false;
+let sharedEndpoint = null;
+const forkEndpointSupported = forkEndpointAvailable(process.env);
 const silentPrepareFile = join(process.env.ACCEPTANCE_STATE_DIR ?? process.env.DATA_DIR, "fixture-prepare-failure");
 const silentPrepareSupported = process.env.ACCEPTANCE_SILENT_PREPARE === "1" && external;
 const sessionSecret = "gespann-acceptance-fixture-session-secret";
@@ -36,6 +41,8 @@ let recovery = false;
 let restarting = false;
 let allowedUsers;
 let startupFailure;
+let writeFailure = "off";
+const fixtureDb = process.env.DATABASE_PATH ?? join(process.env.DATA_DIR, "gespann.sqlite");
 let app;
 let orchestrator;
 let orchestratorGeneration = 0;
@@ -123,10 +130,22 @@ function startOrchestrator() {
     BASE_URL: origin.replace("http:", "https:"),
     UI_URL: `http://127.0.0.1:${process.env.PORT ?? 3000}`,
     SSH_ALLOW_FORKS: sshAllowForks ? "1" : "0",
+    ...sharedEndpoint,
     // Grok sign-ins refresh at the app's fake xAI token endpoint (serve.mjs), never at xAI.
     XAI_TOKEN_URL: `http://127.0.0.1:${process.env.PORT ?? 3000}/fixture/xai/token`,
   };
-  const child = spawn("/usr/local/bin/gespann-orchestrator", [], { env, stdio: "inherit" });
+  const child = spawn("/usr/local/bin/gespann-orchestrator", [], { env, stdio: ["inherit", "pipe", "inherit"] });
+  child.stdout.pipe(process.stdout, { end: false });
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    if (writeFailure !== "armed" || !isWriteFailure(line)) return;
+    writeFailure = "restoring writes";
+    void clearWriteFailure(fixtureDb).then(() => {
+      writeFailure = "failed once; writes restored";
+    }).catch((error) => {
+      writeFailure = "armed";
+      console.error("Could not clear the fixture write failure", error);
+    });
+  });
   orchestrator = child;
   child.on("error", (error) => console.error(error));
   child.once("close", (code, signal) => {
@@ -196,6 +215,9 @@ function controls(response) {
       ${form(hold ? "continue" : "hold", hold ? "Continue jobs" : "Hold jobs")}
       ${ready ? form("restart", "Restart app server") : ""}
       ${orchestratorReady || orchestratorFailure ? form("restart-orchestrator", "Restart orchestrator") : ""}
+      ${forkEndpointSupported ? `<p>Shared Codex endpoint key is ${sharedEndpoint ? "on" : "off"}.</p>
+      ${orchestratorReady || orchestratorFailure ? form(sharedEndpoint ? "fork-endpoint-off" : "fork-endpoint-on",
+        sharedEndpoint ? "Restart worker without the fixture endpoint key" : "Restart worker with a fixture endpoint key") : ""}` : ""}
       ${sshForksSupported ? `<p>SSH_ALLOW_FORKS is ${sshAllowForks ? "on" : "off"}.</p>
       ${orchestratorReady || orchestratorFailure ? form(sshAllowForks ? "ssh-forks-off" : "ssh-forks-on", sshAllowForks ? "Restart orchestrator with SSH_ALLOW_FORKS off" : "Restart orchestrator with SSH_ALLOW_FORKS=1") : ""}` : ""}
       </section>` : ready && recovery ? `<p>Hold jobs before starting setup or PR #42 in another tab. Restart the app once the job pauses.
@@ -211,7 +233,14 @@ function controls(response) {
       ${form("data-fail", "Use failing data script")}
       ${form("data-empty", "Use empty data listing")}
       <p><a href="/fixture/github/acceptance-fixture/gespann-demo/pull/47">Pull request #47</a> · <a href="/projects/1/runs">Demo project runs</a></p></section>` : ""}
+    ${external && ready ? `<section><h2>Transient database write failure</h2>
+      <p>Demo PR #42 job completion write: ${writeFailure}.</p>
+      ${form("arm-write-failure", "Fail the next PR #42 job completion write")}
+      ${form("clear-write-failure", "Clear database write failure")}</section>` : ""}
     ${mixedRepairSupported && ready ? `<section><h2>PR #51 blocked-only retest</h2>
+      ${external && !process.env.CODEX_AUTH_JSON ? `<p>Restore failure: ${readOptional(restoreFailureFile) ? "armed" : "off"}.</p>
+      ${form("arm-restore-failure", "Fail the next PR #51 repair restore")}
+      ${form("clear-restore-failure", "Clear repair restore failure")}` : ""}
       <p>Test PR #51 from Runs for the passing release overview, failing checkout, and blocked release records. The data repair supplies the missing records for the retest.</p>
       <p><a href="/fixture/github/acceptance-fixture/gespann-demo/pull/51">Pull request #51</a> · <a href="/projects/1/runs">Demo project runs</a></p></section>` : ""}
     ${setupRepairSupported && ready ? `<section><h2>PR #52 setup repair</h2>
@@ -246,6 +275,8 @@ function controls(response) {
 }
 
 rmSync(controlSocket, { force: true });
+if (external) await initializeWriteFailure(fixtureDb);
+
 createServer(async (request, response) => {
   const url = new URL(request.url, origin);
   const action = url.searchParams.get("action");
@@ -255,6 +286,39 @@ createServer(async (request, response) => {
     controls(response);
   } else if (request.method !== "POST" || request.headers.origin !== origin) {
     response.writeHead(403).end();
+  } else if (["arm-restore-failure", "clear-restore-failure"].includes(action)) {
+    if (!external || !ready || !mixedRepairSupported || process.env.CODEX_AUTH_JSON) {
+      response.writeHead(409).end("Fixture repair restore failures are unavailable.");
+      return;
+    }
+    if (action === "arm-restore-failure") writeFileSync(restoreFailureFile, "1");
+    else rmSync(restoreFailureFile, { force: true });
+    response.writeHead(303, { Location: controlPath }).end();
+  } else if (["arm-write-failure", "clear-write-failure"].includes(action)) {
+    if (!external || !ready) {
+      response.writeHead(409).end("Fixture database failures are unavailable.");
+      return;
+    }
+    if (writeFailure === "restoring writes") {
+      response.writeHead(409).end("The fixture is restoring database writes.");
+      return;
+    }
+    try {
+      if (action === "arm-write-failure") {
+        armWriteFailure(fixtureDb);
+        writeFailure = "armed";
+      } else {
+        writeFailure = "restoring writes";
+        await clearWriteFailure(fixtureDb);
+        writeFailure = "off";
+      }
+    } catch (error) {
+      if (writeFailure === "restoring writes") writeFailure = "armed";
+      console.error("Could not set the fixture write failure", error);
+      response.writeHead(500).end("Could not set the fixture database write failure.");
+      return;
+    }
+    response.writeHead(303, { Location: controlPath }).end();
   } else if (action === "setup-validation-pass" || action === "setup-validation-fail") {
     if (!setupRepairSupported || !ready || !decideValidation(url.searchParams.get("id"), action === "setup-validation-pass" ? "pass" : "fail")) {
       response.writeHead(409).end("There is no matching paused base validation.");
@@ -310,12 +374,15 @@ createServer(async (request, response) => {
     if (action === "ssh-shared-display") writeFileSync(sharedDisplayOnlyFile, "1");
     else rmSync(sharedDisplayOnlyFile, { force: true });
     response.writeHead(303, { Location: controlPath }).end();
-  } else if (["restart-orchestrator", "ssh-forks-on", "ssh-forks-off"].includes(action)) {
-    if (!external || (!orchestratorReady && !orchestratorFailure) || (action !== "restart-orchestrator" && !sshForksSupported)) {
+  } else if (["restart-orchestrator", "ssh-forks-on", "ssh-forks-off", "fork-endpoint-on", "fork-endpoint-off"].includes(action)) {
+    const sshAction = action.startsWith("ssh-forks-");
+    const endpointAction = action.startsWith("fork-endpoint-");
+    if (!external || (!orchestratorReady && !orchestratorFailure) || (sshAction && !sshForksSupported) || (endpointAction && !forkEndpointSupported)) {
       response.writeHead(409).end("The orchestrator restart control is unavailable.");
       return;
     }
-    if (action !== "restart-orchestrator") sshAllowForks = action === "ssh-forks-on";
+    if (sshAction) sshAllowForks = action === "ssh-forks-on";
+    if (endpointAction) sharedEndpoint = action === "fork-endpoint-on" ? forkEndpointEnv(process.env) : null;
     if (orchestrator) {
       orchestratorReady = false;
       orchestratorRestarting = true;

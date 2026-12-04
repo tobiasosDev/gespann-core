@@ -12,6 +12,7 @@ import { parseRecipe } from "/app/dist/verify/recipe.js";
 import { enableModelLog, modelLog } from "./fixture-codex-model.mjs";
 import { createGithubFixture, githubAppSettings, guest, legacyWriter, repoAccess, retentionPulls, user } from "./github-fixture.mjs";
 import { advanceDemoMain, compareDemo, createFixtureRepos, demoFile, demoMain, fixtureCoreRevision, pushDemoHead, pushScanHead } from "./fixture-git.mjs";
+import { mediaFixture } from "./fixture-media.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo } from "./fixture-setup.mjs";
 import { storedChecks } from "./fixture-ci.mjs";
@@ -288,10 +289,9 @@ if (!external) {
     worker.startWorker({ ...deps, sandboxes }, parallel);
   }
 }
-const app = createApp({
-  ...deps, ...appProviders, githubReady: () => !!githubApp(config, db),
-  fetch: fixtureFetch,
-});
+const githubReady = () => !!githubApp(config, db);
+const app = createApp({ ...deps, ...appProviders, githubReady });
+appModule.startCiRecovery?.({ ...deps, githubReady });
 if (rustOnly) {
   const { capFor, priorityFor } = await import("/app/dist/server/extension.js");
   const { startPrSync } = await import("/app/dist/server/pulls.js");
@@ -302,9 +302,17 @@ if (rustOnly) {
 }
 
 // The fixture owns server startup, so start the same production sweep main.ts starts.
+let media;
 if (existsSync("/app/dist/server/retention.js")) {
-  const { startMediaSweep } = await import("/app/dist/server/retention.js");
-  startMediaSweep({ ...deps, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });
+  const { startMediaSweep, sweepMedia } = await import("/app/dist/server/retention.js");
+  const retention = { ...deps, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays };
+  startMediaSweep(retention);
+  if (sweepMedia && Object.hasOwn(config, "mediaRetentionMergedDays")) {
+    media = {
+      ...mediaFixture(db, config.dataDir, db.projectByRepoId(repoAccess[0].repo_id), commits, "/acceptance/reference-target.png"),
+      sweep: () => sweepMedia(retention),
+    };
+  }
 }
 
 const listener = getRequestListener(async (request) => {
@@ -344,7 +352,7 @@ const listener = getRequestListener(async (request) => {
     return new Response(`<!doctype html><meta charset="utf-8"><title>Fixture GitHub: create app</title><body style="font:16px system-ui;max-width:660px;margin:4rem auto"><h1>Create GitHub App ${escapeHtml(name)}</h1><p>Fixture GitHub received the app manifest.</p><p><a href="${back}">Create GitHub App for acceptance-tester</a></p></body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
   }
   if (pathname.startsWith("/fixture/github/")) {
-    return githubFixture.browser(request, { deliver: (webhook) => app.fetch(webhook), pushDemoHead, pushScanHead, demoMain, advanceDemoMain });
+    return githubFixture.browser(request, { deliver: (webhook) => app.fetch(webhook), pushDemoHead, pushScanHead, demoMain, advanceDemoMain, mediaFixture: media });
   }
   const response = await app.fetch(request);
   const location = response.headers.get("location");
@@ -377,6 +385,10 @@ if (external) {
   const internal = getRequestListener((request) => {
     const { pathname } = new URL(request.url);
     if (pathname === "/fixture/xai/token" && request.method === "POST") return xaiRefresh(request);
+    if (pathname.startsWith("/fixture/codex-endpoint/")) {
+      console.error("A job reached the fixture Codex endpoint.");
+      return Response.json({ error: "The fixture only exercises refusal before Codex starts." }, { status: 503 });
+    }
     return pathname.startsWith("/internal/") ? app.fetch(request) : new Response(null, { status: 404 });
   });
   listeners.push(once(createServer(internal).listen(config.port, "127.0.0.1"), "listening"));

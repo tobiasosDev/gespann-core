@@ -6,6 +6,8 @@ case "$1" in
     install -d -m 0755 /run/fixture-ssh
     ssh-keygen -q -t ed25519 -N '' -f /run/fixture-ssh/host
     printf '%s\n' "$SSH_AUTHORIZED_KEY" > /run/fixture-ssh/authorized_keys
+    bash /acceptance/git-https-fixture.sh &
+    git_server=$!
     # A real, distinguishable host display. The built-in SSH provider starts each
     # sandbox's own Xvfb and the production shell prelude selects its DISPLAY.
     Xvfb :99 -screen 0 800x600x24 -nolisten tcp &
@@ -42,10 +44,29 @@ CONFIG
     /usr/sbin/sshd -D -e -f /run/fixture-ssh/sshd_config &
     for ((attempt=0; attempt<100; attempt++)); do
       if ssh-keyscan -T 1 -t ed25519 127.0.0.1 >/dev/null 2>&1; then
+        if ! curl --silent --max-time 1 --output /dev/null https://github.com/; then
+          kill -0 "$git_server" || exit 1
+          sleep 0.1
+          continue
+        fi
         touch /run/fixture-ssh/ready
         wait -n
         exit
       fi
+      sleep 0.1
+    done
+    exit 1
+    ;;
+  remote)
+    bash /acceptance/git-https-fixture.sh &
+    git_server=$!
+    for ((attempt=0; attempt<100; attempt++)); do
+      if curl --silent --max-time 1 --output /dev/null https://github.com/; then
+        runuser -u node -- node /acceptance/supervise.mjs &
+        wait -n
+        exit
+      fi
+      kill -0 "$git_server" || exit 1
       sleep 0.1
     done
     exit 1
