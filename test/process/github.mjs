@@ -9,8 +9,11 @@ export const webhookSecret = "local-test-webhook-secret";
 export const repo = { full_name: "example/shop", id: 42, private: false };
 const prefix = `/repos/${repo.full_name}`;
 
-/** `policyDown()`: while true, GitHub does not answer the committed recipe, so the server cannot read the key policy. */
-export async function github(t, { fork = false, failPublication = false, accessRecipe, beforeCreate, beforeRetry, policyDown } = {}) {
+/**
+ * `policyDown()`: while true, GitHub does not answer the committed recipe, so the server cannot read the key policy.
+ * `headRecipe`: the recipe committed at the PR head; without it the head has none.
+ */
+export async function github(t, { fork = false, failPublication = false, accessRecipe, headRecipe, beforeCreate, beforeRetry, policyDown } = {}) {
   const checks = new Map();
   const history = [];
   const comments = [];
@@ -51,9 +54,9 @@ export async function github(t, { fork = false, failPublication = false, accessR
       policyReads++;
       const failure = await policyDown?.();
       if (failure) return json({ message: "fixture outage" }, typeof failure === "number" ? failure : 503);
-      // The PR head has no committed recipe: the default branch's (no ref) is the policy.
-      if (searchParams.has("ref")) return json({ message: "Not Found" }, 404);
-      return accessRecipe ? json({ type: "file", encoding: "base64", content: Buffer.from(accessRecipe).toString("base64") }) : json({ message: "Not Found" }, 404);
+      // Without `headRecipe` the PR head has no committed recipe: the default branch's (no ref) is the policy.
+      const committed = searchParams.has("ref") ? headRecipe : accessRecipe;
+      return committed ? json({ type: "file", encoding: "base64", content: Buffer.from(committed).toString("base64") }) : json({ message: "Not Found" }, 404);
     }
     if (method === "GET" && path === `/repositories/${repo.id}/git/ref/heads/main`) return json({ object: { sha: b } });
     if (method === "GET" && path.startsWith(`/repositories/${repo.id}/compare/${b}...`)) return json({ files: [{ filename: "cart.html" }] });

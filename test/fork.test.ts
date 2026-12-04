@@ -565,8 +565,32 @@ access:
   gh.trees.set("old", [entry]);
   gh.trees.set("new", [entry]);
   assert.deepEqual((await policy(run.id)).grant, ["RAW_KEY", "ON_MISS", "ON_CHANGE"], "large diffs include removed and added paths");
+  // A default-branch list that cannot be read is a decision, not an outage: no key, and the reason says what to correct.
   gh.defaultRecipe = "unreadable recipe";
-  assert.equal((await internal(`/internal/runs/${run.id}/access-policy`)).status, 503);
+  const res = await internal(`/internal/runs/${run.id}/access-policy`);
+  assert.equal(res.status, 200);
+  const broken = ((await res.json()) as { pr: AccessPolicy }).pr;
+  assert.deepEqual(broken.grant, []);
+  assert.match(broken.instruction, /^gespann could not read the access list in \.gespann\/verify\.yml on main: the recipe must be a mapping\. This run gets no project keys\. Correct \.gespann\/verify\.yml on main\.$/);
+});
+
+test("the policy reads only the access part: a field it does not know elsewhere changes nothing, one inside an entry grants nothing for that entry", async () => {
+  const { gh, db, runs, policy, say, projectId } = setup();
+  gh.current.head.repo = { full_name: "o/r" };
+  const list = `access:\n  - { name: RAW_KEY, about: Raw service, paths: ["src/**"] }\n  - { name: OTHER_KEY, about: Other service, paths: ["src/**"] }\n`;
+  gh.defaultRecipe = RECIPE + list;
+  for (const name of ["RAW_KEY", "OTHER_KEY"]) db.setAccessKey(projectId, name, "sealed", "hint");
+  await say("/gespann test", "MEMBER");
+  const run = runs()[0]!;
+  const plain = await policy(run.id);
+  assert.deepEqual(plain.grant, ["RAW_KEY", "OTHER_KEY"]);
+  gh.defaultRecipe = RECIPE + "futureField: 1\nenv2: { anything: [1, 2] }\n" + list;
+  assert.deepEqual(await policy(run.id), plain);
+  gh.defaultRecipe = RECIPE + list.replace('paths: ["src/**"] }', 'paths: ["src/**"], scope: everything }');
+  const ignored = await policy(run.id);
+  assert.deepEqual(ignored.grant, ["OTHER_KEY"]);
+  assert.deepEqual(ignored.withheld?.map((u) => [u.name, u.withheld]), [["RAW_KEY", true]]);
+  assert.match(ignored.withheld![0]!.why, /Its entry in \.gespann\/verify\.yml on main has something this gespann server does not know \(access\[0\]\.scope: unknown field\)/);
 });
 
 const withAccess = (...names: string[]) => `${RECIPE}\naccess:\n${names.map((n) => `  - { name: ${n}, about: ${n} service, paths: ["src/**"] }`).join("\n")}\n`;

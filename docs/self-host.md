@@ -152,7 +152,7 @@ The server, the worker (orchestrator) and the sandbox runner can run different r
 | new | new | old | As before, because `GESPANN_REF` pins a runner older than the worker. The worker logs which ref and commit. |
 | new | new | new | The approved policy is in force. The run log names the list that applied. |
 
-Projects without stored keys run the same in every row. Recommended order: update the server, then the worker, then let sandboxes pick up the new runner.
+Projects without stored keys run the same in every row. Recommended order: update the server, then the worker, then let sandboxes pick up the new runner. A test that an older worker started keeps the keys it handed out the old way after the new worker takes it over, including for a repair attempt; the new worker does not ask for the policy again, so a policy read failing during the upgrade cannot end it.
 
 Setups during the upgrade cost at most one click. A setup's key list counts as approved by itself only when the current server recorded that a project manager started it and a current worker ran it ([access.md](access.md#who-approves-the-list)). While an older server or worker is still in play, a new project's first list is a proposal instead: until a manager approves it on the Setup page, its runs get no project key and say the key list is waiting for approval. Lists approved or carried over before stay as they are. After a server rollback, rerun pull requests that were blocked because the server did not answer the key policy.
 

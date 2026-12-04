@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { parseRecipe, type Access } from "../verify/recipe.ts";
+import { parseAccess, RecipeError, type Access } from "../verify/recipe.ts";
 import { accessUses, proxyMode, type AccessPolicy } from "../verify/access.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { GithubError, GithubRateLimited, type Github } from "./github.ts";
@@ -62,23 +62,28 @@ export async function projectAccessPolicy(
   try {
     const source = p.source ? await localPolicySource(liteRoot, p.source, run.base_ref, run.access_base, run.head, pin, signal) : githubPolicySource(github(), p, run, pin, signal);
     const headRecipe = await source.recipe(run.head);
-    const headAccess = head && headRecipe !== null ? parseRecipe(headRecipe).access : accessOf(headRecipe);
+    const headAccess = accessOf(headRecipe);
     let origin: PolicyOrigin;
-    let access: Access[];
-    if (head && headAccess) {
+    let deciding: string | null;
+    if (head && headRecipe !== null) {
       origin = "approved-head";
-      access = headAccess;
+      deciding = headRecipe;
     } else {
       const committed = await source.recipe();
       origin = committed !== null ? "default-branch" : p.access_recipe ? "saved" : "none";
-      const trusted = committed ?? p.access_recipe;
-      access = trusted === null ? [] : parseRecipe(trusted).access;
+      deciding = committed ?? p.access_recipe;
     }
-    const label = sourceLabel(p, run, origin, head, who);
-    const instruction = instructionFor(p, run, origin, access, headAccess, label, setupUrl);
+    // A deciding list that cannot be read is a decision, not an outage: no key, and the run says what to correct.
+    const read = readDeciding(deciding);
+    const access = read.access;
+    const unreadable = read.error === undefined ? undefined : unreadableReason(p, run, origin, read.error, !!headAccess?.length);
+    const label = unreadable ? `none: ${unreadable.where} cannot be read, so this run gets no project keys` : sourceLabel(p, run, origin, head, who);
+    const instruction = unreadable?.text ?? instructionFor(p, run, origin, access, headAccess, label, setupUrl);
     const keys = Object.fromEntries(stored.map((name) => [name, "stored"]));
     const requested = headAccess ?? savedAccess(p) ?? access;
-    const relevant = requested === access ? access : [...access, ...requested];
+    // Entries of the deciding list this server does not know grant nothing; a touched one is withheld.
+    const relevant = [...access, ...read.ignored, ...(requested === access ? [] : requested)];
+    const ignoredWhy = new Map(read.ignored.map((a) => [a.name, `Its entry in ${sourceFile(p, run, origin)} has something this gespann server does not know (${a.problem}), so this run gets no key for it. Update the gespann server, or remove that from the entry.`]));
     const changed = relevant.some((a) => keys[a.name]) ? await source.changed() : [];
     const pr = plan(access, keys, changed, instruction, label);
     const base = plan(access, keys, [], instruction, label);
@@ -92,7 +97,7 @@ export async function projectAccessPolicy(
     }
     // Proposed paths can explain a missing real test. Only approved paths above can grant a key.
     const withheld = accessUses(relevant, keys, changed).filter((u) => u.real && !pr.grant.includes(u.name));
-    pr.withheld = [...new Map(withheld.map((u) => [u.name, { ...u, real: false, withheld: true, why: pr.instruction }])).values()];
+    pr.withheld = [...new Map(withheld.map((u) => [u.name, { ...u, real: false, withheld: true, why: run.fork ? pr.instruction : ignoredWhy.get(u.name) ?? pr.instruction }])).values()];
     return { pr, base };
   } catch (err) {
     throw PolicyUnavailable.from(err);
@@ -154,11 +159,42 @@ function instructionFor(p: Project, run: Run, origin: PolicyOrigin, access: Acce
 const accessOf = (recipe: string | null): Access[] | null => {
   if (!recipe) return null;
   try {
-    return parseRecipe(recipe).access;
+    return parseAccess(recipe).access;
   } catch {
     return null;
   }
 };
+
+/** The deciding list; `error` when it cannot be read, which grants nothing. */
+function readDeciding(recipe: string | null): { access: Access[]; ignored: (Access & { problem: string })[]; error?: string } {
+  if (recipe === null) return { access: [], ignored: [] };
+  try {
+    return parseAccess(recipe);
+  } catch (err) {
+    if (!(err instanceof RecipeError)) throw err;
+    // The first problem, on one line: a YAML error quotes the lines around it.
+    const first = (err.problems[0] ?? "invalid").split("\n")[0]!.trim();
+    return { access: [], ignored: [], error: first.length > 200 ? `${first.slice(0, 199)}…` : first };
+  }
+}
+
+/** Where the deciding list lives, as the run names it. */
+function sourceFile(p: Project, run: Pick<Run, "head">, origin: PolicyOrigin): string {
+  if (origin === "approved-head") return `.gespann/verify.yml of this pull request at ${run.head.slice(0, 7)}`;
+  if (origin === "default-branch") return `.gespann/verify.yml on ${p.default_branch}`;
+  return "the access list approved on the Setup page";
+}
+
+/** Why a run gets no keys when its deciding list cannot be read, and the one change that fixes it. */
+function unreadableReason(p: Project, run: Run, origin: PolicyOrigin, error: string, headHasList: boolean): { where: string; text: string } {
+  const where = sourceFile(p, run, origin);
+  const fix = origin === "approved-head"
+    ? "Correct .gespann/verify.yml in this pull request, then a project manager approves its new head."
+    : origin === "default-branch"
+      ? `Correct .gespann/verify.yml on ${p.default_branch}${headHasList && !p.source && !run.fork ? `, or a project manager who read this commit comments /gespann test ${run.head} with access on the PR to test it with the keys its list grants` : ""}.`
+      : "A project manager approves the key list again on the Setup page (Outside services).";
+  return { where, text: `gespann could not read the access list in ${where}: ${error}. This run gets no project keys. ${fix}` };
+}
 
 /** The saved recipe's access list as setup or a repair left it: the proposal. */
 export const savedAccess = (p: Pick<Project, "recipe">) => accessOf(p.recipe);

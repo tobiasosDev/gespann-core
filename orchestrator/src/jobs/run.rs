@@ -893,7 +893,19 @@ async fn key_plan(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<KeyPlan> {
 
 /// False when the policy failure ended this run. The server's durable publication queue
 /// reports its saved result, even if the server was unreachable throughout the decision.
-pub(super) async fn key_preflight(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<bool> {
+pub(super) async fn key_preflight(cx: &Cx<'_>, p: &Project, run: &Run, started: bool) -> Result<bool> {
+    // A test an older worker started has its keys already, handed out the old way, and no journaled plan.
+    // Deciding now could end a running test for a policy that never applied to it: keep the old way, also
+    // for a repair attempt.
+    if started && cx.ctx.db.step_get(cx.job.id, "keys.plan")?.is_none() {
+        let why = "the test was started by an older worker".to_string();
+        let plan = if run.fork || cx.ctx.db.access_keys(p.id)?.is_empty() { KeyPlan::Empty } else { KeyPlan::Legacy { why: why.clone() } };
+        if matches!(plan, KeyPlan::Legacy { .. }) {
+            cx.log(&legacy_line(&why));
+        }
+        cx.ctx.db.step_put(cx.job.id, "keys.plan", &serde_json::to_string(&plan)?)?;
+        return Ok(true);
+    }
     let KeyPlan::Blocked { reason } = key_plan(cx, p, run).await? else { return Ok(true); };
     let verdict = json!({"verdict":"BLOCKED", "summary":reason, "checks":[{"expect":"Read project key policy", "result":"blocked", "observed":reason}], "proof":[]});
     let judged = json!({"outcome":"BLOCKED", "problems":[], "verdict":verdict});

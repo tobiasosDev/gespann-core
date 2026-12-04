@@ -76,6 +76,8 @@ Store test keys with small budgets, and treat every key the approved list grants
 
 A run without stored keys makes no policy request. With keys, the worker has up to 10 seconds to decide before taking a sandbox. If it cannot read the policy, the run ends BLOCKED with no sandbox time. Use Rerun on the run page, comment `/gespann test` on the PR, or use MCP `rerun`. A permission error names the permission to fix. There is no automatic rerun.
 
+gespann reads only the `access` part of the deciding `.gespann/verify.yml` (or saved list). A field it does not know elsewhere in the recipe changes nothing, so a recipe written for a newer runner decides like the same recipe without that field. An entry inside `access` with a field or preset this server does not know grants nothing; if the change touches that service, it is withheld as below. If the deciding recipe cannot be read at all (invalid YAML, or an `access` part that is not a list of entries), that is not an outage: the run gets no project keys and goes on, and the reason names the file, the branch and the error with the fix, "Correct .gespann/verify.yml on <branch>". A pull request that repairs the file is tested as usual.
+
 When the policy withholds a stored key for a service this change touches, the service runs as a fake. That limitation stays in the verdict after a repair or a comparison with the base. A real failure still counts as FAIL. A change outside the withheld service's paths can pass.
 
 ## Recorded answers: gespann's proxy for HTTP APIs

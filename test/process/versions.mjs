@@ -427,6 +427,87 @@ for (const [row, grant, path, attempts, expected] of cases) {
   }
 }
 
+// The default branch's recipe as a server older or newer than the runner reads it. The server reads only `access`:
+// a field it does not know elsewhere changes nothing. A recipe it cannot read is a decision: no key, the run goes
+// on, and a touched keyed service ends BLOCKED with what to correct, never "Rerun".
+const broken = "version: 1\naccess: [\n";
+const otherList = [{ name: "SHOP_KEY", about: "Shop", paths: ["other.html"] }];
+const unreadCases = [
+  ["the default branch's list", approved, null, "PASS"],
+  ["the same list with a top-level field this server does not know", approved + "futureField: 1\n", null, "PASS"],
+  ["invalid YAML on the default branch; the PR repairs it and touches the keyed service", broken, approved, "BLOCKED"],
+  ["invalid YAML on the default branch; the PR repairs it and touches no keyed service", broken, recipe + `access: ${JSON.stringify(otherList)}\n`, "PASS"],
+];
+for (const [row, onMain, atHead, expected] of unreadCases) {
+  test(`committed recipe: ${row}`, { timeout: 120_000 }, async (t) => {
+    const requested = atHead?.includes("other.html") ? otherList : [{ name: "SHOP_KEY", about: "Shop", paths: ["cart.html"] }];
+    const w = await world(t, {
+      accessRecipe: onMain, headRecipe: atHead ?? undefined, outcomes: [checked("PASS", passed)],
+      seed(db, project) { db.updateProject(project, { recipe: recipe + `access: ${JSON.stringify(requested)}\n` }); },
+      finishVerdict: (keys, verdict) => runPrepare(NEW, keys, requested, verdict).result,
+    });
+    await w.server();
+    await w.gh.send(w.origin);
+    await until(() => w.job(), "queued run");
+    await w.worker();
+    const job = await until(() => w.job()?.finished && w.job(), "finished run", 110_000);
+    const run = w.run();
+    assert.equal(run.outcome, expected, job.log);
+    assert.equal(w.sb.testers.length, 1, "the PR is tested");
+    const file = w.sb.prepares[0].access;
+    assert.deepEqual(file.policy.grant, onMain === broken ? [] : ["SHOP_KEY"]);
+    assert.deepEqual(Object.keys(file.keys), file.policy.grant);
+    if (onMain !== broken) return;
+    assert.match(file.policy.instruction, /^gespann could not read the access list in \.gespann\/verify\.yml on main: not valid YAML: .+\. This run gets no project keys\. Correct \.gespann\/verify\.yml on main, or a project manager who read this commit comments \/gespann test \w+ with access on the PR/);
+    const { verdict } = JSON.parse(run.verdict);
+    assert.deepEqual(JSON.parse(readFileSync(join(w.dir, "runs", String(run.id), "verdict.json"))), verdict);
+    const reason = "The service ran as a fake. gespann could not read the access list in .gespann/verify.yml on main: not valid YAML";
+    const blocked = verdict.checks.filter((c) => c.result === "blocked");
+    assert.equal(blocked.length, expected === "BLOCKED" ? 1 : 0, JSON.stringify(verdict));
+    if (expected !== "BLOCKED") return;
+    assert.ok(blocked[0].observed.startsWith(reason), blocked[0].observed);
+    assert.match(blocked[0].observed, /Correct \.gespann\/verify\.yml on main/);
+    assert.doesNotMatch(run.verdict, /Rerun|repository unavailable/);
+    await until(() => w.gh.comments.some((c) => c.includes(reason)), "published comment");
+    assert.ok([...w.gh.checks.values()].some((c) => JSON.stringify(c.output).includes(reason)), "the check names the reason");
+  });
+}
+
+// A test running when the worker is upgraded (or rolled back) goes on: the next worker re-attaches to the same
+// tester and keeps its verdict. A test an older worker started keeps the keys it handed out the old way, also
+// for a repair attempt, and the new worker does not ask for the policy again.
+for (const [order, outage] of [[["old", "new"], true], [["old", "new"], false], [["new", "old"], true]]) {
+  test(`worker ${order.join(" → ")} while the tester runs, policy source ${outage ? "answering 503" : "healthy"}`, { skip: missing, timeout: 150_000 }, async (t) => {
+    let down = false;
+    const binary = (which) => (which === "old" ? OLD_WORKER : undefined);
+    const w = await world(t, { outcomes: ["BLOCKED", "PASS"], hold: [0], accessRecipe: approved, policyDown: () => down && 503 });
+    await w.server();
+    await w.gh.send(w.origin);
+    await until(() => w.job(), "queued run");
+    const first = await w.worker({ binary: binary(order[0]) });
+    await until(() => w.sb.testers.length === 1, "the first tester to run", 60_000);
+    assert.deepEqual(await first.stop("SIGTERM"), [0, null]);
+    const tester = w.sb.testers[0];
+    const polls = tester.polls;
+    const reads = w.gh.policyReads;
+    down = outage;
+    await w.worker({ binary: binary(order[1]) });
+    await until(() => tester.polls > polls, "the next worker to poll the same tester", 30_000);
+    tester.released = true;
+    const job = await until(() => w.job()?.finished && w.job(), "finished run", 110_000);
+    assert.equal(job.status, "done", job.log);
+    assert.equal(w.run().outcome, "PASS", job.log);
+    assert.equal(w.sb.testers.length, 2, "the same tester, then one after the repair");
+    assert.doesNotMatch(job.log, /could not read which keys/);
+    if (order[0] === "old") {
+      assert.equal(w.gh.policyReads, reads, "the new worker does not decide again");
+      assert.match(job.log, /key rules from the pull request still apply in this run: the test was started by an older worker/);
+      // The repair attempt gets the keys the way the older worker handed them out.
+      assert.deepEqual(w.sb.prepares[1].access, { SHOP_KEY: "GESPANN_FIXTURE_SHOP", OTHER_KEY: "GESPANN_FIXTURE_OTHER" });
+    }
+  });
+}
+
 test("superseding a run interrupts an in-flight policy read", { timeout: 45_000 }, async (t) => {
   const w = await world(t, { outcomes: [], accessRecipe: approved, policyDown: () => new Promise(() => {}) });
   await w.server();

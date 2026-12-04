@@ -229,7 +229,7 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
                         }
                         if cx.stopped() {
                             ctx.db.cancel_unstarted(job)?;
-                        } else if !run::key_preflight(cx, p, &run).await? {
+                        } else if !run::key_preflight(cx, p, &run, false).await? {
                             return Ok(Flow::Done);
                         } else {
                             ctx.db.preflight_ready(job, &run.head, revision, checked_at, note.map(|line| cx.public(&line)).as_deref())?;
@@ -268,7 +268,7 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
                 crate::codex::check_fork_endpoint(ctx, true)?;
             }
             // Old queue entries and takeovers may precede the current preflight.
-            if !cx.stopped() && !run::key_preflight(cx, p, &run).await? {
+            if !cx.stopped() && !run::key_preflight(cx, p, &run, started).await? {
                 return Ok(Flow::Done);
             }
             let admitted = admit(cx).await;
