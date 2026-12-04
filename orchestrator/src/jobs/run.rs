@@ -24,7 +24,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -406,7 +406,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                     match (settled.as_ref().filter(|_| second.retest), second.judged.as_ref()) {
                         // The second test ran only what the copy blocked: the result is both tests' together.
                         (Some(s), Some(judged)) => {
-                            let merged = merge_settled(&s.verdict, judged);
+                            let merged = with_flag_notes(a.judged.as_ref(), Some(judged), merge_settled(&s.verdict, judged));
                             let outcome = merged["outcome"].as_str().unwrap_or("FAIL").to_string();
                             cx.note("a2.log.merged", &format!("verdict: {outcome}, both tests together")).await;
                             let (from, to, verdict) = (&format!("{first_dir}/out"), &format!("{again_dir}/out"), &merged["verdict"]);
@@ -422,8 +422,10 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                         _ => {
                             // A failure the first test found stays in the result, with its screenshots.
                             let combined = a.judged.as_ref().zip(second.judged.as_ref()).and_then(|(f, s)| combine(f, s));
+                            let first_judged = a.judged.take();
                             a = second;
-                            if let Some((judged, carried)) = combined {
+                            a.judged = a.judged.take().map(|j| with_flag_notes(first_judged.as_ref(), None, j));
+                            if let Some((judged, carried)) = combined.map(|(j, c)| (with_flag_notes(first_judged.as_ref(), a.judged.as_ref(), j), c)) {
                                 cx.log(&format!("verdict: FAIL, the second test ended {} but the first one found a fault in the change", a.outcome));
                                 let (from, to, files, verdict) = (&format!("{dir}/out"), &format!("{again_dir}/out"), &carried, &judged);
                                 // Once: after a takeover the sandbox's proof may already be gone.

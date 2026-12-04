@@ -221,6 +221,18 @@ test("MCP: a run with merge conflicts tells the agent to update the branch; it i
   assert.match(review, /`9999999` does not merge onto `main`/);
 });
 
+test("MCP: a flag never switched on is an issue with its fix", async () => {
+  const { db, tobi, shop, call } = setup();
+  const { token } = db.createToken(tobi.id, "x");
+  const run = db.createRun({ project_id: shop, pr: 9, title: "Cart", head: "8".repeat(40), base: "b".repeat(40), base_ref: "main", token: "6".repeat(32) });
+  const judged = { outcome: "BLOCKED", problems: [], verdict: { verdict: "PASS", summary: "The cart loads.", checks: [{ expect: "the cart loads", observed: "ok", result: "pass", proof: ["cart.png"] }], flags: [{ flag: "new-cart", tested: false, why: "no switch" }], untestedFlags: ["new-cart"], proof: ["cart.png"] } };
+  db.updateRun(run, { status: "done", outcome: "BLOCKED", verdict: JSON.stringify(judged) });
+  const r = (await call(token, "get_run", { repo: "acme/shop", pr: 9 })).structuredContent;
+  assert.deepEqual(r.issues, [
+    { kind: "flag_untested", text: "Feature flag new-cart was never switched on in the test copy, and no exception quoting the diff applies", observed: "no switch", fix: "add a flags.switch command to the recipe that switches new-cart on the copy" },
+  ]);
+});
+
 test("MCP: a user never reads runs of projects they cannot see", async () => {
   const { db, tobi, foreign, call } = setup();
   const { token } = db.createToken(tobi.id, "x");

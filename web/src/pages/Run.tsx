@@ -543,6 +543,28 @@ export function Run({ id }: { id: number }) {
         </Section>
       )}
 
+      {/* Flags never switched on, without a valid exception: they keep the run from passing (untestedFlags in src/verify/verdict.ts). */}
+      {v?.untestedFlags?.length ? (
+        <Section icon={<Flag className="size-4" />} title={v.untestedFlags.length === 1 ? "Feature flag never switched on" : "Feature flags never switched on"} count="blocks the result">
+          {v.untestedFlags.map((flag) => (
+            <p key={flag} className="pb-1 pl-6.5 text-small">
+              <Mono>{flag}</Mono>: {v.flags?.find((f) => f.flag === flag)?.why ?? "not tested"}.{" "}
+              <span className="text-muted-foreground">Missing in the test copy: add a flags.switch command to the recipe that switches {flag} on the copy.</span>
+            </p>
+          ))}
+        </Section>
+      ) : null}
+
+      {r.verdict?.flagNotes?.length ? (
+        <Section icon={<Flag className="size-4" />} title={r.verdict.flagNotes.length === 1 ? "Note on feature flags" : "Notes on feature flags"} count="does not change the result">
+          {r.verdict.flagNotes.map((n) => (
+            <p key={n} className="pb-1 pl-6.5 text-small text-muted-foreground">
+              {n}
+            </p>
+          ))}
+        </Section>
+      ) : null}
+
       {loose.length > 0 && (
         <Section icon={<Image className="size-4" />} title="Other screenshots" count={loose.length}>
           {items.map((it) =>
