@@ -122,6 +122,26 @@ services:
   }
 });
 
+test("a surviving stdout writer cannot hide the service leader's exit", async (t) => {
+  const c = context(t);
+  const web = await server(t, (_, res) => res.end("healthy"));
+  const r = parseRecipe(recipe(web, `  readiness:
+    - {name: Worker, url: ${web}/health}
+services:
+  - name: Worker
+    run: 'touch "$GESPANN_WORK/ready"; while [ ! -f "$GESPANN_WORK/up" ]; do sleep 0.02; done; sleep 15 & echo FATAL >&2; exit 3'
+    ready: 'test -f "$GESPANN_WORK/ready"'
+`).replace('touch "$GESPANN_WORK/up"', 'touch "$GESPANN_WORK/up"; sleep 0.2'));
+  const p = await prepare(c, r);
+  const f = await finish(c, r, 0);
+  assert.equal(p.ok, false);
+  assert.deepEqual(p.prepareFailure, {
+    stage: "readiness", name: "Worker", url: `${web}/health`, code: "service-exited",
+    reason: "background service exited before testing (exit 3)", logTail: "FATAL",
+  });
+  assert.equal(f.outcome, "BLOCKED");
+});
+
 test("a noisy service that crashes past the log limit still reports its last lines", async (t) => {
   const limits = { ...serviceLog };
   Object.assign(serviceLog, { bytes: 256 * 1024, headBytes: 16 * 1024 });
@@ -145,13 +165,14 @@ services:
   assert.ok(log.trimEnd().endsWith("FATAL: database connection refused"), "the end of the log is kept");
 });
 
-test("a background command's log holds its last line by the time the command has ended", async (t) => {
+test("a short crash drains its final line and reports the leader's exit status", async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gespann-log-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (let i = 0; i < 4; i++) {
     const file = join(root, `run-${i}.log`);
-    const child = spawn("bash", loggedCommand('echo "FATAL: database connection refused" >&2; exit 3', file), { stdio: "ignore" });
-    const status = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+    const child = spawn("bash", loggedCommand('echo "FATAL: database connection refused" >&2; exit 3', file), { stdio: ["ignore", "pipe", "ignore"] });
+    child.stdout.resume();
+    const status = await new Promise<number | null>((resolve) => child.on("close", resolve));
     assert.equal(status, 3, "the command's own status");
     assert.equal(existsSync(file) ? readFileSync(file, "utf8") : "", "FATAL: database connection refused\n", `run ${i + 1}`);
   }

@@ -2,6 +2,7 @@ import { localSpan, snapshotTimings } from "./timings.ts";
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { Socket } from "node:net";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { matchesAny } from "../glob.ts";
@@ -518,14 +519,10 @@ process.stdin.on("data", (chunk) => {
 });
 process.stdin.on("error", () => {});`;
 
-/**
- * `bash` arguments that run `command` with its output drained into `file`. They end only once the
- * drain wrote the end of the output (a pipeline: bash waits for both sides, also bash 3.2, which
- * cannot wait for a process substitution), with the command's status or its signal.
- */
+/** The group leader becomes the service itself. Its log reader can outlive it when a descendant
+ * inherits the output. Only the reader inherits the original stdout, which closes after drain. */
 export function loggedCommand(command: string, file: string): string[] {
-  const bounded = 'exec 2>/dev/null; bash -c "$1" 2>&1 | "$2" -e "$3" "$4" "$5" "$6"; s=${PIPESTATUS[0]}; ' +
-    'if [ "$s" -gt 128 ]; then trap - "$((s - 128))"; kill -"$((s - 128))" "$$"; fi; exit "$s"';
+  const bounded = 'exec bash -c "$1" > >("$2" -e "$3" "$4" "$5" "$6") 2>&1';
   const limits = [String(serviceLog.bytes), String(Math.min(serviceLog.headBytes, serviceLog.bytes))];
   return ["-c", bounded, "gespann-log", command, process.execPath, LOG_DRAIN, file, ...limits];
 }
@@ -535,8 +532,11 @@ function background(ctx: RunContext, name: string, command: string): ChildProces
   const up = localSpan(ctx.work, "Prepare step", scrub(name));
   const file = join(ctx.work, `${stepFileName(name)}.log`);
   const fd = openSync(file, "a");
-  const child = spawn("bash", loggedCommand(command, file), { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", fd, fd] });
+  const child = spawn("bash", loggedCommand(command, file), { cwd: ctx.root, env: env(ctx), detached: true, stdio: ["ignore", "pipe", fd] });
   closeSync(fd);
+  // A healthy service and its logger stay up after the prepare CLI exits.
+  child.stdout.resume();
+  if (child.stdout instanceof Socket) child.stdout.unref();
   child.on("error", (error) => log(ctx, `✗ ${name}: ${error.message}`));
   child.unref();
   up(!!child.pid);
@@ -695,7 +695,7 @@ async function startService(ctx: RunContext, state: State, watched: WatchedServi
   return canServe() ? `service "${s.name}" was not ready within ${s.readyTimeout} s` : `service "${s.name}" stopped before it was ready (log ${join(ctx.work, `${stepFileName(s.name)}.log`)})`;
 }
 
-function serviceFailure(ctx: RunContext, r: Recipe, watched: WatchedService[]): PrepareFailure | undefined {
+async function serviceFailure(ctx: RunContext, r: Recipe, watched: WatchedService[]): Promise<PrepareFailure | undefined> {
   const stopped = watched.find(({ child, proxyLog }) => {
     if (child.signalCode !== null) return true;
     if (child.exitCode !== null) return child.exitCode !== 0 || proxyLog !== undefined;
@@ -703,6 +703,20 @@ function serviceFailure(ctx: RunContext, r: Recipe, watched: WatchedService[]): 
   });
   if (!stopped) return undefined;
   const { name, child, proxyLog } = stopped;
+  // The exit is already authoritative. Give the drain time to write the last buffered bytes,
+  // but never wait for a descendant that kept the pipe open.
+  const drain = child.stdout;
+  if (!proxyLog && drain && !drain.readableEnded && !drain.destroyed) {
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        drain.off("close", done);
+        resolve();
+      };
+      const timer = setTimeout(done, DRAIN_MS);
+      drain.once("close", done);
+    });
+  }
   const declared = r.env.readiness?.find((check) => check.name === name);
   const address = declared?.url ? expand(declared.url, env(ctx)) : "";
   const url = httpUrl(address) ?? tcpUrl(address);
@@ -765,7 +779,7 @@ async function checkReadiness(ctx: RunContext, r: Recipe, watched: WatchedServic
     }
     origins.add(allowed.origin);
   }
-  const stopped = serviceFailure(ctx, r, watched);
+  const stopped = await serviceFailure(ctx, r, watched);
   if (stopped) return stopped;
   const until = performance.now() + READINESS_MS;
   const checks: Promise<PrepareFailure | undefined>[] = targets.map(async (target): Promise<PrepareFailure | undefined> => {
@@ -787,7 +801,7 @@ async function checkReadiness(ctx: RunContext, r: Recipe, watched: WatchedServic
     })());
   }
   const results = await Promise.all(checks);
-  return serviceFailure(ctx, r, watched) ?? results.find((failure) => failure !== undefined);
+  return await serviceFailure(ctx, r, watched) ?? results.find((failure) => failure !== undefined);
 }
 
 function readinessMessage(failure: PrepareFailure): string {
@@ -877,7 +891,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   for (const s of r.services) {
     const error = await startService(ctx, state, watched, s);
     if (error) {
-      const stopped = serviceFailure(ctx, r, watched);
+      const stopped = await serviceFailure(ctx, r, watched);
       return stopped ? failReadiness(stopped) : fail(error);
     }
   }
@@ -931,7 +945,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   const mirrorSpan = viewports.length > 1 && httpUrl(url) ? localSpan(ctx.work, "Readiness", "Viewport mirror") : null;
   const mirror = mirrorSpan ? await mirrorUp(ctx, state, url, viewports) : undefined;
   mirrorSpan?.(!!mirror);
-  const stopped = serviceFailure(ctx, r, watched);
+  const stopped = await serviceFailure(ctx, r, watched);
   if (stopped) return failReadiness(stopped);
   for (const { name, child } of watched) {
     if (child.exitCode === 0) log(ctx, `✓ ${name} exited successfully`);
