@@ -355,7 +355,7 @@ export function ciStep(c: OtherChecks, ageMs: number): CiStep {
   return c.ignored?.length ? { kind: "go", note: `the required upstream checks passed; optional checks did not hold the run (${names(c.ignored)})` } : { kind: "go" };
 }
 
-const UNREAD_ACTION = "gespann starts a new test of this commit by itself once it can read all of them and they passed, while the commit is still the PR's head and target and the draft and fork rules allow it. It looks about once a minute. A `/gespann test` comment requests a new test, which also waits for CI first.";
+const UNREAD_ACTION = "gespann starts a new test of this commit by itself once it can read all of them and they passed, while the commit is still the PR's head and target and the draft and fork rules allow it. It looks about once a minute. It needs the GitHub App's read access to both check runs and commit statuses for that. A `/gespann test` comment requests a new test, which also waits for CI first.";
 
 async function ciSkipCheck(d: ReportDeps, p: Project, run: Run, history = true): Promise<Parameters<Github["updateCheck"]>[3] | undefined> {
   const reason = run.error;
@@ -382,7 +382,7 @@ const SUPERSEDED = { status: "completed", conclusion: "neutral", title: "Superse
 async function finalSkipCheck(d: ReportDeps, p: Project, run: Run, checkId: number, history: boolean): Promise<Parameters<Github["updateCheck"]>[3] | null> {
   const newer = d.db.sql.prepare("select check_run_id from runs where project_id = ? and pr = ? and head = ? and id > ?").all(p.id, run.pr, run.head, run.id) as { check_run_id: number | null }[];
   if (newer.some((n) => n.check_run_id === checkId)) return null; // the newer test owns this check now
-  if (newer.length) return SUPERSEDED;
+  if (newer.some((n) => n.check_run_id !== null)) return SUPERSEDED; // only when there is a newer check to point at
   const hold = d.db.hold(p.id, run.pr);
   const skip = await ciSkipCheck(d, p, run, history);
   if (hold?.approved_head === run.head && hold.approved_by) {
@@ -441,7 +441,7 @@ async function drainCheckWrite(d: ReportDeps, id: number): Promise<void> {
   await (run && p ? withPrLock(p, run.pr, write) : write());
 }
 
-/** Both CI sources were read in full. A replacement of an unreadable-CI skip needs that before it counts CI as green. */
+/** Both CI sources were read in full. The recovery sweep needs that before it replaces an unreadable-CI skip. */
 export const completeRead = (c: OtherChecks) => c.complete ?? (c.statuses && c.checkRuns !== false);
 
 export const unreadCiSkip = (r: Run) => r.outcome === "SKIP" && r.ci_failed === null && r.error?.startsWith("could not read the PR's other checks") === true;
@@ -491,12 +491,6 @@ async function readOtherChecks(d: ReportDeps, p: Project, run: Run): Promise<Oth
   }
 }
 
-/** An automatic test of the same head and target right after a skip for unreadable CI: the recovery's replacement. */
-function replacesUnreadSkip(d: ReportDeps, run: Run): boolean {
-  const before = d.db.sql.prepare("select * from runs where project_id = ? and pr = ? and id < ? order by id desc limit 1").get(run.project_id, run.pr, run.id) as Run | undefined;
-  return run.automatic === 1 && !!before && before.head === run.head && before.base_ref === run.base_ref && unreadCiSkip(before);
-}
-
 /**
  * Sent by workers that save BLOCKED and the failed checks' identities from a CI skip. A worker without it
  * gets the legacy handler: the server applies the wait or the skip under the worker's claim.
@@ -520,10 +514,6 @@ export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run):
     unread = (err as Error).message.slice(0, 200);
     pageLimit = err instanceof GithubCiPageLimit;
     if (err instanceof GithubRateLimited) retryAt = err.retryAt;
-  }
-  if (checks && !completeRead(checks) && replacesUnreadSkip(d, run)) {
-    unread = "GitHub did not return all of the PR's check runs and commit statuses";
-    checks = null;
   }
   const now = Date.now();
   const age = now - created;

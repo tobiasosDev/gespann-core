@@ -742,7 +742,7 @@ test("ci recovery (unreadable CI): the skip is tested once its checks can be rea
   assert.equal(t.db.runsOfPr(1, 4).length, 2, "a later sweep starts nothing more");
 });
 
-test("ci recovery (unreadable CI): a read missing one source is not green, in the sweep and at the replacement's admission", async () => {
+test("ci recovery (unreadable CI): a read missing one source is not green for the sweep", async () => {
   const t = skipAfterHour(UNREAD);
   assert.equal(await t.ask(), "skipped");
   // Check runs green; commit statuses refused (a hidden red Buildkite status, say).
@@ -752,16 +752,18 @@ test("ci recovery (unreadable CI): a read missing one source is not green, in th
   assert.equal(t.db.runsOfPr(1, 4).length, 1, "an incomplete read starts nothing");
   t.setChecks({ ...none, passed: ["build"], complete: true });
   await recoverCiSkippedRuns(t.deps, 0);
-  const replacement = t.db.runsOfPr(1, 4)[0]!;
-  assert.notEqual(replacement.id, t.id);
-  const job = t.db.jobOfRun(replacement.id)!;
+  assert.equal(t.db.runsOfPr(1, 4).length, 2, "a complete green read starts the replacement");
+});
+
+test("ci stage: a run of the same head after an unreadable-CI skip keeps the ordinary rule when the app may not read commit statuses", async () => {
+  const t = skipAfterHour(UNREAD);
+  assert.equal(await t.ask(), "skipped");
+  // A label, ready-for-review or reopen event queues an automatic run of the same head and target.
+  const again = t.db.createRun({ project_id: 1, pr: 4, title: "t", head: "h", base: "b", base_ref: "main", token: "2".repeat(32), automatic: true });
+  const job = t.db.job(t.db.enqueue(1, "run", again))!;
   startJob(t.db, job.id);
-  t.setChecks(partial);
-  const admit = () => awaitChecks(t.deps, t.db.job(job.id)!, t.db.project(1)!, t.db.run_(replacement.id)!, () => {});
-  assert.equal(await admit(), "later", "no sandbox on an incomplete read");
-  startJob(t.db, job.id);
-  t.setChecks({ ...none, passed: ["build"], complete: true });
-  assert.equal(await admit(), "go");
+  t.setChecks({ ...none, passed: ["build"], statuses: false, complete: false });
+  assert.equal(await awaitChecks(t.deps, t.db.job(job.id)!, t.db.project(1)!, t.db.run_(again)!, () => {}), "go", "tested on check runs alone, as before");
 });
 
 test("ci stage: an ordinary run still goes when the app may not read commit statuses", async () => {
@@ -819,6 +821,22 @@ test("ci recovery: a check retry leaves a newer test of the head alone and write
   assert.equal(t.updates.at(-1)?.conclusion, "neutral");
   assert.equal(pulls, 0, "no PR read");
   assert.equal(comments, 0, "no PR comment");
+  assert.deepEqual(checkWrites(t.db), []);
+});
+
+test("ci recovery: a newer run that was cancelled before it got a check does not mark the old check superseded", async () => {
+  const t = setup({ ...none, failed: ["build"] });
+  const github = t.deps.github();
+  const write = github.updateCheck;
+  github.updateCheck = async () => { throw new GithubError(503, "unavailable"); };
+  assert.equal(await t.ask(), "skipped");
+  const newer = t.db.createRun({ project_id: 1, pr: 4, title: "t", head: "h", base: "b", base_ref: "main", token: "3".repeat(32) });
+  t.db.updateRun(newer, { status: "cancelled" });
+  github.updateCheck = write;
+  due(t.db);
+  await drainRunPublications(t.deps);
+  assert.notEqual(t.updates.at(-1)?.title, "Superseded by a newer test", "there is no newer check to point at");
+  assert.equal(t.updates.at(-1)?.conclusion, "skipped");
   assert.deepEqual(checkWrites(t.db), []);
 });
 
