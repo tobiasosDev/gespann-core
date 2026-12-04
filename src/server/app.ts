@@ -30,7 +30,7 @@ import { appManifest, CHECK_NAME, convertManifest, Github, githubUnavailable, ty
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, servesMacos, unservedBy } from "./internal.ts";
-import { publishRun } from "./jobs.ts";
+import { completeRead, publishRun, unreadCiSkip } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
 import { mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
@@ -1821,11 +1821,14 @@ export async function recoverCiSkippedRuns(d: AppDeps, after: number): Promise<n
     const p = d.db.project(run.project_id);
     if (!p) continue;
     await withPrLock(p, run.pr, () => retryRunSnapshot(async () => {
-      const before = await readRunSnapshot(d, p, run.pr);
+      // CI first: it honours the installation's rate-limit cooldown, and red or running CI needs no PR read.
       const checks = await d.github().otherChecks(p.installation_id, p.repo, run.head, d.db, run.base_ref, d.db.ciRevision(p.repo_id, run.head));
       if (checks.pending.length || checks.failed.length) return;
       const failed = failedCiChecks(run);
-      if (!failed.length || !failed.every((check) => recovered(checks, check))) return;
+      // A skip because CI could not be read has no failed check to wait for: a complete read of both sources, all green.
+      const unread = !failed.length && unreadCiSkip(run);
+      if (unread ? !completeRead(checks) : !failed.length || !failed.every((check) => recovered(checks, check))) return;
+      const before = await readRunSnapshot(d, p, run.pr);
       if (!sameRepository(p, before) || before.state !== "open") return;
       const project = d.db.project(p.id);
       if (!project?.active || project.setup !== "ready" || !project.recipe) return;

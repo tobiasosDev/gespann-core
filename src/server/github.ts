@@ -67,7 +67,7 @@ export class GithubRateLimited extends Error {
   }
 }
 
-function isRateLimit(err: GithubError): boolean {
+export function isRateLimit(err: GithubError): boolean {
   const { status, headers, message } = err;
   return status === 429 || (status === 403 && (headers?.has("retry-after") || headers?.get("x-ratelimit-remaining") === "0" || /rate limit|abuse detection/i.test(message)));
 }
@@ -83,6 +83,9 @@ function retryTime(headers: Headers | undefined, now: number): number {
   if (/^\d+$/.test(retry)) return now + Number(retry) * 1000;
   return Date.parse(retry) || 0;
 }
+
+/** When GitHub says a rate-limited request may be sent again; 0 when it does not say. */
+export const rateLimitUntil = (err: GithubError, now: number): number => Math.max(resetTime(err.headers), retryTime(err.headers, now));
 
 const CI_CACHE_MS = 20_000;
 const CI_CACHE_LIMIT = 1_000;

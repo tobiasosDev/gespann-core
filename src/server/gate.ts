@@ -39,6 +39,7 @@ export const matchesPull = (run: Pick<Run, "head" | "base_ref">, pr: Pick<PullRe
 export const automaticTestAllowed = (db: Db, p: Project, pr: PullRequest) => !offTarget(p, pr) && (!pr.draft || db.hold(p.id, pr.number)?.held === 1);
 
 export async function neutralizeObsoleteCheck(d: Pick<GateDeps, "db" | "github">, p: Project, run: Run, reason: string): Promise<void> {
+  d.db.dropCheckWrite(run.id); // the neutral check replaces a CI skip's pending write
   if (!run.check_run_id || approvedHead(d.db, p, run.pr, run.head)) return;
   await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, {
     status: "completed", conclusion: "neutral", title: "Test no longer applies", summary: `This test no longer applies because ${reason}.`,

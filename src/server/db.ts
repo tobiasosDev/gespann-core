@@ -298,6 +298,10 @@ create trigger if not exists ignore_duplicate_run_job before insert on jobs
 create table if not exists run_publications (
   run_id integer primary key references runs(id) on delete cascade,
   tries integer not null default 0, due text not null default '', error text);
+-- A finished CI skip's check that still needs its final write, by ID only. Older servers ignore it.
+create table if not exists run_check_writes (
+  run_id integer primary key references runs(id) on delete cascade,
+  check_id integer not null, tries integer not null default 0, due text not null default '', error text);
 create table if not exists webhook_deliveries (
   id text primary key, event text not null, body text, run_id integer references runs(id),
   tries integer not null default 0, due text default '', error text, created text not null default '');
@@ -592,6 +596,17 @@ export class Db {
             tries = case when due = '9999' then 0 else tries end,
             error = case when due = '9999' then null else error end,
             due = case when due = '9999' then '' else due end;
+      end`);
+    // A CI skip's check gets its own check-only write, queued in the transaction that ends the run, whoever ends it:
+    // the server for an older worker, or the worker under its job lease. A stale worker changes no run, so queues nothing.
+    this.sql.exec(`
+      drop trigger if exists queue_ci_skip_check;
+      create trigger queue_ci_skip_check after update of status on runs
+      when old.status != new.status and new.status = 'done' and new.outcome = 'SKIP' and new.verdict is null
+        and new.branch is null and new.check_run_id is not null
+        and (new.error glob 'the PR''s other checks failed first*' or new.error glob 'could not read the PR''s other checks*')
+      begin
+        insert into run_check_writes (run_id, check_id) values (new.id, new.check_run_id) on conflict do nothing;
       end`);
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
     if (!hcols.has("target_branch")) this.sql.exec("alter table holds add column target_branch text");
@@ -1484,6 +1499,46 @@ export class Db {
     });
   }
 
+  /** Publishes a finished run's check again; a holder of the older publication no longer owns it. */
+  republishRun(id: number): void {
+    this.run(`insert into run_publications (run_id, revision) values (?, 1) on conflict(run_id) do update set
+      revision = revision + 1, tries = tries + 1, due = case when due = '9999' then due else '' end`, id);
+  }
+
+  /** Writes a finished CI skip's check again soon, e.g. after a late progress write reopened it. */
+  queueCheckWrite(id: number, checkId: number): void {
+    this.run("insert into run_check_writes (run_id, check_id) values (?, ?) on conflict do update set due = '', tries = tries + 1", id, checkId);
+  }
+
+  hasCheckWrite(id: number): boolean {
+    return !!this.one("select 1 from run_check_writes where run_id = ?", id);
+  }
+
+  /** The check no longer shows the skip (e.g. it was neutralized as obsolete): nothing left to write. */
+  dropCheckWrite(id: number): void {
+    this.run("delete from run_check_writes where run_id = ?", id);
+  }
+
+  dueCheckWrites(): number[] {
+    return this.all<{ run_id: number }>("select run_id from run_check_writes where due <= ? order by due, run_id limit 20", now()).map((row) => row.run_id);
+  }
+
+  takeCheckWrite(id: number): { tries: number; check_id: number } | undefined {
+    return this.one("update run_check_writes set tries = tries + 1, due = ? where run_id = ? and due <= ? returning tries, check_id", new Date(Date.now() + 120_000).toISOString(), id, now());
+  }
+
+  ownsCheckWrite(id: number, tries: number): boolean {
+    return !!this.one("select 1 from run_check_writes where run_id = ? and tries = ?", id, tries);
+  }
+
+  finishCheckWrite(id: number, tries: number): void {
+    this.run("delete from run_check_writes where run_id = ? and tries = ?", id, tries);
+  }
+
+  retryCheckWrite(id: number, tries: number, due: number, error: string): void {
+    this.run("update run_check_writes set due = ?, error = ? where run_id = ? and tries = ?", new Date(due).toISOString(), error.slice(0, 400), id, tries);
+  }
+
   retryRunPublication(id: number, tries: number, error: string, blocked: boolean): void {
     const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
     this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ? and due != '9999' and due > ?", blocked ? "9999" : new Date(Date.now() + delay).toISOString(), error, id, tries, now());
@@ -1557,7 +1612,8 @@ export class Db {
     return this.all<Run>(
       `select r.* from runs r join projects p on p.id = r.project_id
        where r.id > ? and r.status = 'done' and r.outcome = 'SKIP'
-       and (r.ci_failed is not null or (r.verdict is null and r.error glob 'the PR''s other checks failed first (*); gespann tests once they pass'))
+       and (r.ci_failed is not null or (r.verdict is null and (r.error glob 'the PR''s other checks failed first (*); gespann tests once they pass'
+         or r.error glob 'could not read the PR''s other checks for an hour (*)')))
        and p.source is null and p.active = 1 and p.setup = 'ready' and p.recipe is not null
        and not exists (select 1 from pulls c where c.project_id = r.project_id and c.pr = r.pr)
        and not exists (select 1 from runs n where n.project_id = r.project_id and n.pr = r.pr and n.id > r.id)

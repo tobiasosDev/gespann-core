@@ -807,6 +807,30 @@ test("internal API: an older worker can still wait for CI and skip a run", async
   assert.equal(gh.checks.at(-1)?.conclusion, "skipped");
 });
 
+test("a CI skip queues its check write only under the worker's job lease", async () => {
+  const { config, db, p, run, gh, call } = setup();
+  const jobId = db.enqueue(p, "run", run);
+  db.updateRun(run, { check_run_id: 31 });
+  startJob(db, jobId);
+  const writes = () => (db.sql.prepare("select run_id, check_id from run_check_writes").all() as { run_id: number; check_id: number }[]).map((w) => ({ ...w }));
+  // Another worker takes the job over while GitHub answers: the stale skip is neither saved nor written.
+  gh.otherChecks = async () => {
+    db.sql.prepare("update jobs set restarts = restarts + 1 where id = ?").run(jobId);
+    return { pending: [], failed: ["ci"], passed: [], statuses: true };
+  };
+  assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId })).body, { step: "go" });
+  assert.equal(db.run_(run)?.status, "queued");
+  assert.deepEqual(writes(), []);
+  assert.equal(gh.checks.length, 0);
+  // The worker that holds the lease saves the skip itself (as the orchestrator's skip_ci does): the check write comes with it.
+  db.sql.prepare("update runs set status = 'done', outcome = 'SKIP', finished = ?, error = ?, ci_failed = ? where id = ? and status = 'queued'")
+    .run(new Date().toISOString(), "the PR's other checks failed first (ci); gespann tests once they pass", JSON.stringify(["ci"]), run);
+  assert.deepEqual(writes(), [{ run_id: run, check_id: 31 }]);
+  await drainRunPublications({ config, db, github: () => gh as unknown as Github });
+  assert.equal(gh.checks.at(-1)?.conclusion, "skipped");
+  assert.deepEqual(writes(), []);
+});
+
 test("a legacy CI response cannot defer a job adopted while GitHub answered", async () => {
   const { db, p, run, gh, call } = setup();
   const jobId = db.enqueue(p, "run", run);
