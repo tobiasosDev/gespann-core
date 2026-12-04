@@ -316,7 +316,8 @@ test("a setup's list is approved without a click only with the current server an
     t.test(c.name, { timeout: 180_000 }, async (t) => {
       const roots = { old: OLD, new: NEW };
       const w = await world(t, {
-        outcomes: [],
+        // The setup saves a recipe with an access list, so it has something to approve.
+        outcomes: [], setupRecipe: approved,
         seed(db, project) {
           // A fresh installation: nothing added yet. The owner and a member can see the repository.
           db.sql.prepare("delete from projects where id = ?").run(project);
@@ -343,8 +344,8 @@ test("a setup's list is approved without a click only with the current server an
       // One click on the Setup page approves it.
       assert.ok(page.access_policy.proposed, JSON.stringify(page.access_policy));
       await api(read, "POST", `/projects/${id}/access-approve`, OWNER_SESSION, { token: page.access_policy.proposed.token });
-      const approved = w.sql.prepare("select access_recipe, access_origin, access_by from projects where id = ?").get(id);
-      assert.deepEqual([approved.access_recipe, approved.access_origin, approved.access_by], [p.recipe, "manager", 1]);
+      const clicked = w.sql.prepare("select access_recipe, access_origin, access_by from projects where id = ?").get(id);
+      assert.deepEqual([clicked.access_recipe, clicked.access_origin, clicked.access_by], [p.recipe, "manager", 1]);
     })));
 });
 

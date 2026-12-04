@@ -24,7 +24,8 @@ function verdict(outcome) {
  * `hostile`: the sandbox answers as code of an earlier pull request, running as the sandbox user, would to
  * make the worker believe an old runner is installed: the install and every version question say so.
  */
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, hostile = false } = {}) {
+/** `setupRecipe`: the recipe a new sandbox holds, which a setup saves for the project. */
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, hostile = false, setupRecipe = "version: 1" } = {}) {
   const execs = [];
   const processes = new Map();
   const boxes = new Map();
@@ -43,7 +44,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
     if (method === "GET" && path === "/info") return ok({ kind: "fixture", home: "/home/user", maxJobs, pollSeconds: 0 });
     if (method === "POST" && path === "/sandboxes") {
       const id = `box-${++nextBox}`;
-      boxes.set(id, new Map([["/home/user/gespann/project/verify.yml", Buffer.from("version: 1")]]));
+      boxes.set(id, new Map([["/home/user/gespann/project/verify.yml", Buffer.from(setupRecipe)]]));
       return ok({ id });
     }
     const match = path.match(/^\/sandboxes\/(box-\d+)(?:\/(.*))?$/);
