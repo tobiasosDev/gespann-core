@@ -1,7 +1,7 @@
 import { KeyRound } from "lucide-react";
 import { type ReactNode, useCallback, useState } from "react";
 import { api, ApiError, type AccessEntry, type AccessPolicyEntry, type AccessPolicyInfo } from "../api.ts";
-import { Badge, Button, Card, CardHeader, Empty, Input, Mono } from "./ui.tsx";
+import { Badge, Button, Card, CardHeader, Empty, Input, Mono, Notice } from "./ui.tsx";
 
 /**
  * The project's outside services (docs/access.md): each one the copy fakes, and the key that lets PRs
@@ -27,9 +27,9 @@ export function AccessCard({ projectId, entries, policy, branch, own, approves, 
   );
 }
 
-/** A state word in full-contrast text: the tinted warn and muted badges are too faint in light mode. */
+/** A state word in full-contrast text, shaped like a Badge but allowed to wrap on a phone (a long state never pushes the card wider). */
 function Chip({ children }: { children: ReactNode }) {
-  return <span className="inline-flex min-h-6 min-w-0 items-center rounded-full border border-border px-2.5 py-0.5 font-mono text-label font-medium text-foreground">{children}</span>;
+  return <span className="inline-flex min-h-6 min-w-0 items-center rounded-full border border-border bg-muted px-2.5 py-0.5 text-label font-semibold text-foreground">{children}</span>;
 }
 
 /** Where each key of a list may go, as the approval asks about it. */
@@ -136,13 +136,14 @@ function KeyPolicy({ projectId, policy, branch, approves, onChange }: { projectI
           <p className="text-body text-muted-foreground">Setup or a repair proposes this list. Runs keep the approved list until a project manager approves this one.{manager}</p>
           <PolicyEntries entries={policy.proposed.entries} compare={policy.entries ?? []} />
           {approves && (
-            <Button size="sm" className="justify-self-start" disabled={busy} onClick={() => void approve("proposed", policy.proposed!.token)}>
+            // One filled button per view: while a carried-over list waits for its confirmation, that is the step; the proposal follows it.
+            <Button size="sm" variant={carried && policy.confirm ? "outline" : "default"} className="justify-self-start" disabled={busy} onClick={() => void approve("proposed", policy.proposed!.token)}>
               Approve proposed list
             </Button>
           )}
         </div>
       )}
-      {error && <p className="text-body text-bad">{error}</p>}
+      {error && <Notice tone="bad">{error}</Notice>}
     </div>
   );
 }

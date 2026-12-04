@@ -15,7 +15,7 @@ const test = base.extend({
   }, { scope: "worker" }],
 });
 
-test("repository reader cannot add a project", async ({ page, context }) => {
+test("repository reader cannot add a project", async ({ page, context }, info) => {
   const demo = await startDemoServer({ role: "read" });
   try {
     await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
@@ -24,6 +24,17 @@ test("repository reader cannot add a project", async ({ page, context }) => {
     await expect(denied).toBeVisible();
     await expect(denied).toBeDisabled();
     await expect(page.getByRole("button", { name: "Add", exact: true })).toHaveCount(0);
+    // The longer label wraps below the repository name on a phone: no width scrolls sideways, in either theme.
+    for (const width of [375, 768, 1280, 1920]) {
+      for (const theme of ["light", "dark"]) {
+        await page.setViewportSize({ width, height: width === 375 ? 812 : width === 768 ? 1024 : 1080 });
+        await page.emulateMedia({ colorScheme: theme });
+        await expect(denied).toBeVisible();
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({ path: info.outputPath(`new-project-reader-${width}-${theme}.png`), fullPage: true, animations: "disabled" });
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+      }
+    }
   } finally {
     await demo.close();
   }

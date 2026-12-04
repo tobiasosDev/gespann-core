@@ -2,7 +2,7 @@ import { ExternalLink, Lock } from "lucide-react";
 import { useState } from "react";
 import { api, type RepoGroup, type Settings } from "../api.ts";
 import { PageState } from "../components/states.tsx";
-import { Button, Card, CardHeader, Input, LinkButton, Log } from "../components/ui.tsx";
+import { Button, Card, CardHeader, Input, LinkButton, Log, Notice } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { agentReady } from "./Settings.tsx";
 
@@ -67,7 +67,7 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
           </div>
         )
       )}
-      {addError && <p role="alert" className="mb-3 text-bad">{addError}</p>}
+      {addError && <Notice tone="bad" className="mb-3">{addError}</Notice>}
       <div className="space-y-4">
         {data?.groups.map((g) => (
           <Card key={g.installation}>
