@@ -1687,7 +1687,8 @@ const LOW_DISK: &str = "warning: the sandbox disk has less than 128 MiB free, ev
 /// folders are skipped. Also run when the job's slots are released, where a failure retires the sandbox.
 pub(super) async fn drop_proof(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
     cx.jr
-        .step("drop", || async move {
+        // One step per sandbox: a job that holds several cleans each of them.
+        .step(&format!("drop.{}", b.id), || async move {
             let (first, again) = gespann_ids(run);
             let root = q(&format!("{}/runs", b.gespann));
             let dirs = [first, again, base_id(run)].iter().map(|id| q(id)).collect::<Vec<_>>().join(" ");

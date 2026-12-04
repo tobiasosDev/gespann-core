@@ -152,6 +152,30 @@ for (const mode of MODES) test(`a flag switch that ${mode} keeps the result; a n
   assert.equal(body.includes("- Note: "), !!expected);
 });
 
+// A service's log readers share its group, so a `ps` that cannot answer must not hand the decision to the group.
+for (const ps of ["has no -p", "does not answer"] as const) test(`a flag switch notes a service that exited when ps ${ps}`, async () => {
+  const c = repo("orchestrator/src/sandbox/macos.rs");
+  const r = parseRecipe(recipe(ACCESS));
+  // A helper in the service's group outlives it, like the log readers do for a moment.
+  r.services.push({ name: "cache", run: "sleep 60 & echo $$ > cache.pid; exec sleep 60", ready: "test -s cache.pid", readyTimeout: 5 });
+  r.flags!.switch = 'kill "$(cat cache.pid)"';
+  assert.ok((await prepare(c, r, [], keysFile(c))).ok);
+  const bin = join(c.root, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "ps"), ps === "has no -p" ? "#!/bin/sh\necho 'ps: unrecognized option: p' >&2\nexit 1\n" : "#!/bin/sh\nexec sleep 5\n", { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  let switched;
+  try {
+    switched = await switchFlag(c, r, "new-cart", "on");
+  } finally {
+    process.env.PATH = path;
+  }
+  assert.ok(switched.output.includes("Note: While the command switching the feature flag new-cart on ran, cache (started by gespann) exited or restarted"), switched.output);
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "SKIP", summary: "nothing to test", checks: [], proof: [] }));
+  await finish(c, r, 1000);
+});
+
 test("a failed flag scan is named in the result", async () => {
   const c = repo("web/src/pages/Run.tsx");
   const r = parseRecipe(recipe(ACCESS));

@@ -505,7 +505,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
 
       {p.platform === "linux" && <KitsCard projectId={p.id} kits={p.kits} own={p.role === "manage"} onChange={reload} />}
 
-      <AccessCard projectId={p.id} entries={p.access} policy={p.access_policy} branch={p.default_branch} own={p.role === "manage"} focus={new URLSearchParams(location.search).get("access")} onChange={reload} />
+      <AccessCard projectId={p.id} entries={p.access} policy={p.access_policy} branch={p.default_branch} own={p.role === "manage"} approves={p.own} focus={new URLSearchParams(location.search).get("access")} onChange={reload} />
 
       {p.jobs.some((j) => j.kind !== "run") && (
         <details className="mt-6">

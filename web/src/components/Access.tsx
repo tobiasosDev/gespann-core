@@ -7,8 +7,9 @@ import { Badge, Button, Card, CardHeader, Empty, Input, Mono } from "./ui.tsx";
  * The project's outside services (docs/access.md): each one the copy fakes, and the key that lets PRs
  * changing its code test the real one. `focus` is the service a run page link points at. On top, the
  * approved list that decides which keys runs get and where they go, and a proposal waiting for a manager.
+ * `own`: may store and remove keys (the manage role); `approves`: may approve the list (the person who added the project).
  */
-export function AccessCard({ projectId, entries, policy, branch, own, focus, onChange }: { projectId: number; entries: AccessEntry[]; policy: AccessPolicyInfo; branch: string; own: boolean; focus: string | null; onChange: () => Promise<void> }) {
+export function AccessCard({ projectId, entries, policy, branch, own, approves, focus, onChange }: { projectId: number; entries: AccessEntry[]; policy: AccessPolicyInfo; branch: string; own: boolean; approves: boolean; focus: string | null; onChange: () => Promise<void> }) {
   const approved = new Set((policy.entries ?? []).map((e) => e.name));
   return (
     <Card id="access" className="mb-6 scroll-mt-6">
@@ -16,7 +17,7 @@ export function AccessCard({ projectId, entries, policy, branch, own, focus, onC
         title="Outside services"
         description="The copy fakes every service it cannot reach, so PRs are tested without real accounts. Store a key to test the real service on PRs that change its code; every other PR keeps the fake. A service behind the recording proxy replays recorded answers instead; its row says when its key is used."
       />
-      <KeyPolicy projectId={projectId} policy={policy} branch={branch} own={own} onChange={onChange} />
+      <KeyPolicy projectId={projectId} policy={policy} branch={branch} approves={approves} onChange={onChange} />
       {entries.length === 0 ? (
         <Empty>None yet. When a test needs an outside service, gespann builds a fake for it and lists it here.</Empty>
       ) : (
@@ -67,7 +68,7 @@ function PolicyEntries({ entries, compare }: { entries: AccessPolicyEntry[]; com
  * The approved list (docs/access.md#who-approves-the-list): how it came about, a carried-over list a manager
  * should confirm, a proposal from setup or a repair, and whether an older worker still lets PRs decide.
  */
-function KeyPolicy({ projectId, policy, branch, own, onChange }: { projectId: number; policy: AccessPolicyInfo; branch: string; own: boolean; onChange: () => Promise<void> }) {
+function KeyPolicy({ projectId, policy, branch, approves, onChange }: { projectId: number; policy: AccessPolicyInfo; branch: string; approves: boolean; onChange: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const approve = async (list: "approved" | "proposed", token: string) => {
@@ -85,7 +86,7 @@ function KeyPolicy({ projectId, policy, branch, own, onChange }: { projectId: nu
   const carried = policy.origin?.startsWith("carried") ?? false;
   const date = policy.at ? new Date(policy.at).toLocaleDateString() : null;
   const committed = <>A committed <Mono>.gespann/verify.yml</Mono> on <Mono>{branch}</Mono> takes precedence over this list.</>;
-  const manager = !own && <> Only a project manager can approve it.</>;
+  const manager = !approves && <> Only the person who added this project can approve it.</>;
   return (
     <div className="grid min-w-0 gap-3 border-b border-border px-4 py-3">
       {policy.legacy_worker && <p className="rounded-md border border-warn/40 px-3 py-2 text-body">{policy.legacy_worker}</p>}
@@ -103,7 +104,7 @@ function KeyPolicy({ projectId, policy, branch, own, onChange }: { projectId: nu
             {policy.repair && " gespann's records show that a repair on a pull request, not setup, last wrote it."} Check where each key goes, then confirm it. To change it, remove a key below, or commit the list to <Mono>{branch}</Mono>.{manager}
           </p>
           <PolicyEntries entries={policy.entries ?? []} />
-          {own && policy.confirm && (
+          {approves && policy.confirm && (
             <Button size="sm" className="justify-self-start" disabled={busy} onClick={() => void approve("approved", policy.confirm!.token)}>
               Confirm this list
             </Button>
@@ -134,7 +135,7 @@ function KeyPolicy({ projectId, policy, branch, own, onChange }: { projectId: nu
           </div>
           <p className="text-body text-muted-foreground">Setup or a repair proposes this list. Runs keep the approved list until a project manager approves this one.{manager}</p>
           <PolicyEntries entries={policy.proposed.entries} compare={policy.entries ?? []} />
-          {own && (
+          {approves && (
             <Button size="sm" className="justify-self-start" disabled={busy} onClick={() => void approve("proposed", policy.proposed!.token)}>
               Approve proposed list
             </Button>

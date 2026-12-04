@@ -491,8 +491,10 @@ export const serviceLog = { bytes: 16 * 1024 * 1024, headBytes: 256 * 1024 };
 
 // Reads the command's output and appends it to the log. Once the log passes its limit, the middle
 // goes: the head stays for context, then a line says how much was dropped, then the newest output,
-// where a crash leaves its error. Never exits early, so a noisy service keeps running.
+// where a crash leaves its error. Never exits early, so a noisy service keeps running. Teardown's SIGTERM
+// reaches its whole group at once: the reader outlives it until the end of the output (SIGKILL still ends it).
 const LOG_DRAIN = `const fs = require("fs");
+process.on("SIGTERM", () => {});
 const [file, cap, head] = [process.argv[1], Number(process.argv[2]), Number(process.argv[3])];
 const keep = Math.max(4096, Math.floor((cap - head) / 2));
 const fd = fs.openSync(file, "a+");
@@ -621,17 +623,18 @@ function groupsStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
 /**
  * The services among `groups` that still run, for the flag-switch notes. A piped group's log readers outlive its
  * command by a moment, so its leader (the command itself) decides; teardown still stops the whole group.
+ * When `ps` cannot answer (timed out, missing, or a `ps` without `-p`), the leader still decides, by a signal 0.
  */
 function servicesStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
   const piped = groups.filter((g) => g.piped);
   const ps = piped.length ? spawnSync("ps", ["-o", "pid=,stat=", "-p", piped.map((g) => g.pid).join(",")], { encoding: "utf8", timeout: 200 }) : undefined;
-  if (ps && ps.status === null) return groupsStillRunning(groups);
-  const leaders = new Set((ps?.stdout ?? "").split("\n").flatMap((line) => {
+  // procps exits 1 when none of the processes exists, which the signal 0 says just as well.
+  const leaders = ps?.status === 0 ? new Set(ps.stdout.split("\n").flatMap((line) => {
     const m = /^\s*(\d+)\s+([^Z\s])/.exec(line);
     return m ? [Number(m[1])] : [];
-  }));
+  })) : undefined;
   const plain = new Set(groupsStillRunning(groups.filter((g) => !g.piped)));
-  return groups.filter((g) => (g.piped ? leaders.has(g.pid) : plain.has(g)));
+  return groups.filter((g) => (g.piped ? (leaders ? leaders.has(g.pid) : alive(g.pid)) : plain.has(g)));
 }
 
 async function stopGroups(groups: ProcessGroup[]): Promise<ProcessGroup[]> {
@@ -713,7 +716,28 @@ async function startService(ctx: RunContext, state: State, watched: WatchedServi
   }
   ready(false);
   if (last) appendFileSync(logFile(ctx), `${scrub(last)}\n`);
-  return canServe() ? `service "${s.name}" was not ready within ${s.readyTimeout} s` : `service "${s.name}" stopped before it was ready (log ${join(ctx.work, `${stepFileName(s.name)}.log`)})`;
+  if (canServe()) return `service "${s.name}" was not ready within ${s.readyTimeout} s`;
+  // Its last words ("pull access denied") must be in the log before the failure is reported and teardown runs.
+  await logged(child);
+  return `service "${s.name}" stopped before it was ready (log ${join(ctx.work, `${stepFileName(s.name)}.log`)})`;
+}
+
+/**
+ * Waits until a stopped service's log readers have written all its output: they hold the service's original
+ * stdout until their end of file. At most DRAIN_MS, so a descendant that keeps the pipe open holds up nothing.
+ */
+async function logged(child: ChildProcess): Promise<void> {
+  const drain = child.stdout;
+  if (!drain || drain.readableEnded || drain.destroyed) return;
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      drain.off("close", done);
+      resolve();
+    };
+    const timer = setTimeout(done, DRAIN_MS);
+    drain.once("close", done);
+  });
 }
 
 async function serviceFailure(ctx: RunContext, r: Recipe, watched: WatchedService[]): Promise<PrepareFailure | undefined> {
@@ -726,18 +750,7 @@ async function serviceFailure(ctx: RunContext, r: Recipe, watched: WatchedServic
   const { name, child, proxyLog } = stopped;
   // The exit is already authoritative. Give the drain time to write the last buffered bytes,
   // but never wait for a descendant that kept the pipe open.
-  const drain = child.stdout;
-  if (!proxyLog && drain && !drain.readableEnded && !drain.destroyed) {
-    await new Promise<void>((resolve) => {
-      const done = () => {
-        clearTimeout(timer);
-        drain.off("close", done);
-        resolve();
-      };
-      const timer = setTimeout(done, DRAIN_MS);
-      drain.once("close", done);
-    });
-  }
+  if (!proxyLog) await logged(child);
   const declared = r.env.readiness?.find((check) => check.name === name);
   const address = declared?.url ? expand(declared.url, env(ctx)) : "";
   const url = httpUrl(address) ?? tcpUrl(address);

@@ -1432,6 +1432,23 @@ async fn a_sandbox_that_cannot_stop_does_not_go_back_to_the_pool() {
 }
 
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_sandbox_of_a_job_loses_its_private_run_files_even_when_another_cannot_be_quarantined() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.fail_stop = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let task = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester is polled", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    // The job holds a second sandbox, and recording the failed stop of the first fails.
+    w.ctx.db.add_slot(1, "/sb/extra", 1).unwrap();
+    w.ctx.db.with(|c| c.execute_batch("create trigger no_quarantine before insert on slot_cleanup begin select raise(abort, 'disk I/O error'); end;")).unwrap();
+    w.sb.state(|s| s.tester_done = true);
+    tokio::time::timeout(Duration::from_secs(60), task).await.expect("the job ends").unwrap();
+    let cleaned = |id: &str| w.sb.state(|s| s.execs.iter().zip(&s.exec_ids).any(|(c, at)| at == id && c.contains("recording.raw.mp4")));
+    assert!(cleaned(SB), "the run's own sandbox is cleaned");
+    assert!(cleaned("/sb/extra"), "so is every other sandbox the job holds");
+}
+
 async fn retry_cleanup(w: &World) {
     w.ctx.db.with(|c| c.execute("update slot_cleanup set next_try = ?", [now()])).unwrap();
     jobs::sweep_sandboxes(&w.ctx).await;

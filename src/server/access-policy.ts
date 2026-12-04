@@ -33,10 +33,9 @@ export class PolicyUnavailable extends Error {
 }
 
 /**
- * Whether this person may change which stored keys runs get and where they go: the project's manager role,
- * the same role every other project setting needs. Until project roles exist, the manager is the project's
- * owner (the person who added it); with them this is `permits(db.projectRole(userId, p), "manage")`.
- * Unknown people (no gespann account) never are.
+ * Whether this person may change which stored keys runs get and where they go: only the person who added the
+ * project. GitHub repository admins have the manage role for every other project setting, but not this one
+ * (the approve route asks for both). Unknown people (no gespann account) never are.
  */
 export function managesAccess(_db: Pick<Db, "user">, p: Pick<Project, "owner_id">, userId: number | undefined): boolean {
   return userId !== undefined && p.owner_id === userId;

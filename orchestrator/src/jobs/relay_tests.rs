@@ -167,7 +167,7 @@ async fn fixture() -> Result<Fixture> {
     let relay_on = Arc::new(AtomicBool::new(true));
     let listener = Switch { inner: TcpListener::bind(("127.0.0.1", 0)).await?, on: relay_on.clone() };
     let relay = axum::serve::Listener::local_addr(&listener)?.port();
-    let router = model_relay::router(db.clone(), SECRET.into())?;
+    let router = model_relay::router(db.clone(), &Config { session_secret: SECRET.into(), ..Default::default() })?;
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     db.with(|c| c.execute("insert into users (github_id, login, created) values (1, 'tester', ?)", [now()]))?;
     db.with(|c| c.execute("insert into projects (owner_id, installation_id, repo, repo_id, default_branch, created) values (1, 1, 'test/project', 1, 'main', ?)", [now()]))?;
@@ -880,7 +880,7 @@ async fn docker_relay(db: Db, bind: std::net::IpAddr) -> Result<u16> {
         }
     };
     let port = listener.local_addr()?.port();
-    let router = model_relay::router(db, SECRET.into())?;
+    let router = model_relay::router(db, &Config { session_secret: SECRET.into(), ..Default::default() })?;
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     Ok(port)
 }
@@ -1185,6 +1185,31 @@ async fn a_recovered_transport_fault_keeps_the_tester_result_on_takeover() -> Re
             assert_eq!(replay.exit_code, Some(0), "the result survives the grant being swept");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relayed_step_keeps_its_credential_and_token_while_the_instance_key_rotates() -> Result<()> {
+    let f = fixture().await?;
+    let ctx = f.relayed();
+    let j = Journal::new(ctx.db.clone(), f.job);
+    // A worker with the old key granted the step; one started with the new key takes over before the rotation finished.
+    let before = grant(&ctx, &j, "a1.signin", agent(Provider::Codex)).await?.expect("relayed");
+    let mut rotated = ctx.cfg.clone();
+    rotated.session_secret = "the next local relay test session secret".into();
+    rotated.previous_session_secret = Some(SECRET.into());
+    let kind = ctx.pool.get(0).expect("one provider").sb.relay_kind().to_owned();
+    let after = model_relay::resume(&Ctx { cfg: rotated.clone(), ..f.relayed() }, &j, "a1.signin", &kind)?.expect("the grant is kept");
+    assert_eq!(after.token, before.token, "the step's run token opens with the previous key");
+    let relay = serve(model_relay::router(f.db.clone(), &rotated)?).await?;
+    let r = post(&format!("http://127.0.0.1:{relay}/model/{}/endpoint/a1.signin/responses", f.job), &after.token, false).await?;
+    assert_eq!(r.status(), 200, "the relay opens the step's model credential with the previous key");
+    assert_eq!(r.text().await?, STREAM);
+    // Without the previous key neither opens.
+    rotated.previous_session_secret = None;
+    assert!(model_relay::resume(&Ctx { cfg: rotated.clone(), ..f.relayed() }, &j, "a1.signin", &kind).is_err());
+    let relay = serve(model_relay::router(f.db.clone(), &rotated)?).await?;
+    assert_ne!(post(&format!("http://127.0.0.1:{relay}/model/{}/endpoint/a1.signin/responses", f.job), &after.token, false).await?.status(), 200);
     Ok(())
 }
 

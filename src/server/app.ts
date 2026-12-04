@@ -986,7 +986,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/api/projects/:id/access-approve", async (c) => {
     const body = await c.req.json<{ token?: unknown; list?: unknown }>();
     const p = await project(c, "manage");
-    if (!managesAccess(db, p, me(c).id)) throw new HttpError(403, "only a project manager approves the access list");
+    if (!managesAccess(db, p, me(c).id)) throw new HttpError(403, "only a project manager (the person who added this project) approves the access list");
     const list = body.list === "approved" ? "approved" : "proposed";
     const recipe = list === "approved" ? p.access_recipe : p.recipe;
     const stale = "the list changed since the page loaded; reload, check it and approve again";

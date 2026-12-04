@@ -398,24 +398,30 @@ async fn release_slots(cx: &Cx<'_>) -> bool {
     };
     let result: Result<bool> = async {
         let scope = cx.ctx.sandbox_scope_of(cx.sb())?;
-        for mut s in slots.into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
-            if s.provider.as_ref().is_some_and(|provider| provider != &scope) {
-                continue;
-            }
+        let mut mine: Vec<db::Slot> = slots.into_iter()
+            .filter(|s| s.job_id == Some(cx.job.id) && s.provider.as_ref().is_none_or(|provider| provider == &scope))
+            .collect();
+        // Every slot's private run files go, or its sandbox is marked for retirement, before any slot is stopped:
+        // a failed stop or quarantine write of one slot must not leave another's files for the next job.
+        if !mine.is_empty() {
             let run = match cx.job.run_id.map(|id| db.run(id)).transpose() {
                 Ok(run) => run.flatten(),
                 Err(e) => { cx.log(&format!("could not read the run for cleanup: {e:#}")); return Ok(false); }
             };
             if let Some(run) = run {
-                if let Err(err) = run::drop_proof(cx, &boxes::sbx(cx, s.clone()), &run).await {
-                    cx.log(&format!("could not clean private run files: {err:#}"));
-                    if let Err(e) = db.mark_slot_disposable(&s, cx.job.id) {
-                        cx.log(&format!("could not persist sandbox retirement: {e:#}"));
-                        return Ok(false);
+                for s in &mut mine {
+                    if let Err(err) = run::drop_proof(cx, &boxes::sbx(cx, s.clone()), &run).await {
+                        cx.log(&format!("could not clean private run files: {err:#}"));
+                        if let Err(e) = db.mark_slot_disposable(s, cx.job.id) {
+                            cx.log(&format!("could not persist sandbox retirement: {e:#}"));
+                            return Ok(false);
+                        }
+                        s.fork = true;
                     }
-                    s.fork = true;
                 }
             }
+        }
+        for s in mine {
             if s.fork {
                 // Preserve any recorded SSH teardown prerequisite for the retry worker.
                 if !db.slot_needs_teardown(s.id, &s.sandbox_id)? {

@@ -178,6 +178,20 @@ test("a short crash drains its final line and reports the leader's exit status",
   }
 });
 
+test("teardown keeps what a service writes while it stops", async (t) => {
+  const web = await server(t, (_, res) => { res.end("ok"); });
+  const c = context(t);
+  const r = parseRecipe(recipe(web, `services:
+  - name: Worker
+    run: 'trap "echo stopping cleanly; exit 0" TERM; touch "$GESPANN_WORK/ready"; while :; do sleep 0.05; done'
+    ready: 'test -f "$GESPANN_WORK/ready"'
+`));
+  assert.equal((await prepare(c, r)).ok, true);
+  await finish(c, r, 0);
+  // Bash may first report its foreground sleep's SIGTERM.
+  assert.match(readFileSync(join(c.work, "Worker.log"), "utf8"), /stopping cleanly\n$/);
+});
+
 test("a service whose last output is one line longer than the tail it reads still reports its end", async (t) => {
   const limits = { ...serviceLog };
   Object.assign(serviceLog, { bytes: 256 * 1024, headBytes: 16 * 1024 });

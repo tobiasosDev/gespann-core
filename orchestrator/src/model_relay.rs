@@ -34,7 +34,7 @@ use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::codex::{open, seal, Agent};
+use crate::codex::{seal, Agent};
 use crate::config::Config;
 use crate::db::Db;
 use crate::journal::Journal;
@@ -253,10 +253,12 @@ fn digest(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-/// The relay's routes: `/model/healthz` and `/model/{job}/{provider}/{step}/{path}`.
-pub fn router(db: Db, secret: String) -> Result<Router> {
+/// The relay's routes: `/model/healthz` and `/model/{job}/{provider}/{step}/{path}`. A grant's credential
+/// opens with the worker's active or previous instance key, as every stored secret does during a rotation.
+pub fn router(db: Db, cfg: &Config) -> Result<Router> {
     let client = crate::http().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(10)).build()?;
-    let relay = Relay { db, secret, client, places: Mutex::default(), in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)) };
+    let keys = Config { session_secret: cfg.session_secret.clone(), previous_session_secret: cfg.previous_session_secret.clone(), ..Default::default() };
+    let relay = Relay { db, keys, client, places: Mutex::default(), in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)) };
     Ok(Router::new()
         .route("/model/healthz", get(|| async { "ready" }))
         .route("/model/{job}/{provider}/{step}/{*path}", any(forward))
@@ -265,7 +267,8 @@ pub fn router(db: Db, secret: String) -> Result<Router> {
 
 struct Relay {
     db: Db,
-    secret: String,
+    /// Only the instance keys of the worker's configuration.
+    keys: Config,
     client: reqwest::Client,
     /// Per grant (`g:` token hash) and per owner (`o:` id): requests running now, and the current minute's count.
     places: Mutex<HashMap<String, Use>>,
@@ -564,7 +567,7 @@ async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, pat
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let Some(mut slot) = relay.take(permit, &call.hash, owner) else { return busy() };
-    let Ok(key) = open(&relay.secret, &credential) else {
+    let Ok(key) = relay.keys.open_stored_secret(&credential) else {
         return relay.fault_response(&call, Integrity, "the relay could not open the model credential. Check that every worker uses the same SESSION_SECRET.");
     };
     let model_call = kind == CallKind::Model;
@@ -813,7 +816,7 @@ pub async fn start(cfg: &mut Config, db: Db) -> Result<tokio::task::JoinHandle<s
     let listener = tokio::net::TcpListener::bind((bind, port)).await.map_err(|e| {
         anyhow!("could not listen on {bind}:{port} ({e}). Free the port, or set MODEL_RELAY_PORT (another port), MODEL_RELAY_BIND (another address) or MODEL_RELAY_PORT=0 (keep API keys in sandboxes)")
     })?;
-    let router = router(db, cfg.session_secret.clone())?;
+    let router = router(db, cfg)?;
     crate::log("info", &listening(cfg, bind, port));
     Ok(tokio::spawn(async move { axum::serve(listener, router).await }))
 }
@@ -950,7 +953,7 @@ mod tests {
 
     #[test]
     fn a_grant_gets_a_bounded_number_of_requests() {
-        let relay = Arc::new(Relay { db: Db::memory().unwrap(), secret: String::new(), client: crate::http().build().unwrap(), places: Mutex::default(), in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)) });
+        let relay = Arc::new(Relay { db: Db::memory().unwrap(), keys: Config::default(), client: crate::http().build().unwrap(), places: Mutex::default(), in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)) });
         let take = |hash: &str, owner: i64| relay.take(relay.in_flight.clone().try_acquire_owned().expect("a place in the worker"), hash, owner);
         let mut running: Vec<Slot> = (0..GRANT_CONCURRENT).map(|_| take("a", 1).expect("a place")).collect();
         assert!(take("a", 1).is_none(), "one more than may run at once");
@@ -966,7 +969,7 @@ mod tests {
 
     #[test]
     fn an_owner_gets_a_bounded_share_of_the_worker() {
-        let relay = Arc::new(Relay { db: Db::memory().unwrap(), secret: String::new(), client: crate::http().build().unwrap(), places: Mutex::default(), in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)) });
+        let relay = Arc::new(Relay { db: Db::memory().unwrap(), keys: Config::default(), client: crate::http().build().unwrap(), places: Mutex::default(), in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)) });
         let take = |hash: &str, owner: i64| relay.take(relay.in_flight.clone().try_acquire_owned().expect("a place in the worker"), hash, owner);
         // Many grants of one owner (one per step) together stop at the owner's limit; another owner still gets in.
         let held: Vec<Slot> = (0..OWNER_CONCURRENT).map(|n| take(&format!("g{n}"), 7).expect("a place")).collect();
