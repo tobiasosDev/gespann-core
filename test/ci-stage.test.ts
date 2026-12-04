@@ -186,7 +186,7 @@ test("ci stage: a run whose other checks passed may take a sandbox", async () =>
 
 test("github: a source GitHub refuses for good (404) counts as none; a 502 throws so the run asks again", async (t) => {
   const db = new Db(":memory:");
-  t.after(() => db.sql.close());
+  t.after(async () => { await db.close(); });
   const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   let statusCode = 404;
   const fetchImpl = (async (url: string) => {
@@ -229,8 +229,8 @@ test("ci stage: an installation cooldown cannot hold the job past its one-hour f
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
   const s = setup(none);
-  t.after(() => {
-    s.db.sql.close();
+  t.after(async () => {
+    await s.db.close();
     rmSync(s.deps.config.dataDir, { recursive: true, force: true });
   });
   const deadline = now + 60_000;
@@ -605,9 +605,8 @@ test("CI recovery holds a write lock from its claim through creation of the repl
   const fixture = setup({ ...none, failed: ["build"] }, true);
   const other = new Db(fixture.path);
   other.sql.exec("pragma busy_timeout = 0");
-  t.after(() => {
-    other.sql.close();
-    fixture.db.sql.close();
+  t.after(async () => {
+    await Promise.all([other.close(), fixture.db.close()]);
     rmSync(fixture.deps.config.dataDir, { force: true, recursive: true });
   });
   await fixture.ask();

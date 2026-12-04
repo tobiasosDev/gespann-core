@@ -69,7 +69,7 @@ export async function world(t, scenario) {
   });
   const project = seeded.createProject({ owner_id: u.id, installation_id: 9, repo: repo.full_name, repo_id: repo.id, default_branch: "main" });
   seeded.updateProject(project, { setup: "ready", active: 1, recipe });
-  seeded.sql.close();
+  await seeded.close();
   const sql = new DatabaseSync(data.path, { readOnly: true });
   sql.exec("pragma busy_timeout = 2000");
   const children = [];

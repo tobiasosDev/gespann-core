@@ -1,5 +1,5 @@
 import type { CiDecision } from "./jobs.ts";
-import { TIMING_SCHEMA, waitPhase } from "./timings.ts";
+import { closeTimingWriter, TIMING_SCHEMA, waitPhase } from "./timings.ts";
 import type { ProjectRole } from "./roles.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -493,6 +493,16 @@ export class Db {
       // Closing rolls back any uncommitted schema changes and backfills.
       this.sql.close();
       throw err;
+    }
+  }
+
+  /** Stop the timing writer before closing the main connection used by in-flight work. */
+  async close(): Promise<void> {
+    try {
+      const stopping = closeTimingWriter(this);
+      if (stopping) await stopping;
+    } finally {
+      if (this.sql.isOpen) this.sql.close();
     }
   }
 

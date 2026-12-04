@@ -139,6 +139,8 @@ The orchestrator:
 
 Restarting or redeploying either service never loses a job. Every long step runs as a background process in the sandbox; when the orchestrator stops (a deploy, a crash), the next one picks each job up where it was and attaches to what still runs. While the UI is down, the orchestrator waits for it, up to 20 minutes per call; a longer outage can fail the job. A job taken over more than ten times fails instead of starting again.
 
+On `SIGTERM` or `SIGINT`, the UI service stops accepting connections and waits up to three seconds for its SQLite timing worker to exit. On Linux and macOS, if the worker stalls, the service logs a warning and exits with status 1 so a deploy can proceed.
+
 ## Upgrading
 
 Three parts change version separately: the UI server, the orchestrator, and the runner (the `gespann` CLI inside each sandbox). The orchestrator installs the runner into every new sandbox from `GESPANN_REF`, default `main`. Without a pin, a change merged into `main` reaches your sandboxes at once, while your server and orchestrator keep the version you deployed until your next deploy, possibly for days.

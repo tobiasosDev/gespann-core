@@ -16,7 +16,7 @@ const auth = process.env.CODEX_AUTH_JSON || JSON.stringify({
   tokens: { access_token: "fixture.eyJleHAiOjF9.fixture", refresh_token: "fixture-refresh-token", account_id: "fixture-account" },
 });
 db.setCodex(user.id, { codex_state: "connected", codex_auth: seal(config.sessionSecret, auth) });
-db.sql.close();
+await db.close();
 
 const env = { ...process.env };
 delete env.CODEX_AUTH_JSON;
