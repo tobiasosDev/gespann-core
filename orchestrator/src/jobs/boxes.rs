@@ -319,11 +319,25 @@ pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, 
     let ended = match &result {
         Ok(r) if r.timed_out => crate::model_relay::Ended::TimedOut,
         Ok(r) if r.exit_code == Some(0) => crate::model_relay::Ended::Succeeded,
-        _ => crate::model_relay::Ended::Failed,
+        Ok(_) => crate::model_relay::Ended::Failed,
+        // The worker could not start or follow the process (a lost start acknowledgement, a sandbox API
+        // error): no exit is known. Nothing is judged or revoked, so a replay attaches to the same process
+        // through its handle on the same grant, as without the relay. A fault the relay recorded decides.
+        Err(_) => {
+            if let Some(Some(reason)) = cx.jr.stored::<Option<String>>(&crate::model_relay::outcome_key(signin))? {
+                grant.finish()?;
+                return Err(crate::model_relay::RelayFault(reason).into());
+            }
+            return result;
+        }
     };
     let decided = match crate::model_relay::judge(&grant.finish()?, ended) {
         crate::model_relay::Judged::CouldNotTest(reason) => Some(reason),
         crate::model_relay::Judged::Own => None,
+        // A takeover by a worker without this relay cannot ask the sandbox about it.
+        crate::model_relay::Judged::AskSandbox if grant.url.is_empty() => {
+            Some("the model relay this step started with is no longer configured on this worker, so whether the sandbox still reached it cannot be told. Retry the run.".into())
+        }
         crate::model_relay::Judged::AskSandbox => match relay_probe(cx, b, grant.origin()).await {
             Ok(None) => None,
             Ok(Some(why)) => Some(format!(

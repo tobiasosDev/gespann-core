@@ -488,6 +488,8 @@ struct HomeBox {
     seq: AtomicU64,
     /// The worker cannot ask the sandbox whether it reaches the relay: its check fails to run.
     probe_fails: AtomicBool,
+    /// The provider starts the next process and then loses its acknowledgement.
+    ack_lost: AtomicBool,
 }
 
 impl HomeBox {
@@ -496,7 +498,7 @@ impl HomeBox {
         let home = format!("{root}/gespann-relay-home-{:016x}", rand::random::<u64>());
         std::fs::create_dir_all(format!("{home}/repo"))?;
         std::fs::create_dir_all(format!("{home}/.npm-global/bin"))?;
-        Ok(HomeBox { home, seq: AtomicU64::new(0), probe_fails: AtomicBool::new(false) })
+        Ok(HomeBox { home, seq: AtomicU64::new(0), probe_fails: AtomicBool::new(false), ack_lost: AtomicBool::new(false) })
     }
 
     /// Every file under the home that holds `secret`.
@@ -570,7 +572,19 @@ impl Sandboxes for HomeBox {
         crate::sandbox::shell::ShellSandboxes::start(self, id, command).await
     }
     async fn start_as(&self, id: &str, handle: u64, command: &str) -> Result<u64> {
-        crate::sandbox::shell::ShellSandboxes::start_as(self, id, handle, command).await
+        let pid = crate::sandbox::shell::ShellSandboxes::start_as(self, id, handle, command).await?;
+        if self.ack_lost.swap(false, Ordering::SeqCst) {
+            // The process took its credential file; then the answer got lost.
+            let file = format!("{}/{}", self.home, crate::codex::AGENT_KEY_FILE);
+            for _ in 0..200 {
+                if !std::path::Path::new(&file).exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            anyhow::bail!("the sandbox provider did not answer");
+        }
+        Ok(pid)
     }
     async fn status(&self, id: &str, pid: u64, tail_bytes: usize) -> Result<ProcessStatus> {
         crate::sandbox::shell::ShellSandboxes::status(self, id, pid, tail_bytes).await
@@ -1180,5 +1194,91 @@ async fn a_grant_is_kept_until_its_steps_outcome_is_in_the_journal() -> Result<(
     ctx.db.step_put(f.job, "new.relay-outcome", "null")?;
     grant(&ctx, &j, "third", agent(Provider::Grok)).await?.expect("relayed");
     assert!(!ctx.db.with(|c| c.query_row("select exists(select 1 from model_grants where job = ?1 and step = 'new')", [f.job], |r| r.get::<_, bool>(0)))?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exit_in_the_journal_is_judged_on_any_takeover() -> Result<()> {
+    let s = PlannedStep::new().await?;
+    let j = Journal::new(s.ctx.db.clone(), s.f.job);
+    let same = s.f.ctx(s.sb.clone(), Some(s.f.relay_url()), 3741, None);
+    let off = s.f.ctx(s.sb.clone(), None, 0, None);
+    let moved = s.f.ctx(s.sb.clone(), Some("http://127.0.0.1:9".into()), 3741, None);
+    for (successor, worker) in [("live", &same), ("expired", &same), ("off", &off), ("moved", &moved)] {
+        for evidence in ["clean", "transport", "integrity"] {
+            let signin = format!("{successor}.{evidence}.signin");
+            let launch = format!("{signin}.agent");
+            let g = model_relay::grant(&s.ctx, &j, &signin, &launch, 1, "home", &agent(Provider::Grok), Duration::from_secs(60)).await?.expect("relayed");
+            let responses = format!("{}/responses", g.url);
+            if evidence == "transport" {
+                s.f.upstream(s.f.job, &signin, "broken")?;
+                assert!(post(&responses, &g.token, false).await?.text().await.is_err(), "the stream broke after it started");
+            } else if evidence == "integrity" {
+                s.f.upstream(s.f.job, &signin, "redirect")?;
+                assert_eq!(post(&responses, &g.token, false).await?.status(), 502);
+            }
+            s.f.upstream(s.f.job, &signin, "ok")?;
+            assert_eq!(post(&responses, &g.token, false).await?.text().await?, STREAM);
+            // The worker journaled the tester's exit 0 and stopped before its cleanup marker.
+            s.f.db.step_put(s.f.job, &format!("{signin}.relay-ready"), "null")?;
+            s.f.db.step_put(s.f.job, &format!("{signin}.key"), "true")?;
+            s.f.db.step_put(s.f.job, &launch, &serde_json::to_string(&LongResult { exit_code: Some(0), tail: "exited".into(), timed_out: false })?)?;
+            if successor == "expired" {
+                s.f.db.with(|c| c.execute("update model_grants set expires = unixepoch() - 1 where job = ?1 and step = ?2", rusqlite::params![s.f.job, signin]))?;
+            }
+            let r = s.run_on(worker, &signin, &["fail"], Duration::from_secs(10)).await;
+            let at = format!("{successor}, {evidence}");
+            if evidence == "integrity" {
+                let err = r.expect_err("could not test");
+                assert!(model_relay::is_fault(&err) && format!("{err:#}").contains("redirect"), "{at}: {err:#}");
+            } else {
+                let r = r.map_err(|e| anyhow!("{at}: {e:#}"))?;
+                assert_eq!((r.exit_code, r.tail.as_str()), (Some(0), "exited"), "{at}");
+                assert_eq!(s.f.db.step_get(s.f.job, &model_relay::outcome_key(&signin))?.as_deref(), Some("null"), "{at}");
+                assert!(s.f.db.step_get(s.f.job, &format!("{signin}.done"))?.is_some(), "{at}: the cleanup finished");
+            }
+            assert!(!std::path::Path::new(&format!("{}/last", s.sb.home)).exists(), "{at}: the agent never ran again");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_start_acknowledgement_reattaches_to_the_process_on_replay() -> Result<()> {
+    for fault in [false, true] {
+        let s = PlannedStep::new().await?;
+        s.sb.ack_lost.store(true, Ordering::SeqCst);
+        let err = s.run("lost.signin", &["call"]).await.expect_err("the worker could not follow the process");
+        assert!(!model_relay::is_fault(&err), "{err:#}");
+        assert_eq!(s.f.db.step_get(s.f.job, &model_relay::outcome_key("lost.signin"))?, None, "nothing was judged without an exit");
+        // The process the provider did start runs to its end.
+        let last = format!("{}/last", s.sb.home);
+        for _ in 0..200 {
+            if std::path::Path::new(&last).exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(std::path::Path::new(&last).exists(), "the tester finished");
+        if fault {
+            // Meanwhile the relay recorded an integrity fault on the step's grant.
+            let sealed: String = s.f.db.with(|c| c.query_row("select sealed_token from model_grants where job = ?1 and step = 'lost.signin'", [s.f.job], |r| r.get(0)))?;
+            let url = format!("{}/model/{}/grok/lost.signin/responses", s.f.relay_url(), s.f.job);
+            s.f.upstream(s.f.job, "lost.signin", "redirect")?;
+            assert_eq!(post(&url, &crate::codex::open(SECRET, &sealed)?, false).await?.status(), 502);
+        }
+        // The step is replayed before the job finished: it attaches to the same process, which is not run again.
+        let r = s.run("lost.signin", &["fail"]).await;
+        if fault {
+            let err = r.expect_err("could not test");
+            assert!(model_relay::is_fault(&err) && format!("{err:#}").contains("redirect"), "{err:#}");
+        } else {
+            let r = r?;
+            assert_eq!(r.exit_code, Some(0), "{}", r.tail);
+            assert_eq!(std::fs::read_to_string(&last)?, "the tester finished");
+            assert_eq!(s.f.db.step_get(s.f.job, &model_relay::outcome_key("lost.signin"))?.as_deref(), Some("null"));
+        }
+        assert!(s.sb.holding(s.f.key("grok")).is_empty(), "the key never went into the sandbox");
+    }
     Ok(())
 }

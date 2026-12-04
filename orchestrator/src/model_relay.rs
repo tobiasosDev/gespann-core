@@ -688,7 +688,7 @@ pub struct Finished {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ended {
     Succeeded,
-    /// It exited with an error, or the worker could not run or follow it.
+    /// It exited with an error.
     Failed,
     TimedOut,
 }
@@ -851,18 +851,20 @@ async fn check_endpoint(base: &str) {
 /// reason to hand the sandbox the key instead.
 pub fn resume(ctx: &Ctx, j: &Journal, step: &str, kind: &str) -> Result<Option<Grant>> {
     let existing = ctx.db.with(|c| {
-        c.query_row("select sealed_token, provider, expires > unixepoch() from model_grants where job = ?1 and step = ?2", params![j.job_id, step], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?))
+        c.query_row("select sealed_token, provider, expires > unixepoch(), launch from model_grants where job = ?1 and step = ?2", params![j.job_id, step], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, String>(3)?))
         })
         .optional()
     })?;
-    let Some((sealed, provider, active)) = existing else {
+    let Some((sealed, provider, active, launch)) = existing else {
         if j.step_done(&granted_key(step))? {
             return Err(RelayFault("the record of this step's model relay is gone, so whether the relay carried its model calls cannot be told. Retry the run.".into()).into());
         }
         return Ok(None);
     };
-    let finished = j.step_done(&format!("{step}.done"))?;
+    // The step is over, or its process is: an exit in the journal is the agent's whatever happens to the
+    // worker after it (the credential's cleanup still runs on replay, and needs no token).
+    let finished = j.step_done(&format!("{step}.done"))? || j.step_done(&launch)?;
     let base = address(&ctx.cfg, kind);
     if finished {
         // Only judged from here on: no token goes anywhere, and the address is only for messages.

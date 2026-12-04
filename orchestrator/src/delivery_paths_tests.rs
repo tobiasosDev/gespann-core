@@ -412,13 +412,15 @@ pub fn check(sites: &[Site]) -> Result<(), String> {
 fn every_credential_write_goes_through_deliver() {
     let sites = production();
     // The scan read every source file of the crate but the test files, the sandbox adapters included.
+    // Test-only modules whose name does not end in `tests.rs`, each declared under `#[cfg(test)]`:
+    const TEST_ONLY: [&str; 1] = ["sandbox/remote/hosted_contract.rs"];
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     fn walk(dir: &Path, out: &mut BTreeSet<String>) {
         for e in std::fs::read_dir(dir).expect("src").flatten() {
             let p = e.path();
             if p.is_dir() {
                 walk(&p, out);
-            } else if p.extension().is_some_and(|x| x == "rs") && !p.to_string_lossy().ends_with("tests.rs") {
+            } else if p.extension().is_some_and(|x| x == "rs") && !p.to_string_lossy().ends_with("tests.rs") && !TEST_ONLY.iter().any(|t| p.ends_with(t)) {
                 out.insert(format!("file {}", p.display()));
             }
         }
