@@ -45,12 +45,13 @@ export function startServer(t, dir, { port = 0, githubUrl, preload, scoped } = {
   }, { pause: !!preload });
 }
 
-export function startWorker(t, dir, { origin = "", sandboxUrl = "", binary = workerBinary, env = {}, scoped } = {}) {
+export function startWorker(t, dir, { origin = "", sandboxUrl = "", binary = workerBinary, env = {}, scoped, maxJobs = 1 } = {}) {
   assert.ok(binary, "Run through cargo test --test process_integration");
   return start(t, binary, [], {
     ...(scoped === "only" && roles),
     DATA_DIR: dir, BASE_URL: baseUrl, UI_URL: origin, HEALTH_PORT: "0",
-    ...(sandboxUrl && { SANDBOX_PROVIDER: "remote", SANDBOX_REMOTE_URL: sandboxUrl, SANDBOX_REMOTE_TOKEN: sandboxToken, MAX_PARALLEL_JOBS: "1" }),
+    ...(sandboxUrl && { SANDBOX_PROVIDER: "remote", SANDBOX_REMOTE_URL: sandboxUrl, SANDBOX_REMOTE_TOKEN: sandboxToken }),
+    ...(maxJobs !== null && { MAX_PARALLEL_JOBS: String(maxJobs) }),
     ...env,
   });
 }
@@ -72,7 +73,7 @@ export async function world(t, scenario) {
     })),
   });
   const project = seeded.createProject({ owner_id: u.id, installation_id: 9, repo: repo.full_name, repo_id: repo.id, default_branch: "main" });
-  seeded.updateProject(project, { setup: "ready", active: 1, recipe });
+  seeded.updateProject(project, { setup: "ready", active: 1, recipe: scenario.recipe ?? recipe });
   await seeded.close();
   const sql = new DatabaseSync(data.path, { readOnly: true });
   sql.exec("pragma busy_timeout = 2000");
@@ -95,7 +96,7 @@ export async function world(t, scenario) {
     return child;
   }
   async function worker(options) {
-    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, scoped: scenario.scoped, ...options });
+    const child = startWorker(t, data.dir, { origin, sandboxUrl: sb.url, scoped: scenario.scoped, maxJobs: scenario.useProviderLimit ? null : scenario.maxJobs, ...options });
     children.push(child);
     await child.wait(/orchestrator \w+ started/);
     await until(() => sql.prepare("select value from settings where key = 'orchestrator'").get(), "worker to advertise sandbox capabilities");
@@ -115,5 +116,14 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  return { gh, sb, run, job, sql, server, worker, expirePublication, image: scenario.image ?? "cart.png", realRunner: scenario.realRunner, get origin() { return origin; } };
+  function setOwnerCap(cap) {
+    const writer = new DatabaseSync(data.path);
+    try {
+      writer.exec("pragma busy_timeout = 2000");
+      assert.equal(writer.prepare("update users set max_jobs = ? where id = ?").run(cap, u.id).changes, 1);
+    } finally {
+      writer.close();
+    }
+  }
+  return { gh, sb, run, job, sql, server, worker, expirePublication, setOwnerCap, image: scenario.image ?? "cart.png", realRunner: scenario.realRunner, get origin() { return origin; } };
 }

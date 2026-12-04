@@ -567,7 +567,8 @@ export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run):
     const failed = checks?.failed.length ? checks.observations?.filter((o) => o.result === "failed").map((o) => o.check) ?? checks.failed : undefined;
     return { decision: { kind: "skip", reason: step.reason, ...(step.blocked ? { blocked: true } : {}), ...(failed ? { failed } : {}) }, rateLimited: false };
   }
-  const jitter = !retryAt && step.ms === CI_POLL_MS ? (job.id * 997) % 2000 : 0;
+  // Keep a short cooldown from aligning the entire queue on the polling floor.
+  const jitter = step.ms === CI_POLL_MS ? (job.id * 997) % 2000 : 0;
   return { decision: { ...step, ms: Math.max(1, Math.min(step.ms + jitter, created + CI_MAX_WAIT_MS - now)) }, rateLimited: !!retryAt };
 }
 

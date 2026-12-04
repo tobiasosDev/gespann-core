@@ -314,3 +314,39 @@ test("closing a database waits for its timing writer to release the SQLite files
   assert.equal(existsSync(path + "-wal"), false, "the last SQLite writer closed the WAL");
   assert.equal(existsSync(path + "-shm"), false, "the last SQLite writer closed shared memory");
 });
+
+test("the timing writer preserves queue transitions through a brief SQLite write lock", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { waitPhase, runSpans } = await import("../src/server/timings.ts");
+  const dir = mkdtempSync(join(tmpdir(), "gespann-timing-burst-"));
+  const path = join(dir, "db.sqlite");
+  const w = world(path);
+  const id = w.run(1, "head", IN(1));
+  const lock = new DatabaseSync(path);
+  const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+  const expectPhase = async (phase: string) => {
+    for (const deadline = Date.now() + 3_000; !runSpans(w.db, id).some(span => span.phase === phase); ) {
+      assert.ok(Date.now() < deadline, `missing ${phase} timing`);
+      await pause(10);
+    }
+  };
+  try {
+    waitPhase(w.db, id, "Upstream CI");
+    await expectPhase("Upstream CI");
+    lock.exec("begin immediate");
+    waitPhase(w.db, id, "Queue wait");
+    await pause(40);
+    lock.exec("rollback");
+    for (const deadline = Date.now() + 3_000; ; ) {
+      const spans = runSpans(w.db, id);
+      assert.ok(!spans.some(span => span.phase === "Timing incomplete"), "the queue transition was dropped");
+      if (spans.some(span => span.phase === "Upstream CI" && span.ended !== null)) break;
+      assert.ok(Date.now() < deadline, "upstream CI should close when sandbox queue wait starts");
+      await pause(10);
+    }
+  } finally {
+    lock.close();
+    w.db.sql.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});

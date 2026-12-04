@@ -1853,7 +1853,7 @@ mod tests {
     }
 
     #[test]
-    fn next_job_honours_max_jobs() {
+    fn github_burst_candidates_respect_max_jobs() {
         let db = Db::memory().unwrap();
         let (t, ta, tb) = owner(&db, 1, "tobi");
         let (_, ea, _) = owner(&db, 2, "eve");
@@ -1926,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn next_job_honours_the_server_modules_cap() {
+    fn github_burst_candidates_respect_job_cap() {
         let db = Db::memory().unwrap();
         let (t, a, b) = owner(&db, 1, "tobi");
         set(&db, "update users set job_cap = 1 where id = ?", [t]);
@@ -1981,7 +1981,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_ready_claims_respect_both_owner_caps() {
+    fn github_burst_concurrent_claims_respect_owner_caps() {
         for cap in ["max_jobs", "job_cap"] {
             let (_dir, a, b) = claim_database();
             let (user, one, two) = owner(&a, 1, "tester");

@@ -21,7 +21,7 @@ function verdict(outcome, image = "cart.png") {
 
 // Same script and result protocol as jobs_takeover.rs, over the real remote provider.
 // Commands are matched as data. This fake never runs a shell or launches a model.
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun, realRunner = false, image = "cart.png" } = {}) {
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun, realRunner = false, image = "cart.png", useProviderLimit = false } = {}) {
   let cli;
   const processes = new Map();
   const boxes = new Map();
@@ -32,14 +32,30 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
   const kills = [];
   const removed = [];
   let nextBox = 0;
+  let peakTesters = 0;
+  let peakLanes = 0;
+  let capacityRefusals = 0;
+  const active = new Set();
+  function takeLane(id) {
+    if (!useProviderLimit || active.has(id)) return true;
+    if (active.size >= maxJobs) {
+      capacityRefusals++;
+      return false;
+    }
+    active.add(id);
+    peakLanes = Math.max(peakLanes, active.size);
+    return true;
+  }
   const url = await listen(t, async (method, { pathname: path, searchParams }, body, headers) => {
     assert.equal(headers.authorization, `Bearer ${sandboxToken}`);
     const ok = (body = {}) => ({ body });
     const missing = { status: 404, body: {} };
+    const full = { status: 503, body: { error: "fixture provider lanes are full" } };
     const exited = (stdout = "", exitCode = 0) => ok({ state: "exited", exitCode, stdout });
     if (method === "GET" && path === "/info") return ok({ kind: "fixture", home: "/home/user", maxJobs, pollSeconds: 0 });
     if (method === "POST" && path === "/sandboxes") {
       const id = `box-${++nextBox}`;
+      if (!takeLane(id)) return full;
       boxes.set(id, new Map([["/home/user/gespann/project/verify.yml", Buffer.from("version: 1")]]));
       return ok({ id });
     }
@@ -48,14 +64,20 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
     const [, id, route] = match;
     const files = boxes.get(id);
     if (!files) return missing;
-    if (method === "GET" && !route) return ok({ state: "running" });
+    if (method === "GET" && !route) return ok({ state: !useProviderLimit || active.has(id) ? "running" : "stopped" });
     if (method === "DELETE" && !route) {
       removed.push(id);
       boxes.delete(id);
+      active.delete(id);
       latestRun.delete(id);
       return ok();
     }
-    if (method === "POST" && ["running", "stop", "keep-alive", "recording"].includes(route)) return ok();
+    if (method === "POST" && route === "running") return takeLane(id) ? ok() : full;
+    if (method === "POST" && route === "stop") {
+      active.delete(id);
+      return ok();
+    }
+    if (method === "POST" && ["keep-alive", "recording"].includes(route)) return ok();
     if (method === "DELETE" && route === "recording") return ok();
     if (method === "PUT" && route === "file") {
       files.set(body.path, Buffer.from(body.base64, "base64"));
@@ -121,6 +143,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         assert.ok(process.outcome, "unexpected extra tester");
         process.released = !hold.includes(testers.length);
         testers.push(process);
+        peakTesters = Math.max(peakTesters, testers.filter(tester => !tester.exited).length);
       }
       if (command.includes("codex exec") && command.includes("/repair-prompt.txt")) repairs.push(process);
       processes.set(process.pid, process);
@@ -138,6 +161,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       process.polls++;
       if (process.work) {
         if (!process.released && !kills.includes(pid)) return ok({ state: "running" });
+        process.exited = true;
         if (kills.includes(pid) || process.outcome === "crash") return exited("", 1);
         await (process.model ??= modelCall?.(process.command, files.get("/home/user/gespann/env.sh")?.toString() ?? ""));
         const outcome = process.outcome;
@@ -163,5 +187,10 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
     }
     assert.fail(`Unexpected sandbox request ${method} ${path}`);
   });
-  return { url, prepares, testers, repairs, kills, removed, boxes };
+  return {
+    url, prepares, testers, repairs, kills, removed, boxes, active,
+    get peakTesters() { return peakTesters; },
+    get peakLanes() { return peakLanes; },
+    get capacityRefusals() { return capacityRefusals; },
+  };
 }
