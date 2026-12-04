@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -204,6 +204,31 @@ test("teardown keeps what a service writes while it stops, however slowly its lo
   // Bash may first report its foreground sleep's SIGTERM.
   assert.match(readFileSync(join(c.work, "Worker.log"), "utf8"), /stopping cleanly\n$/);
 });
+
+for (const [broken, script] of [["fails", "exit 1"], ["answers too late", "exec sleep 1"]] as const) {
+  test(`teardown keeps a service's log and leaves nothing running when ps ${broken}, however slowly the log readers start`, async (t) => {
+    const web = await server(t, (_, res) => { res.end("ok"); });
+    const c = context(t);
+    slowLogReaders(t, c.root);
+    const r = parseRecipe(recipe(web, `services:
+  - name: Worker
+    run: 'echo $$ > "$GESPANN_WORK/pid"; trap "echo last words; exit 0" TERM; echo first; sleep 600 & touch "$GESPANN_WORK/ready"; while :; do sleep 0.05; done'
+    ready: 'test -f "$GESPANN_WORK/ready"'
+`));
+    assert.equal((await prepare(c, r)).ok, true);
+    // Only teardown meets the broken ps: prepare's readiness and flag notes are tested elsewhere.
+    const bin = join(c.root, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "ps"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    t.after(() => { process.env.PATH = path; });
+    const group = Number(readFileSync(join(c.work, "pid"), "utf8"));
+    await finish(c, r, 0);
+    assert.equal(readFileSync(join(c.work, "Worker.log"), "utf8").replace(/^.*Terminated.*\n/gm, ""), "first\nlast words\n");
+    assert.throws(() => process.kill(-group, 0), { code: "ESRCH" }, "the service, its child and its log readers are gone");
+  });
+}
 
 test("a service whose last output is one line longer than the tail it reads still reports its end", async (t) => {
   const limits = { ...serviceLog };

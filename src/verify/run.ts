@@ -640,66 +640,88 @@ function servicesStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
   return groups.filter((g) => (g.piped ? (leaders ? leaders.has(g.pid) : alive(g.pid)) : plain.has(g)));
 }
 
+/** A process that still runs: it answers signal 0 and, where /proc says so without a spawn, is no zombie. */
+function running(pid: number): boolean {
+  if (!alive(pid)) return false;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat[stat.lastIndexOf(")") + 2] !== "Z";
+  } catch {
+    return true;
+  }
+}
+
+/** Of one group, its processes that still run (`all`) and of those the service's (`service`): all but the log readers. */
+interface Members { all: number[]; service: number[] }
+
 /**
- * The processes of each piped group other than its log readers: the leader (also before it becomes the service)
- * and the service's children. Zombies are gone. Undefined when `ps` cannot say.
+ * One process listing for `groups`: a group without a running process is missing. The leader always counts as the
+ * service's (also before it becomes the service). Undefined when `ps` cannot say: missing, failed (BusyBox without
+ * `-o`), slower than 200 ms, or not one row it prints can be read.
  */
-function serviceProcesses(groups: ProcessGroup[]): Map<number, number[]> | undefined {
-  if (!groups.length) return new Map();
+function listMembers(groups: ProcessGroup[]): Map<number, Members> | undefined {
   const ps = spawnSync("ps", ["-A", "-o", "pid=,pgid=,stat=,args="], { encoding: "utf8", timeout: 200 });
   if (ps.status !== 0) return undefined;
-  const found = new Map(groups.map(({ pid }): [number, number[]] => [pid, []]));
+  const wanted = new Set(groups.map(({ pid }) => pid));
+  const found = new Map<number, Members>();
+  let rows = 0;
   for (const line of ps.stdout.split("\n")) {
     const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
-    if (!m || m[3]?.startsWith("Z")) continue;
+    if (!m) continue;
+    rows++;
     const [pid, pgid, args] = [Number(m[1]), Number(m[2]), m[4] ?? ""];
-    if (pid === pgid || (args !== LOG_READER && !args.startsWith(`${LOG_READER} `))) found.get(pgid)?.push(pid);
+    if (m[3]?.startsWith("Z") || !wanted.has(pgid)) continue;
+    const members = found.get(pgid) ?? { all: [], service: [] };
+    found.set(pgid, members);
+    members.all.push(pid);
+    if (pid === pgid || (args !== LOG_READER && !args.startsWith(`${LOG_READER} `))) members.service.push(pid);
   }
-  return found;
-}
-
-/** The groups whose service still runs: a piped group's processes other than its log readers (`pids`), else the whole group. */
-function runningServices(groups: ProcessGroup[]): { group: ProcessGroup; pids?: number[] }[] {
-  const procs = serviceProcesses(groups.filter((g) => g.piped));
-  const whole = new Set(groupsStillRunning(groups.filter((g) => !g.piped || !procs)));
-  return groups.flatMap((group) => {
-    if (whole.has(group)) return [{ group }];
-    const pids = group.piped ? procs?.get(group.pid) ?? [] : [];
-    return pids.length ? [{ group, pids }] : [];
-  });
+  return rows ? found : undefined;
 }
 
 /**
- * Stops the groups, at most KILL_GRACE_MS + DRAIN_MS + 2 s. A service gets SIGTERM, after KILL_GRACE_MS SIGKILL;
- * a piped group's log readers get no signal until they had DRAIN_MS to read the service's last words to the end
- * of its output, then SIGKILL ends whatever is left of every group. A child the service starts while it stops
- * gets the same signals. Without `ps`, a piped group is signalled whole.
+ * Stops the groups, at most KILL_GRACE_MS + DRAIN_MS + 2 s plus a few listings. A service gets SIGTERM, after
+ * KILL_GRACE_MS SIGKILL; a piped group's log readers get no signal until they had DRAIN_MS to read the service's last
+ * words to the end of its output, then SIGKILL ends whatever is left of every group. One `ps` listing says which
+ * processes are the service's; when `ps` cannot say, only the leader gets the service's signals, by process id, and
+ * its children end with the group. The waits watch those processes by signal 0 and list again only when something
+ * is still up at a deadline, or when only processes the listing did not know keep a group open.
  */
 async function stopGroups(groups: ProcessGroup[]): Promise<ProcessGroup[]> {
-  let pending = groupsStillRunning(groups);
+  const present = groups.filter(({ pid }) => signalGroup(pid, 0));
+  let listed = present.length ? listMembers(present) : new Map<number, Members>();
+  let pending = present.filter(({ pid }) => !listed || listed.has(pid));
+  const known = (pgid: number) => listed?.get(pgid)?.all.some(running) ?? false;
+  // A plain group is signalled whole; a piped group's service by process id, so its log readers keep reading.
+  const targets = (g: ProcessGroup) => (!g.piped ? [-g.pid] : listed ? listed.get(g.pid)?.service ?? [] : [g.pid]);
+  const up = (target: number) => (target > 0 ? running(target) : signalGroup(-target, 0) && (!listed || known(-target)));
   for (const [signal, wait] of [["SIGTERM", KILL_GRACE_MS], ["SIGKILL", 1000]] as const) {
-    const sent = new Set<number>();
-    const until = performance.now() + wait;
-    for (let running = runningServices(pending); running.length; running = runningServices(pending)) {
-      for (const { group, pids } of running) {
-        for (const target of pids ?? [-group.pid]) {
-          if (sent.has(target)) continue;
-          sent.add(target);
-          try {
-            process.kill(target, signal);
-          } catch {
-            // already gone
-          }
-        }
+    const sent = pending.flatMap(targets);
+    for (const target of sent) {
+      try {
+        process.kill(target, signal);
+      } catch {
+        // already gone
       }
-      if (!left(until)) break;
-      await sleep(Math.min(50, left(until)));
     }
+    const until = performance.now() + wait;
+    while (sent.some(up) && left(until)) await sleep(Math.min(25, left(until)));
+    if (!sent.some(up)) break;
+    // Still up at the deadline: list again, so SIGKILL also reaches a child the service started meanwhile.
+    if (listed) listed = listMembers(pending);
   }
   // The services are gone: their log readers reach the end of the output and end by themselves.
   const until = performance.now() + DRAIN_MS;
-  for (pending = groupsStillRunning(pending); pending.length && left(until); pending = groupsStillRunning(pending)) {
-    await sleep(Math.min(50, left(until)));
+  let relist = 0;
+  for (;;) {
+    pending = pending.filter(({ pid }) => signalGroup(pid, 0));
+    if (listed && pending.length && !pending.some(({ pid }) => known(pid)) && performance.now() >= relist) {
+      // Only processes the listing did not know (or zombies) still answer: ask `ps` at most every 250 ms.
+      pending = groupsStillRunning(pending);
+      relist = performance.now() + 250;
+    }
+    if (!pending.length || !left(until)) break;
+    await sleep(Math.min(25, left(until)));
   }
   for (const { pid } of pending) signalGroup(pid, "SIGKILL");
   const end = performance.now() + 1000;
