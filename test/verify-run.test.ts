@@ -459,6 +459,8 @@ login: { path: /login, user: dev@example.test, password: pw }
   assert.match(text, /only when the diff reaches that flow .* and no end-to-end test of the repo that CI runs on every PR already covers it/);
   assert.match(text, /A test that runs only nightly or on main does not count/);
   assert.match(text, /What the PR changes always gets its own checks, even when a CI test covers it too/);
+  assert.match(text, /As soon as a change touches UI behaviour or a user-facing API, test it by clicking through the app/);
+  assert.match(text, /internal backend, worker, CLI, or infrastructure code that does not affect UI flows or user-facing APIs .* write SKIP/);
   assert.match(text, /End the summary with the lines above you left out and why/);
   assert.match(text, /When a check needs a signed-in user, sign in through the normal login page/);
   assert.doesNotMatch(DEFAULT_CHECKS, /sign in|smoke|main flow/i, "the default leaves sign-in and smoke tests to CI");
