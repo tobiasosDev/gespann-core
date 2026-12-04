@@ -75,18 +75,21 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
             {g.repos
               .filter((r) => r.full_name.toLowerCase().includes(filter.toLowerCase()))
               .map((r) => (
-                <div key={r.id} className="flex items-center gap-3 border-b border-border px-4 py-2.5 last:border-0">
-                  <span className="flex-1 truncate">{r.full_name}</span>
-                  {r.private && <Lock className="size-3.5 text-muted-foreground" aria-label="private" />}
-                  {r.project ? (
-                    <Button variant="ghost" size="sm" onClick={() => navigate(`/projects/${r.project}`)}>
-                      Open
-                    </Button>
-                  ) : (
-                    <Button variant="outline" size="sm" disabled={busy !== null || r.canAdd === false} onClick={() => void add(g.installation, r.id)}>
-                      {r.canAdd === false ? "Admin access required" : busy === r.id ? "Adding…" : "Add"}
-                    </Button>
-                  )}
+                // On a phone a long button label moves below the name, so the name is never clipped.
+                <div key={r.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border px-4 py-2.5 last:border-0">
+                  <span className="min-w-0 flex-1 basis-40 wrap-anywhere sm:truncate">{r.full_name}</span>
+                  <span className="ml-auto flex items-center gap-3">
+                    {r.private && <Lock className="size-3.5 text-muted-foreground" aria-label="private" />}
+                    {r.project ? (
+                      <Button variant="ghost" size="sm" onClick={() => navigate(`/projects/${r.project}`)}>
+                        Open
+                      </Button>
+                    ) : (
+                      <Button variant="outline" size="sm" disabled={busy !== null || r.canAdd === false} onClick={() => void add(g.installation, r.id)}>
+                        {r.canAdd === false ? "Admin access required" : busy === r.id ? "Adding…" : "Add"}
+                      </Button>
+                    )}
+                  </span>
                 </div>
               ))}
           </Card>
