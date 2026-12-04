@@ -44,12 +44,37 @@ async function seed({ db, projectId, fixtureDir, proofDir }) {
   ids.newer = insert(508, { head: "d".repeat(40), outcome: "PASS", verdict: judged("PASS", []) });
   ids.falseAlarm = insert(509, { outcome: "FAIL", verdict: judged("FAIL", [{ expect: "Widget shows", observed: "Not within 10 s.", result: "fail" }]) });
   ids.retest = insert(509, { outcome: "PASS", verdict: judged("PASS", [{ expect: "Widget shows", observed: "After 0.4 s.", result: "pass" }]) });
+  // A pass the copy could not count: a flag the PR touches was never switched on. An older worker ran it, and
+  // gespann could not post the result to GitHub yet: every line the run page adds around its band at once.
+  ids.flagBlocked = insert(511, {
+    outcome: "BLOCKED",
+    access_mode: "legacy-worker",
+    files: '["shot.png"]',
+    verdict: JSON.stringify({
+      verdict: { verdict: "BLOCKED", summary: "The new cart works, but only with the flag at its default.", checks: [{ expect: "The cart shows the coupon field", observed: "It does.", result: "pass", proof: ["shot.png"] }], flags: [{ flag: "new_cart", tested: false, why: "the recipe has no flags.switch command for it" }], untestedFlags: ["new_cart"], proof: [] },
+      outcome: "BLOCKED",
+      problems: [],
+      flagNotes: ["old_banner appears only in a test file, so it was not switched."],
+    }),
+  });
+  db.sql.prepare("insert into run_publications (run_id, tries, due, error) values (?, 5, '9999', ?)").run(ids.flagBlocked, "GitHub did not accept the check: 502 Bad Gateway. gespann stopped retrying; the result above stands.");
   return ids;
 }
 
 const test = base.extend({
   demo: [async ({}, use) => {
     const demo = await startDemoServer({ seed });
+    try {
+      await use(demo);
+    } finally {
+      await demo.close();
+    }
+  }, { scope: "worker" }],
+});
+
+const reader = base.extend({
+  demo: [async ({}, use) => {
+    const demo = await startDemoServer({ role: "read", seed });
     try {
       await use(demo);
     } finally {
@@ -217,3 +242,48 @@ for (const theme of ["light", "dark"]) {
     }
   });
 }
+
+// Screenshots for review: the band of a passed, a failed, a blocked, a "could not test" and a flag-blocked run
+// at every width and theme. Nothing may scroll sideways.
+for (const state of ["pass", "fail", "blocked", "error", "flagBlocked"]) {
+  test(`the ${state} run page at every width and theme`, async ({ page, context, demo }, info) => {
+    for (const width of [375, 768, 1280, 1920]) {
+      for (const theme of ["light", "dark"]) {
+        await page.emulateMedia({ colorScheme: theme });
+        await open(page, context, demo, `/runs/${demo.seeded[state]}`, width);
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({ path: info.outputPath(`run-${state}-${width}-${theme}.png`), fullPage: true, animations: "disabled" });
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+      }
+    }
+  });
+}
+
+test("a flag the copy never switched on leads the band, and the run's other lines sit around it", async ({ page, context, demo }) => {
+  await open(page, context, demo, `/runs/${demo.seeded.flagBlocked}`);
+  const band = page.locator("section[data-form]");
+  await expect(band).toHaveAttribute("data-form", "copy");
+  await expect(band).toContainText("never switched on the feature flag the PR touches");
+  await expect(band).toContainText("a flags.switch command in the recipe that switches new_cart on the copy.");
+  await expect(band).toContainText("old_banner appears only in a test file");
+  await expect(band.locator(".bg-primary")).toContainText("Fix the test copy");
+  await expect(page.getByText("Key rules from the pull request applied to this run")).toBeVisible();
+  await expect(page.getByText("GitHub did not accept the check: 502 Bad Gateway.")).toBeVisible();
+  await expect(page.getByText("Screenshots and recordings can show credentials visible on the test screen.")).toBeVisible();
+});
+
+reader("a repository reader gets no rerun and no setup step, and the band says why", async ({ page, context, demo }, info) => {
+  for (const width of [375, 768, 1280, 1920]) {
+    for (const theme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme: theme });
+      await open(page, context, demo, `/runs/${demo.seeded.blocked}`, width);
+      const band = page.locator("section[data-form]");
+      await expect(band.locator(".bg-primary")).toHaveCount(0);
+      await expect(band.getByRole("button", { name: /Rerun/ })).toHaveCount(0);
+      await expect(band).toContainText("GitHub write access is required to rerun.");
+      await page.evaluate(() => document.fonts.ready);
+      await page.screenshot({ path: info.outputPath(`run-reader-blocked-${width}-${theme}.png`), fullPage: true, animations: "disabled" });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+    }
+  }
+});

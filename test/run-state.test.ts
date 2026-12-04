@@ -11,7 +11,7 @@ function run(extra: Partial<RunDetail> = {}, v?: { verdict: "PASS" | "FAIL" | "B
   return {
     id: 10, pr: 412, title: "Add coupon field", head: "h".repeat(40), base: "b".repeat(40), base_ref: "main", status: "done", outcome: v?.verdict ?? null,
     created: "2026-12-01T10:00:00Z", started: "2026-12-01T10:00:00Z", finished: "2026-12-01T10:05:00Z", error: null, conflict: null,
-    tracker_notice: null, spans: [], timingPending: false, waitingForChecks: false, project: { id: 1, repo: "acme/shop" },
+    tracker_notice: null, spans: [], timingPending: false, waitingForChecks: false, project: { id: 1, repo: "acme/shop" }, role: "manage",
     verdict: v ? { verdict: { verdict: v.verdict, summary: v.summary ?? "What the tester found.", checks: v.checks ?? [], ...(v.goals ? { goals: v.goals } : {}), proof: [] }, problems: v.problems ?? [], ...judged } : null,
     files: [], token: "t", progress: null, media_cleared: null, log: "",
     ...extra,
@@ -96,6 +96,41 @@ test("Blocked puts the first missing thing in the band and aims its button at th
   assert.deepEqual(key.primary, { kind: "setup", label: "Add the Stripe key", access: "STRIPE_SECRET_KEY" });
   const data = bandOf(run({}, { verdict: "BLOCKED", checks: [c("blocked", { fix: "A user with points.", gap: "data" })] }, { access: stripe }));
   assert.deepEqual(data.primary, { kind: "setup", label: "Add the test data", section: "environment" });
+});
+
+test("a reader gets no rerun and no key button; a runner gets the rerun but no setup step", () => {
+  const blocked = (role: RunDetail["role"]) => bandOf(run({ role }, { verdict: "BLOCKED", checks: [c("blocked", { fix: "A Stripe test key (STRIPE_SECRET_KEY)." })] }, { access: stripe }));
+  const reader = blocked("read");
+  assert.equal(reader.primary, null);
+  assert.ok(!reader.secondary.some((a) => a.kind === "rerun"));
+  assert.deepEqual(reader.notes.map((n) => n.text), ["GitHub write access is required to rerun.", "Ask a project manager to store a key."]);
+  const runner = blocked("run");
+  assert.equal(runner.primary, null);
+  assert.ok(runner.secondary.some((a) => a.kind === "rerun"));
+  assert.deepEqual(runner.notes.map((n) => n.text), ["Ask a project manager to store a key."]);
+  const copy = bandOf(run({ role: "run" }, { verdict: "BLOCKED", checks: [c("blocked", { fix: "A user with points.", gap: "data" })] }));
+  assert.equal(copy.primary, null);
+  assert.deepEqual(copy.secondary[0], { kind: "setup", label: "Open setup", section: "environment" });
+  const failed = bandOf(run({ role: "read", status: "failed", error: "sandbox did not answer within 10 minutes" }));
+  assert.equal(failed.primary, null);
+  assert.deepEqual(failed.notes.map((n) => n.text), ["GitHub write access is required to rerun."]);
+  // A live run offers no rerun, so it says nothing about rerunning.
+  assert.deepEqual(bandOf(run({ role: "read", status: "running", finished: null })).notes, []);
+});
+
+test("a flag the copy never switched on leads a blocked band; on a failed run it is a note; flag notes show", () => {
+  const flags = [{ flag: "new_cart", tested: false, why: "the recipe has no flags.switch" }];
+  const blocked = bandOf(run({}, { verdict: "BLOCKED", checks: [c("pass")] }, { verdict: { verdict: "BLOCKED", summary: "Passed, but a flag was never on.", checks: [c("pass")], flags, untestedFlags: ["new_cart"], proof: [] } as Judged["verdict"] }));
+  assert.match(blocked.kicker, /never switched on the feature flag the PR touches/);
+  assert.equal(blocked.lacked, "a flags.switch command in the recipe that switches new_cart on the copy.");
+  assert.deepEqual(blocked.primary, { kind: "setup", label: "Fix the test copy", section: "environment" });
+  assert.ok(!blocked.notes.some((n) => n.kind === "flag-untested"));
+  const failed = bandOf(run({}, { verdict: "FAIL", checks: [c("fail")] }, { verdict: { verdict: "FAIL", summary: "x", checks: [c("fail")], flags, untestedFlags: ["new_cart"], proof: [] } as Judged["verdict"], flagNotes: ["The flag scan found old_banner in a test file only."] }));
+  assert.equal(failed.key, "fail");
+  assert.deepEqual(failed.notes.map((n) => [n.kind, n.text]), [
+    ["flag-untested", "The feature flag new_cart was never switched on: the recipe has no flags.switch. This blocks the result."],
+    ["flag-note", "The flag scan found old_banner in a test file only."],
+  ]);
 });
 
 test("a rejected report lists its problems by cause, in the band, and shows no counts", () => {

@@ -616,6 +616,8 @@ export function Run({ id }: { id: number }) {
                   Faked: {fakes.map((a) => a.about).join(", ")}.{" "}
                   {r.fork ? (
                     <>The PR comes from a fork, and gespann never hands the project's keys to code from a fork.</>
+                  ) : r.role !== "manage" ? (
+                    "Ask a project manager to store a key."
                   ) : (
                     <>
                       <Link to={`/projects/${r.project.id}/setup?access=${fakes[0]?.name ?? ""}`} className="text-info underline-offset-2 hover:underline">
@@ -913,6 +915,12 @@ export function Run({ id }: { id: number }) {
           {rerunError}
         </Notice>
       )}
+      {/* The result stands, but gespann could not post it to GitHub; it retries from the saved result. */}
+      {r.publicationError && (
+        <Notice tone="bad" className="mt-3">
+          <span className="break-words">{r.publicationError}</span>
+        </Notice>
+      )}
 
       <div className="mt-6 mb-6">
         <h2 className="text-title font-semibold break-words">
@@ -932,12 +940,18 @@ export function Run({ id }: { id: number }) {
             </div>
           ))}
         </dl>
+        {r.files.some((f) => isImageName(f) || /\.(mp4|webm)$/i.test(f)) && <p className="mt-2 text-small text-muted-foreground">Screenshots and recordings can show credentials visible on the test screen.</p>}
       </div>
 
       {live && <Timeline spans={r.spans ?? []} />}
       {r.tracker_notice && (
         <Notice tone="info" className="mb-4">
           {r.tracker_notice}
+        </Notice>
+      )}
+      {r.access_mode === "legacy-worker" && (
+        <Notice tone="warn" className="mb-4">
+          Key rules from the pull request applied to this run: the worker that ran it is older than the server, so the pull request's own recipe decided which stored keys it used and where they went. This stays so until the worker is upgraded.
         </Notice>
       )}
       {warnings.length > 0 && (

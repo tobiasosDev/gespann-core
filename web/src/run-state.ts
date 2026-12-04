@@ -6,7 +6,7 @@
 // change, a prerequisite the tester named, a comparison on the base branch, an error gespann wrote);
 // otherwise it states the fact and leaves the judgement to the reader.
 
-import type { Check, Goal, Judged, Reference, RunBrief, RunDetail, RunHistory } from "./api.ts";
+import { canRun, type Check, type Goal, type Judged, type Reference, type RunBrief, type RunDetail, type RunHistory } from "./api.ts";
 import { OUTCOMES, outcomeOf, type OutcomeKey } from "./outcome.ts";
 
 /**
@@ -326,6 +326,8 @@ export function noticesOf(r: Pick<RunDetail, "verdict" | "credential_note">): No
   const j: Partial<Judged> = r.verdict ?? {};
   const out: Note[] = [];
   for (const text of j.notes ?? []) if (typeof text === "string" && text.trim()) out.push({ kind: "note", text: text.trim() });
+  // Notes on feature flags that do not change the result (src/verify/verdict.ts).
+  for (const text of j.flagNotes ?? []) if (typeof text === "string" && text.trim()) out.push({ kind: "flag-note", text: text.trim() });
   for (const n of j.notices ?? []) if (n && typeof n.text === "string" && n.text.trim()) out.push({ kind: typeof n.kind === "string" && n.kind ? n.kind : "note", text: n.text.trim() });
   if (r.credential_note?.trim()) out.push({ kind: "credential", text: r.credential_note.trim() });
   return out;
@@ -355,6 +357,8 @@ export function bandOf(r: RunDetail): Band {
   const open: Action[] = pr ? [{ kind: "pr", label: "Open pull request" }] : [];
   const rerun: Action = { kind: "rerun", label: "Rerun" };
   const problems = problemsOf(r.verdict?.problems ?? []);
+  /** The band leads with flags the copy never switched on. */
+  let flagsLead = false;
   const band: Band = {
     key,
     form,
@@ -460,7 +464,15 @@ export function bandOf(r: RunDetail): Band {
       const fake = r.verdict?.access?.some((a) => !a.real && !a.recorded);
       const fix = fixAction(r, blocked);
       band.lacked = lacking[0]?.fix ?? null;
-      if (unconfirmed.length && !lacking.length) {
+      const flags = v?.untestedFlags ?? [];
+      if (flags.length && !lacking.length && !unconfirmed.length) {
+        // The run passed or skipped, but the copy never switched on a flag the PR touches (src/verify/verdict.ts).
+        band.kicker = `Not a verdict on your code: the test copy never switched on ${flags.length === 1 ? "the feature flag" : `${flags.length} feature flags`} the PR touches, so the result cannot pass.`;
+        band.lacked = `a flags.switch command in the recipe that switches ${flags.join(", ")} on the copy.`;
+        band.primary = { kind: "setup", label: "Fix the test copy", section: "environment" };
+        band.secondary = [rerun, ...open];
+        flagsLead = true;
+      } else if (unconfirmed.length && !lacking.length) {
         // A failure the tester put down to the base branch, where the comparison gave no answer.
         band.kicker = `Not a verdict yet: ${plural(unconfirmed.length, "check", "checks")} failed with your change, and gespann could not compare ${unconfirmed.length === 1 ? "it" : "them"} with ${r.base_ref}.`;
         band.primary = rerun;
@@ -496,6 +508,11 @@ export function bandOf(r: RunDetail): Band {
       break;
   }
 
+  // Flags never switched on, where the band does not already lead with them: they keep the run from passing.
+  const untested = r.verdict?.verdict?.untestedFlags ?? [];
+  if (untested.length && !flagsLead) {
+    for (const flag of untested) band.notes.push({ kind: "flag-untested", text: `The feature flag ${flag} was never switched on: ${r.verdict?.verdict?.flags?.find((f) => f.flag === flag)?.why ?? "not tested"}. This blocks the result.` });
+  }
   const same = r.history ? sameCommit(r, r.history) : null;
   band.notes.push(...historyNotes(r, key, same), ...noticesOf(r));
   // A newer run of the same commit came to another result: what this one asked for is already past, so the
@@ -510,6 +527,20 @@ export function bandOf(r: RunDetail): Band {
     band.kicker = `This result no longer counts: the pull request changed its target branch since. ${band.kicker}`;
     band.primary = null;
     band.secondary = [rerun, ...open];
+  }
+  // What this user may do (src/server/access): a rerun needs GitHub write access, a key needs a project
+  // manager, and only a manager can change the setup, so for anyone else it is no filled step.
+  if (!canRun(r.role)) {
+    const had = band.primary?.kind === "rerun" || band.secondary.some((a) => a.kind === "rerun");
+    if (band.primary?.kind === "rerun") band.primary = null;
+    band.secondary = band.secondary.filter((a) => a.kind !== "rerun");
+    if (had) band.notes.push({ kind: "role", text: "GitHub write access is required to rerun." });
+  }
+  if (r.role !== "manage" && band.primary?.kind === "setup") {
+    const p = band.primary;
+    band.primary = null;
+    if (p.access) band.notes.push({ kind: "role", text: "Ask a project manager to store a key." });
+    else band.secondary = [{ ...p, label: "Open setup" }, ...band.secondary];
   }
   return band;
 }
