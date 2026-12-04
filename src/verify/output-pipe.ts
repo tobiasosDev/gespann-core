@@ -1,14 +1,12 @@
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { createWriteStream, openSync, writeSync, closeSync, mkdtempSync } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { filteredOutput } from "./output-stream.ts";
 
-const [, , file, command, ...names] = process.argv;
+// A background command's output on its way to its log (`loggedCommand` in run.ts): stdin, filtered, to stdout.
+// The values come from the environment by name; a private key's long continuation goes to a private file beside the log.
+const [, , file, ...names] = process.argv;
 const seed = process.env.GESPANN_OUTPUT_SEED;
 delete process.env.GESPANN_OUTPUT_SEED;
-const child = spawn("bash", ["-c", `exec 2>&1\n${command}`], { stdio: ["ignore", "pipe", "ignore"] });
-const exited = once(child, "exit");
 const values = names.map((name) => process.env[name] ?? "");
 let privateFd: number | undefined;
 function keepPrivate(text: string) {
@@ -16,11 +14,7 @@ function keepPrivate(text: string) {
   writeSync(privateFd, text);
 }
 try {
-  await pipeline(filteredOutput(child.stdout.setEncoding("utf8") as AsyncIterable<string>, values, seed, keepPrivate), createWriteStream(file as string, { flags: "a" }));
+  await pipeline(filteredOutput(process.stdin.setEncoding("utf8") as AsyncIterable<string>, values, seed, keepPrivate), createWriteStream("", { fd: 1 }));
 } finally {
   if (privateFd !== undefined) closeSync(privateFd);
 }
-
-const [code, signal] = await exited as [number | null, NodeJS.Signals | null];
-if (signal) process.kill(process.pid, signal);
-else process.exitCode = code ?? 1;

@@ -325,6 +325,14 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         }
         None => &b,
     };
+    if !cancelled() {
+        let base = base_id(run);
+        // Housekeeping never fails or refuses the run: a run that fits in the space left passes as
+        // before, and one that does not fails on its own write. The next run's prune tries again.
+        if let Err(e) = cx.jr.step("prune.runs", || prune_runs(cx, b, [&first, &again, &base])).await {
+            cx.log(&format!("could not reclaim old run data in the sandbox; the next run tries again: {e:#}"));
+        }
+    }
     let first_dir = format!("{}/runs/{first}", b.gespann);
     let mut dir = first_dir.clone();
     let mut a = Attempt::failed(true);
@@ -473,8 +481,10 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     if cancelled() {
         return stop(cx, b, run).await;
     }
-    if col.complete || a.clean {
-        drop_proof(cx, b, run).await?;
+    if col.complete && a.clean {
+        if let Err(e) = drop_proof(cx, b, run).await {
+            cx.log(&format!("could not reclaim sandbox run data; the next run will retry: {e:#}"));
+        }
     }
     let judged = a.judged.map(|j| with_aliases(&j, &col.alias));
     let (judged, files, unread) = (&judged, &col.files, pr.as_ref().and_then(|c| c.unread.as_ref()));
@@ -1486,20 +1496,48 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     Ok(Collected { complete, files: saved, alias })
 }
 
-/// The server now has the proof: the sandbox's copy of it goes, of both attempts, and a recording a
-/// video script moved to `work` and left there (cut off, or clips only). The work folders stay; their
-/// state.json says what may still be up.
+/// Before using the slot for a new run, reclaim old, torn-down run directories. The
+/// current attempt directories stay intact even when recovering after a worker restart.
+async fn prune_runs(cx: &Cx<'_>, b: &Sbx, active: [&str; 3]) -> Result<()> {
+    let [first, again, base] = active.map(q);
+    let command = format!("node -e {} {} {first} {again} {base}", q(include_str!("prune-runs.cjs")), q(&b.gespann));
+    let r = cx.sb().exec(&b.id, &with_env(b, &command), 30).await?;
+    match r.exit_code {
+        Some(0) => Ok(()),
+        Some(3) => {
+            cx.log(LOW_DISK);
+            Ok(())
+        }
+        _ => bail!("the cleanup script failed: {}", tail(&format!("{}{}", r.stdout, r.stderr), 400)),
+    }
+}
+
+/// The sandbox disk stays almost full after old run data went: a warning, the run goes on.
+const LOW_DISK: &str = "warning: the sandbox disk has less than 128 MiB free, even after old run data was removed. The run goes on; if it fails for lack of space, the sandbox disk needs more space: on a self-hosted instance, check the sandbox's disk; on app.gespann.app, contact support.";
+
+/// The server now has the proof: the sandbox's copy of it goes, of both attempts, with the bulky data (the
+/// tester's transcript, logs, a raw recording) and every other private run file. Only state.json stays in
+/// each work folder: it says what may still be up and what a worker that takes over needs. Symlinked run
+/// folders are skipped. Also run when the job's slots are released, where a failure retires the sandbox.
 pub(super) async fn drop_proof(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
     cx.jr
         .step("drop", || async move {
             let (first, again) = gespann_ids(run);
-            let ids = [first, again, base_id(run)];
-            let outs = ids.iter().map(|id| format!("{}/runs/{id}/out", b.gespann)).collect::<Vec<_>>().join(" ");
-            let raws = ids.iter().map(|id| format!("{}/runs/{id}/work/recording.raw.mp4", b.gespann)).collect::<Vec<_>>().join(" ");
-            let work = ids.iter().map(|id| q(&format!("{}/runs/{id}/work", b.gespann))).collect::<Vec<_>>().join(" ");
-            let clean = format!("set -e; rm -rf {outs} {raws}; for w in {work}; do [ ! -d \"$w\" ] || find \"$w\" -mindepth 1 -maxdepth 1 ! -name state.json -exec rm -rf {{}} +; done");
-            let response = cx.sb().exec(&b.id, &clean, 120).await?;
-            if response.exit_code != Some(0) { bail!("could not clean private run files"); }
+            let root = q(&format!("{}/runs", b.gespann));
+            let dirs = [first, again, base_id(run)].iter().map(|id| q(id)).collect::<Vec<_>>().join(" ");
+            let command = format!(r#"set -e
+if [ -L {root} ] || [ ! -d {root} ]; then exit 0; fi
+cd {root}
+for d in {dirs}; do
+    if [ -L "$d" ] || [ -L "$d/work" ] || [ ! -d "$d" ]; then continue; fi
+    rm -rf -- "$d/out"
+    rm -f -- "$d/work/codex.jsonl" "$d/work/recording.raw.mp4" "$d"/work/*.log
+    [ ! -d "$d/work" ] || find "$d/work" -mindepth 1 -maxdepth 1 ! -name state.json -exec rm -rf {{}} +
+done"#);
+            let r = cx.sb().exec(&b.id, &command, 120).await?;
+            if r.exit_code != Some(0) {
+                bail!("could not clean private run files");
+            }
             Ok(())
         })
         .await

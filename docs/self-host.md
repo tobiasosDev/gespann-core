@@ -189,6 +189,18 @@ Gespann's GitHub integration currently targets GitHub.com. GitHub Enterprise Ser
 
 Every project gets a sandbox that keeps its checkout, its recipe and its built images between jobs. A job writes the owner's Codex sign-in into it, runs Codex and the recipe, and deletes the sign-in again. When PRs come in while the project's sandboxes are busy, the project gets another one, so its PRs are tested side by side ([Parallel jobs](#parallel-jobs)). `SANDBOX_PROVIDER` picks where sandboxes live and which isolation they provide. Some users can have their own provider ([Several providers](#several-providers)).
 
+### Run data on reused sandboxes
+
+Once teardown is confirmed and the server has the proof, the sandbox drops its copy of the
+proof and bulky logs. It keeps the result and state files for a worker takeover. The next
+run removes completed directories whose proof was copied. Completed directories with
+uncopied proof are kept for up to seven days and share a 1 GiB budget per reused sandbox.
+The current run and directories with unconfirmed teardown are preserved. If this cleanup
+fails, the run goes on and the next run tries again. Each background command's log stays
+under 16 MiB: past that, gespann keeps its first 256 KiB and its newest output, with a line
+that says how much was dropped, so a crash's last lines still reach the run. If the disk
+still has less than 128 MiB available after the cleanup, the job log warns and the run goes on.
+
 ### Parallel jobs
 
 At startup gespann reads the sandbox host's size and runs as many jobs at once as fit: one per 4 CPUs and 8 GB of memory, whichever allows fewer, at least one. A host with 32 CPUs and 64 GB runs 8. The log says what it chose, e.g. `parallel jobs: 7 (32 CPUs and 61 GB on the sandbox host, 4 CPUs and 8 GB per job)`. `MAX_PARALLEL_JOBS=12` sets the number yourself, e.g. when the host also runs other work or your recipes are lighter. Docker reads the engine's machine, SSH the host; a sandbox service ([Remote](#remote)) says how many it allows; when the size check fails, gespann runs 2. If a reachable host takes more than eight seconds to report its size, gespann starts with one job and adjusts the limit when it answers. An unreachable provider retries with increasing delays, up to three minutes between attempts. A remote provider has up to ten minutes per startup handshake while other providers connect independently.
