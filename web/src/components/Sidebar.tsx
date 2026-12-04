@@ -8,7 +8,7 @@ import { openSwitcher, setSwitcherEnabled, SHORTCUT, SHORTCUT_ARIA, SWITCHER_FRO
 import { KIND_TONE, KIND_WORD, NeedsALook, useAttention } from "./NeedsALook.tsx";
 import { ProjectSwitcher } from "./ProjectSwitcher.tsx";
 import { ThemeSwitch } from "./ThemeSwitch.tsx";
-import { Button, cn, Drawer, Loading } from "./ui.tsx";
+import { Artwork, Button, cn, Drawer, Loading } from "./ui.tsx";
 
 function logout(): void {
   void api("/logout", {}).then(() => {
@@ -316,7 +316,7 @@ function Footer({ me, section }: { me: Me; section: Section }) {
       </div>
       {me.user && (
         <div className="flex items-center gap-2.5 px-2 pt-2">
-          {me.user.avatar ? <img src={me.user.avatar} alt="" className="size-5 rounded-full" /> : <span className="size-5 rounded-full bg-muted" />}
+          {me.user.avatar ? <Artwork src={me.user.avatar} alt="" className="size-5 rounded-full" /> : <span className="size-5 rounded-full bg-muted" />}
           <span className="min-w-0 flex-1 truncate font-mono text-small text-muted-foreground" title={me.user.login}>
             {me.user.login}
           </span>

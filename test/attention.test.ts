@@ -8,7 +8,7 @@ import { attention } from "../src/server/attention.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { ANY_RUN_ACTIVE, ATTENTION_RUNS, Db } from "../src/server/db.ts";
 
-const repo = (id: number, full_name: string) => ({ repo_id: id, installation_id: 9, account: full_name.split("/")[0]!, full_name, private: true, default_branch: "main" });
+const repo = (id: number, full_name: string) => ({ role: "manage" as const, repo_id: id, installation_id: 9, account: full_name.split("/")[0]!, full_name, private: true, default_branch: "main" });
 const iso = (minAgo: number) => new Date(Date.UTC(2026, 11, 3, 12) - minAgo * 60_000).toISOString();
 
 function world() {
