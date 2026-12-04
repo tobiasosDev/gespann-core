@@ -6,7 +6,7 @@ import { Block, Connected, Rows, SettingsPane } from "../components/settings.tsx
 import { setHash, useHash, useResource, useTick } from "../live.ts";
 import { KEPT, keptNote, placementLive, sandboxNote, withoutExpired } from "../placement.ts";
 import { PageState } from "../components/states.tsx";
-import { Badge, Button, cn, Field, Fold, Input, LinkButton, List, ListRow, Loading, Log, Mono, Notice, PageHeader, RadioList, type RadioOption } from "../components/ui.tsx";
+import { Badge, Button, cn, Field, Fold, Input, LinkButton, List, ListRow, Loading, Log, Mono, Notice, PageHeader, RadioList, type RadioOption, StickyAside } from "../components/ui.tsx";
 import { MailSection } from "./Mail.tsx";
 import { boxesLive, Sandboxes } from "./Sandboxes.tsx";
 
@@ -846,7 +846,7 @@ type Item = { id: string; title: string; value?: ReactNode };
  */
 function SectionList({ groups, current }: { groups: { title: string; items: Item[] }[]; current: string }) {
   return (
-    <nav aria-label="Settings" className="flex flex-wrap gap-1 md:sticky md:top-6 md:block md:space-y-5">
+    <nav aria-label="Settings" className="flex flex-wrap gap-1 md:block md:space-y-5">
       {groups.map((g) => (
         <div key={g.title} className="contents md:block">
           <p className="hidden px-2.5 pb-1 text-small text-muted-foreground md:block">{g.title}</p>
@@ -955,9 +955,9 @@ export function SettingsPage() {
     <>
       <PageHeader title="Settings" meta="Your tester, issue trackers, sandboxes and mail. Each change saves when you make it." />
       <div className="md:grid md:grid-cols-[13rem_minmax(0,1fr)] md:items-start md:gap-10">
-        <div className="mb-8 md:mb-0">
+        <StickyAside className="mb-8 md:mb-0">
           <SectionList groups={groups} current={current} />
-        </div>
+        </StickyAside>
         <div className="max-w-3xl min-w-0">
           {problem && (
             <Notice tone="bad" className="mb-6">
