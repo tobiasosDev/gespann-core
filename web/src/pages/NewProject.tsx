@@ -27,7 +27,7 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
   return (
     <>
       <h1 className="mb-1 text-title font-semibold">Add project</h1>
-      <p className="mb-4 text-body text-muted-foreground">Repositories where the gespann GitHub App is installed. Adding one starts its setup.</p>
+      <p className="mb-4 text-body text-muted-foreground">Repositories where the gespann GitHub App is installed. Adding one starts its setup right away.</p>
       {settings && !agentReady(settings) && (
         // Adding works without a tester, but its setup waits for one: say so before the click, not after.
         <Card className="mb-4 border-info/40">
