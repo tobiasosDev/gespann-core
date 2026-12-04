@@ -292,6 +292,14 @@ if (!external) {
 const githubReady = () => !!githubApp(config, db);
 const app = createApp({ ...deps, ...appProviders, githubReady });
 appModule.startCiRecovery?.({ ...deps, githubReady });
+if (existsSync("/app/dist/server/jobs.js")) {
+  const { drainRunPublications } = await import("/app/dist/server/jobs.js");
+  if (typeof drainRunPublications === "function") {
+    const publishRuns = () => void drainRunPublications({ db, github: deps.github, config }).catch((err) => console.error(JSON.stringify({ level: "error", at: "publish runs", message: err.message })));
+    publishRuns();
+    setInterval(publishRuns, 2000).unref();
+  }
+}
 if (rustOnly) {
   const { capFor, priorityFor } = await import("/app/dist/server/extension.js");
   const { startPrSync } = await import("/app/dist/server/pulls.js");
