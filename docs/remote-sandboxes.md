@@ -33,6 +33,30 @@
 | `POST /sandboxes/:id/recording` | `{ file }` | `{}` | Starts recording the sandbox's screen to an mp4 at `file`. An error says why there is no recording; the run goes on without one. For per-size proof, write the first frame’s Unix timestamp in seconds (fractional seconds allowed) to `<file>.start`, using the sandbox clock. Gespann aligns that timestamp with the mirror’s layout changes and scales the crop to the recording’s resolution. For older realtime recorders, Gespann samples the sandbox clock before starting and after stopping the recorder and uses the video stream’s duration to bound the first frame. This fallback uses the Linux sandbox’s `date +%s.%N` and `ffprobe`. The cut-outs show the full screen whenever the mirror’s geometry is missing or could have changed within the clock bounds. |
 | `DELETE /sandboxes/:id/recording` | – | `{}` | Stops it and finishes the file. |
 
+## Cancellation and timeouts
+
+A process deadline or a cancel interrupts status requests and progress callbacks. Process kills
+have their own five-second confirmation budget.
+
+A cancelled or superseded run stops its tester and takes its copy down as usual. If the adapter
+stops answering during that teardown, the worker allows up to one minute for it. The run then
+waits up to five seconds for its sandbox stop acknowledgement, the same budget as a process kill,
+and frees its lane. A stop this run already saw confirmed, with nothing started since, is not sent
+again.
+
+A sandbox whose stop is still unanswered stays out of the pool, in the same cleanup quarantine as a
+failed stop. The worker keeps waiting for the original reply, up to the usual two-minute stop
+budget:
+
+- Confirmed: the sandbox goes back into the project's pool and its interval is priced up to the
+  stop request.
+- Failed or never answered: the cleanup sweep stops it again after that budget, then returns it,
+  or deletes it after repeated failures.
+- The worker restarts first: the new worker's cleanup sweep stops it and returns it; the
+  interrupted interval is not billed.
+
+The job's usage callback waits for that reply, so a late confirmation still counts.
+
 ## Recovering an interrupted allocation
 
 Adapters can advertise `recoverableCreates: true` in `GET /info`. The orchestrator then sends

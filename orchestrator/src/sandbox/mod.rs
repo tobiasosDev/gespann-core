@@ -324,39 +324,64 @@ pub type Done<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
 /// the loop of `runLong` does: poll, tick, keep the sandbox alive every 10 minutes, kill on deadline
 /// or cancel. A `Lost` process ends like an exited one with no exit code.
 pub async fn wait_long(sb: &dyn Sandboxes, id: &str, pid: u64, opts: WaitOpts<'_>) -> Result<LongResult> {
+    let remaining = (opts.deadline - chrono::Utc::now()).to_std().unwrap_or_default();
+    let mut tail = String::new();
+    tokio::select! {
+        biased;
+        _ = until_cancelled(opts.cancelled) => {},
+        _ = tokio::time::sleep(remaining) => {},
+        result = poll_long(sb, id, pid, &opts, &mut tail) => return result,
+    }
+    // A process stop has its own budget, independent of its expired deadline.
+    tokio::time::timeout(CLEANUP_TIMEOUT, sb.kill(id, pid)).await
+        .context("Could not confirm the process stopped within 5 seconds")??;
+    Ok(LongResult { exit_code: None, tail, timed_out: true })
+}
+
+/// How long a cancelled job waits for a process kill or a sandbox stop to be confirmed.
+pub(crate) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) async fn until_cancelled(cancelled: &(dyn Fn() -> bool + Send + Sync)) {
+    while !cancelled() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn poll_long(sb: &dyn Sandboxes, id: &str, pid: u64, opts: &WaitOpts<'_>, tail: &mut String) -> Result<LongResult> {
     let mut last_alive = Instant::now();
     let mut failing_since: Option<Instant> = None;
-    let mut tail = String::new();
     // A zero poll means the default.
     let poll = if opts.poll.is_zero() { Duration::from_secs(2) } else { opts.poll }.max(sb.min_poll());
     loop {
         // Short polls: every run waits on several of these, and each wait loses half an interval on average.
         tokio::time::sleep(poll).await;
-        match sb.status(id, pid, 16_000).await {
+        let status_budget = failing_since.map_or(STATUS_GRACE, |since| STATUS_GRACE.saturating_sub(since.elapsed()));
+        let status = tokio::time::timeout(status_budget.min(Duration::from_secs(30)), sb.status(id, pid, 16_000)).await
+            .context("The sandbox did not answer the process status request").and_then(|result| result);
+        match status {
             Ok(s) => {
                 failing_since = None;
-                tail = if s.stderr.is_empty() { s.stdout } else { format!("{}\n{}", s.stdout, s.stderr) };
+                *tail = if s.stderr.is_empty() { s.stdout } else { format!("{}\n{}", s.stdout, s.stderr) };
                 if let Some(tick) = opts.on_tick {
                     tick(tail.clone()).await;
                 }
                 if s.state != ProcState::Running {
-                    return Ok(LongResult { exit_code: s.exit_code, tail, timed_out: false });
+                    return Ok(LongResult { exit_code: s.exit_code, tail: tail.clone(), timed_out: false });
                 }
-                if opts.done.is_some_and(|done| done(&tail)) {
-                    return Ok(LongResult { exit_code: None, tail, timed_out: false });
+                if opts.done.is_some_and(|done| done(tail)) {
+                    return Ok(LongResult { exit_code: None, tail: tail.clone(), timed_out: false });
                 }
             }
             // An ssh hiccup must not end a test that runs on: the process keeps going on the machine.
             Err(e) => {
+                if e.is::<remote::PermanentStatus>() {
+                    return Err(e);
+                }
                 let since = *failing_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= STATUS_GRACE {
                     return Err(e);
                 }
             }
-        }
-        if chrono::Utc::now() > opts.deadline || (opts.cancelled)() {
-            let _ = sb.kill(id, pid).await;
-            return Ok(LongResult { exit_code: None, tail, timed_out: true });
         }
         if last_alive.elapsed() > KEEP_ALIVE {
             sb.keep_alive(id).await?;

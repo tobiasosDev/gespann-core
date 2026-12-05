@@ -42,7 +42,7 @@ function verdict(outcome, image = "cart.png") {
 // `runnerRoot`: the checkout whose real `gespann verify prepare|finish` run for the sandbox's copy, in a local
 // mirror of the sandbox's run directories. `testerExits`: each tester's exit code (Codex run directly).
 // `loseSummary`: finish of the first test dies as it prints its summary, after the result is judged.
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun, realRunner = false, image = "cart.png", useProviderLimit = false, failAllocation = false, hostile = false, finishVerdict, setupRecipe = "version: 1", runnerRoot, testerExits = [], fault = {}, barrier } = {}) {
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun, realRunner = false, image = "cart.png", useProviderLimit = false, failAllocation = false, hostile = false, finishVerdict, setupRecipe = "version: 1", runnerRoot, testerExits = [], fault = {}, barrier, beforeStop, beforeTesterPoll } = {}) {
   const local = runnerRoot && await localRunner(t, runnerRoot, fault);
   let cli;
   const execs = [];
@@ -105,6 +105,8 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
     if (method === "POST" && route === "running") return takeLane(id) ? ok() : full;
     if (method === "POST" && route === "stop") {
       active.delete(id);
+      const reply = await beforeStop?.(id);
+      if (reply) return reply;
       return ok();
     }
     if (method === "POST" && ["keep-alive", "recording"].includes(route)) return ok();
@@ -225,6 +227,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       assert.equal(method, "GET");
       process.polls++;
       if (process.work) {
+        await beforeTesterPoll?.(process);
         if (!process.released && !kills.includes(pid)) return ok({ state: "running" });
         process.exited = true;
         if (kills.includes(pid) || process.outcome === "crash") return exited("", 1);

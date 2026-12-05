@@ -55,6 +55,18 @@ struct ErrorBody {
     error: Option<String>,
 }
 
+/// A process status the adapter refuses for good (unknown process, bad request): no retry helps.
+#[derive(Debug)]
+pub(super) struct PermanentStatus(String);
+
+impl std::fmt::Display for PermanentStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PermanentStatus {}
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 impl Remote {
@@ -102,7 +114,11 @@ impl Remote {
             if let Some(b) = body {
                 req = req.json(b);
             }
-            if read {
+            if let Some(seconds) = body.and_then(|b| b["timeoutSeconds"].as_u64()) {
+                req = req.timeout(Duration::from_secs(seconds.saturating_add(10).min(30 * 60)));
+            } else if method == Method::POST && path.ends_with("/processes") {
+                req = req.timeout(Duration::from_secs(15));
+            } else if read {
                 let attempt_limit = if path.contains("/download?") { 240 } else { 90 };
                 req = req.timeout(self.patience.saturating_sub(started.elapsed()).min(Duration::from_secs(attempt_limit)));
             }
@@ -141,7 +157,13 @@ impl Remote {
             crate::timing::provider_events(&body);
         }
         if !status.is_success() {
-            bail!("sandbox service {method} {path}: {status} {}", error_text(&text));
+            let message = format!("sandbox service {method} {path}: {status} {}", error_text(&text));
+            if method == Method::GET && path.contains("/processes/") && status.is_client_error()
+                && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS)
+            {
+                return Err(PermanentStatus(message).into());
+            }
+            bail!(message);
         }
         if text.trim().is_empty() {
             return Ok(Value::Null);

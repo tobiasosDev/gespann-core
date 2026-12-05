@@ -1,7 +1,7 @@
 //! `wait_long` against a fake provider whose `status` answers come from a script.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -18,11 +18,12 @@ struct Fake {
     answers: Mutex<VecDeque<Answer>>,
     kills: Mutex<Vec<u64>>,
     calls: Mutex<usize>,
+    hang_status: bool,
 }
 
 impl Fake {
     fn new(answers: Vec<Answer>) -> Fake {
-        Fake { answers: Mutex::new(answers.into()), kills: Mutex::new(vec![]), calls: Mutex::new(0) }
+        Fake { answers: Mutex::new(answers.into()), kills: Mutex::new(vec![]), calls: Mutex::new(0), hang_status: false }
     }
 
     fn killed(&self) -> Vec<u64> {
@@ -69,6 +70,9 @@ impl Sandboxes for Fake {
     async fn status(&self, _: &str, pid: u64, _: usize) -> Result<ProcessStatus> {
         assert_eq!(pid, 7);
         *self.calls.lock().unwrap() += 1;
+        if self.hang_status {
+            std::future::pending::<()>().await;
+        }
         let mut a = self.answers.lock().unwrap();
         let next = if a.len() > 1 { a.pop_front().unwrap() } else { a[0].clone() };
         match next {
@@ -134,15 +138,15 @@ async fn kills_on_deadline() {
     assert_eq!(fake.killed(), vec![7]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn kills_on_cancel() {
     let fake = Fake::new(vec![st(ProcState::Running, None, "", "")]);
-    let flag = AtomicBool::new(false);
-    let cancelled = || flag.swap(true, Ordering::SeqCst);
+    let flag = AtomicUsize::new(0);
+    let cancelled = || flag.fetch_add(1, Ordering::SeqCst) > 0;
     let r = wait_long(&fake, "box", 7, opts(&cancelled, 60)).await.unwrap();
     assert!(r.timed_out && r.exit_code.is_none());
     assert_eq!(fake.killed(), vec![7]);
-    assert_eq!(*fake.calls.lock().unwrap(), 2);
+    assert!(*fake.calls.lock().unwrap() > 0);
 }
 
 #[tokio::test]
@@ -186,4 +190,28 @@ async fn a_result_in_the_output_ends_the_wait_without_killing_what_still_runs() 
     assert_eq!(r, LongResult { exit_code: None, tail: "building\n{\"ok\":true,\"run\":\"r\"}".into(), timed_out: false });
     assert_eq!(*fake.calls.lock().unwrap(), 2);
     assert!(fake.killed().is_empty(), "the copy it started stays up");
+}
+
+#[tokio::test]
+async fn deadline_interrupts_a_status_request_that_never_answers() {
+    let mut fake = Fake::new(vec![]);
+    fake.hang_status = true;
+    let r = tokio::time::timeout(Duration::from_secs(2), wait_long(&fake, "box", 7, opts(&never, 1)))
+        .await.expect("a stuck status request overran the deadline").unwrap();
+    assert!(r.timed_out);
+    assert_eq!(fake.killed(), vec![7]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_a_progress_callback_that_never_answers() {
+    let fake = Fake::new(vec![st(ProcState::Running, None, "running", "")]);
+    let start = tokio::time::Instant::now();
+    let cancelled = || start.elapsed() >= Duration::from_secs(1);
+    let tick = |_| std::future::pending().boxed();
+    let mut o = opts(&cancelled, 60);
+    o.on_tick = Some(&tick);
+    let r = tokio::time::timeout(Duration::from_secs(2), wait_long(&fake, "box", 7, o))
+        .await.expect("a stuck progress callback blocked cancellation").unwrap();
+    assert!(r.timed_out);
+    assert_eq!(fake.killed(), vec![7]);
 }
