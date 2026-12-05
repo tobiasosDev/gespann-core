@@ -36,7 +36,7 @@ export function Rate({ first }: { first: number | null }) {
   if (!data) return <PageState path={path} what="the checks to rate" />;
   return (
     <div className="mx-auto max-w-md">
-      <PageHeader title="Rate checks" meta="Did the tester need each check, given what the pull request changes? The ratings are data for evals of the test plan." />
+      <PageHeader title="Rate checks" meta="Did the tester need each check, given what the pull request changes? Ratings feed test-plan evals." />
       {data.run ? (
         <Deck key={data.run.run_id} run={data.run} left={data.left} onDone={reload} />
       ) : (
