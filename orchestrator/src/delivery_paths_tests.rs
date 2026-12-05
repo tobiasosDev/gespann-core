@@ -326,6 +326,7 @@ const WRITES: &[(&str, &str, &str)] = &[
     ("delivery::deliver", "sends write_file & file", "the one write of a key file, a sign-in, or env.sh with the endpoint key or the step's relay token"),
     ("delivery::remove_endpoint_key", "sends write_file & file", "env.sh without the endpoint key or relay token"),
     ("jobs::boxes::bundled_install", "sends write_file & archive", "the runner bundled with the worker (its sources and dependency lock)"),
+    ("jobs::boxes::ensure_sandbox", "sends write_file & marker", "the job's random sandbox generation marker"),
     ("jobs::boxes::fetch_bundle", "sends write_file & dest", "a lite project's Git bundle"),
     ("jobs::boxes::sync_recipe", "sends write_file & format ! (\"{tgz}.b64\")", "the recipe archive"),
     ("jobs::boxes::write_prompt", "sends write_file & input_file", "an agent step's prompt input"),

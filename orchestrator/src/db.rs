@@ -870,6 +870,10 @@ impl Db {
             if let Err(e) = tx.execute(crate::credential_note::RECORD_AT_END, [id]) {
                 crate::log("warn", &format!("could not record what went into the sandbox of job {id}; its run's record stays unknown: {e}"));
             }
+            // Slots go with the job's end: a worker that stops before this commit leaves them attached
+            // to the job, so a takeover still finds the sandbox it bound.
+            tx.execute("update slots set job_id = null where job_id = ? and fork = 0
+                and not exists (select 1 from slot_cleanup q where q.slot_id = slots.id and q.sandbox_id = slots.sandbox_id)", [id])?;
             queue_outbox(tx, "ended", serde_json::json!({ "jobId": id }), &at)?;
             if let Some(after) = ended_after.filter(|after| *after > at.as_str()) {
                 tx.execute("update outbox set next_try = ? where id = last_insert_rowid()", [after])?;
@@ -995,6 +999,36 @@ impl Db {
             }
             Ok(())
         })?;
+        Ok(())
+    }
+
+    pub(crate) fn detach_quarantined_slot(&self, slot: &Slot) -> Result<()> {
+        self.with(|c| c.execute(
+            "update slots set job_id = null where id = ?1 and sandbox_id = ?2
+             and exists (select 1 from slot_cleanup q where q.slot_id = ?1 and q.sandbox_id = ?2)",
+            rusqlite::params![slot.id, slot.sandbox_id],
+        ).map(|_| ()))
+    }
+
+    pub(crate) fn has_sandbox_steps(&self, id: i64) -> Result<bool> {
+        self.with(|c| c.query_row(
+            "select exists(select 1 from job_steps where job_id = ? and (key like '%install%' or key in ('merge', 'checkout')))",
+            [id], |r| r.get(0),
+        ))
+    }
+
+    /// Clear observations tied to a lost sandbox, retaining the upstream CI and admission decisions
+    /// and the values the job's output filter must keep hiding.
+    pub(crate) fn reset_sandbox_journal(&self, job: &Job) -> Result<()> {
+        let reset = self.with_job_lease(job, |tx| {
+            tx.execute("delete from job_steps where job_id = ?1 and key not in ('checks', 'ci.ready', 'admit', ?2)",
+                rusqlite::params![job.id, crate::journal::OUTPUT_CREDENTIALS])?;
+            tx.execute("delete from job_procs where job_id = ?", [job.id])?;
+            tx.execute("insert into job_steps (job_id, key, result) values (?, 'sandbox.fresh', 'null')", [job.id])?;
+            tx.execute("update runs set progress = null, error = null, conflict = null where id = ? and status = 'running'", [job.run_id])?;
+            Ok(())
+        })?;
+        anyhow::ensure!(reset.is_some(), "The job lease changed while replacing its sandbox");
         Ok(())
     }
 
