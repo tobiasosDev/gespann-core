@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, ChevronUp, Undo2 } from "lucide-react";
-import { useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { useCallback, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { api, type RateNext, type RateRun } from "../api.ts";
 import { RESULT_ICON } from "../components/Live.tsx";
 import { PageState } from "../components/states.tsx";
@@ -16,9 +16,6 @@ const LABEL: Record<Rating, string> = { bad: "Not needed", neutral: "Neutral", g
 const BORDER: Record<Rating, string> = { bad: "border-bad", neutral: "border-muted-foreground", good: "border-ok" };
 const STAMP: Record<Rating, string> = { bad: "right-3 text-bad border-bad", neutral: "left-1/2 -translate-x-1/2 text-foreground border-muted-foreground", good: "left-3 text-ok border-ok" };
 const RESULT_WORD = { pass: "Passed", fail: "Failed", blocked: "Blocked", not_applicable: "Not applicable" } as const;
-
-/** Gives the deck the keyboard once, when it appears; a stable function, so React does not call it again on every render. */
-const takeKeys = (el: HTMLDivElement | null) => el?.focus({ preventScroll: true });
 
 /** Which rating a drag stands for at this offset, if any. */
 function dragRating(dx: number, dy: number): Rating | null {
@@ -52,6 +49,11 @@ export function Rate({ first }: { first: number | null }) {
 }
 
 function Deck({ run, left, onDone }: { run: RateRun; left: number; onDone: () => Promise<void> }) {
+  const deckRef = useRef<HTMLDivElement | null>(null);
+  const bindDeck = useCallback((el: HTMLDivElement | null) => {
+    deckRef.current = el;
+    el?.focus({ preventScroll: true });
+  }, []);
   const [at, setAt] = useState(0);
   const [drag, setDrag] = useState<{ x0: number; y0: number; dx: number; dy: number } | null>(null);
   const [note, setNote] = useState("");
@@ -112,7 +114,7 @@ function Deck({ run, left, onDone }: { run: RateRun; left: number; onDone: () =>
 
   return (
     // The deck takes the keyboard while the page is open: ← not needed, → needed, ↑ doesn't matter, ⌫ back.
-    <div className="flex flex-col gap-5 outline-none" tabIndex={-1} ref={takeKeys} onKeyDown={onKey}>
+    <div className="flex flex-col gap-5 outline-none" tabIndex={-1} ref={bindDeck} onKeyDown={onKey}>
       <Card className="p-4">
         <Section
           level={3}
@@ -197,7 +199,15 @@ function Deck({ run, left, onDone }: { run: RateRun; left: number; onDone: () =>
       )}
 
       <div className="flex items-center justify-between gap-2 text-small text-muted-foreground">
-        <Button variant="ghost" size="sm" disabled={at === 0} onClick={() => setAt(at - 1)}>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={at === 0}
+          onClick={() => {
+            setAt(at - 1);
+            deckRef.current?.focus({ preventScroll: true });
+          }}
+        >
           <Undo2 className="size-3.5" aria-hidden /> Back
         </Button>
         <span className="hidden sm:inline">← → ↑ to rate</span>
