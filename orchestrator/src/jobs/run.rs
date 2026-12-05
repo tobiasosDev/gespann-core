@@ -460,15 +460,22 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
             }
         }
     }
-    // The first test's result stands (the fix or the second test did not get to a verdict): its videos now.
-    if let Some(w) = first_videos.as_ref().filter(|_| dir == first_dir && !cancelled()) {
-        let t = std::time::Instant::now();
-        make_videos(cx, b, run, &first_dir, 1, Some(w), true, &cancelled).await;
-        cx.note("a1.log.stands", &format!("the first test's result stands: its videos took {} s", t.elapsed().as_secs())).await;
-    }
-    if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
-        a = on_base(cx, p, run, b, &dir, pr, data.as_deref(), a).await?;
-    }
+    let first_media = async {
+        if let Some(w) = first_videos.as_ref().filter(|_| dir == first_dir && !cancelled()) {
+            let t = std::time::Instant::now();
+            make_videos(cx, b, run, &first_dir, 1, Some(w), true, &cancelled).await;
+            cx.note("a1.log.stands", &format!("the first test's result stands: its videos took {} s", t.elapsed().as_secs())).await;
+        }
+    };
+    let comparison = async {
+        if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
+            on_base(cx, p, run, b, &dir, pr, data.as_deref(), a).await
+        } else {
+            Ok(a)
+        }
+    };
+    let (compared, ()) = tokio::join!(comparison, first_media);
+    let a = compared?;
     if cancelled() {
         return stop(cx, b, run).await;
     }
@@ -1022,13 +1029,18 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let finish = async {
         let t = std::time::Instant::now();
         let fin = long(cx, b, &finish_key, &command, Duration::from_secs(30 * 60), &never).await.unwrap_or_else(|e| LongResult { exit_code: None, tail: format!("{e:#}"), timed_out: false });
-        (fin, t.elapsed().as_secs())
+        // Read the verdict as soon as finish settles. A media job may still be encoding.
+        let result = cx.jr.step(&format!("{finish_key}.result"), || async {
+            sb.read_file(&b.id, &format!("{dir}/work/result.json")).await?
+                .ok_or_else(|| anyhow!("Finish did not save its result"))
+        }).await.ok();
+        (fin, t.elapsed().as_secs(), result)
     };
     // The recording is already closed: its videos are made while the copy goes down and the verdict is
     // judged. Not for the first test: when its copy lacked something, the copy is fixed and the PR gets the
     // second test's videos, so its own wait for its verdict (seconds; the videos took up to 8 minutes).
     let first = n == 1 && claims.is_none();
-    let ((fin, verdict_secs), videos_secs) = if first {
+    let ((fin, verdict_secs, result), videos_secs) = if first {
         (finish.await, None)
     } else {
         tokio::join!(finish, async {
@@ -1042,7 +1054,6 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     if let (true, Some(videos_secs)) = (recording, videos_secs) {
         cx.log(&format!("verdict judged and copy down after {verdict_secs} s; the videos took {videos_secs} s alongside"));
     }
-    let result = sb.read_file(&b.id, &format!("{dir}/work/result.json")).await.ok().flatten();
     let clean = match confirm_teardown(&fin, Some(gid)) {
         Ok(()) => true,
         Err(e) => {
@@ -1082,18 +1093,17 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let mut videos = None;
     // A job taken over from an orchestrator that still made them alongside finish: made already.
     if first && recording && !cx.jr.step_done(&k("record.videos"))? {
-        if repairs(judged.as_ref(), clean, b.project == repo_recipe_dir(b)) {
-            // Kept with the step: the second test replaces the run's progress the windows come from.
-            let db = &cx.ctx.db;
-            let poll = sb.min_poll().max(Duration::from_secs(2)).as_secs_f64();
-            let w: Windows = cx.jr.step(&k("record.windows"), || async move { Ok(windows(db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref())).as_ref(), poll)) }).await?;
-            cx.note(&k("log.videos"), &format!("verdict judged and copy down after {verdict_secs} s; the videos wait until the copy is fixed and the second test ran")).await;
-            videos = Some(w);
+        // Save the windows before another attempt or the base comparison replaces progress.
+        let db = &cx.ctx.db;
+        let poll = sb.min_poll().max(Duration::from_secs(2)).as_secs_f64();
+        let w: Windows = cx.jr.step(&k("record.windows"), || async move { Ok(windows(db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref())).as_ref(), poll)) }).await?;
+        let when = if repairs(judged.as_ref(), clean, b.project == repo_recipe_dir(b)) {
+            "the videos wait until the copy is fixed and the second test ran"
         } else {
-            let t = std::time::Instant::now();
-            make_videos(cx, b, run, dir, n, None, true, &cancelled).await;
-            cx.log(&format!("verdict judged and copy down after {verdict_secs} s; the videos took {} s after it", t.elapsed().as_secs()));
-        }
+            "preparing the videos in parallel with any remaining comparison"
+        };
+        cx.note(&k("log.videos"), &format!("verdict judged and copy down after {verdict_secs} s; {when}")).await;
+        videos = Some(w);
     }
     let Some(r) = parsed else {
         cx.log(&format!("finish did not report: {}", tail(&fin.tail, 400)));
@@ -1107,18 +1117,24 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
 
 /// Every video of attempt `n` from its recording, once: the clip of the change, one per feature-flag
 /// state, each screen size of the mirror and the recording itself, each encoded once with the gespann
-/// intro and outro (`videos_script`). A process, not one command: a hosted sandbox ends a command after
-/// 10 minutes. A cancelled run stops it. `kept`: the windows kept with a test whose videos waited
+/// intro and outro (`videos_script`). Branding and encoding share one deadline, `MEDIA_BUDGET`.
+/// A cancelled run stops it. `kept`: the windows kept with a test whose videos waited
 /// (`Attempt::videos`); otherwise they come from the run's progress. Without `whole`, only the clips
 /// (`videos_script`), under their own step.
+/// The verdict is published after its videos, so this bounds how long they may hold it up. It covers
+/// the longest recorded encodes (464 s for six 4K videos): a shorter budget would drop the videos
+/// users watch on the run page and in the PR comment.
+const MEDIA_BUDGET: Duration = Duration::from_secs(20 * 60);
+/// After `MEDIA_BUDGET`, how long the sandbox may take to confirm the video process stopped.
+const MEDIA_STOP_GRACE: Duration = Duration::from_secs(5);
+
 #[allow(clippy::too_many_arguments)]
 async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: Option<&Windows>, whole: bool, cancelled: &(dyn Fn() -> bool + Send + Sync)) {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let key = if whole { format!("a{n}.record.videos") } else { format!("a{n}.record.clips") };
     let key = &key;
-    let _ = cx
-        .jr
-        .step(key, || async move {
+    let deadline = tokio::time::Instant::now() + MEDIA_BUDGET;
+    let work = cx.jr.step(key, || async move {
             let poll = sb.min_poll().max(Duration::from_secs(2)).as_secs_f64();
             let Windows { change, flags } = match kept {
                 Some(w) => w.clone(),
@@ -1142,11 +1158,16 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
             // videos are still made, plain.
             let (intro, outro) = (format!("{dir}/work/replay-intro.png"), format!("{dir}/work/replay-outro.png"));
             let put = async { sb.write_file(&b.id, &intro, REPLAY_INTRO).await?; sb.write_file(&b.id, &outro, REPLAY_OUTRO).await };
-            if let Err(e) = put.await {
-                cx.log(&format!("✗ the videos have no gespann intro and outro: {e:#}"));
+            match tokio::time::timeout_at(deadline, put).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => cx.log(&format!("✗ the videos have no gespann intro and outro: {e:#}")),
+                Err(_) => {
+                    cx.log("✗ skipped video encoding: preparing the videos took longer than 20 minutes");
+                    return Ok(());
+                }
             }
             let script = with_env(b, &videos_script(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole));
-            match long(cx, b, &format!("{key}.run"), &script, Duration::from_secs(20 * 60), cancelled).await {
+            match long(cx, b, &format!("{key}.run"), &script, deadline.saturating_duration_since(tokio::time::Instant::now()), cancelled).await {
                 Ok(r) => {
                     let branded = r.tail.lines().filter(|l| l.starts_with("branded ")).count();
                     if branded > 0 {
@@ -1178,8 +1199,10 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
                 Err(e) => cx.log(&format!("✗ the videos were not made: {e:#}")),
             }
             Ok(())
-        })
-        .await;
+        });
+    if tokio::time::timeout_at(deadline + MEDIA_STOP_GRACE, work).await.is_err() {
+        cx.log("✗ the sandbox did not confirm video processing ended; continuing with the available proof");
+    }
 }
 
 /// The first test's clips the second test needs (`first_videos_command` copies them over): the change and
@@ -1187,23 +1210,36 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
 /// whole recording are never made: the PR gets the second test's.
 async fn first_clips(cx: &Cx<'_>, b: &Sbx, run: &Run, first_dir: &str, to: &str, w: &Windows) {
     let sb = cx.sb();
-    let has = |f: String| async move { sb.exec(&b.id, &format!("test -e {}", q(&format!("{to}/{f}"))), 30).await.is_ok_and(|r| r.exit_code == Some(0)) };
-    let change = match &w.change {
-        Some(c) if !has(c.name.clone()).await => Some(c.clone()),
-        _ => None,
-    };
-    let mut flags = vec![];
-    for f in &w.flags {
-        if !has(f.name.clone()).await {
-            flags.push(f.clone());
+    let has = |f: String| async move {
+        match sb.exec(&b.id, &format!("test -e {}", q(&format!("{to}/{f}"))), 30).await {
+            Ok(r) => r.exit_code == Some(0),
+            Err(e) => {
+                cx.log(&format!("could not tell whether the second test made {f}; making it from the first test: {e:#}"));
+                false
+            }
         }
-    }
-    if change.is_none() && flags.is_empty() {
+    };
+    let Some(Windows { change, flags }) = clips_to_make(w, has).await else {
         return;
-    }
+    };
     let t = std::time::Instant::now();
     make_videos(cx, b, run, first_dir, 1, Some(&Windows { change, flags }), false, &|| cx.stopped()).await;
     cx.note("a1.log.clips", &format!("the first test's clips the second test lacks took {} s", t.elapsed().as_secs())).await;
+}
+
+/// The clips of `w` the second test lacks, checked side by side; None when it has them all. A check
+/// that fails counts as missing: the clip is made again rather than dropped.
+async fn clips_to_make<F: std::future::Future<Output = bool>>(w: &Windows, has: impl Fn(String) -> F) -> Option<Windows> {
+    let change = async {
+        match &w.change {
+            Some(c) if !has(c.name.clone()).await => Some(c.clone()),
+            _ => None,
+        }
+    };
+    let flags = futures::future::join_all(w.flags.iter().map(|f| async { (!has(f.name.clone()).await).then(|| f.clone()) }));
+    let (change, flags) = tokio::join!(change, flags);
+    let flags: Vec<_> = flags.into_iter().flatten().collect();
+    (change.is_some() || !flags.is_empty()).then_some(Windows { change, flags })
 }
 
 /// The part of an attempt that may fail: the copy up, the prompt, the tester and its recording.
@@ -1773,6 +1809,25 @@ mod listing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_existence_check_still_makes_the_first_tests_clips() {
+        let cut = |name: &str| Cut { name: name.into(), start: 1.0, length: 2.0 };
+        let w = Windows { change: Some(cut(CLIP)), flags: vec![cut("flag-on.mp4")] };
+        let slow = |_: String| async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            false
+        };
+        let made = clips_to_make(&w, slow).await.expect("the clips the second test lacks are made");
+        assert_eq!(made.change.map(|c| c.name), Some(CLIP.to_string()));
+        assert_eq!(made.flags.len(), 1);
+        assert!(clips_to_make(&w, |_: String| async { true }).await.is_none(), "nothing to make when the second test has them");
+    }
+
+    #[test]
+    fn the_media_budget_covers_the_longest_recorded_encode() {
+        assert!(MEDIA_BUDGET >= Duration::from_secs(464), "a recorded 4K encode took 464 s");
+    }
 
     /// The merged result: the first test's clips alone (`first_clips`), then carried over to the second
     /// test's out dir (`first_videos_command`). Its raw recording does not stay in `work` (when ffmpeg is installed).
