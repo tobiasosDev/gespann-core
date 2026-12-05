@@ -21,6 +21,7 @@ try {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const github = () => fixture.github({ ...githubAppSettings, privateKey: privateKey.export({ type: "pkcs8", format: "pem" }) });
   const media = mediaFixture(db, dir, db.project(project), commits, fileURLToPath(new URL("./reference-target.png", import.meta.url)));
+  /** @type {any} */
   let closure;
   const post = async (number, action) => {
     const result = await fixture.browser(new Request(`${origin}/fixture/github/${repo.full_name}/pull/${number}`, {

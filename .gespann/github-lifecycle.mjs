@@ -5,8 +5,8 @@ export function validAppJwt(bearer, appId, publicKey) {
   if (!jwt || !publicKey) return false;
   try {
     const [, header, body, signature] = jwt;
-    const { alg } = JSON.parse(Buffer.from(header, "base64url"));
-    const { iat, exp, iss } = JSON.parse(Buffer.from(body, "base64url"));
+    const { alg } = JSON.parse(Buffer.from(header, "base64url").toString());
+    const { iat, exp, iss } = JSON.parse(Buffer.from(body, "base64url").toString());
     const now = Math.floor(Date.now() / 1000);
     return alg === "RS256" && String(iss) === appId && Number.isInteger(iat) && Number.isInteger(exp)
       && iat <= now && exp > now && exp <= now + 600
