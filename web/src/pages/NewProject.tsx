@@ -29,7 +29,7 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
   const matches = groups.some((g) => g.repos.length > 0);
   return (
     <>
-      <PageHeader title="Add project" meta="Repositories where the gespann GitHub App is installed. Adding one starts its setup." />
+      <PageHeader title="Add project" meta="Repositories where the gespann GitHub App is installed. Adding one starts its setup right away." />
       {settings && !agentReady(settings) && (
         // Adding works without a tester, but its setup waits for one: say so before the click, not after.
         <Card className="mb-4 border-info/40 px-4 py-3">
