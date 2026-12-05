@@ -1,6 +1,6 @@
 import { Check as CheckIcon, Database, ExternalLink, Link2, Plug, RotateCw } from "lucide-react";
 import { type MouseEvent, type ReactNode, useState } from "react";
-import { ago, api, attempt, changeLabel, duration, type Check, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
+import { ago, api, attempt, changeLabel, duration, type Check, type Decision, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
 import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/Live.tsx";
 import { MissingProof, type ProofShot, ProofPreview, ProofShots, sizeCell } from "../components/RunProof.tsx";
 import { Timeline } from "../components/Timeline.tsx";
@@ -128,6 +128,34 @@ function clearHash() {
 }
 
 const runLive = (d: RunDetail) => d.status === "queued" || d.status === "running" || d.timingPending;
+
+/** Why the run has its outcome, from the one decision the worker saved: shown when there is more to say than the title. */
+function DecisionCard({ decision: d }: { decision: Decision }) {
+  const partial = d.attempts.filter((a) => a.partial.length);
+  if (!d.lines.length && !d.fix && !partial.length) return null;
+  return (
+    <Card className={`mb-4 ${d.outcome === "FAIL" ? "border-bad/40" : ""}`}>
+      <CardHeader title={d.headline} description={d.fix ?? undefined} />
+      {d.lines.length || partial.length ? (
+        <div className="space-y-2 px-4 py-3 text-body">
+          {d.lines.map((line, i) => (
+            <p key={i}>{line}</p>
+          ))}
+          {partial.map((a) => (
+            <details key={a.n}>
+              <summary>What test {a.n} observed before it stopped (not counted)</summary>
+              <ul className="list-disc px-4 pt-1">
+                {a.partial.map((e, i) => (
+                  <li key={i}>{e.observed}</li>
+                ))}
+              </ul>
+            </details>
+          ))}
+        </div>
+      ) : null}
+    </Card>
+  );
+}
 
 export function Run({ id }: { id: number }) {
   const { data: r } = useResource<RunDetail>(`/runs/${id}`, runLive);
@@ -954,6 +982,7 @@ export function Run({ id }: { id: number }) {
           Key rules from the pull request applied to this run: the worker that ran it is older than the server, so the pull request's own recipe decided which stored keys it used and where they went. This stays so until the worker is upgraded.
         </Notice>
       )}
+      {r.verdict?.decision && <DecisionCard decision={r.verdict.decision} />}
       {warnings.length > 0 && (
         <Card className="mb-6">
           <CardHeader title="Could not show all proof" />

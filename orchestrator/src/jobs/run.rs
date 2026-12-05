@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::boxes::{agent_for, agent_step, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, quarantine_teardown, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
+use super::decision::{add_partial, decide, Facts, Receipt, Required, Saved};
 use super::repair::{keep_fixed, repair};
 use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
@@ -162,6 +163,7 @@ async fn publish_merged(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, verdict: &Va
 }
 
 pub(crate) struct Attempt {
+    counts: bool,
     judged: Option<Value>,
     /// The first test's videos, not made yet: the copy is fixed and a second test follows, whose videos
     /// the PR gets. Made later only when the first test's result stands, or only its clips when the second
@@ -178,7 +180,7 @@ pub(crate) struct Attempt {
 
 impl Attempt {
     fn failed(clean: bool) -> Attempt {
-        Attempt { judged: None, outcome: "FAIL".into(), clean, error: None, retest: false, videos: None }
+        Attempt { counts: false, judged: None, outcome: "FAIL".into(), clean, error: None, retest: false, videos: None }
     }
 }
 
@@ -246,7 +248,113 @@ async fn check(cx: &Cx<'_>, run: &Run, key: &str, title: &str, summary: &str) {
         .await;
 }
 
+/// Which files of another test the merged result names, to copy next to the second test's proof.
+enum RetestCopy {
+    Settled,
+    First(Vec<String>),
+    None,
+}
+
+/// Today's merge of a second test that counts (M-1 to M-14 keep it unchanged in this slice): the settled merge for a
+/// second test of only what the copy blocked, else a failure of the first test carried over, else the second result.
+fn merge_retest(first: &Value, second: &Value, settled: Option<&Settled>) -> (Value, RetestCopy) {
+    let (merged, copy) = if let Some(s) = settled {
+        (merge_settled(&s.verdict, second), RetestCopy::Settled)
+    } else if let Some((merged, files)) = combine(first, second) {
+        (merged, RetestCopy::First(files))
+    } else {
+        (second.clone(), RetestCopy::None)
+    };
+    (with_flag_notes(Some(first), Some(second), merged), copy)
+}
+
+/// An in-sandbox copy an older worker journals under `key` (`a2.merged`, `a2.keep`, `base.keep`). The current worker
+/// runs it under its own key and never fails on it: a failure becomes a line of the decision. `finished` journals
+/// `key` itself (T-6), so a rolled-back worker never repeats the copy after the sandbox's proof is gone.
+async fn keep_for_rollback(cx: &Cx<'_>, key: &str, copy: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+    if cx.jr.step_done(key)? {
+        return Ok(());
+    }
+    cx.jr
+        .step(&format!("{key}.current"), || async {
+            if let Err(e) = copy.await {
+                let note = cx.public(&format!("Could not keep all files: {e:#}"));
+                cx.log(&note);
+                cx.ctx.db.step_put(cx.job.id, &format!("{key}.verdict-note"), &serde_json::to_string(&note)?)?;
+            }
+            Ok(())
+        })
+        .await
+}
+
 pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
+    let Err(e) = run_in_sandbox(cx, p, run).await else { return Ok(()) };
+    let db = &cx.ctx.db;
+    if cx.stopped() || !db.owns_job(cx.job)? {
+        return Err(e);
+    }
+    if cx.jr.step_done("finished")? {
+        return report_saved(cx, run).await;
+    }
+    // After the first reported finish no error fails the job without a saved verdict: the journaled facts are decided
+    // as they are, also when the sandbox steps after them cannot run again (the sandbox may be gone).
+    let note = cx.public(&format!("Could not finish the remaining run steps: {e:#}"));
+    let step = |key: &str| db.step_get(cx.job.id, key);
+    let journaled = Journaled {
+        settled: step("a2.settle")?.and_then(|raw| serde_json::from_str::<Option<Settled>>(&raw).ok()).flatten(),
+        handed_over: step("a2.settled")?.as_deref() == Some("true"),
+        checkout: step("base.checkout")?.as_deref() == Some("null"),
+        collected: step("collect.result")?.and_then(|raw| serde_json::from_str(&raw).ok()),
+        legacy: step("collect")?.and_then(|raw| serde_json::from_str(&raw).ok()),
+    };
+    let Some(input) = fallback_input(&attempt_facts(cx)?, journaled, &run.base_ref, note.clone()) else { return Err(e) };
+    cx.log(&note);
+    save_run(cx, run, input).await?;
+    report_saved(cx, run).await
+}
+
+/// What a job that failed after the first reported finish left in its journal.
+struct Journaled {
+    /// `a2.settle` and `a2.settled`: the first test's settled result, handed to a second test of only what the copy blocked.
+    settled: Option<Settled>,
+    handed_over: bool,
+    /// `base.checkout` went through.
+    checkout: bool,
+    /// `collect.result` of this worker, with the reason when the collection failed as a whole.
+    collected: Option<(Collected, Option<String>)>,
+    /// `collect` of an older worker.
+    legacy: Option<Collected>,
+}
+
+/// The run as the journal gives it, with the gates of the normal path: only a second test that counts takes part in
+/// the merge (M-1, M-11), claims are compared only for a counted result that did not fail (C-0, `on_base`) and excused
+/// only by a base test that counts (`comparable`), and a run without its files is never a PASS (D-10a).
+fn fallback_input(attempts: &[Facts], j: Journaled, base_ref: &str, note: String) -> Option<FinalInput> {
+    let first = attempts.first().filter(|a| a.n == 1 && a.acked)?;
+    let (mut judged, mut counts, mut outcome) = (first.judged.clone(), first.counts(), first.outcome.clone());
+    if let Some(second) = attempts.iter().find(|a| a.n == 2 && a.acked) {
+        if second.counts() {
+            judged = merge_retest(&judged, &second.judged, j.settled.as_ref().filter(|_| j.handed_over)).0;
+            counts = true;
+            judged["outcome"].as_str().unwrap_or("FAIL").clone_into(&mut outcome);
+        } else if judged["verdict"].is_object() {
+            add_partial(&mut judged["verdict"], &second.judged["verdict"]);
+        }
+    }
+    if counts && outcome != "FAIL" && !base_claims(Some(&judged)).is_empty() {
+        let compared = attempts.iter().find(|a| a.n == ON_BASE && a.counts() && j.checkout).map(|a| &a.judged);
+        judged = confirm_on_base(&judged, compared, base_ref, &note).0;
+    }
+    let (col, uncollected, notes) = match (j.collected, j.legacy) {
+        (Some((col, why)), _) => (col, why, vec![note]),
+        (None, Some(col)) => (col, None, vec![note]),
+        // Nothing was collected: the reason is the D-10a line, said once.
+        (None, None) => (Collected::default(), Some(note), vec![]),
+    };
+    Some(FinalInput { judged: Some(with_aliases(&judged, &col.alias)), col, outcome: Some(first.outcome.clone()), notes, unread: None, uncollected })
+}
+
+async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     let (ctx, db) = (cx.ctx, &cx.ctx.db);
     cx.jr
         .step("started", || async move {
@@ -267,6 +375,20 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     let pinned = Run { access_base: run.access_base.clone().or(db.run(run.id)?.and_then(|r| r.access_base)), ..run.clone() };
     let run = &pinned;
     let mut b = ensure_sandbox(cx, p, "install").await?;
+    if cx.jr.step_done("finished")? {
+        let keep = db.step_get(cx.job.id, "decision.keep")?.and_then(|s| serde_json::from_str::<Option<i64>>(&s).ok()).flatten();
+        if keep.is_none() {
+            stop_sandbox(cx, &b).await;
+        }
+        report_saved(cx, run).await?;
+        if let Some(base) = keep {
+            if !cx.stopped() {
+                keep_fixed(cx, p, run, &b, base).await?;
+            }
+            stop_sandbox(cx, &b).await;
+        }
+        return Ok(());
+    }
     // A recovery already under way on the old job order still owns the checkout.
     if db.step_get(cx.job.id, "recover.sync")?.as_deref() == Some("false") && db.step_get(cx.job.id, "merge")?.is_none() {
         recover_recipe(cx, p, run, &mut b, false).await?;
@@ -358,7 +480,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         if !gaps.is_empty() && from_repo.is_some() {
             cx.log("blocked by the copy, not the change: the recipe comes from .gespann/ in the repository, so a PR fixes the copy there");
         }
-        if repairs(a.judged.as_ref(), a.clean, from_repo.is_some()) && !cancelled() {
+        if a.counts && repairs(a.judged.as_ref(), a.clean, from_repo.is_some()) && !cancelled() {
             for g in &gaps {
                 cx.log(&format!("blocked by the copy, not the change: {} → {}", g["expect"].as_str().unwrap_or(""), g["fix"].as_str().unwrap_or("")));
             }
@@ -384,7 +506,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                                 Ok(())
                             })
                             .await;
-                        repair(cx, p, run, b, &gaps).await.inspect_err(|_| crate::timing::boundary(2, "Repair", Some("error")))?
+                        repair(cx, p, run, b, &gaps).await.unwrap_or_else(|e| { cx.log(&format!("could not repair the copy: {e:#}")); None })
                     }
                 }
             };
@@ -414,45 +536,41 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
                 }
                 crate::timing::boundary(2, "Retest", None);
                 let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str()))).await;
-                crate::timing::boundary(2, "Retest", Some(second.as_ref().map_or("error", |a| a.outcome.as_str())));
+                crate::timing::boundary(2, "Retest", Some(second.as_ref().map_or("error", |a| if a.counts { a.outcome.as_str() } else { "error" })));
                 let second = second?;
-                if has_verdict(second.judged.as_ref()) {
-                    match (settled.as_ref().filter(|_| second.retest), second.judged.as_ref()) {
-                        // The second test ran only what the copy blocked: the result is both tests' together.
-                        (Some(s), Some(judged)) => {
-                            let merged = with_flag_notes(a.judged.as_ref(), Some(judged), merge_settled(&s.verdict, judged));
-                            let outcome = merged["outcome"].as_str().unwrap_or("FAIL").to_string();
+                // W-1, M-1, M-11: only a second test that counts takes part in today's merge.
+                if let (true, Some(first_judged), Some(second_judged)) = (second.counts, a.judged.as_ref(), second.judged.as_ref()) {
+                    let (from, to) = (format!("{first_dir}/out"), format!("{again_dir}/out"));
+                    let (merged, copy) = merge_retest(first_judged, second_judged, settled.as_ref().filter(|_| second.retest));
+                    let outcome = merged["outcome"].as_str().unwrap_or("FAIL").to_owned();
+                    match copy {
+                        RetestCopy::Settled => {
                             cx.note("a2.log.merged", &format!("verdict: {outcome}, both tests together")).await;
-                            let (from, to, verdict) = (&format!("{first_dir}/out"), &format!("{again_dir}/out"), &merged["verdict"]);
-                            // The PR leads with the video of the change: the first test's, when the second made none.
                             if let Some(w) = &first_videos {
-                                first_clips(cx, b, run, &first_dir, to, w).await;
+                                first_clips(cx, b, run, &first_dir, &to, w).await;
                             }
-                            // The published verdict.json is the one that counts; the change's video comes from the first
-                            // test when the second made none.
-                            cx.jr.step("a2.merged", || publish_merged(cx, b, from, to, verdict)).await?;
-                            a = Attempt { judged: Some(merged), outcome, ..second };
+                            keep_for_rollback(cx, "a2.merged", publish_merged(cx, b, &from, &to, &merged["verdict"])).await?;
                         }
-                        _ => {
-                            // A failure the first test found stays in the result, with its screenshots.
-                            let combined = a.judged.as_ref().zip(second.judged.as_ref()).and_then(|(f, s)| combine(f, s));
-                            let first_judged = a.judged.take();
-                            a = second;
-                            a.judged = a.judged.take().map(|j| with_flag_notes(first_judged.as_ref(), None, j));
-                            if let Some((judged, carried)) = combined.map(|(j, c)| (with_flag_notes(first_judged.as_ref(), a.judged.as_ref(), j), c)) {
-                                cx.log(&format!("verdict: FAIL, the second test ended {} but the first one found a fault in the change", a.outcome));
-                                let (from, to, files, verdict) = (&format!("{dir}/out"), &format!("{again_dir}/out"), &carried, &judged);
-                                // Once: after a takeover the sandbox's proof may already be gone.
-                                cx.jr.step("a2.keep", || keep_first(cx, b, from, to, FIRST, files, verdict)).await?;
-                                a = Attempt { judged: Some(judged), outcome: "FAIL".into(), clean: a.clean, error: None, retest: false, videos: None };
-                            }
+                        RetestCopy::First(files) => {
+                            cx.log(&format!("verdict: FAIL, the second test ended {} but the first one found a fault in the change", second.outcome));
+                            keep_for_rollback(cx, "a2.keep", keep_first(cx, b, &from, &to, FIRST, &files, &merged)).await?;
                         }
+                        RetestCopy::None => {}
                     }
+                    a = Attempt { judged: Some(merged), outcome, ..second };
                     dir = again_dir;
                     data = fixed.as_ref().and_then(|f| f.data.clone());
                 } else {
+                    // M-11: the failures a reported second test found still count; nothing else of it does.
+                    let partial: Option<Facts> = db.step_get(cx.job.id, "a2.facts")?.and_then(|raw| serde_json::from_str(&raw).ok());
+                    if let (Some(partial), Some(j)) = (partial.filter(|f| f.acked), a.judged.as_mut()) {
+                        let files = add_partial(&mut j["verdict"], &partial.judged["verdict"]);
+                        if !copy_proof(cx, b, &format!("{again_dir}/out"), &format!("{first_dir}/out"), "second-", &files).await {
+                            cx.log("✗ could not keep every file of the second test's failures");
+                        }
+                    }
                     a.clean &= second.clean;
-                    cx.log("the second test produced no verdict; the result of the first test stands");
+                    cx.log("the second test did not count; the result of the first test stands");
                     if !cancelled() {
                         db.update_run(run.id, &[("error", opt_text(before))])?;
                     }
@@ -491,56 +609,54 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     let out = format!("{dir}/out");
     let dedupe = sizes < 2 && !tests_a_flag(a.judged.as_ref());
     let first_out = format!("{first_dir}/out");
-    let col: Collected = cx.jr.step("collect", || collect(cx, b, run, &out, &first_out, dedupe)).await?;
+    let (col, collection_note): (Collected, Option<String>) = cx
+        .jr
+        .step("collect.result", || async {
+            // An upgrading worker must reuse the original collection, even if its source has gone.
+            let old = db.step_get(cx.job.id, "collect")?.map(|s| serde_json::from_str(&s)).transpose()?;
+            if let Some(col) = old {
+                return Ok((col, None));
+            }
+            Ok(collect(cx, b, run, &out, &first_out, dedupe)
+                .await
+                .map(|col| (col, None))
+                .unwrap_or_else(|e| (Collected::default(), Some(format!("Could not collect the run files: {}", cx.public(&format!("{e:#}")))))))
+        })
+        .await?;
     if cancelled() {
         return stop(cx, b, run).await;
     }
-    if col.complete && a.clean {
+    // S-7: the tester's own report of the attempt whose result stands, next to the decided `verdict.json`.
+    let n = if dir == first_dir { 1 } else { 2 };
+    if db.step_get(cx.job.id, &format!("a{n}.tester-file"))?.as_deref() == Some("true") {
+        cx.jr
+            .step("tester.original", || async {
+                if let Ok(raw) = cx.sb().download(&b.id, &format!("{dir}/work/tester-verdict.json")).await {
+                    let dest = std::path::Path::new(&ctx.cfg.data_dir).join("runs").join(run.id.to_string());
+                    if let Err(e) = std::fs::create_dir_all(&dest).and_then(|_| std::fs::write(dest.join("tester-verdict.json"), raw)) {
+                        cx.log(&format!("could not keep tester-verdict.json: {e}"));
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    let complete = col.complete;
+    let input = FinalInput { judged: a.judged.map(|j| with_aliases(&j, &col.alias)), col, outcome, notes: vec![], unread: pr.as_ref().and_then(|c| c.unread.clone()), uncollected: collection_note };
+    // Kept for a takeover after `finished`, which reports and keeps the repaired recipe without running the test again.
+    let _: Option<i64> = cx.jr.step("decision.keep", || async { Ok(keep) }).await?;
+    save_run(cx, run, input).await?;
+    // T-6: the sandbox's proof goes only after the save, which journaled the keys an older worker would need for it.
+    if complete && a.clean {
         if let Err(e) = drop_proof(cx, b, run).await {
             cx.log(&format!("could not reclaim sandbox run data; the next run will retry: {e:#}"));
         }
     }
-    let judged = a.judged.map(|j| with_aliases(&j, &col.alias));
-    let (judged, files, unread) = (&judged, &col.files, pr.as_ref().and_then(|c| c.unread.as_ref()));
-    cx.jr
-        .step("finished", || async move {
-            // A verdict without the issue goals says why, on the run page and over MCP.
-            if let (Some(unread), true) = (unread, has_verdict(judged.as_ref())) {
-                let before = db.run(run.id)?.and_then(|r| r.error).filter(|e| !e.is_empty());
-                db.update_run(run.id, &[("error", text(before.map_or_else(|| unread.clone(), |b| format!("{b}\n{unread}"))))])?;
-            }
-            let error = db.run(run.id)?.and_then(|r| r.error).filter(|e| !e.is_empty());
-            let status = if error.is_some() && !has_verdict(judged.as_ref()) { "failed" } else { "done" };
-            let saved = db.update_live_run(
-                cx.job,
-                &[
-                    ("status", text(status)),
-                    ("outcome", opt_text(outcome)),
-                    ("verdict", opt_text(judged.as_ref().map(Value::to_string))),
-                    ("files", text(serde_json::to_string(files)?)),
-                    ("finished", text(now())),
-                ],
-            )?;
-            // The verdict may already be durable when a restart interrupts the journal write.
-            if saved || (db.owns_job(cx.job)? && db.run(run.id)?.is_some_and(|r| r.status == status)) {
-                Ok(())
-            } else {
-                bail!("run was cancelled or its job was taken over before its verdict could be saved");
-            }
-        })
-        .await?;
     // Without a recipe to keep, the sandbox goes before the report: the next job may want it.
     if keep.is_none() {
         stop_sandbox(cx, b).await;
     }
-    cx.jr
-        .step("report", || async move {
-            if let Err(e) = ctx.ui.report(run.id, cx.job.id, judged.as_ref(), files).await {
-                cx.log(&format!("could not report the result: {e:#}"));
-            }
-            Ok(())
-        })
-        .await?;
+    report_saved(cx, run).await?;
     // The PR has its result; the fixed recipe is checked on the base branch and kept after it.
     if let Some(base) = keep {
         if !cancelled() {
@@ -551,13 +667,132 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     Ok(())
 }
 
+struct FinalInput {
+    judged: Option<Value>,
+    col: Collected,
+    outcome: Option<String>,
+    notes: Vec<String>,
+    unread: Option<String>,
+    /// Why the run's files could not be collected at all (D-10a).
+    uncollected: Option<String>,
+}
+
+/// The journaled facts of every attempt that reached `finish` (`a{n}.facts`), in attempt order.
+fn attempt_facts(cx: &Cx<'_>) -> Result<Vec<Facts>> {
+    let db = &cx.ctx.db;
+    let mut attempts = vec![];
+    for n in 1..=3 {
+        if let Some(raw) = db.step_get(cx.job.id, &format!("a{n}.facts"))? {
+            attempts.push(serde_json::from_str::<Facts>(&raw)?);
+        }
+    }
+    Ok(attempts)
+}
+
+/// Reports the run as `finished` saved it. An older server publishes the verdict and files it is sent, not the stored ones.
+async fn report_saved(cx: &Cx<'_>, run: &Run) -> Result<()> {
+    cx.jr
+        .step("report", || async {
+            let (verdict, files) = cx.ctx.db.run_result(run.id)?.unwrap_or_default();
+            let judged = verdict.and_then(|v| serde_json::from_str::<Value>(&v).ok());
+            let files: Vec<String> = serde_json::from_str(&files).unwrap_or_default();
+            if let Err(e) = cx.ctx.ui.report(run.id, cx.job.id, judged.as_ref(), &files).await {
+                cx.log(&format!("could not report the result: {e:#}"));
+            }
+            Ok(())
+        })
+        .await
+}
+
+/// Decides once (`decision`), writes the run's `verdict.json` from it (S-7) and saves the run in one step under the job's
+/// lease (`finished`), together with the old journal keys a rolled-back worker reads (T-6). Without facts (no attempt
+/// reached `finish`, or merge conflicts) the run is saved as before.
+async fn save_run(cx: &Cx<'_>, run: &Run, input: FinalInput) -> Result<()> {
+    let db = &cx.ctx.db;
+    let FinalInput { mut judged, col, mut outcome, mut notes, unread, uncollected } = input;
+    let collected = serde_json::to_string(&col)?;
+    let mut files = col.files;
+    let mut cause = None;
+    let attempts = attempt_facts(cx)?;
+    for key in db.step_keys(cx.job.id, ".verdict-note")? {
+        if let Some(note) = db.step_get(cx.job.id, &key)? {
+            notes.push(serde_json::from_str(&note)?);
+        }
+    }
+    if !attempts.is_empty() && outcome.is_some() {
+        let saved: Saved = cx
+            .jr
+            .step("decision", || async {
+                Ok(decide(&attempts, judged.take().unwrap_or_default(), &run.base_ref, &notes, uncollected.as_deref()))
+            })
+            .await?;
+        outcome = saved.judged["outcome"].as_str().map(String::from);
+        cause = saved.error;
+        files = cx.jr.step("decision.files", || async { Ok(decision_files(cx, run, &saved.judged, files)) }).await?;
+        judged = Some(saved.judged);
+    }
+    let (judged, files) = (&judged, &files);
+    cx.jr
+        .step("finished", || async move {
+            let before = db.run(run.id)?.and_then(|r| r.error).filter(|e| !e.is_empty());
+            let mut error = cause.or(before);
+            if let Some(unread) = unread.as_ref().filter(|_| has_verdict(judged.as_ref())) {
+                error = Some(error.map_or_else(|| unread.clone(), |e| format!("{e}\n{unread}")));
+            }
+            let status = if attempts.is_empty() && error.is_some() && !has_verdict(judged.as_ref()) { "failed" } else { "done" };
+            let saved = db.update_run_and_steps(
+                cx.job,
+                &[
+                    ("status", text(status)),
+                    ("error", opt_text(error)),
+                    ("outcome", opt_text(outcome)),
+                    ("verdict", opt_text(judged.as_ref().map(Value::to_string))),
+                    ("files", text(serde_json::to_string(files)?)),
+                    ("finished", text(now())),
+                ],
+                &[("collect",&collected),("a2.merged","null"),("a2.keep","null"),("base.keep","null"),("finished","null")],
+            )?;
+            // The verdict may already be durable when a restart interrupts the journal write.
+            if saved || (db.owns_job(cx.job)? && db.run(run.id)?.is_some_and(|r| r.status == status)) {
+                Ok(())
+            } else {
+                bail!("run was cancelled or its job was taken over before its verdict could be saved");
+            }
+        })
+        .await?;
+    Ok(())
+}
+
+/// Publish S-7 from precisely the document and decision that finished will save.
+fn decision_files(cx: &Cx<'_>, run: &Run, judged: &Value, mut files: Vec<String>) -> Vec<String> {
+    let dest = std::path::Path::new(&cx.ctx.cfg.data_dir).join("runs").join(run.id.to_string());
+    let _ = std::fs::create_dir_all(&dest);
+    if dest.join("tester-verdict.json").is_file() {
+        files.push("tester-verdict.json".into());
+    }
+    let mut document = judged["verdict"].clone();
+    if document.is_null() {
+        document = json!({"checks":[],"proof":[]});
+    }
+    document["verdict"] = judged["outcome"].clone();
+    document["decision"] = judged["decision"].clone();
+    let pending = dest.join(".decision.tmp");
+    let write = std::fs::write(&pending, format!("{document:#}\n")).and_then(|_| std::fs::rename(pending, dest.join("verdict.json")));
+    files.retain(|f| f != "verdict.json");
+    match write {
+        Ok(()) => files.push("verdict.json".into()),
+        Err(e) => cx.log(&format!("could not store verdict.json: {e}")),
+    }
+    files
+}
+
 /// A failed check the tester put down to the base branch (`pre_existing`) is believed only after it ran
 /// there: the base without the PR comes up as a copy, a tester runs just those checks, and a mark stays
 /// only when its check failed the same way (`confirm_on_base`). Skipped when the run fails anyway.
 #[allow(clippy::too_many_arguments)]
 async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &Context, data: Option<&str>, a: Attempt) -> Result<Attempt> {
     // A required alongside check can fail the run while the verdict itself passed: it fails anyway.
-    let claims = if a.outcome == "FAIL" { vec![] } else { base_claims(a.judged.as_ref()) };
+    let claims = if !a.counts || a.outcome == "FAIL" { vec![] } else { base_claims(a.judged.as_ref()) };
     let Some(judged) = a.judged.as_ref().filter(|_| !claims.is_empty()) else { return Ok(a) };
     let sb = cx.sb();
     crate::timing::boundary(ON_BASE, "Base comparison", None);
@@ -593,12 +828,12 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
         };
         Ok::<_, anyhow::Error>((unavailable, tested))
     }.await;
-    let (unavailable, tested) = compared.inspect_err(|_| crate::timing::boundary(ON_BASE, "Base comparison", Some("error")))?;
+    let (unavailable, tested) = compared.unwrap_or_else(|e| (Some(cx.public(&format!("the base comparison did not finish: {e:#}"))),None));
     if cx.stopped() {
         crate::timing::boundary(ON_BASE, "Base comparison", Some("cancelled"));
         return Ok(a);
     }
-    let base = tested.as_ref().and_then(|t| t.judged.as_ref()).filter(|j| has_verdict(Some(j)));
+    let base = tested.as_ref().filter(|t|t.counts).and_then(|t| t.judged.as_ref()).filter(|j| has_verdict(Some(j)));
     crate::timing::boundary(ON_BASE, "Base comparison", Some(if base.is_some() { "ok" } else { "error" }));
     let why = unavailable.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
     let (judged, carried) = confirm_on_base(judged, base, on, &why);
@@ -612,8 +847,8 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     };
     cx.note("base.verdict", &message).await;
     let (from, to, files, verdict) = (&format!("{bdir}/out"), &format!("{dir}/out"), &carried, &judged);
-    cx.jr.step("base.keep", || keep_first(cx, b, from, to, BASE, files, verdict)).await?;
-    Ok(Attempt { judged: Some(judged), outcome, clean: a.clean && tested.as_ref().is_none_or(|t| t.clean), error: None, retest: a.retest, videos: None })
+    keep_for_rollback(cx,"base.keep",keep_first(cx,b,from,to,BASE,files,verdict)).await?;
+    Ok(Attempt { judged: Some(judged), outcome, clean: a.clean && tested.as_ref().is_none_or(|t| t.clean), ..a })
 }
 
 /// The newer push's run reports; this one only frees its sandbox. A run superseded while no
@@ -989,6 +1224,163 @@ async fn read_tester(cx: &Cx<'_>, b: &Sbx, live_run: Option<i64>, file: &str, ke
     Ok(())
 }
 
+async fn finish_protocol(cx: &Cx<'_>, n: u32) -> Result<u8> {
+    let db = &cx.ctx.db;
+    let k = |s: &str| format!("a{n}.{s}");
+    cx.jr
+        .step(&k("finish.protocol"), || async {
+            for other in 1..=3 {
+                if cx.jr.step_done(&format!("a{other}.finish.protocol"))? {
+                    continue;
+                }
+                for suffix in ["finish", "finish.without-plan"] {
+                    let key = format!("a{other}.{suffix}");
+                    if cx.jr.step_done(&key)? || db.proc_get(cx.job.id, &key)?.is_some() {
+                        return Ok(1);
+                    }
+                }
+            }
+            if db.step_get(cx.job.id, "a1.finish.protocol")?.as_deref() == Some("1") {
+                return Ok(1);
+            }
+            let prep = db.step_get(cx.job.id, &k("prepare"))?.and_then(|s| serde_json::from_str::<LongResult>(&s).ok());
+            Ok(if prep.and_then(|p| last_json::<Value>(&p.tail)).is_some_and(|v| v["protocol"] == 2) { 2 } else { 1 })
+        })
+        .await
+}
+
+/// Read both files once. The legacy result can retain a measured failure even if finish never acknowledged.
+#[allow(clippy::too_many_arguments)]
+async fn read_facts(
+    cx: &Cx<'_>,
+    b: &Sbx,
+    gid: &str,
+    dir: &str,
+    n: u32,
+    protocol: u8,
+    plan_saved: bool,
+    fin: &LongResult,
+    error: Option<&str>,
+    relay_fault: bool,
+) -> Result<Facts> {
+    let db = &cx.ctx.db;
+    let sb = cx.sb();
+    let k = |s: &str| format!("a{n}.{s}");
+    let read = |file| async move { sb.read_file(&b.id, &format!("{dir}/work/{file}")).await.ok().flatten() };
+    let result = read("result.json").await.and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object);
+    let receipt = if protocol == 2 { read("facts.json").await.and_then(|s| serde_json::from_str::<Receipt>(&s).ok()).filter(|r| r.matches(gid)) } else { None };
+    let completed = !fin.timed_out && matches!(fin.exit_code, Some(0 | 1));
+    let acked = completed && if protocol == 2 { receipt.is_some() } else { result.is_some() };
+    let finish_cause =
+        format!("finish did not report a result ({})", if fin.timed_out { "timed out".into() } else { format!("exit {}", js_code(fin.exit_code)) });
+    let cleanup = if acked && receipt.is_some() {
+        receipt.as_ref().filter(|r| !r.teardown_errors.is_empty()).map(|r| format!("the copy did not go down cleanly: {}", r.teardown_errors.join("; ")))
+    } else {
+        confirm_teardown(fin, Some(gid)).err().map(|e| cx.public(&format!("{e:#}")))
+    };
+    let tester = db.step_get(cx.job.id, &k("tester"))?.and_then(|s| serde_json::from_str::<LongResult>(&s).ok());
+    let (tester, mut cause) = match tester {
+        Some(t) if t.timed_out => {
+            let minutes = db.step_get(cx.job.id, &k("prompt"))?.and_then(|m| m.parse::<f64>().ok());
+            ("abnormal", format!("ran out of time ({} min)", minutes.map_or_else(|| "?".into(), js_num)))
+        }
+        // The model relay failed under the tester: what it got to is no verdict on the PR, whatever it exited with.
+        Some(_) if relay_fault => ("abnormal", "its model calls failed".into()),
+        Some(t) if t.exit_code == Some(0) => ("ok", String::new()),
+        Some(t) => ("abnormal", format!("exit {}", js_code(t.exit_code))),
+        None => ("none", "the tester never started".into()),
+    };
+    if let Some(e) = error {
+        cause.push_str(&format!(": {e}"));
+    }
+    let result = result.unwrap_or_default();
+    let timing = &result["timing"];
+    if let Some(raw) = timing["events"].as_str() {
+        crate::timing::sandbox_events(raw, n, cx.jr.clone());
+    }
+    if timing["complete"] != true {
+        crate::timing::incomplete();
+    }
+    // The base judge's own result for this run; with protocol 2 `facts.json` comes from the same judgement.
+    let from_result = result["judged"].is_object();
+    let mut judged = result["judged"].clone();
+    if !from_result {
+        judged = json!({"verdict":null,"problems":[]});
+    }
+    let required: Vec<Required> = receipt.as_ref().map(|r| r.required.clone()).unwrap_or_else(|| {
+        result["alongside"].as_array().into_iter().flatten().filter(|a| a["required"] == true).filter_map(|a| serde_json::from_value(a.clone()).ok()).collect()
+    });
+    let mut rule: Vec<String> = serde_json::from_value(judged["problems"].clone()).unwrap_or_default();
+    // Old runners appended exactly one problem per unsuccessful required check, in recipe
+    // order. Their structured exits give the boundary without inspecting the wording.
+    rule.truncate(rule.len().saturating_sub(required.iter().filter(|r| r.exit != Some(0)).count()));
+    let prepare_failure = receipt
+        .as_ref()
+        .and_then(|r| r.prepare_failure.clone())
+        .or_else(|| result["prepareFailure"].is_object().then(|| rule.first().cloned().unwrap_or_else(|| "The copy did not start.".into())));
+    if prepare_failure.is_some() {
+        rule.clear();
+    }
+    let doc = if let Some(r) = &receipt {
+        // `result.json` did not parse although `facts.json` did: the judge's outcome as `judge` in verdict.ts derives it.
+        if !from_result {
+            judged["verdict"] = r.verdict.clone();
+            if !r.access.is_empty() {
+                judged["access"] = json!(r.access);
+            }
+            let kind = r.kind.as_deref().unwrap_or("FAIL");
+            judged["outcome"] = if !r.rule.is_empty() {
+                "FAIL"
+            } else if kind != "FAIL" && r.verdict["untestedFlags"].as_array().is_some_and(|f| !f.is_empty()) {
+                "BLOCKED"
+            } else {
+                kind
+            }
+            .into();
+        }
+        rule.clone_from(&r.rule);
+        r.doc.clone()
+    } else if !acked && !from_result {
+        // `finish` did not report and nothing it wrote was read: what the tester left is not known.
+        "unknown".into()
+    } else if !rule.is_empty() || (protocol == 1 && !judged["verdict"].is_object()) {
+        "rejected".into()
+    } else if judged["verdict"].is_object() {
+        "valid".into()
+    } else {
+        "none".into()
+    };
+    // Stored and shown: the run's credentials are filtered out, as from every other evidence (output.rs).
+    let rule: Vec<String> = rule.iter().map(|r| cx.jr.text(r)).collect();
+    judged["problems"] = json!(rule);
+    cx.jr.json(&mut judged, "judged");
+    let mut receipt = receipt;
+    if let Some(r) = &mut receipt {
+        cx.jr.json(&mut r.verdict, "verdict");
+        r.rule.clone_from(&rule);
+    }
+    let cleanup = cleanup.map(|c| cx.jr.text(&c));
+    let prepare_failure = prepare_failure.map(|f| cx.jr.text(&f));
+    let outcome = result["outcome"].as_str().or(judged["outcome"].as_str()).unwrap_or("FAIL").into();
+    Ok(Facts {
+        n,
+        protocol,
+        tester: tester.into(),
+        tester_cause: cut(&cause, 300),
+        plan_saved,
+        acked,
+        finish_cause,
+        doc,
+        rule,
+        required,
+        prepare_failure,
+        cleanup,
+        judged,
+        outcome,
+        receipt,
+    })
+}
+
 /// Copy up, tester, then always finish: verdict and teardown, even when the copy or the tester failed.
 #[allow(clippy::too_many_arguments)]
 /// `data`: the data script the repair wrote for this run, set up on the copy before the tester starts.
@@ -1005,91 +1397,85 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         relay_fault = crate::model_relay::is_fault(&e);
         let e = cut(&cx.public(&format!("{e:#}")), 4000);
         // The test on the base branch only says why it could not confirm a mark; the run's error stays the PR's.
-        if claims.is_some() {
-            error = Some(e);
-        } else if !cx.stopped() {
-            cx.ctx.db.update_run(run.id, &[("error", text(e))])?;
-        }
+        if claims.is_none() && !cx.stopped() { cx.ctx.db.update_run(run.id, &[("error", text(e.clone()))])?; }
+        error = Some(e);
     }
 
     if claims.is_none() {
         stage(cx, run.id, n, Stage::Verdict).await;
     }
-    let saved_plan = cx.jr.step(&k("finish.plan"), || async {
-        if let Some(plan) = cx.ctx.db.step_get(cx.jr.job_id, &k("tester.plans"))? {
-            sb.write_file(&b.id, &format!("{dir}/work/progress-observed.json"), plan.as_bytes()).await?;
-        }
-        Ok(())
-    }).await;
+    let db = &cx.ctx.db;
+    let plan_saved: bool = cx
+        .jr
+        .step(&k("plan.saved"), || async {
+            if cx.jr.step_done(&k("finish.without-plan"))? {
+                return Ok(false);
+            }
+            let result = cx
+                .jr
+                .step(&k("finish.plan"), || async {
+                    if let Some(plan) = db.step_get(cx.job.id, &k("tester.plans"))? {
+                        sb.write_file(&b.id, &format!("{dir}/work/progress-observed.json"), plan.as_bytes()).await?;
+                    }
+                    Ok(())
+                })
+                .await;
+            Ok(result.is_ok())
+        })
+        .await?;
+    let finish_key = k(if plan_saved { "finish" } else { "finish.without-plan" });
+    // T-2: a job already partly finished by an older worker keeps the legacy path, including
+    // a process started before takeover. Record the selection before launching our own finish.
+    let protocol = finish_protocol(cx, n).await?;
+    let switch = if protocol == 2 { " --facts" } else { "" };
     let wait = if cx.stopped() { 0 } else { 600 };
-    let command = with_env(b, &format!("cd {} && gespann verify finish --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}", b.repo, b.recipe, run.pr, run.head, run.base));
+    let command = with_env(
+        b,
+        &format!(
+            "cd {} && gespann verify finish{switch} --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}",
+            b.repo, b.recipe, run.pr, run.head, run.base
+        ),
+    );
     let cancelled = || cx.stopped();
-    // Always tear down the copy. A takeover must rejudge if it can now deliver the saved plan.
-    let finish_key = k(if saved_plan.is_ok() { "finish" } else { "finish.without-plan" });
+    let first = n == 1 && claims.is_none();
     let finish = async {
         let t = std::time::Instant::now();
-        let fin = long(cx, b, &finish_key, &command, Duration::from_secs(30 * 60), &never).await.unwrap_or_else(|e| LongResult { exit_code: None, tail: format!("{e:#}"), timed_out: false });
-        // Read the verdict as soon as finish settles. A media job may still be encoding.
-        let result = cx.jr.step(&format!("{finish_key}.result"), || async {
-            sb.read_file(&b.id, &format!("{dir}/work/result.json")).await?
-                .ok_or_else(|| anyhow!("Finish did not save its result"))
-        }).await.ok();
-        (fin, t.elapsed().as_secs(), result)
+        let fin = long(cx, b, &finish_key, &command, Duration::from_secs(30 * 60), &never)
+            .await
+            .unwrap_or_else(|e| LongResult { tail: format!("{e:#}"), ..Default::default() });
+        let facts: Facts = cx.jr.step(&k("facts"), || async { read_facts(cx, b, gid, dir, n, protocol, plan_saved, &fin, error.as_deref(), relay_fault).await }).await?;
+        Ok::<_, anyhow::Error>((facts, t.elapsed().as_secs()))
     };
-    // The recording is already closed: its videos are made while the copy goes down and the verdict is
-    // judged. Not for the first test: when its copy lacked something, the copy is fixed and the PR gets the
-    // second test's videos, so its own wait for its verdict (seconds; the videos took up to 8 minutes).
-    let first = n == 1 && claims.is_none();
-    let ((fin, verdict_secs, result), videos_secs) = if first {
-        (finish.await, None)
-    } else {
-        tokio::join!(finish, async {
-            let t = std::time::Instant::now();
-            if recording && !cancelled() {
-                make_videos(cx, b, run, dir, n, None, true, &cancelled).await;
-            }
-            Some(t.elapsed().as_secs())
-        })
-    };
-    if let (true, Some(videos_secs)) = (recording, videos_secs) {
-        cx.log(&format!("verdict judged and copy down after {verdict_secs} s; the videos took {videos_secs} s alongside"));
-    }
-    let clean = match confirm_teardown(&fin, Some(gid)) {
-        Ok(()) => true,
-        Err(e) => {
-            let retry = command.strip_suffix(" --wait 600").map(|base| format!("{base} --wait 0"));
-            quarantine_teardown(cx, b, retry.as_deref().unwrap_or(&command), Some(gid))?;
-            cx.log(&format!("✗ {e:#}"));
-            false
+    let (finished, ()) = tokio::join!(finish, async {
+        if !first && recording && !cancelled() {
+            make_videos(cx, b, run, dir, n, None, true, &cancelled).await;
         }
-    };
-    // A stopped attempt has no verdict: what finish judged is only the cut-off tester.
+    });
+    let (facts, verdict_secs) = finished?;
+    let clean = facts.cleanup.is_none();
+    if let Some(note) = &facts.cleanup {
+        let retry = command.strip_suffix(" --wait 600").map(|base| format!("{base} --wait 0"));
+        quarantine_teardown(cx, b, retry.as_deref().unwrap_or(&command), Some(gid))?;
+        cx.log(note);
+    }
     if cx.stopped() {
         return Ok(Attempt::failed(clean));
     }
-    // The model relay failed under the tester: what it got to is no verdict on the PR.
-    if relay_fault {
-        return Ok(Attempt { error, ..Attempt::failed(clean) });
-    }
-    if let Err(e) = saved_plan {
-        cx.log(&format!("✗ could not preserve the tester's plan for verdict validation: {e:#}"));
-        let error = "Could not preserve the tester's plan for verdict validation.";
-        if claims.is_none() {
-            cx.ctx.db.update_run(run.id, &[("error", text(error))])?;
-        }
-        return Ok(Attempt { error: Some(error.into()), ..Attempt::failed(clean) });
-    }
-    let parsed: Option<Result<Value>> = result.map(|r| Ok(serde_json::from_str(&r)?));
-    let timing = parsed.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r.get("timing"));
-    if let Some(raw) = timing.and_then(|t| t["events"].as_str()) {
-        crate::timing::sandbox_events(raw, n, cx.jr.clone());
-    }
-    if !timing.is_some_and(|t| t["complete"] == true) {
-        crate::timing::incomplete();
-    }
-    let mut judged = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["judged"].clone()).filter(|j| !j.is_null());
-    if let Some(judged) = &mut judged { cx.jr.json(judged, "judged"); }
+    let counts = facts.counts();
+    let judged = Some(facts.judged);
     crate::timing::verdict_checks(n, judged.as_ref());
+    if n <= 2 {
+        // Preserve the bytes before a repair or base comparison overwrites the sandbox document.
+        let _: bool = cx
+            .jr
+            .step(&k("tester-file"), || async {
+                let file = q(&format!("{dir}/out/verdict.json"));
+                let original = q(&format!("{dir}/work/tester-verdict.json"));
+                let command = format!(r#"test -f {file} && test ! -L {file} && test "$(wc -c < {file})" -le {MAX_FILE} && cp -f {file} {original}"#);
+                Ok(sb.exec(&b.id, &command, 30).await.is_ok_and(|r| r.exit_code == Some(0)))
+            })
+            .await?;
+    }
     let mut videos = None;
     // A job taken over from an orchestrator that still made them alongside finish: made already.
     if first && recording && !cx.jr.step_done(&k("record.videos"))? {
@@ -1105,14 +1491,9 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         cx.note(&k("log.videos"), &format!("verdict judged and copy down after {verdict_secs} s; {when}")).await;
         videos = Some(w);
     }
-    let Some(r) = parsed else {
-        cx.log(&format!("finish did not report: {}", tail(&fin.tail, 400)));
-        return Ok(Attempt { error, ..Attempt::failed(clean) });
-    };
-    let r = r?;
-    let outcome = r["outcome"].as_str().unwrap_or("FAIL").to_string();
+    let outcome = facts.outcome;
     cx.note(&k("log.verdict"), &format!("verdict: {outcome}")).await;
-    Ok(Attempt { judged, outcome, clean, error, retest, videos })
+    Ok(Attempt { counts, judged, outcome, clean, error, retest, videos })
 }
 
 /// Every video of attempt `n` from its recording, once: the clip of the change, one per feature-flag
@@ -1615,6 +1996,10 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     let sb = cx.sb();
     // Names and sizes with POSIX tools only: a Mac's BSD find has no -printf.
     let ls = sb.exec(&b.id, &list_command(out), 30).await?;
+    // D-10a: a folder that cannot be listed is a collection that failed as a whole, not a run without files.
+    if ls.exit_code != Some(0) {
+        bail!("the folder {out} could not be listed (exit {})", js_code(ls.exit_code));
+    }
     let (small, big) = by_size(&ls.stdout, MAX_FILE);
     for (name, size) in big {
         let mb = size as f64 / 1024f64.powi(2);
@@ -1670,6 +2055,8 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
         .collect()
         .await;
     let mut saved = vec![];
+    let mut first_error = None;
+    let tried = downloads.len();
     for (f, res) in downloads {
         // The downloadable verdict.json names the kept screenshots, as the reported verdict does.
         let res = res.and_then(|bytes| match f.as_str() {
@@ -1689,10 +2076,19 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
         let filename = public_name(&f);
         match res.and_then(|bytes| Ok(std::fs::write(format!("{dir}/{filename}"), bytes)?)) {
             Ok(()) => saved.push(filename),
-            Err(e) => cx.log(&format!("could not copy {f}: {e:#}")),
+            Err(e) => {
+                cx.log(&format!("could not copy {f}: {e:#}"));
+                first_error.get_or_insert(format!("{f}: {e:#}"));
+            }
         }
     }
-    let complete = ls.exit_code == Some(0) && saved.len() == names.len();
+    // D-10a: files were listed and none arrived, so the collection failed as a whole. Some lost is slice B.
+    if saved.is_empty() {
+        if let Some(e) = first_error {
+            bail!("none of the {tried} files could be copied: {e}");
+        }
+    }
+    let complete = saved.len() == names.len();
     // The images the tester compared the copy with are kept with the run, so the run page and the comment show both.
     let mut refs: Vec<String> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|f| is_reference(f)).collect();
     refs.sort_by_key(|f| f.trim_start_matches("reference-").split('.').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(u32::MAX));
@@ -1967,5 +2363,96 @@ mod repo_recipe_tests {
         assert_eq!(std::fs::read_to_string(dir.join("verify.yml")).unwrap(), "version: 1\n");
         assert_eq!(std::fs::read_to_string(dir.join("sub/up.sh")).unwrap(), "echo up\n");
         assert!(!dir.join("stale.sh").exists(), "nothing of an earlier copy stays");
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::{decide, fallback_input, Collected, Facts, Journaled};
+    use serde_json::{json, Value};
+
+    /// A reported attempt `n` whose tester exited 0 and wrote `verdict`.
+    fn attempt(n: u32, verdict: Value) -> Facts {
+        let outcome = verdict["verdict"].clone();
+        serde_json::from_value(json!({
+            "n": n, "protocol": 2, "tester": "ok", "tester_cause": "", "plan_saved": true, "acked": true,
+            "finish_cause": "finish did not report a result (exit 23)", "doc": "valid", "rule": [], "required": [],
+            "prepare_failure": null, "cleanup": null, "judged": {"verdict": verdict, "outcome": outcome, "problems": []},
+            "outcome": outcome, "receipt": null,
+        }))
+        .unwrap()
+    }
+    fn check(expect: &str, result: &str) -> Value {
+        json!({"expect": expect, "observed": "seen", "result": result, "proof": ["cart.png"]})
+    }
+    fn journal(collected: Option<(Collected, Option<String>)>, legacy: Option<Collected>) -> Journaled {
+        Journaled { settled: None, handed_over: false, checkout: true, collected, legacy }
+    }
+    fn files(names: &[&str]) -> Collected {
+        Collected { files: names.iter().map(|s| (*s).to_owned()).collect(), ..Default::default() }
+    }
+    fn decided(attempts: &[Facts], j: Journaled) -> Value {
+        let input = fallback_input(attempts, j, "main", "Could not finish the remaining run steps: gone".into()).unwrap();
+        decide(attempts, input.judged.unwrap(), "main", &input.notes, input.uncollected.as_deref()).judged
+    }
+    fn pass() -> Facts {
+        attempt(1, json!({"verdict": "PASS", "summary": "", "checks": [check("cart", "pass")], "proof": ["cart.png"]}))
+    }
+
+    #[test]
+    fn files_of_this_worker_and_of_an_older_one() {
+        let j = fallback_input(&[pass()], journal(Some((files(&["cart.png"]), None)), None), "main", "note".into()).unwrap();
+        assert_eq!((j.col.files.as_slice(), j.uncollected, j.notes.as_slice()), (&["cart.png".to_owned()][..], None, &["note".to_owned()][..]));
+        let j = fallback_input(&[pass()], journal(None, Some(files(&["old.png"]))), "main", "note".into()).unwrap();
+        assert_eq!(j.col.files, ["old.png"]);
+        let j = fallback_input(&[pass()], journal(None, None), "main", "note".into()).unwrap();
+        assert_eq!((j.uncollected.as_deref(), j.notes.len()), (Some("note"), 0), "D-10a: the reason is said once");
+        let mut unreported = pass();
+        unreported.acked = false;
+        assert!(fallback_input(&[unreported], journal(None, None), "main", "note".into()).is_none(), "no reported finish: the job fails");
+    }
+
+    #[test]
+    fn single_test() {
+        let j = decided(&[pass()], journal(Some((files(&["cart.png"]), None)), None));
+        assert_eq!((j["outcome"].as_str(), j["decision"]["row"].as_str()), (Some("PASS"), Some("D-14")));
+        let j = decided(&[pass()], journal(None, None));
+        assert_eq!((j["outcome"].as_str(), j["decision"]["row"].as_str()), (Some("BLOCKED"), Some("D-10a")));
+        assert_eq!(j["decision"]["lines"], json!(["Could not finish the remaining run steps: gone"]));
+    }
+
+    #[test]
+    fn c_0_claim_of_a_test_that_does_not_count_is_not_compared() {
+        let mut claim = check("footer", "fail");
+        claim["pre_existing"] = "same on main".into();
+        let mut first = attempt(1, json!({"verdict": "PASS", "summary": "", "checks": [check("cart", "pass"), claim], "proof": ["cart.png"]}));
+        first.tester = "abnormal".into();
+        first.tester_cause = "exit 17".into();
+        let j = decided(&[first], journal(Some((files(&["cart.png"]), None)), None));
+        assert_eq!((j["outcome"].as_str(), j["decision"]["row"].as_str()), (Some("BLOCKED"), Some("D-5")), "{j:#}");
+        assert_eq!(j["verdict"]["checks"][1]["pre_existing"], "same on main", "the claim stays as the tester wrote it");
+    }
+
+    #[test]
+    fn counted_retest_is_merged() {
+        let mut gap = check("cart", "blocked");
+        gap["fix"] = "seed the cart".into();
+        let first = attempt(1, json!({"verdict": "BLOCKED", "summary": "", "checks": [gap], "proof": []}));
+        let second = attempt(2, json!({"verdict": "PASS", "summary": "", "checks": [check("cart", "pass")], "proof": ["cart.png"]}));
+        let j = decided(&[first, second], journal(Some((files(&["cart.png"]), None)), None));
+        assert_eq!((j["outcome"].as_str(), j["decision"]["row"].as_str()), (Some("PASS"), Some("D-14")), "{j:#}");
+    }
+
+    #[test]
+    fn uncounted_retest_adds_only_its_failures() {
+        let mut gap = check("cart", "blocked");
+        gap["fix"] = "seed the cart".into();
+        let first = attempt(1, json!({"verdict": "BLOCKED", "summary": "", "checks": [gap], "proof": []}));
+        let mut second = attempt(2, json!({"verdict": "FAIL", "summary": "", "checks": [check("total", "fail"), check("cart", "pass")], "proof": ["cart.png"]}));
+        second.tester = "abnormal".into();
+        second.tester_cause = "exit 5".into();
+        let j = decided(&[first, second], journal(Some((files(&["cart.png"]), None)), None));
+        assert_eq!((j["outcome"].as_str(), j["decision"]["row"].as_str()), (Some("FAIL"), Some("D-1")), "{j:#}");
+        assert_eq!(j["verdict"]["checks"].as_array().unwrap().len(), 2, "the first test's row and the second test's failure");
     }
 }

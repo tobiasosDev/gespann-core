@@ -277,7 +277,9 @@ pub(crate) fn confirm_teardown(fin: &LongResult, expected: Option<&str>) -> Resu
             }
     });
     let Some(out) = summary else {
-        bail!("finish did not confirm teardown (exit {}): {}", super::boxes::js_code(fin.exit_code), tail(&fin.tail, 400));
+        let output = tail(&fin.tail, 400);
+        let output = if output.trim().is_empty() { String::new() } else { format!(": {output}") };
+        bail!("finish did not confirm teardown (exit {}){output}", super::boxes::js_code(fin.exit_code));
     };
     if !out.teardown_errors.is_empty() {
         bail!("the copy did not go down cleanly: {}", cut(&out.teardown_errors.join("; "), 800));

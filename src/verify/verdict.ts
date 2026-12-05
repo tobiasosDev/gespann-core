@@ -177,7 +177,20 @@ export interface DataState {
   source: string;
 }
 
+export interface Decision {
+  v: 2;
+  row: string;
+  outcome: VerdictKind;
+  headline: string;
+  fix: string | null;
+  lines: string[];
+  changed: unknown[];
+  proof: unknown[];
+  attempts: { n: number; tester: string; finish: string; doc: string; counts: boolean; partial: (Check | Goal | Reference)[] }[];
+}
+
 export interface Judged {
+  decision?: Decision;
   /** The verdict as written, when it was readable at all. */
   verdict: Verdict | null;
   /** What the run counts: the written verdict, or FAIL when the file is missing or rejected. */
@@ -357,6 +370,14 @@ function validateSkip(v: Entry, problems: string[]): void {
   if (checks.some((c) => c.result === "blocked")) problems.push("SKIP with a blocked check. Report BLOCKED if no check failed.");
 }
 
+/** Discount only failures already on the base when interpreting the tester's verdict word. */
+export function adjustedKind(written: string, checks: Check[], missed: boolean, blockedGoal: boolean): string {
+  if (written === "FAIL" && !missed && !checks.some(failed) && checks.some(preExisting)) {
+    return checks.some((c) => c.result === "blocked") || blockedGoal ? "BLOCKED" : "PASS";
+  }
+  return written;
+}
+
 /**
  * Validates `verdict.json`. A verdict that breaks its own rules (PASS without proof,
  * BLOCKED with a failed check, proof files that do not exist) counts as FAIL. `issues` are the
@@ -475,8 +496,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   const missed = goals.some((g) => g.result === "missed") || targets.some((r) => r.result === "missed");
   const blockedGoal = goals.some((g) => g.result === "blocked") || targets.some((r) => r.result === "blocked");
   // A FAIL whose only failures are already on the base branch is what the other checks make it; the verdict keeps what the tester wrote.
-  let kind = written;
-  if (written === "FAIL" && !missed && !checks.some(failed) && checks.some(preExisting)) kind = checks.some((c) => c.result === "blocked") || blockedGoal ? "BLOCKED" : "PASS";
+  const kind = adjustedKind(written, checks, missed, blockedGoal);
   const untested = untestedFlags(flagged);
   const verdict: Verdict = { verdict: written as VerdictKind, summary: string(entries.summary), checks, ...(goals.length ? { goals } : {}), ...(refs.length ? { references: refs } : {}), ...(flagged.length ? { flags: flagged } : {}), untestedFlags: untested, proof };
 

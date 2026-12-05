@@ -13,6 +13,26 @@ echo "+++ clippy"
 cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets --locked -- -D warnings
 echo "+++ npm ci (real server for process tests)"
 npm ci --omit=dev --no-audit --no-fund --ignore-scripts
+previous_release=bade2dc3168b1aa58fe327ab35a2f8dbcdb0a90f
+previous="$(mktemp -d "${TMPDIR:-/tmp}/gespann-previous.XXXXXX")"
+cleanup_previous() {
+  git worktree remove --force "$previous/release" >/dev/null 2>&1 || true
+  git worktree remove --force "$previous/base" >/dev/null 2>&1 || true
+  rm -rf "$previous"
+}
+trap cleanup_previous EXIT
+git fetch --no-tags --quiet origin "$previous_release"
+test "$(git rev-parse FETCH_HEAD)" = "$previous_release"
+git worktree add --detach "$previous/release" "$previous_release" >/dev/null
+(cd "$previous/release" && npm ci --omit=dev --no-audit --no-fund --ignore-scripts)
+CARGO_TARGET_DIR="$previous/target" cargo build --manifest-path "$previous/release/orchestrator/Cargo.toml" --locked
+export TEST_OLD_ORCHESTRATOR="$previous/target/debug/gespann-orchestrator" TEST_OLD_SERVER="$previous/release"
+# The runner as main had it before this change: its output without --facts must stay byte for byte.
+base_release=836c413332b865e8b2280a22859055d8b8c637d9
+git fetch --no-tags --quiet origin "$base_release"
+git worktree add --detach "$previous/base" "$base_release" >/dev/null
+ln -s "$PWD/node_modules" "$previous/base/node_modules"
+export TEST_BASE_RUNNER="$previous/base"
 echo "+++ tests"
 cargo test --manifest-path orchestrator/Cargo.toml --locked
 echo "+++ model relay: in-container proof (API keys stay out of a Docker sandbox)"
@@ -24,7 +44,7 @@ echo "+++ model relay: in-container proof (API keys stay out of a Docker sandbox
 # to make a skip fail. When it runs and fails, its one-line diagnosis ("relay proof: …") becomes the
 # build's annotation.
 proof_log="$(mktemp)"
-trap 'rm -f "${proof_log}"' EXIT
+trap 'rm -f "${proof_log}"; cleanup_previous' EXIT
 proof_test=jobs::boxes::relay_tests::docker_api_keys_stay_out_of_the_sandbox_on_the_relay
 if ! GESPANN_RELAY_TEST_PORT=3741 cargo test --manifest-path orchestrator/Cargo.toml --locked --lib -- --ignored --exact --nocapture "${proof_test}" 2>&1 | tee "${proof_log}"; then
   summary="$(grep -o 'relay proof: .*' "${proof_log}" | grep -v '^relay proof: relay on' | head -n 1 || true)"

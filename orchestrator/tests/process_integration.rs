@@ -32,3 +32,8 @@ fn mixed_versions() {
     // them it skips, and the setup check still runs.
     run_node_suite("test/process/versions.mjs");
 }
+
+#[test]
+fn verdict_versions() {
+    run_node_suite("test/process/decision.mjs");
+}

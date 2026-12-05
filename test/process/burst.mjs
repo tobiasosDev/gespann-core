@@ -144,12 +144,14 @@ test("15 signed pushes on one installation finish through rate limits and a full
     const terminal = gh.history.filter(event => event.head === run.head && event.status === "completed");
     assert.equal(terminal.length, 1, `PR #${pull.number} terminal check count`);
     const check = gh.checks.get(run.check_run_id);
-    if (run.verdict) {
+    // The crashed tester's run is decided too (BLOCKED, D-3), but it is no verdict on the PR.
+    if (run.outcome === "PASS") {
       verdicts++;
       assert.equal(run.outcome, "PASS");
       assert.equal(terminal[0].conclusion, "success");
       assert.equal(gh.commentsByPr.get(pull.number).length, 1);
     } else {
+      assert.equal(run.outcome, "BLOCKED");
       assert.match(check.output.title, /^Could not test: .+/);
       assert.equal(terminal[0].conclusion, "neutral");
       assert.equal(gh.commentsByPr.get(pull.number).length, 0);

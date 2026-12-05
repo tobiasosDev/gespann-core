@@ -176,9 +176,14 @@ async function assertReport(w, outcome, conclusion, expectedHistory = history(w.
   assert.equal(check.head_sha, run.head);
   assert.deepEqual(checkHistory(w, run.head), expectedHistory);
   if (outcome === "crash") {
-    assert.equal(run.verdict, null);
+    // D-3 and S-5: finish never reported, so the run is BLOCKED without a document, never a failed PR.
+    const stored = JSON.parse(run.verdict);
+    assert.equal(stored.verdict, null);
+    assert.equal(stored.decision.row, "D-3");
+    assert.equal(run.outcome, "BLOCKED");
+    assert.equal(run.status, "done");
     assert.deepEqual(w.gh.comments, []);
-    assert.equal(check.output.title, "Could not test: gespann stopped before a verdict");
+    assert.equal(check.output.title, "Could not test: the test did not finish");
     return;
   }
   assert.equal(check.output.title, outcome === "PASS" ? "Passed: 1 check" : "Failed: 1 of 1 check");
@@ -192,21 +197,20 @@ async function assertVerdict(w, run, outcome) {
   assert.deepEqual(w.gh.writes, ["POST"]);
   const seconds = Math.round((Date.parse(run.finished) - Date.parse(run.started)) / 1000);
   assert.ok(seconds >= 0);
+  const stored = JSON.parse(run.verdict);
   let expected = readFileSync(new URL(`fixtures/${outcome.toLowerCase()}-comment.md`, import.meta.url), "utf8").trimEnd()
     .replaceAll("{{token}}", run.token).replaceAll("{{run}}", String(run.id)).replaceAll("{{head}}", run.head.slice(0, 7)) + `\n\nTest duration: ${seconds} s.`;
   if (w.realRunner) expected = expected.replace("<details><summary>1 screenshot", "<details><summary>How the test copy was set up: fakes stood in for fixture</summary>\n\n**Tested against a fake:** fixture. What the app does with this service was tested, not the real one; a key on the project's Setup page tests the real one on PRs that change its code.\n\n</details>\n\n<details><summary>1 screenshot");
   expected = expected.replaceAll("cart.png", w.image);
   assert.deepEqual(w.gh.comments, [expected]);
-  assert.deepEqual(JSON.parse(run.files).sort(), [w.image, "verdict.json"].sort());
+  assert.deepEqual(JSON.parse(run.files).sort(), [w.image, "tester-verdict.json", "verdict.json"].sort());
   const proofUrl = `${w.origin}/proof/${run.token}`;
   const proof = await fetch(`${proofUrl}/${w.image}`, { signal: AbortSignal.timeout(waitMs) });
   assert.equal(proof.status, 200);
   assert.deepEqual(Buffer.from(await proof.arrayBuffer()), png);
   const verdict = await fetch(`${proofUrl}/verdict.json`, { signal: AbortSignal.timeout(waitMs) });
   assert.equal(verdict.status, 200);
-  // `untestedFlags` is derived by the runner's judge (#202), never written into the tester's verdict.json.
-  const { untestedFlags: _derived, ...stored } = JSON.parse(run.verdict).verdict;
-  assert.deepEqual(await verdict.json(), stored);
+  assert.deepEqual(await verdict.json(), { ...stored.verdict, decision: stored.decision });
   return expected;
 }
 
@@ -307,7 +311,9 @@ test("retarget during a test with a delayed webhook and a publication-time outag
   assert.ok(!w.gh.history.some(event => event.conclusion === "success"));
 });
 
-test("exit 1 after a clean model call preserves the verdict from verify finish", { timeout: 120_000 }, async (t) => {
+// D-5: a tester that exits 1 is BLOCKED although verify finish judged its report PASS. A clean model call
+// through the relay changes nothing: the same decision as without it, with the tester's checks kept.
+test("exit 1 after a clean model call is decided the same with and without the relay", { timeout: 120_000 }, async (t) => {
   const key = "GESPANN_FIXTURE_EXIT_ONE";
   const upstream = await listen(t, (method, url, _body, headers) => {
     assert.equal(method, "POST");
@@ -321,7 +327,7 @@ test("exit 1 after a clean model call preserves the verdict from verify finish",
   await new Promise((resolve) => portFinder.close(resolve));
   const relay = `http://127.0.0.1:${port}`;
 
-  async function run(relayed, binary) {
+  async function run(relayed) {
     let finished;
     const w = await world(t, {
       testerExitCode: 1,
@@ -360,7 +366,7 @@ test("exit 1 after a clean model call preserves the verdict from verify finish",
     });
     await w.server();
     await w.gh.send(w.origin);
-    await w.worker({ binary, env: {
+    await w.worker({ env: {
       LITE: "1", CODEX_BASE_URL: upstream, CODEX_API_KEY: key, CODEX_MODEL: "fixture-model",
       MODEL_RELAY_PORT: relayed ? String(port) : "0",
       ...(relayed && { MODEL_RELAY_URL: relay.replace(/^http:/, "https:"), MODEL_RELAY_BIND: "127.0.0.1" }),
@@ -368,12 +374,16 @@ test("exit 1 after a clean model call preserves the verdict from verify finish",
     const job = await finishedJob(w);
     assert.equal(finished?.outcome, "PASS", job.log);
     assert.match(job.log, /the tester finished \(exit 1\)/);
-    assert.equal(w.run().outcome, "PASS", job.log);
-    const recorded = JSON.parse(w.run().verdict).verdict;
-    assert.deepEqual(recorded, finished.judged.verdict);
+    assert.equal(w.run().outcome, "BLOCKED", job.log);
+    const { decision, verdict: recorded } = JSON.parse(w.run().verdict);
+    assert.equal(decision.row, "D-5");
+    assert.deepEqual(decision.lines, ["exit 1"]);
+    // The tester's own checks stay, followed by the one that says the test did not finish.
+    assert.deepEqual(recorded.checks.slice(0, -1), finished.judged.verdict.checks);
+    assert.equal(recorded.checks.at(-1).id, "gespann:incomplete");
     return recorded;
   }
 
-  const direct = await run(false, process.env.TEST_MAIN_ORCHESTRATOR);
+  const direct = await run(false);
   assert.deepEqual(await run(true), direct);
 });

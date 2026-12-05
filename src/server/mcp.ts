@@ -421,6 +421,7 @@ const TOOLS: Tool[] = [
         verdict_written: judged?.verdict?.verdict ?? null,
         summary: judged?.verdict?.summary ?? null,
         issues: issuesOf(run, judged),
+        ...(judged?.decision && { decision: judged.decision }),
         checks: (judged?.verdict?.checks ?? []).map((c, i) => ({ n: i + 1, ...c })),
         goals: judged?.verdict?.goals ?? [],
         references: judged?.verdict?.references ?? [],

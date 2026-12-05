@@ -1,7 +1,7 @@
 import { outputFilter } from "./verify/output.ts";
 import { writeProgress } from "./verify/timings.ts";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -17,7 +17,7 @@ import { PROMPT_KINDS, type PromptKind, promptFor } from "./verify/prompt.ts";
 import { loadRecipe, RECIPE_PATH, recipeLine } from "./verify/recipe.ts";
 import { startMirror } from "./verify/mirror.ts";
 import { PRESETS, type ProxyConfig, startProxy } from "./verify/proxy.ts";
-import { contextOf, finish, prepare, type RunContext, screenshot, switchFlag } from "./verify/run.ts";
+import { contextOf, FACTS, finish, prepare, type RunContext, screenshot, switchFlag } from "./verify/run.ts";
 import { VIEWPORTS, viewportsOf } from "./verify/viewports.ts";
 
 const VERSION = "0.3.2";
@@ -224,7 +224,7 @@ async function cmdVerify(root: string, args: Args) {
     const previous = str(args, "previous-attempt");
     if (previous) ctx.previousAttempt = resolve(previous);
     const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true, str(args, "data"), args.flags["validate-copy"] === true);
-    say(JSON.stringify({ ...p, run: ctx.run, work: ctx.work, out: ctx.out }));
+    say(JSON.stringify({ ...p, protocol: 2, run: ctx.run, work: ctx.work, out: ctx.out }));
     // The copy runs on without this process: a handle a recipe's daemon left open must not keep the
     // command running, or the orchestrator waits for it until its timeout.
     return exitAfterOutput(p.ok ? 0 : 1);
@@ -232,7 +232,10 @@ async function cmdVerify(root: string, args: Args) {
   if (sub === "finish") {
     const ctx = runContext(root, args, false);
     const wait = Number(str(args, "wait") ?? 600);
-    const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000);
+    const facts = args.flags.facts === true;
+    // An earlier finish's facts must never stand for this one, also when the recipe does not load.
+    if (facts) rmSync(join(ctx.work, FACTS), { force: true });
+    const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000, facts);
     say(JSON.stringify({ outcome: f.outcome, problems: f.judged.problems, notes: f.judged.notes, alongside: f.alongside, teardownErrors: f.teardownErrors, ...(f.prepareFailure ? { prepareFailure: f.prepareFailure } : {}), run: ctx.run }));
     if (f.outcome === "FAIL" || f.teardownErrors.length) process.exitCode = 1;
     return;
@@ -266,7 +269,7 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
                                          every outside service runs as a fake; --data: a script that sets up
                                          data for this run on the running copy, data.json next to it)
                  [--run id] [--dir d]
-  verify finish [--recipe f] [--pr n --head sha --base sha] [--run id] [--dir d] [--wait s]
+  verify finish [--recipe f] [--pr n --head sha --base sha] [--run id] [--dir d] [--wait s] [--facts]
                                          wait for alongside checks, judge verdict.json, tear down
   verify recipe --recipe f               check a recipe; prints {"ok","timeout","prompt"} or {"ok":false,"error"}
   verify flag <key> on|off --work dir    switch one feature flag on the running copy (for the tester)

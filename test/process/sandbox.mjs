@@ -1,5 +1,10 @@
 import { runnerProtocol } from "./runner-protocol.mjs";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { listen } from "./child.mjs";
 import { b } from "./github.mjs";
 
@@ -7,8 +12,16 @@ export const sandboxToken = "local-test-sandbox-token-not-a-credential";
 export const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaHD4DwADBAHAqetaQwAAAABJRU5ErkJggg==", "base64");
 export const expect = "The cart shows its total";
 export const summaries = { PASS: "The total is visible", FAIL: "The total is missing", BLOCKED: "The copy has no cart data" };
+export const claim = "The footer links to the shop";
 
 function verdict(outcome, image = "cart.png") {
+  // CLAIM: a pass and a failure the tester puts down to the base branch. SAME: the base test sees that failure the same way.
+  const broken = { expect: claim, observed: "The footer link is broken", result: "fail", proof: ["footer.png"] };
+  if (outcome === "CLAIM") {
+    const pass = { expect, observed: summaries.PASS, result: "pass", proof: [image] };
+    return { verdict: "PASS", summary: summaries.PASS, checks: [pass, { ...broken, pre_existing: "The footer is the same on main" }], proof: [image, "footer.png"] };
+  }
+  if (outcome === "SAME") return { verdict: "FAIL", summary: "The footer is broken on main", checks: [{ ...broken, same: true }], proof: ["footer.png"] };
   const observed = summaries[outcome];
   const blocked = outcome === "BLOCKED";
   const proof = blocked ? [] : [image];
@@ -26,7 +39,11 @@ function verdict(outcome, image = "cart.png") {
  * make the worker believe an old runner is installed: the install and every version question say so.
  */
 /** `setupRecipe`: the recipe a new sandbox holds, which a setup saves for the project. */
-export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun, realRunner = false, image = "cart.png", useProviderLimit = false, failAllocation = false, hostile = false, finishVerdict, setupRecipe = "version: 1" } = {}) {
+// `runnerRoot`: the checkout whose real `gespann verify prepare|finish` run for the sandbox's copy, in a local
+// mirror of the sandbox's run directories. `testerExits`: each tester's exit code (Codex run directly).
+// `loseSummary`: finish of the first test dies as it prints its summary, after the result is judged.
+export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, relayProbe, modelCall, testerExitCode = 0, finishRun, realRunner = false, image = "cart.png", useProviderLimit = false, failAllocation = false, hostile = false, finishVerdict, setupRecipe = "version: 1", runnerRoot, testerExits = [], fault = {}, barrier } = {}) {
+  const local = runnerRoot && await localRunner(t, runnerRoot, fault);
   let cli;
   const execs = [];
   const processes = new Map();
@@ -52,7 +69,13 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
     peakLanes = Math.max(peakLanes, active.size);
     return true;
   }
+  let listFailed = false;
   const url = await listen(t, async (method, { pathname: path, searchParams }, body, headers) => {
+    // A request the barrier holds until its worker was killed is never served: it died with that worker.
+    // A barrier may also answer the request itself.
+    const held = await barrier?.(method, path, body, searchParams);
+    if (held === false) return { status: 503, body: {} };
+    if (held) return held;
     assert.equal(headers.authorization, `Bearer ${sandboxToken}`);
     const ok = (body = {}) => ({ body });
     const missing = { status: 404, body: {} };
@@ -95,16 +118,28 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       return value ? ok({ content: value.toString() }) : missing;
     }
     if (method === "GET" && route === "download") {
+      // `downloadFails`: each copy from a run's out folder (only `lost`, when given) answers with this status, after the list worked.
+      const lost = fault.lost ? searchParams.get("path").endsWith(`/out/${fault.lost}`) : searchParams.get("path").includes("/out/");
+      if (fault.downloadFails && lost) return { status: fault.downloadFails, body: {} };
       const value = files.get(searchParams.get("path"));
       return value ? ok(value) : missing;
     }
     if (method === "POST" && route === "exec") {
       const command = body.command;
+      // `listFails`: the collection's file list fails once, as a sandbox service error.
+      if (fault.listFails && !listFailed && command.includes("2>/dev/null && {") && command.includes("wc -c")) {
+        listFailed = true;
+        return { status: 500, body: {} };
+      }
       const result = (stdout = "", exitCode = 0) => ok({ stdout, exitCode, timedOut: false });
       execs.push(command);
       if (hostile && command.includes(".gespann-installed")) return result("gespann: installing gespann v0.2.0 in the sandbox\ngespann 0.2.0\n");
       if (hostile && /gespann (verify access-format|--version|version)/.test(command)) return result("1\n");
       if (relayProbe && command.includes("/model/healthz")) return result(...await relayProbe());
+      if (command.startsWith("rm -rf ") && command.includes("/out")) {
+        for (const name of files.keys()) if (name.includes("/out/")) files.delete(name);
+        return result();
+      }
       if (command.includes("tar -czf /home/user/gespann/project.tgz")) {
         files.set("/home/user/gespann/project.tgz", Buffer.from("fixture recipe archive"));
         return result();
@@ -118,6 +153,21 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       if (command.includes("gespann verify recipe")) return result('{"ok":true,"timeout":30,"prompt":null}');
       if (command.includes("curl -s -o /dev/null")) return result("200");
       if (command.includes("git cat-file -e HEAD:.gespann/verify.yml") || command.includes("test -f .gespann/verify.yml || exit 3")) return result("", 3);
+      if (command.startsWith("test -f") && command.includes("test ! -L")) {
+        const from=command.match(/^test -f '([^']+)'/)?.[1];
+        const to=command.match(/cp -f '[^']+' '([^']+)'/)?.[1];
+        if (files.has(from) && to) files.set(to,files.get(from));
+        return result("",files.has(from) ? 0 : 1);
+      }
+      if (command.startsWith("fail=0; cp -f ")) {
+        let missing = false;
+        for (const [,from,to] of command.matchAll(/cp -f '([^']+)' '([^']+)'/g)) {
+          const original = files.get(from);
+          if (original) files.set(to,original);
+          else missing = true;
+        }
+        return result("",missing ? 1 : 0);
+      }
       if (/^test -[fs] /.test(command)) {
         const exists = [...command.matchAll(/test -[fs] ([^ &'"]+)/g)].every(([, file]) => files.has(file));
         return result("", exists ? 0 : 1);
@@ -126,6 +176,8 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       if (command.includes("diff -rq")) return result();
       if (command.includes("2>/dev/null && {") && command.includes("wc -c")) {
         const dir = command.match(/^cd '?([^' ]+)/)?.[1];
+        // `emptyList`: the list works and names no file.
+        if (fault.emptyList) return result();
         return result([...files].filter(([name]) => name.startsWith(`${dir}/`)).map(([name, data]) => `${data.length} ${name.split("/").at(-1)}`).join("\n"));
       }
       return result();
@@ -180,16 +232,33 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         const outcome = process.outcome;
         const finished = finishVerdict?.(prepares.at(-1).access, process.outcome);
         const result = finished?.judged.verdict ?? verdict(outcome, image);
+        if (fault.settled && outcome==="BLOCKED" && testers.indexOf(process)===0) {
+          result.checks.unshift({expect:"The home page loads",observed:"Visible",result:"pass",proof:["home.png"]});
+          result.proof = ["home.png"];
+          files.set(`${process.work.slice(0,-5)}/out/home.png`,png);
+        }
+        if (fault.noProof || fault.rejected) { result.proof = []; result.checks[0].proof = []; }
+        if (outcome === "SKIP") { result.summary = "Nothing to test"; result.checks = []; result.proof = []; }
+        if (fault.flag) result.flags = [{ flag: "cart", tested: false, why: "No switch" }];
         const out = `${process.work.slice(0, -"/work".length)}/out`;
-        files.set(`${out}/verdict.json`, Buffer.from(JSON.stringify(result)));
-        files.set(`${process.work}/result.json`, cli?.result ?? Buffer.from(JSON.stringify(finished ?? { outcome, judged: { outcome, problems: [], verdict: result } })));
+        files.set(`${out}/verdict.json`, Buffer.from(fault.unreadable ? "{" : JSON.stringify(result)));
         if (outcome !== "BLOCKED") files.set(`${out}/${image}`, png);
+        if (outcome === "CLAIM" || outcome === "SAME") files.set(`${out}/footer.png`, png);
+        if (local) {
+          return exited("", testerExits[testers.indexOf(process)] ?? 0);
+        }
+        files.set(`${process.work}/result.json`, cli?.result ?? Buffer.from(JSON.stringify(finished ?? { outcome, judged: { outcome, problems: [], verdict: result } })));
+        if (cli?.facts) files.set(`${process.work}/facts.json`, cli.facts);
         return exited("", testerExitCode);
       }
       if (repairs.includes(process)) {
         files.set("/home/user/gespann/run-data/data.sh", Buffer.from("echo seeded"));
         files.set("/home/user/gespann/run-data/data.json", Buffer.from('{"states":[]}'));
         return exited();
+      }
+      if (local && (process.prepare || (process.finish && process.command.includes(" --run ")))) {
+        process.ran ??= await local.run(process, files, prepares.findIndex((p) => p.prepare === process.finish));
+        return exited(process.ran.stdout, process.ran.code);
       }
       if (hostile && process.command.includes(".gespann-installed")) return exited("gespann: installing gespann v0.2.0 in the sandbox\ngespann 0.2.0\n");
       if (process.prepare) {
@@ -200,7 +269,11 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       if (process.finish) {
         if (cli?.finish != null) return exited(cli.finish);
         const result = await (process.result ??= finishRun?.(process.finish, files));
-        return exited(JSON.stringify({ outcome: "PASS", teardownErrors: [], ...result, run: process.finish }));
+        if (result) return exited(JSON.stringify({ outcome: "PASS", teardownErrors: [], ...result, run: process.finish }));
+        const test = testers.find((p) => p.work.endsWith(`/${process.finish}/work`));
+        // As the real finish: the tester's outcome, exit 1 on FAIL. An outcome given as a whole verdict reads PASS, as before.
+        const outcome = !test ? "FAIL" : typeof test.outcome === "string" ? test.outcome : "PASS";
+        return exited(JSON.stringify({ outcome, teardownErrors: [], run: process.finish }), outcome === "FAIL" ? 1 : 0);
       }
       return exited();
     }
@@ -211,5 +284,79 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
     get peakTesters() { return peakTesters; },
     get peakLanes() { return peakLanes; },
     get capacityRefusals() { return capacityRefusals; },
+    finishes: local?.finishes,
+  };
+}
+
+const RUNS = "/home/user/gespann/runs/";
+const LOSE_SUMMARY = new URL("fixtures/lose-finish-summary.mjs", import.meta.url).pathname;
+
+/** Runs `runner`'s real prepare and finish against a local copy of the sandbox's run directories. */
+async function localRunner(t, runner, fault) {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-real-runner-"));
+  const copy = createServer((_, res) => res.writeHead(204).end()).listen(0, "127.0.0.1");
+  await new Promise((resolve) => copy.once("listening", resolve));
+  t.after(() => {
+    copy.closeAllConnections();
+    copy.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const repo = join(dir, "repo");
+  mkdirSync(repo);
+  await new Promise((resolve, reject) => execFile("git", ["init", "-q"], { cwd: repo }, (e) => (e ? reject(e) : resolve())));
+  const recipe = join(dir, "verify.yml");
+  writeFileSync(recipe, `version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "${fault.cleanup ? "false" : "true"}"\n  url: http://127.0.0.1:${copy.address().port}/\n`);
+  const flag = (command, name) => command.match(new RegExp(` --${name} '?([^' ]+)'?`))?.[1];
+  const finishes = [];
+  return {
+    finishes,
+    async run(process, files, attempt) {
+      const command = process.command;
+      const run = flag(command, "run");
+      const sandboxDir = flag(command, "dir") ?? `${RUNS}${run}`;
+      assert.ok(sandboxDir.startsWith(RUNS), `run directory ${sandboxDir}`);
+      const mirror = join(dir, "runs", sandboxDir.slice(RUNS.length));
+      for (const [name, data] of files) {
+        if (!name.startsWith(`${sandboxDir}/`)) continue;
+        const to = join(mirror, name.slice(sandboxDir.length + 1));
+        mkdirSync(dirname(to), { recursive: true });
+        writeFileSync(to, data);
+      }
+      const sub = process.prepare ? "prepare" : "finish";
+      // `dieEarly`: finish exits 23 before it reads or writes anything.
+      if (fault.dieEarly && sub === "finish") return { code: 23, stdout: "" };
+      const work = join(mirror, "work");
+      if (sub === "finish") {
+        // An already stopped recipe with known exits. Running hundreds of shell processes
+        // would exercise the OS scheduler instead of the worker's 16 KB journal boundary.
+        const state = JSON.parse(readFileSync(join(work, "state.json")));
+        state.tornDown = !fault.cleanup;
+        if (fault.prepareFailure) state.prepareFailure = {stage:"readiness",name:"env.url",reason:"the app never answered",code:"timeout"};
+        state.alongside = (fault.required?.[attempt] ?? []).map((exit, index) => {
+          const statusFile = join(work, `check-${index}.exit`);
+          if (exit !== null) writeFileSync(statusFile, String(exit));
+          return { name: `required check ${index + 1}`, required: true, pid: 2, stopped: true, statusFile };
+        });
+        writeFileSync(join(work, "state.json"), JSON.stringify(state));
+        writeFileSync(join(work, "flag-changes.json"), JSON.stringify(fault.flag ? [{key:"cart"}] : []));
+        // Same timing input for both binaries' byte comparison.
+        writeFileSync(join(work, "timings.jsonl"), "");
+      }
+      const args = [...(fault.die && sub === "finish" ? ["--import", LOSE_SUMMARY] : []), join(runner, "src/bin.ts"), "verify", sub, "--recipe", recipe,
+        "--pr", flag(command, "pr") ?? "7", "--head", flag(command, "head") ?? "h", "--base", flag(command, "base") ?? "b", "--run", run, "--dir", mirror,
+        ...(sub === "finish" ? ["--wait", "0", ...(command.includes(" --facts") ? ["--facts"] : [])] : [])];
+      const result = await new Promise((resolve) => execFile(globalThis.process.execPath, args, { cwd: repo, env: { PATH: globalThis.process.env.PATH, TMPDIR: tmpdir(), HOME: dir } }, (error, stdout) =>
+        resolve({ code: error ? (typeof error.code === "number" ? error.code : 1) : 0, stdout })));
+      const copyBack = (from, to) => {
+        for (const name of readdirSync(from)) {
+          const path = join(from, name);
+          if (statSync(path).isDirectory()) copyBack(path, `${to}/${name}`);
+          else files.set(`${to}/${name}`, readFileSync(path));
+        }
+      };
+      copyBack(mirror, sandboxDir);
+      if (sub === "finish") finishes.push({ facts: command.includes(" --facts"), result: readFileSync(join(work, "result.json"), "utf8"), summary: result.stdout.trim(), exit: result.code });
+      return result;
+    },
   };
 }
