@@ -135,7 +135,7 @@ export async function startSandboxFixture() {
           return reply(200, {});
         case "POST exec":
         case "POST processes": {
-          const { command, timeoutSeconds } = await json(request);
+          const { command, timeoutSeconds } = /** @type {{command?: unknown, timeoutSeconds?: unknown}} */ (await json(request));
           if (typeof command !== "string" || !sandbox.running) return reply(400, { error: "Expected a command in a running fixture sandbox" });
           const task = startCommand(sandbox, command, kind);
           const handle = ++nextPid;
@@ -145,7 +145,7 @@ export async function startSandboxFixture() {
           const timer = setTimeout(() => {
             timedOut = true;
             kill(task);
-          }, (timeoutSeconds ?? 60) * 1000);
+          }, (typeof timeoutSeconds === "number" ? timeoutSeconds : 60) * 1000);
           try {
             await task.done;
           } finally {
@@ -175,9 +175,10 @@ export async function startSandboxFixture() {
           return response.writeHead(200, { "Content-Type": "application/octet-stream" }).end(contents);
         }
         case "PUT file": {
-          const { path, base64 } = await json(request);
+          const { path, base64 } = /** @type {{path?: unknown, base64?: unknown}} */ (await json(request));
+          if (typeof path !== "string" || typeof base64 !== "string") return reply(400, { error: "Invalid fixture file" });
           const file = sandboxFile(sandbox, path);
-          if (!file || typeof base64 !== "string") return reply(400, { error: "Invalid fixture file" });
+          if (!file) return reply(400, { error: "Invalid fixture file" });
           await mkdir(dirname(file), { recursive: true });
           const contents = Buffer.from(base64, "base64");
           // The production CLI also opens paths passed inside its prompt inputs.

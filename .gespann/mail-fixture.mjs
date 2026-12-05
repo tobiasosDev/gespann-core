@@ -34,7 +34,9 @@ export async function startMailFixture(shouldStall = () => false) {
       }
     });
   });
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
-  process.env.SMTP_URL = `smtp://127.0.0.1:${server.address().port}`;
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => resolve(undefined)); });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("The mail fixture has no TCP port.");
+  process.env.SMTP_URL = `smtp://127.0.0.1:${address.port}`;
   process.env.MAIL_FROM = 'gespann fixture <noreply@example.test>';
 }

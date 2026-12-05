@@ -35,7 +35,7 @@ try {
   worker.exec("update jobs set status = 'done' where id = 4");
   worker.exec("begin");
   let failureLog;
-  assert.throws(() => worker.exec("update jobs set status = 'done' where id = 3"), (error) => {
+  assert.throws(() => worker.exec("update jobs set status = 'done' where id = 3"), (/** @type {Error} */ error) => {
     failureLog = JSON.stringify({ level: "error", message: `job 3: could not end it: ${error.message}` });
     return isWriteFailure(failureLog);
   });

@@ -1,0 +1,36 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "strict": false,
+    "noUncheckedIndexedAccess": false,
+    "baseUrl": ".",
+    "paths": {
+      "/app/dist/*": [
+        "node_modules/.cache/gespann-fixture-types/*"
+      ],
+      "/app/node_modules/@hono/node-server/dist/index.mjs": [
+        "node_modules/@hono/node-server/dist/index.d.mts"
+      ],
+      "/app/dist/server/worker.js": [
+        ".gespann/types/worker.d.ts"
+      ],
+      "/app/dist/server/provider.js": [
+        ".gespann/types/provider.d.ts"
+      ],
+      "/app/dist/server/codex.js": [
+        ".gespann/types/codex.d.ts"
+      ],
+      "/app/dist/server/sandbox.js": [
+        ".gespann/types/sandbox.d.ts"
+      ],
+      "/opt/fixture/comment-renderer/comment-markdown.mjs": [
+        ".gespann/types/comment-markdown.d.ts"
+      ]
+    }
+  },
+  "include": [
+    ".gespann/*.mjs"
+  ]
+}

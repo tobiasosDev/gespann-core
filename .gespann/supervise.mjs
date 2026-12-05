@@ -72,6 +72,7 @@ function startApp() {
   rmSync(appSocket, { force: true });
   updateRelease();
   writeFileSync(generationFile, String(jobGeneration()));
+  /** @type {NodeJS.ProcessEnv} */
   const env = { ...process.env, SESSION_SECRET: sessionSecret, ACCEPTANCE_APP_GENERATION: String(jobGeneration()) };
   if (allowedUsers === undefined) delete env.ALLOWED_USERS;
   else env.ALLOWED_USERS = allowedUsers;
@@ -84,9 +85,9 @@ function startApp() {
   });
   child.stderr.pipe(process.stderr, { end: false });
   child.on("message", (message) => {
-    if (app !== child || restarting || message.type !== "ready") return;
+    if (app !== child || restarting || !message || typeof message !== "object" || !("type" in message) || message.type !== "ready") return;
     ready = true;
-    recovery = message.recovery;
+    recovery = "recovery" in message && message.recovery === true;
     if (external && !orchestratorGeneration) startOrchestrator();
   });
   child.once("exit", () => {

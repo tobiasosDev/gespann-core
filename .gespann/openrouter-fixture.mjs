@@ -85,7 +85,12 @@ export async function openRouterFixtureFetch(input, init = {}) {
       method: init.method, headers: Object.fromEntries(new Headers(init.headers)), signal: init.signal,
     }, async (res) => {
       try {
-        resolve(new Response(await text(res), { status: res.statusCode, headers: res.headers }));
+        const headers = new Headers();
+        for (const [name, value] of Object.entries(res.headers)) {
+          if (Array.isArray(value)) for (const item of value) headers.append(name, item);
+          else if (value !== undefined) headers.append(name, value);
+        }
+        resolve(new Response(await text(res), { status: res.statusCode, headers }));
       } catch (error) {
         reject(error);
       }
@@ -101,7 +106,7 @@ export async function requestOpenRouterAction(args, job) {
     options: { model: { type: "string", short: "m" }, config: { type: "string", short: "c", multiple: true } },
     strict: false,
   });
-  const settings = values.config ?? [];
+  const settings = (values.config ?? []).filter((entry) => typeof entry === "string");
   if (!settings.includes("model_provider=openrouter")) return;
   const settingsOverride = settings.find((entry) => entry.startsWith("model_providers.openrouter="));
   const action = actions.get(job);

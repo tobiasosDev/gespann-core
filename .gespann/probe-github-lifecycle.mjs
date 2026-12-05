@@ -19,7 +19,7 @@ try {
     head: "b".repeat(40), base: "a".repeat(40), quoteHeads: {}, scenarioHeads: {},
   }, stateFile, {});
   const fixture = createFixture();
-  const generateKey = () => generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
+  const generateKey = () => generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   const privateKey = generateKey();
   const settings = { ...githubAppSettings, privateKey };
   const github = fixture.github(settings);
@@ -61,6 +61,7 @@ try {
   };
   // Metadata by name and ID, REST content, Git, GraphQL linked issues, and GraphQL draft.
   // User access tokens only reach the product's sign-in paths, so omit personal Git and draft cases.
+  /** @param {string} label @param {string} repo @param {string | undefined} credential @param {string | undefined} gitToken @param {[number, number, number | undefined, number, number?]} statuses */
   const access = async (label, repo, credential, gitToken, [metadata, content, git, linked, draft]) => {
     const [owner, name] = repo.split("/");
     const paths = [

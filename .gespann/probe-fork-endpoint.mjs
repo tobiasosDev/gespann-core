@@ -28,6 +28,7 @@ const dir = mkdtempSync(join(tmpdir(), "fixture-fork-endpoint-"));
 try {
   const commits = { head: "b".repeat(40), base: "a".repeat(40), quoteHeads: {}, scenarioHeads: {} };
   const fixture = createGithubFixture(origin, commits, join(dir, "state.json"), {});
+  /** @type {any} */
   let event;
   const result = await fixture.browser(new Request(`${origin}/fixture/github/acceptance-fixture/gespann-demo/pull/42`, {
     method: "POST", headers: { origin }, body: new URLSearchParams({ fork: "trusted" }),

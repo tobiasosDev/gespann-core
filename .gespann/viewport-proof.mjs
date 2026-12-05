@@ -67,6 +67,7 @@ async function capturePage(url, file, { width, height }, expression, onDisplay =
   const messages = devtoolsMessages(browser.stdio[4]);
   const loaded = new Set();
   let sequence = 0;
+  const input = /** @type {import("node:stream").Writable | null} */ (browser.stdio[3]);
   let sessionId;
   async function receive(matches) {
     for (;;) {
@@ -81,7 +82,7 @@ async function capturePage(url, file, { width, height }, expression, onDisplay =
   async function send(method, params) {
     const id = ++sequence;
     await new Promise((resolve, reject) => {
-      browser.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0", (error) => {
+      input.write(JSON.stringify({ id, method, params, sessionId }) + "\0", (error) => {
         if (error) reject(error);
         else resolve();
       });
@@ -91,6 +92,7 @@ async function capturePage(url, file, { width, height }, expression, onDisplay =
     return result;
   }
   try {
+    if (!input?.writable) throw new Error("Chromium did not open its command pipe.");
     const { targetId } = await send("Target.createTarget", { url: "about:blank" });
     ({ sessionId } = await send("Target.attachToTarget", { targetId, flatten: true }));
     await send("Page.enable");

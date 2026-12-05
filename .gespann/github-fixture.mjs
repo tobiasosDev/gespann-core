@@ -54,7 +54,7 @@ if (process.env.ACCEPTANCE_QUEUE_PROJECT === "1") {
 }
 if (process.env.ACCEPTANCE_REDIS === "1") seededRepositories.push(redisDemo);
 export const repoAccess = seededRepositories.map((r) => ({
-  role: "read", repo_id: r.id, installation_id: installation, account: owner,
+  role: /** @type {const} */ ("read"), repo_id: r.id, installation_id: installation, account: owner,
   full_name: r.full_name, private: r.private, default_branch: r.default_branch,
 }));
 export const githubAppSettings = {
@@ -91,6 +91,7 @@ const html = (title, content, status = 200) => new Response(
 const json = (value, status = 200) => Response.json(value, { status });
 const escape = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
+/** @param {string} origin @param {any} commits @param {string} stateFile @param {{ compareDemo?: (base: string, head: string) => unknown, demoFile?: Function }} demo Probes that never compare or read demo files pass `{}`. */
 export function createGithubFixture(origin, commits, stateFile, { compareDemo, demoFile }) {
   const saved = JSON.parse(readOptional(stateFile) ?? "{}");
   const repositories = seededRepositories.map((repo) => ({ ...repo }));
@@ -445,6 +446,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     });
   }
 
+  /** @param {any} request @param {{ deliver?: Function, pushDemoHead?: Function, pushScanHead?: Function, demoMain?: Function, advanceDemoMain?: Function, mediaFixture?: any }} hooks Probes pass only the hooks they use. */
   async function browser(request, { deliver, pushDemoHead, pushScanHead, demoMain, advanceDemoMain, mediaFixture }) {
     const { pathname, searchParams, search } = new URL(request.url);
     const oldPullPrefix = `${prefix}/${demoRepo}/pull/`;

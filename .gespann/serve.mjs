@@ -91,6 +91,7 @@ const showModelLog = process.env.ACCEPTANCE_CODEX_MODEL === "1" || process.env.A
 if (!/^http:\/\/127\.0\.0\.[123]:\d+$/.test(origin.origin)) throw new Error("Expected a loopback acceptance URL");
 if (showModelLog) enableModelLog();
 // Production validates an HTTPS origin. This copy uses HTTP solely on host loopback.
+/** @type {ReturnType<typeof loadConfig> & {worker?: string, sandboxProvider?: string, maxParallel?: number}} */
 const config = loadConfig({
   ...process.env,
   NODE_ENV: process.env.NODE_ENV,
@@ -113,6 +114,7 @@ if (config.serverModule) {
 }
 
 const commits = createFixtureRepos();
+/** @type {Db & {requeueStale?: () => unknown, failPendingLogins?: () => void, failInterrupted?: () => void}} */
 const db = new Db(config.dbPath);
 const rustOnly = process.env.ACCEPTANCE_RUST_ONLY === "1";
 const external = rustOnly || config.worker === "external";
@@ -245,6 +247,7 @@ if (existsSync("/app/dist/server/releases.js")) {
 if (existsSync("/app/dist/server/retention.js") && Object.hasOwn(config, "mediaRetentionMergedDays") && existsSync("/app/dist/server/releases.js")) {
   const project = db.projectByRepoId(repoAccess[0].repo_id);
   const source = db.sql.prepare("select id, verdict from runs where project_id = ? and pr = 41").get(project.id);
+  if (!source || typeof source.verdict !== "string") throw new Error("The retention fixture has no seed verdict.");
   for (const pull of retentionPulls) {
     if (db.sql.prepare("select 1 from runs where project_id = ? and pr = ?").get(project.id, pull.number)) continue;
     const files = ["welcome.png", "change.mp4", "verdict.json"];
@@ -262,7 +265,9 @@ else if (process.env.ACCEPTANCE_MODULE_QUEUE === "1") await seedProject(guest, r
 if (process.env.ACCEPTANCE_QUEUE_PROJECT === "1") await seedProject(user, repoAccess[2]);
 const redisRepo = repoAccess.find(({ repo_id }) => repo_id === redisDemo.id);
 if (redisRepo) await seedProject(user, redisRepo, ["redis"]);
-for (const { id } of db.sql.prepare("select id from users where codex_state = 'connected'").all()) db.autoSetup(id);
+for (const { id } of db.sql.prepare("select id from users where codex_state = 'connected'").all()) {
+  if (typeof id === "number") db.autoSetup(id);
+}
 
 const mailer = config.mail ? (await import("/app/dist/server/mail.js")).createMailer(config.mail) : undefined;
 const deps = { config, db, github: () => github, module: serverModule, mailer, fetch: fixtureFetch };
