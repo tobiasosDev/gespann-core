@@ -13,6 +13,7 @@ use gespann_orchestrator::sandbox::{CommandResult, CreateOpts, ProcState, Proces
 #[derive(Default)]
 pub struct Fake {
     pub starts: AtomicU64,
+    pub recoverable_starts: AtomicBool,
     pub finished: AtomicBool,
     /// What a background command prints (stdout).
     pub output: Mutex<String>,
@@ -98,6 +99,9 @@ impl Sandboxes for Fake {
             self.files.lock().unwrap().remove(path);
         }
         Ok(CommandResult { exit_code: Some(0), stdout: self.exec_output.lock().unwrap().clone(), ..Default::default() })
+    }
+    fn recoverable_process_starts(&self) -> bool {
+        self.recoverable_starts.load(Ordering::SeqCst)
     }
     async fn start(&self, _: &str, command: &str) -> Result<u64> {
         self.started.lock().unwrap().push(command.to_string());

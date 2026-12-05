@@ -151,6 +151,15 @@ pub trait Sandboxes: Send + Sync {
     async fn exec(&self, id: &str, command: &str, timeout_secs: u64) -> Result<CommandResult>;
     /// Starts a command in the background (nohup + setsid, survives the orchestrator) and returns its handle.
     async fn start(&self, id: &str, command: &str) -> Result<u64>;
+    /// True when repeating a caller-selected handle cannot launch another process.
+    fn recoverable_process_starts(&self) -> bool {
+        false
+    }
+    /// A durable receipt confirms that the provider accepted the start. Local providers
+    /// can omit the lookup because their start_as implementation checks the handle itself.
+    async fn find_process_start(&self, _id: &str, _handle: u64) -> Result<bool> {
+        Ok(false)
+    }
     /// Starts `command` under a handle the caller chose and stored first, and does nothing when that
     /// handle already started: a takeover after the orchestrator stopped while the provider answered
     /// must not start a second tester. Returns the handle. Providers that pick their own handles start

@@ -124,9 +124,8 @@ pub struct Proc {
     pub pid: u64,
     /// When it started (`now()` format); its timeout counts from here, across restarts.
     pub started: String,
-    /// The provider confirmed the start. False: stored before the start, which may or may not have
-    /// happened (the orchestrator stopped while the provider answered); a takeover starts it again
-    /// under the same handle, which does nothing when it did start.
+    /// The provider durably accepted the start. A worker recovering an unconfirmed start uses the
+    /// same handle with a provider that can deduplicate it, or retires the sandbox.
     pub acked: bool,
 }
 

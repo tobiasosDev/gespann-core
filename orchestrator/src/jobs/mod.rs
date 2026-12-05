@@ -511,8 +511,12 @@ async fn release_slots(cx: &Cx<'_>) -> bool {
                 }
             }
         }
+        // A start the provider never confirmed may still launch: that sandbox is retired, not reused.
+        let unconfirmed_start = cx.is_remote() && db.open_procs(cx.job.id)?.iter().any(|(_, proc)| !proc.acked);
         for s in mine {
-            if s.fork {
+            if unconfirmed_start {
+                boxes::retire_unconfirmed(cx, &s).await?;
+            } else if s.fork {
                 // Preserve any recorded SSH teardown prerequisite for the retry worker.
                 if !db.slot_needs_teardown(s.id, &s.sandbox_id)? {
                     boxes::retire_fork(cx, &s).await?;

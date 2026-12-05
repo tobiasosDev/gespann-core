@@ -327,6 +327,10 @@ impl Sandboxes for Ssh {
         ShellSandboxes::start(self, id, command).await
     }
 
+    fn recoverable_process_starts(&self) -> bool {
+        true
+    }
+
     async fn start_as(&self, id: &str, handle: u64, command: &str) -> Result<u64> {
         ShellSandboxes::start_as(self, id, handle, command).await
     }

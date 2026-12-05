@@ -181,6 +181,30 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
         let binding = Binding { slot: b.slot.id, provider, id: b.id.clone(), generation };
         db.step_put(cx.job.id, BINDING, &serde_json::to_string(&binding)?)?;
     }
+    // Only look up ambiguous starts after proving that this is their original disk.
+    for (step, mut proc) in db.open_procs(cx.job.id)? {
+        if proc.sandbox_id != b.id {
+            return Err(SandboxLost.into());
+        }
+        if proc.acked {
+            continue;
+        }
+        if !sb.recoverable_process_starts() {
+            cx.log("The sandbox service did not confirm a process start and cannot look it up.");
+            return Err(SandboxLost.into());
+        }
+        match sb.find_process_start(&b.id, proc.pid).await {
+            Ok(true) => {
+                proc.acked = true;
+                db.proc_put(cx.job.id, &step, &proc)?;
+            }
+            Ok(false) => {} // Repeating the same handle is safe if an original request is still in flight.
+            Err(e) => {
+                cx.log(&format!("could not verify the process receipt: {e:#}"));
+                return Err(SandboxLost.into());
+            }
+        }
+    }
     if let Err(e) = install_gespann(cx, &b, key).await {
         stop_sandbox(cx, &b).await;
         return Err(e);
@@ -942,6 +966,12 @@ pub(crate) async fn retire_fork(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
 /// or by the cleanup sweep, never handed to another job.
 pub(crate) async fn retire_lost(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
     retire(cx, slot, false, "its state could not be verified").await
+}
+
+/// A process start the provider never confirmed may still launch: the sandbox is stopped like any
+/// other, which bills its time only when confirmed, and then deleted instead of reused.
+pub(crate) async fn retire_unconfirmed(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
+    retire(cx, slot, true, "a process start in it was never confirmed").await
 }
 
 /// Leaves the job's open interval unbilled: no stop confirmed it.

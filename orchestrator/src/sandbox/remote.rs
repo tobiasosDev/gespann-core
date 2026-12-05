@@ -28,6 +28,9 @@ pub struct Info {
     /// Supports caller-keyed allocation and the matching lookup endpoint.
     #[serde(default)]
     pub recoverable_creates: bool,
+    /// Supports durable, caller-keyed process starts and receipt lookup.
+    #[serde(default)]
+    pub recoverable_starts: bool,
     /// Poll background processes no more often than this.
     #[serde(default)]
     pub poll_seconds: Option<u64>,
@@ -311,6 +314,35 @@ impl Sandboxes for Remote {
     async fn start(&self, id: &str, command: &str) -> Result<u64> {
         let r = self.call(Method::POST, &format!("{}/processes", Self::sandbox(id)), Some(json!({ "command": command }))).await?;
         r.get("pid").and_then(Value::as_u64).ok_or_else(|| anyhow!("sandbox service: POST processes answered no pid"))
+    }
+
+    fn recoverable_process_starts(&self) -> bool {
+        self.info.recoverable_starts
+    }
+
+    async fn start_as(&self, id: &str, handle: u64, command: &str) -> Result<u64> {
+        if !self.recoverable_process_starts() {
+            return self.start(id, command).await;
+        }
+        let r = self.call(Method::POST, &format!("{}/processes", Self::sandbox(id)), Some(json!({ "command": command, "handle": handle }))).await?;
+        anyhow::ensure!(r["pid"].as_u64() == Some(handle), "The sandbox service did not confirm the requested process handle");
+        Ok(handle)
+    }
+
+    async fn find_process_start(&self, id: &str, handle: u64) -> Result<bool> {
+        if !self.recoverable_process_starts() {
+            return Ok(false);
+        }
+        let path = format!("{}/process-starts/{handle}", Self::sandbox(id));
+        let response = self.call_opt(Method::GET, &path, None);
+        let r = tokio::time::timeout(super::CLEANUP_TIMEOUT, response).await
+            .context("The sandbox service did not confirm the process receipt within 5 seconds")??;
+        if let Some(r) = r {
+            anyhow::ensure!(r["pid"].as_u64() == Some(handle), "The sandbox service returned a different process receipt");
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     async fn status(&self, id: &str, pid: u64, tail_bytes: usize) -> Result<ProcessStatus> {

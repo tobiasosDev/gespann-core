@@ -70,6 +70,31 @@ Gespann retires that slot and restarts with a fresh sandbox. The retired sandbox
 interval is not billed, also when its deletion has to be retried. A verdict already saved by
 the previous worker is recovered from the server.
 
+## Recovering an interrupted process start
+
+To allow takeover of a process whose start reply was lost, advertise
+`recoverableStarts: true` in `GET /info`. A journaled
+`POST /sandboxes/:id/processes` then carries `{ command, handle }`. The handle
+is a positive, safe integer and belongs to that sandbox generation. Return
+`{ "pid": handle }`. Keep an atomic, durable receipt for the handle, and
+start the command at most once, including across concurrent requests, adapter
+restarts, and a lost response after launch. The normal status and kill routes
+use the same handle. Report `running` or 503 while an accepted handle still
+has a pending launch. A handle reported as `lost` must never launch later.
+
+`GET /sandboxes/:id/process-starts/:handle` returns `{ "pid": handle }` for
+an accepted start, including one that ended, 404 if no start was accepted, or
+503 while acceptance is unknown. The lookup must never launch a process.
+A repeat of the keyed POST must return the original handle and must not run a
+second command. Continue to accept the original `{ command }` body for starts
+without a journal.
+
+Adapters that omit the capability keep their current request format. If a
+worker takes over an unconfirmed legacy start, Gespann retires the sandbox
+and restarts the job on a fresh one rather than risk launching twice.
+A job that ends with an unconfirmed start stops that sandbox and then retires it; its
+time counts only if the stop was confirmed.
+
 ## Recovering an interrupted allocation
 
 Adapters can advertise `recoverableCreates: true` in `GET /info`. The orchestrator then sends

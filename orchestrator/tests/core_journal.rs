@@ -93,6 +93,7 @@ async fn long_starts_a_stored_but_unconfirmed_process_again_under_its_handle() {
     let db = Db::memory().unwrap();
     db.proc_put(3, "a1.tester", &Proc { sandbox_id: "box".into(), pid: 42, started: gespann_orchestrator::db::now(), acked: false }).unwrap();
     let sb = Fake::default();
+    sb.recoverable_starts.store(true, Ordering::SeqCst);
     sb.finished.store(true, Ordering::SeqCst);
     let j = Journal::new(db.clone(), 3).with_poll(Duration::from_millis(5));
     let r = j.long(&sb, "box", "a1.tester", "run it", Long { timeout: Duration::from_secs(60), cancelled: &never, on_tick: None, done: None }).await.unwrap();
@@ -107,6 +108,7 @@ async fn an_unconfirmed_process_past_its_time_is_not_started_again() {
     let old = (chrono::Utc::now() - chrono::Duration::days(3)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     db.proc_put(4, "a1.tester", &Proc { sandbox_id: "box".into(), pid: 42, started: old, acked: false }).unwrap();
     let sb = Fake::default();
+    sb.recoverable_starts.store(true, Ordering::SeqCst);
     let j = Journal::new(db.clone(), 4);
     let j = j.with_poll(Duration::from_millis(5));
     // Still running: stopped, timed out.
