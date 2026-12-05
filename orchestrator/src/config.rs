@@ -187,6 +187,9 @@ pub struct Config {
     pub codex_token_url: Option<String>,
     /// Test installations may supply their own CLI executable.
     pub codex_binary: Option<String>,
+    /// How long a cancelled or superseded run on a remote provider may take to stop its tester and
+    /// take its copy down before the job stops waiting for the sandbox. None: one minute. For tests.
+    pub cancel_grace: Option<std::time::Duration>,
 }
 
 impl Config {
@@ -393,6 +396,7 @@ impl Config {
             codex_binary: None,
             codex_token_url: nonempty("CODEX_REFRESH_TOKEN_URL_OVERRIDE"),
             xai_token_url: get("XAI_TOKEN_URL").trim().to_string(),
+            cancel_grace: None,
         })
     }
 

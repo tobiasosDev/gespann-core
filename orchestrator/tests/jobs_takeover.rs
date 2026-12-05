@@ -27,6 +27,7 @@ struct State {
     starts: Vec<(u64, String)>,
     kills: Vec<u64>,
     stops: usize,
+    stop_replies: std::collections::VecDeque<(Duration, bool)>,
     execs: Vec<String>,
     recordings: usize,
     files: HashMap<String, Vec<u8>>,
@@ -36,6 +37,18 @@ struct State {
     tester_polls: usize,
     /// The video process runs this long after it started.
     videos_take: Option<(Duration, Instant)>,
+    hold_tester_status: bool,
+    /// The teardown (`verify finish`) never answers its status.
+    hold_finish_status: bool,
+    /// A stop takes this long before the provider confirms it.
+    stop_delay: Option<Duration>,
+    /// Stops the provider confirmed.
+    stops_done: usize,
+    /// "running" and "stopped", in the order the provider saw them.
+    events: Vec<&'static str>,
+    /// When the provider said the sandbox runs, and when each stop request reached it.
+    running_at: Vec<Instant>,
+    stop_at: Vec<Instant>,
     /// Sandboxes made, and removed.
     creates: usize,
     removes: Vec<String>,
@@ -163,14 +176,27 @@ impl Sandboxes for FakeSandboxes {
     }
     async fn ensure_running(&self, _id: &str) -> Result<()> {
         anyhow::ensure!(!self.state(|s| s.fail_start), "capacity unavailable");
+        self.state(|s| {
+            s.events.push("running");
+            s.running_at.push(Instant::now());
+        });
         Ok(())
     }
     async fn keep_alive(&self, _id: &str) -> Result<()> {
         Ok(())
     }
     async fn stop(&self, _id: &str) -> Result<()> {
-        self.state(|s| s.stops += 1);
-        anyhow::ensure!(!self.state(|s| s.fail_stop), "no stop confirmation");
+        let (delay, failed) = self.state(|s| {
+            s.stops += 1;
+            s.stop_at.push(Instant::now());
+            s.stop_replies.pop_front().unwrap_or((s.stop_delay.unwrap_or_default(), s.fail_stop))
+        });
+        tokio::time::sleep(delay).await;
+        anyhow::ensure!(!failed, "no stop confirmation");
+        self.state(|s| {
+            s.stops_done += 1;
+            s.events.push("stopped");
+        });
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
@@ -279,6 +305,12 @@ impl Sandboxes for FakeSandboxes {
         }))
     }
     async fn status(&self, _id: &str, pid: u64, _tail: usize) -> Result<ProcessStatus> {
+        let stuck = self.state(|s| s.starts.iter().any(|(p, c)| *p == pid
+            && ((s.hold_tester_status && is_tester(c)) || (s.hold_finish_status && c.contains("verify finish")))));
+        if stuck {
+            self.state(|s| s.tester_polls += 1);
+            std::future::pending::<()>().await;
+        }
         self.state(|s| {
             let exited = |stdout: &str| ProcessStatus { state: ProcState::Exited, exit_code: Some(0), stdout: stdout.into(), stderr: String::new() };
             let command = s.starts.iter().find(|(p, _)| *p == pid).map(|(_, c)| c.clone()).unwrap_or_default();
@@ -751,6 +783,83 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_superseded_remote_job_ends_promptly_and_keeps_its_sandbox_even_when_status_never_answers() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.hold_tester_status = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let first = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester is recorded and polled", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    first.abort();
+    let _ = first.await;
+    // A newer push supersedes the run while the orchestrator is down.
+    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
+    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
+    let tester = w.sb.state(|s| s.starts.iter().find(|(_, c)| c.contains("codex exec")).map(|(p, _)| *p)).unwrap();
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.expect("ends");
+    assert_eq!(w.sb.state(|s| s.kills.clone()), vec![tester], "the tester that still ran is stopped");
+    assert_eq!(w.sb.started("--wait 0"), 1, "its copy is taken down");
+    assert!(w.sb.executed("rm -f ~/.codex/auth.json") >= 1, "the cut-off tester's sign-in leaves the sandbox");
+    assert_kept(&w);
+    assert_eq!(w.sb.started("codex exec"), 1, "no second tester");
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
+    assert_eq!(outbox_ended(&w), 1, "its sandbox time still counts");
+    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 0, "the newer push's run reports");
+}
+
+/// The project's sandbox was stopped, not deleted, and is free for the project's next run.
+fn assert_kept(w: &World) {
+    assert!(w.sb.state(|s| s.removes.is_empty()), "the project's warm sandbox is not deleted");
+    assert!(w.sb.state(|s| s.stops) >= 1, "it is stopped");
+    let slots = w.ctx.db.slots(1).unwrap();
+    assert_eq!(slots.len(), 1, "it stays the project's sandbox");
+    assert_eq!(slots[0].sandbox_id, SB);
+    assert_eq!(slots[0].job_id, None, "and is free for the next job");
+}
+
+/// (sandbox intervals, intervals with a billed length, total billed milliseconds).
+fn intervals(w: &World) -> (i64, i64, i64) {
+    w.ctx.db.with(|c| c.query_row("select count(*), count(elapsed_ms), coalesce(sum(elapsed_ms), 0) from sandbox_intervals", [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_run_cancelled_while_it_tests_bills_its_sandbox_time_and_keeps_its_sandbox() {
+    let w = world("run", None).await;
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let running = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester runs", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), running).await.expect("the lane is free within seconds").unwrap();
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
+    let (count, priced, ms) = intervals(&w);
+    assert!(count > 0 && count == priced, "every sandbox interval is closed and priced: {count} intervals, {priced} priced");
+    assert!(ms >= 50, "the billed time covers the test that ran: {ms} ms");
+    assert_kept(&w);
+    assert_eq!(outbox_ended(&w), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_remote_run_whose_teardown_never_answers_frees_its_lane_and_keeps_its_sandbox() {
+    let mut w = world("run", None).await;
+    Arc::get_mut(&mut w.ctx).unwrap().cfg.cancel_grace = Some(Duration::from_secs(1));
+    w.sb.state(|s| s.hold_finish_status = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let running = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester runs", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), running).await.expect("the lane is free within seconds").unwrap();
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
+    assert_eq!(w.sb.started("--wait 0"), 1, "the teardown was tried");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("did not finish stopping the test within 1 s"), "{log}");
+    let (count, priced, _) = intervals(&w);
+    assert!(count > 0 && count == priced, "{count} intervals, {priced} priced");
+    assert_kept(&w);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_superseded_while_no_orchestrator_watched_stops_its_tester_and_copy_on_takeover() {
     let w = world("run", None).await;
     let job = w.ctx.db.job(1).unwrap().unwrap();
@@ -772,6 +881,287 @@ async fn a_run_superseded_while_no_orchestrator_watched_stops_its_tester_and_cop
     assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 0, "the newer push's run reports");
     assert!(w.sb.executed("rm -f ~/.codex/auth.json") >= 1, "the cut-off tester's sign-in leaves the sandbox");
     assert!(w.ctx.db.step_get(1, "a1.signin.done").unwrap().is_some());
+}
+
+// Sandbox billing. Hosted bills only confirmed sandbox intervals: from provider-ready to the stop
+// request (or the next start request). A failed stop and an interval a worker restart interrupted are
+// waived. Each test below is one case of that policy and asserts what main reports for it.
+
+/// Each sandbox interval's billed milliseconds, oldest first; None is not billed.
+fn billed(w: &World) -> Vec<Option<i64>> {
+    w.ctx.db.with(|c| {
+        let mut rows = c.prepare("select elapsed_ms from sandbox_intervals order by id")?;
+        let billed = rows.query_map([], |r| r.get::<_, Option<i64>>(0))?.collect::<rusqlite::Result<Vec<_>>>();
+        billed
+    }).unwrap()
+}
+
+/// The last interval is billed from provider-ready to the first stop request after it, as on main:
+/// not the time the provider took to answer the stop.
+fn assert_billed_to_the_stop_request(w: &World) {
+    let (ready, stop) = w.sb.state(|s| {
+        let ready = *s.running_at.last().expect("the sandbox ran");
+        (ready, *s.stop_at.iter().find(|t| **t >= ready).expect("a stop was requested"))
+    });
+    let request = stop.duration_since(ready).as_millis() as i64;
+    let last = billed(w).last().copied().flatten().expect("the last interval is billed");
+    assert!(last <= request && last + 250 >= request, "billed {last} ms; main bills the {request} ms up to the stop request");
+}
+
+async fn run_job(w: &World) {
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(120), process(w.ctx.clone(), job)).await.expect("the job ends");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn billing_as_on_main_a_finished_run_bills_up_to_the_stop_request_not_the_stop_latency() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.stop_delay = Some(Duration::from_millis(1500));
+    });
+    run_job(&w).await;
+    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("PASS"));
+    assert!(billed(&w).iter().all(Option::is_some), "{:?}", billed(&w));
+    assert_billed_to_the_stop_request(&w);
+    assert_kept(&w);
+}
+
+async fn cancelled_while_it_tests(reason: &str) -> World {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.stop_delay = Some(Duration::from_millis(1500)));
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let running = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester runs", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled', error = ?1 where id = 1", [reason])).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), running).await.expect("the job ends").unwrap();
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
+    assert!(billed(&w).iter().all(Option::is_some), "a confirmed stop bills the interval: {:?}", billed(&w));
+    assert_billed_to_the_stop_request(&w);
+    assert_kept(&w);
+    assert_eq!(outbox_ended(&w), 1);
+    w
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn billing_as_on_main_a_run_cancelled_while_it_tests_bills_up_to_its_confirmed_stop_request() {
+    cancelled_while_it_tests("cancelled").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn billing_as_on_main_a_run_superseded_while_it_tests_bills_up_to_its_confirmed_stop_request() {
+    cancelled_while_it_tests("superseded by a newer push").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn billing_as_on_main_a_stop_slower_than_five_seconds_is_billed_once_it_is_confirmed() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.stop_delay = Some(Duration::from_millis(6500));
+    });
+    run_job(&w).await;
+    assert_eq!(w.sb.state(|s| (s.stops, s.stops_done)), (2, 2), "the job ends only after the provider answered its stops");
+    assert!(billed(&w).iter().all(Option::is_some), "{:?}", billed(&w));
+    assert_billed_to_the_stop_request(&w);
+    assert_kept(&w);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn billing_as_on_main_a_failed_stop_is_not_billed_whether_it_fails_at_once_or_later() {
+    for delay in [None, Some(Duration::from_secs(6))] {
+        let w = world("run", None).await;
+        w.sb.state(|s| {
+            s.tester_done = true;
+            s.fail_stop = true;
+            s.stop_delay = delay;
+        });
+        run_job(&w).await;
+        assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("PASS"), "the verdict still publishes");
+        assert_eq!(billed(&w).last(), Some(&None), "a stop the provider did not confirm is waived ({delay:?})");
+        assert_eq!(outbox_ended(&w), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn billing_as_on_main_a_worker_that_dies_mid_test_leaves_its_interval_unbilled_and_the_next_one_billed() {
+    let w = world("run", None).await;
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let first = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester is recorded and polled", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    first.abort();
+    let _ = first.await;
+    let interrupted = billed(&w).len();
+    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
+    w.sb.state(|s| s.tester_done = true);
+    run_job(&w).await;
+    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("PASS"));
+    let billed = billed(&w);
+    assert_eq!(billed[interrupted - 1], None, "the interrupted interval is waived: {billed:?}");
+    assert!(billed.len() > interrupted && billed[interrupted..].iter().all(Option::is_some), "the replacement worker's interval counts: {billed:?}");
+    assert_billed_to_the_stop_request(&w);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn billing_as_on_main_a_worker_that_dies_while_its_stop_is_pending_leaves_that_interval_unbilled() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.stop_delay = Some(Duration::from_secs(30));
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let first = tokio::spawn(process(w.ctx.clone(), job));
+    until("the stop is requested", 60, || w.sb.state(|s| s.stops) > 0).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    first.abort();
+    let _ = first.await;
+    let interrupted = billed(&w).len();
+    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1 and status = 'running'", [])).unwrap();
+    w.sb.state(|s| s.stop_delay = None);
+    run_job(&w).await;
+    assert_eq!(billed(&w)[interrupted - 1], None, "a stop the worker never saw confirmed is waived: {:?}", billed(&w));
+    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("PASS"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn billing_as_on_main_an_unreachable_sandbox_service_bills_nothing() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.fail_start = true);
+    run_job(&w).await;
+    assert!(billed(&w).is_empty(), "no ready answer, no interval: {:?}", billed(&w));
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
+}
+
+async fn cancelled_with_opposite_stop_replies(first_fails: bool) {
+    let mut w = world("run", None).await;
+    Arc::get_mut(&mut w.ctx).unwrap().cfg.cancel_grace = Some(Duration::from_secs(1));
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let running = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester runs", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    w.sb.state(|s| s.stop_replies.extend([(Duration::from_secs(3), first_fails), (Duration::ZERO, !first_fails)]));
+    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), running).await.unwrap().unwrap();
+    if first_fails {
+        assert_eq!(billed(&w).last(), Some(&None));
+    } else {
+        assert_billed_to_the_stop_request(&w);
+    }
+    assert_eq!(outbox_ended(&w), 1);
+}
+
+#[tokio::test]
+async fn billing_as_on_main_cleanup_success_cannot_price_a_failed_original_stop() {
+    cancelled_with_opposite_stop_replies(true).await;
+}
+
+#[tokio::test]
+async fn billing_as_on_main_cleanup_failure_cannot_waive_a_confirmed_original_stop() {
+    cancelled_with_opposite_stop_replies(false).await;
+}
+
+#[tokio::test]
+async fn takeover_during_final_stop_leaves_the_successors_disk_lease_and_job_intact() {
+    let mut w = world("run", None).await;
+    Arc::get_mut(&mut w.ctx).unwrap().cfg.cancel_grace = Some(Duration::from_secs(1));
+    w.sb.state(|s| s.hold_finish_status = true);
+    let running = tokio::spawn(process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()));
+    until("tester running", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    w.sb.state(|s| s.stop_replies.push_back((Duration::from_millis(300), true)));
+    let stops = w.sb.state(|s| s.stops);
+    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
+    until("final stop was sent", 10, || w.sb.state(|s| s.stops) > stops).await;
+    w.ctx.db.with(|c| c.execute("update jobs set owner='new-worker', restarts=restarts+1 where id=1", [])).unwrap();
+    running.await.unwrap();
+    assert!(w.sb.state(|s| s.removes.is_empty()));
+    assert_eq!(w.ctx.db.slots(1).unwrap()[0].job_id, Some(1));
+    let successor = w.ctx.db.job(1).unwrap().unwrap();
+    assert_eq!((successor.status.as_str(), successor.owner.as_deref()), ("running", Some("new-worker")));
+    assert_eq!(outbox_ended(&w), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_cut_off_by_the_cancel_grace_is_billed_once_a_later_stop_confirms_it() {
+    let mut w = world("run", None).await;
+    Arc::get_mut(&mut w.ctx).unwrap().cfg.cancel_grace = Some(Duration::from_secs(1));
+    w.sb.state(|s| s.stop_delay = Some(Duration::from_secs(3)));
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let running = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester runs", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), running).await.expect("the job ends").unwrap();
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
+    assert!(w.sb.state(|s| s.stops_done) >= 1);
+    assert!(billed(&w).iter().all(Option::is_some), "the confirmed stop bills the interval: {:?}", billed(&w));
+    assert_billed_to_the_stop_request(&w);
+    assert_kept(&w);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_run_whose_teardown_and_stop_both_fail_does_not_hand_its_sandbox_to_the_next_job() {
+    let mut w = world("run", None).await;
+    Arc::get_mut(&mut w.ctx).unwrap().cfg.cancel_grace = Some(Duration::from_secs(1));
+    w.sb.state(|s| {
+        s.hold_finish_status = true;
+        s.fail_stop = true;
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let running = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester runs", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), running).await.expect("the lane is free within seconds").unwrap();
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("could not stop and will stay out of the pool while cleanup retries"), "{log}");
+    let quarantined: i64 = w.ctx.db.with(|c| c.query_row("select count(*) from slot_cleanup where sandbox_id = ?", [SB], |r| r.get(0))).unwrap();
+    assert_eq!(quarantined, 1, "the sandbox waits for the cleanup sweep");
+    assert!(w.ctx.db.take_slot(1, 99).unwrap().is_none(), "no other job gets it");
+    assert_eq!(billed(&w).last(), Some(&None), "an unconfirmed stop is waived");
+}
+
+/// A cancelled run whose stop answers after `delay`: the job ends after the five-second stop
+/// budget, its sandbox waits in `slot_cleanup`, and its "ended" waits for the reply.
+async fn cancelled_with_a_late_stop(delay: Duration, fails: bool) -> World {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.stop_replies.push_back((delay, fails)));
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let running = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester runs", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
+    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
+    let cancelled = Instant::now();
+    until("the job ends", 30, || w.ctx.db.job(1).unwrap().unwrap().status == "cancelled").await;
+    assert!(cancelled.elapsed() < delay, "the lane is free before the stop answers ({:?})", cancelled.elapsed());
+    assert_eq!(w.sb.state(|s| s.stops_done), 0, "the stop is still pending");
+    let quarantined: i64 = w.ctx.db.with(|c| c.query_row("select count(*) from slot_cleanup where sandbox_id = ?", [SB], |r| r.get(0))).unwrap();
+    assert_eq!(quarantined, 1, "held out of the pool while its stop is pending");
+    assert!(w.ctx.db.take_slot(1, 99).unwrap().is_none(), "no other job gets it before the stop is confirmed");
+    assert_eq!(outbox_ended(&w), 0, "the usage callback waits for the original reply");
+    tokio::time::timeout(Duration::from_secs(60), running).await.expect("the late reply settles").unwrap();
+    assert_eq!(w.sb.state(|s| s.stops), 1, "no second stop is sent");
+    assert_eq!(outbox_ended(&w), 1, "then it goes out");
+    w
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_runs_late_confirmed_stop_returns_its_warm_sandbox_and_bills_up_to_the_stop_request() {
+    let w = cancelled_with_a_late_stop(Duration::from_secs(8), false).await;
+    let quarantined: i64 = w.ctx.db.with(|c| c.query_row("select count(*) from slot_cleanup", [], |r| r.get(0))).unwrap();
+    assert_eq!(quarantined, 0, "the quarantine is lifted");
+    assert_kept(&w);
+    assert!(billed(&w).iter().all(Option::is_some), "the confirmed stop prices its interval: {:?}", billed(&w));
+    assert_billed_to_the_stop_request(&w);
+    assert_eq!(w.ctx.db.take_slot(1, 99).unwrap().map(|s| s.sandbox_id).as_deref(), Some(SB), "the next run gets the warm sandbox");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_runs_late_failed_stop_leaves_its_sandbox_to_the_cleanup_sweep_unbilled() {
+    let w = cancelled_with_a_late_stop(Duration::from_secs(7), true).await;
+    let quarantined: i64 = w.ctx.db.with(|c| c.query_row("select count(*) from slot_cleanup where sandbox_id = ?", [SB], |r| r.get(0))).unwrap();
+    assert_eq!(quarantined, 1, "the sweep retries it");
+    assert!(w.ctx.db.take_slot(1, 99).unwrap().is_none(), "no other job gets it");
+    assert_eq!(billed(&w).last(), Some(&None), "an unconfirmed stop is waived");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("could not stop and will stay out of the pool while cleanup retries"), "{log}");
 }
 
 async fn check_setup_teardown(missing: bool) {

@@ -516,6 +516,14 @@ fn pragmas(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// A late stop reply that confirmed the stop: the interval it prices and the quarantine, with the
+/// retry time it was given, that it lifts.
+pub(crate) struct LateConfirmation<'a> {
+    pub interval: Option<(i64, i64)>,
+    pub work: &'a SlotCleanup,
+    pub until: &'a str,
+}
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<rusqlite::Connection>>,
@@ -848,6 +856,11 @@ impl Db {
     }
     /// `finish_job` plus one more outbox item in the same transaction (a failed run's report).
     pub fn finish_job_and(&self, job: &Job, status: &str, error: Option<&str>, also: Option<(&str, &str)>) -> Result<()> {
+        self.finish_job_after(job, status, error, also, None)
+    }
+    /// `finish_job_and`, with "ended" held back until `ended_after` at the latest: a cancelled job's
+    /// original sandbox stop may still answer and price its interval (`late_stop_settled`).
+    pub(crate) fn finish_job_after(&self, job: &Job, status: &str, error: Option<&str>, also: Option<(&str, &str)>, ended_after: Option<&str>) -> Result<()> {
         let id = job.id;
         self.with_job_lease(job, |tx| {
             let at = now();
@@ -858,6 +871,9 @@ impl Db {
                 crate::log("warn", &format!("could not record what went into the sandbox of job {id}; its run's record stays unknown: {e}"));
             }
             queue_outbox(tx, "ended", serde_json::json!({ "jobId": id }), &at)?;
+            if let Some(after) = ended_after.filter(|after| *after > at.as_str()) {
+                tx.execute("update outbox set next_try = ? where id = last_insert_rowid()", [after])?;
+            }
             tx.execute("delete from job_steps where job_id = ? and key = ?", rusqlite::params![id, crate::journal::OUTPUT_CREDENTIALS])?;
             if let Some((kind, payload)) = also {
                 tx.execute("insert into outbox (kind, payload, created, next_try) values (?, ?, ?, ?)", rusqlite::params![kind, payload, at, at])?;
@@ -1497,14 +1513,72 @@ impl Db {
     }
 
     pub fn quarantine_slot(&self, work: &SlotCleanup) -> Result<()> {
+        self.quarantine_slot_at(work, &now())
+    }
+
+    /// A quarantine whose first retry waits until the original stop's own budget has run out, so
+    /// the sweep sends no second stop while the first may still be confirmed. Returns that time;
+    /// `late_stop_settled` returns the slot only while the row still carries it.
+    pub(crate) fn quarantine_slot_until(&self, work: &SlotCleanup, wait: std::time::Duration) -> Result<String> {
+        let until = ts(chrono::Utc::now() + chrono::Duration::from_std(wait).unwrap_or_default());
+        self.quarantine_slot_at(work, &until)?;
+        Ok(until)
+    }
+
+    fn quarantine_slot_at(&self, work: &SlotCleanup, next_try: &str) -> Result<()> {
         self.with(|c| c.execute(
             "insert into slot_cleanup (slot_id, sandbox_id, provider, remove, teardown, next_try, project_id, scope)
              values (?1, ?2, ?3, ?4, ?5, ?6, (select project_id from slots where id = ?1 and sandbox_id = ?2), ?7)
              on conflict (slot_id, sandbox_id) do update set
                remove = max(slot_cleanup.remove, excluded.remove),
                teardown = coalesce(slot_cleanup.teardown, excluded.teardown)",
-            rusqlite::params![work.slot_id, work.sandbox_id, work.provider, work.remove, work.teardown, now(), work.scope],
+            rusqlite::params![work.slot_id, work.sandbox_id, work.provider, work.remove, work.teardown, next_try, work.scope],
         ).map(|_| ()))
+    }
+
+    /// At startup no worker waits for a late stop reply any more: its quarantines are due for the
+    /// sweep (as are leases of sweeps that died mid-claim), and the "ended" it held back goes out,
+    /// its interrupted interval waived.
+    pub(crate) fn forget_late_stops(&self) -> Result<()> {
+        let at = now();
+        self.with(|c| {
+            c.execute("update slot_cleanup set next_try = ?1 where next_try > ?1 and attempts = 0", [&at])?;
+            c.execute("update outbox set next_try = ?1 where kind = 'ended' and done is null and next_try > ?1", [&at]).map(|_| ())
+        })
+    }
+
+    /// The original stop of a cancelled job answered after the job ended. A confirmed stop prices
+    /// its interval (unless another worker took the job over since) and returns the slot to the pool,
+    /// unless the quarantine changed since: the sweep claimed it, or it must be deleted or torn down.
+    /// Either way the job's deferred "ended" goes out now. True when the slot is back in the pool.
+    pub(crate) fn late_stop_settled(&self, job: &Job, confirmed: Option<LateConfirmation<'_>>) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut back = false;
+        if let Some(LateConfirmation { interval, work, until }) = confirmed {
+            let same_lease = "select 1 from jobs where id = ?1 and restarts = ?2 and started is ?3
+                and ((status = 'running' and owner is ?4) or status not in ('queued', 'running'))";
+            if let Some((id, ms)) = interval {
+                tx.execute(&format!("update sandbox_intervals set elapsed_ms = ?5 where id = ?6 and elapsed_ms is null
+                    and job_id = ?1 and exists ({same_lease})"),
+                    rusqlite::params![job.id, job.restarts, job.started, job.owner, ms, id])?;
+            }
+            let ended: bool = tx.query_row(
+                "select exists (select 1 from jobs where id = ?1 and restarts = ?2 and started is ?3 and status not in ('queued', 'running'))",
+                rusqlite::params![job.id, job.restarts, job.started], |r| r.get(0))?;
+            let slot = rusqlite::params![work.slot_id, work.sandbox_id];
+            if ended && tx.execute("delete from slot_cleanup where slot_id = ?1 and sandbox_id = ?2 and next_try = ?3
+                    and attempts = 0 and remove = 0 and teardown is null",
+                    rusqlite::params![work.slot_id, work.sandbox_id, until])? == 1 {
+                tx.execute("update slots set job_id = null where id = ?1 and sandbox_id = ?2", slot)?;
+                back = true;
+            }
+        }
+        let at = now();
+        tx.execute("update outbox set next_try = ?1 where kind = 'ended' and done is null
+            and json_extract(payload, '$.jobId') = ?2 and next_try > ?1", rusqlite::params![at, job.id])?;
+        tx.commit()?;
+        Ok(back)
     }
 
     pub(crate) fn ssh_slot_cleanups(&self) -> Result<Vec<(SlotCleanup, u32)>> {
@@ -1532,6 +1606,14 @@ impl Db {
             let work = st.query_map([retry, due], |r| Ok((slot_cleanup_row(r)?, r.get(5)?)))?.collect::<rusqlite::Result<_>>()?;
             Ok(work)
         })
+    }
+
+    /// Hands a claimed quarantine back to the next sweep without counting an attempt.
+    pub(crate) fn defer_slot_cleanup(&self, work: &SlotCleanup) -> Result<()> {
+        self.with(|c| c.execute(
+            "update slot_cleanup set next_try = ?1 where slot_id = ?2 and sandbox_id = ?3",
+            rusqlite::params![now(), work.slot_id, work.sandbox_id],
+        ).map(|_| ()))
     }
 
     pub fn retry_slot_cleanup_later(&self, work: &SlotCleanup, attempts: u32) -> Result<()> {
@@ -2318,6 +2400,60 @@ mod tests {
 
         assert_eq!(db.take_slot(p, next).unwrap().map(|slot| slot.id), Some(clean.id));
         assert_eq!(db.slot(dirty.id).unwrap().unwrap().job_id, Some(ended));
+    }
+
+    #[test]
+    fn a_late_stop_returns_its_slot_only_while_the_sweep_has_not_claimed_it_and_only_for_its_own_lease() {
+        let db = Db::memory().unwrap();
+        let (_, p, _) = owner(&db, 1, "t");
+        let held = |sandbox: &str| {
+            let job = db.enqueue(p, "run", None).unwrap();
+            db.claim_job(job, "worker-a").unwrap();
+            let slot = db.add_slot(p, sandbox, job).unwrap();
+            let lease = db.job(job).unwrap().unwrap();
+            let interval = db.sandbox_ready(&lease, 0).unwrap();
+            let work = SlotCleanup { scope: None, slot_id: slot.id, sandbox_id: slot.sandbox_id.clone(), provider: "remote".into(), remove: false, teardown: None };
+            let until = db.quarantine_slot_until(&work, std::time::Duration::from_secs(120)).unwrap();
+            db.finish_job_after(&lease, "cancelled", None, None, Some(&until)).unwrap();
+            assert!(db.claim_slot_cleanups().unwrap().is_empty(), "the sweep waits for the original reply");
+            let taken = db.take_slot(p, job + 100).unwrap();
+            assert!(taken.is_none_or(|s| s.sandbox_id != sandbox), "a held slot is not handed out");
+            db.with(|c| c.execute("update slots set job_id = null where job_id = ?", [job + 100])).unwrap();
+            assert!(!db.outbox_due().unwrap().iter().any(|o| o.kind == "ended" && o.payload.contains(&format!("\"jobId\":{job}"))), "ended waits");
+            (lease, slot, interval, work, until)
+        };
+        let ended_due = |job: i64| db.outbox_due().unwrap().iter().any(|o| o.kind == "ended" && o.payload.contains(&format!("\"jobId\":{job}")));
+        let elapsed = |interval: i64| db.with(|c| c.query_row("select elapsed_ms from sandbox_intervals where id = ?", [interval], |r| r.get::<_, Option<i64>>(0))).unwrap();
+
+        // Confirmed in time: priced, back in the pool, ended goes out.
+        let (lease, slot, interval, work, until) = held("a");
+        assert!(db.late_stop_settled(&lease, Some(LateConfirmation { interval: Some((interval, 1234)), work: &work, until: &until })).unwrap());
+        assert_eq!(db.slot(slot.id).unwrap().unwrap().job_id, None);
+        assert_eq!(elapsed(interval), Some(1234));
+        assert!(ended_due(lease.id));
+        assert!(!db.late_stop_settled(&lease, Some(LateConfirmation { interval: None, work: &work, until: &until })).unwrap(), "returned once");
+
+        // The sweep claimed it first: the reply still prices its interval but leaves the slot to the sweep.
+        let (lease, slot, interval, work, until) = held("b");
+        db.with(|c| c.execute("update slot_cleanup set next_try = '2000-01-01T00:00:00.000Z' where sandbox_id = 'b'", [])).unwrap();
+        assert_eq!(db.claim_slot_cleanups().unwrap().len(), 1);
+        assert!(!db.late_stop_settled(&lease, Some(LateConfirmation { interval: Some((interval, 99)), work: &work, until: &until })).unwrap());
+        assert_eq!(db.slot(slot.id).unwrap().unwrap().job_id, Some(lease.id), "still held for the sweep");
+        assert_eq!(elapsed(interval), Some(99));
+
+        // A failed reply only releases ended.
+        let (lease, slot, interval, _, _) = held("c");
+        assert!(!db.late_stop_settled(&lease, None).unwrap());
+        assert_eq!(db.slot(slot.id).unwrap().unwrap().job_id, Some(lease.id));
+        assert_eq!(elapsed(interval), None);
+        assert!(ended_due(lease.id));
+
+        // A successor's lease: neither priced nor returned.
+        let (lease, slot, interval, work, until) = held("d");
+        db.with(|c| c.execute("update jobs set status = 'running', restarts = restarts + 1, owner = 'worker-b' where id = ?", [lease.id])).unwrap();
+        assert!(!db.late_stop_settled(&lease, Some(LateConfirmation { interval: Some((interval, 5)), work: &work, until: &until })).unwrap());
+        assert_eq!(db.slot(slot.id).unwrap().unwrap().job_id, Some(lease.id));
+        assert_eq!(elapsed(interval), None);
     }
 
     #[test]

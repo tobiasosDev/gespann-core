@@ -862,8 +862,10 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
         if key.starts_with("stop.") {
             continue;
         }
-        if sb.status(&p.sandbox_id, p.pid, 0).await.is_ok_and(|s| s.state == crate::sandbox::ProcState::Running) {
-            let _ = sb.kill(&p.sandbox_id, p.pid).await;
+        // A status that does not answer in time counts as running: a cancelled run must not hold its lane.
+        let status = tokio::time::timeout(crate::sandbox::CLEANUP_TIMEOUT, sb.status(&p.sandbox_id, p.pid, 0)).await;
+        if !matches!(status, Ok(Ok(ref s)) if s.state != crate::sandbox::ProcState::Running) && !matches!(status, Ok(Err(_))) {
+            let _ = tokio::time::timeout(crate::sandbox::CLEANUP_TIMEOUT, sb.kill(&p.sandbox_id, p.pid)).await;
         }
     }
     if let Err(e) = crate::codex::give_back(cx.ctx, &cx.jr, cx.sb(), &b.id).await {

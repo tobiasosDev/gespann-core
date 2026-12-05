@@ -1,6 +1,7 @@
 //! A project's sandbox and what every job does with it first: take one, install gespann, bring the
 //! repo and the project's current recipe into it, and save the recipe back as the project's bundle.
 
+use futures::future::{BoxFuture, FutureExt, Shared};
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use serde_json::Value;
 use super::{cut, never, tail, Cx};
 use crate::codex::{Agent, Provider};
 use crate::config::{CheckoutTransport, CodexApi, CODEX_KEY_VAR};
-use crate::db::{AgentRow, Db, Project, Slot, SlotCleanup};
+use crate::db::{AgentRow, Db, LateConfirmation, Project, Slot, SlotCleanup};
 use crate::journal::Long;
 use crate::sandbox::scripts::{install_script, q};
 use crate::sandbox::{CreateOpts, LongResult, Purpose, SharedCleanup};
@@ -725,6 +726,7 @@ pub(crate) fn bundle_fetch_script(repo: &str, bundle: &str) -> String {
 
 /// The provider can queue or restart the machine even on a repeated ensure_running.
 pub(crate) async fn ensure_running(cx: &Cx<'_>, id: &str) -> Result<()> {
+    cx.confirmed.lock().expect("confirmed stops").remove(id);
     let previous = take_interval(cx);
     cx.sb().ensure_running(id).await?;
     if let Some((id, ms)) = previous {
@@ -756,19 +758,108 @@ fn cleanup_work(cx: &Cx<'_>, slot: &Slot, remove: bool, teardown: Option<String>
     Ok(SlotCleanup { scope: Some(cx.ctx.sandbox_scope_of(cx.sb())?), slot_id: slot.id, sandbox_id: slot.sandbox_id.clone(), provider, remove, teardown })
 }
 
+/// A sandbox stop request and its reply, which outlives a caller that stops waiting for it.
+#[derive(Clone)]
+pub(super) struct Stop {
+    /// The interval this request ends; only its own confirmation prices it.
+    interval: Option<(i64, i64)>,
+    reply: Shared<BoxFuture<'static, Result<(), String>>>,
+    sent: tokio::time::Instant,
+}
+
+/// A stop still unanswered when its cancelled job freed the lane. Its slot waits in `slot_cleanup`
+/// until `until`; the reply decides what happens to it then (`settle_late_stops`).
+pub(super) struct LateStop {
+    stop: Stop,
+    work: SlotCleanup,
+    until: String,
+}
+
+/// Waits for a stop reply. A cancelled remote job waits five seconds from the request, as for a
+/// process kill; None means the reply is still outstanding.
+async fn wait_stop(cx: &Cx<'_>, stop: &Stop) -> Option<Result<(), String>> {
+    if !cx.is_remote() {
+        return Some(stop.reply.clone().await);
+    }
+    let cancelled = || cx.stopped();
+    tokio::select! {
+        biased;
+        result = stop.reply.clone() => Some(result),
+        _ = crate::sandbox::until_cancelled(&cancelled) => {
+            tokio::time::timeout_at(stop.sent + crate::sandbox::CLEANUP_TIMEOUT, stop.reply.clone()).await.ok()
+        }
+    }
+}
+
 /// Once cleanup has failed, the slot remains reserved until the independent retry confirms it.
+/// A cancelled remote job does not wait for a slow stop: its slot stays reserved the same way, but
+/// a confirmation that arrives later returns it to the pool. A stop this job already saw confirmed,
+/// with nothing started since, is not sent again.
 pub(crate) async fn stop_slot(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
-    let interval = take_interval(cx);
-    let result = crate::timing::measured(0, "Sandbox stop", async {
-        tokio::time::timeout(CLEANUP_BUDGET, cx.sb().stop(&slot.sandbox_id)).await.context("sandbox stop timed out")?
-    }).await;
-    if let Err(e) = result {
-        cx.ctx.db.quarantine_slot(&cleanup_work(cx, slot, slot.fork, None)?)?;
-        cx.log(&format!("✗ sandbox {} could not stop and will stay out of the pool while cleanup retries: {e:#}", slot.sandbox_id));
-    } else if let Some((id, ms)) = interval {
-        record_interval(cx, id, ms);
+    let id = &slot.sandbox_id;
+    let pending = cx.stops.lock().expect("stops").get(id).cloned();
+    let stop = match pending {
+        Some(stop) => stop,
+        None if cx.is_remote() && cx.stopped() && cx.confirmed.lock().expect("confirmed stops").contains(id) => return Ok(()),
+        None => {
+            let (sb, sandbox) = (cx.sb.clone(), id.clone());
+            let reply = async move {
+                crate::timing::measured(0, "Sandbox stop", async {
+                    tokio::time::timeout(CLEANUP_BUDGET, sb.stop(&sandbox)).await.context("sandbox stop timed out")?
+                }).await.map_err(|e| format!("{e:#}"))
+            }.boxed().shared();
+            let stop = Stop { interval: take_interval(cx), reply, sent: tokio::time::Instant::now() };
+            cx.confirmed.lock().expect("confirmed stops").remove(id);
+            cx.stops.lock().expect("stops").insert(id.clone(), stop.clone());
+            stop
+        }
+    };
+    let Some(result) = wait_stop(cx, &stop).await else {
+        if cx.late.lock().expect("late stops").iter().any(|late| late.work.sandbox_id == *id) {
+            return Ok(());
+        }
+        let work = cleanup_work(cx, slot, slot.fork, None)?;
+        let until = cx.ctx.db.quarantine_slot_until(&work, (stop.sent + CLEANUP_BUDGET).saturating_duration_since(tokio::time::Instant::now()))?;
+        cx.log(&format!("sandbox {id} has not confirmed its stop yet; it stays out of the pool until it does, and the next run takes another sandbox"));
+        cx.late.lock().expect("late stops").push(LateStop { stop, work, until });
+        return Ok(());
+    };
+    cx.stops.lock().expect("stops").remove(id);
+    match result {
+        Ok(()) => {
+            cx.confirmed.lock().expect("confirmed stops").insert(id.clone());
+            if let Some((interval, ms)) = stop.interval {
+                record_interval(cx, interval, ms);
+            }
+        }
+        Err(e) => {
+            cx.ctx.db.quarantine_slot(&cleanup_work(cx, slot, slot.fork, None)?)?;
+            cx.log(&format!("✗ sandbox {id} could not stop and will stay out of the pool while cleanup retries: {e}"));
+        }
     }
     Ok(())
+}
+
+/// The latest time a late stop of this job is still waited for: its "ended" waits until then.
+pub(super) fn late_until(cx: &Cx<'_>) -> Option<String> {
+    cx.late.lock().expect("late stops").iter().map(|late| late.until.clone()).max()
+}
+
+/// After the job ended: waits for each late stop's original reply. A confirmed stop prices its
+/// interval and returns its slot; a failed or missing one leaves the slot to the cleanup sweep.
+pub(super) async fn settle_late_stops(cx: &Cx<'_>) {
+    let late = std::mem::take(&mut *cx.late.lock().expect("late stops"));
+    futures::future::join_all(late.into_iter().map(|late| async move {
+        let id = &late.work.sandbox_id;
+        let result = late.stop.reply.clone().await;
+        let confirmed = result.is_ok().then_some(LateConfirmation { interval: late.stop.interval, work: &late.work, until: &late.until });
+        match (cx.ctx.db.late_stop_settled(cx.job, confirmed), result) {
+            (Ok(true), _) => cx.log(&format!("sandbox {id} confirmed its stop late; it is back in the project's pool")),
+            (Ok(false), Ok(())) => {}
+            (Ok(false), Err(e)) => cx.log(&format!("✗ sandbox {id} could not stop and will stay out of the pool while cleanup retries: {e}")),
+            (Err(e), _) => crate::log("error", &format!("job {}: could not settle the late stop of sandbox {id}: {e:#}", cx.job.id)),
+        }
+    })).await;
 }
 
 pub(crate) async fn stop_sandbox(cx: &Cx<'_>, b: &Sbx) {
@@ -784,7 +875,9 @@ pub(crate) async fn retire_fork(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
         return Ok(()); // The sweep checks shared processes and ports before deleting the directory.
     }
     stop_slot(cx, slot).await?;
-    match tokio::time::timeout(CLEANUP_BUDGET, cx.sb().remove(&slot.sandbox_id)).await.context("sandbox deletion timed out").and_then(|r| r) {
+    // A cancelled remote job does not hold its lane for a slow deletion: the sweep retries it.
+    let budget = if cx.is_remote() && cx.stopped() { crate::sandbox::CLEANUP_TIMEOUT } else { CLEANUP_BUDGET };
+    match tokio::time::timeout(budget, cx.sb().remove(&slot.sandbox_id)).await.context("sandbox deletion timed out").and_then(|r| r) {
         Ok(()) => {
             cx.ctx.db.slot_cleanup_done(&work, true)?;
             cx.log(&format!("deleted sandbox {}: it was this fork run's alone", slot.sandbox_id));

@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { listen, until, waitMs } from "./child.mjs";
-import { a, c } from "./github.mjs";
+import { a, b, c } from "./github.mjs";
 import { png } from "./sandbox.mjs";
 import { recipe, world } from "./world.mjs";
 import { parseRecipe } from "../../src/verify/recipe.ts";
@@ -387,3 +388,173 @@ test("exit 1 after a clean model call is decided the same with and without the r
   const direct = await run(false);
   assert.deepEqual(await run(true), direct);
 });
+
+/** The disk is a slot of the project that no cleanup holds. */
+function pooled(w, id) {
+  return w.sql.prepare("select 1 from slots s where sandbox_id=? and not exists (select 1 from slot_cleanup q where q.slot_id=s.id and q.sandbox_id=s.sandbox_id)").get(id);
+}
+
+// Real remote requests and the stock grace/poll periods, on a single provider lane.
+// The held response is released only after the next tester starts.
+for (const event of ["cancel", "supersede"]) {
+  for (const held of ["none", "status", "final stop", ...(event === "cancel" ? ["metered stop"] : [])]) {
+    test(`remote lane: ${event} with ${held} held`, async (t) => {
+      const gate = Promise.withResolvers();
+      let cancelling = false, stops = 0, blocked = false;
+      const w = await world(t, {
+        outcomes: ["PASS", "PASS"], hold: [0],
+        beforeTesterPoll(tester) {
+          if (held === "status" && tester === w.sb.testers[0] && !blocked) {
+            blocked = true;
+            return gate.promise;
+          }
+        },
+        beforeStop(id) {
+          if (!cancelling || id !== w.sb.testers[0].id) return;
+          stops++;
+          if (stops === (held === "final stop" ? 2 : held === "metered stop" ? 1 : 0)) {
+            blocked = true;
+            return gate.promise;
+          }
+        },
+      });
+      t.after(gate.resolve);
+      await w.server();
+      await w.worker();
+      await w.gh.send(w.origin);
+      await until(() => w.sb.testers[0]?.polls, "old tester running");
+      const start = performance.now();
+      cancelling = true;
+      try {
+        if (event === "cancel") {
+          const writer = new DatabaseSync(w.sql.prepare("pragma database_list").get().file);
+          try { writer.prepare("update runs set status='cancelled' where id=?").run(w.run(a).id); }
+          finally { writer.close(); }
+        }
+        w.gh.pr.head.sha = c;
+        await w.gh.send(w.origin, "synchronize", { payload: { before: a, after: c } });
+        await until(() => w.job(a)?.status === "cancelled", "old lane released", 15_000);
+        const terminal = (performance.now() - start) / 1000;
+        await until(() => w.sb.testers[1], "new tester started", 15_000);
+        t.diagnostic(`terminal ${terminal.toFixed(2)}s; next tester ${((performance.now() - start) / 1000).toFixed(2)}s`);
+        // Measured about 2.3 s (healthy), 2 s (hung status) and 7 s (hung original stop).
+        assert.ok(terminal < (held === "metered stop" ? 10 : 6), `lane released after ${terminal.toFixed(2)} s`);
+        // A stop already confirmed is not sent again, so a hung redundant reply cannot cost the disk.
+        assert.equal(blocked, held !== "none" && held !== "final stop");
+        if (held === "final stop") assert.equal(w.sb.testers[1].id, w.sb.testers[0].id);
+        if (held === "metered stop") {
+          assert.notEqual(w.sb.testers[1].id, w.sb.testers[0].id);
+          assert.ok(w.sql.prepare("select 1 from slot_cleanup where sandbox_id=?").get(w.sb.testers[0].id), "cleanup holds that exact disk");
+        }
+        if (held === "metered stop") {
+          const job = w.job(a).id;
+          const interval = () => w.sql.prepare("select elapsed_ms from sandbox_intervals where job_id=? order by id desc limit 1").get(job);
+          const ended = () => w.sql.prepare("select done from outbox where kind='ended' and json_extract(payload,'$.jobId')=?").all(job);
+          assert.equal(interval().elapsed_ms, null);
+          assert.deepEqual(ended().map(e => e.done), [null]);
+          gate.resolve();
+          await until(() => ended()[0]?.done, "single ended callback delivered");
+          assert.ok(interval().elapsed_ms >= 0 && interval().elapsed_ms !== null);
+          await until(() => pooled(w, w.sb.testers[0].id), "the confirmed disk is back in the pool");
+          assert.ok(!w.sb.removed.includes(w.sb.testers[0].id));
+        }
+      } finally {
+        gate.resolve();
+      }
+    });
+  }
+}
+
+// The cancelled run's original stop answers after the 5-second window. Its lane is free at once; the
+// disk waits in slot_cleanup for that reply and goes back only when the reply confirms the stop. A
+// failed stop stays there for the cleanup sweep. After a worker restart the sweep stops it again.
+// A cancel pushes the next head only after that reply; a supersede starts the next run at once.
+const lateStops = [
+  { name: "cancel, stop answers 200 after 8 s", event: "cancel", stops: [[8000, 200]], kept: true },
+  { name: "supersede, stop answers 200 after 8 s", event: "supersede", stops: [[8000, 200]], kept: true },
+  { name: "cancel, first stop answers 200 after 8 s, second stop 500", event: "cancel", stops: [[8000, 200], [0, 500]], kept: true },
+  { name: "cancel, original stop fails after 8 s", event: "cancel", stops: [[8000, 500]], kept: false },
+  { name: "cancel, worker restarts while the disk is held", event: "cancel", stops: [[Infinity, 200], [0, 200]], kept: true, restart: true },
+];
+for (const scenario of lateStops) {
+  test(`remote lane: ${scenario.name}`, async (t) => {
+    const gate = Promise.withResolvers();
+    t.after(gate.resolve);
+    let cancelling = false, stops = 0, answered = null, old;
+    const w = await world(t, {
+      outcomes: ["PASS", "PASS", "PASS"], hold: [0],
+      async beforeStop(id) {
+        if (!cancelling || id !== old) return;
+        const [ms, status] = scenario.stops[Math.min(stops++, scenario.stops.length - 1)];
+        await (ms === Infinity ? gate.promise : new Promise((resolve) => setTimeout(resolve, ms)));
+        answered ??= w.sb.testers.length;
+        if (status !== 200) return { status, body: { error: "stop failed" } };
+      },
+    });
+    await w.server();
+    let worker = await w.worker();
+    await w.gh.send(w.origin);
+    await until(() => w.sb.testers[0]?.polls, "old tester running");
+    old = w.sb.testers[0].id;
+    const job = w.job(a).id;
+    const start = performance.now();
+    cancelling = true;
+    const push = async (before, after) => {
+      w.gh.pr.head.sha = after;
+      await w.gh.send(w.origin, "synchronize", { payload: { before, after } });
+    };
+    if (scenario.event === "cancel") {
+      const writer = new DatabaseSync(w.sql.prepare("pragma database_list").get().file);
+      try { writer.prepare("update runs set status='cancelled' where id=?").run(w.run(a).id); }
+      finally { writer.close(); }
+    } else {
+      await push(a, c);
+    }
+    await until(() => w.job(a)?.status === "cancelled", "old lane released", 15_000);
+    const terminal = (performance.now() - start) / 1000;
+    t.diagnostic(`terminal ${terminal.toFixed(2)}s`);
+    assert.ok(terminal < 10, `lane released after ${terminal.toFixed(2)} s`);
+    const slot = () => pooled(w, old);
+    const ended = () => w.sql.prepare("select done from outbox where kind='ended' and json_extract(payload,'$.jobId')=?").all(job);
+    assert.ok(!slot(), "not in the pool before its stop is confirmed");
+    if (scenario.event === "supersede") {
+      // The next run does not wait for the held disk: it takes another one.
+      await until(() => w.sb.testers[1], "new tester started", 15_000);
+      assert.notEqual(w.sb.testers[1].id, old);
+    }
+    if (scenario.restart) {
+      await worker.stop("SIGKILL");
+      worker = await w.worker();
+      // The first sweep can run before the provider answered its probe; the retry follows a minute later.
+      await until(slot, "the successor's sweep stops the held disk and keeps it", 100_000);
+      await until(() => ended()[0]?.done, "ended delivered");
+      gate.resolve();
+      const interval = w.sql.prepare("select elapsed_ms from sandbox_intervals where job_id=? order by id desc limit 1").get(job);
+      assert.equal(interval.elapsed_ms, null, "the interrupted interval is waived");
+      assert.ok(!w.sb.removed.includes(old));
+    } else {
+      await until(() => answered !== null, "original stop answered", 15_000);
+      await until(() => ended()[0]?.done, "ended delivered");
+      if (scenario.kept) {
+        await until(slot, "disk back in the pool");
+        assert.ok(!w.sb.removed.includes(old));
+        if (scenario.event === "cancel") {
+          await push(a, c);
+          await until(() => w.sb.testers[1], "next tester started");
+          assert.equal(w.sb.testers[1].id, old, "the project's next run gets the warm disk");
+        } else {
+          await until(() => w.job(c)?.status === "done", "superseding run done");
+          await push(c, b);
+          await until(() => w.sb.testers[2], "third tester started");
+          assert.ok(["box-1", "box-2"].includes(w.sb.testers[2].id), "a warm disk, no new one");
+          assert.ok(slot(), "both warm disks stay in the pool");
+        }
+      } else {
+        assert.ok(w.sql.prepare("select 1 from slot_cleanup where sandbox_id=?").get(old), "a failed stop leaves the disk to the sweep");
+        assert.ok(!slot());
+      }
+    }
+    assert.ok(w.sb.removed.filter((id) => id === old).length <= 1, "deleted at most once");
+    assert.equal(ended().length, 1);
+  });
+}

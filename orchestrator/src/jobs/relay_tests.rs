@@ -708,7 +708,7 @@ impl PlannedStep {
         let plan = serde_json::json!({ "steps": steps, "stop": format!("http://127.0.0.1:{stop}/"), "ghost": format!("http://127.0.0.1:{ghost}/") });
         std::fs::write(format!("{}/plan.json", self.sb.home), plan.to_string())?;
         let job = self.f.db.job(self.f.job)?.expect("job");
-        let cx = Cx { ctx, jr: Journal::new(ctx.db.clone(), job.id).with_poll(Duration::from_millis(50)), job: &job, sb: self.sb.clone(), interval: Default::default() };
+        let cx = Cx { ctx, jr: Journal::new(ctx.db.clone(), job.id).with_poll(Duration::from_millis(50)), job: &job, sb: self.sb.clone(), interval: Default::default(), stops: Default::default(), confirmed: Default::default(), late: Default::default() };
         let b = sbx(&cx, Slot { sandbox_id: "home".into(), ..Default::default() });
         let launch = format!("{signin}.agent");
         // The grant points at the stand-in API before the step's first call.
@@ -977,7 +977,7 @@ async fn docker_api_keys_stay_out_of_the_sandbox_on_the_relay() -> Result<()> {
         let job = f.db.job(f.job)?.expect("job");
         for relay in [false, true] {
             let ctx = if relay { f.ctx(sb.clone(), None, port, Some(&route.host)) } else { f.ctx(sb.clone(), None, 0, None) };
-            let cx = Cx { ctx: &ctx, jr: Journal::new(ctx.db.clone(), job.id).with_poll(Duration::from_millis(50)), job: &job, sb: sb.clone(), interval: Default::default() };
+            let cx = Cx { ctx: &ctx, jr: Journal::new(ctx.db.clone(), job.id).with_poll(Duration::from_millis(50)), job: &job, sb: sb.clone(), interval: Default::default(), stops: Default::default(), confirmed: Default::default(), late: Default::default() };
             let b = sbx(&cx, Slot { sandbox_id: id.clone(), ..Default::default() });
             for (name, provider) in [("endpoint", Provider::Codex), ("openrouter", Provider::Openrouter), ("claude", Provider::Claude), ("grok", Provider::Grok)] {
                 let (signin, launch) = (format!("{relay}.{name}.signin"), format!("{relay}.{name}.agent"));

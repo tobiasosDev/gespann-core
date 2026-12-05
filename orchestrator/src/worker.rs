@@ -160,8 +160,10 @@ pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio
         crate::log("error", &format!("could not reconcile SSH quarantines at startup: {e:#}"));
     }
 
-    // Holding the queue lock means the previous worker can no longer use its sign-in sandboxes.
+    // Holding the queue lock means the previous worker can no longer use its sign-in sandboxes,
+    // nor read the late stop replies it waited for.
     ctx.db.retire_abandoned_logins()?;
+    ctx.db.forget_late_stops()?;
     let allocation_cleanup = tokio::spawn({
         let (ctx, shutdown) = (ctx.clone(), shutdown.clone());
         async move {
@@ -384,7 +386,11 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running, periodic: bool) -
     let mut reserved = HashMap::new();
     let mut recoverable = Vec::new();
     // Account for fresh leases before assigning slots to recoveries, regardless of job order.
-    for (job, stale) in ctx.db.running_jobs(instance, &before)? {
+    let leases = ctx.db.running_jobs(instance, &before)?;
+    // A terminal task may still be reading a cancelled sandbox's original stop reply: it holds no lane.
+    let active: HashSet<_> = leases.iter().map(|(job, _)| job.id).collect();
+    running.provider.retain(|id, _| active.contains(id));
+    for (job, stale) in leases {
         if running.has(job.id) {
             continue;
         }

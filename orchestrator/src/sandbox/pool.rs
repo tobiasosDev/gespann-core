@@ -218,6 +218,16 @@ impl Pool {
         &self.routes
     }
 
+    /// True while the configured route that owns `cleanup_key` still waits for its first probe answer.
+    pub(crate) fn probing(&self, cleanup_key: &str) -> bool {
+        self.routes.iter().filter(|route| route.provider().is_none()).any(|route| {
+            let platform = route.platform.as_str();
+            cleanup_key == format!("{platform}:{}", route.spec)
+                || (route.spec == "ssh"
+                    && cleanup_key.strip_prefix(platform).and_then(|key| key.strip_prefix(':')).is_some_and(|key| key.ends_with(":ssh")))
+        })
+    }
+
     /// Compare the saved destination with configured routes, even before any probe succeeds.
     pub(crate) fn ssh_destination_removed(&self, cfg: &Config, key: &str) -> bool {
         let Some((platform, destination)) = key.split_once(':') else { return false };

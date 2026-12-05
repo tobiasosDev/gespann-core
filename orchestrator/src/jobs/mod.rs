@@ -24,6 +24,9 @@ use crate::sandbox::Sandboxes;
 use crate::ui::{Admission, CiDecision};
 use crate::{worker, Ctx};
 
+/// How long a cancelled remote run may take to stop its tester and take its copy down.
+const CANCEL_GRACE: Duration = Duration::from_secs(60);
+
 /// One job on its way: what every step needs.
 pub(crate) struct Cx<'a> {
     pub ctx: &'a Ctx,
@@ -32,6 +35,12 @@ pub(crate) struct Cx<'a> {
     /// The sandbox provider of the project's owner.
     pub sb: Arc<dyn Sandboxes>,
     interval: Mutex<Option<(i64, Instant)>>,
+    /// Sandbox stops sent and not yet answered.
+    stops: Mutex<std::collections::HashMap<String, boxes::Stop>>,
+    /// Sandboxes whose last stop by this job was confirmed and which nothing started since.
+    confirmed: Mutex<std::collections::HashSet<String>>,
+    /// Stops still unanswered when the cancelled job freed its lane.
+    late: Mutex<Vec<boxes::LateStop>>,
 }
 
 impl Cx<'_> {
@@ -64,6 +73,10 @@ impl Cx<'_> {
     /// nothing it changes flows back to the project (boxes.rs, repair.rs, codex.rs). Read once with the job.
     pub fn fork(&self) -> bool {
         self.jr.fork
+    }
+
+    fn is_remote(&self) -> bool {
+        self.ctx.pool.provider_of(self.sb()).is_some_and(|provider| provider.spec == "remote")
     }
 
     /// The job was cancelled, or a newer push superseded its run: what it still runs stops, and it reports nothing.
@@ -160,7 +173,10 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
             return;
         }
     };
-    let cx = Cx { ctx, jr: journal.with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb, interval: Mutex::default() };
+    let cx = Cx {
+        ctx, jr: journal.with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb,
+        interval: Mutex::default(), stops: Mutex::default(), confirmed: Mutex::default(), late: Mutex::default(),
+    };
     match fork {
         Err(e) => return failed(&cx, &p, &format!("{e:#}")).await,
         Ok(true) if !ctx.pool.providers()
@@ -183,6 +199,9 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
             Err(e) => failed(&cx, &p, &format!("{e:#}")).await,
         }
         crate::timing::finished();
+        // The job no longer holds a lane, but a late stop reply can still price its interval and
+        // return its sandbox to the pool.
+        boxes::settle_late_stops(&cx).await;
     }).await;
 }
 
@@ -294,7 +313,25 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             if !admitted? {
                 return Ok(Flow::Ended);
             }
-            run::verify_run(cx, p, &run).await?;
+            if !cx.is_remote() {
+                run::verify_run(cx, p, &run).await?;
+                return Ok(Flow::Done);
+            }
+            // A cancelled run stops its tester and takes its copy down itself. A provider that no longer
+            // answers must not hold the lane: after the grace the job stops waiting and frees its sandboxes.
+            let cancelled = || cx.stopped();
+            let mut verify = Box::pin(run::verify_run(cx, p, &run));
+            tokio::select! {
+                biased;
+                result = &mut verify => result?,
+                _ = crate::sandbox::until_cancelled(&cancelled) => {
+                    let grace = ctx.cfg.cancel_grace.unwrap_or(CANCEL_GRACE);
+                    match tokio::time::timeout(grace, &mut verify).await {
+                        Ok(result) => result?,
+                        Err(_) => cx.log(&format!("stopped: this run was cancelled or superseded, and the sandbox did not finish stopping the test within {} s", grace.as_secs())),
+                    }
+                }
+            }
             Ok(Flow::Done)
         }
     }
@@ -349,7 +386,7 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
     } else {
         None
     };
-    if let Err(e) = ctx.db.finish_job_and(job, "failed", Some(&error), report.as_deref().map(|r| ("report", r))) {
+    if let Err(e) = ctx.db.finish_job_after(job, "failed", Some(&error), report.as_deref().map(|r| ("report", r)), boxes::late_until(cx).as_deref()) {
         crate::log("error", &format!("job {}: could not end it: {e:#}", job.id));
     }
 }
@@ -380,7 +417,7 @@ async fn admit(cx: &Cx<'_>) -> Result<bool> {
 /// Ends the job and queues "ended" for the UI in one transaction, so the server module hears of every
 /// job that held a sandbox, also when the UI is down right now or the orchestrator stops in between.
 fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
-    if let Err(e) = cx.ctx.db.finish_job(cx.job, status, error) {
+    if let Err(e) = cx.ctx.db.finish_job_after(cx.job, status, error, None, boxes::late_until(cx).as_deref()) {
         crate::log("error", &format!("job {}: could not end it: {e:#}", cx.job.id));
     }
 }
@@ -411,7 +448,15 @@ async fn release_slots(cx: &Cx<'_>) -> bool {
             };
             if let Some(run) = run {
                 for s in &mut mine {
-                    if let Err(err) = run::drop_proof(cx, &boxes::sbx(cx, s.clone()), &run).await {
+                    let b = boxes::sbx(cx, s.clone());
+                    let drop = run::drop_proof(cx, &b, &run);
+                    // A cancelled remote run does not hold its lane for a sandbox that no longer answers.
+                    let dropped = if cx.is_remote() && cx.stopped() {
+                        tokio::time::timeout(CANCEL_DROP_BUDGET, drop).await.unwrap_or_else(|_| Err(anyhow!("the sandbox did not answer")))
+                    } else {
+                        drop.await
+                    };
+                    if let Err(err) = dropped {
                         cx.log(&format!("could not clean private run files: {err:#}"));
                         if let Err(e) = db.mark_slot_disposable(s, cx.job.id) {
                             cx.log(&format!("could not persist sandbox retirement: {e:#}"));
@@ -446,6 +491,9 @@ async fn release_slots(cx: &Cx<'_>) -> bool {
     }
 }
 
+/// How long a cancelled remote run waits to remove a sandbox's private run files before retiring it.
+const CANCEL_DROP_BUDGET: Duration = Duration::from_secs(15);
+
 pub(crate) const SLOT_CLEANUP_ATTEMPTS: u32 = 3;
 
 pub(crate) const SSH_CLEANUP_ACTION: &str =
@@ -459,6 +507,14 @@ pub async fn sweep_sandboxes(ctx: &Ctx) {
         Err(e) => return crate::log("error", &format!("could not list sandboxes awaiting cleanup: {e:#}")),
     };
     stream::iter(work).for_each_concurrent(4, |(work, attempts)| async move {
+        // Right after a start the provider may not have answered its first probe: no failed attempt, and the next
+        // sweep (a minute later) retries it instead of the backoff's, which would land a tick later still.
+        if ctx.pool.probing(&work.provider) {
+            if let Err(e) = ctx.db.defer_slot_cleanup(&work) {
+                crate::log("error", &format!("could not reschedule cleanup of {}: {e:#}", work.sandbox_id));
+            }
+            return;
+        }
         if let Err(e) = boxes::retry_slot_cleanup(ctx, &work, attempts >= SLOT_CLEANUP_ATTEMPTS).await {
             if let Err(e) = ctx.db.retry_slot_cleanup_later(&work, attempts) {
                 crate::log("error", &format!("could not reschedule cleanup of {}: {e:#}", work.sandbox_id));

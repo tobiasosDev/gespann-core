@@ -16,7 +16,7 @@ use crate::db::{Db, Proc};
 use crate::output::Output;
 
 pub(crate) const OUTPUT_CREDENTIALS: &str = "output.credentials";
-use crate::sandbox::{wait_long, Done, LongResult, Sandboxes, Tick, WaitOpts};
+use crate::sandbox::{wait_long, Done, LongResult, ProcState, Sandboxes, Tick, WaitOpts};
 
 #[derive(Clone)]
 pub struct Journal {
@@ -166,7 +166,25 @@ impl Journal {
             }
         };
         let deadline = deadline_of(&proc, opts.timeout);
-        let mut r = wait_long(sb, &proc.sandbox_id, proc.pid, WaitOpts { deadline, cancelled: opts.cancelled, on_tick: opts.on_tick, poll: self.poll.max(sb.min_poll()), done: opts.done }).await?;
+        // A worker recovering after the deadline can still read a process that already exited.
+        // Give it one bounded check before killing anything that may still be running.
+        let recovered = if deadline <= chrono::Utc::now() && !(opts.cancelled)() {
+            tokio::select! {
+                biased;
+                _ = crate::sandbox::until_cancelled(opts.cancelled) => None,
+                result = tokio::time::timeout(Duration::from_secs(1), sb.status(&proc.sandbox_id, proc.pid, 16_000)) => {
+                    result.ok().and_then(Result::ok).filter(|s| s.state != ProcState::Running)
+                },
+            }
+        } else {
+            None
+        };
+        let mut r = if let Some(s) = recovered {
+            let tail = if s.stderr.is_empty() { s.stdout } else { format!("{}\n{}", s.stdout, s.stderr) };
+            LongResult { exit_code: s.exit_code, tail, timed_out: false }
+        } else {
+            wait_long(sb, &proc.sandbox_id, proc.pid, WaitOpts { deadline, cancelled: opts.cancelled, on_tick: opts.on_tick, poll: self.poll.max(sb.min_poll()), done: opts.done }).await?
+        };
         r.tail = self.text(&r.tail);
         self.db.step_put(self.job_id, key, &serde_json::to_string(&r)?)?;
         Ok(r)
