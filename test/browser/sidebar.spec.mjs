@@ -281,10 +281,12 @@ test("a hidden tab does not poll what needs a look; showing it loads once at onc
   const before = calls;
   await page.clock.runFor(5 * 60_000);
   expect(calls, "no request in five hidden minutes").toBe(before);
+  const visibleResponse = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/attention");
   await setVisible(true);
+  await visibleResponse;
   await expect.poll(() => calls).toBe(before + 1);
   await page.clock.runFor(31_000);
-  expect(calls, "and polls again").toBeGreaterThan(before + 1);
+  await expect.poll(() => calls, { message: "and polls again" }).toBeGreaterThan(before + 1);
 });
 
 // Screenshots for review: the lead's sidebar at each breakpoint (a drawer below 1024 px, names from 1024 px)
