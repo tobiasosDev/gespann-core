@@ -1,6 +1,6 @@
 # gespann
 
-Acceptance testing for pull requests. Gespann starts a production-near copy of your app in a sandbox, a tester runs on your own agent account or key, and the verdict lands on the PR as the check `gespann/verify`.
+Acceptance testing for pull requests. Gespann starts a production-near copy of your app in a sandbox, a tester runs on your own agent account or key, and the verdict lands on the PR as the check `gespann/verify`. Optional alongside checks never hold up the verdict.
 
 **Start at [app.gespann.app](https://app.gespann.app):** sign in with GitHub, connect your agent once in Settings, add a repository. Once the environment is ready, select **Start testing** on the project page to test PRs that match the project's branch, path and label rules. Ordinary drafts are skipped, and fork rules also apply.
 

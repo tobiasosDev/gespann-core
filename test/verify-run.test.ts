@@ -850,3 +850,15 @@ test("background service output is filtered before it reaches the run log direct
     await finish(c, r, 1000);
   }
 });
+
+test("an unfinished optional check cannot delay finish after a required check settles", async () => {
+  const c = ctx();
+  const yaml = RECIPE.replace("cleanup:", `  - { name: slow, run: "sleep 120", required: false }
+cleanup:`);
+  const r = parseRecipe(yaml);
+  assert.ok((await prepare(c, r)).ok);
+  const start = performance.now();
+  const result = await finish(c, r, 3000);
+  assert.ok(performance.now() - start < 2000, "finish waited for an optional check");
+  assert.deepEqual(result.alongside, [{ name: "golden", exit: 0, required: true }, { name: "slow", exit: null, required: false }]);
+});

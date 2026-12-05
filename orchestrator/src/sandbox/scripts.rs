@@ -119,8 +119,8 @@ pub struct SizeCut {
 /// decode (`encs`). Encodes do not run side by side: each already uses every core, and four at once
 /// took longer than one after the other.
 ///
-/// The recording moves to `work` while the videos are cut from it, so a run of the script that was cut
-/// off starts again from the original; `work/videos.done` makes a finished one a no-op. A video whose
+/// The original recording stays available while the videos are cut from a hard link in `work`,
+/// so an interrupted encode still leaves a playable recording; `work/videos.done` makes a finished one a no-op. A video whose
 /// cards fail is encoded without them; a recording that cannot be encoded at all stays as it was.
 /// Prints `branded <file>` per video with the cards and `not branded <file>: <reason>` per one without.
 ///
@@ -140,7 +140,7 @@ pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Op
         // A GIF the tester left there is not gespann's.
         format!("rm -f {GIF} {GIF}.part"),
         // A link could point anywhere; collect() skips links too.
-        r#"if [ ! -s "$raw" ]; then { [ -f recording.mp4 ] && [ ! -L recording.mp4 ] && [ -s recording.mp4 ]; } || exit 0; mv -f recording.mp4 "$raw" || exit 0; fi"#.to_string(),
+        r#"if [ ! -s "$raw" ]; then { [ -f recording.mp4 ] && [ ! -L recording.mp4 ] && [ -s recording.mp4 ]; } || exit 0; ln recording.mp4 "$raw" || exit 0; fi"#.to_string(),
         // FFmpeg 9 removed -filter_complex_script; FFmpeg 5 needs it.
         r#"graph_opt=-filter_complex_script; if ffmpeg -nostdin -hide_banner -/filter_complex /dev/null -version >/dev/null 2>&1; then graph_opt=-/filter_complex; fi"#.to_string(),
         // One decode for the black start, the length and the size. Black means the empty screen: nearly
@@ -159,7 +159,7 @@ pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Op
         // recording, with the cards when they work. `.part`, not `.mp4`: a half file is never collected.
         r#"enc() {"#.to_string(),
         r#"  f="$1"; ss="$2"; len=; [ "$3" = - ] || len="-t $3"; w="$4"; h="$5"; crf="$7"; pre="#.to_string(),
-        r#"  rm -f "$f" "$f.part""#.to_string(),
+        r#"  rm -f "$f.part""#.to_string(),
         format!(r#"  case "$6" in -) pre="[0:v]{CAP},";; @*) id="${{6#@}}"; pre="$(cat "$tracks-$id.filter" 2>/dev/null)" && [ -n "$pre" ] || return 1; pre="[0:v]null[$id-in];$pre;[$id-out]";; overview) pre="[0:v]{CAP},scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,";; *) return 1;; esac"#),
         r#"  if [ "$brand" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then"#.to_string(),
         r#"    iw=$((w * 6 / 10)); ih=$((h * 3 / 10)); ow=$((w * 9 / 10)); oh=$((h * 6 / 10))"#.to_string(),
@@ -254,7 +254,7 @@ track() {{
     if !whole {
         // Nothing else is ever cut from this recording: it goes, or it would stay in `work` (the proof's
         // cleanup deletes only `out`).
-        lines.extend([r#": > "$done"; rm -f "$raw" "$graph""#.to_string(), "true".to_string()]);
+        lines.extend([r#": > "$done"; rm -f "$raw" "$graph" recording.mp4"#.to_string(), "true".to_string()]);
         return lines.join("\n");
     }
     // From the raw recording before it is encoded: the GIF has no cards.

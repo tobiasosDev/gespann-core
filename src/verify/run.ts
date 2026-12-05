@@ -1215,7 +1215,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   }
   const checks = state?.alongside ?? [];
   const until = performance.now() + waitMs;
-  while (left(until) && checks.some((a) => !a.stopped && !existsSync(a.statusFile) && alive(a.pid))) {
+  while (left(until) && checks.some((a) => a.required && !a.stopped && !existsSync(a.statusFile) && alive(a.pid))) {
     await sleep(Math.min(250, left(until)));
   }
   // Before teardown stops them: whether a service gespann started went away after the last flag switch.

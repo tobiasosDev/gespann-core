@@ -34,6 +34,8 @@ struct State {
     tester_done: bool,
     /// Status polls of the tester's process.
     tester_polls: usize,
+    /// The video process runs this long after it started.
+    videos_take: Option<(Duration, Instant)>,
     /// Sandboxes made, and removed.
     creates: usize,
     removes: Vec<String>,
@@ -261,6 +263,11 @@ impl Sandboxes for FakeSandboxes {
             self.seen.lock().unwrap().push("prepare".into());
         }
         Ok(self.state(|s| {
+            if command.contains("gespann-replay") {
+                if let Some((take, _)) = s.videos_take {
+                    s.videos_take = Some((take, Instant::now()));
+                }
+            }
             if command.contains("repair-prompt.txt") {
                 if let Some(db) = &s.db {
                     s.agent_bundles = db.slots(1).unwrap().iter().map(|x| x.bundle).collect();
@@ -276,7 +283,10 @@ impl Sandboxes for FakeSandboxes {
             let exited = |stdout: &str| ProcessStatus { state: ProcState::Exited, exit_code: Some(0), stdout: stdout.into(), stderr: String::new() };
             let command = s.starts.iter().find(|(p, _)| *p == pid).map(|(_, c)| c.clone()).unwrap_or_default();
             let run = command.split_whitespace().skip_while(|word| *word != "--run").nth(1).map(|r| r.trim_matches('\'')).unwrap_or("abcdef012345");
-            Ok(if is_tester(&command) {
+            let encoding = s.videos_take.is_some_and(|(take, at)| at.elapsed() < take);
+            Ok(if command.contains("gespann-replay") && encoding {
+                ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
+            } else if is_tester(&command) {
                 s.tester_polls += 1;
                 if s.tester_done && !(s.hold_second && command.contains("cdef01234567")) {
                     exited("")
@@ -1765,4 +1775,21 @@ async fn the_tester_passes_dev_null_directly_for_last_message_instead_of_a_symli
     let commands = w.sb.state(|s| s.execs.clone());
     assert!(!commands.iter().any(|c| c.contains("ln -sf /dev/null") && c.contains("last.txt")), "must not symlink last.txt to /dev/null");
     assert!(commands.iter().any(|c| c.contains("ln -sf /dev/null") && c.contains("codex.jsonl")), "codex.jsonl stays symlinked under work/");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_encode_longer_than_twenty_seconds_still_publishes_its_videos_before_the_report() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.videos_take = Some((Duration::from_secs(22), Instant::now()));
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(90), process(w.ctx.clone(), job)).await.expect("the job ends");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(!log.contains("took longer than"), "{log}");
+    let videos = w.sb.state(|s| s.starts.iter().find(|(_, c)| c.contains("gespann-replay")).map(|(p, _)| *p)).unwrap();
+    assert!(!w.sb.state(|s| s.kills.contains(&videos)), "the encode is not cut off");
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
 }
