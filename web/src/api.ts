@@ -549,7 +549,7 @@ export interface RunNotice {
 export interface Judged {
   /** The worker's one decision about the run; absent on runs saved before it. */
   decision?: Decision;
-  verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null;
+  verdict: { verdict: Outcome; summary: string; changes?: string[]; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null;
   problems: string[];
   /** Screenshots that were valid in the sandbox but could not be shown later: the verdict stands. */
   proofWarnings?: string[];
@@ -589,6 +589,25 @@ export interface RunDetail extends RunRow {
   /** When the screenshots and recording were deleted after the PR closed. */
   media_cleared: string | null;
   log: string;
+}
+
+/** The next run to rate on the Rate page (src/server/ratings.ts). */
+export interface RateRun {
+  run_id: number;
+  repo: string;
+  pr: number;
+  title: string | null;
+  outcome: Outcome | null;
+  changes: string[];
+  summary: string;
+  token: string;
+  cards: { item: string; expect: string; observed: string; result: Check["result"]; proof: string | null }[];
+  missing: boolean;
+}
+
+export interface RateNext {
+  run: RateRun | null;
+  left: number;
 }
 
 export interface RepoGroup {

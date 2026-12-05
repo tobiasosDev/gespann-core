@@ -103,7 +103,7 @@ test("MCP: handshake and tool list; only rerun and the setup tools change state"
   const note = await server.request("/mcp", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
   assert.equal(note.status, 202);
   const tools = (await rpc(token, "tools/list")).body?.result.tools as { name: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }[];
-  assert.deepEqual(tools.map((t) => t.name), ["list_projects", "list_runs", "get_run", "get_review", "get_run_file", "get_run_log", "rerun", "setup_status", "list_repos", "add_project", "connect_tester", "prepare_project", "start_pr_testing"]);
+  assert.deepEqual(tools.map((t) => t.name), ["list_projects", "list_runs", "get_run", "get_review", "get_run_file", "get_run_log", "list_ratings", "rerun", "setup_status", "list_repos", "add_project", "connect_tester", "prepare_project", "start_pr_testing"]);
   assert.ok(tools.every((t) => !t.annotations.destructiveHint));
   assert.deepEqual(tools.filter((t) => !t.annotations.readOnlyHint).map((t) => t.name), ["rerun", "add_project", "connect_tester", "prepare_project", "start_pr_testing"]);
   assert.equal((await rpc(token, "tools/call", { name: "cancel", arguments: {} })).body?.error?.code, -32602);
