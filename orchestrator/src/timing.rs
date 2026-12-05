@@ -1,5 +1,5 @@
 //! Best-effort run-scoped timing. A bounded FIFO writes observations on a dedicated connection.
-//! A dropped future or dead worker leaves an open row. Journal cache hits do not create spans.
+//! A dropped future or dead worker leaves an open row. Journal cache hits do not create new timing spans.
 use crate::db::Db;
 use anyhow::Result;
 use rusqlite::params;
