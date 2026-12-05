@@ -189,10 +189,18 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
     crate::timing::scope(&ctx.db, job.run_id, async {
         if job.restarts > 0 { crate::timing::takeover(); }
         // Keep the large run future out of the timing scope and its caller.
-        match Box::pin(body(&cx, &p)).await {
+        let mut result = Box::pin(body(&cx, &p)).await;
+        if result.as_ref().is_err_and(|e| e.is::<boxes::SandboxLost>()) && !cx.stopped() {
+            result = match recover_lost_sandbox(&cx).await {
+                Ok(true) => Box::pin(body(&cx, &p)).await,
+                Ok(false) => Ok(Flow::Done),
+                Err(e) => Err(e),
+            };
+        }
+        match result {
             Ok(Flow::Ended) => return,
             Ok(Flow::Done) => {
-                // Stopped and freed while the job still counts as running, so no other job takes a sandbox mid-stop.
+                // Stopped while the job still owns its slots; the terminal transaction frees them.
                 if !release_slots(&cx).await { return; }
                 finish(&cx, if cx.stopped() { "cancelled" } else { "done" }, None);
             }
@@ -422,6 +430,42 @@ fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
     }
 }
 
+/// Retire any remaining sandbox before clearing its journal. If this worker stops between
+/// those operations, the binding still detects the loss and the next worker resumes cleanup.
+async fn recover_lost_sandbox(cx: &Cx<'_>) -> Result<bool> {
+    let db = &cx.ctx.db;
+    // Not stopped, so not billed: a retirement is no confirmed stop, and its retries are cleanup.
+    boxes::waive_interval(cx);
+    let scope = cx.ctx.sandbox_scope_of(cx.sb())?;
+    for slot in db.slots(cx.job.project_id)?.into_iter().filter(|slot| slot.job_id == Some(cx.job.id)) {
+        if slot.provider.as_ref().is_none_or(|provider| provider == &scope) {
+            boxes::retire_lost(cx, &slot).await?;
+            // A deletion left to the sweep no longer belongs to this job: the restarted job neither
+            // stops it nor bills it, and the sweep may take it while the job still runs.
+            db.detach_quarantined_slot(&slot)?;
+        }
+    }
+    if let Some(id) = cx.job.run_id {
+        if cx.jr.step_done("finished")? || db.run(id)?.is_some_and(|r| matches!(r.status.as_str(), "done" | "failed")) {
+            if !cx.stopped() {
+                if let Err(e) = run::report_saved(cx, id).await {
+                    cx.log(&format!("could not report the saved result: {e:#}"));
+                }
+            }
+            return Ok(false);
+        }
+        let dir = std::path::Path::new(&cx.ctx.cfg.data_dir).join("runs").join(id.to_string());
+        if let Err(e) = std::fs::remove_dir_all(dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
+        }
+    }
+    cx.log("The original sandbox state could not be recovered. Starting the job again on a fresh sandbox.");
+    db.reset_sandbox_journal(cx.job)?;
+    Ok(true)
+}
+
 /// Only a confirmed stop returns a slot to the pool. A fork slot must be deleted. A sandbox whose private run
 /// files could not be removed is retired like a fork's (marked disposable first, so older workers exclude it
 /// too). False when the job must not end yet: the slots, the run or the retirement could not be read or saved.
@@ -480,12 +524,10 @@ async fn release_slots(cx: &Cx<'_>) -> bool {
         Ok(true)
     }.await;
     match result {
-        Ok(false) => false,
         // Not freed: the job does not end, so a takeover cleans up again.
-        Ok(true) => match db.release_slots(cx.job.id) {
-            Ok(()) => true,
-            Err(e) => { cx.log(&format!("✗ could not release the job's sandboxes: {e:#}")); false }
-        },
+        Ok(false) => false,
+        // The terminal transaction frees the stopped slots with the job's end.
+        Ok(true) => true,
         // A stop or a deletion that failed is quarantined and retried by the sweep: the job still ends.
         Err(e) => { cx.log(&format!("✗ could not release the job's sandboxes: {e:#}")); true }
     }

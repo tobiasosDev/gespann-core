@@ -57,7 +57,7 @@ fn conflict_title(base_ref: &str, files: &[String]) -> String {
 
 /// gespann run ids are 12 hex characters of the run's token: the first attempt takes the first 12,
 /// a second attempt the next 12.
-fn gespann_ids(run: &Run) -> (String, String) {
+pub(super) fn gespann_ids(run: &Run) -> (String, String) {
     let part = |from: usize| run.token.chars().skip(from).take(12).collect::<String>();
     (part(0), part(12))
 }
@@ -294,7 +294,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
         return Err(e);
     }
     if cx.jr.step_done("finished")? {
-        return report_saved(cx, run).await;
+        return report_saved(cx, run.id).await;
     }
     // After the first reported finish no error fails the job without a saved verdict: the journaled facts are decided
     // as they are, also when the sandbox steps after them cannot run again (the sandbox may be gone).
@@ -310,7 +310,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     let Some(input) = fallback_input(&attempt_facts(cx)?, journaled, &run.base_ref, note.clone()) else { return Err(e) };
     cx.log(&note);
     save_run(cx, run, input).await?;
-    report_saved(cx, run).await
+    report_saved(cx, run.id).await
 }
 
 /// What a job that failed after the first reported finish left in its journal.
@@ -380,7 +380,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
         if keep.is_none() {
             stop_sandbox(cx, &b).await;
         }
-        report_saved(cx, run).await?;
+        report_saved(cx, run.id).await?;
         if let Some(base) = keep {
             if !cx.stopped() {
                 keep_fixed(cx, p, run, &b, base).await?;
@@ -656,7 +656,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     if keep.is_none() {
         stop_sandbox(cx, b).await;
     }
-    report_saved(cx, run).await?;
+    report_saved(cx, run.id).await?;
     // The PR has its result; the fixed recipe is checked on the base branch and kept after it.
     if let Some(base) = keep {
         if !cancelled() {
@@ -690,13 +690,13 @@ fn attempt_facts(cx: &Cx<'_>) -> Result<Vec<Facts>> {
 }
 
 /// Reports the run as `finished` saved it. An older server publishes the verdict and files it is sent, not the stored ones.
-async fn report_saved(cx: &Cx<'_>, run: &Run) -> Result<()> {
+pub(super) async fn report_saved(cx: &Cx<'_>, id: i64) -> Result<()> {
     cx.jr
         .step("report", || async {
-            let (verdict, files) = cx.ctx.db.run_result(run.id)?.unwrap_or_default();
+            let (verdict, files) = cx.ctx.db.run_result(id)?.unwrap_or_default();
             let judged = verdict.and_then(|v| serde_json::from_str::<Value>(&v).ok());
             let files: Vec<String> = serde_json::from_str(&files).unwrap_or_default();
-            if let Err(e) = cx.ctx.ui.report(run.id, cx.job.id, judged.as_ref(), &files).await {
+            if let Err(e) = cx.ctx.ui.report(id, cx.job.id, judged.as_ref(), &files).await {
                 cx.log(&format!("could not report the result: {e:#}"));
             }
             Ok(())

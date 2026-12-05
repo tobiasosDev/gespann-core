@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context as _, Result};
 use base64::Engine;
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{cut, never, tail, Cx};
@@ -46,6 +46,29 @@ pub(crate) fn sbx(cx: &Cx<'_>, slot: Slot) -> Sbx {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct SandboxLost;
+
+impl std::fmt::Display for SandboxLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The original sandbox state could not be recovered")
+    }
+}
+
+impl std::error::Error for SandboxLost {}
+
+/// The sandbox a job's journal belongs to: its slot, provider, ID, and the generation marker the
+/// job wrote on its disk.
+#[derive(Serialize, Deserialize)]
+struct Binding {
+    slot: i64,
+    provider: String,
+    id: String,
+    generation: String,
+}
+
+const BINDING: &str = "sandbox.binding";
+
 /// A sandbox of the project for this job, reused across jobs: it keeps the repo, the images and the
 /// build caches. Each job holds its own, so jobs of one project run side by side without sharing a
 /// checkout; a project gets another sandbox when all of its sandboxes are busy. After a takeover the
@@ -63,13 +86,37 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
     if db.slots(p.id)?.iter().any(|slot| slot.job_id == Some(cx.job.id) && !on_provider(slot)) {
         bail!("This job's sandbox belongs to a different provider. Start a new run on the current provider.");
     }
-    let take = || if fork { db.own_fork_slot(p.id, cx.job.id) } else { db.take_slot_on(p.id, cx.job.id, Some(&provider)) };
+    let binding: Option<Binding> = db.step_get(cx.job.id, BINDING)?.map(|s| serde_json::from_str(&s)).transpose()?;
+    let fresh = db.step_get(cx.job.id, "sandbox.fresh")?.is_some();
+    // A journal from a worker before sandbox binding: the run's first prompt input, which that worker wrote
+    // through the file API before its first test, stands in for the marker.
+    let mut legacy = None;
+    if let Some(saved) = &binding {
+        let held = db.slot(saved.slot)?.is_some_and(|s| s.job_id == Some(cx.job.id) && s.sandbox_id == saved.id);
+        if !held || provider != saved.provider {
+            return Err(SandboxLost.into());
+        }
+    } else if cx.job.restarts > 0 && !fresh {
+        let held = db.slots(p.id)?.iter().any(|s| s.job_id == Some(cx.job.id));
+        let has_work = db.has_sandbox_steps(cx.job.id)? || !db.open_procs(cx.job.id)?.is_empty();
+        if held || has_work {
+            // Without a slot it still holds, or before its first test, the journal cannot be verified.
+            let run = match cx.job.run_id { Some(id) if held => db.run(id)?, _ => None };
+            let Some(run) = run else { return Err(SandboxLost.into()) };
+            legacy = Some(super::run::gespann_ids(&run).0);
+        }
+    }
+    let force_new = binding.is_none() && fresh;
+    let take = || if force_new { Ok(None) } else if fork { db.own_fork_slot(p.id, cx.job.id) } else { db.take_slot_on(p.id, cx.job.id, Some(&provider)) };
     let mut slot = take()?;
     // A sandbox deleted by hand, or made by the provider the instance used before, is replaced.
     while let Some(s) = slot.clone() {
         if sb.exists(&s.sandbox_id).await? {
+            if binding.as_ref().is_some_and(|b| b.slot != s.id) || (legacy.is_some() && s.job_id != Some(cx.job.id)) {
+                return Err(SandboxLost.into());
+            }
             // A resumed job may still have commands in this sandbox. Switch images on a new job.
-            if cx.job.restarts != 0 || sb.matches_image(&s.sandbox_id).await? {
+            if binding.is_some() || cx.job.restarts != 0 || sb.matches_image(&s.sandbox_id).await? {
                 if s.provider.is_none() {
                     db.bind_legacy_slot(s.id, &provider)?;
                 }
@@ -78,6 +125,9 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
             cx.log(&format!("sandbox {} is from an earlier Lite build; replacing it", s.sandbox_id));
             sb.remove(&s.sandbox_id).await?;
         } else {
+            if binding.is_some() || legacy.is_some() {
+                return Err(SandboxLost.into());
+            }
             cx.log(&format!("sandbox {} no longer exists on {}; creating a new one", s.sandbox_id, sb.kind()));
         }
         db.drop_slot_if(s.id, &s.sandbox_id)?;
@@ -115,6 +165,22 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
     };
     crate::timing::measured(1, "Sandbox start", ensure_running(cx, &slot.sandbox_id)).await?;
     let b = sbx(cx, slot);
+    let marker = format!("{}/.gespann-job-generation", sb.home(&b.id));
+    if let Some(saved) = binding {
+        if sb.read_file(&b.id, &marker).await?.as_deref() != Some(saved.generation.as_str()) {
+            return Err(SandboxLost.into());
+        }
+    } else {
+        if let Some(gid) = &legacy {
+            if sb.read_file(&b.id, &format!("{}/runs/{gid}/work/prompt.input.json", b.gespann)).await?.is_none() {
+                return Err(SandboxLost.into());
+            }
+        }
+        let generation = hex::encode(rand::random::<[u8; 16]>());
+        sb.write_file(&b.id, &marker, generation.as_bytes()).await?;
+        let binding = Binding { slot: b.slot.id, provider, id: b.id.clone(), generation };
+        db.step_put(cx.job.id, BINDING, &serde_json::to_string(&binding)?)?;
+    }
     if let Err(e) = install_gespann(cx, &b, key).await {
         stop_sandbox(cx, &b).await;
         return Err(e);
@@ -869,20 +935,37 @@ pub(crate) async fn stop_sandbox(cx: &Cx<'_>, b: &Sbx) {
 }
 
 pub(crate) async fn retire_fork(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
+    retire(cx, slot, true, "it was this fork run's alone").await
+}
+
+/// A sandbox whose state this job can no longer vouch for goes, unstopped and unbilled: deleted now
+/// or by the cleanup sweep, never handed to another job.
+pub(crate) async fn retire_lost(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
+    retire(cx, slot, false, "its state could not be verified").await
+}
+
+/// Leaves the job's open interval unbilled: no stop confirmed it.
+pub(crate) fn waive_interval(cx: &Cx<'_>) {
+    take_interval(cx);
+}
+
+async fn retire(cx: &Cx<'_>, slot: &Slot, stop: bool, why: &str) -> Result<()> {
     let work = cleanup_work(cx, slot, true, None)?;
     cx.ctx.db.quarantine_slot(&work)?;
     if work.provider.ends_with(":ssh") {
         return Ok(()); // The sweep checks shared processes and ports before deleting the directory.
     }
-    stop_slot(cx, slot).await?;
+    if stop {
+        stop_slot(cx, slot).await?;
+    }
     // A cancelled remote job does not hold its lane for a slow deletion: the sweep retries it.
     let budget = if cx.is_remote() && cx.stopped() { crate::sandbox::CLEANUP_TIMEOUT } else { CLEANUP_BUDGET };
     match tokio::time::timeout(budget, cx.sb().remove(&slot.sandbox_id)).await.context("sandbox deletion timed out").and_then(|r| r) {
         Ok(()) => {
             cx.ctx.db.slot_cleanup_done(&work, true)?;
-            cx.log(&format!("deleted sandbox {}: it was this fork run's alone", slot.sandbox_id));
+            cx.log(&format!("deleted sandbox {}: {why}", slot.sandbox_id));
         }
-        Err(e) => cx.log(&format!("✗ could not delete sandbox {} of this fork run yet; cleanup will retry: {e:#}", slot.sandbox_id)),
+        Err(e) => cx.log(&format!("✗ could not delete sandbox {} yet; cleanup will retry: {e:#}", slot.sandbox_id)),
     }
     Ok(())
 }

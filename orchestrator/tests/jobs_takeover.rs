@@ -1344,7 +1344,7 @@ async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_until_cleanup_
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
-    assert!(log.contains("could not delete sandbox /sb/1 of this fork run yet"), "{log}");
+    assert!(log.contains("could not delete sandbox /sb/1 yet"), "{log}");
     let fork_slots = || w.ctx.db.with(|c| c.query_row("select count(*) from slots where fork = 1", [], |r| r.get::<_, i64>(0))).unwrap();
     assert_eq!(fork_slots(), 1, "kept, so the delete is tried again");
     assert!(w.ctx.db.take_slot(1, 99).unwrap().is_none(), "and never handed to another job");
@@ -2182,4 +2182,126 @@ async fn an_encode_longer_than_twenty_seconds_still_publishes_its_videos_before_
     assert!(!w.sb.state(|s| s.kills.contains(&videos)), "the encode is not cut off");
     assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
     assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takeover_restarts_when_the_provider_kept_the_id_but_lost_the_disk() {
+    let w = world("run", None).await;
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let worker = tokio::spawn(process(w.ctx.clone(), job));
+    until("the old tester is running", 10, || w.sb.state(|s| s.tester_polls > 0)).await;
+    worker.abort();
+    let _ = worker.await;
+
+    w.sb.state(|s| {
+        s.files.clear();
+        s.tester_done = true;
+    });
+    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.unwrap();
+    assert_eq!(w.sb.state(|s| s.creates), 2, "start fresh after losing the original disk");
+    assert_eq!(w.sb.started("verify prepare"), 2, "prepare the replacement sandbox");
+    assert_eq!(w.sb.started("codex exec"), 2, "test again on the replacement sandbox");
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takeover_restarts_when_the_previous_worker_freed_the_slot() {
+    let w = world("run", None).await;
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let worker = tokio::spawn(process(w.ctx.clone(), job));
+    until("the old tester is running", 10, || w.sb.state(|s| s.tester_polls > 0)).await;
+    worker.abort();
+    let _ = worker.await;
+
+    // The worker stopped before finalizing the job on an older worker that
+    // released its slot separately. The free slot must not be used for replay.
+    w.ctx.db.release_slots(1).unwrap();
+    w.sb.state(|s| s.tester_done = true);
+    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.unwrap();
+    assert_eq!(w.sb.state(|s| s.creates), 2, "start fresh after losing slot ownership");
+    assert_eq!(w.sb.started("verify prepare"), 2, "prepare the replacement sandbox");
+    assert_eq!(w.sb.started("codex exec"), 2, "test again on the replacement sandbox");
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandbox_retired_after_a_takeover_is_not_billed_even_when_its_deletion_fails() {
+    let w = world("run", None).await;
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let worker = tokio::spawn(process(w.ctx.clone(), job));
+    until("the old tester is running", 10, || w.sb.state(|s| s.tester_polls > 0)).await;
+    worker.abort();
+    let _ = worker.await;
+    let interrupted = billed(&w).len() - 1;
+
+    w.sb.state(|s| {
+        s.files.clear();
+        s.tester_done = true;
+        s.fail_remove = true;
+    });
+    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(20), process(w.ctx.clone(), job)).await.unwrap();
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("could not delete sandbox /sb/1 yet"), "{log}");
+    let old = w.ctx.db.slots(1).unwrap().into_iter().find(|s| s.sandbox_id == SB).expect("kept for the sweep");
+    assert_eq!(old.job_id, None, "the sweep owns the retired sandbox, not the restarted job");
+    let billed = billed(&w);
+    assert_eq!(billed[interrupted..interrupted + 2], [None, None],
+        "the crashed worker's interval and the retired sandbox's are not billed: {billed:?}");
+    assert!(billed.len() > interrupted + 2 && billed[interrupted + 2..].iter().all(Option::is_some),
+        "the replacement sandbox's confirmed intervals count: {billed:?}");
+    assert_billed_to_the_stop_request(&w);
+}
+
+/// A job taken over from a worker before sandbox binding: its journal has no binding and its disk no marker.
+fn as_legacy_journal(w: &World) {
+    w.ctx.db.with(|c| c.execute("delete from job_steps where job_id = 1 and key = 'sandbox.binding'", [])).unwrap();
+    w.sb.state(|s| s.files.retain(|k, _| !k.ends_with("/.gespann-job-generation")));
+    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_takeover_resumes_on_the_held_sandbox_that_has_the_runs_prompt() {
+    let w = world("run", None).await;
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let worker = tokio::spawn(process(w.ctx.clone(), job));
+    until("the old tester is running", 10, || w.sb.state(|s| s.tester_polls > 0)).await;
+    worker.abort();
+    let _ = worker.await;
+
+    as_legacy_journal(&w);
+    w.sb.state(|s| s.tester_done = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.unwrap();
+    assert_eq!(w.sb.state(|s| s.creates), 1, "the held sandbox still has the run's files");
+    assert_eq!(w.sb.started("codex exec"), 1, "the old tester's result is kept");
+    assert!(w.sb.state(|s| s.files.keys().any(|k| k.ends_with("/.gespann-job-generation"))), "bound for the next takeover");
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_takeover_restarts_when_the_held_sandbox_lost_the_runs_prompt() {
+    let w = world("run", None).await;
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let worker = tokio::spawn(process(w.ctx.clone(), job));
+    until("the old tester is running", 10, || w.sb.state(|s| s.tester_polls > 0)).await;
+    worker.abort();
+    let _ = worker.await;
+
+    as_legacy_journal(&w);
+    w.sb.state(|s| {
+        s.files.clear();
+        s.tester_done = true;
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.unwrap();
+    assert_eq!(w.sb.state(|s| s.creates), 2, "start fresh: the old journal cannot be verified");
+    assert_eq!(w.sb.started("codex exec"), 2, "test again on the replacement sandbox");
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
 }

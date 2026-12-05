@@ -57,6 +57,19 @@ budget:
 
 The job's usage callback waits for that reply, so a late confirmation still counts.
 
+## Resuming a job on the same sandbox
+
+Before a job uses the sandbox, Gespann writes a unique generation marker in its home
+directory through the file API. A takeover only replays sandbox steps while the same slot,
+provider and sandbox ID still own that marker. The adapter must read and write files on
+the same durable sandbox disk across stop and resume. A replacement or cloned disk must
+not present a previous job’s marker as its own. A job started by a worker from before the marker
+resumes only on the slot it still holds, and only when that disk still has the run’s first prompt
+input, which that worker wrote through the file API. If the original state cannot be verified,
+Gespann retires that slot and restarts with a fresh sandbox. The retired sandbox's open
+interval is not billed, also when its deletion has to be retried. A verdict already saved by
+the previous worker is recovered from the server.
+
 ## Recovering an interrupted allocation
 
 Adapters can advertise `recoverableCreates: true` in `GET /info`. The orchestrator then sends
