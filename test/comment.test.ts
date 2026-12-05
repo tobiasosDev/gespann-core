@@ -177,3 +177,23 @@ test("rejection problems join without doubled stops", () => {
   const j: Judged = { outcome: "FAIL", problems: ["PASS needs a screenshot.", "The report names no check"], verdict: { verdict: "PASS", summary: "", checks: [], proof: [] } };
   assert.match(renderComment(input({ judged: j })), /report: PASS needs a screenshot; The report names no check\. Use Rerun/);
 });
+
+test("a saved decision is the title and the reason; without one the comment reads as before (S-3 to S-6)", () => {
+  const check: Check = { expect: "The cart shows its total", observed: "Visible", result: "pass", proof: ["cart.png"] };
+  const blocked: Check = { id: "gespann:incomplete", expect: "The test finishes", observed: "exit 17", result: "blocked", fix: "Use Rerun." };
+  const decision = {
+    v: 2 as const, row: "D-5", outcome: "BLOCKED" as const, headline: "Could not test: the tester stopped before it finished", fix: "Use Rerun.", lines: ["exit 17"], changed: [], proof: [],
+    attempts: [{ n: 1, tester: "abnormal", finish: "acked", doc: "valid", counts: false, partial: [] }, { n: 2, tester: "abnormal", finish: "acked", doc: "valid", counts: false, partial: [{ ...check, result: "fail" as const, observed: "The total is missing" }] }],
+  };
+  const stored = judged("BLOCKED", [check, blocked]);
+  const withDecision = input({ outcome: "BLOCKED", judged: { ...stored, decision } });
+  assert.equal(checkTitle(withDecision), decision.headline);
+  const body = renderComment(withDecision);
+  assert.match(body, /exit 17\n\nUse Rerun\./);
+  assert.match(body, /What test 2 observed before it stopped \(not counted\):\n\n- The total is missing/);
+  assert.doesNotMatch(body, /Why it counts as failed/);
+  // An older server knows no decision: the same stored document still reads as blocked, never as failed.
+  const old = input({ outcome: "BLOCKED", judged: stored });
+  assert.equal(checkTitle(old), "Blocked: 1 of 2 checks");
+  assert.doesNotMatch(renderComment(old), /Why it counts as failed/);
+});

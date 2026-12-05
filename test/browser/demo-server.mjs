@@ -129,6 +129,8 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
     const verdict = {
       verdict: { verdict: "PASS", summary, checks: [{ expect: "The demo page shows its welcome heading.", observed: summary, result: "pass", proof: ["welcome.png"] }], proof: ["welcome.png"] },
       outcome: "PASS", problems: [],
+      decision: { v: 2, row: "D-14", outcome: "PASS", headline: "Passed: 1 check", fix: null, lines: [], changed: [], proof: [],
+        attempts: [{ n: 1, tester: "ok", finish: "acked", doc: "valid", counts: true, partial: [] }] },
     };
     const proofToken = randomUUID().replaceAll("-", "");
     const { lastInsertRowid: runId } = db.sql.prepare(

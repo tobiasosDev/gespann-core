@@ -13,7 +13,7 @@ import { accessUses, proxyMode, type AccessPolicy } from "./access.ts";
 export { accessUses, proxyMode, FORK_WHY } from "./access.ts";
 import { DIFF_LINES, FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
-import { judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
+import { adjustedKind, judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
 import { httpUrl, probe, probeUrl, tcpUrl, READINESS_MS, type PrepareFailure, type ProbeMode } from "./readiness.ts";
 import { stepFileName, type Access, type Recipe, type Service, type Step } from "./recipe.ts";
@@ -1200,9 +1200,38 @@ function resumeAccess(ctx: RunContext, r: Recipe): Recipe {
   return r;
 }
 
-export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): Promise<Finished> {
+/**
+ * `facts`: also write `work/facts.json` for the worker (spec rows "finish(n)", S-1): the document facts, the required
+ * checks' exits and the teardown errors. `result.json`, the summary and the exit code stay exactly the same.
+ */
+/** The worker reads the facts of a finish run with `--facts` from here. */
+export const FACTS = "facts.json";
+
+export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, facts = false): Promise<Finished> {
+  const receipt = join(ctx.work, FACTS);
+  if (facts) rmSync(receipt, { force: true });
   mkdirSync(ctx.work, { recursive: true });
   const timing = snapshotTimings(ctx.work);
+  function saveResult(result: Finished, doc: string, rule: string[]) {
+    // The facts come from the same filtered result the worker reads, so neither holds a credential.
+    const safe = filterEvidence(result, scrub, "finish");
+    writeJson(join(ctx.work, "result.json"), { ...safe, timing: timing.result() });
+    if (!facts) return;
+    try {
+      const v = safe.judged.verdict;
+      const targets = [...(v?.goals ?? []), ...(v?.references ?? []).filter((r) => r.target)];
+      const kind = v ? adjustedKind(v.verdict, v.checks, targets.some((g) => g.result === "missed"), targets.some((g) => g.result === "blocked")) : null;
+      writeJson(receipt, {
+        protocol: 2, run: ctx.run, doc, rule: rule.map(scrub), verdict: v, kind,
+        required: safe.alongside.filter((a) => a.required).map(({ name, exit }) => ({ name, exit })),
+        access: safe.judged.access ?? [], teardownErrors: safe.teardownErrors,
+        ...(safe.prepareFailure && { prepareFailure: scrub(readinessMessage(safe.prepareFailure)) }),
+      });
+    } catch {
+      // Without the file the worker counts this finish as not reported (BLOCKED); the summary and exit stay as they are.
+      process.stderr.write("Could not store the finish facts.\n");
+    }
+  }
   r = resumeAccess(ctx, r);
   const state = load(ctx);
   if (state?.prepareFailure) {
@@ -1210,7 +1239,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
     const teardownErrors = await timing.during(() => teardown(ctx, r));
     const judged: Judged = { verdict: null, outcome: "BLOCKED", problems: [readinessMessage(prepareFailure)] };
     const result: Finished = { judged, outcome: "BLOCKED", alongside: [], teardownErrors, prepareFailure };
-    writeJson(join(ctx.work, "result.json"), filterEvidence({ ...result, timing: timing.result() }, scrub, "finish"));
+    saveResult(result, "none", []);
     return result;
   }
   const checks = state?.alongside ?? [];
@@ -1222,6 +1251,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   const flagNotes = flagSwitchNotes(ctx.work);
   if (flagScanFailed(ctx)) flagNotes.push("gespann could not scan the PR diff for feature flags; only flags the tester found in the code were judged.");
   const file = join(ctx.out, "verdict.json");
+  let raw: string | null;
   let judged: Judged;
   let alongside: Finished["alongside"];
   let teardownErrors: string[] = [];
@@ -1233,8 +1263,9 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
     const issues = linkedIssues(ctx);
     const images = referenceImages(ctx.work);
     const progress = readIfPresent(join(ctx.work, "progress.json"));
+    raw = readIfPresent(file) ?? null;
     judged = judge(
-      readIfPresent(file) ?? null,
+      raw,
       (f) => proofOk(join(ctx.out, f)),
       issues.map((i) => i.ref),
       flagKeys(ctx),
@@ -1255,6 +1286,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
     teardownErrors = await timing.during(() => teardown(ctx, r));
   }
   if (flagNotes.length) judged.flagNotes = flagNotes;
+  const rule = [...judged.problems];
   const failedRequired = alongside.filter((a) => a.required && a.exit !== 0);
   let outcome = judged.outcome;
   if (failedRequired.length) {
@@ -1282,7 +1314,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000): 
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
   const result: Finished = { judged, alongside, outcome, teardownErrors };
-  writeJson(join(ctx.work, "result.json"), filterEvidence({ ...result, timing: timing.result() }, scrub, "finish"));
+  saveResult(result, raw === null ? "none" : !judged.verdict ? "unreadable" : rule.length ? "rejected" : "valid", rule);
   return result;
 }
 

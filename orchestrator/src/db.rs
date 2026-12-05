@@ -613,16 +613,29 @@ impl Db {
     pub fn run(&self, id: i64) -> Result<Option<Run>> {
         self.with(|c| c.query_row("select * from runs where id = ?", [id], run_row).optional())
     }
+    /// The saved verdict and files of a run, as `finished` stored them.
+    pub fn run_result(&self, id: i64) -> Result<Option<(Option<String>, String)>> {
+        self.with(|c| c.query_row("select verdict, files from runs where id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional())
+    }
     pub fn update_run(&self, id: i64, fields: Fields) -> Result<()> {
         self.with(|c| update(c, "runs", id, fields))
     }
     /// Writes a run transition only while the same job claim owns an active run.
     pub fn update_live_run(&self, job: &Job, fields: Fields) -> Result<bool> {
+        self.update_run_and_steps(job, fields, &[])
+    }
+
+    /// Save the outcome and its rollback barriers under the same lease and SQLite commit.
+    /// An old worker either finds its inputs intact or finds every completed step.
+    pub(crate) fn update_run_and_steps(&self, job: &Job, fields: Fields, steps: &[(&str, &str)]) -> Result<bool> {
         let Some(id) = job.run_id else { return Ok(false) };
         Ok(self.with_job_lease(job, |tx| {
             let live = tx.query_row("select exists(select 1 from runs where id = ? and status in ('queued', 'running'))", [id], |r| r.get::<_, bool>(0))?;
             if live {
                 update(tx, "runs", id, fields)?;
+                for (key, value) in steps {
+                    tx.execute("insert or ignore into job_steps(job_id, key, result) values (?, ?, ?)", rusqlite::params![job.id, key, value])?;
+                }
             }
             Ok(live)
         })?.unwrap_or(false))

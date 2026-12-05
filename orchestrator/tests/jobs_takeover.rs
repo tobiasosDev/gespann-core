@@ -1291,7 +1291,7 @@ async fn the_first_tests_videos_are_made_after_all_when_its_result_stands() {
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
-    assert!(log.contains("the second test produced no verdict; the result of the first test stands"), "{log}");
+    assert!(log.contains("the second test did not count; the result of the first test stands"), "{log}");
     assert!(log.contains("the first test's result stands: its videos took"), "{log}");
     // Both tests' videos: the second's alongside its finish, then the first's, which the PR gets.
     assert_eq!(w.sb.started(&format!("cd '{SB}/gespann/runs/0123456789ab/out'")), 1, "{log}");

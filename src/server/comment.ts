@@ -350,6 +350,7 @@ export const SKIPPED_FOR_CHECKS = `${WORDS.skip}: other checks failed first`;
 export function headline(c: TitleInput): { status: Status; text: string } {
   const v = c.judged?.verdict ?? null;
   if (c.conflict?.length) return { status: CONFLICT, text: `${WORDS.conflict} with ${c.baseRef}` };
+  if (c.judged?.decision) return { status: VERDICT[c.outcome], text: c.judged.decision.headline };
   if (!v) {
     if (c.outcome === "SKIP") return { status: VERDICT.SKIP, text: /other checks failed/i.test(c.error ?? "") ? SKIPPED_FOR_CHECKS : WORDS.skip };
     return { status: UNTESTED, text: stopCause(c.error ?? "").title };
@@ -485,6 +486,15 @@ export function renderComment(c: CommentInput): string {
   if (c.conflict?.length) {
     const n = conflictNote(c.baseRef, c.conflict);
     top.push("", `Nothing was tested: the PR does not merge onto ${c.baseRef}. ${n.fix}`);
+  } else if (c.judged?.decision) {
+    const d = c.judged.decision;
+    for (const line of d.lines) top.push("", esc(cell(line, 600)));
+    if (d.fix) top.push("", esc(cell(d.fix, 600)));
+    // What a test that did not count still observed (W-1): shown, never counted.
+    for (const a of d.attempts.filter((a) => a.partial.length)) {
+      top.push("", `What test ${a.n} observed before it stopped (not counted):`, "", ...a.partial.map((e) => `- ${esc(cell(e.observed, 300))}`));
+    }
+    if (v?.summary.trim()) top.push("", sentences(v.summary, 260));
   } else if (!v && c.outcome === "SKIP") {
     top.push("", `${cap(cell(c.error ?? "gespann did not test this head", 300))}.`.replace(/\.\.$/, "."));
   } else if (!v) {

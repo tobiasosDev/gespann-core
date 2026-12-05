@@ -2,6 +2,8 @@
 
 <a href="https://gespann.example.invalid/runs/{{run}}"><picture><source media="(prefers-color-scheme: dark)" srcset="https://gespann.example.invalid/badges/view-dark.svg"><img alt="View in gespann" src="https://gespann.example.invalid/badges/view.svg"></picture></a>
 
+Fix the change. The failed checks say what broke.
+
 The total is missing
 
 <h3>Failed checks</h3>

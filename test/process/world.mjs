@@ -34,6 +34,13 @@ export function dataDirectory() {
 
 const roles = { GESPANN_CONTROL_TOKEN: "fixture-control-".repeat(3), GESPANN_CHECKOUT_TOKEN: "fixture-checkout-".repeat(3) };
 
+/**
+ * Real binaries of the previous release for mixed-version cases: an orchestrator built from origin/main, and a
+ * checkout of origin/main with its runtime dependencies for the server. Without them those cases are skipped.
+ */
+export const previousWorker = process.env.TEST_OLD_ORCHESTRATOR;
+export const previousServer = process.env.TEST_OLD_SERVER;
+
 /** `root`: another checkout's server, e.g. the previous release's (versions.mjs). */
 export function startServer(t, dir, { port = 0, githubUrl, preload, scoped, entry = process.env.TEST_GESPANN_SERVER_BIN || "src/bin.ts", serverEnv, root: cwd = root } = {}) {
   const imports = ["test/process/github-fetch.mjs", ...(preload ? [preload] : [])];
@@ -89,6 +96,11 @@ export async function world(t, scenario) {
     for (const name of ["SHOP", "OTHER"]) seeded.setAccessKey(project, name + "_KEY", seal(sessionSecret, "GESPANN_FIXTURE_" + name), "hint");
   }
   scenario.seed?.(seeded, project);
+  seeded.setRepos(u.id, [{ repo_id: repo.id, installation_id: 9, account: "owner", full_name: repo.full_name, private: true, default_branch: "main", role: "write" }]);
+  // A signed-in owner, in the browser (`session`) and over MCP (`token`).
+  const session = "s".repeat(64);
+  seeded.createSession(session, u.id);
+  const token = seeded.createToken(u.id, "process test").token;
   await seeded.close();
   const sql = new DatabaseSync(data.path, { readOnly: true });
   sql.exec("pragma busy_timeout = 2000");
@@ -106,7 +118,7 @@ export async function world(t, scenario) {
    * A server process on the shared database. `root`: another checkout's server (the previous release's).
    * `beside`: another process next to the first, on its own port (compatible versions side by side); the worker keeps its origin.
    */
-  async function server({ root: serverRoot = scenario.serverRoot, beside = false } = {}) {
+  async function server({ root: serverRoot = scenario.serverRoot ?? (scenario.previousServer ? previousServer : undefined), beside = false } = {}) {
     const child = startServer(t, data.dir, { port: beside ? 0 : port, githubUrl: gh.url, scoped: scenario.scoped, entry: scenario.serverEntry, serverEnv: scenario.serverEnv, ...(serverRoot && { root: serverRoot }) });
     children.push(child);
     const [, bound] = await child.wait(/gespann listening on (\d+)/);
@@ -127,7 +139,7 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  async function worker({ binary = scenario.workerBinary, at = origin, ...options } = {}) {
+  async function worker({ binary = scenario.workerBinary ?? (scenario.previousWorker ? previousWorker : undefined), at = origin, ...options } = {}) {
     const child = startWorker(t, data.dir, { origin: at, sandboxUrl: sb.url, source: source.url, ref: scenario.runnerRef ?? "main", scoped: scenario.scoped, maxJobs: scenario.useProviderLimit ? null : scenario.maxJobs, platform: scenario.platform, ...options, ...(binary && { binary }) });
     children.push(child);
     await child.wait(/orchestrator \w+ started/);
@@ -157,5 +169,5 @@ export async function world(t, scenario) {
       writer.close();
     }
   }
-  return { dir: data.dir, dataDir: data.dir, gh, sb, source, run, job, sql, server, worker, write, expirePublication, setOwnerCap, project, image: scenario.image ?? "cart.png", realRunner: scenario.realRunner, get origin() { return origin; } };
+  return { dir: data.dir, session, token, dataDir: data.dir, gh, sb, source, run, job, sql, server, worker, write, expirePublication, setOwnerCap, project, image: scenario.image ?? "cart.png", realRunner: scenario.realRunner, get origin() { return origin; } };
 }

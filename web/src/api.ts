@@ -1,5 +1,14 @@
 import type { RunResult } from "./runs.ts";
 
+/** The worker's one decision about a run (`decision` in `runs.verdict`); absent on runs saved before it. */
+export interface Decision {
+  outcome: Outcome;
+  headline: string;
+  lines: string[];
+  fix: string | null;
+  attempts: { n: number; counts: boolean; tester: string; finish: string; doc: string; partial: { observed: string }[] }[];
+}
+
 export type Outcome = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
 
 export interface Me {
@@ -538,6 +547,8 @@ export interface RunNotice {
 
 /** The run's result as gespann judged the tester's report. */
 export interface Judged {
+  /** The worker's one decision about the run; absent on runs saved before it. */
+  decision?: Decision;
   verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null;
   problems: string[];
   /** Screenshots that were valid in the sandbox but could not be shown later: the verdict stands. */

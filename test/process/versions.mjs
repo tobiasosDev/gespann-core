@@ -459,8 +459,9 @@ for (const [row, onMain, atHead, expected] of unreadCases) {
     assert.deepEqual(Object.keys(file.keys), file.policy.grant);
     if (onMain !== broken) return;
     assert.match(file.policy.instruction, /^gespann could not read the access list in \.gespann\/verify\.yml on main: not valid YAML: .+\. This run gets no project keys\. Correct \.gespann\/verify\.yml on main, or a project manager who read this commit comments \/gespann test \w+ with access on the PR/);
-    const { verdict } = JSON.parse(run.verdict);
-    assert.deepEqual(JSON.parse(readFileSync(join(w.dir, "runs", String(run.id), "verdict.json"))), verdict);
+    const { verdict, decision } = JSON.parse(run.verdict);
+    // The published verdict.json is the saved document with its decision.
+    assert.deepEqual(JSON.parse(readFileSync(join(w.dir, "runs", String(run.id), "verdict.json"))), { ...verdict, decision });
     const reason = "The service ran as a fake. gespann could not read the access list in .gespann/verify.yml on main: not valid YAML";
     const blocked = verdict.checks.filter((c) => c.result === "blocked");
     assert.equal(blocked.length, expected === "BLOCKED" ? 1 : 0, JSON.stringify(verdict));
