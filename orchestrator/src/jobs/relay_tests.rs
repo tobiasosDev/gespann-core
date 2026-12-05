@@ -575,6 +575,9 @@ impl Sandboxes for HomeBox {
     async fn start(&self, id: &str, command: &str) -> Result<u64> {
         crate::sandbox::shell::ShellSandboxes::start(self, id, command).await
     }
+    fn recoverable_process_starts(&self) -> bool {
+        true
+    }
     async fn start_as(&self, id: &str, handle: u64, command: &str) -> Result<u64> {
         let pid = crate::sandbox::shell::ShellSandboxes::start_as(self, id, handle, command).await?;
         if self.ack_lost.swap(false, Ordering::SeqCst) {

@@ -25,6 +25,8 @@ struct Seen {
     truncate: usize,
     recoverable_creates: bool,
     advertises_rooted_downloads: bool,
+    recoverable_starts: bool,
+    started_handle: Option<u64>,
 }
 
 /// A sandbox service with one sandbox `sbx-1`, as a raw HTTP server.
@@ -74,8 +76,23 @@ async fn service(busy: usize) -> (String, Arc<Mutex<Seen>>) {
                         (502, b"{}".to_vec(), false)
                     } else if st.advertises_rooted_downloads && line == "GET /info" {
                         (200, json!({"kind": "cloud", "home": "/home/user", "downloads": ["rooted"]}).to_string().into_bytes(), false)
-                    } else if st.recoverable_creates && line == "GET /info" {
-                        (200, json!({"kind": "cloud", "home": "/home/user", "recoverableCreates": true}).to_string().into_bytes(), false)
+                    } else if (st.recoverable_creates || st.recoverable_starts) && line == "GET /info" {
+                        let info = json!({
+                            "kind": "cloud", "home": "/home/user", "recoverableCreates": st.recoverable_creates,
+                            "recoverableStarts": st.recoverable_starts,
+                        });
+                        (200, info.to_string().into_bytes(), false)
+                    } else if st.recoverable_starts && line == "POST /sandboxes/sbx-1/processes" {
+                        let handle = st.bodies.last().unwrap()["handle"].as_u64().unwrap();
+                        assert!(st.started_handle.is_none(), "only one process launch");
+                        st.started_handle = Some(handle);
+                        let truncate = st.truncate > 0;
+                        st.truncate = st.truncate.saturating_sub(1);
+                        (200, json!({ "pid": handle }).to_string().into_bytes(), truncate)
+                    } else if let Some(handle) = st.started_handle.filter(|pid| line == format!("GET /sandboxes/sbx-1/process-starts/{pid}")) {
+                        (200, json!({ "pid": handle }).to_string().into_bytes(), false)
+                    } else if st.started_handle.is_some_and(|pid| line == format!("GET /sandboxes/sbx-1/processes/{pid}?tailBytes=16000")) {
+                        (200, json!({ "state": "exited", "exitCode": 0 }).to_string().into_bytes(), false)
                     } else {
                         let (status, reply) = answer(&line);
                         let truncate = st.truncate > 0;
@@ -233,4 +250,31 @@ async fn recoverable_remote_allocations_send_and_look_up_the_same_key() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.bodies[1]["createKey"], key);
     assert_eq!(seen.lines[2], format!("GET /sandbox-creates/{key}"));
+}
+
+#[tokio::test]
+async fn takeover_finds_the_remote_start_receipt_instead_of_relaunching_the_process() {
+    use gespann_orchestrator::db::Db;
+    use gespann_orchestrator::journal::{Journal, Long};
+
+    let (base, seen) = service(0).await;
+    seen.lock().unwrap().recoverable_starts = true;
+    let remote = Remote::connect(&base, TOKEN).await.unwrap();
+    seen.lock().unwrap().truncate = 1;
+    let db = Db::memory().unwrap();
+    let journal = Journal::new(db.clone(), 1).with_poll(Duration::from_millis(5));
+    let never = || false;
+    let opts = || Long { timeout: Duration::from_secs(60), cancelled: &never, on_tick: None, done: None };
+    assert!(journal.long(&remote, "sbx-1", "a1.prepare", "prepare", opts()).await.is_err());
+    let receipt = db.proc_get(1, "a1.prepare").unwrap().unwrap();
+    assert!(!receipt.acked);
+
+    let resumed = Journal::new(db.clone(), 1).with_poll(Duration::from_millis(5));
+    let result = resumed.long(&remote, "sbx-1", "a1.prepare", "prepare", opts()).await.unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert!(db.proc_get(1, "a1.prepare").unwrap().unwrap().acked);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.lines.iter().filter(|line| line.starts_with("POST ")).count(), 1);
+    assert_eq!(seen.started_handle, Some(receipt.pid));
+    assert_eq!(seen.lines[2], format!("GET /sandboxes/sbx-1/process-starts/{}", receipt.pid));
 }

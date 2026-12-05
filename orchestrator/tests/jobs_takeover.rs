@@ -37,6 +37,7 @@ struct State {
     tester_polls: usize,
     /// The video process runs this long after it started.
     videos_take: Option<(Duration, Instant)>,
+    hold_tester_launch: bool,
     hold_tester_status: bool,
     /// The teardown (`verify finish`) never answers its status.
     hold_finish_status: bool,
@@ -288,7 +289,7 @@ impl Sandboxes for FakeSandboxes {
         if command.contains("verify prepare") {
             self.seen.lock().unwrap().push("prepare".into());
         }
-        Ok(self.state(|s| {
+        let (pid, hold) = self.state(|s| {
             if command.contains("gespann-replay") {
                 if let Some((take, _)) = s.videos_take {
                     s.videos_take = Some((take, Instant::now()));
@@ -301,8 +302,12 @@ impl Sandboxes for FakeSandboxes {
             }
             s.next_pid += 1;
             s.starts.push((s.next_pid, command.into()));
-            s.next_pid
-        }))
+            (s.next_pid, s.hold_tester_launch && is_tester(command))
+        });
+        if hold {
+            std::future::pending::<()>().await;
+        }
+        Ok(pid)
     }
     async fn status(&self, _id: &str, pid: u64, _tail: usize) -> Result<ProcessStatus> {
         let stuck = self.state(|s| s.starts.iter().any(|(p, c)| *p == pid
@@ -2229,6 +2234,31 @@ async fn takeover_restarts_when_the_previous_worker_freed_the_slot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takeover_never_replays_an_unconfirmed_legacy_remote_start_on_the_same_disk() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.hold_tester_launch = true);
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let worker = tokio::spawn(process(w.ctx.clone(), job));
+    until("the tester started but its reply was lost", 10, || w.sb.started("codex exec") == 1).await;
+    worker.abort();
+    let _ = worker.await;
+    assert!(!w.ctx.db.proc_get(1, "a1.tester").unwrap().unwrap().acked);
+    w.sb.state(|s| {
+        s.hold_tester_launch = false;
+        s.tester_done = true;
+    });
+    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
+
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.unwrap();
+    assert_eq!(w.sb.state(|s| s.creates), 2, "a legacy adapter cannot prove whether the command launched");
+    assert_eq!(w.sb.state(|s| s.removes.clone()), [SB], "retire the disk with the uncertain tester first");
+    assert_eq!(w.sb.started("verify prepare"), 2);
+    assert_eq!(w.sb.started("codex exec"), 2);
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sandbox_retired_after_a_takeover_is_not_billed_even_when_its_deletion_fails() {
     let w = world("run", None).await;
     let job = w.ctx.db.job(1).unwrap().unwrap();
@@ -2304,4 +2334,35 @@ async fn a_legacy_takeover_restarts_when_the_held_sandbox_lost_the_runs_prompt()
     assert_eq!(w.sb.state(|s| s.creates), 2, "start fresh: the old journal cannot be verified");
     assert_eq!(w.sb.started("codex exec"), 2, "test again on the replacement sandbox");
     assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandbox_retired_over_an_unconfirmed_start_is_billed_only_by_a_confirmed_stop() {
+    for stop_confirmed in [false, true] {
+        let mut w = world("run", None).await;
+        Arc::get_mut(&mut w.ctx).unwrap().cfg.cancel_grace = Some(Duration::from_secs(1));
+        w.sb.state(|s| {
+            s.hold_tester_launch = true;
+            s.fail_stop = !stop_confirmed;
+            s.fail_remove = true;
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        let running = tokio::spawn(process(w.ctx.clone(), job));
+        until("the tester start is sent and never confirmed", 10, || w.sb.started("codex exec") == 1).await;
+        w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), running).await.expect("the job ends").unwrap();
+        assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
+        let retired: i64 = w.ctx.db.with(|c| c.query_row("select count(*) from slot_cleanup where sandbox_id = ? and remove = 1", [SB], |r| r.get(0))).unwrap();
+        assert_eq!(retired, 1, "the sandbox with the uncertain start is retired");
+        assert!(w.ctx.db.take_slot(1, 99).unwrap().is_none(), "and never handed to another job");
+        let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+        assert!(log.contains("could not delete sandbox /sb/1 yet"), "{log}");
+        if stop_confirmed {
+            assert!(billed(&w).iter().all(Option::is_some), "{:?}", billed(&w));
+            assert_billed_to_the_stop_request(&w);
+        } else {
+            assert_eq!(billed(&w).last(), Some(&None), "no confirmed stop, no billed time, deletion retries or not");
+        }
+        assert!(w.sb.state(|s| s.stops) >= 1, "it is stopped first, as every sandbox is");
+    }
 }

@@ -145,13 +145,21 @@ impl Journal {
 
     async fn wait_process(&self, sb: &dyn Sandboxes, sandbox_id: &str, key: &str, command: &str, opts: Long<'_>) -> Result<LongResult> {
         let proc = match self.db.proc_get(self.job_id, key)? {
-            // Confirmed, or past its time (a long outage, its records on the host may be gone): never
-            // started again. The wait below takes the result of one that ran, stops one still running,
-            // and ends a missing one without an exit code.
-            Some(p) if p.acked || deadline_of(&p, opts.timeout) < chrono::Utc::now() => p,
-            // Stored, but the orchestrator stopped before the provider confirmed the start: start it
-            // again under the same handle, which does nothing when it did start.
-            Some(p) => self.start(sb, key, command, p).await?,
+            Some(p) if p.acked => p,
+            Some(p) => {
+                anyhow::ensure!(sb.recoverable_process_starts(),
+                    "The sandbox service cannot confirm whether this process started. A new run needs a fresh sandbox.");
+                if deadline_of(&p, opts.timeout) < chrono::Utc::now() || (opts.cancelled)() {
+                    // The recorded caller handle can be probed or killed, but never started here.
+                    p
+                } else if sb.find_process_start(&p.sandbox_id, p.pid).await? {
+                    let p = Proc { acked: true, ..p };
+                    self.db.proc_put(self.job_id, key, &p)?;
+                    p
+                } else {
+                    self.start(sb, key, command, p).await?
+                }
+            }
             None => {
                 // Cancelled while the caller prepared: the command never starts (as `runLong`).
                 if (opts.cancelled)() {
