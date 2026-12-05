@@ -44,7 +44,8 @@ function open(run: Run, project: Project, done: Set<string>): RateRun | null {
   if (run.status !== "done" || done.has(`${run.id}:run`)) return null;
   const v = judgedOf(run)?.verdict;
   if (!v?.checks.length) return null;
-  const cards = v.checks.flatMap((c, i) => (done.has(`${run.id}:check:${i + 1}`) ? [] : [{ item: `check:${i + 1}`, expect: c.expect, observed: c.observed, result: c.result, proof: c.proof?.[0] ?? null }]));
+  const files = run.media_cleared ? new Set<string>() : new Set(JSON.parse(run.files) as string[]);
+  const cards = v.checks.flatMap((c, i) => (done.has(`${run.id}:check:${i + 1}`) ? [] : [{ item: `check:${i + 1}`, expect: c.expect, observed: c.observed, result: c.result, proof: c.proof?.find((f) => files.has(f)) ?? null }]));
   const missing = !done.has(`${run.id}:missing`);
   if (!cards.length && !missing) return null;
   return { run_id: run.id, repo: project.repo, pr: run.pr, title: run.title, outcome: run.outcome, changes: v.changes ?? [], summary: v.summary, token: run.token, cards, missing };

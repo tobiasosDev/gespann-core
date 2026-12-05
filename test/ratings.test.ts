@@ -80,3 +80,22 @@ test("Rate: newest unrated run first, its unrated checks in order, then the miss
   assert.equal(byItem.missing?.note, "the tax for a Swiss address");
   assert.equal(((await (await server.request("/api/ratings", { headers: as("e") })).json()) as { ratings: unknown[] }).ratings.length, 0, "each person sees their own");
 });
+
+test("Rate omits proof screenshots when media was cleared or the file is missing", async () => {
+  const { db, server, mk, as } = setup();
+  const kept = mk(7, 2);
+  db.updateRun(kept, { files: JSON.stringify(["c1.png"]) });
+  const cleared = mk(8, 1);
+  db.updateRun(cleared, { files: JSON.stringify(["c1.png"]), media_cleared: "2026-12-01T00:00:00Z" });
+
+  const fetchRun = async (id: number) => (await (await server.request(`/api/rate?run=${id}`, { headers: as("t") })).json()) as { run: { cards: { item: string; proof: string | null }[] } | null };
+
+  assert.deepEqual(
+    (await fetchRun(kept)).run?.cards.map((c) => [c.item, c.proof]),
+    [["check:1", "c1.png"], ["check:2", null]],
+  );
+  assert.deepEqual(
+    (await fetchRun(cleared)).run?.cards.map((c) => [c.item, c.proof]),
+    [["check:1", null]],
+  );
+});
