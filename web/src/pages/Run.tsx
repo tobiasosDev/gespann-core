@@ -289,9 +289,10 @@ export function Run({ id }: { id: number }) {
   /** The sizes a check names ("[Small phone 375x667] ..."): its proof shows that size. */
   const namedOf = (it: Item) => sizesNamed(it.check?.expect ?? it.title, it.observed);
   const lost = (it: Item) => it.proof.filter((f) => isImageName(f) && !has(f));
+  const clearedWhy = r.media_cleared_reason === "superseded" ? "after a newer run reported for this pull request" : "after the pull request closed";
   const missingText = (it: Item) =>
     r.media_cleared
-      ? `The screenshots were deleted ${ago(r.media_cleared)}, after the pull request closed. The result stands.`
+      ? `The screenshots were deleted ${ago(r.media_cleared)}, ${clearedWhy}. The result stands.`
       : lost(it).length
         ? `The screenshot ${lost(it)[0]} could not be shown. The tester's finding stands without it.`
         : "The tester saved no screenshot for this one.";
@@ -913,7 +914,7 @@ export function Run({ id }: { id: number }) {
         {group("Blocked", blocked, "The tester could not finish these in the test copy; each says what it lacked where the tester named it.")}
         {group(`Already broken on ${r.base_ref}`, onBase, `These fail on ${r.base_ref} too, without this PR, so they do not count against it.`)}
         {look.length === 0 && !passed.length && !hasVideo && !flagShots.length && !loose.length && (
-          <Empty>{r.media_cleared ? `The recording and screenshots were deleted ${ago(r.media_cleared)}, after the pull request closed.` : "The tester reported no checks. The log says why."}</Empty>
+          <Empty>{r.media_cleared ? `The recording and screenshots were deleted ${ago(r.media_cleared)}, ${clearedWhy}.` : "The tester reported no checks. The log says why."}</Empty>
         )}
         {look.length === 0 && recordingSection}
         {passedFold}

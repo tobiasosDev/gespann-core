@@ -434,7 +434,14 @@ const TOOLS: Tool[] = [
         proof: judged?.verdict?.proof ?? [],
         files: files.map((f) => ({ name: f, kind: kindOf(f), url: fileUrl(d, run, f) })),
         show_user: showUser(d, run, judged),
-        ...(run.media_cleared ? { media_deleted: `${run.media_cleared}: screenshots and recording were deleted after the PR closed` } : {}),
+        ...(run.media_cleared
+          ? {
+              media_deleted:
+                run.media_cleared_reason === "superseded"
+                  ? `${run.media_cleared}: screenshots and recording were deleted after a newer run reported for this PR`
+                  : `${run.media_cleared}: screenshots and recording were deleted after the PR closed`,
+            }
+          : {}),
       };
       return json(filterEvidence(result, d.db.evidence(run.id)));
     },

@@ -80,7 +80,7 @@ export function privateInputSweep(d: Pick<MediaSweepDeps, "db" | "dataDir">): ()
 }
 
 /** Deletes a single run's on-disk media files while keeping verdict.json and non-media files. */
-export function clearRunMedia(db: Db, dataDir: string, run: { id: number; files: string }): boolean {
+export function clearRunMedia(db: Db, dataDir: string, run: { id: number; files: string }, reason: "superseded" | "closed" = "closed"): boolean {
   const dir = join(dataDir, "runs", String(run.id));
   const files = JSON.parse(run.files) as string[];
   const kept = files.filter((f) => !MEDIA.test(f));
@@ -98,7 +98,7 @@ export function clearRunMedia(db: Db, dataDir: string, run: { id: number; files:
     logError(`media sweep run ${run.id}`, err as Error);
     return false;
   }
-  db.updateRun(run.id, { files: JSON.stringify(kept), media_cleared: now() });
+  db.updateRun(run.id, { files: JSON.stringify(kept), media_cleared: now(), media_cleared_reason: reason });
   return true;
 }
 
@@ -109,7 +109,7 @@ export function clearRunMedia(db: Db, dataDir: string, run: { id: number; files:
 export function sweepSupersededMedia(db: Db, dataDir: string, projectId: number, pr: number, keepRunId: number): number[] {
   const cleared: number[] = [];
   for (const run of db.priorRunsWithMedia(projectId, pr, keepRunId)) {
-    if (clearRunMedia(db, dataDir, run)) cleared.push(run.id);
+    if (clearRunMedia(db, dataDir, run, "superseded")) cleared.push(run.id);
   }
   return cleared;
 }
@@ -159,7 +159,7 @@ export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
         logError(`media sweep run ${run.id}`, err as Error);
         continue;
       }
-      d.db.updateRun(run.id, { files: JSON.stringify(run.kept), media_cleared: now() });
+      d.db.updateRun(run.id, { files: JSON.stringify(run.kept), media_cleared: now(), media_cleared_reason: "closed" });
       cleared.push(run.id);
     }
   }

@@ -142,6 +142,7 @@ test("sweepSupersededMedia removes media from older runs of the same PR while ke
     assert.deepEqual(sweepSupersededMedia(db, dataDir, p, 7, r2), [r1]);
     assert.deepEqual(JSON.parse(db.run_(r1)!.files), ["verdict.json"]);
     assert.ok(db.run_(r1)!.media_cleared);
+    assert.equal(db.run_(r1)!.media_cleared_reason, "superseded");
     assert.deepEqual(readdirSync(join(dataDir, "runs", String(r1))), ["verdict.json"]);
     assert.ok(existsSync(join(dataDir, "runs", String(r2), "change.mp4")));
     assert.ok(existsSync(join(dataDir, "runs", String(otherPr), "change.mp4")));
