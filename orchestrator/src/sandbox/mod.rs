@@ -359,11 +359,13 @@ pub(crate) async fn until_cancelled(cancelled: &(dyn Fn() -> bool + Send + Sync)
 async fn poll_long(sb: &dyn Sandboxes, id: &str, pid: u64, opts: &WaitOpts<'_>, tail: &mut String) -> Result<LongResult> {
     let mut last_alive = Instant::now();
     let mut failing_since: Option<Instant> = None;
-    // A zero poll means the default.
-    let poll = if opts.poll.is_zero() { Duration::from_secs(2) } else { opts.poll }.max(sb.min_poll());
+    // The start was acknowledged. A short command may already have exited, especially on
+    // takeover. Respect the provider's minimum on the first read and pace subsequent reads normally.
+    let mut delay = sb.min_poll();
+    let poll = if opts.poll.is_zero() { Duration::from_secs(2) } else { opts.poll }.max(delay);
     loop {
-        // Short polls: every run waits on several of these, and each wait loses half an interval on average.
-        tokio::time::sleep(poll).await;
+        tokio::time::sleep(delay).await;
+        delay = poll;
         let status_budget = failing_since.map_or(STATUS_GRACE, |since| STATUS_GRACE.saturating_sub(since.elapsed()));
         let status = tokio::time::timeout(status_budget.min(Duration::from_secs(30)), sb.status(id, pid, 16_000)).await
             .context("The sandbox did not answer the process status request").and_then(|result| result);

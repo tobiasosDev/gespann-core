@@ -387,17 +387,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     let mut b = ensure_sandbox(cx, p, "install").await?;
     if cx.jr.step_done("finished")? {
         let keep = db.step_get(cx.job.id, "decision.keep")?.and_then(|s| serde_json::from_str::<Option<i64>>(&s).ok()).flatten();
-        if keep.is_none() {
-            stop_sandbox(cx, &b).await;
-        }
-        report_saved(cx, run.id).await?;
-        if let Some(base) = keep {
-            if !cx.stopped() {
-                keep_fixed(cx, p, run, &b, base).await?;
-            }
-            stop_sandbox(cx, &b).await;
-        }
-        return Ok(());
+        return publish_finished(cx, p, run, &b, false, keep).await;
     }
     // A recovery already under way on the old job order still owns the checkout.
     if db.step_get(cx.job.id, "recover.sync")?.as_deref() == Some("false") && db.step_get(cx.job.id, "merge")?.is_none() {
@@ -660,20 +650,27 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     // Kept for a takeover after `finished`, which reports and keeps the repaired recipe without running the test again.
     let _: Option<i64> = cx.jr.step("decision.keep", || async { Ok(keep) }).await?;
     save_run(cx, run, input).await?;
-    // T-6: the sandbox's proof goes only after the save, which journaled the keys an older worker would need for it.
-    if complete && a.clean {
-        if let Err(e) = drop_proof(cx, b, run).await {
-            cx.log(&format!("could not reclaim sandbox run data; the next run will retry: {e:#}"));
+    publish_finished(cx, p, run, b, complete && a.clean, keep).await
+}
+
+/// The decision and its evidence are durable. GitHub can publish while the worker cleans the
+/// sandbox. Both operations finish before the job releases its slot.
+async fn publish_finished(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, drop_files: bool, keep: Option<i64>) -> Result<()> {
+    let cleanup = async {
+        if drop_files {
+            if let Err(e) = drop_proof(cx, b, run).await {
+                cx.log(&format!("could not reclaim sandbox run data; the next run will retry: {e:#}"));
+            }
         }
-    }
-    // Without a recipe to keep, the sandbox goes before the report: the next job may want it.
-    if keep.is_none() {
-        stop_sandbox(cx, b).await;
-    }
-    report_saved(cx, run.id).await?;
+        if keep.is_none() {
+            stop_sandbox(cx, b).await;
+        }
+    };
+    let (reported, ()) = tokio::join!(report_saved(cx, run.id), cleanup);
+    reported?;
     // The PR has its result; the fixed recipe is checked on the base branch and kept after it.
     if let Some(base) = keep {
-        if !cancelled() {
+        if !cx.stopped() {
             keep_fixed(cx, p, run, b, base).await?;
         }
         stop_sandbox(cx, b).await;
@@ -2061,19 +2058,18 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
         let from = cx.jr.text(name);
         if from != kept { alias.insert(from, kept); }
     }
-    let downloads: Vec<(String, Result<Vec<u8>>)> = stream::iter(names.iter().take(MAX_FILES).cloned())
+    // Write each result as it arrives in manifest order so at most four file buffers are retained.
+    let mut downloads = stream::iter(names.iter().take(MAX_FILES).cloned())
         .map(|f| async move {
             let path = if f == FIRST_PROXY_EVENTS { format!("{first_out}/{PROXY_EVENTS}") } else { format!("{out}/{f}") };
             let data = sb.download(&b.id, &path).await;
             (f, data)
         })
-        .buffered(4)
-        .collect()
-        .await;
+        .buffered(4);
     let mut saved = vec![];
     let mut first_error = None;
-    let tried = downloads.len();
-    for (f, res) in downloads {
+    let tried = names.len().min(MAX_FILES);
+    while let Some((f, res)) = downloads.next().await {
         // The downloadable verdict.json names the kept screenshots, as the reported verdict does.
         let res = res.and_then(|bytes| match f.as_str() {
             "verdict.json" => {
