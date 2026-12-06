@@ -161,14 +161,27 @@ export function githubApp(config: Config, db: Db): GithubApp | null {
 }
 
 /**
- * Serves a file from disk, streamed. Answers byte ranges (206), which Safari on iOS needs before it
- * plays a video at all.
+ * Serves a file from disk, streamed. Answers byte ranges (206) with ETag and Last-Modified
+ * validators, which Safari on iOS (AVFoundation) needs to stitch partial ranges reliably.
  */
 export function sendFile(c: Context, path: string, cache: string): Response {
   if (!existsSync(path)) return c.text("Not found", 404);
-  const size = statSync(path).size;
-  const headers: Record<string, string> = { "Content-Type": TYPES[extname(path).toLowerCase()] ?? "application/octet-stream", "Cache-Control": cache, "X-Content-Type-Options": "nosniff", "Accept-Ranges": "bytes" };
-  const range = /^bytes=(\d*)-(\d*)$/.exec(c.req.header("range")?.trim() ?? "");
+  const stat = statSync(path);
+  const size = stat.size;
+  const etag = `"${size}-${Math.trunc(stat.mtimeMs)}"`;
+  const lastModified = stat.mtime.toUTCString();
+  const headers: Record<string, string> = {
+    "Content-Type": TYPES[extname(path).toLowerCase()] ?? "application/octet-stream",
+    "Cache-Control": cache,
+    "X-Content-Type-Options": "nosniff",
+    "Accept-Ranges": "bytes",
+    ETag: etag,
+    "Last-Modified": lastModified,
+  };
+  const rawRange = c.req.header("range")?.trim() ?? "";
+  const ifRange = c.req.header("if-range")?.trim();
+  const rangeAllowed = !ifRange || ifRange === etag || ifRange === lastModified;
+  const range = rangeAllowed ? /^bytes=(\d*)-(\d*)$/.exec(rawRange) : null;
   if (range && (range[1] || range[2])) {
     // "bytes=a-b", "bytes=a-" or the last n bytes "bytes=-n".
     const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
@@ -176,6 +189,10 @@ export function sendFile(c: Context, path: string, cache: string): Response {
     if (start >= size || start > end) return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${size}` } });
     const body = c.req.method === "HEAD" ? null : (Readable.toWeb(createReadStream(path, { start, end })) as ReadableStream);
     return new Response(body, { status: 206, headers: { ...headers, "Content-Range": `bytes ${start}-${end}/${size}`, "Content-Length": String(end - start + 1) } });
+  }
+  const ifNoneMatch = c.req.header("if-none-match");
+  if (!rawRange && ifNoneMatch && ifNoneMatch.split(",").some((t) => t.trim().replace(/^W\//, "") === etag)) {
+    return new Response(null, { status: 304, headers });
   }
   const body = c.req.method === "HEAD" ? null : (Readable.toWeb(createReadStream(path)) as ReadableStream);
   return new Response(body, { headers: { ...headers, "Content-Length": String(size) } });
@@ -1230,7 +1247,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const { r } = await releaseOf(c);
     const file = c.req.param("file");
     if (!mediaOf(JSON.parse(r.content) as ReleaseContent).has(file)) return c.text("Not found", 404);
-    return sendFile(c, join(releaseDir(config.dataDir, r.id), file), "private, no-store");
+    return sendFile(c, join(releaseDir(config.dataDir, r.id), file), "private, no-cache");
   });
 
   // Each handler reads its body before it loads the notes, so it changes the notes it just checked.
@@ -1440,7 +1457,9 @@ export function createApp(d: AppDeps): Hono<Env> {
       const user = c.get("user");
       if (!user || !db.canSee(user.id, p)) return c.text("Not found", 404);
     }
-    if (!text) return sendFile(c, path, "private, no-store");
+    // `private, no-cache` keeps CDNs from caching and revalidates access on every check, while avoiding
+    // `no-store`, which breaks iOS Safari AVFoundation's byte-range media buffer.
+    if (!text) return sendFile(c, path, "private, no-cache");
     if (!existsSync(path)) return c.text("Not found", 404);
     const raw = readFileSync(path, "utf8");
     c.header("Cache-Control", "private, no-store");

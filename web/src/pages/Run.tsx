@@ -1,5 +1,5 @@
 import { Check as CheckIcon, Database, ExternalLink, Link2, Plug, RotateCw } from "lucide-react";
-import { type MouseEvent, type ReactNode, useState } from "react";
+import { type MouseEvent, type ReactNode, useCallback, useRef, useState } from "react";
 import { ago, api, attempt, changeLabel, duration, type Check, type Decision, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
 import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/Live.tsx";
 import { MissingProof, type ProofShot, ProofPreview, ProofShots, sizeCell } from "../components/RunProof.tsx";
@@ -183,6 +183,21 @@ export function Run({ id }: { id: number }) {
   const [together, setTogether] = useState(false);
   // How fast the videos play. It stays when the video on screen changes.
   const [speed, setSpeed] = useState<Speed>("1");
+  const speedRef = useRef<Speed>(speed);
+  speedRef.current = speed;
+  const videoEls = useRef<Set<HTMLVideoElement>>(new Set());
+  const registerVideo = useCallback((el: HTMLVideoElement | null) => {
+    if (!el) return;
+    videoEls.current.add(el);
+    playAt(el, speedRef.current);
+    return () => {
+      videoEls.current.delete(el);
+    };
+  }, []);
+  const changeSpeed = (next: Speed) => {
+    setSpeed(next);
+    for (const el of videoEls.current) playAt(el, next);
+  };
   // The length of each video on screen, read from the file once it loads.
   const [lengths, setLengths] = useState<Record<string, number>>({});
   /** The passed checks' fold; null until someone opens or closes it, or a link points into it. */
@@ -454,24 +469,23 @@ export function Run({ id }: { id: number }) {
       </Section>
     );
 
-  function playVideo(file: string, className: string, poster = images[0] ? src(images[0]) : undefined) {
+  const coarsePointer = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+
+  function playVideo(file: string, className: string, poster = images[0] ? src(images[0]) : undefined, preload: "auto" | "metadata" = coarsePointer ? "metadata" : "auto") {
     return (
       <MediaVideo
         key={file}
-        // Set on every render, so a new speed reaches the videos already playing.
-        ref={(el) => {
-          if (el) playAt(el, speed);
-        }}
+        ref={registerVideo}
         // Loading a source resets the rate (Safari does even for defaultPlaybackRate): set it again.
         onLoadedMetadata={(e) => {
-          playAt(e.currentTarget, speed);
+          playAt(e.currentTarget, speedRef.current);
           const d = e.currentTarget.duration;
           if (Number.isFinite(d)) setLengths((l) => ({ ...l, [file]: d }));
         }}
-        onPlay={(e) => playAt(e.currentTarget, speed)}
+        onPlay={(e) => playAt(e.currentTarget, speedRef.current)}
         controls
         playsInline
-        preload="auto"
+        preload={preload}
         src={src(file)}
         poster={poster}
         className={className}
@@ -494,7 +508,7 @@ export function Run({ id }: { id: number }) {
                 <span>{stateLabel(st)}</span>
                 {lengths[file] ? <span className="ml-auto font-mono text-small font-normal text-muted-foreground">{minutes(lengths[file])}</span> : null}
               </figcaption>
-              {playVideo(file, "aspect-video max-h-[60vh] w-full object-contain", still ? src(still) : undefined)}
+              {playVideo(file, "aspect-video max-h-[60vh] w-full object-contain", still ? src(still) : undefined, "metadata")}
             </figure>
           );
         })}
@@ -514,7 +528,7 @@ export function Run({ id }: { id: number }) {
                   {lengths[c.file] ? `, ${minutes(lengths[c.file] ?? 0)}` : ""}
                 </span>
               </figcaption>
-              {playVideo(c.file, "h-auto max-h-[70vh] w-full object-contain", still ? src(still.file) : undefined)}
+              {playVideo(c.file, "h-auto max-h-[70vh] w-full object-contain", still ? src(still.file) : undefined, videoCuts.length > 1 ? "metadata" : undefined)}
             </figure>
           );
         })}
@@ -535,7 +549,7 @@ export function Run({ id }: { id: number }) {
       description={short && !wholeTest ? `The part of the test that shows the change${videoLength ? `, ${minutes(videoLength)}` : ""}.` : `The whole test${videoLength ? `, ${minutes(videoLength)}` : ""}.`}
       action={
         <div className="flex flex-wrap items-center gap-2 print:hidden">
-          <Segmented<Speed> label="Playback speed" size="sm" value={speed} options={SPEEDS} onChange={setSpeed} />
+          <Segmented<Speed> label="Playback speed" size="sm" value={speed} options={SPEEDS} onChange={changeSpeed} />
           {videoCuts.length > 1 && (
             <Button size="sm" variant="outline" onClick={() => setTogether(!together)}>
               {together ? "Each size on its own" : "All sizes together"}
