@@ -910,6 +910,11 @@ export function Run({ id }: { id: number }) {
     body = (
       <div className="flex flex-col gap-8">
         {index}
+        {r.media_cleared && (look.length > 0 || passed.length > 0) && (
+          <p className="text-small text-muted-foreground">
+            Screenshots and recordings were deleted {ago(r.media_cleared)}, {clearedWhy}. The verdict stands.
+          </p>
+        )}
         {group(band.form === "untested" ? "Reported as failed" : "What failed", failed, band.form === "untested" ? "What the tester reported. gespann did not accept the report, so these are no verdict on the PR." : undefined)}
         {group("Blocked", blocked, "The tester could not finish these in the test copy; each says what it lacked where the tester named it.")}
         {group(`Already broken on ${r.base_ref}`, onBase, `These fail on ${r.base_ref} too, without this PR, so they do not count against it.`)}
