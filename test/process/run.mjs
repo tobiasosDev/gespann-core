@@ -308,7 +308,7 @@ test("a saved verdict reaches GitHub while sandbox cleanup is still running", as
     const report = w.sql.prepare("select 1 from job_steps where job_id = ? and key = 'report'");
     await until(() => report.get(w.job().id), "worker to publish during cleanup", 5_000);
     await until(() => w.gh.history.some((event) => event.conclusion === "success"), "GitHub to receive the verdict", 5_000);
-    assert.equal(w.run().outcome, "PASS");
+    await assertVerdict(w, w.run(), "PASS");
     assert.equal(w.job().status, "running");
   } finally {
     release.resolve();

@@ -42,6 +42,7 @@ let restarting = false;
 let allowedUsers;
 let startupFailure;
 let writeFailure = "off";
+let proofCleanup;
 const fixtureDb = process.env.DATABASE_PATH ?? join(process.env.DATA_DIR, "gespann.sqlite");
 let app;
 let orchestrator;
@@ -193,7 +194,7 @@ function controls(response) {
   const retryIsPaused = retryToken && readOptional(retryPaused) === retryToken;
   const validations = setupRepairSupported && ready ? pausedValidations() : [];
   const refresh = (!startupFailure && !ready) || (external && !orchestratorReady && !orchestratorFailure && !startupFailure) ||
-    ((ready || external) && hold && !paused) || retryIsArmed || (retryToken && !retryIsPaused);
+    ((ready || external) && hold && !paused) || retryIsArmed || (retryToken && !retryIsPaused) || (proofCleanup && proofCleanup.state !== "off");
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
   response.end(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Acceptance restart controls</title>
     ${refresh ? '<meta http-equiv="refresh" content="2">' : ""}
@@ -234,6 +235,11 @@ function controls(response) {
       ${form("data-fail", "Use failing data script")}
       ${form("data-empty", "Use empty data listing")}
       <p><a href="/fixture/github/acceptance-fixture/gespann-demo/pull/47">Pull request #47</a> · <a href="/projects/1/runs">Demo project runs</a></p></section>` : ""}
+    ${proofCleanup && ready ? `<section><h2>Proof cleanup</h2>
+      <p>${proofCleanup.state === "paused" ? "Proof cleanup is paused. Open the current run’s GitHub check and screenshot before releasing cleanup."
+        : proofCleanup.state === "armed" ? "Waiting for the next run to start proof cleanup." : "Proof cleanup runs normally."}</p>
+      ${proofCleanup.state === "off" ? form("hold-proof-cleanup", "Hold next proof cleanup") : form("release-proof-cleanup", "Release proof cleanup")}
+      <p><a href="/projects/1/runs">Demo project runs</a> · <a href="/fixture/github/acceptance-fixture/gespann-demo/pull/42">Pull request #42</a></p></section>` : ""}
     ${external && ready ? `<section><h2>Transient database write failure</h2>
       <p>Demo PR #42 job completion write: ${writeFailure}.</p>
       ${form("arm-write-failure", "Fail the next PR #42 job completion write")}
@@ -294,6 +300,11 @@ createServer(async (request, response) => {
     }
     if (action === "arm-restore-failure") writeFileSync(restoreFailureFile, "1");
     else rmSync(restoreFailureFile, { force: true });
+    response.writeHead(303, { Location: controlPath }).end();
+  } else if (action === "hold-proof-cleanup" || action === "release-proof-cleanup") {
+    if (!proofCleanup || !ready) { response.writeHead(409).end("Proof cleanup control unavailable."); return; }
+    if (action === "hold-proof-cleanup") proofCleanup.arm();
+    else proofCleanup.release();
     response.writeHead(303, { Location: controlPath }).end();
   } else if (["arm-write-failure", "clear-write-failure"].includes(action)) {
     if (!external || !ready) {
@@ -421,5 +432,8 @@ if (mailSupported) {
 }
 if (process.env.ACCEPTANCE_OPENROUTER === "1") await startOpenRouterFixture();
 if (quoteProxySupported) await startQuoteProvider();
-if (process.env.ACCEPTANCE_REMOTE_KIND) await startSandboxFixture();
+if (process.env.ACCEPTANCE_REMOTE_KIND) {
+  const cleanup = await startSandboxFixture();
+  if (process.env.ACCEPTANCE_REMOTE_KIND === "fixture-http") proofCleanup = cleanup;
+}
 startApp();

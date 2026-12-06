@@ -91,6 +91,8 @@ export async function startSandboxFixture() {
   const root = await mkdtemp(join(tmpdir(), "acceptance-sandboxes-"));
   const sandboxes = new Map();
   let nextPid = 0;
+  let cleanupArmed = false;
+  let pausedCleanup;
 
   const server = createServer(async (request, response) => {
     const reply = (status, value) => response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(value));
@@ -137,6 +139,18 @@ export async function startSandboxFixture() {
         case "POST processes": {
           const { command, timeoutSeconds } = /** @type {{command?: unknown, timeoutSeconds?: unknown}} */ (await json(request));
           if (typeof command !== "string" || !sandbox.running) return reply(400, { error: "Expected a command in a running fixture sandbox" });
+          // Hold only the worker's proof removal. Status, downloads and other sandboxes keep responding.
+          if (cleanupArmed && operation === "exec" && command.includes('rm -rf -- "$d/out"')) {
+            cleanupArmed = false;
+            pausedCleanup = new AbortController();
+            const release = () => pausedCleanup.abort();
+            response.once("close", release);
+            await once(AbortSignal.any([pausedCleanup.signal, AbortSignal.timeout(90_000)]), "abort");
+            response.off("close", release);
+            pausedCleanup = undefined;
+            if (response.destroyed) return;
+            if (!sandbox.running) return missing();
+          }
           const task = startCommand(sandbox, command, kind);
           const handle = ++nextPid;
           sandbox.tasks.set(handle, task);
@@ -200,4 +214,9 @@ export async function startSandboxFixture() {
   });
   server.listen(Number(url.port), "127.0.0.1");
   await once(server, "listening");
+  return {
+    get state() { return pausedCleanup ? "paused" : cleanupArmed ? "armed" : "off"; },
+    arm() { if (!pausedCleanup) cleanupArmed = true; },
+    release() { cleanupArmed = false; pausedCleanup?.abort(); },
+  };
 }
