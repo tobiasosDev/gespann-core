@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::boxes::{agent_for, agent_step, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, quarantine_teardown, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::decision::{add_partial, decide, Facts, Receipt, Required, Saved};
-use super::repair::{keep_fixed, repair};
+use super::repair::{is_data_gap, keep_fixed, repair};
 use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
 use crate::db::{now, opt_text, text, Db, Project, Run};
@@ -185,10 +185,20 @@ impl Attempt {
 }
 
 /// A test whose copy lacked something gets the copy fixed and a second test: the condition `verify_run`
-/// starts the repair on (besides the run not being stopped). Never for a recipe from the repository:
-/// it changes through PRs only.
+/// starts the repair on (besides the run not being stopped).
 fn repairs(judged: Option<&Value>, clean: bool, from_repo: bool) -> bool {
-    clean && !from_repo && !copy_gaps(judged).is_empty()
+    clean && !repairable(copy_gaps(judged), from_repo).is_empty()
+}
+
+/// The gaps a repair takes on. A recipe from the repository changes through PRs only, so its setup gaps
+/// are left to a PR; data only this PR's test needs goes into a script for this run (`data.sh`) and never
+/// touches the recipe, so that repair runs for it too.
+fn repairable(gaps: Vec<Value>, from_repo: bool) -> Vec<Value> {
+    if from_repo {
+        gaps.into_iter().filter(is_data_gap).collect()
+    } else {
+        gaps
+    }
 }
 
 /// The parts of a test's recording that become clips, from the run's progress while it is that test's:
@@ -477,9 +487,10 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
         first_videos = a.videos.take();
         let gaps = copy_gaps(a.judged.as_ref());
         // The repository's own recipe changes through PRs only: the repair never writes it.
-        if !gaps.is_empty() && from_repo.is_some() {
+        if gaps.iter().any(|g| !is_data_gap(g)) && from_repo.is_some() {
             cx.log("blocked by the copy, not the change: the recipe comes from .gespann/ in the repository, so a PR fixes the copy there");
         }
+        let gaps = repairable(gaps, from_repo.is_some());
         if a.counts && repairs(a.judged.as_ref(), a.clean, from_repo.is_some()) && !cancelled() {
             for g in &gaps {
                 cx.log(&format!("blocked by the copy, not the change: {} → {}", g["expect"].as_str().unwrap_or(""), g["fix"].as_str().unwrap_or("")));
@@ -493,7 +504,9 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
                 let _held = ctx.locks.lock("repairing", p.id).await;
                 lock_wait.end("ok");
                 crate::timing::boundary(2, "Repair", None);
-                match cx.jr.step("repair.sync", || sync_recipe(cx, p, b)).await {
+                // A recipe from the repository is the PR's own: the project's saved one never replaces it.
+                let synced = if from_repo.is_some() { Ok(false) } else { cx.jr.step("repair.sync", || sync_recipe(cx, p, b)).await };
+                match synced {
                     Err(e) => {
                         cx.log(&format!("✗ could not take over the project's current recipe before the fix: {e:#}. The result of the first test stands."));
                         None
@@ -511,7 +524,8 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
                 }
             };
             crate::timing::boundary(2, "Repair", Some(if fixed.is_some() { "ok" } else { "error" }));
-            keep = fixed.as_ref().filter(|f| f.keep).map(|f| f.base);
+            // Only the project's saved recipe is ever kept: a recipe from the repository changes through PRs.
+            keep = fixed.as_ref().filter(|f| f.keep && from_repo.is_none()).map(|f| f.base);
             if fixed.is_some() {
                 check(cx, run, "check.again", "Testing the change again", "The copy was fixed; the agent tests this PR again.").await;
             }

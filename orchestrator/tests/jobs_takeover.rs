@@ -1578,6 +1578,75 @@ async fn a_repository_recipe_is_used_as_the_pr_has_it_and_the_repair_leaves_it_a
     assert_eq!(results, ["pass", "fail", "blocked"]);
 }
 
+/// A run with the repository's own recipe whose first test was blocked on the given checks.
+async fn repo_recipe_run(checks: serde_json::Value) -> (World, String) {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.repo_recipe = true;
+        s.first = Some(serde_json::json!({
+            "verdict": {"verdict": "BLOCKED", "summary": "the copy lacked something", "checks": checks, "proof": []},
+            "outcome": "BLOCKED", "problems": []
+        }));
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
+    (w, log)
+}
+
+const DATA_GAP: &str = "an order placed under last year's tax rule";
+
+fn data_check() -> serde_json::Value {
+    serde_json::json!({"expect": "the old order shows its old tax", "observed": "no such order in the copy", "result": "blocked", "fix": DATA_GAP, "gap": "data"})
+}
+
+fn setup_check() -> serde_json::Value {
+    serde_json::json!({"expect": "a mail is sent", "observed": "no mail service", "result": "blocked", "fix": "fake the mail service", "gap": "setup"})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_recipe_still_gets_data_for_this_run_and_its_recipe_is_never_changed_or_kept() {
+    let (w, log) = repo_recipe_run(serde_json::json!([data_check()])).await;
+    let dir = format!("{SB}/gespann/repo-recipe");
+    assert_eq!(w.sb.started("repair-prompt.txt"), 1, "data for this run is repaired with a repository recipe too: {log}");
+    assert!(!log.contains("so a PR fixes the copy there"), "no setup gap waits for a PR: {log}");
+    let input = w.sb.state(|s| s.files.get(&format!("{SB}/gespann/repair-prompt.input.json")).map(|b| String::from_utf8_lossy(b).into_owned())).expect("the repair prompt's input");
+    let input: serde_json::Value = serde_json::from_str(&input).unwrap();
+    assert_eq!(input["projectDir"], dir.as_str());
+    assert_eq!(input["gaps"].as_array().unwrap().iter().map(|g| (g["fix"].as_str().unwrap(), g["gap"].as_str().unwrap())).collect::<Vec<_>>(), [(DATA_GAP, "data")]);
+    assert!(input["dataDir"].is_string(), "{input}");
+    // Whatever the agent touched in the copied recipe is put back; nothing is saved for the project.
+    assert_eq!(w.sb.executed(&format!("rm -rf {dir} && cp -a {SB}/gespann/project.before-repair {dir} 2>&1")), 1, "{log}");
+    assert!(log.contains("the data for this test is set up for this run only; the recipe is unchanged"), "{log}");
+    assert_eq!(w.sb.executed("project.repaired"), 0, "no fixed recipe is kept apart: {log}");
+    assert!(!log.contains("the fixed recipe"), "keep_fixed never runs: {log}");
+    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 0, "the run does not save a recipe for the project");
+    // The second test runs on the PR's recipe with the data script.
+    assert_eq!(w.sb.started(&format!("verify prepare --recipe {dir}/verify.yml ")), 2, "{log}");
+    assert_eq!(w.sb.started(&format!("--data '{SB}/gespann/run-data/data.sh'")), 1, "{log}");
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"), "the second test's result stands: {log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_recipe_leaves_its_setup_gaps_to_a_pr_and_repairs_only_the_data() {
+    let (w, log) = repo_recipe_run(serde_json::json!([setup_check()])).await;
+    assert!(log.contains("so a PR fixes the copy there"), "{log}");
+    assert_eq!(w.sb.started("repair-prompt.txt"), 0, "a setup gap alone starts no repair: {log}");
+    assert_eq!(w.sb.started("verify prepare --recipe"), 1, "no second test: {log}");
+    assert_eq!(result_of(&w).0.as_deref(), Some("BLOCKED"));
+
+    let (w, log) = repo_recipe_run(serde_json::json!([data_check(), setup_check()])).await;
+    assert!(log.contains("so a PR fixes the copy there"), "{log}");
+    assert_eq!(w.sb.started("repair-prompt.txt"), 1, "{log}");
+    let input = w.sb.state(|s| s.files.get(&format!("{SB}/gespann/repair-prompt.input.json")).map(|b| String::from_utf8_lossy(b).into_owned())).expect("the repair prompt's input");
+    let input: serde_json::Value = serde_json::from_str(&input).unwrap();
+    assert_eq!(input["gaps"].as_array().unwrap().iter().map(|g| g["fix"].as_str().unwrap()).collect::<Vec<_>>(), [DATA_GAP], "the setup gap never reaches the repair");
+    assert_eq!(w.sb.executed("project.repaired"), 0, "{log}");
+    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 0);
+}
+
 async fn assert_repair_checkout_failure(fault: &'static str, reason: &str) {
     let w = repaired_world(None).await;
     w.sb.state(|s| s.checkout_fault = Some(fault));
