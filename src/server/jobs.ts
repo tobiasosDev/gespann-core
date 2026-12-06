@@ -14,6 +14,7 @@ import { linearIssues } from "./linear.ts";
 import { isFork } from "./fork.ts";
 import { legacyJiraProjects, readTrackerPolicy, type TrackerIssueTitle } from "./tracker-policy.ts";
 import { type ImageLink, imagesInHtml, imagesInMarkdown } from "./references.ts";
+import { sweepSupersededMedia } from "./retention.ts";
 import { isRuntimeFile } from "../verify/plan.ts";
 import { parseRecipe } from "../verify/recipe.ts";
 import type { Judged } from "../verify/verdict.ts";
@@ -195,7 +196,11 @@ async function publishOnce(d: ReportDeps, p: Project, run: Run, tries: number, l
   }
   const latest = d.db.run_(run.id) ?? run;
   if (latest.status === "done" || latest.status === "failed") {
-    await reportLocked(d, p, latest, JSON.parse(latest.verdict ?? "null") as Judged | null, JSON.parse(latest.files) as string[], log, { owns, rearm: () => d.db.rearmRunPublication(run.id, tries) }, retry);
+    const judged = JSON.parse(latest.verdict ?? "null") as Judged | null;
+    await reportLocked(d, p, latest, judged, JSON.parse(latest.files) as string[], log, { owns, rearm: () => d.db.rearmRunPublication(run.id, tries) }, retry);
+    if (judged?.verdict) {
+      sweepSupersededMedia(d.db, d.config.dataDir, p.id, latest.pr, latest.id);
+    }
   } else if (latest.status === "cancelled") {
     const reason = latest.error ?? "This run was cancelled.";
     if (reason === "the pull request changed target branch" || reason === "the pull request became a draft") {

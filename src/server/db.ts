@@ -2186,6 +2186,16 @@ export class Db {
     );
   }
 
+  /** Older finished/failed/cancelled runs of the same PR that may still hold media on disk. */
+  priorRunsWithMedia(projectId: number, pr: number, keepRunId: number): Pick<Run, "id" | "files">[] {
+    return this.all(
+      "select id, files from runs where project_id = ? and pr = ? and id < ? and media_cleared is null and status in ('done', 'failed', 'cancelled') order by id",
+      projectId,
+      pr,
+      keepRunId,
+    );
+  }
+
   /** The project's PRs merged in [from, to), oldest first, as far as gespann heard. */
   mergedPrs(projectId: number, from: string, to: string): { pr: number; closed: string; title: string | null; merged_head: string | null; merged_base_ref: string | null }[] {
     return this.all("select pr, closed, title, merged_head, merged_base_ref from pulls where project_id = ? and merged = 1 and closed >= ? and closed < ? order by closed, pr", projectId, from, to);
