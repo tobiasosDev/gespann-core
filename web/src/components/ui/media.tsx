@@ -1,5 +1,6 @@
-import { type ComponentProps, createContext, createElement, type ImgHTMLAttributes, type ReactNode, useContext } from "react";
+import { type ComponentProps, createContext, createElement, type ImgHTMLAttributes, type ReactNode, useCallback, useContext, useRef, useState } from "react";
 import { cn } from "../../cn.ts";
+import { Button } from "./button.tsx";
 
 /**
  * Customer media: every screenshot, recording, GIF, size cut and thumbnail the tester or a customer made. It
@@ -45,11 +46,98 @@ export function MediaImage({ frameClassName, className, ...img }: ImgHTMLAttribu
   );
 }
 
-/** A customer recording. Letterbox bars and the moment before the first frame show the mat, not the stage. */
-export function MediaVideo({ frameClassName, className, ...video }: ComponentProps<"video"> & { frameClassName?: string }) {
+/**
+ * A customer recording. Letterbox bars and the moment before the first frame show the mat, not the stage.
+ * Releases the media resource on unmount (iOS Safari leaks hardware decoders across SPA navigations otherwise),
+ * retries transient load errors, and recovers when a backgrounded iOS tab returns with a broken player.
+ */
+export function MediaVideo({ frameClassName, className, ref, onError, onLoadedMetadata, onCanPlay, src, ...video }: ComponentProps<"video"> & { frameClassName?: string }) {
+  const nodeRef = useRef<HTMLVideoElement | null>(null);
+  const callerRef = useRef(ref);
+  callerRef.current = ref;
+  const retries = useRef(0);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const failed = failedSrc !== null && failedSrc === (src ?? "");
+
+  const attach = useCallback((el: HTMLVideoElement | null) => {
+    if (!el) return;
+    nodeRef.current = el;
+    const ext = callerRef.current;
+    const extCleanup = typeof ext === "function" ? ext(el) : ext ? ((ext.current = el), undefined) : undefined;
+    const recover = () => {
+      if (!el.isConnected || !el.getAttribute("src")) return;
+      if (el.error || el.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) {
+        retries.current = 0;
+        setFailedSrc(null);
+        el.load();
+      }
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") recover();
+    };
+    window.addEventListener("pageshow", recover);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      nodeRef.current = null;
+      window.removeEventListener("pageshow", recover);
+      document.removeEventListener("visibilitychange", onVisible);
+      if (typeof extCleanup === "function") extCleanup();
+      else {
+        const currentExt = callerRef.current;
+        if (typeof currentExt === "function") currentExt(null);
+        else if (currentExt) currentExt.current = null;
+      }
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    };
+  }, []);
+
+  const reload = () => {
+    const el = nodeRef.current;
+    retries.current = 0;
+    setFailedSrc(null);
+    if (!el) return;
+    el.load();
+    void el.play().catch(() => undefined);
+  };
+
   return (
     <Framed frameClassName={frameClassName}>
-      <video {...video} className={cn("block bg-transparent", className)} />
+      <video
+        {...video}
+        src={src}
+        ref={attach}
+        onLoadedMetadata={(e) => {
+          retries.current = 0;
+          setFailedSrc(null);
+          onLoadedMetadata?.(e);
+        }}
+        onCanPlay={(e) => {
+          retries.current = 0;
+          setFailedSrc(null);
+          onCanPlay?.(e);
+        }}
+        onError={(e) => {
+          const el = e.currentTarget;
+          if (el.getAttribute("src") && retries.current < 2) {
+            retries.current += 1;
+            el.load();
+            return;
+          }
+          setFailedSrc(src ?? "");
+          onError?.(e);
+        }}
+        className={cn("block bg-transparent", className)}
+      />
+      {failed && (
+        <div className="flex items-center justify-between gap-3 border-t border-border bg-card px-3 py-2 text-small text-muted-foreground">
+          <span>Video could not load.</span>
+          <Button size="sm" variant="outline" onClick={reload}>
+            Reload video
+          </Button>
+        </div>
+      )}
     </Framed>
   );
 }

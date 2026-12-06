@@ -956,6 +956,9 @@ test("the proof link serves what the PR comment links without a session, as GitH
   assert.equal(probe.headers.get("content-type"), "video/mp4");
   assert.equal(probe.headers.get("content-range"), "bytes 0-1/10");
   assert.equal(probe.headers.get("accept-ranges"), "bytes");
+  assert.equal(probe.headers.get("cache-control"), "private, no-cache");
+  assert.ok(probe.headers.get("etag"));
+  assert.ok(probe.headers.get("last-modified"));
   assert.equal(await probe.text(), "01");
   const head = await server.request(`${proof}/change.mp4`, { method: "HEAD" });
   assert.equal(head.status, 200);
