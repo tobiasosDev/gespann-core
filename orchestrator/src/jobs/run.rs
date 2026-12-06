@@ -184,7 +184,7 @@ impl Attempt {
     }
 }
 
-/// A test whose copy lacked something gets the copy fixed and a second test: the condition `verify_run`
+/// Live-test comment (do not merge): a test whose copy lacked something gets the copy fixed and a second test: the condition `verify_run`
 /// starts the repair on (besides the run not being stopped).
 fn repairs(judged: Option<&Value>, clean: bool, from_repo: bool) -> bool {
     clean && !repairable(copy_gaps(judged), from_repo).is_empty()
