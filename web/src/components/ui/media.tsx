@@ -1,4 +1,4 @@
-import { type ComponentProps, createContext, createElement, type ImgHTMLAttributes, type ReactNode, type VideoHTMLAttributes, useContext } from "react";
+import { type ComponentProps, createContext, createElement, type ImgHTMLAttributes, type ReactNode, useContext } from "react";
 import { cn } from "../../cn.ts";
 
 /**
@@ -46,7 +46,7 @@ export function MediaImage({ frameClassName, className, ...img }: ImgHTMLAttribu
 }
 
 /** A customer recording. Letterbox bars and the moment before the first frame show the mat, not the stage. */
-export function MediaVideo({ frameClassName, className, ...video }: VideoHTMLAttributes<HTMLVideoElement> & { frameClassName?: string }) {
+export function MediaVideo({ frameClassName, className, ...video }: ComponentProps<"video"> & { frameClassName?: string }) {
   return (
     <Framed frameClassName={frameClassName}>
       <video {...video} className={cn("block bg-transparent", className)} />

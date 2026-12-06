@@ -5,7 +5,7 @@ import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/
 import { MissingProof, type ProofShot, ProofPreview, ProofShots, sizeCell } from "../components/RunProof.tsx";
 import { Timeline } from "../components/Timeline.tsx";
 import { PageState } from "../components/states.tsx";
-import { Button, Card, CardHeader, Empty, Fold, LinkButton, Log, MediaVideo, Mono, Notice, Section, VerdictBand } from "../components/ui.tsx";
+import { Button, Card, CardHeader, Empty, Fold, LinkButton, Log, MediaVideo, Mono, Notice, Section, Segmented, VerdictBand } from "../components/ui.tsx";
 import { cn } from "../cn.ts";
 import { holdInView, navigate, setHash, useHash, useResource, useTick } from "../live.ts";
 import { Link } from "../nav.tsx";
@@ -157,6 +157,21 @@ function DecisionCard({ decision: d }: { decision: Decision }) {
   );
 }
 
+/** The speeds a recording plays at: most tests are long and the screen mostly stands still. */
+type Speed = "1" | "1.5" | "2";
+const SPEEDS: { value: Speed; label: string; title: string }[] = [
+  { value: "1", label: "1×", title: "Normal speed" },
+  { value: "1.5", label: "1.5×", title: "1.5 times as fast" },
+  { value: "2", label: "2×", title: "Twice as fast" },
+];
+
+/** Plays `video` at `speed`; the default rate too, which the browser uses after it loads a source. */
+function playAt(video: HTMLVideoElement, speed: Speed) {
+  const rate = Number(speed);
+  video.defaultPlaybackRate = rate;
+  if (video.playbackRate !== rate) video.playbackRate = rate;
+}
+
 export function Run({ id }: { id: number }) {
   const { data: r } = useResource<RunDetail>(`/runs/${id}`, runLive);
   const [busy, setBusy] = useState(false);
@@ -166,6 +181,8 @@ export function Run({ id }: { id: number }) {
   const [wholeTest, setWholeTest] = useState(false);
   // With the mirror, each screen size plays on its own; this shows the video with every size instead.
   const [together, setTogether] = useState(false);
+  // How fast the videos play. It stays when the video on screen changes.
+  const [speed, setSpeed] = useState<Speed>("1");
   // The length of each video on screen, read from the file once it loads.
   const [lengths, setLengths] = useState<Record<string, number>>({});
   /** The passed checks' fold; null until someone opens or closes it, or a link points into it. */
@@ -441,10 +458,17 @@ export function Run({ id }: { id: number }) {
     return (
       <MediaVideo
         key={file}
+        // Set on every render, so a new speed reaches the videos already playing.
+        ref={(el) => {
+          if (el) playAt(el, speed);
+        }}
+        // Loading a source resets the rate (Safari does even for defaultPlaybackRate): set it again.
         onLoadedMetadata={(e) => {
+          playAt(e.currentTarget, speed);
           const d = e.currentTarget.duration;
           if (Number.isFinite(d)) setLengths((l) => ({ ...l, [file]: d }));
         }}
+        onPlay={(e) => playAt(e.currentTarget, speed)}
         controls
         playsInline
         preload="auto"
@@ -510,20 +534,19 @@ export function Run({ id }: { id: number }) {
       title="Recording"
       description={short && !wholeTest ? `The part of the test that shows the change${videoLength ? `, ${minutes(videoLength)}` : ""}.` : `The whole test${videoLength ? `, ${minutes(videoLength)}` : ""}.`}
       action={
-        (videoCuts.length > 1 || (short && whole)) && (
-          <div className="flex flex-wrap gap-2 print:hidden">
-            {videoCuts.length > 1 && (
-              <Button size="sm" variant="outline" onClick={() => setTogether(!together)}>
-                {together ? "Each size on its own" : "All sizes together"}
-              </Button>
-            )}
-            {short && whole && (
-              <Button size="sm" variant="outline" onClick={() => setWholeTest(!wholeTest)}>
-                {wholeTest ? "Only the change" : "Whole test"}
-              </Button>
-            )}
-          </div>
-        )
+        <div className="flex flex-wrap items-center gap-2 print:hidden">
+          <Segmented<Speed> label="Playback speed" size="sm" value={speed} options={SPEEDS} onChange={setSpeed} />
+          {videoCuts.length > 1 && (
+            <Button size="sm" variant="outline" onClick={() => setTogether(!together)}>
+              {together ? "Each size on its own" : "All sizes together"}
+            </Button>
+          )}
+          {short && whole && (
+            <Button size="sm" variant="outline" onClick={() => setWholeTest(!wholeTest)}>
+              {wholeTest ? "Only the change" : "Whole test"}
+            </Button>
+          )}
+        </div>
       }
     >
       <Card className="min-w-0">

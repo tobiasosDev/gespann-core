@@ -138,6 +138,7 @@ fn each_video_is_cut_and_branded_in_one_encode() {
         px.len() == 3 && (px[0] as i32 - 0x3a).abs() < 12 && (px[1] as i32 - 0x27).abs() < 12 && (px[2] as i32 - 0xe8).abs() < 12
     };
     let encodes = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -show_entries format_tags=comment -of csv=p=0 {}", q(f))).stdout).trim().to_string();
+    let h264 = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -select_streams v:0 -show_entries stream=profile,level,pix_fmt -of csv=p=0 {}", q(f))).stdout).trim().to_string();
     let change = Cut { name: "change.mp4".into(), start: 20.0, length: 12.5 };
     let flags = [Cut { name: "change-flag-on.mp4".into(), start: 40.0, length: 5.0 }, Cut { name: "change-flag-off.mp4".into(), start: 70.0, length: 5.0 }];
     let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, id: "phone".into() }];
@@ -159,6 +160,8 @@ fn each_video_is_cut_and_branded_in_one_encode() {
         assert!(said.contains(&format!("branded {f}\n")), "{f}: {said}");
         assert_eq!(encodes(&format!("{o}/{f}")), "gespann-replay", "{f}: branded in its one encode");
         assert!(blue_at(&format!("{o}/{f}"), 0.8), "{f}: the intro");
+        // Safari on iOS plays H.264 up to level 5.2 only.
+        assert_eq!(h264(&format!("{o}/{f}")), "High,yuv420p,51", "{f}: plays on iOS");
     }
     // 1.6 s intro and 2.8 s outro around each part.
     assert!((secs(&rec) - 56.4).abs() < 0.5, "the black start is trimmed: {}", secs(&rec));

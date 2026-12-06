@@ -27,6 +27,8 @@ import type { Config, GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
 import { attention } from "./attention.ts";
+import { RECORDED } from "./comment.ts";
+import { sizeOfFile } from "../verify/sizes.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, type ScanNote, waitingCheck } from "./fork.ts";
 import { renderScan, type Scan, scanDiff } from "./scan.ts";
 import { APPROVE, applyGate, approve, GATE_LABEL, gated, matchesPull, neutralizeObsoleteCheck, offTarget, reconcileGateReleases, refreshComment, releaseAll, trackerTitles, withPrLock } from "./gate.ts";
@@ -1427,10 +1429,13 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!p) return c.text("Not found", 404);
     const path = join(config.dataDir, "runs", String(run.id), file);
     const text = /\.(?:jsonl?|txt|log)$/i.test(file);
-    // The unguessable link is shareable for media the verdict explicitly publishes.
-    // Other originals require a viewer who can read the project.
+    // The unguessable link is shareable for what the PR comment links: the proof the verdict names, the
+    // recorder's videos and GIF, and the cut-outs of either per screen size. GitHub and Safari on iOS
+    // fetch these without the session cookie. Other originals require a viewer who can read the project.
     const published = judged?.verdict;
-    const listed = published && [published.proof, ...published.checks.map((c) => c.proof), ...(published.goals ?? []).map((g) => g.proof), ...(published.references ?? []).map((r) => r.proof)].some((names) => names?.includes(file));
+    const shown = (name: string) => RECORDED.has(name) || (!!published && [published.proof, ...published.checks.map((c) => c.proof), ...(published.goals ?? []).map((g) => g.proof), ...(published.references ?? []).map((r) => r.proof)].some((names) => names?.includes(name)));
+    const cut = sizeOfFile(file);
+    const listed = shown(file) || (!!cut && shown(cut.from));
     if ((!text && !listed) || trackerTitles(p, run, judged)) {
       const user = c.get("user");
       if (!user || !db.canSee(user.id, p)) return c.text("Not found", 404);
