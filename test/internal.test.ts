@@ -935,6 +935,37 @@ test("an old worker's stored evidence uses the owning project's current secret a
   assert.equal((await server.request(`${proof}/private.png`)).status, 404);
 });
 
+test("the proof link serves what the PR comment links without a session, as GitHub and Safari on iOS fetch it", async () => {
+  const { db, p, run, config, server } = setup();
+  const judged = judge(JSON.stringify({
+    verdict: "PASS", summary: "Works",
+    checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: ["a.png"] }], proof: ["a.png"],
+  }), () => true);
+  const open = ["change.mp4", "recording.mp4", "change-flag-off.mp4", "change-flag-on.mp4", "change.gif", "change.size-phone-s.mp4", "recording.size-phone-s.mp4", "a.png", "a.size-phone-s.png"];
+  const gated = ["b.png", "b.size-phone-s.png", "tester.mp4", "tester.size-phone-s.mp4"];
+  db.updateRun(run, { status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify([...open, ...gated]) });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  for (const f of [...open, ...gated]) writeFileSync(join(dir, f), "0123456789");
+  const proof = `/proof/${"0".repeat(32)}`;
+  for (const f of open) assert.equal((await server.request(`${proof}/${f}`)).status, 200, f);
+  for (const f of gated) assert.equal((await server.request(`${proof}/${f}`)).status, 404, f);
+  // AVFoundation's first request asks for two bytes; a 200 with the whole file makes it give up.
+  const probe = await server.request(`${proof}/change.mp4`, { headers: { Range: "bytes=0-1" } });
+  assert.equal(probe.status, 206);
+  assert.equal(probe.headers.get("content-type"), "video/mp4");
+  assert.equal(probe.headers.get("content-range"), "bytes 0-1/10");
+  assert.equal(probe.headers.get("accept-ranges"), "bytes");
+  assert.equal(await probe.text(), "01");
+  const head = await server.request(`${proof}/change.mp4`, { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get("content-length"), "10");
+  // A run whose tracker details stay private keeps every file behind sign-in, videos included.
+  db.setRepoPrivate(db.project(p)!.repo_id, false);
+  db.updateRun(run, { tracker_context: JSON.stringify([{ ref: "ENG-12", title: "Checkout" }]) });
+  for (const f of [...open, ...gated]) assert.equal((await server.request(`${proof}/${f}`)).status, 404, f);
+});
+
 test("old proof names containing an issued value have a stable downloadable alias", async () => {
   const { db, p, run, config, server } = setup();
   const value = "synthetic-filename-value";

@@ -283,8 +283,11 @@ const BLACK_SCAN: u32 = 300;
 const INTRO_FADE: &str = "fade=t=in:st=0.1:d=0.5:alpha=1,fade=t=out:st=1.2:d=0.4:alpha=1";
 const OUTRO_FADE: &str = "fade=t=in:st=0.1:d=0.5:alpha=1";
 
+/// H.264 High at level 5.1, which every iPhone since 2015 decodes in hardware (up to 4096x2304). The level is
+/// set, not derived: with variable frame rate the cards' concat gives a time base of 1/1000000, x264 takes that
+/// for the frame rate and wrote level 6.2, and Safari on iOS refuses to play anything above 5.2.
 fn x264(crf: &str) -> String {
-    format!("-c:v libx264 -preset veryfast -crf {crf} -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart -f mp4")
+    format!("-c:v libx264 -preset veryfast -crf {crf} -profile:v high -level:v 5.1 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart -f mp4")
 }
 
 /// A card: the image `input` fitted into a `bw` x `bh` box at the center of a `w` x `h` field of gespann's

@@ -256,6 +256,9 @@ export const FLAG_CLIP = { off: "change-flag-off.mp4", on: "change-flag-on.mp4" 
 const CLIPS = new Set<string>([CLIP, ...Object.values(FLAG_CLIP)]);
 /** A short sped-up GIF of the tester's path, made from the leading video (`gif_fn` in orchestrator/src/sandbox/scripts.rs). */
 export const GIF = "change.gif";
+export const RECORDING = "recording.mp4";
+/** What the sandbox's recorder makes, never the tester: the comment links all of it, so its proof link is public. */
+export const RECORDED = new Set<string>([...CLIPS, RECORDING, GIF]);
 
 /** The kept cut-outs of `file`, one per screen size of the mirror, smallest size first (src/verify/sizes.ts). */
 export function sizeCuts(file: string, files: string[]): { size: Viewport; file: string }[] {
@@ -509,7 +512,7 @@ export function renderComment(c: CommentInput): string {
   if (c.gate) top.push("", c.gate);
   top.push(...trackerNotice);
   // GitHub plays no video in a comment but shows a GIF: the tester's path at the top, linked to the video it was made from.
-  const full = [CLIP, FLAG_CLIP.on, "recording.mp4"].find((f) => videos.includes(f)) ?? whole;
+  const full = [CLIP, FLAG_CLIP.on, RECORDING].find((f) => videos.includes(f)) ?? whole;
   if (c.files.includes(GIF) && !c.conflict?.length) top.push("", `<a href="${esc(full ? c.fileUrl(full) : c.runUrl)}"><img src="${esc(c.fileUrl(GIF))}" alt="The tester's path, sped up"></a>`);
   top.push(...openList(base, "Failed checks", failed, c), ...openList(base, "Blocked checks", blocked, c));
   if (v?.goals?.length) top.push("", "<h3>Issue goals</h3>", "", ...goalTable(base, v.goals, c.runUrl));
