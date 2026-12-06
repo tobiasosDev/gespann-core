@@ -375,6 +375,7 @@ test("files answer byte ranges, which Safari on iOS needs to play a video", asyn
   assert.ok(lastModified, "Last-Modified validator is set");
   assert.equal(await full.text(), "0123456789");
   assert.equal((await app.request("/v", { headers: { "If-None-Match": etag } })).status, 304);
+  assert.equal((await app.request("/v", { headers: { "If-None-Match": etag, Range: "bytes=0-1" } })).status, 304);
   const part = await app.request("/v", { headers: { Range: "bytes=0-1", "If-Range": etag } });
   assert.equal(part.status, 206);
   assert.equal(part.headers.get("content-range"), "bytes 0-1/10");

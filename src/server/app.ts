@@ -178,6 +178,10 @@ export function sendFile(c: Context, path: string, cache: string): Response {
     ETag: etag,
     "Last-Modified": lastModified,
   };
+  const ifNoneMatch = c.req.header("if-none-match");
+  if (ifNoneMatch && ifNoneMatch.split(",").some((t) => { const v = t.trim(); return v === "*" || v.replace(/^W\//, "") === etag; })) {
+    return new Response(null, { status: 304, headers });
+  }
   const rawRange = c.req.header("range")?.trim() ?? "";
   const ifRange = c.req.header("if-range")?.trim();
   const rangeAllowed = !ifRange || ifRange === etag || ifRange === lastModified;
@@ -189,10 +193,6 @@ export function sendFile(c: Context, path: string, cache: string): Response {
     if (start >= size || start > end) return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${size}` } });
     const body = c.req.method === "HEAD" ? null : (Readable.toWeb(createReadStream(path, { start, end })) as ReadableStream);
     return new Response(body, { status: 206, headers: { ...headers, "Content-Range": `bytes ${start}-${end}/${size}`, "Content-Length": String(end - start + 1) } });
-  }
-  const ifNoneMatch = c.req.header("if-none-match");
-  if (!rawRange && ifNoneMatch && ifNoneMatch.split(",").some((t) => t.trim().replace(/^W\//, "") === etag)) {
-    return new Response(null, { status: 304, headers });
   }
   const body = c.req.method === "HEAD" ? null : (Readable.toWeb(createReadStream(path)) as ReadableStream);
   return new Response(body, { headers: { ...headers, "Content-Length": String(size) } });
