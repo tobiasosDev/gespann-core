@@ -128,7 +128,7 @@ pub struct SizeCut {
 /// and not the cards. Without `whole`, only the clips are made (the change, its sizes and the flags), not
 /// the GIF or the whole recording: a test whose result stands only through those clips (`work/clips.done`).
 #[allow(clippy::too_many_arguments)]
-pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Option<&Cut>, flags: &[Cut], sizes: &[SizeCut], whole: bool) -> String {
+pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Option<&Cut>, flags: &[Cut], sizes: &[SizeCut], whole: bool, keep_whole_if_clipped: bool) -> String {
     let (i, o) = (q(intro), q(outro));
     let filter = format!("{};{};${{pre}}format=yuv420p,setsar=1[m];[c1][m][c2]concat=n=3:v=1:a=0[v]", card("[1:v]", "$iw", "$ih", "${w}", "${h}", INTRO_FADE, "c1"), card("[2:v]", "$ow", "$oh", "${w}", "${h}", OUTRO_FADE, "c2"));
     let x264 = x264("\"$crf\"");
@@ -259,13 +259,27 @@ track() {{
     }
     // From the raw recording before it is encoded: the GIF has no cards.
     lines.push(r#"if [ -n "${g:-}" ]; then gif $g; else gif recording.mp4 "$s" -; fi"#.to_string());
-    lines.extend([
-        // Last, from the black start. When ffmpeg cannot encode it, its index still goes to the front, or
-        // it stays as it was recorded.
-        r#"enc recording.mp4 "$s" - "$W" "$H" - 26 || { ffmpeg -nostdin -loglevel error -y -i "$raw" -c copy -movflags +faststart -f mp4 recording.mp4.part && test -s recording.mp4.part && mv recording.mp4.part recording.mp4; } || mv -f "$raw" recording.mp4"#.to_string(),
-        r#"rm -f recording.mp4.part "$graph"; [ -s recording.mp4 ] && rm -f "$raw"; : > "$done""#.to_string(),
-        "true".to_string(),
-    ]);
+    if keep_whole_if_clipped {
+        lines.extend([
+            // Last, from the black start. When ffmpeg cannot encode it, its index still goes to the front, or
+            // it stays as it was recorded.
+            r#"enc recording.mp4 "$s" - "$W" "$H" - 26 || { ffmpeg -nostdin -loglevel error -y -i "$raw" -c copy -movflags +faststart -f mp4 recording.mp4.part && test -s recording.mp4.part && mv recording.mp4.part recording.mp4; } || mv -f "$raw" recording.mp4"#.to_string(),
+            r#"rm -f recording.mp4.part "$graph"; [ -s recording.mp4 ] && rm -f "$raw"; : > "$done""#.to_string(),
+            "true".to_string(),
+        ]);
+    } else {
+        // On a passing run that already has a clip of the change (or flag clips), skip encoding and
+        // storing the full recording: change.mp4 + GIF carry the proof at a fraction of the time and disk.
+        lines.extend([
+            r#"if [ -n "${changed:-}" ] || [ -s change-flag-on.mp4 ]; then"#.to_string(),
+            r#"  rm -f "$raw" "$graph" recording.mp4; : > "$done""#.to_string(),
+            r#"else"#.to_string(),
+            r#"  enc recording.mp4 "$s" - "$W" "$H" - 26 || { ffmpeg -nostdin -loglevel error -y -i "$raw" -c copy -movflags +faststart -f mp4 recording.mp4.part && test -s recording.mp4.part && mv recording.mp4.part recording.mp4; } || mv -f "$raw" recording.mp4"#.to_string(),
+            r#"  rm -f recording.mp4.part "$graph"; [ -s recording.mp4 ] && rm -f "$raw"; : > "$done""#.to_string(),
+            r#"fi"#.to_string(),
+            "true".to_string(),
+        ]);
+    }
     lines.join("\n")
 }
 
