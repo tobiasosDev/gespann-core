@@ -134,6 +134,7 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
     Ok(ok)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backup: &str, from_repo: bool, saved: &mut bool) -> Result<Fixed> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let data_dir = data_dir(b);
