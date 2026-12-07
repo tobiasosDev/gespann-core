@@ -16,6 +16,10 @@ The Default fixture also starts with `acceptance-fixture/redis-demo` ready. Its 
 
 ## Checks for specific changes
 
+On revisions with server module onboarding, choose **HTTP sandbox service** from `/fixture/profiles` on Rust-only revisions so the onboarding account can run setup. Use **Default fixture** on older revisions with the built-in module worker. Sign in through the local GitHub fixture as `acceptance-onboarding` with `gespann-fixture-password`. This account starts with no tester, coding-agent token, or project and can add `acceptance-fixture/extra-demo`.
+
+On Projects, check that **Review the fixture plan** follows **Install the GitHub App** and links to the fixture plan in Settings. **Malformed fixture step** should be absent, and **Fixture step with an unsafe action** should appear without its action. Connect the fixture ChatGPT plan in Settings, select **Hold jobs** at `/fixture/restart`, and add `extra-demo` with both module steps still open. Check that the coding-agent row opens Settings → Agent access during preparation. Select **Continue jobs** at `/fixture/restart` and check that setup reaches the pull request step. Then open **Server module** and select **Make firstRun throw**. Reload Projects and check that the module rows disappear while the core checklist stays usable. Select **Restore onboarding steps** to restore the rows. The control persists through restarts and applies to this account in the selected profile. Older revisions skip this scenario.
+
 ### Project webhooks
 
 On supported revisions, open `/fixture/restart` in **Default fixture** and copy the receiver URL. In demo **Setup**, confirm the local HTTP URL is refused with the public HTTPS default. In the restart controls select **Restart with WEBHOOK_ALLOW_PRIVATE=1**, wait for the app to be ready, and save that same URL with **PASS** and **SKIP** enabled. Edit the receiver by appending `/edited?fixture=1` to its URL. Setup displays the origin followed by `/…` for the hidden path, and the signing secret is shown only on creation or rotation. The receiver accepts POSTs on any path and returns HTTP 204.

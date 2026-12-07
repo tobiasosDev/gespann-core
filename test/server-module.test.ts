@@ -144,6 +144,56 @@ test("the module hears of unexpected server errors (500) with the route pattern,
   assert.deepEqual(await r.json(), { error: "store is down" });
 });
 
+test("the module's first-run steps come from /api/first-run without malformed ones; its support address shows in /api/me", async () => {
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-module-")) });
+  const db = new Db(":memory:");
+  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
+  db.createSession("s".repeat(64), u.id);
+  const cookie = { Cookie: `gs=${"s".repeat(64)}` };
+  const github = () => {
+    throw new Error("no github");
+  };
+  const module: ServerModule = {
+    name: "billing",
+    support: "help@example.com",
+    firstRun: (user) => [
+      { id: "plan", title: "Choose a plan", text: `for ${user.login}`, done: false, action: { label: "Choose a plan", href: "/settings#plan" } },
+      { id: "Bad Id", title: "x", text: "y", done: true },
+      { id: "evil", title: "Evil", text: "z", done: false, action: { label: "Go", href: "javascript:alert(1)" } },
+      { id: "slash", title: "Slash", text: "z", done: true, action: { label: "Go", href: "//evil.example" } },
+    ],
+  };
+  const server = createApp({ config, db, github, githubReady: () => false, module });
+  const res = await server.request("/api/first-run", { headers: cookie });
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await res.json(), {
+    steps: [
+      { id: "plan", title: "Choose a plan", text: "for tobi", done: false, action: { label: "Choose a plan", href: "/settings#plan" } },
+      { id: "evil", title: "Evil", text: "z", done: false },
+      { id: "slash", title: "Slash", text: "z", done: true },
+    ],
+  });
+  assert.equal((await server.request("/api/first-run")).status, 401);
+  assert.equal((await (await server.request("/api/me", { headers: cookie })).json()).support, "help@example.com");
+
+  const plain = createApp({ config, db, github, githubReady: () => false });
+  assert.deepEqual(await (await plain.request("/api/first-run", { headers: cookie })).json(), { steps: [] });
+  assert.equal((await (await plain.request("/api/me", { headers: cookie })).json()).support, undefined, "self-hosted: no support address unless configured");
+
+  const broken = createApp({ config, db, github, githubReady: () => false, module: { name: "plans", firstRun: () => Promise.reject(new Error("down")) } });
+  assert.deepEqual(await (await broken.request("/api/first-run", { headers: cookie })).json(), { steps: [] });
+
+  const own = createApp({ config: { ...config, supportEmail: "ops@example.org" }, db, github, githubReady: () => false, module });
+  assert.equal((await (await own.request("/api/me", { headers: cookie })).json()).support, "ops@example.org", "SUPPORT_EMAIL wins over the module");
+});
+
+test("SUPPORT_EMAIL is unset by default and must be an email address", () => {
+  const base = { SESSION_SECRET: "test-session-secret" };
+  assert.equal(loadConfig(base).supportEmail, null);
+  assert.equal(loadConfig({ ...base, SUPPORT_EMAIL: " help@example.com " }).supportEmail, "help@example.com");
+  assert.throws(() => loadConfig({ ...base, SUPPORT_EMAIL: "javascript:alert(1)" }), /not an email address/);
+});
+
 test("Settings waits for the shared grant refresh, so a manager sees their projects after the cache expired", async () => {
   const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-module-")), SESSION_SECRET: "test-session-secret" });
   const db = new Db(":memory:");

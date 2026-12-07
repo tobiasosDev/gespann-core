@@ -171,6 +171,10 @@ Feature flags the PR touches are tested off and on.
 - **Webhook:** a project can send a signed JSON summary to your address when a run fails, is blocked or passes, to post it into chat or open a ticket: [docs/webhooks.md](docs/webhooks.md).
 - **Weekly report:** the project's Weekly report page shows test activity, verdicts and why runs failed or were blocked, as described in [docs/measure.md](docs/measure.md). Monday emails need activity, configured mail delivery, and an owner who opts in and has an email address.
 
+### Overview
+
+**Overview**, at the top of the sidebar, shows what gespann found across every project you can see, for the last 4, 12 or 26 weeks: real bugs found, PRs tested, verdicts, and FAIL verdicts that no later run passed yet (*still failing*). A chart compares real bugs with environment gaps per week. A table lists each project and links to its weekly report. The latest real bugs link to their runs. Every share shows its total (`3 / 20`). A FAIL becomes a real bug only after a later commit of the same PR passes. The rules are in [docs/measure.md](docs/measure.md). Coding agents read the same numbers with the MCP tool `get_stats`, or through `GET /api/overview?weeks=`.
+
 ### Release notes
 
 Pick a period on a project's Release notes page.
@@ -192,12 +196,21 @@ claude mcp add --transport http gespann https://app.gespann.app/mcp   # then /mc
 codex mcp add gespann --url https://app.gespann.app/mcp && codex mcp login gespann
 ```
 
-Sign in once in the browser (OAuth), or use a token from **Settings → Agent access**.
+Cursor reads remote MCP servers from `.cursor/mcp.json` in your project, or `~/.cursor/mcp.json` for every project:
+
+```json
+{ "mcpServers": { "gespann": { "url": "https://app.gespann.app/mcp" } } }
+```
+
+Any other MCP client connects to the same URL over Streamable HTTP. It signs in with OAuth 2.1 (dynamic client registration, PKCE), or sends a token as `Authorization: Bearer <token>`.
+
+Sign in once in the browser (OAuth), or use a token from **Settings → Agent access**. The first-run checklist on **Projects** links there too.
 
 What the agent can do:
 
 - **Read** every run's result.
 - **Rerun** a PR, e.g. after a run failed on something outside the PR. At most 3 runs of the same commit.
+- **Wait without `gh`:** while a run is queued or running, `get_run` returns `wait` with how long this project's runs usually take and when to ask again. A host with its own PR watcher uses that instead.
 - **Follow the `gespann` skill:** after a PR it waits for the result, fixes what the tester found, and shows you the result with the tester's screenshots in the chat, so you do not have to open GitHub. The skill comes over the MCP skills extension, or as the resource `skill://gespann/SKILL.md` for other clients.
 - **Set gespann up:** ask it to "set up gespann for this repo". It calls `setup_status` and follows the next step: it sends you the link that installs the GitHub App, signs in your tester (Codex, Copilot or Grok) with a link and code you confirm in the browser, adds the repository, follows the preparation and, once the copy runs, turns on PR testing.
 

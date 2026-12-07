@@ -22,12 +22,12 @@ gespann tests each pull request in a production-near copy of the app. An indepen
 
 ## 1. Wait for the result
 
-Opening a PR or pushing to it starts a gespann run (the check \`gespann/verify\`). It takes several minutes.
+Opening a PR or pushing to it starts a gespann run (the check \`gespann/verify\`). A run usually takes 15 to 40 minutes. While it runs, \`get_run\` returns \`wait\`: how long this project's runs usually take and when to ask again.
 
-- If your host wakes you when a PR's checks change (T3 Code: \`watch_pull_request\`), use it and end your turn.
-- Otherwise wait once with \`gh pr checks <pr> --watch\`. Do not write a polling loop.
-- On every wake, call \`get_run\` with repo and pr. Go on to step 2 only when its \`head\` is the commit you pushed and its \`status\` is \`done\`. A run that is \`queued\` or \`running\`, or one for an older commit, means wait again; another check may have woken you.
-- If gespann has no run of the PR yet, keep waiting: a first run can take a moment to appear. When every other check of the PR has finished and it still has no \`gespann/verify\` check, tell the user that no gespann test has appeared (gespann skips drafts and PRs outside the recipe's triggers); do not claim it passed. If an earlier commit was tested but yours started no run, call \`rerun\` once.
+- If your host wakes you when a PR's checks change (T3 Code: \`watch_pull_request\`, or any PR watcher of its own), use it and end your turn. Do not poll as well.
+- Otherwise call \`get_run\` with repo and pr, wait \`wait.ask_again_in_minutes\`, and call it once more. Repeat until its status is \`done\`, \`failed\` or \`cancelled\`. Keep each wait shorter than your command timeout, and never call it in a tight loop.
+- On every wake, call \`get_run\` with repo and pr. Go on to step 2 only when its \`head\` is the commit you pushed and its \`status\` is \`done\` or \`failed\` (a failed run will not change). A run that is \`queued\` or \`running\` means wait again; another check may have woken you. A \`cancelled\` run of your commit was stopped: tell the user and stop waiting. A run of an older commit, cancelled or not, is the next point's case.
+- If \`get_run\` says gespann has no run of the PR, or its run is for an older commit, ask again after 2 minutes, at most 5 times: a first run can take a moment to appear. If there is still none of your commit, tell the user that no gespann test has appeared (gespann skips drafts and PRs outside the recipe's triggers); do not claim it passed. If an earlier commit was tested but yours started no run, call \`rerun\` once.
 - If the \`gespann/verify\` check says it waits for a maintainer, the PR comes from a fork: gespann tests it only after a maintainer reads the change and comments \`/gespann test <full commit SHA>\` with the exact command the check names, again after each push (with \` anyway\` appended when gespann's scan says the commit looks malicious). \`rerun\` cannot start it. Tell the user and stop waiting.
 
 ## 2. Act on it

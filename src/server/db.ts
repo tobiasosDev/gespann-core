@@ -17,6 +17,13 @@ export type CodexState = "none" | "pending" | "connected" | "failed";
  */
 export type AgentProvider = "codex" | "openrouter" | KeyAgent;
 export const AGENT_PROVIDERS: readonly AgentProvider[] = ["codex", "openrouter", ...KEY_AGENTS];
+/** Each tester's name as users see it. */
+export const TESTER_NAMES: Record<AgentProvider, string> = { codex: "Codex (ChatGPT plan)", openrouter: "Codex on OpenRouter", claude: "Claude Code", copilot: "GitHub Copilot", grok: "Grok" };
+/** Every tester by name: "A, B or C". */
+export const testerList = () => {
+  const names = AGENT_PROVIDERS.map((p) => TESTER_NAMES[p]);
+  return `${names.slice(0, -1).join(", ")} or ${names.at(-1)}`;
+};
 
 /** SQL over `users`: the agent can run, on the provider the user chose. The orchestrator's db.rs has the same. */
 export const AGENT_READY =
@@ -284,6 +291,9 @@ export interface Run {
   summary: string | null;
 }
 
+/** A run as the overview reads it (Db.runsOfPrsEndedIn): `verdict` only when the run ended in the period. */
+export type OverviewRun = Pick<Run, "id" | "project_id" | "pr" | "title" | "head" | "status" | "outcome" | "conflict" | "finished" | "verdict">;
+
 /** Release notes of a project (releases.ts); `content` is JSON ReleaseContent. */
 export interface Release {
   id: number;
@@ -381,6 +391,8 @@ create index if not exists runs_project on runs(project_id, id);
 -- Partial, so they stay small, and the sidebar's poll does not scan every run of every project.
 create index if not exists runs_open on runs(project_id, pr, id) where status != 'cancelled';
 create index if not exists runs_active on runs(status) where status in ('queued', 'running');
+-- Runs that ended in a period (weekly report, overview), without reading every run of a project.
+create index if not exists runs_finished on runs(project_id, finished);
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
   status text not null, run_id integer references runs(id),
@@ -2009,6 +2021,17 @@ export class Db {
   }
 
   /** How often this PR head was tested or queued, superseded runs not counted. */
+  /** Minutes from queued to finished of the project's last `limit` finished runs, newest first. */
+  runMinutes(projectId: number, limit = 20): number[] {
+    return this.all<{ m: number }>(
+      "select (julianday(finished) - julianday(created)) * 1440 m from runs where project_id = ? and status = 'done' and finished is not null order by id desc limit ?",
+      projectId,
+      limit,
+    )
+      .map((r) => Number(r.m))
+      .filter((m) => Number.isFinite(m) && m >= 0);
+  }
+
   runsAtHead(projectId: number, pr: number, head: string): number {
     return this.one<{ n: number }>("select count(*) n from runs where project_id = ? and pr = ? and head = ? and status != 'cancelled'", projectId, pr, head)?.n ?? 0;
   }
@@ -2320,6 +2343,25 @@ export class Db {
   /** Runs of the project that ended (with a verdict or without) in [from, to), oldest first. */
   endedRuns(projectId: number, from: string, to: string): Run[] {
     return this.all<Run>("select * from runs where project_id = ? and status in ('done', 'failed') and finished >= ? and finished < ? order by id", projectId, from, to);
+  }
+
+  /**
+   * Every run (not cancelled) of the PRs of these projects that have a run which ended in [from, to), oldest
+   * first: the ended runs and the PRs' earlier and later runs, in one query (the overview, overview.ts).
+   * Only what the overview counts with; the verdict only of runs that ended in the period.
+   */
+  runsOfPrsEndedIn(projectIds: number[], from: string, to: string): OverviewRun[] {
+    if (!projectIds.length) return [];
+    const ids = projectIds.map(() => "?").join(", ");
+    return this.all<OverviewRun>(
+      `select id, project_id, pr, title, head, status, outcome, conflict, finished, case when finished >= ? and finished < ? then verdict end as verdict from runs where project_id in (${ids}) and status != 'cancelled' and (project_id, pr) in (select project_id, pr from runs where project_id in (${ids}) and status in ('done', 'failed') and finished >= ? and finished < ?) order by id`,
+      from,
+      to,
+      ...projectIds,
+      ...projectIds,
+      from,
+      to,
+    );
   }
 
   /** Every run of these PRs, oldest first. */

@@ -1,4 +1,4 @@
-import { BookOpen, ChartColumn, Check, ChevronRight, ChevronsUpDown, Eye, History, LayoutList, Link2, LogOut, Megaphone, Menu, Minus, Plus, Search, Settings, Wrench, X } from "lucide-react";
+import { BookOpen, ChartColumn, ChartNoAxesCombined, Check, ChevronRight, ChevronsUpDown, Eye, History, LayoutList, Link2, LogOut, Megaphone, Menu, Minus, Plus, Search, Settings, Wrench, X, LifeBuoy } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { api, type Attention, type Me, type ProjectRow } from "../api.ts";
 import { popLayer, pushLayer, useLayerOpen, usePath } from "../live.ts";
@@ -90,7 +90,7 @@ function SetupMark({ p }: { p: ProjectRow }) {
   return <Minus className="size-3 shrink-0 text-warn" strokeWidth={3.5} role="img" aria-label="needs attention" />;
 }
 
-export type Section = { kind: "projects" } | { kind: "new" } | { kind: "settings" } | { kind: "project"; id: number; tab: "runs" | "setup" | "releases" | "report" | null };
+export type Section = { kind: "projects" } | { kind: "overview" } | { kind: "new" } | { kind: "settings" } | { kind: "project"; id: number; tab: "runs" | "setup" | "releases" | "report" | null };
 
 type Tab = Extract<Section, { kind: "project" }>["tab"];
 
@@ -310,6 +310,11 @@ function Footer({ me, section }: { me: Me; section: Section }) {
       <Item to="https://github.com/tobiasosDev/gespann-core" external icon={<BookOpen className="size-4" />}>
         Docs
       </Item>
+      {me.support && (
+        <Item to={`mailto:${me.support}`} server icon={<LifeBuoy className="size-4" />}>
+          Email support
+        </Item>
+      )}
       <div className="flex items-center justify-between gap-2 px-2 pt-2 pb-1">
         <span className="text-small text-muted-foreground">Theme</span>
         <ThemeSwitch />
@@ -369,6 +374,11 @@ export function Sidebar(props: Props) {
         <Lockup />
       </Link>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3">
+        <div className="pb-3">
+          <Item to="/overview" active={section.kind === "overview"} icon={<ChartNoAxesCombined className="size-4" />}>
+            Overview
+          </Item>
+        </div>
         <div className="pb-4">
           <ProjectsArea {...props} attention={attention} />
         </div>

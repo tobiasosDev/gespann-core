@@ -2,12 +2,15 @@
 
 ## Unreleased
 
+- The server answers `GET /readyz`: database, orchestrator heartbeat and stuck jobs, for uptime monitors.
+- The Overview page and the MCP tool `get_stats` show real bugs found, verdicts and FAILs not fixed yet across all your projects, week by week.
 - A project can send a signed webhook when a run ends, also when CI ended it first. Server modules get the verdict in `runEnded` and check project rights with `project` and `projects`. ([docs/webhooks.md](docs/webhooks.md))
 - Lite tests local branches over MCP, without a GitHub App. ([#100](https://github.com/tobiasosDev/gespann-core/pull/100))
 - Recipes can use building blocks for databases, Redis, mail and OAuth. ([#102](https://github.com/tobiasosDev/gespann-core/pull/102))
 - A committed `.gespann/` recipe is tested at the PR's revision. ([#104](https://github.com/tobiasosDev/gespann-core/pull/104))
 - Jira-linked Confluence pages can provide the tester's specification. ([#101](https://github.com/tobiasosDev/gespann-core/pull/101))
 - Runs prepare proof more quickly when repair is needed and refresh Codex sign-ins earlier. ([#105](https://github.com/tobiasosDev/gespann-core/pull/105))
+- The first-run checklist adds a step to connect your coding agent over MCP (now with Cursor and any MCP client), a server module can add steps such as a plan, `get_run` says when to ask again, and an optional `SUPPORT_EMAIL` shows where to get help.
 - The GitHub App private key is encrypted at rest. Orchestrator connections use post-quantum key exchange. Failed early Codex refreshes back off. ([#107](https://github.com/tobiasosDev/gespann-core/pull/107), [#106](https://github.com/tobiasosDev/gespann-core/pull/106), [#108](https://github.com/tobiasosDev/gespann-core/pull/108))
 
 ## 0.3.1

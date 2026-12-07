@@ -23,6 +23,19 @@ export interface Me {
   askEmail?: boolean;
   /** Other ways to sign in, from a server module of this instance: `/auth/with/<id>`. */
   signIn?: { id: string; label: string }[];
+  /** Where users of this instance write for help; absent on an instance that set none. */
+  support?: string;
+}
+
+/** A step a server module adds to the first-run checklist, e.g. choosing a plan. */
+export interface ModuleStep {
+  id: string;
+  title: string;
+  text: string;
+  done: boolean;
+  doneText?: string;
+  /** A path on this instance or an https: link. */
+  action?: { label: string; href: string };
 }
 
 /** One kind of mail in Settings → Mail, with the user's choice. */
@@ -38,6 +51,28 @@ export interface MailKind {
 }
 
 export type Cause = "real_bug" | "environment_gap" | "false_alarm" | "other" | "unclear";
+
+/** Counts of one week, one project or the whole period in the overview (src/server/overview.ts). */
+export interface OverviewCounts {
+  prs: number;
+  verdicts: Record<Outcome, number> & { total: number };
+  causes: Record<Cause, number>;
+  /** FAIL verdicts no later run of the PR passed yet, and their PRs. */
+  still_failing: { verdicts: number; prs: number };
+}
+
+/** What gespann found across the user's projects over the last weeks (src/server/overview.ts). */
+export interface Overview {
+  weeks: number;
+  from: string;
+  to: string;
+  projects_counted: number;
+  runs: number;
+  totals: OverviewCounts;
+  by_week: (OverviewCounts & { week: string })[];
+  by_project: (OverviewCounts & { id: number; repo: string })[];
+  latest_bugs: { run: number; project: { id: number; repo: string }; pr: number; title: string | null; expected: string; at: string; fixed_by?: number; url: string }[];
+}
 
 /** A project's weekly report (src/server/report.ts). */
 export interface WeeklyReport {

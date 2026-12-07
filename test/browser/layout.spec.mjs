@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { expect, test as base } from "@playwright/test";
 import axe from "axe-core";
 import { parseAllowlist } from "./allowlist.mjs";
-import { blockedTitle, mergedDay, releaseTitle, releaseToken, runTitle, startDemoServer } from "./demo-server.mjs";
+import { blockedTitle, bugTitle, mergedDay, releaseTitle, releaseToken, runTitle, startDemoServer } from "./demo-server.mjs";
 
 const test = base.extend({
   demo: [async ({}, use) => {
@@ -100,15 +100,18 @@ const themes = ["light", "dark"];
 const screens = [
   { name: "sign-in", path: () => "/", ready: "Sign in", public: true },
   { name: "projects", path: () => "/projects", ready: /^acceptance-fixture\/gespann-demo /, role: "link" },
+  { name: "first-run", path: () => "/projects", ready: "Get your first verdict", session: "newcomerSession" },
   { name: "new-project", path: () => "/projects/new", ready: "Add", role: "button" },
   // Opens the Webhook part too, so its layout and contrast are checked with the rest of Setup.
   { name: "project", path: ({ projectId }) => `/projects/${projectId}/setup#webhook`, ready: "acceptance-fixture/gespann-demo" },
   { name: "project-runs", path: ({ projectId }) => `/projects/${projectId}/runs`, ready: new RegExp(runTitle), role: "link" },
   { name: "run", path: ({ runId }) => `/runs/${runId}`, ready: `#41 ${runTitle}` },
   { name: "settings", path: () => "/settings", ready: "Agent" },
+  { name: "agent-access", path: () => "/settings#access", ready: "Agent access" },
   { name: "sandboxes", path: () => "/settings#sandboxes", ready: "Sandboxes" },
   { name: "releases", path: ({ projectId }) => `/projects/${projectId}/releases`, ready: /^What.s new in gespann-demo /, role: "link" },
   { name: "release", path: ({ releaseId }) => `/releases/${releaseId}`, ready: "Title", role: "textbox" },
+  { name: "overview", path: () => "/overview", ready: "Overview" },
   { name: "report", path: ({ projectId }) => `/projects/${projectId}/report?week=${mergedDay}`, ready: "Weekly report" },
   { name: "mail", path: () => "/settings#mail", ready: "Mail" },
   { name: "public-notes", path: () => `/notes/${releaseToken}`, ready: releaseTitle, public: true, server: true },
@@ -162,7 +165,7 @@ for (const screen of screens) {
         await page.setViewportSize({ width, height: width === 375 ? 812 : width === 768 ? 1024 : 1080 });
         await page.clock.setFixedTime(new Date("2026-11-23T12:00:00Z"));
         await page.emulateMedia({ colorScheme: theme });
-        if (!screen.public) await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
+        if (!screen.public) await context.addCookies([{ name: "gs", value: demo[screen.session ?? "session"], url: demo.baseURL }]);
         const response = screen.open ? await screen.open(page, demo) : await page.goto(demo.baseURL + screen.path(demo));
         expect(response.ok()).toBe(true);
         // The app follows the system theme (web/public/theme.js); emulateMedia above is the system.
@@ -175,6 +178,10 @@ for (const screen of screens) {
             await expect(timeline).toContainText("Longest: Test the change");
             await timeline.evaluate((summary) => { summary.closest("details").open = true; });
             await expect(page.getByText("Test the change", { exact: true })).toBeVisible();
+          }
+          if (screen.name === "overview") {
+            await expect(page.getByRole("link", { name: new RegExp(bugTitle) })).toBeVisible();
+            await expect(page.getByRole("heading", { name: "By project" })).toBeVisible();
           }
           if (screen.name === "report") {
             await expect(page.getByText("Most time spent: Test the change (1m 0s)")).toBeVisible();

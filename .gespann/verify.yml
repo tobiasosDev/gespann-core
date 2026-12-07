@@ -321,6 +321,11 @@ flags:
     else
       printf '%s\n' 'Skip the server module Settings section check on this revision.'
     fi
+    if [ "$ACCEPTANCE_MODULE_FIRST_RUN" = 1 ]; then
+      printf '%s\n' 'For Projects onboarding, follow the profile and account instructions in NOTES.md. Use extra-demo and the Onboarding steps controls on /fixture/server-module.'
+    else
+      printf '%s\n' 'Skip the server module onboarding checks on this revision.'
+    fi
     if [ "$ACCEPTANCE_CAPTURE_PROFILES" = 1 ]; then
       printf '%s\n' 'Open /fixture/profiles to switch to Built-in SSH or Built-in Docker at this acceptance URL. Run demo PR #42 in each and play the recording. Use the SSH isolation control to test a sandbox with only the shared display available.'
     else

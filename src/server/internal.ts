@@ -235,6 +235,33 @@ export function orchestratorPresent(db: Db, now = Date.now(), since = -Infinity)
   return Number.isFinite(beat) && beat >= since && now - beat < PRESENT_MS;
 }
 
+/**
+ * A running job whose lease nobody renewed for this long: its orchestrator stopped beating it, and no other
+ * orchestrator took it over (that happens after 60 s, orchestrator `STALE_SECS`).
+ */
+export const STUCK_LEASE_MS = 5 * 60_000;
+
+/** The server's readiness: the database answers, an orchestrator beats, and no running job has a dead lease. */
+export function serverReadiness(db: Db, now = Date.now()): { ok: boolean; database: boolean; orchestrator: boolean; jobs: boolean } {
+  try {
+    db.sql.prepare("select 1").get();
+  } catch {
+    return { ok: false, database: false, orchestrator: false, jobs: false };
+  }
+  let orchestrator = false;
+  let jobs = false;
+  try {
+    orchestrator = orchestratorPresent(db, now);
+    // Uses the jobs_status index; only running rows are read.
+    const cutoff = new Date(now - STUCK_LEASE_MS).toISOString();
+    const stuck = db.sql.prepare("select count(*) as n from jobs where status = 'running' and (heartbeat is null or heartbeat < ?)").get(cutoff) as { n: number };
+    jobs = stuck.n === 0;
+  } catch {
+    return { ok: false, database: false, orchestrator: false, jobs: false };
+  }
+  return { ok: orchestrator && jobs, database: true, orchestrator, jobs };
+}
+
 /** The project owner's Linear key, null without one, or an Error when the stored key no longer opens. */
 function linearKeyOf(d: AppDeps, p: Project): string | Error | null {
   const sealed = d.db.linear(p.owner_id)?.linear_key;
