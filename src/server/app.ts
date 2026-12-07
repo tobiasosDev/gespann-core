@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { html, raw } from "hono/html";
+import { routePath } from "hono/route";
 import { matchesTriggerPath, triggerByMetadata } from "../verify/plan.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { parseProgress } from "../verify/progress.ts";
@@ -1585,7 +1586,15 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.onError((err, c) => {
     const status = err instanceof HttpError ? err.status : err instanceof StaleRunSnapshot ? 409 : err instanceof GrantCheckError ? 503 : 500;
-    if (status === 500) console.error(JSON.stringify({ level: "error", path: c.req.path, message: err.message }));
+    if (status === 500) {
+      console.error(JSON.stringify({ level: "error", path: c.req.path, message: err.message }));
+      const u = (c as Context<Env>).get("user");
+      try {
+        d.module?.serverError?.(err, { route: routePath(c), user: u ? { id: u.id, login: u.login } : null });
+      } catch (e) {
+        console.error(JSON.stringify({ level: "error", at: `${d.module?.name} serverError`, message: e instanceof Error ? e.message : String(e) }));
+      }
+    }
     return c.json({ error: err.message }, status);
   });
   return app;
