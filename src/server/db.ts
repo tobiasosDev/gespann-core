@@ -1,3 +1,4 @@
+import { SIGN_IN_LIMITS, type SignInLimits } from "./config.ts";
 import type { CiDecision } from "./jobs.ts";
 import { evidenceFilter } from "./evidence.ts";
 import { outputFilter } from "../verify/output.ts";
@@ -341,6 +342,9 @@ create table if not exists github_ci_backoff (
 create table if not exists users (
   id integer primary key, github_id integer unique not null, login text not null,
   name text, avatar text, created text not null);
+create table if not exists sign_in_starts (
+  user_id integer not null references users(id) on delete cascade, agent text not null, at text not null);
+create index if not exists sign_in_starts_user on sign_in_starts(user_id, at);
 create table if not exists sessions (
   id text primary key, user_id integer not null references users(id), created text not null, expires text not null);
 create table if not exists user_repos (
@@ -848,14 +852,33 @@ export class Db {
   }
 
   /** Atomically start a device sign-in, or leave the same request waiting for its code. */
-  requestDeviceLogin(userId: number, agent: "codex" | (typeof SIGN_IN_AGENTS)[number]): void {
+  /**
+   * Asks the orchestrator for a device-code sign-in. One already waiting keeps its sign-in and counts nothing.
+   * A new one counts against `limits` across agents; over a limit nothing starts, and the answer says when the
+   * oldest start in that window leaves it (`retryAt`, ISO time).
+   */
+  requestDeviceLogin(userId: number, agent: "codex" | (typeof SIGN_IN_AGENTS)[number], limits: SignInLimits = SIGN_IN_LIMITS): { ok: true } | { ok: false; window: "hour" | "day"; limit: number; retryAt: string } {
     const state = agent === "codex" ? "codex_state" : `${agent}_login_state`;
-    this.run(
-      `update users set ${state} = 'pending', ${agent}_login = null, ${agent}_login_request = ?
-       where id = ? and (${state} is not 'pending' or ${agent}_login_request is null)`,
-      randomBytes(16).toString("hex"),
-      userId,
-    );
+    return this.write(() => {
+      const waiting = this.one(`select 1 from users where id = ? and ${state} is 'pending' and ${agent}_login_request is not null`, userId);
+      if (waiting) return { ok: true as const };
+      const at = Date.now();
+      for (const [window, limit, ms] of [["hour", limits.hour, 3_600_000], ["day", limits.day, 86_400_000]] as const) {
+        if (limit <= 0) continue;
+        // The limit-th newest start in the window: once it is older than the window, one more may start.
+        const nth = this.one<{ at: string }>("select at from sign_in_starts where user_id = ? and at > ? order by at desc limit 1 offset ?", userId, new Date(at - ms).toISOString(), limit - 1);
+        if (nth) return { ok: false as const, window, limit, retryAt: new Date(Date.parse(nth.at) + ms).toISOString() };
+      }
+      this.run(
+        `update users set ${state} = 'pending', ${agent}_login = null, ${agent}_login_request = ?
+         where id = ? and (${state} is not 'pending' or ${agent}_login_request is null)`,
+        randomBytes(16).toString("hex"),
+        userId,
+      );
+      this.run("delete from sign_in_starts where user_id = ? and at < ?", userId, new Date(at - 86_400_000).toISOString());
+      this.run("insert into sign_in_starts (user_id, agent, at) values (?, ?, ?)", userId, agent, new Date(at).toISOString());
+      return { ok: true as const };
+    });
   }
 
   /** The agent of the user's projects can run: Codex connected, or an OpenRouter key and model. */

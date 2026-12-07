@@ -115,6 +115,8 @@ The UI (`gespann serve`):
 | `JIRA_ALLOW_PRIVATE` | `1` lets users connect a Jira in your private network (`10.x`, `192.168.x`, `jira.internal`), also over http. Without it gespann calls Jira only over https at public addresses, so a user cannot point it at your internal services. Set it when your Jira Server or Data Center is reachable only inside your network |
 | `MEDIA_RETENTION_DAYS` | days after a PR is closed without merging until its finished runs' screenshots, recordings and reference images are deleted, including unpublished files; verdicts and checks stay. Default `10`, `off` keeps them |
 | `MEDIA_RETENTION_MERGED_DAYS` | the same for a merged PR, longer so release notes over a quarter still have its screenshots and videos. Default `90`, `off` keeps them. If you set `MEDIA_RETENTION_DAYS=off` before this setting existed, set this one to `off` too |
+| `SIGN_IN_STARTS_PER_HOUR` | how many agent sign-ins (Codex, Copilot, Grok) one user may start in an hour, all agents together. Each starts a short-lived sandbox. Over the limit Settings says when to try again. A sign-in still waiting for its code counts once. Default `5`, `0` turns the hourly limit off |
+| `SIGN_IN_STARTS_PER_DAY` | the same for 24 hours. Default `20`, `0` turns it off |
 | `SERVER_MODULE` | path of a module that adds pages, Settings sections and a say over jobs ([Server module](#server-module)); default: none |
 | `SMTP_URL` | the mail server for gespann's mail ([Mail](#mail)), e.g. `smtps://user:password@smtp.example.com:465`; default: none, mails only go to the log |
 | `MAIL_FROM` | sender of that mail, e.g. `gespann <noreply@example.com>`; required with `SMTP_URL` |

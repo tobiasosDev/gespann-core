@@ -23,7 +23,7 @@ import { accessPending, approvedSaved, managesAccess, savedAccess } from "./acce
 import { legacyWorker, LEGACY_WORKER } from "./worker-protocol.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches, targetsBase } from "./branches.ts";
-import type { Config, GithubApp } from "./config.ts";
+import { type Config, type GithubApp, SIGN_IN_LIMITS } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
 import { attention } from "./attention.ts";
@@ -609,11 +609,20 @@ export function createApp(d: AppDeps): Hono<Env> {
     return c.json({ ok: true });
   });
 
+  // Each sign-in starts a short-lived sandbox: a user may start a few an hour and a day (SIGN_IN_STARTS_PER_*).
+  const startSignIn = (c: Context<Env>, agent: "codex" | (typeof SIGN_IN_AGENTS)[number]) => {
+    const asked = db.requestDeviceLogin(me(c).id, agent, config.signInLimits ?? SIGN_IN_LIMITS);
+    if (asked.ok) return c.json({ ok: true });
+    const minutes = Math.max(1, Math.ceil((Date.parse(asked.retryAt) - Date.now()) / 60_000));
+    const wait = minutes < 90 ? `about ${minutes} minute${minutes === 1 ? "" : "s"}` : `about ${Math.round(minutes / 60)} hours`;
+    c.header("Retry-After", String(minutes * 60));
+    return c.json({ error: `You started ${asked.limit} sign-ins in the last ${asked.window === "hour" ? "hour" : "24 hours"}, the most this instance allows. Try again in ${wait}.` }, 429);
+  };
+
   app.post("/api/settings/codex/login", (c) => {
     if (!orchestratorPresent(db)) throw new HttpError(409, "the orchestrator is not running, and Codex sign-in needs it; try again in a minute");
     // The orchestrator runs the sign-in for every pending user; one already waiting keeps its sign-in.
-    db.requestDeviceLogin(me(c).id, "codex");
-    return c.json({ ok: true });
+    return startSignIn(c, "codex");
   });
 
   app.post("/api/settings/codex/logout", (c) => {
@@ -716,8 +725,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const agent = SIGN_IN_AGENTS.find((a) => a === c.req.param("agent"));
     if (!agent) throw new HttpError(404, "no sign-in for this agent");
     if (!orchestratorPresent(db)) throw new HttpError(409, "the orchestrator is not running, and the sign-in needs it; try again in a minute");
-    db.requestDeviceLogin(me(c).id, agent);
-    return c.json({ ok: true });
+    return startSignIn(c, agent);
   });
 
   app.post("/api/settings/agents/:agent/model", async (c) => {

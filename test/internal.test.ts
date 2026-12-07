@@ -594,6 +594,51 @@ test("host size from settings.orchestrator, Codex sign-in only while the orchest
   assert.deepEqual([db.codex(u.id)?.codex_state, db.codex(u.id)?.codex_login], ["pending", null]);
 });
 
+test("agent sign-ins: a user may start a few an hour and a day across agents, then gets a plain 429", async () => {
+  const { db, u, server } = setup({ env: { SIGN_IN_STARTS_PER_HOUR: "2", SIGN_IN_STARTS_PER_DAY: "3" } });
+  db.createSession("s".repeat(64), u.id);
+  const h = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1" };
+  db.setSetting("orchestrator", JSON.stringify({ kind: "ssh", parallel: 3, why: "", instance: "i-1", beat: new Date().toISOString() }));
+  const login = (path: string) => server.request(`/api/settings/${path}/login`, { method: "POST", headers: h });
+  const starts = () => (db.sql.prepare("select count(*) as n from sign_in_starts where user_id = ?").get(u.id) as { n: number }).n;
+  assert.equal((await login("codex")).status, 200);
+  assert.equal((await login("codex")).status, 200, "a sign-in still waiting keeps its sandbox and counts nothing");
+  assert.equal(starts(), 1);
+  assert.equal((await login("agents/grok")).status, 200, "the limit counts across agents");
+  db.setCodex(u.id, { codex_state: "failed", codex_login: null, codex_login_request: null });
+  const refused = await login("codex");
+  assert.equal(refused.status, 429);
+  assert.match((await refused.json()).error, /^You started 2 sign-ins in the last hour, the most this instance allows\. Try again in about (59|60) minutes\.$/);
+  assert.ok(Number(refused.headers.get("retry-after")) > 3500);
+  assert.equal(db.codex(u.id)?.codex_state, "failed", "nothing started");
+  assert.equal(starts(), 2);
+  // An hour later the hourly window has room again, but the day has only one more.
+  db.sql.prepare("update sign_in_starts set at = ?").run(new Date(Date.now() - 2 * 3_600_000).toISOString());
+  assert.equal((await login("codex")).status, 200);
+  db.setCodex(u.id, { codex_state: "failed", codex_login: null, codex_login_request: null });
+  const daily = await login("codex");
+  assert.equal(daily.status, 429);
+  assert.match((await daily.json()).error, /^You started 3 sign-ins in the last 24 hours, the most this instance allows\. Try again in about 22 hours\.$/);
+  // Starts older than a day no longer count and are dropped.
+  db.sql.prepare("update sign_in_starts set at = ?").run(new Date(Date.now() - 25 * 3_600_000).toISOString());
+  assert.equal((await login("codex")).status, 200);
+  assert.equal(starts(), 1);
+});
+
+test("agent sign-ins: 5 an hour and 20 a day by default, 0 turns a window off", () => {
+  assert.deepEqual(loadConfig({ DATA_DIR: "/tmp/x", SESSION_SECRET: SECRET }).signInLimits, { hour: 5, day: 20 });
+  assert.deepEqual(loadConfig({ DATA_DIR: "/tmp/x", SESSION_SECRET: SECRET, SIGN_IN_STARTS_PER_HOUR: "0", SIGN_IN_STARTS_PER_DAY: "50" }).signInLimits, { hour: 0, day: 50 });
+  assert.throws(() => loadConfig({ DATA_DIR: "/tmp/x", SESSION_SECRET: SECRET, SIGN_IN_STARTS_PER_DAY: "many" }), /SIGN_IN_STARTS_PER_DAY many is not a whole number/);
+  const db = new Db(":memory:");
+  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
+  for (let i = 0; i < 5; i++) {
+    assert.equal(db.requestDeviceLogin(u.id, "codex").ok, true, `start ${i + 1}`);
+    db.setCodex(u.id, { codex_state: "failed", codex_login_request: null });
+  }
+  assert.equal(db.requestDeviceLogin(u.id, "codex").ok, false);
+  assert.equal(db.requestDeviceLogin(u.id, "codex", { hour: 0, day: 0 }).ok, true);
+});
+
 test("Settings: each user's number of jobs at once is the one of the sandbox provider that serves them", () => {
   const providers = [
     { spec: "ssh", kind: "ssh", parallel: 7, why: "32 CPUs", logins: ["tobiasosdev"], default: false },
