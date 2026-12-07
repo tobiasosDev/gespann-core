@@ -19,11 +19,12 @@ struct Fake {
     kills: Mutex<Vec<u64>>,
     calls: Mutex<usize>,
     hang_status: bool,
+    min_poll: Duration,
 }
 
 impl Fake {
     fn new(answers: Vec<Answer>) -> Fake {
-        Fake { answers: Mutex::new(answers.into()), kills: Mutex::new(vec![]), calls: Mutex::new(0), hang_status: false }
+        Fake { answers: Mutex::new(answers.into()), kills: Mutex::new(vec![]), calls: Mutex::new(0), hang_status: false, min_poll: Duration::ZERO }
     }
 
     fn killed(&self) -> Vec<u64> {
@@ -37,6 +38,9 @@ fn st(state: ProcState, exit_code: Option<i32>, stdout: &str, stderr: &str) -> A
 
 #[async_trait]
 impl Sandboxes for Fake {
+    fn min_poll(&self) -> Duration {
+        self.min_poll
+    }
     fn kind(&self) -> &str {
         "fake"
     }
@@ -110,6 +114,20 @@ fn never() -> bool {
 
 fn opts(cancelled: &(dyn Fn() -> bool + Send + Sync), secs: i64) -> WaitOpts<'_> {
     WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::seconds(secs), cancelled, on_tick: None, poll: Duration::from_millis(5), done: None }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_process_waits_only_for_the_providers_minimum() {
+    for minimum in [Duration::ZERO, Duration::from_secs(3)] {
+        let mut fake = Fake::new(vec![st(ProcState::Exited, Some(0), "done", "")]);
+        fake.min_poll = minimum;
+        let mut o = opts(&never, 60);
+        o.poll = Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
+        let r = wait_long(&fake, "box", 7, o).await.unwrap();
+        assert_eq!(r.exit_code, Some(0));
+        assert!((minimum..minimum + Duration::from_millis(10)).contains(&start.elapsed()));
+    }
 }
 
 #[tokio::test]

@@ -286,6 +286,36 @@ test("signed GitHub webhook through the real server and worker", { concurrency: 
   })));
 });
 
+test("a saved verdict reaches GitHub while sandbox cleanup is still running", async (t) => {
+  const release = Promise.withResolvers();
+  let cleaning = false;
+  const w = await world(t, {
+    outcomes: ["PASS"],
+    async barrier(method, path, body) {
+      if (method === "POST" && path.endsWith("/exec") && body.command.includes('rm -rf -- "$d/out"')) {
+        cleaning = true;
+        await release.promise;
+      }
+    },
+  });
+  await w.server();
+  await w.gh.send(w.origin);
+  await w.worker();
+  try {
+    await until(() => cleaning, "sandbox to start clearing proof");
+    // The server's periodic publication retry can also complete the check. The worker must
+    // deliver its own report even if cleanup never responds.
+    const report = w.sql.prepare("select 1 from job_steps where job_id = ? and key = 'report'");
+    await until(() => report.get(w.job().id), "worker to publish during cleanup", 5_000);
+    await until(() => w.gh.history.some((event) => event.conclusion === "success"), "GitHub to receive the verdict", 5_000);
+    await assertVerdict(w, w.run(), "PASS");
+    assert.equal(w.job().status, "running");
+  } finally {
+    release.resolve();
+  }
+  await finishedJob(w);
+});
+
 test("retarget during a test with a delayed webhook and a publication-time outage", async (t) => {
   let unavailable = false;
   const w = await world(t, { outcomes: ["PASS"], hold: [0], pullUnavailable: () => unavailable });
