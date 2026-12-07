@@ -430,9 +430,11 @@ test("a FAIL on a head that passed before is no real bug, also when a later comm
   w.run(1, "a2", IN(2), { judged: pass });
   const now = Date.parse("2026-12-01T00:00:00Z");
   const r = weeklyReport(w.db, { id: w.p, repo: "acme/shop" }, WEEK, now);
-  assert.equal(r.items[0]?.cause, "false_alarm", "the same head passed, so the FAIL was not the head's bug");
+  assert.equal(r.items[0]?.cause, "unclear", "the same head passed, so it is no real bug; no rerun passed, so it is no false alarm either");
   const o = overview(w.db, [{ id: w.p, repo: "acme/shop" }], 2, now);
-  assert.deepEqual([o.totals.causes.real_bug, o.totals.causes.false_alarm, o.latest_bugs.length], [0, 1, 0]);
+  assert.deepEqual([o.totals.causes.real_bug, o.totals.causes.false_alarm, o.latest_bugs.length], [0, 0, 0]);
+  w.run(1, "a1", IN(3), { judged: pass });
+  assert.equal(weeklyReport(w.db, { id: w.p, repo: "acme/shop" }, WEEK, now).items[0]?.cause, "false_alarm", "a rerun of the same head passed afterwards");
 });
 
 test("the overview lists every project counted, also one without a test in the period", () => {

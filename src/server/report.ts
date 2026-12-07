@@ -99,7 +99,8 @@ export type Classifiable = Pick<Run, "id" | "head" | "status" | "outcome" | "con
 /**
  * The cause of one FAIL or BLOCKED verdict, from what gespann knows: its checks and the PR's other runs.
  * `others`: the PR's other runs (not cancelled), oldest first; a real bug needs a later commit that
- * passed while the same head never passed, before or after. In the order of docs/measure.md: real bug,
+ * passed while the same head never passed, before or after; a false alarm needs a rerun of the same
+ * head that passed afterwards. In the order of docs/measure.md: real bug,
  * environment gap, false alarm, other; without evidence for any of them, `unclear`.
  */
 export function causeOf(run: Classifiable, others: Classifiable[]): Pick<Classified, "cause" | "evidence" | "by"> {
@@ -116,7 +117,9 @@ export function causeOf(run: Classifiable, others: Classifiable[]): Pick<Classif
     const c = blocked[0];
     return { cause: "environment_gap", evidence: c ? `the copy lacked what a check needed: ${firstLine(c.fix ?? c.observed)}` : "an issue goal could not be checked in the copy" };
   }
-  if (failed && sameHead) return { cause: "false_alarm", evidence: `the same head passed on a rerun, run #${sameHead.id}`, by: sameHead.id };
+  const rerun = later.find((r) => r.head === run.head && passed(r));
+  if (failed && rerun) return { cause: "false_alarm", evidence: `the same head passed on a rerun, run #${rerun.id}`, by: rerun.id };
+  if (failed && sameHead) return { cause: "unclear", evidence: `the same head passed before, in run #${sameHead.id}, and no rerun passed since` };
   if (!v || j?.problems?.length) return { cause: "other", evidence: j?.problems?.[0] ? `the run broke: ${firstLine(j.problems[0])}` : "the run broke: no verdict" };
   return { cause: "unclear", evidence: later.length ? "no later run passed yet" : "no later run yet: no fix and no rerun" };
 }
