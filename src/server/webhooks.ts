@@ -281,27 +281,24 @@ function opened(d: WebhookDeps, w: StoredWebhook): { url: string; secret: string
   }
 }
 
-/** Deliveries this process may have under way at once; one more is dropped, not queued. */
-export const MAX_OUTSTANDING = 32;
-let outstanding = 0;
+/**
+ * "Send test" deliveries this process has under way at once; one more is refused. Verdicts have no cap here: the
+ * run notice queue (jobs.ts drainRunNotices) bounds them and keeps the rest queued.
+ */
+export const MAX_TESTS = 4;
+let tests = 0;
+
+/** Thrown when "Send test" is refused because MAX_TESTS are under way; nothing was sent or recorded. */
+export class WebhookBusy extends Error {}
 
 /** Sends one event to the project's webhook and records the result. Never throws. */
 export async function sendWebhook(d: WebhookDeps, projectId: number, event: WebhookEvent, s: RunSummary, attempts?: number): Promise<DeliveryResult | null> {
   const w = d.db.webhook(projectId);
   if (!w) return null;
   const o = opened(d, w);
-  const failed = (error: string): DeliveryResult => ({ at: new Date().toISOString(), event, status: 0, ok: false, attempts: 0, error });
-  let result: DeliveryResult;
-  if (!o) result = failed("the webhook cannot be opened with this SESSION_SECRET; add it again");
-  else if (outstanding >= MAX_OUTSTANDING) result = failed("not sent: too many webhook deliveries were under way at once");
-  else {
-    outstanding++;
-    try {
-      result = await deliver(o.url, o.secret, event, s, { ...netOf(d), attempts });
-    } finally {
-      outstanding--;
-    }
-  }
+  const result: DeliveryResult = o
+    ? await deliver(o.url, o.secret, event, s, { ...netOf(d), attempts })
+    : { at: new Date().toISOString(), event, status: 0, ok: false, attempts: 0, error: "the webhook cannot be opened with this SESSION_SECRET; add it again" };
   d.db.noteWebhookDelivery(projectId, JSON.stringify(result));
   if (!result.ok) console.error(JSON.stringify({ level: "error", at: "webhook", project: projectId, event, status: result.status, attempts: result.attempts, message: result.error }));
   return result;
@@ -309,8 +306,14 @@ export async function sendWebhook(d: WebhookDeps, projectId: number, event: Webh
 
 /** "Send test": the newest run with a verdict, or a sample, sent once with event `webhook.test`. */
 export async function testWebhook(d: WebhookDeps, p: Project): Promise<DeliveryResult | null> {
-  const run = d.db.runs(p.id, 20).map((r) => runSummary(r, p, d.config.baseUrl)).find((s) => s !== null);
-  return sendWebhook(d, p.id, "webhook.test", run ?? sampleSummary(p, d.config.baseUrl), 1);
+  if (tests >= MAX_TESTS) throw new WebhookBusy("too many test messages are being sent right now; try again in a minute");
+  tests++;
+  try {
+    const run = d.db.runs(p.id, 20).map((r) => runSummary(r, p, d.config.baseUrl)).find((s) => s !== null);
+    return await sendWebhook(d, p.id, "webhook.test", run ?? sampleSummary(p, d.config.baseUrl), 1);
+  } finally {
+    tests--;
+  }
 }
 
 /** After a run ended: sends it when the project has a webhook and its outcome is one that fires. */

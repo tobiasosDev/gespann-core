@@ -1810,9 +1810,23 @@ export class Db {
     });
   }
 
-  /** Takes the runs waiting to be announced; each is taken by one caller only. */
-  takeRunNotices(): number[] {
-    return this.all<{ run_id: number }>("delete from run_notices where run_id in (select run_id from run_notices order by run_id limit 20) returning run_id").map((row) => row.run_id);
+  /** The oldest runs waiting to be announced, without the ones in `skip` (under way); they stay queued until `doneRunNotice`. */
+  pendingRunNotices(limit: number, skip: ReadonlySet<number> = new Set()): number[] {
+    if (limit <= 0) return [];
+    return this.all<{ run_id: number }>("select run_id from run_notices order by run_id limit ?", limit + skip.size)
+      .map((row) => row.run_id)
+      .filter((id) => !skip.has(id))
+      .slice(0, limit);
+  }
+
+  /** The run was announced (or given up on): it leaves the queue. */
+  doneRunNotice(runId: number): void {
+    this.sql.prepare("delete from run_notices where run_id = ?").run(runId);
+  }
+
+  /** Keeps the newest `max` notices and drops the older ones; returns how many it dropped. */
+  trimRunNotices(max: number): number {
+    return this.all<{ run_id: number }>("delete from run_notices where run_id not in (select run_id from run_notices order by run_id desc limit ?) returning run_id", max).length;
   }
 
   dueRunPublications(): number[] {

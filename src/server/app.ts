@@ -43,7 +43,7 @@ import { LiteError, queueLite, rereadTarget } from "./local.ts";
 import { mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
 import { mountOAuth } from "./oauth.ts";
 import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INFO, KEY_AGENTS } from "./agentkeys.ts";
-import { DEFAULT_OUTCOMES, reachable, saveWebhook, testWebhook, WebhookError, type WebhookOutcome, webhookOutcomes, webhookUrl, webhookView } from "./webhooks.ts";
+import { DEFAULT_OUTCOMES, reachable, saveWebhook, testWebhook, WebhookBusy, WebhookError, type WebhookOutcome, webhookOutcomes, webhookUrl, webhookView } from "./webhooks.ts";
 import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
 import { readPrState } from "./pulls.ts";
@@ -554,6 +554,9 @@ export function createApp(d: AppDeps): Hono<Env> {
     const m = d.module;
     if (!m?.settings) return c.json({ sections: [] });
     try {
+      // A section may list the user's projects (helpers.projects): wait for the same grant refresh the sidebar's
+      // /api/projects starts (one per user at a time, signin.ts), so an expired cache does not hide projects.
+      if (!liteUser) await access(me(c));
       return c.json({ sections: await m.settings({ id: me(c).id, login: me(c).login }) });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1154,8 +1157,12 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/api/projects/:id/webhook/test", async (c) => {
     const p = await project(c, "manage");
     if (!db.webhook(p.id)) throw new HttpError(409, "add a webhook first");
-    const result = await testWebhook({ db, config, fetch: d.fetch, lookup: d.lookup }, p);
-    return c.json({ result });
+    try {
+      return c.json({ result: await testWebhook({ db, config, fetch: d.fetch, lookup: d.lookup }, p) });
+    } catch (err) {
+      if (err instanceof WebhookBusy) return c.json({ error: err.message }, 429);
+      throw err;
+    }
   });
 
   app.post("/api/projects/:id/target-images", async (c) => {

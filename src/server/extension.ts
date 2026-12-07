@@ -169,7 +169,9 @@ export interface ServerModule {
   /**
    * Once per run that ended with an outcome (PASS, FAIL, BLOCKED, SKIP), for a module that notifies people (chat,
    * tickets); also a run the PR's CI ended before any job ran. Not for runs without one (gespann broke off, merge
-   * conflict, cancelled). Not awaited by anything; errors are logged.
+   * conflict, cancelled). Awaited for up to two minutes (jobs.ts RUN_ENDED_MS) before the run leaves the notice
+   * queue, which holds at most 32 runs under way; the rest wait. At least once: after a restart in between it is
+   * called again. Errors are logged, not retried.
    */
   runEnded?(end: ModuleRunEnd): Promise<void> | void;
   /**

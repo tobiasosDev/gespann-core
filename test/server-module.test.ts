@@ -8,6 +8,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { loadServerModule, type ModuleJobEnd, type ServerModule } from "../src/server/extension.ts";
 import type { Github } from "../src/server/github.ts";
+import { seal } from "../src/server/openrouter.ts";
 
 test("SERVER_MODULE loads a module file that gets the environment; none without the variable", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gespann-module-"));
@@ -107,4 +108,45 @@ test("the module's Settings cards come from /api/settings/sections for the signe
   const r = await broken.request("/api/settings/sections", { headers: cookie });
   assert.equal(r.status, 200);
   assert.deepEqual(await r.json(), { sections: [], error: "plans could not load: store is down" });
+});
+
+test("Settings waits for the shared grant refresh, so a manager sees their projects after the cache expired", async () => {
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-module-")), SESSION_SECRET: "test-session-secret" });
+  const db = new Db(":memory:");
+  const u = db.upsertUser({ github_id: 7, login: "tobi", name: null, avatar: null });
+  const repo = { repo_id: 11, installation_id: 9, account: "org", full_name: "org/demo", private: true, default_branch: "main" };
+  const id = db.createProject({ owner_id: u.id, repo: repo.full_name, ...repo });
+  db.createSession("s".repeat(64), u.id);
+  db.setGithubToken(u.id, seal(config.sessionSecret, JSON.stringify({ access: "a", refresh: "r" })));
+  // The cached grant is older than five minutes: Settings must not list from it.
+  db.setRepos(u.id, []);
+  db.sql.prepare("update users set repos_synced = ? where id = ?").run(new Date(Date.now() - 6 * 60_000).toISOString(), u.id);
+  let lists = 0;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const gh = {
+    user: async () => ({ id: 7, login: "tobi", name: null, avatar_url: "" }),
+    userInstallations: async () => [{ id: 9, account: "org" }],
+    userRepos: async () => {
+      lists++;
+      await held;
+      return [{ id: 11, full_name: "org/demo", default_branch: "main", private: true, permissions: { admin: true, push: true } }];
+    },
+  };
+  let helpers!: Parameters<NonNullable<ServerModule["routes"]>>[1];
+  const module: ServerModule = {
+    name: "chat",
+    routes: (_app, h) => (helpers = h),
+    settings: (user) => [{ id: "chat", title: "Chat", rows: helpers.projects(user.id).map((p) => ({ kind: "text" as const, text: p.repo })) }],
+  };
+  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true, module });
+  const cookie = { Cookie: `gs=${"s".repeat(64)}` };
+  const sidebar = server.request("/api/projects", { headers: cookie });
+  const settings = server.request("/api/settings/sections", { headers: cookie });
+  await new Promise((r) => setTimeout(r, 20));
+  release();
+  const [, res] = await Promise.all([sidebar, settings]);
+  assert.deepEqual((await res.json()).sections[0].rows, [{ kind: "text", text: "org/demo" }], "the project shows on the first load");
+  assert.equal(lists, 1, "one refresh, shared with the sidebar's");
+  assert.ok(id);
 });

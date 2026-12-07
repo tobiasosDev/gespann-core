@@ -8,11 +8,11 @@ import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { ModuleRunEnd } from "../src/server/extension.ts";
-import { drainRunNotices } from "../src/server/jobs.ts";
+import { drainRunNotices, MAX_QUEUED_NOTICES, NOTICES_IN_FLIGHT } from "../src/server/jobs.ts";
 import { internalToken } from "../src/server/internal.ts";
 import type { Lookup } from "../src/server/jira.ts";
 import { open } from "../src/server/openrouter.ts";
-import { deliver, MAX_ATTEMPTS, MAX_OUTSTANDING, runSummary, runWebhook, saveWebhook, sendWebhook, signature, webhookOutcomes, webhookUrl, type RunSummary } from "../src/server/webhooks.ts";
+import { deliver, MAX_ATTEMPTS, MAX_TESTS, runSummary, runWebhook, saveWebhook, signature, testWebhook, WebhookBusy, webhookOutcomes, webhookUrl, type RunSummary } from "../src/server/webhooks.ts";
 import { endJob, startJob } from "./jobs.ts";
 
 const SECRET = "webhook-test-session-secret-0123456789abcdef";
@@ -151,26 +151,130 @@ test("retries are bounded, back off, and only for a receiver that is down", asyn
   assert.equal(once.sent.length, 1, "Send test tries once");
 });
 
-test("at most MAX_OUTSTANDING deliveries at once: one more is dropped and recorded, and the slots come back", async () => {
-  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-webhook-")), SESSION_SECRET: SECRET });
-  const db = new Db(":memory:");
+/** A project with a webhook for FAIL, and runs that end with FAIL (each queues a notice). */
+function noticeFixture(file = ":memory:") {
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-webhook-")), SESSION_SECRET: SECRET, BASE_URL: "https://gespann.example" });
+  const db = new Db(file);
   const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
   saveWebhook(db, config, p, HOOK, ["FAIL"], false);
+  const fail = (pr: number) => {
+    const run = db.createRun({ project_id: p, pr, title: "t", head: "a".repeat(40), base: "b".repeat(40), base_ref: "main", token: String(pr).padStart(32, "0") });
+    db.updateRun(run, { status: "done", outcome: "FAIL", verdict: verdict("FAIL") });
+    return run;
+  };
+  return { config, db, p, fail };
+}
+
+const queued = (db: Db) => db.sql.prepare("select count(*) as n from run_notices").get() as { n: number };
+
+test("a notice survives a restart between take and send, and is delivered afterwards", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const file = join(mkdtempSync(join(tmpdir(), "gespann-notice-")), "db.sqlite");
+  const first = noticeFixture(file);
+  const run = first.fail(4);
+  // The first process takes the notice; the receiver never answers before the process dies (a deploy).
+  const hung = (() => new Promise<Response>(() => {})) as unknown as typeof fetch;
+  void drainRunNotices({ db: first.db, config: first.config, fetch: hung, lookup: PUBLIC, sleep: noSleep });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(queued(first.db).n, 1, "taken, not yet deleted");
+  // The next process opens the same database, knowing nothing of the first one's deliveries, and sends it.
+  const db = new Db(file);
+  const r = receiver(204);
+  await drainRunNotices({ db, config: first.config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep });
+  assert.equal(r.sent.length, 1, "delivered after the restart");
+  assert.equal(JSON.parse(String(r.sent[0]!.init.body)).run_url, `https://gespann.example/runs/${run}`);
+  assert.equal(queued(db).n, 0, "done: it leaves the queue");
+});
+
+test("a burst larger than the bound delivers every verdict, at most NOTICES_IN_FLIGHT at once", async () => {
+  const { config, db, fail } = noticeFixture();
+  const runs = Array.from({ length: NOTICES_IN_FLIGHT * 2 + 7 }, (_, i) => fail(100 + i));
+  const sent: string[] = [];
+  let open = 0;
+  let peak = 0;
   let release!: () => void;
-  const held = new Promise<void>((r) => (release = r));
-  const fetchImpl = (async () => {
+  let held = new Promise<void>((r) => (release = r));
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    open++;
+    peak = Math.max(peak, open);
     await held;
+    open--;
+    sent.push(JSON.parse(String(init.body)).run_url);
     return new Response(null, { status: 204 });
   }) as unknown as typeof fetch;
   const deps = { db, config, fetch: fetchImpl, lookup: PUBLIC, sleep: noSleep };
-  const busy = Array.from({ length: MAX_OUTSTANDING }, () => sendWebhook(deps, p, "run.finished", SUMMARY));
-  const dropped = await sendWebhook(deps, p, "run.finished", SUMMARY);
-  assert.deepEqual([dropped?.ok, dropped?.attempts], [false, 0]);
-  assert.match(JSON.parse(db.webhook(p)!.last!).error, /too many/);
+  for (let round = 0; queued(db).n; round++) {
+    assert.ok(round < 10, "the queue drains");
+    const tick = drainRunNotices(deps);
+    await new Promise((r) => setTimeout(r, 10));
+    // The next tick while all slots are busy takes nothing and drops nothing.
+    await drainRunNotices(deps);
+    release();
+    await tick;
+    held = new Promise<void>((r) => (release = r));
+  }
+  assert.equal(peak, NOTICES_IN_FLIGHT);
+  assert.deepEqual(sent.sort(), runs.map((id) => `https://gespann.example/runs/${id}`).sort(), "every verdict once");
+});
+
+test("the drain waits for the module's runEnded, up to its time limit, before the notice leaves the queue", async (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const { config, db, fail } = noticeFixture();
+  fail(4);
+  let finish!: () => void;
+  const module = { name: "chat", runEnded: () => new Promise<void>((r) => (finish = r)) };
+  const r = receiver(204);
+  let done = false;
+  const tick = drainRunNotices({ db, config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep, module }).then(() => (done = true));
+  await new Promise((res) => setTimeout(res, 20));
+  assert.deepEqual([done, queued(db).n], [false, 1], "the module is still posting: the notice stays");
+  finish();
+  await tick;
+  assert.equal(queued(db).n, 0);
+
+  fail(5);
+  await drainRunNotices({ db, config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep, module: { name: "chat", runEnded: () => new Promise<void>(() => {}) }, runEndedMs: 30 });
+  assert.equal(queued(db).n, 0, "a module that never answers is given up on after its limit");
+  assert.ok(logged.mock.calls.some((c) => /chat runEnded.*did not finish within/.test(String(c.arguments[0]))));
+});
+
+test("a test message over its cap is refused while verdicts still go out", async () => {
+  const { config, db, p, fail } = noticeFixture();
+  const sent: string[] = [];
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    const event = new Headers(init.headers).get("x-gespann-event")!;
+    if (event === "webhook.test") await held;
+    sent.push(event);
+    return new Response(null, { status: 204 });
+  }) as unknown as typeof fetch;
+  const deps = { db, config, fetch: fetchImpl, lookup: PUBLIC, sleep: noSleep };
+  const project = db.project(p)!;
+  const tests = Array.from({ length: MAX_TESTS }, () => testWebhook(deps, project));
+  await assert.rejects(testWebhook(deps, project), (err: Error) => err instanceof WebhookBusy && /too many test messages/.test(err.message));
+  fail(4);
+  await drainRunNotices(deps);
+  assert.deepEqual(sent, ["run.finished"], "the verdict went out while the tests hang");
   release();
-  await Promise.all(busy);
-  assert.equal((await sendWebhook(deps, p, "run.finished", SUMMARY))?.ok, true);
+  await Promise.all(tests);
+  assert.equal((await testWebhook(deps, project))?.ok, true, "the slots come back");
+});
+
+test("at most MAX_QUEUED_NOTICES wait: the oldest are dropped with one log line", async (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const { config, db, fail } = noticeFixture();
+  const first = fail(1);
+  // Notices of runs that no longer exist stand in for a receiver that was down for days.
+  db.sql.exec(`pragma foreign_keys = off;
+    insert into run_notices (run_id) with recursive n(i) as (select ${first + 1} union all select i + 1 from n where i < ${first + MAX_QUEUED_NOTICES}) select i from n;
+    pragma foreign_keys = on;`);
+  const r = receiver(204);
+  await drainRunNotices({ db, config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep });
+  assert.equal(r.sent.length, 0, "the oldest, the only real run, was dropped");
+  assert.equal(logged.mock.calls.filter((c) => /dropped the 1 oldest run notices/.test(String(c.arguments[0]))).length, 1);
+  assert.equal(queued(db).n, MAX_QUEUED_NOTICES - NOTICES_IN_FLIGHT, "the rest stay queued");
 });
 
 test("outcomes: default FAIL and BLOCKED, a run fires only for a chosen one", async () => {
@@ -247,8 +351,7 @@ test("every run that ends with an outcome is announced once, also a CI skip or b
   // No outcome, no announcement.
   db.updateRun(newRun(7), { status: "cancelled" });
 
-  drainRunNotices(deps);
-  drainRunNotices(deps);
+  await Promise.all([drainRunNotices(deps), drainRunNotices(deps)]);
   await settle(3);
   assert.deepEqual(ends.map((e) => [e.runId, e.outcome]), [[tested, "FAIL"], [skipped, "SKIP"], [blocked, "BLOCKED"]], "each run once, in order");
   assert.deepEqual(sent, ["FAIL", "SKIP", "BLOCKED"], "the webhook gets each once too");

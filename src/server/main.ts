@@ -55,11 +55,9 @@ export async function serve(): Promise<void> {
   }
   // Runs that ended go to the project webhook and the server module (jobs.ts drainRunNotices), in lite too.
   const announce = () => {
-    try {
-      drainRunNotices({ db, config, module: serverModule });
-    } catch (err) {
+    drainRunNotices({ db, config, module: serverModule }).catch((err: unknown) => {
       console.error(JSON.stringify({ level: "error", at: "announce runs", message: (err as Error).message }));
-    }
+    });
   };
   announce();
   setInterval(announce, 5000).unref();

@@ -48,7 +48,7 @@ X-Gespann-Signature: v1=5d7c…
 |---|---|
 | `version` | The payload's version. Fields are only added within a version; a breaking change gets a new number. |
 | `event` | `run.finished`, or `webhook.test` for **Send test**. A test also carries `"test": true` and the newest run with a verdict, or a sample when there is none. |
-| `delivery` | One id per event. Retries of the same event keep it, so a receiver can drop duplicates. |
+| `delivery` | One id per event. Retries of the same event keep it, so a receiver can drop duplicates. A resend after a restart gets a new one; see [Delivery](#delivery). |
 | `outcome` | `PASS`, `FAIL`, `BLOCKED` or `SKIP`. |
 | `pr.url` | `null` for a local repository (Lite). |
 | `checks` | How many of the tester's checks passed, failed, were blocked or did not apply. |
@@ -91,6 +91,8 @@ createServer((req, res) => {
 - When the receiver cannot be reached, times out, or answers 408, 429 or 5xx, gespann tries again after 2 and then 8 seconds: three tries at most. Other answers are not retried. **Send test** tries once.
 - gespann does not follow redirects. Enter the address the redirect points to.
 - A receiver that is down never holds up or fails the run, its check or its comment.
+- At least once: gespann keeps a finished run in its queue until its delivery is done, so a restart in between sends it again with a new `delivery` id. Treat the run (the id at the end of `run_url`) together with `head` as the key that makes a repeat harmless. While a receiver is down, at most 5,000 finished runs wait; older ones are dropped.
+- **Send test** is refused with "too many test messages" when four are under way on the server at once; try again a minute later.
 - gespann sends only over https and only to public addresses. It checks the address before each delivery and again when it connects, so a name that changes to a private address is refused. On your own instance, `WEBHOOK_ALLOW_PRIVATE=1` allows addresses in your network, also over http ([self-hosting](self-host.md)).
 
 ## For server modules
