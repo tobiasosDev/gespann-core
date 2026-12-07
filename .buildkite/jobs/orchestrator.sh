@@ -73,6 +73,9 @@ wait "$previous_build" || previous_ok=$?
 cat "$previous/build.log"
 if (( previous_ok != 0 )); then echo "^^^ +++"; echo "The previous release did not build."; exit 1; fi
 export TEST_OLD_ORCHESTRATOR="$previous_target/debug/gespann-orchestrator" TEST_OLD_SERVER="$previous_tree"
+# The version matrix (test/process/versions.mjs) reads the same checkout as TEST_OLD_ROOT. Without it its 11
+# mixed-version tests skipped on every build.
+export TEST_OLD_ROOT="$previous_tree"
 echo "+++ tests: ${#binaries[@]} test binaries side by side, then doc tests"
 # cargo test runs one binary after another; the process suites alone take a minute, the rest about as long
 # again. Each binary runs from orchestrator/, as under cargo test, and writes its own log.
