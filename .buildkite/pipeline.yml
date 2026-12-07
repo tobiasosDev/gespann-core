@@ -12,10 +12,42 @@ notify:
     if: build.pull_request.repository.fork != true && build.env("GESPANN_CI_STATUS_IN_BOOTSTRAP") != "1"
 
 steps:
+  # Every step runs in parallel; none waits on another. `ci/core` above reports
+  # the whole build, so each step stays required.
   - key: check
-    label: Audit, lint, typecheck, tests, build, browser
+    label: Audit, secrets, lint, typecheck
     command: .buildkite/jobs/check.sh
+    env:
+      CHECK_PART: checks
+    timeout_in_minutes: 15
+
+  - key: tests
+    label: Tests
+    command: .buildkite/jobs/check.sh
+    env:
+      CHECK_PART: tests
+    timeout_in_minutes: 15
+
+  - key: viewport
+    label: Viewport recording (Xvfb)
+    command: .buildkite/jobs/check.sh
+    env:
+      CHECK_PART: viewport
+    timeout_in_minutes: 15
+
+  - key: browser
+    label: Build, browser layout and accessibility
+    command: .buildkite/jobs/check.sh
+    env:
+      CHECK_PART: browser
     artifact_paths: "test-results/browser/**/*.png"
+    timeout_in_minutes: 15
+
+  - key: package
+    label: Package, install, Docker image, acceptance copy
+    command: .buildkite/jobs/check.sh
+    env:
+      CHECK_PART: package
     timeout_in_minutes: 15
 
   - key: orchestrator
