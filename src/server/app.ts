@@ -1454,14 +1454,15 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!p) return c.text("Not found", 404);
     const path = join(config.dataDir, "runs", String(run.id), file);
     const text = /\.(?:jsonl?|txt|log|diff)$/i.test(file);
-    // The unguessable link is shareable for what the PR comment links: the proof the verdict names, the
-    // recorder's videos and GIF, and the cut-outs of either per screen size. GitHub and Safari on iOS
-    // fetch these without the session cookie. Other originals require a viewer who can read the project.
+    // The unguessable link is shareable for the media the PR comment embeds: the screenshots the verdict
+    // names, the recorder's videos and GIF, and the cut-outs of either per screen size. GitHub and Safari
+    // on iOS fetch these without the session cookie. Text files (verdict.json, logs, the recipe patch) are
+    // never embedded, so they and every other original require a viewer who can read the project.
     const published = judged?.verdict;
     const shown = (name: string) => RECORDED.has(name) || (!!published && [published.proof, ...published.checks.map((c) => c.proof), ...(published.goals ?? []).map((g) => g.proof), ...(published.references ?? []).map((r) => r.proof)].some((names) => names?.includes(name)));
     const cut = sizeOfFile(file);
-    const listed = shown(file) || (!!cut && shown(cut.from));
-    if ((!text && !listed) || trackerTitles(p, run, judged)) {
+    const listed = !text && (shown(file) || (!!cut && shown(cut.from)));
+    if (!listed || trackerTitles(p, run, judged)) {
       const user = c.get("user");
       if (!user || !db.canSee(user.id, p)) return c.text("Not found", 404);
     }

@@ -45,10 +45,12 @@ async function checkDecision(w, run, row, tester = "PASS") {
   const response = await mcp.json();
   assert.deepEqual(response.result?.structuredContent?.decision, decision, JSON.stringify(response));
   if (row === "D-5") {
-    const raw = await fetch(`${w.origin}/proof/${run.token}/tester-verdict.json`);
+    const raw = await fetch(`${w.origin}/proof/${run.token}/tester-verdict.json`, { headers: { cookie: `gs=${w.session}` } });
     assert.equal((await raw.json()).verdict,tester);
   }
-  const file = await fetch(`${w.origin}/proof/${run.token}/verdict.json`);
+  // Text files behind the proof link need a viewer of the project; the link alone does not open them.
+  assert.equal((await fetch(`${w.origin}/proof/${run.token}/verdict.json`)).status, 404);
+  const file = await fetch(`${w.origin}/proof/${run.token}/verdict.json`, { headers: { cookie: `gs=${w.session}` } });
   const document = await file.json();
   assert.equal(document.verdict,run.outcome);
   assert.deepEqual(document.decision,decision);
@@ -311,7 +313,7 @@ for (const [id,fromOld,toOld,key,stage,expected] of [
   const run = await reported(w);
   assert.equal(run.outcome,expected,w.job().log);
   if (key==="finished") assert.equal(run.verdict,before);
-  const published = await (await fetch(`${w.origin}/proof/${run.token}/verdict.json`)).json();
+  const published = await (await fetch(`${w.origin}/proof/${run.token}/verdict.json`, { headers: { cookie: `gs=${w.session}` } })).json();
   assert.equal(published.verdict,run.outcome);
   if (id==="T-7") {
     for (const k of ["a2.merged","a2.keep","base.keep"]) assert.equal(w.sql.prepare("select result from job_steps where key=?").get(k)?.result,"null");

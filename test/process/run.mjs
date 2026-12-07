@@ -209,7 +209,8 @@ async function assertVerdict(w, run, outcome) {
   const proof = await fetch(`${proofUrl}/${w.image}`, { signal: AbortSignal.timeout(waitMs) });
   assert.equal(proof.status, 200);
   assert.deepEqual(Buffer.from(await proof.arrayBuffer()), png);
-  const verdict = await fetch(`${proofUrl}/verdict.json`, { signal: AbortSignal.timeout(waitMs) });
+  assert.equal((await fetch(`${proofUrl}/verdict.json`, { signal: AbortSignal.timeout(waitMs) })).status, 404, "text files need a signed-in viewer");
+  const verdict = await fetch(`${proofUrl}/verdict.json`, { headers: { cookie: `gs=${w.session}` }, signal: AbortSignal.timeout(waitMs) });
   assert.equal(verdict.status, 200);
   assert.deepEqual(await verdict.json(), { ...stored.verdict, decision: stored.decision });
   return expected;

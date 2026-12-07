@@ -1004,10 +1004,39 @@ test("an old worker's stored evidence uses the owning project's current secret a
   writeFileSync(join(dir, "verdict.json"), JSON.stringify({ summary: value, verdict: "PASS" }));
   db.updateRun(run, { files: JSON.stringify(["verdict.json", "private.png"]) });
   const proof = `/proof/${"0".repeat(32)}`;
-  const text = await (await server.request(`${proof}/verdict.json`)).json();
+  const u = db.user(db.project(p)!.owner_id)!;
+  db.setRepos(u.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.createSession("s".repeat(64), u.id);
+  const text = await (await server.request(`${proof}/verdict.json`, { headers: { Cookie: `gs=${"s".repeat(64)}` } })).json();
   assert.equal(text.verdict, "PASS");
   assert.match(text.summary, /redacted run credential/);
   assert.equal((await server.request(`${proof}/private.png`)).status, 404);
+});
+
+test("text files behind a proof link need a viewer who can read the project; only embedded media are public", async () => {
+  const { db, u, run, config, server } = setup();
+  const judged = judge(JSON.stringify({
+    verdict: "PASS", summary: "Works",
+    checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: ["a.png", "pay.log"] }], proof: ["a.png", "notes.txt"],
+  }), () => true);
+  const text = ["verdict.json", "progress.jsonl", "pay.log", "notes.txt", "recipe-patch.diff"];
+  db.updateRun(run, { status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(["a.png", ...text]) });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  for (const f of ["a.png", ...text]) writeFileSync(join(dir, f), f.endsWith(".json") ? "{}" : "line");
+  const proof = `/proof/${"0".repeat(32)}`;
+  assert.equal((await server.request(`${proof}/a.png`)).status, 200, "the screenshot the comment embeds");
+  for (const f of text) assert.equal((await server.request(`${proof}/${f}`)).status, 404, `${f} without a session`);
+  const stranger = db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
+  db.createSession("e".repeat(64), stranger.id);
+  for (const f of text) assert.equal((await server.request(`${proof}/${f}`, { headers: { Cookie: `gs=${"e".repeat(64)}` } })).status, 404, `${f} for someone who cannot read the project`);
+  db.setRepos(u.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.createSession("s".repeat(64), u.id);
+  for (const f of text) {
+    const res = await server.request(`${proof}/${f}`, { headers: { Cookie: `gs=${"s".repeat(64)}` } });
+    assert.equal(res.status, 200, `${f} for the project's owner`);
+    assert.equal(res.headers.get("cache-control"), "private, no-store");
+  }
 });
 
 test("the proof link serves what the PR comment links without a session, as GitHub and Safari on iOS fetch it", async () => {
@@ -1045,7 +1074,10 @@ test("the proof link serves what the PR comment links without a session, as GitH
 });
 
 test("old proof names containing an issued value have a stable downloadable alias", async () => {
-  const { db, p, run, config, server } = setup();
+  const { db, u, p, run, config, server } = setup();
+  db.setRepos(u.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.createSession("s".repeat(64), u.id);
+  const signedIn = { headers: { Cookie: `gs=${"s".repeat(64)}` } };
   const value = "synthetic-filename-value";
   const file = value + ".json";
   db.setAccessKey(p, "TEST_SERVICE", seal(config.sessionSecret, value), "test");
@@ -1056,8 +1088,9 @@ test("old proof names containing an issued value have a stable downloadable alia
   const alias = db.evidence(run)(file);
   assert.match(alias, /^proof-[0-9a-f]{24}\.json$/);
   const proof = `/proof/${"0".repeat(32)}`;
-  assert.equal((await server.request(`${proof}/${file}`)).status, 404);
-  const answer = await server.request(`${proof}/${alias}`);
+  assert.equal((await server.request(`${proof}/${file}`, signedIn)).status, 404);
+  assert.equal((await server.request(`${proof}/${alias}`)).status, 404, "a text file needs a signed-in viewer");
+  const answer = await server.request(`${proof}/${alias}`, signedIn);
   assert.equal(answer.status, 200);
   assert.doesNotMatch(await answer.text(), /synthetic-filename-value/);
 });
