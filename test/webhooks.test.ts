@@ -187,6 +187,28 @@ test("a notice survives a restart between take and send, and is delivered afterw
   assert.equal(queued(db).n, 0, "done: it leaves the queue");
 });
 
+test("a failed read or delete keeps the notice and frees its slot for the next tick", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const f = noticeFixture(join(mkdtempSync(join(tmpdir(), "gespann-notice-")), "db.sqlite"));
+  f.fail(4);
+  const r = receiver(204);
+  const deps = { db: f.db, config: f.config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep };
+  const read = t.mock.method(f.db, "run_", () => {
+    throw new Error("database is locked");
+  });
+  await drainRunNotices(deps);
+  assert.deepEqual([r.sent.length, queued(f.db).n], [0, 1], "not read: nothing sent, still queued");
+  read.mock.restore();
+  const done = t.mock.method(f.db, "doneRunNotice", () => {
+    throw new Error("database is locked");
+  });
+  await drainRunNotices(deps);
+  assert.deepEqual([r.sent.length, queued(f.db).n], [1, 1], "sent, not acknowledged");
+  done.mock.restore();
+  await drainRunNotices(deps);
+  assert.deepEqual([r.sent.length, queued(f.db).n], [2, 0], "the slot was free: sent again and acknowledged");
+});
+
 test("a burst larger than the bound delivers every verdict, at most NOTICES_IN_FLIGHT at once", async () => {
   const { config, db, fail } = noticeFixture();
   const runs = Array.from({ length: NOTICES_IN_FLIGHT * 2 + 7 }, (_, i) => fail(100 + i));

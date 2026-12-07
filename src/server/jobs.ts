@@ -714,8 +714,8 @@ const underWay = new WeakMap<Db, Set<number>>();
  * Announces each run that ended with an outcome to the project webhook and the server module: from the outcome
  * the database committed (trigger queue_run_notice), so a run CI ended before any job ran counts too. At least
  * once: a notice leaves the queue only after the webhook's tries and the module's `runEnded` finished, so a restart
- * in between sends it again. At most NOTICES_IN_FLIGHT at once; the rest wait for the next tick, never dropped
- * for capacity. Resolves when the runs it took are done; the caller need not wait.
+ * in between sends it again. At most NOTICES_IN_FLIGHT at once; the rest wait for the next tick; only beyond
+ * MAX_QUEUED_NOTICES waiting are the oldest dropped. Resolves when the runs it took are done; the caller need not wait.
  */
 export async function drainRunNotices(d: WebhookDeps & { module?: ServerModule | null; runEndedMs?: number }): Promise<void> {
   const dropped = d.db.trimRunNotices(MAX_QUEUED_NOTICES);
@@ -725,10 +725,14 @@ export async function drainRunNotices(d: WebhookDeps & { module?: ServerModule |
   const tasks: Promise<void>[] = [];
   for (const id of d.db.pendingRunNotices(NOTICES_IN_FLIGHT - announcing.size, announcing)) {
     announcing.add(id);
-    tasks.push(announce(d, id).finally(() => {
-      d.db.doneRunNotice(id);
-      announcing!.delete(id);
-    }));
+    // The notice leaves the queue only when the announcement went through; a failed read or delete keeps it
+    // for the next tick. The slot is freed either way.
+    tasks.push(
+      announce(d, id)
+        .then(() => d.db.doneRunNotice(id))
+        .catch((err: unknown) => console.error(JSON.stringify({ level: "error", at: "announce runs", run: id, message: errText(err) })))
+        .finally(() => announcing!.delete(id)),
+    );
   }
   await Promise.all(tasks);
 }
