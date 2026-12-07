@@ -4,7 +4,7 @@ import { createElement as h } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer, type ViteDevServer } from "vite";
 import type { ProjectRow } from "../web/src/api.ts";
-import { firstRunSteps } from "../web/src/firstRun.ts";
+import { codingAgentStep, firstRunSteps, moduleStepState } from "../web/src/firstRun.ts";
 
 let vite: ViteDevServer;
 // Loaded through Vite at runtime; the root tsconfig does not compile JSX, so the modules stay untyped here.
@@ -107,4 +107,33 @@ test("the project furthest along leads: testing first, then paused, setting up, 
   assert.equal(firstRunSteps(true, true, [failed, running, paused]).lead, paused);
   assert.equal(firstRunSteps(true, true, [failed, running]).lead, running);
   assert.equal(firstRunSteps(true, true, [failed]).lead, failed);
+});
+
+test("the coding-agent step opens once a repository is added and is done once an agent is connected; it never holds up testing", () => {
+  assert.equal(codingAgentStep(false, undefined), "later");
+  assert.equal(codingAgentStep(false, project("running")), "now");
+  assert.equal(codingAgentStep(true, undefined), "done");
+  assert.deepEqual(firstRunSteps(true, true, [project("ready", 0)]).states[4], "now", "testing is open without a coding agent");
+});
+
+test("a module's step (e.g. a plan) opens once the GitHub App is installed", () => {
+  assert.equal(moduleStepState(false, false), "later");
+  assert.equal(moduleStepState(false, true), "now");
+  assert.equal(moduleStepState(true, false), "done");
+});
+
+test("the checklist shows a module's step after the GitHub App and the coding-agent step before testing", async () => {
+  const out = text(
+    await newUserProjects({
+      ...base,
+      "/settings": { status: 200, body: { agent: "codex", codex: { state: "connected" }, keyAgents: [] } },
+      "/repos": { status: 200, body: { groups: [{ account: "acme", repos: [] }] } },
+      "/first-run": { status: 200, body: { steps: [{ id: "plan", title: "Choose a plan", text: "Private repositories need a plan.", done: false, action: { label: "Choose a plan", href: "/settings#plan" } }] } },
+      "/tokens": { status: 200, body: { tokens: [], mcpUrl: "https://gespann.example/mcp" } },
+    }),
+  );
+  const order = ["Install the GitHub App", "Choose a plan", "Add a repository", "set up a copy", "Connect your coding agent", "Test a pull request"].map((t) => out.indexOf(t));
+  assert.ok(order.every((i) => i >= 0), out);
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+  assert.match(out, /Private repositories need a plan/);
 });

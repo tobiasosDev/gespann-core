@@ -81,11 +81,13 @@ const themes = ["light", "dark"];
 const screens = [
   { name: "sign-in", path: () => "/", ready: "Sign in", public: true },
   { name: "projects", path: () => "/projects", ready: /^acceptance-fixture\/gespann-demo /, role: "link" },
+  { name: "first-run", path: () => "/projects", ready: "Get your first verdict", session: "newcomerSession" },
   { name: "new-project", path: () => "/projects/new", ready: "Add", role: "button" },
   { name: "project", path: ({ projectId }) => `/projects/${projectId}/setup`, ready: "acceptance-fixture/gespann-demo" },
   { name: "project-runs", path: ({ projectId }) => `/projects/${projectId}/runs`, ready: new RegExp(runTitle), role: "link" },
   { name: "run", path: ({ runId }) => `/runs/${runId}`, ready: `#41 ${runTitle}` },
   { name: "settings", path: () => "/settings", ready: "Agent" },
+  { name: "agent-access", path: () => "/settings#access", ready: "Agent access" },
   { name: "sandboxes", path: () => "/settings#sandboxes", ready: "Sandboxes" },
   { name: "releases", path: ({ projectId }) => `/projects/${projectId}/releases`, ready: /^What.s new in gespann-demo /, role: "link" },
   { name: "release", path: ({ releaseId }) => `/releases/${releaseId}`, ready: "Title", role: "textbox" },
@@ -142,7 +144,7 @@ for (const screen of screens) {
         await page.setViewportSize({ width, height: width === 375 ? 812 : width === 768 ? 1024 : 1080 });
         await page.clock.setFixedTime(new Date("2026-11-23T12:00:00Z"));
         await page.emulateMedia({ colorScheme: theme });
-        if (!screen.public) await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
+        if (!screen.public) await context.addCookies([{ name: "gs", value: demo[screen.session ?? "session"], url: demo.baseURL }]);
         const response = screen.open ? await screen.open(page, demo) : await page.goto(demo.baseURL + screen.path(demo));
         expect(response.ok()).toBe(true);
         // The app follows the system theme (web/public/theme.js); emulateMedia above is the system.

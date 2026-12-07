@@ -191,12 +191,21 @@ claude mcp add --transport http gespann https://app.gespann.app/mcp   # then /mc
 codex mcp add gespann --url https://app.gespann.app/mcp && codex mcp login gespann
 ```
 
-Sign in once in the browser (OAuth), or use a token from **Settings → Agent access**.
+Cursor reads remote MCP servers from `.cursor/mcp.json` in your project, or `~/.cursor/mcp.json` for every project:
+
+```json
+{ "mcpServers": { "gespann": { "url": "https://app.gespann.app/mcp" } } }
+```
+
+Any other MCP client connects to the same URL over Streamable HTTP. It signs in with OAuth 2.1 (dynamic client registration, PKCE), or sends a token as `Authorization: Bearer <token>`.
+
+Sign in once in the browser (OAuth), or use a token from **Settings → Agent access**. The first-run checklist on **Projects** links there too.
 
 What the agent can do:
 
 - **Read** every run's result.
 - **Rerun** a PR, e.g. after a run failed on something outside the PR. At most 3 runs of the same commit.
+- **Wait without `gh`:** while a run is queued or running, `get_run` returns `wait` with how long this project's runs usually take and when to ask again. A host with its own PR watcher uses that instead.
 - **Follow the `gespann` skill:** after a PR it waits for the result, fixes what the tester found, and shows you the result with the tester's screenshots in the chat, so you do not have to open GitHub. The skill comes over the MCP skills extension, or as the resource `skill://gespann/SKILL.md` for other clients.
 - **Set gespann up:** ask it to "set up gespann for this repo". It calls `setup_status` and follows the next step: it sends you the link that installs the GitHub App, signs in your tester (Codex, Copilot or Grok) with a link and code you confirm in the browser, adds the repository, follows the preparation and, once the copy runs, turns on PR testing.
 

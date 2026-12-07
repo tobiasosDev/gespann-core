@@ -7,6 +7,7 @@
 - A committed `.gespann/` recipe is tested at the PR's revision. ([#104](https://github.com/tobiasosDev/gespann-core/pull/104))
 - Jira-linked Confluence pages can provide the tester's specification. ([#101](https://github.com/tobiasosDev/gespann-core/pull/101))
 - Runs prepare proof more quickly when repair is needed and refresh Codex sign-ins earlier. ([#105](https://github.com/tobiasosDev/gespann-core/pull/105))
+- The first-run checklist adds a step to connect your coding agent over MCP (now with Cursor and any MCP client), a server module can add steps such as a plan, `get_run` says when to ask again, and an optional `SUPPORT_EMAIL` shows where to get help.
 - The GitHub App private key is encrypted at rest. Orchestrator connections use post-quantum key exchange. Failed early Codex refreshes back off. ([#107](https://github.com/tobiasosDev/gespann-core/pull/107), [#106](https://github.com/tobiasosDev/gespann-core/pull/106), [#108](https://github.com/tobiasosDev/gespann-core/pull/108))
 
 ## 0.3.1

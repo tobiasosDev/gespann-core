@@ -17,6 +17,13 @@ export type CodexState = "none" | "pending" | "connected" | "failed";
  */
 export type AgentProvider = "codex" | "openrouter" | KeyAgent;
 export const AGENT_PROVIDERS: readonly AgentProvider[] = ["codex", "openrouter", ...KEY_AGENTS];
+/** Each tester's name as users see it. */
+export const TESTER_NAMES: Record<AgentProvider, string> = { codex: "Codex (ChatGPT plan)", openrouter: "Codex on OpenRouter", claude: "Claude Code", copilot: "GitHub Copilot", grok: "Grok" };
+/** Every tester by name: "A, B or C". */
+export const testerList = () => {
+  const names = AGENT_PROVIDERS.map((p) => TESTER_NAMES[p]);
+  return `${names.slice(0, -1).join(", ")} or ${names.at(-1)}`;
+};
 
 /** SQL over `users`: the agent can run, on the provider the user chose. The orchestrator's db.rs has the same. */
 export const AGENT_READY =
@@ -1941,6 +1948,17 @@ export class Db {
   }
 
   /** How often this PR head was tested or queued, superseded runs not counted. */
+  /** Minutes from queued to finished of the project's last `limit` finished runs, newest first. */
+  runMinutes(projectId: number, limit = 20): number[] {
+    return this.all<{ m: number }>(
+      "select (julianday(finished) - julianday(created)) * 1440 m from runs where project_id = ? and status = 'done' and finished is not null order by id desc limit ?",
+      projectId,
+      limit,
+    )
+      .map((r) => Number(r.m))
+      .filter((m) => Number.isFinite(m) && m >= 0);
+  }
+
   runsAtHead(projectId: number, pr: number, head: string): number {
     return this.one<{ n: number }>("select count(*) n from runs where project_id = ? and pr = ? and head = ? and status != 'cancelled'", projectId, pr, head)?.n ?? 0;
   }

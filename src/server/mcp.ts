@@ -9,7 +9,7 @@ import { sizeOfFile } from "../verify/sizes.ts";
 import { parseRecipe } from "../verify/recipe.ts";
 import { preExisting, untestedFlagFix, type Judged } from "../verify/verdict.ts";
 import { CLIP, conflictNote, FORK_FAKES, RECIPE_PATCH } from "./comment.ts";
-import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS } from "./db.ts";
+import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS, TESTER_NAMES } from "./db.ts";
 import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
 import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
@@ -230,7 +230,6 @@ function mergeGate(d: McpDeps, p: Project, run: Run) {
 
 const SIGN_IN_TESTERS = ["codex", ...SIGN_IN_AGENTS] as const;
 type SignInTester = (typeof SIGN_IN_TESTERS)[number];
-const TESTER_NAMES: Record<AgentProvider, string> = { codex: "Codex (ChatGPT plan)", openrouter: "Codex on OpenRouter", claude: "Claude Code", copilot: "GitHub Copilot", grok: "Grok" };
 const REPOS_NOTE = "After the app is installed on more repositories, GitHub sends the person back to gespann, whose sign-in reads the repository list again; repository access is also checked at least every five minutes while in use.";
 const SETUP_LOG_LINES = 60;
 
@@ -402,7 +401,7 @@ const TOOLS: Tool[] = [
     name: "get_run",
     title: "Get run",
     description:
-      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, which records gespann's repair wrote straight into the copy for the test (data_set_up: what and where its shape comes from), the issues to act on, and show_user: up to three screenshot URLs with what the tester saw, the video and the run page, to show the user. Give run_id, or repo and pr for the newest run of that pull request.",
+      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, which records gespann's repair wrote straight into the copy for the test (data_set_up: what and where its shape comes from), the issues to act on, wait while it is queued or running (how long this project's runs usually take and when to ask again), and show_user: up to three screenshot URLs with what the tester saw, the video and the run page, to show the user. Give run_id, or repo and pr for the newest run of that pull request.",
     inputSchema: {
       type: "object",
       properties: { run_id: { type: "integer" }, repo: { type: "string", description: "owner/repo or project id" }, pr: { type: "integer", minimum: 1 } },
@@ -416,6 +415,7 @@ const TOOLS: Tool[] = [
         ...runRow(d, run),
         repo: project.repo,
         started: run.started,
+        ...(run.status === "queued" || run.status === "running" ? { wait: waitHint(d.db.runMinutes(project.id), run) } : {}),
         spans: runSpans(d.db, run.id),
         merge_gate: mergeGate(d, project, run),
         verdict_written: judged?.verdict?.verdict ?? null,
@@ -787,10 +787,33 @@ function uncommittedNote(t: { uncommitted: number; checkedOut: string | null; br
   return `The work tree has ${t.uncommitted} uncommitted or untracked file(s)${where}. They are not tested: only commits are. Commit them and call verify again if they belong to the change.`;
 }
 
+/** A run whose project has no finished runs yet: what runs usually take, in minutes. */
+const USUAL_RANGE = "15 to 40";
+
+/**
+ * How long to wait before asking get_run again, from the project's own finished runs (median, queued to finished).
+ * Only for a run that is queued or running.
+ */
+export function waitHint(minutes: number[], run: Pick<Run, "status" | "created">, now = Date.now(), call = "get_run") {
+  if (run.status !== "queued" && run.status !== "running") return null;
+  const sorted = [...minutes].sort((a, b) => a - b);
+  const usual = sorted.length >= 3 ? Math.round((sorted[Math.floor((sorted.length - 1) / 2)]! + sorted[Math.floor(sorted.length / 2)]!) / 2) : null;
+  const elapsed = Math.max(0, Math.round((now - Date.parse(run.created)) / 60_000));
+  const left = usual === null ? null : usual - elapsed;
+  const askAgain = left === null ? 5 : Math.min(10, Math.max(3, Math.ceil(left)));
+  return {
+    usual_minutes: usual,
+    elapsed_minutes: elapsed,
+    ask_again_in_minutes: askAgain,
+    how: `${usual === null ? `Runs usually take ${USUAL_RANGE} minutes.` : `This project's runs usually take about ${usual} minutes.`} If your host wakes you when the PR's checks change, use that and do not poll. Otherwise wait ${askAgain} minutes, then call ${call} once. Keep each wait shorter than your command timeout.`,
+  };
+}
+
 function nextSteps(d: McpDeps, p: Project, run: Run): string {
   const first = p.setup !== "ready" ? " On a first run, gespann uses the committed recipe if present. Generating a missing recipe can take up to two hours." : "";
   const waiting = d.orchestratorUp && !d.orchestratorUp() ? " The orchestrator is not running right now: the run waits in the queue until it is (gespann lite status)." : "";
-  return `Call get_run with run_id ${run.id} every few minutes until status is done or failed, then act on its issues.${first}${waiting} Run page: ${runUrl(d, run)}`;
+  const wait = waitHint(d.db.runMinutes(p.id), run, Date.now(), `get_run with run_id ${run.id}`);
+  return `${wait ? wait.how : `Call get_run with run_id ${run.id} to read the result.`} Act on its issues when status is done or failed.${first}${waiting} Run page: ${runUrl(d, run)}`;
 }
 
 /** Errors from reading the repository are the calling agent's to fix. */

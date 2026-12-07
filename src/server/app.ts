@@ -25,7 +25,7 @@ import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches, targetsBase } from "./branches.ts";
 import { type Config, type GithubApp, SIGN_IN_LIMITS } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
-import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User, WEBHOOK_KEEP_DAYS } from "./db.ts";
+import { AGENT_PROVIDERS, type Db, testerList, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User, WEBHOOK_KEEP_DAYS } from "./db.ts";
 import { attention } from "./attention.ts";
 import { RECORDED } from "./comment.ts";
 import { sizeOfFile } from "../verify/sizes.ts";
@@ -34,7 +34,7 @@ import { renderScan, type Scan, scanDiff } from "./scan.ts";
 import { APPROVE, applyGate, approve, GATE_LABEL, gated, matchesPull, neutralizeObsoleteCheck, offTarget, reconcileGateReleases, refreshComment, releaseAll, trackerTitles, withPrLock } from "./gate.ts";
 import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tracker-policy.ts";
 import { appManifest, CHECK_NAME, convertManifest, Github, githubUnavailable, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
-import { capFor, type ServerModule } from "./extension.ts";
+import { capFor, firstRunFor, type ServerModule, supportEmail } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, servesMacos, unservedBy } from "./internal.ts";
 import { completeRead, publishRun, unreadCiSkip } from "./jobs.ts";
@@ -76,6 +76,8 @@ const CODEX_MODELS: {
 ];
 
 /** A model slug: Codex's own (`gpt-6.2-sol`) or OpenRouter's (`anthropic/claude-x`). */
+/** Why a job that needs the tester cannot start yet, naming every tester there is. */
+const CONNECT_TESTER = `connect a tester in Settings first: ${testerList()}`;
 const MODEL_RE = /^[A-Za-z0-9._:/-]{1,160}$/;
 const MODEL_HINT = "model: letters, digits, . _ : / - only";
 
@@ -448,7 +450,8 @@ export function createApp(d: AppDeps): Hono<Env> {
     // An instance that sends mail asks a user without an address for one, once, right after sign-in.
     const askEmail = !!u && !!d.mailer?.sends && !u.email && !u.email_pending;
     const signIn = d.githubReady() ? methods.map((m) => ({ id: m.id, label: m.label })) : [];
-    return c.json({ user: u ? { login: u.login, avatar: u.avatar } : null, githubReady: d.githubReady(), installUrl, ...(config.lite ? { lite: true } : {}), links: u ? (d.module?.links ?? []) : [], askEmail, signIn });
+    const support = config.supportEmail ?? supportEmail(d.module?.support);
+    return c.json({ user: u ? { login: u.login, avatar: u.avatar } : null, githubReady: d.githubReady(), installUrl, ...(config.lite ? { lite: true } : {}), links: u ? (d.module?.links ?? []) : [], askEmail, signIn, ...(support ? { support } : {}) });
   });
 
   app.post("/api/logout", (c) => {
@@ -541,6 +544,12 @@ export function createApp(d: AppDeps): Hono<Env> {
     const t = readConfirmToken(config.sessionSecret, c.req.query("t") ?? "");
     if (!t || !db.confirmEmail(t.userId, t.email)) return c.redirect("/settings?email=stale#mail");
     return c.redirect("/settings?email=confirmed#mail");
+  });
+
+  // The server module's first-run steps (e.g. a plan). A module that fails costs only its own steps.
+  app.get("/api/first-run", async (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json({ steps: await firstRunFor(d.module, { id: me(c).id, login: me(c).login }) });
   });
 
   // The server module's cards. A module that fails costs only its own cards, not the page.
@@ -967,7 +976,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.post("/api/projects/:id/suggest", async (c) => {
     const p = await project(c, "manage");
-    if (!agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
+    if (!agentReady(p.owner_id)) throw new HttpError(409, CONNECT_TESTER);
     if (!db.jobs(p.id).some((j) => j.kind === "suggest" && (j.status === "queued" || j.status === "running"))) db.enqueue(p.id, "suggest");
     return c.json({ ok: true });
   });
@@ -1073,7 +1082,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.post("/api/projects/:id/setup", async (c) => {
     const p = await project(c, "manage");
-    if (!agentReady(p.owner_id)) throw new HttpError(409, "connect Codex or OpenRouter in Settings first");
+    if (!agentReady(p.owner_id)) throw new HttpError(409, CONNECT_TESTER);
     // A manager's setup approves its list while none is approved yet (docs/access.md#who-approves-the-list); any
     // other setup proposes.
     if (p.setup !== "running" && p.setup !== "queued") db.startSetup(p.id, managesAccess(db, p, me(c).id) ? me(c).id : null);
@@ -1252,7 +1261,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/api/releases/:rid/write", async (c) => {
     const body = await c.req.json<{ instructions?: unknown }>().catch(() => ({}) as Record<string, unknown>);
     const { r, p } = await releaseOf(c, "run");
-    if (!agentReady(p.owner_id)) throw new HttpError(409, "connect an agent in Settings first");
+    if (!agentReady(p.owner_id)) throw new HttpError(409, CONNECT_TESTER);
     if (writing(r).writing) return c.json({ ok: true });
     if (typeof body.instructions === "string") db.updateRelease(r.id, { instructions: body.instructions.trim().slice(0, LIMITS.instructions) });
     startWriting(p, r);

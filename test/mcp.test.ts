@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
-import { Db } from "../src/server/db.ts";
+import { Db, testerList } from "../src/server/db.ts";
+import { waitHint } from "../src/server/mcp.ts";
+import { SKILL_MD } from "../src/server/skill.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
 
 const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0f01f0005000201a5f3d2b50000000049454e44ae426082", "hex");
@@ -829,4 +831,23 @@ test("MCP get_run exposes recipe_patch and blocked gap, and get_run_file serves 
   assert.equal(httpRes.status, 200);
   assert.match(httpRes.headers.get("content-type") ?? "", /^text\/plain/);
   assert.equal(await httpRes.text(), patch);
+});
+
+test("get_run's wait: this project's usual run time and when to ask again, without gh", () => {
+  const now = Date.parse("2026-12-07T12:00:00Z");
+  const created = new Date(now - 10 * 60_000).toISOString();
+  assert.equal(waitHint([20], { status: "done", created }, now), null, "only while queued or running");
+  const none = waitHint([], { status: "running", created }, now)!;
+  assert.deepEqual([none.usual_minutes, none.elapsed_minutes, none.ask_again_in_minutes], [null, 10, 5]);
+  assert.match(none.how, /usually take 15 to 40 minutes/);
+  const known = waitHint([30, 25, 35, 28], { status: "running", created }, now)!;
+  assert.deepEqual([known.usual_minutes, known.ask_again_in_minutes], [29, 10], "median 29, 19 left: ask again in at most 10");
+  assert.equal(waitHint([12, 12, 12], { status: "running", created }, now)!.ask_again_in_minutes, 3, "nearly done: at least 3");
+  assert.doesNotMatch(known.how, /gh /);
+  assert.doesNotMatch(SKILL_MD, /gh pr checks/);
+  assert.match(SKILL_MD, /ask_again_in_minutes/);
+});
+
+test("the tester list names every tester, so errors never leave one out", () => {
+  assert.equal(testerList(), "Codex (ChatGPT plan), Codex on OpenRouter, Claude Code, GitHub Copilot or Grok");
 });
