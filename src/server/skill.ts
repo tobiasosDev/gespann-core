@@ -34,10 +34,12 @@ Opening a PR or pushing to it starts a gespann run (the check \`gespann/verify\`
 
 Read \`outcome\` and \`issues\` from \`get_run\`. Look at gespann's own problems first: \`verdict_rejected\` (the tester wrote no valid verdict, so the run counts as FAIL) and \`run_error\` (gespann failed) are not bugs anyone saw in the app. Do not change product code for them: call \`rerun\` once when the cause looks transient, otherwise report the text. A \`run_note\` is context only.
 
-- **PASS**: go to step 3.
+- **PASS**: go to step 3. If \`get_run\` includes \`recipe_patch\`, gespann patched \`.gespann/\` for this run only to unblock a check: read \`recipe-patch.diff\` with \`get_run_file\` and commit the recipe fix to the PR (or tell the user) so future runs do not hit the same gap.
 - **FAIL** (\`check_failed\`, \`goal_missed\`, \`target_missed\`): the tester saw the change not work, or not look like the target image in the PR or its issue (its \`proof\` names the target first, then the copy's screenshot). Read \`observed\`; when the text is not enough, look at the screenshot with \`get_run_file\`. Fix the cause in the product code, run the repo's own checks and push. The push starts a new run: back to step 1. After two fix rounds, stop and tell the user what is still open.
 - When you are sure the tester is wrong (it misread the PR or the app), do not change code to please it. Say so in step 3 and show the screenshot.
-- **BLOCKED** (\`check_blocked\`, \`goal_blocked\`, \`flag_untested\`): the tester could not test, mostly because the copy of the app lacks something (a fake service, seed data, a flag), not because of the PR. Never change product code to get around the test environment. If the cause looks transient (a timeout, a sandbox that did not start), call \`rerun\` once; otherwise report it.
+- **BLOCKED** (\`check_blocked\`, \`goal_blocked\`, \`flag_untested\`): the tester could not test because the copy of the app lacked something (a fake service, seed data, a fixture scenario, a flag), not because of the PR. Never change product code to get around the test environment.
+  - When the repository keeps its own recipe in \`.gespann/verify.yml\` or test fixtures in the repo and the issue has a setup gap (\`fix\` describes a missing demo scenario, fake, or seed): update \`.gespann/\` or the test fixture in this PR (read \`recipe-patch.diff\` with \`get_run_file\` first if \`recipe_patch\` is present), run the repo's own checks, and push. The push starts a new run: back to step 1.
+  - Otherwise, if the cause looks transient (a timeout, a sandbox that did not start), call \`rerun\` once; if not, report it in step 3.
 - **pre_existing**: gespann ran it on the base branch without the PR and it failed there the same way. Mention it; fix it only when the PR is meant to.
 - **merge_conflict**: the PR was not tested. Resolve the conflict, push, back to step 1.
 - **SKIP**: the PR changes nothing gespann tests. Say so in one sentence.

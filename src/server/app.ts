@@ -1445,7 +1445,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const judged = run.verdict ? JSON.parse(run.verdict) as Judged : null;
     if (!p) return c.text("Not found", 404);
     const path = join(config.dataDir, "runs", String(run.id), file);
-    const text = /\.(?:jsonl?|txt|log)$/i.test(file);
+    const text = /\.(?:jsonl?|txt|log|diff)$/i.test(file);
     // The unguessable link is shareable for what the PR comment links: the proof the verdict names, the
     // recorder's videos and GIF, and the cut-outs of either per screen size. GitHub and Safari on iOS
     // fetch these without the session cookie. Other originals require a viewer who can read the project.

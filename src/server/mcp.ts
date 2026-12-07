@@ -8,7 +8,7 @@ import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
 import { parseRecipe } from "../verify/recipe.ts";
 import { preExisting, untestedFlagFix, type Judged } from "../verify/verdict.ts";
-import { CLIP, conflictNote, FORK_FAKES } from "./comment.ts";
+import { CLIP, conflictNote, FORK_FAKES, RECIPE_PATCH } from "./comment.ts";
 import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS } from "./db.ts";
 import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
@@ -70,7 +70,7 @@ export const MAX_RUNS_PER_HEAD = 3;
 const INSTRUCTIONS =
   "gespann tests pull requests in a production-near copy of the app and writes a verdict (PASS, FAIL, BLOCKED, SKIP) with checks, screenshots and a recording. " +
   `After you open or push to a pull request in a repository gespann tests, read the skill ${SKILL_URI} (resources/read) and follow it: wait for the result, fix what the tester found, then show the user the result with screenshots. ` +
-  "Start with get_run (repo + pr gives the newest run of a PR); its `issues` list what failed or blocked. An issue of kind pre_existing failed the same way on the base branch: it did not fail the run and is no fault of the PR, so fix it only when the PR is meant to. An issue of kind merge_conflict means the PR was not tested because its branch conflicts with the base: update the branch and resolve the conflicts yourself, then push. Otherwise do not rebase or merge the base just to catch up: every run merges the PR into its base branch as it is when the run starts. When the base got changes after a PASS that may affect the PR, use rerun. get_review returns the PR comment, get_run_file a screenshot (as an image) or the recording (as a link), get_run_log the job log. rerun tests the PR's current head again, e.g. after a run failed on something outside the PR or after you pushed a fix that did not start a run; it does nothing while a run of the PR is queued or running, and stops after " +
+  "Start with get_run (repo + pr gives the newest run of a PR); its `issues` list what failed or blocked. For check_blocked or flag_untested in a repository with `.gespann/verify.yml` or repo test fixtures, update the recipe or fixture in the PR (read `recipe-patch.diff` with get_run_file when `recipe_patch` is present) rather than changing product code. An issue of kind pre_existing failed the same way on the base branch: it did not fail the run and is no fault of the PR, so fix it only when the PR is meant to. An issue of kind merge_conflict means the PR was not tested because its branch conflicts with the base: update the branch and resolve the conflicts yourself, then push. Otherwise do not rebase or merge the base just to catch up: every run merges the PR into its base branch as it is when the run starts. When the base got changes after a PASS that may affect the PR, use rerun. get_review returns the PR comment, get_run_file a screenshot (as an image) or the recording (as a link), get_run_log the job log. rerun tests the PR's current head again, e.g. after a run failed on something outside the PR or after you pushed a fix that did not start a run; it does nothing while a run of the PR is queued or running, and stops after " +
   `${MAX_RUNS_PER_HEAD} runs of the same head. A pull request from a fork is tested only after a maintainer comments \`/gespann test <full commit SHA of its head>\` on it, once per pushed head (the gespann/verify check names the exact command); rerun cannot start it, so tell the user instead. No tool cancels or approves anything. ` +
   "To set gespann up for a person or a repository it does not test yet, call setup_status and follow its `next` one step at a time (list_repos, add_project, connect_tester, prepare_project, start_pr_testing). connect_tester returns a link and a code: show both to the person. Never ask the person for a key or token in the chat; keys are pasted only in gespann's Settings or on the project page.";
 
@@ -156,7 +156,7 @@ const conflictOf = (run: Run): string[] | null => (run.conflict ? (JSON.parse(ru
  * A failed check that failed the same way when gespann ran it on the base branch is a `pre_existing` issue: noted, not the PR's fault, and never what failed the run.
  */
 function issuesOf(run: Run, judged: Judged | null) {
-  const issues: { kind: string; text: string; observed?: string; base?: string; fix?: string; proof?: string[] }[] = [];
+  const issues: { kind: string; text: string; observed?: string; base?: string; fix?: string; gap?: string; proof?: string[] }[] = [];
   const conflict = conflictOf(run);
   if (conflict) {
     const n = conflictNote(run.base_ref, conflict);
@@ -167,7 +167,7 @@ function issuesOf(run: Run, judged: Judged | null) {
   for (const c of judged?.verdict?.checks ?? []) {
     if (c.result === "pass" || c.result === "not_applicable") continue;
     const kind = preExisting(c) ? "pre_existing" : c.result === "fail" ? "check_failed" : "check_blocked";
-    issues.push({ kind, text: c.expect, observed: c.observed, ...(c.pre_existing ? { base: c.pre_existing } : {}), ...(c.fix ? { fix: c.fix } : {}), ...(c.proof?.length ? { proof: c.proof } : {}) });
+    issues.push({ kind, text: c.expect, observed: c.observed, ...(c.pre_existing ? { base: c.pre_existing } : {}), ...(c.fix ? { fix: c.fix } : {}), ...(c.result === "blocked" && c.gap ? { gap: c.gap } : {}), ...(c.proof?.length ? { proof: c.proof } : {}) });
   }
   // A flag never switched on, without a valid exception: what keeps the run BLOCKED (`untestedFlags` in verdict.ts).
   for (const flag of judged?.verdict?.untestedFlags ?? []) {
@@ -430,6 +430,15 @@ const TOOLS: Tool[] = [
         ...(judged?.access?.length ? { access: judged.access } : {}),
         // Records the repair wrote straight into the copy for this test (docs/recipe.md): checks on them ran on set-up data.
         ...(judged?.data?.length ? { data_set_up: judged.data } : {}),
+        ...(files.includes(RECIPE_PATCH)
+          ? {
+              recipe_patch: {
+                file: RECIPE_PATCH,
+                url: fileUrl(d, run, RECIPE_PATCH),
+                note: "gespann patched .gespann/ for this run only to unblock a check; read this diff with get_run_file and commit it to the PR to keep the fix in the repository.",
+              },
+            }
+          : {}),
         ...(run.fork ? { from_fork: `Every outside service ran as a fake: ${FORK_FAKES}.` } : {}),
         proof: judged?.verdict?.proof ?? [],
         files: files.map((f) => ({ name: f, kind: kindOf(f), url: fileUrl(d, run, f) })),
@@ -488,7 +497,7 @@ const TOOLS: Tool[] = [
       const ext = extname(file).toLowerCase();
       const image = IMAGE_TYPES[ext];
       const video = VIDEO_TYPES[ext];
-      const link: Content = { type: "resource_link", uri: url, name: file, mimeType: image ?? video ?? "application/json", size };
+      const link: Content = { type: "resource_link", uri: url, name: file, mimeType: image ?? video ?? (ext === ".diff" ? "text/x-diff" : "application/json"), size };
       if (image && size <= MAX_INLINE_IMAGE) return { content: [{ type: "image", data: readFileSync(path).toString("base64"), mimeType: image }, { type: "text", text: `${file} (${size} bytes): ${url}` }] };
       if (image || video)
         return {

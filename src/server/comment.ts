@@ -257,6 +257,8 @@ const CLIPS = new Set<string>([CLIP, ...Object.values(FLAG_CLIP)]);
 /** A short sped-up GIF of the tester's path, made from the leading video (`gif_fn` in orchestrator/src/sandbox/scripts.rs). */
 export const GIF = "change.gif";
 export const RECORDING = "recording.mp4";
+/** Suggested `.gespann/` diff produced when a repair fixed a repository recipe for this run only. */
+export const RECIPE_PATCH = "recipe-patch.diff";
 /** What the sandbox's recorder makes, never the tester: the comment links all of it, so its proof link is public. */
 export const RECORDED = new Set<string>([...CLIPS, RECORDING, GIF]);
 
@@ -515,6 +517,9 @@ export function renderComment(c: CommentInput): string {
   const full = [CLIP, FLAG_CLIP.on, RECORDING].find((f) => videos.includes(f)) ?? whole;
   if (c.files.includes(GIF) && !c.conflict?.length) top.push("", `<a href="${esc(full ? c.fileUrl(full) : c.runUrl)}"><img src="${esc(c.fileUrl(GIF))}" alt="The tester's path, sped up"></a>`);
   top.push(...openList(base, "Failed checks", failed, c), ...openList(base, "Blocked checks", blocked, c));
+  if (c.files.includes(RECIPE_PATCH)) {
+    top.push("", `**Suggested recipe patch:** gespann patched \`.gespann/\` for this run only to unblock a check. Review and commit [\`${RECIPE_PATCH}\`](${c.fileUrl(RECIPE_PATCH)}) to keep this fix in the repository.`);
+  }
   if (v?.goals?.length) top.push("", "<h3>Issue goals</h3>", "", ...goalTable(base, v.goals, c.runUrl));
   const compared = v ? referenceLines(v, c) : { lines: [], shown: new Set<string>() };
   top.push(...compared.lines);

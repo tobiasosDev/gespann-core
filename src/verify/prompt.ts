@@ -513,6 +513,8 @@ export interface RepairInput {
   platform?: Platform;
   /** Building blocks the team chose on the Setup page: use it, or set it up its own way. */
   kits?: Record<string, KitChoice>;
+  /** True when the recipe comes from `.gespann/` in the repository: changes become a suggested `recipe-patch.diff`. */
+  fromRepo?: boolean;
 }
 
 /** Codex fixes the copy after a tester was blocked by something the copy could have. */
@@ -552,7 +554,11 @@ Set up exactly that data for this run, not for other pull requests: write ${dir}
 ${
   setup.length
     ? `
-The tester also found gaps that every test has, so change the recipe for them as well (the recipe is checked on the base branch before it is kept; when the missing part is new in this pull request, make its step skip cleanly where the part does not exist; production build and settings, fakes instead of real services, invented fake secrets only; add the change to NOTES.md):
+The tester also found gaps that every test has, so change the recipe for them as well (${
+        r.fromRepo
+          ? `this recipe comes from \`.gespann/\` in the repository: your changes in ${r.projectDir} are used to retest this run and saved as a suggested \`recipe-patch.diff\` for the PR author`
+          : "the recipe is checked on the base branch before it is kept; when the missing part is new in this pull request, make its step skip cleanly where the part does not exist"
+      }; production build and settings, fakes instead of real services, invented fake secrets only; add the change to NOTES.md):
 ${gapList(setup)}
 `
     : ""
@@ -575,7 +581,11 @@ function setupRepairPrompt(r: RepairInput, gaps: RepairInput["gaps"]): string {
 A tester just ran on this copy and could not test these checks, because the copy is incomplete:
 ${gapList(gaps)}
 
-Change the recipe and scripts in ${r.projectDir} so the copy provides what is missing: build and start the missing site or service, add the seed data, or add a local fake for the provider. The recipe serves every later pull request and is checked on the base branch too: when the missing part is new in this pull request, make its step skip cleanly where the part does not exist. Same standard as before: production build and settings, fakes instead of real services, invented fake secrets only. Do not change files in the repository. Add the change to NOTES.md.
+Change the recipe and scripts in ${r.projectDir} so the copy provides what is missing: build and start the missing site or service, add the seed data, or add a local fake for the provider. ${
+    r.fromRepo
+      ? `This recipe comes from \`.gespann/\` in the repository: your changes in ${r.projectDir} are used to retest this run and saved as a suggested \`recipe-patch.diff\` for the PR author to commit into \`.gespann/\` (they are never pushed or saved to the project automatically). Keep the diff small and clean.`
+      : "The recipe serves every later pull request and is checked on the base branch too: when the missing part is new in this pull request, make its step skip cleanly where the part does not exist."
+  } Same standard as before: production build and settings, fakes instead of real services, invented fake secrets only. Do not change files in the repository. Add the change to NOTES.md.
 
 When the copy lacks a real outside account or machine (a provider account, a Mac with Xcode, a cloud API), build a local fake that answers the way the real one does for what the app asks of it, so the app's own code around it can be tested: its pages, its state, its errors. A fake is enough even when the real service would do more (run a build, send a mail): the fake reports a plausible result. ${ACCESS_RULE}
 

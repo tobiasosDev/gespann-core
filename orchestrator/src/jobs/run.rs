@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::boxes::{agent_for, agent_step, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, quarantine_teardown, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::decision::{add_partial, decide, Facts, Receipt, Required, Saved};
-use super::repair::{is_data_gap, keep_fixed, repair};
+use super::repair::{is_data_gap, keep_fixed, repair, RECIPE_PATCH};
 use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
 use crate::db::{now, opt_text, text, Db, Project, Run};
@@ -185,20 +185,10 @@ impl Attempt {
 }
 
 /// A test whose copy lacked something gets the copy fixed and a second test: the condition `verify_run`
-/// starts the repair on (besides the run not being stopped).
-fn repairs(judged: Option<&Value>, clean: bool, from_repo: bool) -> bool {
-    clean && !repairable(copy_gaps(judged), from_repo).is_empty()
-}
-
-/// The gaps a repair takes on. A recipe from the repository changes through PRs only, so its setup gaps
-/// are left to a PR; data only this PR's test needs goes into a script for this run (`data.sh`) and never
-/// touches the recipe, so that repair runs for it too.
-fn repairable(gaps: Vec<Value>, from_repo: bool) -> Vec<Value> {
-    if from_repo {
-        gaps.into_iter().filter(is_data_gap).collect()
-    } else {
-        gaps
-    }
+/// starts the repair on (besides the run not being stopped). For a repository recipe, setup gaps are
+/// repaired for this run only and emitted as `recipe-patch.diff` without touching the project's saved recipe.
+fn repairs(judged: Option<&Value>, clean: bool) -> bool {
+    clean && !copy_gaps(judged).is_empty()
 }
 
 /// The parts of a test's recording that become clips, from the run's progress while it is that test's:
@@ -361,7 +351,7 @@ fn fallback_input(attempts: &[Facts], j: Journaled, base_ref: &str, note: String
         // Nothing was collected: the reason is the D-10a line, said once.
         (None, None) => (Collected::default(), Some(note), vec![]),
     };
-    Some(FinalInput { judged: Some(with_aliases(&judged, &col.alias)), col, outcome: Some(first.outcome.clone()), notes, unread: None, uncollected })
+    Some(FinalInput { judged: Some(with_aliases(&judged, &col.alias)), col, outcome: Some(first.outcome.clone()), notes, unread: None, uncollected, recipe_patch: None })
 }
 
 async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
@@ -479,6 +469,8 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     let mut first_videos: Option<Windows> = None;
     // The data the repair set up for the attempt whose result stands; the base test gets it too.
     let mut data: Option<String> = None;
+    // Suggested `.gespann/` patch when a repair fixed a repository recipe for this run only.
+    let mut recipe_patch: Option<String> = None;
     // The repair changed the recipe for the project: checked on the base branch and kept after the result
     // is reported, when the project's recipe is still the version it started from.
     let mut keep: Option<i64> = None;
@@ -486,12 +478,11 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
         a = attempt(cx, p, run, b, &first, &dir, pr, 1, None, None, None).await?;
         first_videos = a.videos.take();
         let gaps = copy_gaps(a.judged.as_ref());
-        // The repository's own recipe changes through PRs only: the repair never writes it.
+        // The repository's own recipe changes through PRs only: repair runs on the run's copy and emits a suggested diff.
         if gaps.iter().any(|g| !is_data_gap(g)) && from_repo.is_some() {
-            cx.log("blocked by the copy, not the change: the recipe comes from .gespann/ in the repository, so a PR fixes the copy there");
+            cx.log("blocked by the copy, not the change: the recipe comes from .gespann/ in the repository; trying a run-only fix to suggest recipe-patch.diff");
         }
-        let gaps = repairable(gaps, from_repo.is_some());
-        if a.counts && repairs(a.judged.as_ref(), a.clean, from_repo.is_some()) && !cancelled() {
+        if a.counts && repairs(a.judged.as_ref(), a.clean) && !cancelled() {
             for g in &gaps {
                 cx.log(&format!("blocked by the copy, not the change: {} → {}", g["expect"].as_str().unwrap_or(""), g["fix"].as_str().unwrap_or("")));
             }
@@ -519,7 +510,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
                                 Ok(())
                             })
                             .await;
-                        repair(cx, p, run, b, &gaps).await.unwrap_or_else(|e| { cx.log(&format!("could not repair the copy: {e:#}")); None })
+                        repair(cx, p, run, b, &gaps, from_repo.is_some()).await.unwrap_or_else(|e| { cx.log(&format!("could not repair the copy: {e:#}")); None })
                     }
                 }
             };
@@ -574,6 +565,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
                     a = Attempt { judged: Some(merged), outcome, ..second };
                     dir = again_dir;
                     data = fixed.as_ref().and_then(|f| f.data.clone());
+                    recipe_patch = fixed.as_ref().and_then(|f| f.patch.clone());
                 } else {
                     // M-11: the failures a reported second test found still count; nothing else of it does.
                     let partial: Option<Facts> = db.step_get(cx.job.id, "a2.facts")?.and_then(|raw| serde_json::from_str(&raw).ok());
@@ -663,7 +655,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
             .await?;
     }
     let complete = col.complete;
-    let input = FinalInput { judged: a.judged.map(|j| with_aliases(&j, &col.alias)), col, outcome, notes: vec![], unread: pr.as_ref().and_then(|c| c.unread.clone()), uncollected: collection_note };
+    let input = FinalInput { judged: a.judged.map(|j| with_aliases(&j, &col.alias)), col, outcome, notes: vec![], unread: pr.as_ref().and_then(|c| c.unread.clone()), uncollected: collection_note, recipe_patch };
     // Kept for a takeover after `finished`, which reports and keeps the repaired recipe without running the test again.
     let _: Option<i64> = cx.jr.step("decision.keep", || async { Ok(keep) }).await?;
     save_run(cx, run, input).await?;
@@ -696,6 +688,8 @@ struct FinalInput {
     unread: Option<String>,
     /// Why the run's files could not be collected at all (D-10a).
     uncollected: Option<String>,
+    /// Suggested `.gespann/` unified diff when a repair fixed a repository recipe for this run only.
+    recipe_patch: Option<String>,
 }
 
 /// The journaled facts of every attempt that reached `finish` (`a{n}.facts`), in attempt order.
@@ -730,7 +724,7 @@ pub(super) async fn report_saved(cx: &Cx<'_>, id: i64) -> Result<()> {
 /// reached `finish`, or merge conflicts) the run is saved as before.
 async fn save_run(cx: &Cx<'_>, run: &Run, input: FinalInput) -> Result<()> {
     let db = &cx.ctx.db;
-    let FinalInput { mut judged, col, mut outcome, mut notes, unread, uncollected } = input;
+    let FinalInput { mut judged, col, mut outcome, mut notes, unread, uncollected, recipe_patch } = input;
     let collected = serde_json::to_string(&col)?;
     let mut files = col.files;
     let mut cause = None;
@@ -749,7 +743,8 @@ async fn save_run(cx: &Cx<'_>, run: &Run, input: FinalInput) -> Result<()> {
             .await?;
         outcome = saved.judged["outcome"].as_str().map(String::from);
         cause = saved.error;
-        files = cx.jr.step("decision.files", || async { Ok(decision_files(cx, run, &saved.judged, files)) }).await?;
+        let patch_ref = recipe_patch.as_deref();
+        files = cx.jr.step("decision.files", || async { Ok(decision_files(cx, run, &saved.judged, files, patch_ref)) }).await?;
         judged = Some(saved.judged);
     }
     let (judged, files) = (&judged, &files);
@@ -785,11 +780,22 @@ async fn save_run(cx: &Cx<'_>, run: &Run, input: FinalInput) -> Result<()> {
 }
 
 /// Publish S-7 from precisely the document and decision that finished will save.
-fn decision_files(cx: &Cx<'_>, run: &Run, judged: &Value, mut files: Vec<String>) -> Vec<String> {
+fn decision_files(cx: &Cx<'_>, run: &Run, judged: &Value, mut files: Vec<String>, recipe_patch: Option<&str>) -> Vec<String> {
     let dest = std::path::Path::new(&cx.ctx.cfg.data_dir).join("runs").join(run.id.to_string());
     let _ = std::fs::create_dir_all(&dest);
     if dest.join("tester-verdict.json").is_file() {
         files.push("tester-verdict.json".into());
+    }
+    if let Some(patch) = recipe_patch {
+        let pending = dest.join(".recipe-patch.tmp");
+        let write = std::fs::write(&pending, patch).and_then(|_| std::fs::rename(&pending, dest.join(RECIPE_PATCH)));
+        files.retain(|f| f != RECIPE_PATCH);
+        match write {
+            Ok(()) => files.push(RECIPE_PATCH.into()),
+            Err(e) => cx.log(&format!("could not store {RECIPE_PATCH}: {e}")),
+        }
+    } else if dest.join(RECIPE_PATCH).is_file() && !files.iter().any(|f| f == RECIPE_PATCH) {
+        files.push(RECIPE_PATCH.into());
     }
     let mut document = judged["verdict"].clone();
     if document.is_null() {
@@ -1506,7 +1512,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         let db = &cx.ctx.db;
         let poll = sb.min_poll().max(Duration::from_secs(2)).as_secs_f64();
         let w: Windows = cx.jr.step(&k("record.windows"), || async move { Ok(windows(db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref())).as_ref(), poll)) }).await?;
-        let when = if repairs(judged.as_ref(), clean, b.project == repo_recipe_dir(b)) {
+        let when = if repairs(judged.as_ref(), clean) {
             "the videos wait until the copy is fixed and the second test ran"
         } else {
             "preparing the videos in parallel with any remaining comparison"
