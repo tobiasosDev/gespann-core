@@ -69,7 +69,7 @@ export function PairTrend({ label, a, b, points, className }: { label: string; a
             const onWide = (last - i) % wide === 0;
             return (
               <div key={p.key} className="flex min-w-0 flex-1 justify-center overflow-visible">
-                <span className={cn("text-label whitespace-nowrap text-muted-foreground", onNarrow ? "" : onWide ? "hidden sm:inline" : "hidden")}>{p.label}</span>
+                <span className={cn("text-label whitespace-nowrap text-muted-foreground", onNarrow ? (onWide ? "" : "sm:hidden") : onWide ? "hidden sm:inline" : "hidden")}>{p.label}</span>
               </div>
             );
           })}
