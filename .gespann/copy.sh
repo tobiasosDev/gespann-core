@@ -104,6 +104,8 @@ case "${1:?expected build, provider, server-module, allowlist, up or down}" in
       console.log(`ACCEPTANCE_JOB_CAP=${jobCap ? 1 : 0}`);
       const queue = supported && typeof (await import("./dist/server/extension.js")).priorityFor === "function" && typeof (await import("./dist/server/extension.js")).isWait === "function";
       console.log(`ACCEPTANCE_MODULE_QUEUE=${queue ? 1 : 0}`);
+      const firstRun = supported && typeof (await import("./dist/server/extension.js")).firstRunFor === "function";
+      console.log(`ACCEPTANCE_MODULE_FIRST_RUN=${firstRun ? 1 : 0}`);
     ' --env SERVER_MODULE=/acceptance/server-module.mjs
     ;;
   allowlist)
@@ -133,6 +135,7 @@ case "${1:?expected build, provider, server-module, allowlist, up or down}" in
       --env "ACCEPTANCE_LITE=${ACCEPTANCE_LITE:-0}" \
       --env "ACCEPTANCE_URL=$url" --env "SANDBOX_PROVIDER=${SANDBOX_PROVIDER:-}" \
       --env "SERVER_MODULE=${SERVER_MODULE:-}" \
+      --env "ACCEPTANCE_MODULE_FIRST_RUN=${ACCEPTANCE_MODULE_FIRST_RUN:-0}" \
       --env "ACCEPTANCE_RICH_SETTINGS=${ACCEPTANCE_RICH_SETTINGS:-0}" \
       --env "ACCEPTANCE_JOB_CAP=${ACCEPTANCE_JOB_CAP:-0}" \
       --env "ACCEPTANCE_MODULE_QUEUE=${ACCEPTANCE_MODULE_QUEUE:-0}" --env "ACCEPTANCE_QUEUE_PROJECT=${ACCEPTANCE_MODULE_QUEUE:-0}" \

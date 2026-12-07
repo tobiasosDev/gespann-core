@@ -106,9 +106,26 @@ export interface SignInMethod {
 }
 
 /**
+ * A step a module adds to the first-run checklist on Projects, after "Install the GitHub App", e.g. "Choose a plan".
+ * It never holds up the steps after it.
+ */
+export interface FirstRunStep {
+  /** Stable id: lowercase letters, digits and dashes. */
+  id: string;
+  title: string;
+  /** One or two short sentences: what the step is for, shown while it is open. */
+  text: string;
+  /** Done shows a check and `doneText` (or `text`). */
+  done: boolean;
+  doneText?: string;
+  /** The step's one action: a path on this instance, or an https: link. */
+  action?: { label: string; href: string };
+}
+
+/**
  * What `SERVER_MODULE=<path>` adds to the server. Every part is optional: pages of its own, links to
- * them in the sidebar, sections on the Settings page, ways to sign in, a say in whether a job starts,
- * and a note when a job gave its sandbox back.
+ * them in the sidebar, sections on the Settings page, first-run steps, a support address, ways to sign in,
+ * a say in whether a job starts, and a note when a job gave its sandbox back.
  */
 export interface ServerModule {
   /** Name for logs. */
@@ -122,6 +139,10 @@ export interface ServerModule {
   settings?(user: ModuleUser): Promise<SettingsSection[]> | SettingsSection[];
   /** Ways to sign in next to GitHub, as buttons on the sign-in page. */
   readonly signIn?: SignInMethod[];
+  /** Steps of its own in the first-run checklist for the signed-in user. If it throws, only its steps are missing. */
+  firstRun?(user: ModuleUser): Promise<FirstRunStep[]> | FirstRunStep[];
+  /** An email address for help, shown in the sidebar and on error pages. `SUPPORT_EMAIL` wins over it. */
+  readonly support?: string;
   /**
    * Before a job takes a sandbox. A string is the reason it does not start; it fails with that reason. A wait
    * puts the job back into the queue for `ms` (no sandbox time); it is asked again when it comes up next.
@@ -202,3 +223,32 @@ export async function loadServerModule(path: string, env: NodeJS.ProcessEnv = pr
   if (!m || typeof m.name !== "string") throw new Error(`SERVER_MODULE ${file} returned no module with a name`);
   return m;
 }
+
+const STEP_ID = /^[a-z0-9-]{1,40}$/;
+/** A path on this instance (not `//host`) or an https: URL. */
+const safeHref = (h: unknown): h is string => typeof h === "string" && (/^\/(?![/\\])\S*$/.test(h) || /^https:\/\/[^\s]+$/.test(h));
+const line = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+
+/** The module's first-run steps, without the malformed ones; [] when it has none or throws. */
+export async function firstRunFor(module: ServerModule | null | undefined, user: ModuleUser): Promise<FirstRunStep[]> {
+  if (!module?.firstRun) return [];
+  try {
+    const steps = await module.firstRun(user);
+    if (!Array.isArray(steps)) return [];
+    return steps.flatMap((s): FirstRunStep[] => {
+      const id = line(s?.id, 40);
+      const title = line(s?.title, 80);
+      const text = line(s?.text, 400);
+      if (!STEP_ID.test(id) || !title || !text) return [];
+      const doneText = line(s.doneText, 400);
+      const action = s.action && safeHref(s.action.href) && line(s.action.label, 60) ? { label: line(s.action.label, 60), href: s.action.href } : undefined;
+      return [{ id, title, text, done: s.done === true, ...(doneText ? { doneText } : {}), ...(action ? { action } : {}) }];
+    }).slice(0, 3);
+  } catch (err) {
+    console.error(JSON.stringify({ level: "error", at: `${module.name} firstRun`, user: user.login, message: err instanceof Error ? err.message : String(err) }));
+    return [];
+  }
+}
+
+/** A plain email address, or null. */
+export const supportEmail = (v: unknown): string | null => (typeof v === "string" && /^[^\s@<>"]{1,64}@[^\s@<>"]{1,190}\.[a-z]{2,}$/i.test(v.trim()) ? v.trim() : null);

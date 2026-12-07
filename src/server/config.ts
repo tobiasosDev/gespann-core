@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { isAbsolute, join, resolve } from "node:path";
+import { supportEmail } from "./extension.ts";
 import { mailSettings } from "./mail.ts";
 import { localSessionSecret } from "./session-secret.ts";
 
@@ -15,6 +16,8 @@ export interface Config {
   internalTokens?: { control: string; checkout: string; allowLegacy: boolean };
   /** Startup allows a generated secret only for a loopback development instance. */
   usesGeneratedSessionSecret: boolean;
+  /** `SUPPORT_EMAIL`: where users write for help, shown in the sidebar and on error pages; null shows nothing. */
+  supportEmail?: string | null;
   /** `SERVER_MODULE`: path of a module that adds pages and a say over jobs; "" for none. */
   serverModule: string;
   /** Days after a PR closes unmerged until its runs' screenshots and recordings are deleted; null keeps them. */
@@ -118,6 +121,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     browserSessionRevocationId: env.BROWSER_SESSION_REVOCATION_ID?.trim() || undefined,
     usesGeneratedSessionSecret,
     internalTokens: control ? { control, checkout, allowLegacy: retirement !== "0" } : undefined,
+    supportEmail: support(env.SUPPORT_EMAIL),
     serverModule: (env.SERVER_MODULE ?? "").trim(),
     mediaRetentionDays,
     mediaRetentionMergedDays,
@@ -151,6 +155,15 @@ function isLoopbackUrl(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** `SUPPORT_EMAIL`: a plain address or unset. */
+function support(value: string | undefined): string | null {
+  const v = (value ?? "").trim();
+  if (!v) return null;
+  const email = supportEmail(v);
+  if (!email) throw new Error(`SUPPORT_EMAIL ${v} is not an email address`);
+  return email;
 }
 
 /** A whole number from 0 to 9999; `fallback` when unset or empty. */

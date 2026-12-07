@@ -3,7 +3,7 @@ import { changeLabel, type Me, type ProjectRow, type ReleaseDetail, type RunDeta
 import { EmailDialog } from "./components/EmailDialog.tsx";
 import { type Section, Sidebar } from "./components/Sidebar.tsx";
 import { NotFound, PageState, StaleBanner, Standalone } from "./components/states.tsx";
-import { ErrorState } from "./components/ui.tsx";
+import { ErrorState, setSupport } from "./components/ui.tsx";
 import { focusPage, usePath, useResource, useSearch } from "./live.ts";
 import { landing, Lockup, Logo, projectsBusy } from "./nav.tsx";
 import { LiteNewProject, NewProject } from "./pages/NewProject.tsx";
@@ -160,6 +160,8 @@ function Unreachable({ error, status, retry }: { error: string; status: number |
 export function App() {
   const path = usePath();
   const { data: me, error, status, reload } = useResource<Me>("/me");
+  // Before any page renders: their error states offer this address.
+  setSupport(me?.support);
   if (!me && error !== null) return <Unreachable error={error} status={status} retry={reload} />;
   if (!me) return <Starting />;
   if (!me.user) return <SignIn me={me} />;

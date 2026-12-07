@@ -1,4 +1,4 @@
-import { BookOpen, ChartColumn, ChartNoAxesCombined, Check, ChevronRight, ChevronsUpDown, Eye, History, LayoutList, Link2, LogOut, Megaphone, Menu, Minus, Plus, Search, Settings, Wrench, X } from "lucide-react";
+import { BookOpen, ChartColumn, ChartNoAxesCombined, Check, ChevronRight, ChevronsUpDown, Eye, History, LayoutList, Link2, LogOut, Megaphone, Menu, Minus, Plus, Search, Settings, Wrench, X, LifeBuoy } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { api, type Attention, type Me, type ProjectRow } from "../api.ts";
 import { popLayer, pushLayer, useLayerOpen, usePath } from "../live.ts";
@@ -310,6 +310,11 @@ function Footer({ me, section }: { me: Me; section: Section }) {
       <Item to="https://github.com/tobiasosDev/gespann-core" external icon={<BookOpen className="size-4" />}>
         Docs
       </Item>
+      {me.support && (
+        <Item to={`mailto:${me.support}`} server icon={<LifeBuoy className="size-4" />}>
+          Email support
+        </Item>
+      )}
       <div className="flex items-center justify-between gap-2 px-2 pt-2 pb-1">
         <span className="text-small text-muted-foreground">Theme</span>
         <ThemeSwitch />

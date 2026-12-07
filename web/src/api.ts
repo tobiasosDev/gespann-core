@@ -23,6 +23,19 @@ export interface Me {
   askEmail?: boolean;
   /** Other ways to sign in, from a server module of this instance: `/auth/with/<id>`. */
   signIn?: { id: string; label: string }[];
+  /** Where users of this instance write for help; absent on an instance that set none. */
+  support?: string;
+}
+
+/** A step a server module adds to the first-run checklist, e.g. choosing a plan. */
+export interface ModuleStep {
+  id: string;
+  title: string;
+  text: string;
+  done: boolean;
+  doneText?: string;
+  /** A path on this instance or an https: link. */
+  action?: { label: string; href: string };
 }
 
 /** One kind of mail in Settings → Mail, with the user's choice. */
