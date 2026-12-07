@@ -95,6 +95,8 @@ docker run -d --name gespann-caddy --restart unless-stopped --network gespann \
 curl -fsS "$BASE_URL/healthz"
 ```
 
+For uptime monitoring, check `GET /healthz` (the UI process answers) and `GET /readyz` (200 when the database answers, the orchestrator's heartbeat is under a minute old and no running job's lease is more than 5 minutes old; otherwise 503). `/readyz` returns only those four yes/no values, so it can stay public, and it is cheap enough to call every 30 seconds.
+
 Continue to [GitHub App](#github-app) and [First tested PR](#first-tested-pr).
 
 Both services:
@@ -599,6 +601,7 @@ Coding agents read runs over MCP at `<BASE_URL>/mcp` (Streamable HTTP, JSON resp
 | `list_repos` | repositories this account can add through its GitHub App installations |
 | `list_projects` | projects with setup state and newest run |
 | `list_runs` | runs of a project, optionally of one PR |
+| `get_stats` | what gespann found over the last weeks (default 12) for one project or all: PRs tested, verdicts, the cause of each FAIL and BLOCKED, FAILs no later run passed yet, the latest real bugs ([how they are counted](measure.md)) |
 | `get_run` | status, verdict, summary, every check, per linked issue (GitHub, Linear or Jira) whether its goal was met, the `issues` to act on and the run's files; `repo` + `pr` gives the newest run of a PR |
 | `get_review` | the PR comment as Markdown |
 | `get_run_file` | a screenshot as an image; the recording as a link (MCP has no video content); `verdict.json` as text |

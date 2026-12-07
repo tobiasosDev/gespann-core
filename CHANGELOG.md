@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The server answers `GET /readyz`: database, orchestrator heartbeat and stuck jobs, for uptime monitors.
+- The Overview page and the MCP tool `get_stats` show real bugs found, verdicts and FAILs not fixed yet across all your projects, week by week.
 - Lite tests local branches over MCP, without a GitHub App. ([#100](https://github.com/tobiasosDev/gespann-core/pull/100))
 - Recipes can use building blocks for databases, Redis, mail and OAuth. ([#102](https://github.com/tobiasosDev/gespann-core/pull/102))
 - A committed `.gespann/` recipe is tested at the PR's revision. ([#104](https://github.com/tobiasosDev/gespann-core/pull/104))

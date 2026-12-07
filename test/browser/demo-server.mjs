@@ -44,6 +44,7 @@ export const releaseToken = "0".repeat(32);
 export const mergedDay = "2026-11-20";
 export const runTitle = "Show a welcome heading";
 export const blockedTitle = "Greet signed-in users by name";
+export const bugTitle = "Apply coupons to the cart total";
 export const releaseTitle = "What's new in gespann-demo";
 
 /**
@@ -151,6 +152,16 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
     db.sql.prepare(
       "insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 42, ?, ?, ?, 'main', 'done', 'BLOCKED', ?, ?, '[]', ?, ?, ?)",
     ).run(projectId, blockedTitle, head, base, JSON.stringify(blocked), randomUUID().replaceAll("-", ""), later, later, later);
+    // A real bug for the overview: a FAIL that the PR's next commit fixed. Dated from today, so the
+    // overview's period (the last weeks up to now) always holds it.
+    const daysAgo = (n) => new Date(Date.now() - n * 86_400_000).toISOString();
+    const failed = {
+      verdict: { verdict: "FAIL", summary: "The total ignores the coupon.", checks: [{ expect: "The cart total includes the coupon.", observed: "The total stayed at 40.00 after the coupon.", result: "fail", proof: [] }], proof: [] },
+      outcome: "FAIL", problems: [],
+    };
+    const insertRun = db.sql.prepare("insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 43, ?, ?, ?, 'main', 'done', ?, ?, ?, '[]', ?, ?, ?)");
+    insertRun.run(projectId, bugTitle, "c".repeat(40), base, "FAIL", JSON.stringify(failed), randomUUID().replaceAll("-", ""), daysAgo(3), daysAgo(3), daysAgo(3));
+    insertRun.run(projectId, bugTitle, "d".repeat(40), base, "PASS", JSON.stringify({ ...verdict, decision: undefined }), randomUUID().replaceAll("-", ""), daysAgo(2), daysAgo(2), daysAgo(2));
     const proofDir = join(dataDir, "runs", String(runId));
     mkdirSync(proofDir, { recursive: true });
     copyFileSync(new URL("reference-target.png", fixtureDir), join(proofDir, "welcome.png"));

@@ -28,6 +28,7 @@ import { type Config, type GithubApp, SIGN_IN_LIMITS } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, testerList, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User, WEBHOOK_KEEP_DAYS } from "./db.ts";
 import { attention } from "./attention.ts";
+import { overview, overviewWeeks } from "./overview.ts";
 import { RECORDED } from "./comment.ts";
 import { sizeOfFile } from "../verify/sizes.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, type ScanNote, waitingCheck } from "./fork.ts";
@@ -37,7 +38,7 @@ import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tra
 import { appManifest, CHECK_NAME, convertManifest, Github, githubUnavailable, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, firstRunFor, type ServerModule, supportEmail } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
-import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, servesMacos, unservedBy } from "./internal.ts";
+import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, serverReadiness, servesMacos, unservedBy } from "./internal.ts";
 import { completeRead, publishRun, unreadCiSkip } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
@@ -253,6 +254,17 @@ export function createApp(d: AppDeps): Hono<Env> {
   // The orchestrator's API comes first: it has its own token and needs no session.
   mountInternal(app, d);
 
+  // Readiness for monitors and load balancers: database, orchestrator heartbeat, no dead job lease. Only
+  // booleans, so it is safe to leave public. /healthz stays the liveness probe. Answered before the session
+  // lookup, which reads the database: a failing database must still get the four booleans.
+  if (!liteUser) {
+    app.get("/readyz", (c) => {
+      const r = serverReadiness(db);
+      c.header("Cache-Control", "no-store");
+      return c.json(r, r.ok ? 200 : 503);
+    });
+  }
+
   app.use("*", async (c, next) => {
     // Without sign-in, the Host header is what keeps other web pages out (DNS rebinding).
     if (liteUser && !liteHosts.has(new URL(c.req.url).hostname)) return c.text("gespann lite answers on localhost only", 403);
@@ -312,7 +324,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (c.req.method !== "GET" && c.req.header("x-gespann") !== "1") throw new HttpError(403, "missing x-gespann header");
     const user = c.get("user");
     if (!user) throw new HttpError(401, "sign in first");
-    if (!liteUser && /^\/api\/(projects|repos|runs|releases|boxes)(?:\/|$)/.test(c.req.path)) {
+    if (!liteUser && /^\/api\/(projects|repos|runs|releases|boxes|overview)(?:\/|$)/.test(c.req.path)) {
       const result = await access(user, c.req.method !== "GET");
       if (result === "relink") throw new HttpError(401, "Sign in with GitHub again to check repository access.");
       if (result !== "ok") return c.json({ error: grantCheckMessage(user.id) }, 503);
@@ -797,6 +809,8 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   // The sidebar's "Needs a look": what wants a person now, across the user's projects (attention.ts).
   app.get("/api/attention", (c) => c.json(attention(db, me(c).id)));
+  // What gespann found across the user's projects, per week (overview.ts). Same projects as "Needs a look".
+  app.get("/api/overview", (c) => c.json(overview(db, db.projects(me(c).id), overviewWeeks(c.req.query("weeks")))));
 
   // Repositories come from what GitHub reported for this user at sign-in; installing the app on more
   // repositories sends the user through sign-in again (the app's setup URL), which refreshes the list.

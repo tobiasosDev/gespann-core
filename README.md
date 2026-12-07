@@ -170,6 +170,10 @@ Feature flags the PR touches are tested off and on.
 - **Run timing:** the run page shows where each attempt spent its time. The weekly report shows median and p90 push-to-verdict time.
 - **Weekly report:** the project's Weekly report page shows test activity, verdicts and why runs failed or were blocked, as described in [docs/measure.md](docs/measure.md). Monday emails need activity, configured mail delivery, and an owner who opts in and has an email address.
 
+### Overview
+
+**Overview**, at the top of the sidebar, shows what gespann found across every project you can see, for the last 4, 12 or 26 weeks: real bugs found, PRs tested, verdicts, and FAIL verdicts that no later run passed yet (*still failing*). A chart compares real bugs with environment gaps per week. A table lists each project and links to its weekly report. The latest real bugs link to their runs. Every share shows its total (`3 / 20`). A FAIL becomes a real bug only after a later commit of the same PR passes. The rules are in [docs/measure.md](docs/measure.md). Coding agents read the same numbers with the MCP tool `get_stats`, or through `GET /api/overview?weeks=`.
+
 ### Release notes
 
 Pick a period on a project's Release notes page.

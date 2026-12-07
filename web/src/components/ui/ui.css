@@ -105,3 +105,11 @@
     height: auto;
   }
 }
+
+/*
+ * Stripes over a fill (PairTrend's second series): the bar differs from the solid one in shape, not only in
+ * colour. The stripes are the card's colour, so they read the same on light and dark.
+ */
+.ui-stripes {
+  background-image: repeating-linear-gradient(135deg, transparent 0 3px, var(--card) 3px 5px);
+}

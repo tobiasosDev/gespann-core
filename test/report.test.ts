@@ -9,7 +9,8 @@ import { loadConfig } from "../src/server/config.ts";
 import { Db, type Run } from "../src/server/db.ts";
 import type { Github } from "../src/server/github.ts";
 import type { Mail, Mailer } from "../src/server/mail.ts";
-import { reportMail, sendWeeklyReports, validWeek, weeklyReport, weekOf } from "../src/server/report.ts";
+import { overview, overviewWeeks } from "../src/server/overview.ts";
+import { CAUSES, reportMail, sendWeeklyReports, validWeek, weeklyReport, weekOf } from "../src/server/report.ts";
 
 const BASE = "https://gespann.example.com";
 /** Monday 2026-11-23 to Sunday 2026-11-29 (UTC). */
@@ -349,4 +350,97 @@ test("the timing writer preserves queue transitions through a brief SQLite write
     w.db.sql.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
+});
+
+test("the overview adds up the weekly reports, counts FAILs not fixed yet apart and lists the real bugs found", () => {
+  const w = world();
+  const { bug } = seed(w);
+  const now = Date.parse("2026-12-01T00:00:00Z");
+  const o = overview(w.db, [{ id: w.p, repo: "acme/shop" }], 3, now);
+  assert.deepEqual([o.from, o.to, o.weeks], ["2026-11-16", "2026-12-06", 3]);
+  assert.deepEqual(o.by_week.map((x) => x.week), ["2026-11-16", "2026-11-23", "2026-11-30"]);
+  for (const week of o.by_week) {
+    const r = weeklyReport(w.db, { id: w.p, repo: "acme/shop" }, week.week, now);
+    assert.deepEqual([week.verdicts, week.causes, week.prs], [r.verdicts, r.causes, r.prs], `week ${week.week} matches its weekly report`);
+  }
+  for (const c of CAUSES) assert.equal(o.totals.causes[c], o.by_week.reduce((a, x) => a + x.causes[c], 0), c);
+  assert.equal(o.totals.causes.real_bug, 2, "PR 3 in the week, PR 14 the week before");
+  assert.equal(o.totals.prs, 11, "PRs 1 to 10 and 14 have a verdict; PR 3 and 14, tested in two weeks, count once");
+  assert.deepEqual(o.totals.still_failing, { verdicts: 2, prs: 2 }, "PR 9: a later SKIP is no fix; PR 8 failed without a verdict file and no run passed since");
+  assert.deepEqual(o.by_project.map((p) => [p.repo, p.verdicts.total]), [["acme/shop", o.totals.verdicts.total]]);
+  assert.deepEqual(o.latest_bugs.map((b) => [b.pr, b.expected, b.url]), [[3, "total", `/runs/${bug}`], [14, "total", o.latest_bugs[1]?.url]]);
+  assert.equal(o.latest_bugs[0]?.title, "Change 3");
+  assert.ok(o.latest_bugs[0]?.fixed_by);
+});
+
+test("the overview of a new user has empty weeks; the weeks are capped", () => {
+  const db = new Db(":memory:");
+  const o = overview(db, [], 12, Date.parse("2026-12-01T00:00:00Z"));
+  assert.equal(o.by_week.length, 12);
+  assert.deepEqual([o.runs, o.totals.verdicts.total, o.by_project.length, o.latest_bugs.length, o.projects_counted], [0, 0, 0, 0, 0]);
+  assert.deepEqual([overviewWeeks(undefined), overviewWeeks("4"), overviewWeeks("999"), overviewWeeks("0"), overviewWeeks("x")], [12, 4, 52, 1, 12]);
+});
+
+test("GET /api/overview counts only the projects the user can see", async () => {
+  const w = world();
+  seed(w);
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-overview-")), SESSION_SECRET: "report-test-secret-report-test-secret", BASE_URL: BASE });
+  w.db.setRepos(w.u.id, [{ role: "read", repo_id: 1, installation_id: 1, account: "acme", full_name: "acme/shop", private: 1, default_branch: "main" }]);
+  w.db.createSession("s".repeat(64), w.u.id);
+  const other = w.db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
+  w.db.setRepos(other.id, []);
+  w.db.createSession("e".repeat(64), other.id);
+  const server = createApp({ config, db: w.db, github: () => ({}) as Github, githubReady: () => false, mailer: fakeMailer() });
+  const get = (path: string, sid = "s") => server.request(path, { headers: { Cookie: `gs=${sid.repeat(64)}` } });
+  const mine = (await (await get("/api/overview?weeks=520")).json()) as { weeks: number; projects_counted: number; runs: number };
+  assert.deepEqual([mine.weeks, mine.projects_counted], [52, 1]);
+  assert.ok(mine.runs > 0);
+  const theirs = (await (await get("/api/overview", "e")).json()) as { weeks: number; projects_counted: number; runs: number };
+  assert.deepEqual([theirs.weeks, theirs.projects_counted, theirs.runs], [12, 0, 0], "another user's project is not counted");
+  assert.equal((await server.request("/api/overview")).status, 401);
+});
+
+test("GET /api/overview checks repository access first, like the project list", async () => {
+  const w = world();
+  seed(w);
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-overview-")), SESSION_SECRET: "report-test-secret-report-test-secret", BASE_URL: BASE });
+  w.db.setRepos(w.u.id, [{ role: "read", repo_id: 1, installation_id: 1, account: "acme", full_name: "acme/shop", private: 1, default_branch: "main" }]);
+  w.db.createSession("s".repeat(64), w.u.id);
+  // A returning user: the repository list from the last sign-in is too old to read projects from.
+  w.db.sql.prepare("update users set repos_synced = ? where id = ?").run(new Date(Date.now() - 8 * 86_400_000).toISOString(), w.u.id);
+  const server = createApp({ config, db: w.db, github: () => ({}) as Github, githubReady: () => false, mailer: fakeMailer() });
+  const get = (path: string) => server.request(path, { headers: { Cookie: `gs=${"s".repeat(64)}` } });
+  const projects = await get("/api/projects");
+  const res = await get("/api/overview");
+  assert.notEqual(res.status, 200, "not an empty overview that says there is no project");
+  assert.equal(res.status, projects.status);
+});
+
+test("a FAIL counts as still failing until a later run of the PR passed, also without a verdict file", () => {
+  const w = world();
+  w.run(1, "a1", IN(1), { judged: broken });
+  const o = overview(w.db, [{ id: w.p, repo: "acme/shop" }], 2, Date.parse("2026-12-01T00:00:00Z"));
+  assert.deepEqual(o.totals.still_failing, { verdicts: 1, prs: 1 });
+});
+
+test("a FAIL on a head that passed before is no real bug, also when a later commit passed", () => {
+  const w = world();
+  w.run(1, "a1", IN(0), { judged: pass });
+  w.run(1, "a1", IN(1), { judged: fail });
+  w.run(1, "a2", IN(2), { judged: pass });
+  const now = Date.parse("2026-12-01T00:00:00Z");
+  const r = weeklyReport(w.db, { id: w.p, repo: "acme/shop" }, WEEK, now);
+  assert.equal(r.items[0]?.cause, "unclear", "the same head passed, so it is no real bug; no rerun passed, so it is no false alarm either");
+  const o = overview(w.db, [{ id: w.p, repo: "acme/shop" }], 2, now);
+  assert.deepEqual([o.totals.causes.real_bug, o.totals.causes.false_alarm, o.latest_bugs.length], [0, 0, 0]);
+  w.run(1, "a1", IN(3), { judged: pass });
+  assert.equal(weeklyReport(w.db, { id: w.p, repo: "acme/shop" }, WEEK, now).items[0]?.cause, "false_alarm", "a rerun of the same head passed afterwards");
+});
+
+test("the overview lists every project counted, also one without a test in the period", () => {
+  const w = world();
+  w.run(1, "a1", IN(0), { judged: pass });
+  const idle = w.db.createProject({ owner_id: w.u.id, installation_id: 1, repo: "acme/idle", repo_id: 2, default_branch: "main" });
+  const o = overview(w.db, [{ id: w.p, repo: "acme/shop" }, { id: idle, repo: "acme/idle" }], 2, Date.parse("2026-12-01T00:00:00Z"));
+  assert.deepEqual(o.by_project.map((p) => [p.repo, p.verdicts.total, p.prs]), [["acme/shop", 1, 1], ["acme/idle", 0, 0]]);
 });
