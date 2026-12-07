@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { onboardingUser } from "./github-fixture.mjs";
 import { readOptional } from "./restart-state.mjs";
 
 const path = "/fixture/server-module";
@@ -14,6 +15,7 @@ export default function acceptanceServerModule(env) {
   const queueSupported = env.ACCEPTANCE_MODULE_QUEUE === "1";
   const capSupported = env.ACCEPTANCE_JOB_CAP === "1";
   const richSettings = env.ACCEPTANCE_RICH_SETTINGS === "1";
+  const firstRunSupported = env.ACCEPTANCE_MODULE_FIRST_RUN === "1";
   const stateFile = join(env.DATA_DIR, "fixture-server-module.json");
   const pending = new Map();
   const codes = new Map();
@@ -29,6 +31,15 @@ export default function acceptanceServerModule(env) {
   return {
     name: "acceptance-server-module",
     links: [{ label, href: path }],
+    firstRun: firstRunSupported ? (user) => {
+      if (user.login !== onboardingUser.login) return [];
+      if (state.firstRunThrows) throw new Error("Acceptance fixture firstRun failure");
+      return [
+        { id: "fixture-plan", title: "Review the fixture plan", text: "Open the local fixture plan before or during setup.", done: false, action: { label: "Open fixture plan", href: "/settings#fixture-plan" } },
+        { id: "Bad Step Id", title: "Malformed fixture step", text: "The ID contains spaces.", done: false },
+        { id: "fixture-unsafe-action", title: "Fixture step with an unsafe action", text: "This step has a disallowed action URL.", done: false, action: { label: "Unsafe fixture action", href: "data:text/plain,fixture" } },
+      ];
+    } : undefined,
     signIn: [{
       id: "fixture-id",
       label: "Continue with Fixture ID",
@@ -138,6 +149,11 @@ export default function acceptanceServerModule(env) {
           .records{overflow-x:auto}table{border-collapse:collapse}th,td{padding:.5rem;text-align:left;border-bottom:1px solid #bbb}</style>
           </head><body><main><p><a href="/projects">Back to Projects</a></p>
           <h1>${label}</h1><p>Signed in as ${escape(viewer.login)}</p>
+          ${firstRunSupported && viewer.login === onboardingUser.login ? `<h2>Onboarding steps</h2>
+          <p>firstRun is ${state.firstRunThrows ? "throwing" : "returning fixture steps"}.</p>
+          <form method="post" action="${path}">
+            <button name="firstRun" value="${state.firstRunThrows ? "restore" : "throw"}">${state.firstRunThrows ? "Restore onboarding steps" : "Make firstRun throw"}</button>
+          </form>` : ""}
           <h2>PR #42 admission</h2><p>PR #42 is currently ${state.deny ? "denied" : "allowed"}.</p>
           <p>Refusal reason: ${refusal}</p>
           <form method="post" action="${path}">
@@ -162,8 +178,14 @@ export default function acceptanceServerModule(env) {
           </main></body></html>`);
       });
       app.post(path, async (c) => {
-        if (!user(c) || c.req.header("origin") !== origin) return c.text("Forbidden", 403);
+        const viewer = user(c);
+        if (!viewer || c.req.header("origin") !== origin) return c.text("Forbidden", 403);
         const form = await c.req.formData();
+        const firstRun = form.get("firstRun");
+        if (firstRunSupported && viewer.login === onboardingUser.login && (firstRun === "throw" || firstRun === "restore")) {
+          save({ ...state, firstRunThrows: firstRun === "throw" });
+          return c.redirect(path, 303);
+        }
         const cap = form.get("cap");
         if (capSupported && (cap === "enable" || cap === "disable")) {
           save({ ...state, capEnabled: cap === "enable" });

@@ -797,7 +797,7 @@ const USUAL_RANGE = "15 to 40";
 export function waitHint(minutes: number[], run: Pick<Run, "status" | "created">, now = Date.now(), call = "get_run") {
   if (run.status !== "queued" && run.status !== "running") return null;
   const sorted = [...minutes].sort((a, b) => a - b);
-  const usual = sorted.length >= 3 ? Math.round((sorted[Math.floor((sorted.length - 1) / 2)]! + sorted[Math.floor(sorted.length / 2)]!) / 2) : null;
+  const usual = sorted.length >= 3 ? Math.max(1, Math.round((sorted[Math.floor((sorted.length - 1) / 2)]! + sorted[Math.floor(sorted.length / 2)]!) / 2)) : null;
   const elapsed = Math.max(0, Math.round((now - Date.parse(run.created)) / 60_000));
   const left = usual === null ? null : usual - elapsed;
   const askAgain = left === null ? 5 : Math.min(10, Math.max(3, Math.ceil(left)));

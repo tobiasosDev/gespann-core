@@ -40,8 +40,9 @@ export const mailUser = { id: 1003, login: "acceptance-mail", name: "Acceptance 
 export const guest = { id: 1002, login: "acceptance-guest", name: "Acceptance Guest", avatar_url: "" };
 export const writer = { id: 1004, login: "acceptance-writer", name: "Acceptance Writer", avatar_url: "" };
 export const legacyWriter = { id: 1005, login: "acceptance-upgrade", name: "Acceptance Upgrade", avatar_url: "" };
+export const onboardingUser = { id: 1006, login: "acceptance-onboarding", name: "Acceptance Onboarding", avatar_url: "" };
 function permission(account) {
-  if (account.id === user.id) return "admin";
+  if (account.id === user.id || account.id === onboardingUser.id) return "admin";
   return account.id === writer.id || account.id === legacyWriter.id ? "write" : "read";
 }
 const seededRepositories = [
@@ -98,7 +99,10 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   const routing = process.env.ACCEPTANCE_ROUTING_PROFILE === "1" || process.env.ACCEPTANCE_MODULE_QUEUE === "1";
   const ownerCapScenario = process.env.ACCEPTANCE_JOB_CAP === "1";
   const accounts = routing || process.env.ACCEPTANCE_ALLOWLIST === "1" ? [user, guest, mailUser, writer] : [user, mailUser, writer];
+  if (process.env.ACCEPTANCE_MODULE_FIRST_RUN === "1") accounts.push(onboardingUser);
   const lifecycle = createLifecycle(saved.lifecycle ?? {}, repositories, installation);
+  const memberRepos = (id, account) => lifecycle.reposFor(id, account)
+    .filter((repo) => account.id !== onboardingUser.id || repo.id === repoAccess[1].repo_id);
   const oauthCodes = new Map();
   const mediaClosed = new Map(saved.mediaClosed);
   const supportsIssueGoals = process.env.ACCEPTANCE_ISSUE_GOALS === "1";
@@ -252,11 +256,11 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     const account = accounts.find((account) => bearer === `Bearer ${lifecycle.tokenFor(account)}`);
     if (account && method === "GET") {
       if (path === "/user") return json(account);
-      if (path === "/user/installations") return json({ installations: lifecycle.installationsFor(account) });
+      if (path === "/user/installations") return json({ installations: lifecycle.installationsFor(account).filter(({ id }) => memberRepos(id, account).length) });
       const userRepos = path.match(/^\/user\/installations\/(\d+)\/repositories$/);
       if (userRepos) {
         const role = permission(account);
-        const repos = lifecycle.reposFor(Number(userRepos[1]), account);
+        const repos = memberRepos(Number(userRepos[1]), account);
         return json({ repositories: repos.map((repo) => ({ ...repo, permissions: { admin: role === "admin", push: role !== "read" } })) });
       }
     }
@@ -271,7 +275,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     const accessible = id ? lifecycle.reposFor(id) : [];
     const readable = repositories.filter((repo) =>
       !repo.private || accessible.includes(repo) ||
-      (account && lifecycle.reposFor(lifecycle.idFor(repo), account).includes(repo)));
+      (account && memberRepos(lifecycle.idFor(repo), account).includes(repo)));
     const canReadPull = (pull) => readable.some((repo) => repo.id === pull.id);
     const scopedPull = (pull) => accessible.some((repo) => repo.id === pull.id);
     if (method === "GET" && path === "/installation/repositories") {
@@ -282,7 +286,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     const collaborator = path.match(/^\/repos\/([^/]+\/[^/]+)\/collaborators\/([^/]+)\/permission$/);
     if (method === "GET" && collaborator && accessible.some((repo) => repo.full_name === collaborator[1])) {
       const member = [...accounts, legacyWriter, guest].find((item) => item.login === collaborator[2]);
-      return member && lifecycle.reposFor(id, member).some((repo) => repo.full_name === collaborator[1]) ? json({ permission: permission(member), user: member }) : json({ message: "Not Found" }, 404);
+      return member && memberRepos(id, member).some((repo) => repo.full_name === collaborator[1]) ? json({ permission: permission(member), user: member }) : json({ message: "Not Found" }, 404);
     }
     const repositoryById = path.match(/^\/repositories\/(\d+)$/);
     if (method === "GET" && repositoryById) {
