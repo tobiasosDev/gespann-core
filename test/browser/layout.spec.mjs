@@ -76,6 +76,36 @@ test("release titles wrap on a phone and stay on one line with their date on a l
   }
 });
 
+test("the webhook part of Setup fits every width and theme and reads its last delivery", async ({ page, context, demo }, info) => {
+  await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
+  await page.goto(`${demo.baseURL}/projects/${demo.projectId}/setup#webhook`);
+  const part = page.locator("#webhook");
+  await expect(part.getByText("https://hooks.example.com/…", { exact: true })).toBeVisible();
+  await expect(part.getByText(/^Last delivery .*: delivered, the receiver answered 204\.$/)).toBeVisible();
+  await expect(part.getByRole("button", { name: "Send test" })).toBeVisible();
+  await expect(part.getByRole("button", { name: "Failed", pressed: true })).toBeVisible();
+  await expect(part.getByRole("button", { name: "Passed", pressed: false })).toBeVisible();
+  // Neither the URL's path nor the secret reaches the page.
+  expect(await page.content()).not.toMatch(/browser-fixture|whsec_/);
+  for (const width of [375, 768, 1280, 1920]) {
+    for (const theme of ["light", "dark"]) {
+      await page.setViewportSize({ width, height: width === 375 ? 812 : width === 768 ? 1024 : 1080 });
+      await page.emulateMedia({ colorScheme: theme });
+      // A fresh load per theme, as the page-wide checks below do: colours that transition would be measured midway.
+      await page.goto(`${demo.baseURL}/projects/${demo.projectId}/setup#webhook`);
+      await expect(part.getByRole("button", { name: "Send test" })).toBeVisible();
+      await page.evaluate(() => document.fonts.ready);
+      await part.scrollIntoViewIfNeeded();
+      // The screenshot with animations disabled also ends running colour transitions before axe measures.
+      await part.screenshot({ path: info.outputPath(`setup-webhook-${width}-${theme}.png`), animations: "disabled" });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+      await page.evaluate(axe.source);
+      const { violations } = await page.evaluate(() => window.axe.run("#webhook"));
+      expect(violations.filter((v) => ["serious", "critical"].includes(v.impact)).flatMap((v) => v.nodes.map((n) => `${v.id} ${n.target} ${n.failureSummary}`)), `${width} ${theme}`).toEqual([]);
+    }
+  }
+});
+
 const widths = [375, 768, 1280, 1920];
 const themes = ["light", "dark"];
 const screens = [

@@ -36,6 +36,26 @@ export interface ModuleJobEnd extends ModuleJob {
    * For a legacy worker the interval spans the first journaled process to job end.
    * Null duration waives interrupted work. */
   sandboxIntervals: { readyMs: number; elapsedMs: number | null }[];
+  /**
+   * For a PR run that ended with a verdict: what the tester decided, for a module that notifies people (chat,
+   * tickets). Absent for setups, for runs without a verdict (gespann broke off, merge conflict, cancelled) and
+   * from servers before this field.
+   */
+  run?: ModuleRunResult;
+}
+
+/** A finished run's verdict as `jobEnded` gives it to a module; the same summary a project webhook sends (docs/webhooks.md). */
+export interface ModuleRunResult {
+  runId: number;
+  outcome: "PASS" | "FAIL" | "BLOCKED" | "SKIP";
+  pr: { number: number; title: string | null; url: string | null };
+  /** The PR's head commit the run tested. */
+  head: string;
+  baseRef: string;
+  checks: { passed: number; failed: number; blocked: number; notApplicable: number };
+  /** What failed or was blocked, first things first; at most 10, each text at most 300 characters. Failures that also happen on the base branch are left out. */
+  issues: { kind: string; text: string }[];
+  runUrl: string;
 }
 
 /** A button in a summary or a table: it POSTs to `action` (a path under /api/) or opens `href` (https: or mailto: only). */

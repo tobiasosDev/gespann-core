@@ -208,6 +208,21 @@ export interface Slot {
  */
 export type AccessOrigin = "manager" | "first-setup" | "carried" | "carried-setup" | "carried-repair";
 
+export interface StoredWebhook {
+  project_id: number;
+  /** Sealed with SESSION_SECRET: the path often carries a token. */
+  url: string;
+  /** The URL's origin, shown on the Setup page. */
+  url_hint: string;
+  /** Sealed signing secret. */
+  secret: string;
+  /** JSON list of the outcomes that fire. */
+  outcomes: string;
+  created: string;
+  /** JSON (webhooks.ts DeliveryResult) of the last delivery; null before the first. */
+  last: string | null;
+}
+
 export interface Run {
   id: number;
   project_id: number;
@@ -441,6 +456,9 @@ create table if not exists identities (
 create table if not exists project_access (
   project_id integer not null references projects(id), name text not null,
   sealed text not null, hint text not null, updated text not null, primary key (project_id, name));
+create table if not exists project_webhooks (
+  project_id integer primary key references projects(id), url text not null, url_hint text not null,
+  secret text not null, outcomes text not null, created text not null, last text);
 create table if not exists releases (
   id integer primary key autoincrement, project_id integer not null references projects(id), token text not null unique,
   start_day text not null, end_day text not null, instructions text not null default '', content text not null,
@@ -1032,6 +1050,27 @@ export class Db {
   /** Forgets one key; true when there was one. */
   deleteAccessKey(projectId: number, name: string): boolean {
     return this.run("delete from project_access where project_id = ? and name = ?", projectId, name) > 0;
+  }
+
+  /** The project's outgoing webhook (webhooks.ts): URL and secret sealed, outcomes and the last delivery as JSON. */
+  webhook(projectId: number): StoredWebhook | undefined {
+    return this.one<StoredWebhook>("select * from project_webhooks where project_id = ?", projectId);
+  }
+
+  setWebhook(projectId: number, w: Pick<StoredWebhook, "url" | "url_hint" | "secret" | "outcomes">): void {
+    this.run(
+      `insert into project_webhooks (project_id, url, url_hint, secret, outcomes, created) values (?, ?, ?, ?, ?, ?)
+       on conflict(project_id) do update set url = excluded.url, url_hint = excluded.url_hint, secret = excluded.secret, outcomes = excluded.outcomes`,
+      projectId, w.url, w.url_hint, w.secret, w.outcomes, now(),
+    );
+  }
+
+  deleteWebhook(projectId: number): boolean {
+    return this.run("delete from project_webhooks where project_id = ?", projectId) > 0;
+  }
+
+  noteWebhookDelivery(projectId: number, last: string): void {
+    this.run("update project_webhooks set last = ? where project_id = ?", last, projectId);
   }
 
   /** Claims the mail with the negated job id, distinct from the old mailed flag (1). */

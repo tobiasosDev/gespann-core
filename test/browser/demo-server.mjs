@@ -124,6 +124,9 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
     // Sealed with the instance key, as the Setup page stores a key (app.ts); the server opens them to keep them out of run evidence.
     db.setAccessKey(projectId, "OPENAI_API_KEY", seal(config.sessionSecret, "sk-browser-fixture-openai-f1x7"), "…f1x7");
     db.setAccessKey(projectId, "MAPS_API_KEY", seal(config.sessionSecret, "browser-fixture-maps-key-m4p5"), "…m4p5");
+    // A webhook with one delivery, so the Setup page's Webhook part shows its full state.
+    db.setWebhook(projectId, { url: seal(config.sessionSecret, "https://hooks.example.com/in/browser-fixture"), url_hint: "https://hooks.example.com/…", secret: seal(config.sessionSecret, "whsec_browser_fixture"), outcomes: JSON.stringify(["FAIL", "BLOCKED"]) });
+    db.noteWebhookDelivery(projectId, JSON.stringify({ at: new Date(Date.now() - 5 * 60_000).toISOString(), event: "run.finished", status: 204, ok: true, attempts: 1, error: null }));
     const at = `${mergedDay}T12:00:00.000Z`;
     const summary = "The demo page now shows a clear welcome heading.";
     const verdict = {

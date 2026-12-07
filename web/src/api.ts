@@ -383,8 +383,29 @@ export type ProjectRole = "read" | "run" | "manage";
 
 export const canRun = (role: ProjectRole) => role === "run" || role === "manage";
 
+export type WebhookOutcome = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
+
+/** One delivery of the project webhook (src/server/webhooks.ts DeliveryResult). */
+export interface WebhookDelivery {
+  at: string;
+  event: "run.finished" | "webhook.test";
+  status: number;
+  ok: boolean;
+  attempts: number;
+  error: string | null;
+}
+
+/** The project webhook as the server shows it: the address's origin only, never the secret. */
+export interface WebhookInfo {
+  url_hint: string;
+  outcomes: WebhookOutcome[];
+  created: string;
+  last: WebhookDelivery | null;
+}
+
 export interface ProjectDetail extends ProjectRow {
   role: ProjectRole;
+  webhook: WebhookInfo | null;
   /** Merge gate: a FAIL fails the check, and PRs with the label gespann stay drafts until they pass. */
   gate: number;
   /** Target images: images of the intended result in the PR or its issues are compared with the copy. */

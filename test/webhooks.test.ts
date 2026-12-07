@@ -1,0 +1,269 @@
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createApp } from "../src/server/app.ts";
+import { loadConfig } from "../src/server/config.ts";
+import { Db } from "../src/server/db.ts";
+import type { ModuleJobEnd } from "../src/server/extension.ts";
+import { internalToken } from "../src/server/internal.ts";
+import type { Lookup } from "../src/server/jira.ts";
+import { open } from "../src/server/openrouter.ts";
+import { deliver, MAX_ATTEMPTS, runSummary, runWebhook, saveWebhook, signature, webhookOutcomes, webhookUrl, type RunSummary } from "../src/server/webhooks.ts";
+import { endJob, startJob } from "./jobs.ts";
+
+const SECRET = "webhook-test-session-secret-0123456789abcdef";
+const HOOK = "https://hooks.example.com/in/GESPANN_FIXTURE_path_token";
+const PUBLIC: Lookup = async () => ["203.0.113.7"];
+const noSleep = async () => {};
+
+interface Sent {
+  url: string;
+  init: RequestInit;
+}
+
+/** A receiver that answers each request with the next status (the last one repeats); an Error throws as a network failure. */
+function receiver(...answers: (number | Error)[]) {
+  const sent: Sent[] = [];
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    sent.push({ url, init });
+    const a = answers[Math.min(sent.length - 1, answers.length - 1)]!;
+    if (a instanceof Error) throw a;
+    return new Response(a === 204 || (a >= 300 && a < 400) ? null : "ok", { status: a, headers: a >= 300 && a < 400 ? { location: "http://127.0.0.1/" } : {} });
+  }) as typeof fetch;
+  return { sent, fetchImpl };
+}
+
+const SUMMARY: RunSummary = {
+  outcome: "FAIL",
+  repo: "acme/shop",
+  pr: { number: 4, title: "Add checkout", url: "https://github.com/acme/shop/pull/4" },
+  head: "a".repeat(40),
+  base_ref: "main",
+  checks: { passed: 1, failed: 1, blocked: 0, not_applicable: 0 },
+  issues: [{ kind: "check_failed", text: "Pay button charges the card" }],
+  run_url: "https://gespann.example/runs/1",
+};
+
+const verdict = (outcome: "PASS" | "FAIL" | "BLOCKED" | "SKIP") =>
+  JSON.stringify({
+    outcome,
+    problems: [],
+    verdict: {
+      verdict: outcome,
+      summary: "s",
+      proof: [],
+      checks: [
+        { expect: "Cart shows the item", observed: "it does", result: "pass" },
+        { expect: "Pay button charges the card", observed: "a 500 error", result: outcome === "FAIL" ? "fail" : "pass" },
+        { expect: "Old banner still shows", observed: "fails on main too", result: "fail", pre_existing: "fails on main" },
+      ],
+    },
+  });
+
+test("a delivery is signed over timestamp and raw body, with a versioned payload", async () => {
+  const r = receiver(200);
+  const result = await deliver(HOOK, "whsec_fixture", "run.finished", SUMMARY, { fetchImpl: r.fetchImpl, lookup: PUBLIC, now: () => 1_765_000_000_000 });
+  assert.equal(result.ok, true);
+  assert.equal(result.attempts, 1);
+  const [{ url, init }] = r.sent as [Sent];
+  assert.equal(url, HOOK);
+  assert.equal(init.method, "POST");
+  assert.equal(init.redirect, "manual", "redirects are never followed");
+  const h = new Headers(init.headers);
+  const body = String(init.body);
+  assert.equal(h.get("x-gespann-event"), "run.finished");
+  assert.equal(h.get("x-gespann-timestamp"), "1765000000");
+  const expected = `v1=${createHmac("sha256", "whsec_fixture").update(`1765000000.${body}`).digest("hex")}`;
+  assert.equal(h.get("x-gespann-signature"), expected);
+  assert.equal(signature("whsec_fixture", 1765000000, body), expected);
+  const json = JSON.parse(body) as Record<string, unknown>;
+  assert.equal(json.version, 1);
+  assert.equal(json.event, "run.finished");
+  assert.equal(json.delivery, h.get("x-gespann-delivery"));
+  assert.equal(json.outcome, "FAIL");
+  assert.deepEqual(json.pr, SUMMARY.pr);
+  assert.equal(json.run_url, SUMMARY.run_url);
+  assert.equal("test" in json, false);
+});
+
+test("only https to public addresses: private, loopback and metadata addresses are refused before any request", async () => {
+  assert.throws(() => webhookUrl("http://hooks.example.com/x"), /https/);
+  assert.throws(() => webhookUrl("https://user:pw@hooks.example.com/x"), /user name/);
+  assert.throws(() => webhookUrl("not a url"), /full address/);
+  assert.equal(webhookUrl("http://intranet/x", true), "http://intranet/x", "a self-hosted instance may allow its own network");
+  for (const [url, lookup] of [
+    ["https://hooks.example.com/x", async () => ["10.0.0.5"]],
+    ["https://hooks.example.com/x", async () => ["203.0.113.7", "169.254.169.254"]],
+    ["https://127.0.0.1/x", PUBLIC],
+    ["https://[::1]/x", PUBLIC],
+    ["https://[::ffff:192.168.1.1]/x", PUBLIC],
+  ] as const) {
+    const r = receiver(200);
+    const result = await deliver(url, "s", "run.finished", SUMMARY, { fetchImpl: r.fetchImpl, lookup, sleep: noSleep });
+    assert.equal(result.ok, false, url);
+    assert.match(result.error ?? "", /private network/);
+    assert.equal(r.sent.length, 0, `${url}: nothing sent`);
+  }
+  // The guarded transport's own refusal at connect time (a name that changed its address) is not retried.
+  const rebind = receiver(Object.assign(new Error("hooks.example.com resolves to a private address"), { code: "EPRIVATE" }));
+  const result = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: rebind.fetchImpl, lookup: PUBLIC, sleep: noSleep });
+  assert.equal(rebind.sent.length, 1);
+  assert.match(result.error ?? "", /private network/);
+});
+
+test("the guarded transport POSTs with the guard intact: a name that resolves to loopback is refused at connect", async () => {
+  // The pre-check is fooled (PUBLIC); publicFetch resolves again for the connection itself and refuses.
+  const result = await deliver("https://localhost:1/x", "s", "run.finished", SUMMARY, { lookup: PUBLIC, sleep: noSleep });
+  assert.deepEqual([result.ok, result.attempts], [false, 1]);
+  assert.match(result.error ?? "", /private network/);
+});
+
+test("retries are bounded, back off, and only for a receiver that is down", async () => {
+  const waits: number[] = [];
+  const sleep = async (ms: number) => void waits.push(ms);
+  const down = receiver(503);
+  const r1 = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: down.fetchImpl, lookup: PUBLIC, sleep });
+  assert.equal(down.sent.length, MAX_ATTEMPTS);
+  assert.deepEqual(waits, [2000, 8000]);
+  assert.deepEqual([r1.ok, r1.status, r1.attempts], [false, 503, 3]);
+
+  const recovers = receiver(new TypeError("fetch failed"), 200);
+  const r2 = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: recovers.fetchImpl, lookup: PUBLIC, sleep: noSleep });
+  assert.deepEqual([r2.ok, r2.attempts], [true, 2]);
+
+  for (const status of [400, 401, 404, 301]) {
+    const refuses = receiver(status);
+    const r = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: refuses.fetchImpl, lookup: PUBLIC, sleep: noSleep });
+    assert.equal(refuses.sent.length, 1, `${status} is not retried`);
+    assert.equal(r.status, status);
+  }
+
+  const once = receiver(503);
+  await deliver(HOOK, "s", "webhook.test", SUMMARY, { fetchImpl: once.fetchImpl, lookup: PUBLIC, sleep: noSleep, attempts: 1 });
+  assert.equal(once.sent.length, 1, "Send test tries once");
+});
+
+test("outcomes: default FAIL and BLOCKED, a run fires only for a chosen one", async () => {
+  assert.deepEqual(webhookOutcomes(["SKIP", "FAIL"]), ["FAIL", "SKIP"]);
+  assert.throws(() => webhookOutcomes([]), /at least one/);
+  assert.throws(() => webhookOutcomes(["MAYBE"]), /only/);
+
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-webhook-")), SESSION_SECRET: SECRET, BASE_URL: "https://gespann.example" });
+  const db = new Db(":memory:");
+  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
+  const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
+  const secret = saveWebhook(db, config, p, HOOK, ["FAIL", "BLOCKED"], false);
+  assert.match(secret ?? "", /^whsec_/);
+  const stored = db.webhook(p)!;
+  assert.equal(stored.url.includes("hooks.example.com"), false, "the URL is sealed");
+  assert.equal(open(SECRET, stored.secret), secret);
+  assert.equal(stored.url_hint, "https://hooks.example.com/…");
+  assert.equal(saveWebhook(db, config, p, HOOK, ["FAIL"], false), null, "editing keeps the secret and does not show it");
+
+  const r = receiver(200);
+  const deps = { db, config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep };
+  const project = db.project(p)!;
+  for (const outcome of ["PASS", "FAIL", "BLOCKED", "SKIP"] as const) {
+    const run = db.createRun({ project_id: p, pr: 4, title: "Add checkout", head: "a".repeat(40), base: "b".repeat(40), base_ref: "main", token: "0".repeat(32) });
+    db.updateRun(run, { status: "done", outcome, verdict: verdict(outcome) });
+    await runWebhook(deps, project, db.run_(run)!);
+  }
+  assert.equal(r.sent.length, 1, "only FAIL is chosen now");
+  const body = JSON.parse(String(r.sent[0]!.init.body)) as RunSummary;
+  assert.equal(body.outcome, "FAIL");
+  assert.deepEqual(body.checks, { passed: 1, failed: 2, blocked: 0, not_applicable: 0 });
+  assert.deepEqual(body.issues.map((i) => i.kind), ["check_failed"], "a failure that happens on main too is left out");
+  assert.equal(JSON.parse(db.webhook(p)!.last!).ok, true, "the last delivery is recorded");
+
+  const conflict = db.createRun({ project_id: p, pr: 5, title: "t", head: "c".repeat(40), base: "b".repeat(40), base_ref: "main", token: "1".repeat(32) });
+  db.updateRun(conflict, { status: "done", outcome: "FAIL", conflict: '["a.ts"]' });
+  assert.equal(runSummary(db.run_(conflict)!, project, config.baseUrl), null, "a merge conflict has no verdict");
+});
+
+test("a receiver that refuses never fails the job; the module hears the verdict", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const ends: ModuleJobEnd[] = [];
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-webhook-")), SESSION_SECRET: SECRET, BASE_URL: "https://gespann.example" });
+  const db = new Db(":memory:");
+  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
+  const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
+  saveWebhook(db, config, p, HOOK, ["FAIL"], false);
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls++;
+    return new Response("gone", { status: 410 });
+  }) as unknown as typeof fetch;
+  const server = createApp({ config, db, github: () => { throw new Error("no github"); }, githubReady: () => false, fetch: fetchImpl, lookup: PUBLIC, module: { name: "fixture", jobEnded: (e) => void ends.push(e) } });
+  const run = db.createRun({ project_id: p, pr: 4, title: "Add checkout", head: "a".repeat(40), base: "b".repeat(40), base_ref: "main", token: "0".repeat(32) });
+  db.updateRun(run, { status: "done", outcome: "FAIL", verdict: verdict("FAIL"), finished: new Date().toISOString() });
+  const job = db.enqueue(p, "run", run);
+  startJob(db, job);
+  endJob(db, job, "done");
+  const res = await server.request(`/internal/jobs/${job}/ended`, { method: "POST", headers: { Host: "localhost:3000", Authorization: `Bearer ${internalToken(SECRET)}` } });
+  assert.equal(res.status, 200, "the job's end is taken whatever the receiver does");
+  assert.equal(ends.length, 1);
+  assert.deepEqual(ends[0]!.run && { ...ends[0]!.run, issues: ends[0]!.run.issues.length }, {
+    runId: run,
+    outcome: "FAIL",
+    pr: { number: 4, title: "Add checkout", url: "https://github.com/acme/shop/pull/4" },
+    head: "a".repeat(40),
+    baseRef: "main",
+    checks: { passed: 1, failed: 2, blocked: 0, notApplicable: 0 },
+    issues: 1,
+    runUrl: `https://gespann.example/runs/${run}`,
+  });
+  // The delivery goes on in the background; a 410 is not retried (retries: the test above).
+  for (let i = 0; i < 50 && !db.webhook(p)!.last; i++) await new Promise((r) => setTimeout(r, 20));
+  const last = JSON.parse(db.webhook(p)!.last!) as { ok: boolean; status: number };
+  assert.deepEqual([last.ok, last.status, calls], [false, 410, 1]);
+  assert.equal((await server.request(`/internal/jobs/${job}/ended`, { method: "POST", headers: { Host: "localhost:3000", Authorization: `Bearer ${internalToken(SECRET)}` } })).status, 200);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(calls, 1, "sent once per job, also when the orchestrator repeats the end");
+});
+
+test("API: a manager adds the webhook, sees no secret again, sends a test and removes it; a reader cannot", async () => {
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-webhook-")), SESSION_SECRET: SECRET });
+  const db = new Db(":memory:");
+  const r = receiver(204);
+  const server = createApp({ config, db, github: () => { throw new Error("no github in this test"); }, githubReady: () => false, fetch: r.fetchImpl, lookup: PUBLIC });
+  const owner = db.upsertUser({ github_id: 1, login: "tobi", name: "T", avatar: null });
+  const mate = db.upsertUser({ github_id: 2, login: "mate", name: "M", avatar: null });
+  for (const u of [owner, mate]) db.setRepos(u.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.createSession("o".repeat(64), owner.id);
+  db.createSession("m".repeat(64), mate.id);
+  const p = db.createProject({ owner_id: owner.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
+  const as = (s: string) => ({ Cookie: `gs=${s.repeat(64)}`, "x-gespann": "1" });
+  const post = (path: string, body: unknown, who = "o") => server.request(`/api/projects/${p}${path}`, { method: "POST", headers: { ...as(who), "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const detail = async (who = "o") => (await (await server.request(`/api/projects/${p}`, { headers: as(who) })).json()) as { webhook: Record<string, unknown> | null };
+
+  assert.equal((await detail()).webhook, null);
+  assert.equal((await post("/webhook", { url: HOOK }, "m")).status, 403, "a reader may not change the setup");
+  assert.equal((await post("/webhook", { url: "http://hooks.example.com/x" })).status, 400);
+  const added = (await (await post("/webhook", { url: HOOK })).json()) as { secret?: string };
+  assert.match(added.secret ?? "", /^whsec_/);
+  const shown = JSON.stringify(await detail());
+  assert.equal(shown.includes(added.secret!), false, "the secret is never returned again");
+  assert.equal(shown.includes("GESPANN_FIXTURE_path_token"), false, "nor the URL's path");
+  assert.deepEqual((await detail("m")).webhook?.outcomes, ["FAIL", "BLOCKED"]);
+
+  assert.equal(((await (await post("/webhook", { outcomes: ["PASS"] })).json()) as { secret?: string }).secret, undefined);
+  assert.deepEqual((await detail()).webhook?.outcomes, ["PASS"]);
+  const rotated = (await (await post("/webhook", { newSecret: true })).json()) as { secret?: string };
+  assert.notEqual(rotated.secret, added.secret);
+
+  assert.equal((await post("/webhook/test", {}, "m")).status, 403);
+  const sent = (await (await post("/webhook/test", {})).json()) as { result: { ok: boolean; status: number; event: string } };
+  assert.deepEqual([sent.result.ok, sent.result.status, sent.result.event], [true, 204, "webhook.test"]);
+  const body = JSON.parse(String(r.sent.at(-1)!.init.body)) as Record<string, unknown>;
+  assert.equal(body.test, true);
+  const h = new Headers(r.sent.at(-1)!.init.headers);
+  assert.equal(h.get("x-gespann-signature"), signature(rotated.secret!, Number(h.get("x-gespann-timestamp")), String(r.sent.at(-1)!.init.body)));
+  assert.equal(((await detail()).webhook?.last as { ok: boolean }).ok, true);
+
+  assert.equal((await post("/webhook/remove", {}, "m")).status, 403);
+  assert.equal((await post("/webhook/remove", {})).status, 200);
+  assert.equal((await detail()).webhook, null);
+});

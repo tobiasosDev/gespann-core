@@ -43,6 +43,7 @@ import { LiteError, queueLite, rereadTarget } from "./local.ts";
 import { mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
 import { mountOAuth } from "./oauth.ts";
 import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INFO, KEY_AGENTS } from "./agentkeys.ts";
+import { DEFAULT_OUTCOMES, reachable, saveWebhook, testWebhook, WebhookError, type WebhookOutcome, webhookOutcomes, webhookUrl, webhookView } from "./webhooks.ts";
 import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
 import { readPrState } from "./pulls.ts";
@@ -934,6 +935,8 @@ export function createApp(d: AppDeps): Hono<Env> {
         ? "Jira is connected. To read issues without a Jira remote link, add their project keys in Setup → Tracker access → Jira project keys."
         : null,
       hasLegacyJiraProjects: legacyProjects.length > 0,
+      /** The outgoing webhook without its URL path or secret; null when there is none. */
+      webhook: webhookView(db.webhook(p.id)),
       runs: runRows(p.id, db.runs(p.id)),
       /** All of the project's runs by how they ended, so the list can say how many it does not show yet. */
       run_counts: db.runCounts(p.id),
@@ -1113,6 +1116,43 @@ export function createApp(d: AppDeps): Hono<Env> {
       throw new HttpError(400, (err as Error).message);
     }
     return c.json({ ok: true });
+  });
+
+  // The project's outgoing webhook (docs/webhooks.md). Its URL and secret are sealed; the secret is shown once, when it is made.
+  app.post("/api/projects/:id/webhook", async (c) => {
+    const body = await c.req.json<{ url?: unknown; outcomes?: unknown; newSecret?: unknown }>();
+    const p = await project(c, "manage");
+    const net = { fetchImpl: d.fetch, lookup: d.lookup, allowPrivate: config.webhookAllowPrivate };
+    const existing = db.webhook(p.id);
+    try {
+      const outcomes = body.outcomes === undefined && existing ? (JSON.parse(existing.outcomes) as WebhookOutcome[]) : webhookOutcomes(body.outcomes ?? DEFAULT_OUTCOMES);
+      let url: string;
+      if (body.url === undefined || body.url === "") {
+        if (!existing) throw new WebhookError("url: enter the address that receives the webhook");
+        url = openStoredSecret(config, existing.url);
+      } else {
+        url = webhookUrl(body.url, config.webhookAllowPrivate);
+        await reachable(url, net);
+      }
+      const secret = saveWebhook(db, config, p.id, url, outcomes, body.newSecret === true);
+      return c.json({ ok: true, ...(secret && { secret }) });
+    } catch (err) {
+      if (err instanceof WebhookError) throw new HttpError(400, err.message);
+      throw err;
+    }
+  });
+
+  app.post("/api/projects/:id/webhook/remove", async (c) => {
+    const p = await project(c, "manage");
+    db.deleteWebhook(p.id);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/projects/:id/webhook/test", async (c) => {
+    const p = await project(c, "manage");
+    if (!db.webhook(p.id)) throw new HttpError(409, "add a webhook first");
+    const result = await testWebhook({ db, config, fetch: d.fetch, lookup: d.lookup }, p);
+    return c.json({ result });
   });
 
   app.post("/api/projects/:id/target-images", async (c) => {
