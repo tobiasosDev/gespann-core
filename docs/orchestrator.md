@@ -260,7 +260,7 @@ It returns 503 while the queue is waiting or draining. With Docker: [self-host.m
 
 The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions. For fresh legacy runs, GitHub check recovery gives the previous server two minutes to finish its request. Recovery finds checks by the run URL, then publishes any verdict or cancellation already saved.
 
-Webhook deliveries for connected projects are stored before acknowledgement. Ordinary PR comments are ignored. Failed deliveries are retried after a restart. The server discards payloads when a delivery succeeds or runs out of retries, and keeps IDs for up to seven days to recognize redeliveries.
+Webhook deliveries for connected projects are stored before acknowledgement. Ordinary PR comments are ignored. Failed deliveries are retried after a restart. The server discards payloads when a delivery succeeds or runs out of retries. It keeps each delivery's ID (for logs and GitHub's redeliveries) and the SHA-256 of its signed body for 30 days: the same signed body under another delivery ID is acknowledged and ignored. GitHub's signature carries no time, so a pull request or comment event whose own last update is older than those 30 days is ignored too; together they cover a replay at any age.
 
 A saved verdict queues publication to GitHub in the same SQLite transaction. The web service retries a failed check or PR update without holding a sandbox. The web service stops after 12 attempts or when GitHub permanently rejects the update. If publication stopped while the run was queued, finishing the run starts a fresh set of attempts for its verdict. The run page shows the error so an operator can resolve it and rerun the test.
 

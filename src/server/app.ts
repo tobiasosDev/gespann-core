@@ -25,7 +25,7 @@ import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches, targetsBase } from "./branches.ts";
 import { type Config, type GithubApp, SIGN_IN_LIMITS } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
-import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
+import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User, WEBHOOK_KEEP_DAYS } from "./db.ts";
 import { attention } from "./attention.ts";
 import { RECORDED } from "./comment.ts";
 import { sizeOfFile } from "../verify/sizes.ts";
@@ -1511,7 +1511,18 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (typeof repository?.id === "number" && db.projectByRepoId(repository.id)
       && (event === "pull_request" || (event === "issue_comment" && issueCommentCommand(payload)))) {
       const id = c.req.header("x-github-delivery") ?? randomBytes(16).toString("hex");
-      db.storeWebhook(id, event, body);
+      // GitHub's signature has no time in it: the same signed body could come again under a new delivery ID.
+      // Deduplicate on the body itself, within WEBHOOK_KEEP_DAYS; an older event is refused by its own time.
+      const age = Date.now() - eventTime(event, payload);
+      if (age > WEBHOOK_KEEP_DAYS * 86_400_000) {
+        console.error(JSON.stringify({ level: "warn", at: "webhook too old", id, event, days: Math.floor(age / 86_400_000) }));
+        return c.json({ ok: true, ignored: "too old" }, 202);
+      }
+      const holder = db.storeWebhook(id, event, body, createHash("sha256").update(bytes).digest("hex"));
+      if (holder !== id) {
+        console.error(JSON.stringify({ level: "warn", at: "webhook replay ignored", id, first: holder, event }));
+        return c.json({ ok: true, ignored: "duplicate" }, 202);
+      }
       const task = processWebhook(d, id).catch((err: Error) => logError("webhook delivery", err));
       d.webhookTask?.(task);
     } else {
@@ -1832,6 +1843,13 @@ async function scanFork(d: AppDeps, p: Project, pr: PullRequest): Promise<ScanNo
 
 const wrongHead = (sha: string, pr: PullRequest) => `Your comment names \`${sha.slice(0, 12)}\`, but the PR's head is now \`${pr.head.sha.slice(0, 12)}\`.`;
 const commentSyntax = "Put the command on its own, with the full commit SHA.";
+
+/** When the event happened by its own payload (the PR's or comment's last update); NaN when it names none. */
+function eventTime(event: string | undefined, payload: Record<string, unknown>): number {
+  const item = (event === "pull_request" ? payload.pull_request : payload.comment) as { updated_at?: unknown; created_at?: unknown } | undefined;
+  const at = item?.updated_at ?? item?.created_at;
+  return typeof at === "string" ? Date.parse(at) : NaN;
+}
 
 function issueCommentCommand(payload: Record<string, unknown>): RegExpExecArray | null {
   const comment = payload.comment as { body?: unknown } | undefined;

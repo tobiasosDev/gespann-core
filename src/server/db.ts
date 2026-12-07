@@ -490,6 +490,9 @@ export const ACCESS_SECONDS = 3600;
 /** A refresh token stays valid this long after the last renewal. */
 const REFRESH_DAYS = 30;
 
+/** Days a finished webhook delivery's ID and body hash are kept to recognize it again (`pruneWebhooks`). */
+export const WEBHOOK_KEEP_DAYS = 30;
+
 const tokenHash = (raw: string) => createHash("sha256").update(raw).digest("hex");
 /**
  * `gsr_<sign-in id>_<sign-in secret>_<random>`: the secret stays the same across renewals, so a spent
@@ -601,6 +604,8 @@ export class Db {
         update webhook_deliveries set created = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') where id = new.id;
       end;
       create index if not exists webhook_retention on webhook_deliveries(created) where due is null`);
+    if (!columns.some((column) => column.name === "body_hash")) this.sql.exec("alter table webhook_deliveries add column body_hash text");
+    this.sql.exec("create unique index if not exists webhook_body_hash on webhook_deliveries(body_hash) where body_hash is not null");
     const role = this.sql.prepare("select dflt_value from pragma_table_info('user_repos') where name = 'role'").get();
     if (!role) this.sql.exec("alter table user_repos add column role text");
     else if (role.dflt_value === "'read'") {
@@ -1679,8 +1684,18 @@ export class Db {
     }
   }
 
-  storeWebhook(id: string, event: string, body: string): void {
-    this.run("insert into webhook_deliveries (id, event, body) values (?, ?, ?) on conflict do nothing", id, event, body);
+  /**
+   * Stores a signed delivery under its ID and the SHA-256 of its raw body. Returns the delivery ID that holds
+   * this body: `id` itself (new, or GitHub redelivering it), or an earlier delivery's ID when the same signed
+   * body comes again under another delivery ID, which is then not processed again. Deliveries gespann queues
+   * itself (no `bodyHash`) dedupe on their ID alone.
+   */
+  storeWebhook(id: string, event: string, body: string, bodyHash: string | null = null): string {
+    return this.write(() => {
+      this.run("insert into webhook_deliveries (id, event, body, body_hash) values (?, ?, ?, ?) on conflict do nothing", id, event, body, bodyHash);
+      if (bodyHash === null) return id;
+      return this.one<{ id: string }>("select id from webhook_deliveries where body_hash = ?", bodyHash)?.id ?? id;
+    });
   }
 
   dueWebhooks(): string[] {
@@ -1704,8 +1719,9 @@ export class Db {
     return !retry && !!row;
   }
 
+  /** Forgets finished deliveries after `WEBHOOK_KEEP_DAYS`; an event older than that is refused by its own time instead. */
   pruneWebhooks(): void {
-    const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString();
+    const cutoff = new Date(Date.now() - WEBHOOK_KEEP_DAYS * 24 * 60 * 60_000).toISOString();
     this.run("delete from webhook_deliveries where due is null and created < ?", cutoff);
   }
 
