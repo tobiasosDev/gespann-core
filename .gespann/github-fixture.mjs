@@ -11,7 +11,7 @@ import { redisDemo } from "./fixture-setup.mjs";
 import { performancePr } from "./fixture-goal.mjs";
 import { checkoutModes } from "./fixture-checkout.mjs";
 import { quoteScenarios } from "./fixture-quote.mjs";
-import { mixedRepairPr, setupRepairPr } from "./fixture-repair.mjs";
+import { mixedRepairPr, repoRecipeRepairPr, setupRepairPr } from "./fixture-repair.mjs";
 import { cloudEnabled, cloudIssue, cloudPath, cloudSite } from "./jira-cloud-fixture.mjs";
 import { Github } from "/app/dist/server/github.js";
 import { failBaseReadFile, failingDemoTestFile, readOptional } from "./restart-state.mjs";
@@ -151,7 +151,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   });
   const [demoPull, ...otherPulls] = pulls;
   const quotePulls = new Map(quoteScenarios.filter(({ number }) => commits.quoteHeads[number]).map((scenario) => [scenario.number, scenario]));
-  const scenarioPulls = new Map([mixedRepairPr, setupRepairPr, performancePr].filter(({ number }) => commits.scenarioHeads[number]).map((scenario) => [scenario.number, scenario]));
+  const scenarioPulls = new Map([mixedRepairPr, setupRepairPr, repoRecipeRepairPr, performancePr].filter(({ number }) => commits.scenarioHeads[number]).map((scenario) => [scenario.number, scenario]));
   for (const { id, pr } of pulls) {
     ci.remember(id, commits.base);
     ci.remember(id, pr.base.sha);

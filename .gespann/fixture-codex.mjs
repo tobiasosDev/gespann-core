@@ -18,7 +18,7 @@ import { checkoutExpect, checkoutModes, observeCheckout } from "./fixture-checko
 import { cloudIssue } from "./jira-cloud-fixture.mjs";
 import { requestOpenRouterAction } from "./openrouter-fixture.mjs";
 import { quoteEntries, quoteProxySupported, quoteScenarios } from "./fixture-quote.mjs";
-import { failRestoreAfterRepair, mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repairSetup, setupFix, setupReleasePath, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
+import { failRestoreAfterRepair, mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repairSetup, repoRecipeRepairPr, setupFix, setupReleasePath, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
 
 const captureProfile = process.env.ACCEPTANCE_CAPTURE_PROFILE;
 const secondTrySupported = process.env.ACCEPTANCE_SECOND_TRY === "1";
@@ -366,7 +366,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       if (mixedData) failRestoreAfterRepair();
       writeFileSync(last, `Prepared ${mode} run-only data fixture.\n`);
     } else if (setupRepairSupported && prompt.includes(`The copy lacks: ${setupFix}`)) {
-      repairSetup(dirname(last));
+      repairSetup(dirname(last), prompt.includes("suggested `recipe-patch.diff`"));
       writeFileSync(last, "Added the release summary setup step to the demo recipe.\n");
     } else if (secondTrySupported && prompt.split("\n").includes(`  The copy lacks: ${retryFix}`)) {
       repairRetry(dirname(last));
@@ -406,7 +406,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     let repairVerdict;
     if (mixedRepairSupported && testsPr(mixedRepairPr.number)) {
       repairVerdict = await checkMixedRepair(prompt, url, out);
-    } else if (setupRepairSupported && testsPr(setupRepairPr.number)) {
+    } else if (setupRepairSupported && (testsPr(setupRepairPr.number) || testsPr(repoRecipeRepairPr.number))) {
       repairVerdict = await checkSetupRepair(url, out);
     } else if (process.env.ACCEPTANCE_DATA_REPAIR === "1" && testsPr(47)) {
       const check = await checkRelease(url, out, "release-47.png");

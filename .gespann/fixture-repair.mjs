@@ -28,6 +28,11 @@ export const setupRepairPr = {
   title: "Show the release summary",
   body: "The release summary should show three shipped changes when the copy loads its release summary.",
 };
+export const repoRecipeRepairPr = {
+  number: 56,
+  title: "Show the release summary with a repository recipe",
+  body: "The release summary should show three shipped changes when the repository's committed .gespann/verify.yml loads it.",
+};
 export const setupReleaseFile = "setup-release.json";
 export const setupReleasePath = "/release-summary";
 export const setupFix = "Add a recipe step that loads the demo release summary on revisions that include it.";
@@ -55,8 +60,8 @@ const validationPrefix = "fixture-setup-validation-";
 const validationFile = (id) => join(stateDir, validationPrefix + id);
 const validationWait = 5 * 60_000;
 
-export function repairSetup(gespann) {
-  const project = join(gespann, "project");
+export function repairSetup(gespann, fromRepo = false) {
+  const project = join(gespann, fromRepo ? "repo-recipe" : "project");
   const file = join(project, "verify.yml");
   const recipe = readFileSync(file, "utf8");
   if (!recipe.includes("\nsetup:\n") || recipe.includes(setupCommand)) {
@@ -64,7 +69,7 @@ export function repairSetup(gespann) {
   }
   writeFileSync(file, recipe.replace("\nsetup:\n", `\nsetup:\n  - name: ${setupStep}\n    run: '${setupCommand}'\n`));
   appendFileSync(join(project, "NOTES.md"), "The recipe loads the release summary when the checked-out revision includes setup-release.json.\n");
-  writeFileSync(pendingFile(gespann), randomUUID());
+  if (!fromRepo) writeFileSync(pendingFile(gespann), randomUUID());
 }
 
 export function pausedValidations() {
