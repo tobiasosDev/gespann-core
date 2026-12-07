@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github } from "../src/server/github.ts";
-import { privateInputSweep, sweepMedia } from "../src/server/retention.ts";
+import { privateInputSweep, sweepMedia, sweepSupersededMedia } from "../src/server/retention.ts";
 
 const DAY = 86_400_000;
 
@@ -116,6 +116,36 @@ test("temporary tracker images are removed for terminal and missing runs indepen
     assert.equal(privateInputSweep({ db, dataDir })(), false, "finished in one batch");
     assert.equal(existsSync(join(dirs[0]!, ".tracker-inputs")), true);
     for (const dir of dirs.slice(1)) assert.deepEqual(readdirSync(dir), ["reference-1.png"]);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("sweepSupersededMedia removes media from older runs of the same PR while keeping their verdicts and the latest run", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "gespann-superseded-"));
+  try {
+    const db = new Db(":memory:");
+    const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
+    const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
+    const mkRun = (pr: number, tok: string) => {
+      const id = db.createRun({ project_id: p, pr, title: "t", head: tok, base: "b", base_ref: "main", token: tok.padEnd(32, "0") });
+      const files = ["change.mp4", "a.png", "verdict.json"];
+      mkdirSync(join(dataDir, "runs", String(id)), { recursive: true });
+      for (const f of files) writeFileSync(join(dataDir, "runs", String(id), f), "x");
+      db.updateRun(id, { status: "done", files: JSON.stringify(files) });
+      return id;
+    };
+    const r1 = mkRun(7, "h1");
+    const r2 = mkRun(7, "h2");
+    const otherPr = mkRun(8, "h3");
+
+    assert.deepEqual(sweepSupersededMedia(db, dataDir, p, 7, r2), [r1]);
+    assert.deepEqual(JSON.parse(db.run_(r1)!.files), ["verdict.json"]);
+    assert.ok(db.run_(r1)!.media_cleared);
+    assert.equal(db.run_(r1)!.media_cleared_reason, "superseded");
+    assert.deepEqual(readdirSync(join(dataDir, "runs", String(r1))), ["verdict.json"]);
+    assert.ok(existsSync(join(dataDir, "runs", String(r2), "change.mp4")));
+    assert.ok(existsSync(join(dataDir, "runs", String(otherPr), "change.mp4")));
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }

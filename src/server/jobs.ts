@@ -14,6 +14,9 @@ import { linearIssues } from "./linear.ts";
 import { isFork } from "./fork.ts";
 import { legacyJiraProjects, readTrackerPolicy, type TrackerIssueTitle } from "./tracker-policy.ts";
 import { type ImageLink, imagesInHtml, imagesInMarkdown } from "./references.ts";
+import { sweepSupersededMedia } from "./retention.ts";
+import { isRuntimeFile } from "../verify/plan.ts";
+import { parseRecipe } from "../verify/recipe.ts";
 import type { Judged } from "../verify/verdict.ts";
 
 /**
@@ -193,7 +196,11 @@ async function publishOnce(d: ReportDeps, p: Project, run: Run, tries: number, l
   }
   const latest = d.db.run_(run.id) ?? run;
   if (latest.status === "done" || latest.status === "failed") {
-    await reportLocked(d, p, latest, JSON.parse(latest.verdict ?? "null") as Judged | null, JSON.parse(latest.files) as string[], log, { owns, rearm: () => d.db.rearmRunPublication(run.id, tries) }, retry);
+    const judged = JSON.parse(latest.verdict ?? "null") as Judged | null;
+    await reportLocked(d, p, latest, judged, JSON.parse(latest.files) as string[], log, { owns, rearm: () => d.db.rearmRunPublication(run.id, tries) }, retry);
+    if (judged?.verdict) {
+      sweepSupersededMedia(d.db, d.config.dataDir, p.id, latest.pr, latest.id);
+    }
   } else if (latest.status === "cancelled") {
     const reason = latest.error ?? "This run was cancelled.";
     if (reason === "the pull request changed target branch" || reason === "the pull request became a draft") {
@@ -368,10 +375,12 @@ export type CiStep = { kind: "go"; note?: string } | { kind: "wait"; ms: number;
 /**
  * gespann is the last and most expensive stage: types, lint, tests and build run first, and the agent
  * starts only on a head whose other checks passed. A red check ends the run before it takes a sandbox.
+ * With `parallelCi = true` (`PARALLEL_CI=1`), gespann starts in parallel with pending CI checks for faster merges.
  */
-export function ciStep(c: OtherChecks, ageMs: number): CiStep {
+export function ciStep(c: OtherChecks, ageMs: number, parallelCi = false): CiStep {
   const names = (l: string[]) => (l.length > 5 ? `${l.slice(0, 5).join(", ")} and ${l.length - 5} more` : l.join(", "));
   if (c.failed.length) return { kind: "skip", reason: `the PR's other checks failed first (${names(c.failed)}); gespann tests once they pass` };
+  if (parallelCi) return { kind: "go" };
   if (c.pending.length) {
     if (ageMs >= CI_MAX_WAIT_MS) return { kind: "go", note: `other checks still run after ${Math.round(ageMs / 60_000)} min (${names(c.pending)}): testing anyway` };
     return { kind: "wait", ms: ageMs >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, line: `waiting for the PR's other checks: ${names(c.pending)}` };
@@ -534,6 +543,7 @@ export type CiDecision = Exclude<CiStep, { kind: "skip" }> | {
 /** The worker applies this decision under its job lease. */
 export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run): Promise<{ decision: CiDecision; rateLimited: boolean }> {
   const created = Date.parse(run.created);
+  const parallelCi = d.config.parallelCi === true;
   let checks: OtherChecks | null = null;
   let unread = "";
   let retryAt = 0;
@@ -550,13 +560,40 @@ export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run):
   // Spread retries across jobs that were deferred to the same installation reset time.
   const retryIn = retryAt ? retryAt - now + (job.id % 30) * 1000 : 0;
   const step: CiStep = checks
-    ? ciStep(checks, age)
+    ? ciStep(checks, age, parallelCi)
     : pageLimit
       ? { kind: "skip", blocked: true, reason: unread }
-      : age >= CI_MAX_WAIT_MS
-        ? { kind: "skip", unread: true, reason: `could not read the PR's other checks for an hour (${unread})` }
-        : { kind: "wait", ms: Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn), line: `could not read the PR's other checks (${unread}): trying again` };
+      : parallelCi
+        ? { kind: "go", note: `could not read the PR's other checks (${unread}): testing in parallel` }
+        : age >= CI_MAX_WAIT_MS
+          ? { kind: "skip", unread: true, reason: `could not read the PR's other checks for an hour (${unread})` }
+          : { kind: "wait", ms: Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn), line: `could not read the PR's other checks (${unread}): trying again` };
   if (step.kind === "go") {
+    // Pre-boot triage: skip PRs that only touch tests, docs, CI, or recipe-ignored files without starting a sandbox.
+    const gh = d.github();
+    if (typeof gh.matchChangedFiles === "function") {
+      let ignore: string[] = [];
+      let label: string | undefined;
+      if (p.recipe) {
+        try {
+          const trigger = parseRecipe(p.recipe).trigger;
+          ignore = trigger.ignore;
+          label = trigger.label;
+        } catch {
+          ignore = [];
+        }
+      }
+      const forced = label ? await gh.pull(p.installation_id, p.repo, run.pr).then((pr) => pr.labels.some((l) => l.name === label)).catch(() => false) : false;
+      if (!forced) {
+        const matched = await gh.matchChangedFiles(p.installation_id, p.repo, { number: run.pr }, (path) => isRuntimeFile(path, ignore)).catch(() => "incomplete" as const);
+        if (matched === "no-match") {
+          return {
+            decision: { kind: "skip", reason: "only non-runtime files changed (tests, docs, or CI); skipped without starting a sandbox" },
+            rateLimited: false,
+          };
+        }
+      }
+    }
     const notes = [step.note];
     if (checks?.checkRuns === false && !job.log.includes("could not read check runs")) notes.push("the GitHub App could not read check runs: check its Checks permission");
     if (checks && !checks.statuses && !job.log.includes("commit statuses")) notes.push("the GitHub App may not read commit statuses: only check runs count as other checks");

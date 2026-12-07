@@ -79,6 +79,41 @@ export function privateInputSweep(d: Pick<MediaSweepDeps, "db" | "dataDir">): ()
   };
 }
 
+/** Deletes a single run's on-disk media files while keeping verdict.json and non-media files. */
+export function clearRunMedia(db: Db, dataDir: string, run: { id: number; files: string }, reason: "superseded" | "closed" = "closed"): boolean {
+  const dir = join(dataDir, "runs", String(run.id));
+  const files = JSON.parse(run.files) as string[];
+  const kept = files.filter((f) => !MEDIA.test(f));
+  let onDisk: string[];
+  try {
+    onDisk = mediaIn(dir);
+  } catch (err) {
+    logError(`media sweep run ${run.id}`, err as Error);
+    return false;
+  }
+  if (files.length === kept.length && !onDisk.length) return false;
+  try {
+    for (const f of onDisk) rmSync(join(dir, f), { force: true });
+  } catch (err) {
+    logError(`media sweep run ${run.id}`, err as Error);
+    return false;
+  }
+  db.updateRun(run.id, { files: JSON.stringify(kept), media_cleared: now(), media_cleared_reason: reason });
+  return true;
+}
+
+/**
+ * Deletes screenshots and recordings of older runs on the same PR once a newer run reports a verdict,
+ * keeping each older run's verdict intact while removing redundant proof media.
+ */
+export function sweepSupersededMedia(db: Db, dataDir: string, projectId: number, pr: number, keepRunId: number): number[] {
+  const cleared: number[] = [];
+  for (const run of db.priorRunsWithMedia(projectId, pr, keepRunId)) {
+    if (clearRunMedia(db, dataDir, run, "superseded")) cleared.push(run.id);
+  }
+  return cleared;
+}
+
 /**
  * Deletes the screenshots and recordings of every PR that was merged more than `mergedDays` ago, or
  * closed unmerged more than `days` ago.
@@ -124,7 +159,7 @@ export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
         logError(`media sweep run ${run.id}`, err as Error);
         continue;
       }
-      d.db.updateRun(run.id, { files: JSON.stringify(run.kept), media_cleared: now() });
+      d.db.updateRun(run.id, { files: JSON.stringify(run.kept), media_cleared: now(), media_cleared_reason: "closed" });
       cleared.push(run.id);
     }
   }

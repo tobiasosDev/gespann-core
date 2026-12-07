@@ -28,6 +28,8 @@ export interface Config {
   production: boolean;
   /** `JIRA_ALLOW_PRIVATE=1`: Jira may sit in a private network and answer over http (a self-hosted instance inside that network). */
   jiraAllowPrivate: boolean;
+  /** `PARALLEL_CI=1`: start runs in parallel with pending CI checks (still skips immediately if another check already failed). */
+  parallelCi: boolean;
   /** `SMTP_URL` and `MAIL_FROM`; an empty `smtpUrl` sends no mail (mail.ts). */
   mail: { smtpUrl: string; from: string };
   /**
@@ -110,6 +112,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowedUsers,
     production,
     jiraAllowPrivate: /^(1|true|yes)$/i.test((env.JIRA_ALLOW_PRIVATE ?? "").trim()),
+    parallelCi: /^(1|true|yes)$/i.test((env.PARALLEL_CI ?? "").trim()),
     mail: mailSettings(env),
     lite,
     liteRoot: resolve(liteRoot),

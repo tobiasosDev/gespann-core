@@ -240,8 +240,10 @@ export interface Run {
   error: string | null;
   /** JSON: live progress while the run runs (see verify/progress.ts). */
   progress: string | null;
-  /** When the screenshots and recording were deleted after the PR closed; null while they are kept. */
+  /** When the screenshots and recording were deleted; null while they are kept. */
   media_cleared: string | null;
+  /** Why media was cleared ("superseded" or "closed"); null when kept or from older rows (treated as "closed"). */
+  media_cleared_reason?: string | null;
   /**
    * JSON list of the files in conflict when the PR head does not merge onto its base. Such a run is
    * not tested: it has no outcome, and the PR's agent brings the branch up to date.
@@ -693,6 +695,7 @@ export class Db {
     if (!rcols.has("ci_failed")) this.sql.exec("alter table runs add column ci_failed text");
     if (!rcols.has("progress")) this.sql.exec("alter table runs add column progress text");
     if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
+    if (!rcols.has("media_cleared_reason")) this.sql.exec("alter table runs add column media_cleared_reason text");
     if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
     if (!rcols.has("automatic")) this.sql.exec("alter table runs add column automatic integer not null default 0");
     if (!rcols.has("obsolete")) this.sql.exec("alter table runs add column obsolete integer not null default 0");
@@ -2183,6 +2186,16 @@ export class Db {
   runsForMediaSweep(): (Pick<Run, "id" | "project_id" | "pr" | "files"> & Pick<Project, "repo" | "repo_id" | "installation_id">)[] {
     return this.all(
       "select r.id, r.project_id, r.pr, r.files, p.repo, p.repo_id, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and r.status in ('done', 'failed', 'cancelled') order by r.id",
+    );
+  }
+
+  /** Older finished/failed/cancelled runs of the same PR that may still hold media on disk. */
+  priorRunsWithMedia(projectId: number, pr: number, keepRunId: number): Pick<Run, "id" | "files">[] {
+    return this.all(
+      "select id, files from runs where project_id = ? and pr = ? and id < ? and media_cleared is null and status in ('done', 'failed', 'cancelled') order by id",
+      projectId,
+      pr,
+      keepRunId,
     );
   }
 

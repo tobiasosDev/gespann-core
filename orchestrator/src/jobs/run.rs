@@ -592,11 +592,18 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
             }
         }
     }
+    let first_outcome = a.outcome.clone();
     let first_media = async {
         if let Some(w) = first_videos.as_ref().filter(|_| dir == first_dir && !cancelled()) {
-            let t = std::time::Instant::now();
-            make_videos(cx, b, run, &first_dir, 1, Some(w), true, &cancelled).await;
-            cx.note("a1.log.stands", &format!("the first test's result stands: its videos took {} s", t.elapsed().as_secs())).await;
+            if first_outcome == "SKIP" {
+                let _ = cx.sb().exec(&b.id, &format!("rm -f {} {}", q(&format!("{first_dir}/out/recording.mp4")), q(&format!("{first_dir}/work/recording.raw.mp4"))), 30).await;
+                cx.note("a1.log.stands", "skipped videos for SKIP").await;
+            } else {
+                let t = std::time::Instant::now();
+                let keep_whole = first_outcome != "PASS";
+                make_videos(cx, b, run, &first_dir, 1, Some(w), true, keep_whole, &cancelled).await;
+                cx.note("a1.log.stands", &format!("the first test's result stands: its videos took {} s", t.elapsed().as_secs())).await;
+            }
         }
     };
     let comparison = async {
@@ -1464,7 +1471,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     };
     let (finished, ()) = tokio::join!(finish, async {
         if !first && recording && !cancelled() {
-            make_videos(cx, b, run, dir, n, None, true, &cancelled).await;
+            make_videos(cx, b, run, dir, n, None, true, true, &cancelled).await;
         }
     });
     let (facts, verdict_secs) = finished?;
@@ -1526,7 +1533,7 @@ const MEDIA_BUDGET: Duration = Duration::from_secs(20 * 60);
 const MEDIA_STOP_GRACE: Duration = Duration::from_secs(5);
 
 #[allow(clippy::too_many_arguments)]
-async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: Option<&Windows>, whole: bool, cancelled: &(dyn Fn() -> bool + Send + Sync)) {
+async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: Option<&Windows>, whole: bool, keep_whole_if_clipped: bool, cancelled: &(dyn Fn() -> bool + Send + Sync)) {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let key = if whole { format!("a{n}.record.videos") } else { format!("a{n}.record.clips") };
     let key = &key;
@@ -1563,7 +1570,7 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
                     return Ok(());
                 }
             }
-            let script = with_env(b, &videos_script(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole));
+            let script = with_env(b, &videos_script(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole, keep_whole_if_clipped));
             match long(cx, b, &format!("{key}.run"), &script, deadline.saturating_duration_since(tokio::time::Instant::now()), cancelled).await {
                 Ok(r) => {
                     let branded = r.tail.lines().filter(|l| l.starts_with("branded ")).count();
@@ -1620,7 +1627,7 @@ async fn first_clips(cx: &Cx<'_>, b: &Sbx, run: &Run, first_dir: &str, to: &str,
         return;
     };
     let t = std::time::Instant::now();
-    make_videos(cx, b, run, first_dir, 1, Some(&Windows { change, flags }), false, &|| cx.stopped()).await;
+    make_videos(cx, b, run, first_dir, 1, Some(&Windows { change, flags }), false, false, &|| cx.stopped()).await;
     cx.note("a1.log.clips", &format!("the first test's clips the second test lacks took {} s", t.elapsed().as_secs())).await;
 }
 
@@ -2258,7 +2265,7 @@ mod tests {
         }
         assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=320x240:rate=10:d=12 -pix_fmt yuv420p {}", q(&format!("{first_out}/recording.mp4")))).status.success());
         let change = Cut { name: CLIP.into(), start: 2.0, length: 5.0 };
-        let script = videos_script(&first_out, &first_work, "/no/intro.png", "/no/outro.png", Some(&change), &[], &[], false);
+        let script = videos_script(&first_out, &first_work, "/no/intro.png", "/no/outro.png", Some(&change), &[], &[], false, false);
         assert!(sh(&script).status.success());
         assert!(!std::path::Path::new(&format!("{first_work}/recording.raw.mp4")).exists(), "the raw recording is gone from work");
         assert!(sh(&first_videos_command(&first_out, &again_out)).status.success());

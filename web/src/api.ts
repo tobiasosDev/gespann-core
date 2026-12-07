@@ -586,8 +586,10 @@ export interface RunDetail extends RunRow {
   files: string[];
   token: string;
   progress: Progress | null;
-  /** When the screenshots and recording were deleted after the PR closed. */
+  /** When the screenshots and recording were deleted. */
   media_cleared: string | null;
+  /** Why media was cleared ("superseded" or "closed"). */
+  media_cleared_reason?: "superseded" | "closed" | null;
   log: string;
 }
 

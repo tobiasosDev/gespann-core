@@ -58,12 +58,15 @@ case "${1:?expected build, provider, server-module, allowlist, up or down}" in
     if [[ -n "${CODEX_AUTH_JSON:-}" ]]; then codex_real=1; fi
     build_args=(--build-arg "CODEX_REAL=$codex_real" --build-arg "APP_IMAGE=$production" --build-arg "COPILOT_REAL=$copilot_real")
     if [[ "${ACCEPTANCE_EXTERNAL_WORKER:-0}" == 1 || "${ACCEPTANCE_RUST_ONLY:-0}" == 1 || "${ACCEPTANCE_LITE:-0}" == 1 ]]; then
-      orchestrator="gespann-acceptance-orchestrator:$revision"
-      node "$GESPANN_PROJECT/cache-build.mjs" orchestrator/Dockerfile > "$build_dir/Orchestrator.Dockerfile"
-      if [[ -f orchestrator/Dockerfile.dockerignore ]]; then
-        cp orchestrator/Dockerfile.dockerignore "$build_dir/Orchestrator.Dockerfile.dockerignore"
+      orch_tree=$(git rev-parse HEAD:orchestrator 2>/dev/null || printf '%s' "$revision")
+      orchestrator="gespann-acceptance-orchestrator:${orch_tree:0:12}"
+      if ! docker image inspect "$orchestrator" >/dev/null 2>&1; then
+        node "$GESPANN_PROJECT/cache-build.mjs" orchestrator/Dockerfile > "$build_dir/Orchestrator.Dockerfile"
+        if [[ -f orchestrator/Dockerfile.dockerignore ]]; then
+          cp orchestrator/Dockerfile.dockerignore "$build_dir/Orchestrator.Dockerfile.dockerignore"
+        fi
+        docker build --file "$build_dir/Orchestrator.Dockerfile" --tag "$orchestrator" .
       fi
-      docker build --file "$build_dir/Orchestrator.Dockerfile" --tag "$orchestrator" .
       build_args+=(--build-arg "ORCHESTRATOR_IMAGE=$orchestrator")
       target=external
     fi

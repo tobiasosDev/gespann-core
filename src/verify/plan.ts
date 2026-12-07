@@ -28,6 +28,38 @@ export function triggered(t: Trigger, pr: PullRequest): TriggerDecision {
   return hit ? { run: true, reason: `${hit} changed` } : { run: false, reason: "no changed file matches trigger.paths" };
 }
 
+/** Files that never change the running app: tests, docs, CI configs and repo metadata. */
+const NON_RUNTIME = [
+  /(^|\/)(test|tests|__tests__|__mocks__|fixtures|spec)\//i,
+  /\.(test|spec)\.[^/]+$/i,
+  /_test\.go$/i,
+  /(^|\/)test_[^/]+\.py$/i,
+  /(^|\/)docs?\//i,
+  /\.mdx?$/i,
+  /(^|\/)(README|CHANGELOG|CONTRIBUTING|SECURITY|LICENSE|CLA|AGENTS|CLAUDE|CODEOWNERS)(\.[^/]+)?$/i,
+  /^\.(github|buildkite|vscode|idea)\//i,
+  /^\.(gitignore|gitattributes|editorconfig|prettierrc|prettierignore|eslintignore|dockerignore|npmrc|nvmrc)$/i,
+];
+
+/** True when `raw` may affect the running app or its gespann recipe (not pure tests, docs, CI, or trigger.ignore). */
+export function isRuntimeFile(raw: string, ignore: string[] = []): boolean {
+  const f = raw.replace(/^\/+/, "");
+  if (!f || f === ".gespann" || f.startsWith(".gespann/")) return true;
+  if (ignore.length > 0 && matchesAny(f, ignore)) return false;
+  return !NON_RUNTIME.some((re) => re.test(f));
+}
+
+/**
+ * Fast pre-boot triage: returns a SKIP reason when every changed file is purely non-runtime
+ * (tests, docs, CI, or ignored by the recipe's trigger.ignore), so gespann does not boot a
+ * sandbox or build the app just to return SKIP. Never skips changes under `.gespann/`.
+ */
+export function nonRuntimeSkipReason(files: string[], ignore: string[] = []): string | null {
+  if (!files.length) return null;
+  if (files.some((f) => isRuntimeFile(f, ignore))) return null;
+  return "only non-runtime files changed (tests, docs, or CI); skipped without starting a sandbox";
+}
+
 export interface Phase {
   phase: "kit" | "setup" | "service" | "flags" | "up" | "alongside" | "tester" | "wait" | "verdict" | "down" | "stop" | "cleanup";
   name: string;
