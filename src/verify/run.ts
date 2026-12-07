@@ -626,7 +626,8 @@ function groupsStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
 /**
  * The services among `groups` that still run, for the flag-switch notes. A piped group's log readers outlive its
  * command by a moment, so its leader (the command itself) decides; teardown still stops the whole group.
- * When `ps` cannot answer (timed out, missing, or a `ps` without `-p`), the leader still decides, by a signal 0.
+ * When `ps` cannot answer (timed out, missing, or a `ps` without `-p`), the leader still decides, by `running`: a
+ * leader that exited while `ps` blocked this thread is a zombie nobody reaped yet, and answers a signal 0.
  */
 function servicesStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
   const piped = groups.filter((g) => g.piped);
@@ -637,7 +638,7 @@ function servicesStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
     return m ? [Number(m[1])] : [];
   })) : undefined;
   const plain = new Set(groupsStillRunning(groups.filter((g) => !g.piped)));
-  return groups.filter((g) => (g.piped ? (leaders ? leaders.has(g.pid) : alive(g.pid)) : plain.has(g)));
+  return groups.filter((g) => (g.piped ? (leaders ? leaders.has(g.pid) : running(g.pid)) : plain.has(g)));
 }
 
 /** A process that still runs: it answers signal 0 and, where /proc says so without a spawn, is no zombie. */
