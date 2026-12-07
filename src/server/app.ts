@@ -250,6 +250,17 @@ export function createApp(d: AppDeps): Hono<Env> {
   // The orchestrator's API comes first: it has its own token and needs no session.
   mountInternal(app, d);
 
+  // Readiness for monitors and load balancers: database, orchestrator heartbeat, no dead job lease. Only
+  // booleans, so it is safe to leave public. /healthz stays the liveness probe. Answered before the session
+  // lookup, which reads the database: a failing database must still get the four booleans.
+  if (!liteUser) {
+    app.get("/readyz", (c) => {
+      const r = serverReadiness(db);
+      c.header("Cache-Control", "no-store");
+      return c.json(r, r.ok ? 200 : 503);
+    });
+  }
+
   app.use("*", async (c, next) => {
     // Without sign-in, the Host header is what keeps other web pages out (DNS rebinding).
     if (liteUser && !liteHosts.has(new URL(c.req.url).hostname)) return c.text("gespann lite answers on localhost only", 403);
@@ -345,14 +356,6 @@ export function createApp(d: AppDeps): Hono<Env> {
     app.get("/readyz", (c) => {
       const ready = orchestratorPresent(db, Date.now(), started) && hostSizeFor(orchestratorState(db), liteUser.login) !== null;
       return c.json({ ok: ready, startId }, ready ? 200 : 503);
-    });
-  } else {
-    // Readiness for monitors and load balancers: database, orchestrator heartbeat, no dead job lease. Only
-    // booleans, so it is safe to leave public. /healthz stays the liveness probe.
-    app.get("/readyz", (c) => {
-      const r = serverReadiness(db);
-      c.header("Cache-Control", "no-store");
-      return c.json(r, r.ok ? 200 : 503);
     });
   }
 

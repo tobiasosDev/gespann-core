@@ -14,8 +14,8 @@ function setup() {
   const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-ready-")), SESSION_SECRET: "ready-test-secret", BASE_URL: "http://localhost:3000" });
   const db = new Db(":memory:");
   const server = createApp({ config, db, github: () => ({}) as Github, githubReady: () => false });
-  const ready = async () => {
-    const r = await server.request("/readyz", { headers: { Host: "localhost:3000" } });
+  const ready = async (cookie?: string) => {
+    const r = await server.request("/readyz", { headers: { Host: "localhost:3000", ...(cookie ? { Cookie: cookie } : {}) } });
     return { status: r.status, body: (await r.json()) as Record<string, unknown>, cache: r.headers.get("cache-control") };
   };
   return { db, server, ready };
@@ -54,12 +54,6 @@ test("server readiness needs the database, a beating orchestrator and live job l
   orchestrator(db, 2);
   db.sql.close();
   assert.deepEqual((await ready()).body, { ok: false, database: false, orchestrator: false, jobs: false });
-});
-
-test("server readiness tells anonymous callers nothing beyond four booleans", async () => {
-  const { db, ready } = setup();
-  orchestrator(db, 2);
-  const { body } = await ready();
-  assert.deepEqual(Object.keys(body).sort(), ["database", "jobs", "ok", "orchestrator"]);
-  assert.ok(Object.values(body).every((v) => typeof v === "boolean"));
+  // A session cookie makes no difference: the session lookup would read the failing database.
+  assert.deepEqual(await ready("gs=some-session"), { status: 503, body: { ok: false, database: false, orchestrator: false, jobs: false }, cache: "no-store" });
 });
