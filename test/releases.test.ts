@@ -8,6 +8,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github } from "../src/server/github.ts";
 import { recordPrState, syncClosedPrs } from "../src/server/pulls.ts";
+import { seal } from "../src/server/openrouter.ts";
 import { applyEdit, featureTitle, planRelease, rangeOf, releaseMarkdown, releasePage, validDate, type ReleaseContent } from "../src/server/releases.ts";
 import { promptFor } from "../src/verify/prompt.ts";
 
@@ -58,7 +59,7 @@ function setup() {
   const h = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1" };
   const get = (path: string) => server.request(path, { headers: h });
   const post = (path: string, body: unknown) => server.request(path, { method: "POST", headers: { ...h, "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  return { dataDir, db, server, u, p, passed, get, post, done: () => rmSync(dataDir, { recursive: true, force: true }) };
+  return { dataDir, config, db, server, u, p, passed, get, post, done: () => rmSync(dataDir, { recursive: true, force: true }) };
 }
 
 function recordMerge(db: Db, project: number, head: string, target: string): void {
@@ -124,6 +125,31 @@ test("a prior head, a prior target, and missing merge identity all leave a title
   s.db.setPrClosed(s.p, 10, null);
   s.db.setPrClosed(s.p, 10, { at: "2026-11-20T10:00:00Z", merged: true });
   check();
+});
+
+test("release notes read a run's text through its evidence filter and leave out runs whose tracker details stay private", (t) => {
+  const s = setup();
+  t.after(s.done);
+  const value = "synthetic opaque project credential";
+  s.db.setAccessKey(s.p, "TEST_SERVICE", seal(s.config.sessionSecret, value), "test");
+  s.db.updateRun(s.passed, {
+    verdict: verdict(`PayPal works with ${value}.`, [{ expect: `Pay using ${value}`, result: "pass", proof: ["pay.png"] }], ["pay.png"]),
+  });
+  const plan = () => planRelease(s.db, s.p, "acme/shop", "2026-11-20", "2026-11-20");
+  const { content } = plan();
+  assert.equal(content.features.length, 1);
+  assert.doesNotMatch(JSON.stringify(content), /synthetic opaque/);
+  assert.match(content.features[0]!.text, /redacted run credential/);
+  assert.match(content.features[0]!.shots[0]!.caption, /redacted run credential/);
+  assert.match(content.features[0]!.source.checks[0]!, /redacted run credential/);
+
+  // A public repository's run tested against private tracker issues: the notes keep only the PR's title.
+  s.db.setRepoPrivate(s.db.project(s.p)!.repo_id, false);
+  s.db.updateRun(s.passed, { tracker_context: JSON.stringify([{ ref: "ENG-12", title: "Checkout" }]) });
+  const hidden = plan();
+  assert.deepEqual(hidden.content.features, []);
+  assert.deepEqual(hidden.content.others, [{ pr: 10, title: "Checkout with PayPal" }]);
+  assert.deepEqual(hidden.copies, []);
 });
 
 test("dates and titles: real days only, the end day included, no commit prefixes", () => {
