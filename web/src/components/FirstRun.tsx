@@ -73,7 +73,8 @@ export function FirstRun({ projects, onChange }: { projects: ProjectRow[]; onCha
     lead,
     needsStart,
   } = firstRunSteps(agent, installed, projects);
-  const coding = codingAgentStep(!!tokens?.tokens.length, lead);
+  // Done only once an agent called the MCP endpoint: a token made but never used is no connection.
+  const coding = codingAgentStep(!!tokens?.tokens.some((t) => t.last_used), lead);
   // A module's steps (e.g. a plan) go after the GitHub App: the numbers after them move on by as many.
   const after = 2 + extra.length;
 

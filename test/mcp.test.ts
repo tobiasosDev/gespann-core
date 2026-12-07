@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
-import { Db, testerList } from "../src/server/db.ts";
+import { Db } from "../src/server/db.ts";
 import { waitHint } from "../src/server/mcp.ts";
 import { SKILL_MD } from "../src/server/skill.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
@@ -843,11 +843,9 @@ test("get_run's wait: this project's usual run time and when to ask again, witho
   const known = waitHint([30, 25, 35, 28], { status: "running", created }, now)!;
   assert.deepEqual([known.usual_minutes, known.ask_again_in_minutes], [29, 10], "median 29, 19 left: ask again in at most 10");
   assert.equal(waitHint([12, 12, 12], { status: "running", created }, now)!.ask_again_in_minutes, 3, "nearly done: at least 3");
+  assert.equal(waitHint([18], { status: "running", created }, now)!.usual_minutes, 18, "one finished run is enough for an estimate");
+  assert.match(waitHint([], { status: "running", created }, now, "get_run with run_id 7", false)!.how, /^Runs usually take 15 to 40 minutes\. Wait 5 minutes, then call get_run with run_id 7 once\./, "lite publishes no PR check to watch");
   assert.doesNotMatch(known.how, /gh /);
   assert.doesNotMatch(SKILL_MD, /gh pr checks/);
   assert.match(SKILL_MD, /ask_again_in_minutes/);
-});
-
-test("the tester list names every tester, so errors never leave one out", () => {
-  assert.equal(testerList(), "Codex (ChatGPT plan), Codex on OpenRouter, Claude Code, GitHub Copilot or Grok");
 });

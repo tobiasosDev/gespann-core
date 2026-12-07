@@ -137,3 +137,18 @@ test("the checklist shows a module's step after the GitHub App and the coding-ag
   assert.deepEqual([...order].sort((a, b) => a - b), order);
   assert.match(out, /Private repositories need a plan/);
 });
+
+test("the coding-agent step is done only once a token or sign-in was used over MCP, not when one was merely made", async () => {
+  const step = async (last_used: string | null) =>
+    text(
+      await newUserProjects({
+        ...base,
+        "/projects": { status: 200, body: { projects: [project("running")] } },
+        "/settings": { status: 200, body: { agent: "codex", codex: { state: "connected" }, keyAgents: [] } },
+        "/repos": { status: 200, body: { groups: [{ account: "acme", repos: [] }] } },
+        "/tokens": { status: 200, body: { tokens: [{ id: 1, name: "agent", hint: "abcd", created: "2026-12-01", last_used, client: null }], mcpUrl: "https://gespann.example/mcp" } },
+      }),
+    );
+  assert.match(await step(null), /Connect your coding agent \(your turn\)/);
+  assert.match(await step("2026-12-02"), /Connect your coding agent \(done\)/);
+});

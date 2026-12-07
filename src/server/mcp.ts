@@ -415,7 +415,7 @@ const TOOLS: Tool[] = [
         ...runRow(d, run),
         repo: project.repo,
         started: run.started,
-        ...(run.status === "queued" || run.status === "running" ? { wait: waitHint(d.db.runMinutes(project.id), run) } : {}),
+        ...(run.status === "queued" || run.status === "running" ? { wait: waitHint(d.db.runMinutes(project.id), run, Date.now(), d.lite ? `get_run with run_id ${run.id}` : "get_run", !d.lite) } : {}),
         spans: runSpans(d.db, run.id),
         merge_gate: mergeGate(d, project, run),
         verdict_written: judged?.verdict?.verdict ?? null,
@@ -792,12 +792,12 @@ const USUAL_RANGE = "15 to 40";
 
 /**
  * How long to wait before asking get_run again, from the project's own finished runs (median, queued to finished).
- * Only for a run that is queued or running.
+ * Only for a run that is queued or running. `watchable`: the run publishes a PR check a host can watch (not lite).
  */
-export function waitHint(minutes: number[], run: Pick<Run, "status" | "created">, now = Date.now(), call = "get_run") {
+export function waitHint(minutes: number[], run: Pick<Run, "status" | "created">, now = Date.now(), call = "get_run", watchable = true) {
   if (run.status !== "queued" && run.status !== "running") return null;
   const sorted = [...minutes].sort((a, b) => a - b);
-  const usual = sorted.length >= 3 ? Math.max(1, Math.round((sorted[Math.floor((sorted.length - 1) / 2)]! + sorted[Math.floor(sorted.length / 2)]!) / 2)) : null;
+  const usual = sorted.length ? Math.max(1, Math.round((sorted[Math.floor((sorted.length - 1) / 2)]! + sorted[Math.floor(sorted.length / 2)]!) / 2)) : null;
   const elapsed = Math.max(0, Math.round((now - Date.parse(run.created)) / 60_000));
   const left = usual === null ? null : usual - elapsed;
   const askAgain = left === null ? 5 : Math.min(10, Math.max(3, Math.ceil(left)));
@@ -805,14 +805,14 @@ export function waitHint(minutes: number[], run: Pick<Run, "status" | "created">
     usual_minutes: usual,
     elapsed_minutes: elapsed,
     ask_again_in_minutes: askAgain,
-    how: `${usual === null ? `Runs usually take ${USUAL_RANGE} minutes.` : `This project's runs usually take about ${usual} minutes.`} If your host wakes you when the PR's checks change, use that and do not poll. Otherwise wait ${askAgain} minutes, then call ${call} once. Keep each wait shorter than your command timeout.`,
+    how: `${usual === null ? `Runs usually take ${USUAL_RANGE} minutes.` : `This project's runs usually take about ${usual} minutes.`} ${watchable ? "If your host wakes you when the PR's checks change, use that and do not poll. Otherwise wait" : "Wait"} ${askAgain} minutes, then call ${call} once. Keep each wait shorter than your command timeout.`,
   };
 }
 
 function nextSteps(d: McpDeps, p: Project, run: Run): string {
   const first = p.setup !== "ready" ? " On a first run, gespann uses the committed recipe if present. Generating a missing recipe can take up to two hours." : "";
   const waiting = d.orchestratorUp && !d.orchestratorUp() ? " The orchestrator is not running right now: the run waits in the queue until it is (gespann lite status)." : "";
-  const wait = waitHint(d.db.runMinutes(p.id), run, Date.now(), `get_run with run_id ${run.id}`);
+  const wait = waitHint(d.db.runMinutes(p.id), run, Date.now(), `get_run with run_id ${run.id}`, !d.lite);
   return `${wait ? wait.how : `Call get_run with run_id ${run.id} to read the result.`} Act on its issues when status is done or failed.${first}${waiting} Run page: ${runUrl(d, run)}`;
 }
 
