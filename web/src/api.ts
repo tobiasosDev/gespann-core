@@ -180,6 +180,7 @@ export type SettingsRow =
   | { kind: "meter"; label: string; value: number; max: number }
   | { kind: "button"; label: string; action: string; primary?: boolean; danger?: boolean }
   | { kind: "number"; label: string; name: string; value: number; min?: number; max?: number; step?: number; prefix?: string; button: string; action: string }
+  | { kind: "field"; label: string; name: string; placeholder?: string; type?: "text" | "url"; button: string; action: string }
   | { kind: "summary"; title: string; text?: string; tone?: "warn" | "bad"; button?: SettingsButton; meter?: { value: number; max: number; label: string; aside?: string } }
   | { kind: "table"; columns: { label: string; align?: "right" }[]; rows: { cells: string[]; tag?: string; current?: boolean; button?: SettingsButton }[] }
   | { kind: "heading"; text: string }

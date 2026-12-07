@@ -68,7 +68,7 @@ export interface SettingsButton {
 }
 
 /**
- * One line of a module's section on the Settings page. Text, meter, button and number lines that follow each other
+ * One line of a module's section on the Settings page. Text, meter, button, number and field lines that follow each other
  * share one bordered box; a summary and a table get a box of their own; a heading and a note stand outside any box.
  */
 export type SettingsRow =
@@ -79,6 +79,11 @@ export type SettingsRow =
   | { kind: "button"; label: string; action: string; primary?: boolean; danger?: boolean }
   /** A number field; its button POSTs `{ [name]: number }` to `action` (a path under /api/). */
   | { kind: "number"; label: string; name: string; value: number; min?: number; max?: number; step?: number; prefix?: string; button: string; action: string }
+  /**
+   * An empty text field; its button POSTs `{ [name]: string }` to `action` (a path under /api/). Never prefilled, so
+   * it suits a value the module keeps secret (a webhook address); the field empties once the action went through.
+   */
+  | { kind: "field"; label: string; name: string; placeholder?: string; type?: "text" | "url"; button: string; action: string }
   /** A box with a name in large type, a line under it, a button beside the name and a bar with a label left and right, e.g. the current plan. */
   | { kind: "summary"; title: string; text?: string; tone?: "warn" | "bad"; button?: SettingsButton; meter?: { value: number; max: number; label: string; aside?: string } }
   /** A table in a box, e.g. the plans to choose from. `current` shades a row; `tag` follows its first cell. */
