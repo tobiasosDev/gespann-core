@@ -138,6 +138,20 @@ A service launcher can exit successfully after starting a daemon. Its `ready` co
 
 Use `env.validate: {name, run}` to check that the seeded login and a representative flow work on a fresh copy. The setup and recipe repair checks run it with `gespann verify prepare --validate-copy` after the readiness checks. The command gets the recipe environment and `$GESPANN_URL` and uses the same timeout as other foreground prepare commands. Have it exit nonzero and log the failing step when it finds a problem. Ordinary PR preparation skips this command so the tester can report product failures in those flows. If the recipe has no `env.validate` command, setup and recipe repair require the HTTP entry URL to return 2xx or 3xx, including when the recipe sets `env.entryProbe`. The entry check accepts a redirect at its source.
 
+## Time limits
+
+Every step of a run has an upper bound, so no recipe holds a sandbox for long:
+
+| Step | Longest |
+|---|---|
+| prepare (copy up, readiness, seeds) | twice the recipe's `timeout`, between 15 and 60 minutes |
+| tester | the recipe's `timeout`, plus a quarter (mirror) or a half (one size after the other) of it for each further screen size, at most `RECIPE_MAX_MINUTES` (default 120) |
+| repair of the copy | 20 minutes |
+| setup agent (writing a recipe) | 120 minutes |
+| every prepare and agent step of one job together | `JOB_MAX_MINUTES` (default 360), counted from the job's first prepare or agent step |
+
+A run tests the PR at most twice (once more after a repair) and the base branch once, so without the job limit it could take three prepares, three testers and a repair. The job limit ends that sooner: once it is reached, a running step is stopped, no further one starts, and the run log says the job reached its time limit. Taking the copy down, collecting the results and making the videos still run after that, each with a limit of its own (up to 30 minutes to finish a test, 20 to stop a sandbox, 20 for the videos). The instance operator sets both values on the orchestrator ([self-host.md](self-host.md#run)).
+
 ## When the copy lacks something
 
 The tester records one stable ID per planned check in `$GESPANN_WORK/progress.json` and uses that ID for its result in `verdict.json`. Gespann compares IDs as strings, and the tester can reword the expectation. Gespann requires a result for each ID that started or remains in the last plan it saw, even if the progress file is missing or unreadable. If there is no usable plan, Gespann records a note and judges the verdict on its own. A result must agree with the latest execution status. Marking a check `running` again starts a retry and clears the earlier result. Older plans and verdicts can omit IDs. A verdict with no IDs still needs one matching result per completed planned ID. The result is `pass`, `fail`, `blocked`, or `not_applicable` with a reason in `observed`. Include the flag key and state on results for feature flags. Use `SKIP` with a reason when there is nothing observable to test or CI already covers it. A failed or blocked check rules out `SKIP`.
@@ -189,7 +203,7 @@ Every command runs with `sh -c` in the repo root. These variables are set:
 | `trigger.ignore` | | changed files matching these never start a run |
 | `trigger.branches` | | PR base branches; empty means any. *Target branches* on the project's setup page takes its place once set. |
 | `trigger.label` | | a PR with this label always runs (still only into `branches`) |
-| `timeout` | | shared clock in minutes for prepare commands, default 25. Each command gets at least one second. Also the base allowance for the tester. |
+| `timeout` | | shared clock in minutes for prepare commands, default 25. Each command gets at least one second. Also the base allowance for the tester. At most 120 minutes unless the instance sets another `RECIPE_MAX_MINUTES`: a larger value is lowered to that maximum, and `gespann recipe` and the run log say so. See [Time limits](#time-limits). |
 | `uses[]` | | building blocks from gespann's catalog: `postgres`, `redis`, `mail`, `oauth`, each a name or a name with its options (`- postgres: { version: 15 }`). See [kits.md](kits.md). |
 | `setup[]` | | `{name, run}` |
 | `services[]` | | `{name, run, ready?, readyTimeout?}`: background processes for the whole run. `ready` is polled every second until it exits 0 (default 60 s). |

@@ -1828,7 +1828,8 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             // Every further screen size takes longer: a quarter of the recipe's time more for each when the
             // mirror shows them all at once, half when the tester repeats the checks size by size.
             let extra = if mirror.is_some() { 0.25 } else { 0.5 };
-            let minutes = recipe.timeout * (1.0 + viewports.len().saturating_sub(1) as f64 * extra);
+            // The screen sizes' extra time counts towards the instance's maximum too.
+            let minutes = (recipe.timeout * (1.0 + viewports.len().saturating_sub(1) as f64 * extra)).min(cx.ctx.cfg.recipe_max_minutes());
             if !viewports.is_empty() {
                 let sizes = viewports.iter().map(|v| format!("{} {}x{}", v.name, v.width, v.height)).collect::<Vec<_>>().join(", ");
                 cx.log(&format!("screen sizes to test: {sizes}"));
@@ -1927,6 +1928,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         bail!("could not prepare the tester's transcript file: {}", sinks.stderr.trim());
     }
     if claims.is_none() { crate::timing::planning(n); }
+    let tester_time = cx.within_job(&k("tester"), Duration::from_secs_f64(minutes * 60.0)).await?;
     let tester = agent_step(
         cx,
         b,
@@ -1936,7 +1938,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         &k("tester"),
         [&format!("{dir}/work/prompt.txt"), last_file, &transcript],
         "medium",
-        Long { timeout: Duration::from_secs_f64(minutes * 60.0), cancelled: &cancelled, on_tick: Some(&tick), done: None },
+        Long { timeout: tester_time, cancelled: &cancelled, on_tick: Some(&tick), done: None },
     )
     .await;
     tick(String::new()).await;
@@ -1956,7 +1958,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     cx.note(&k("log.done"), &if cx.stopped() {
         "the tester was stopped".to_string()
     } else if tester.timed_out {
-        format!("the tester ran out of time ({} min)", js_num(minutes))
+        format!("the tester ran out of time ({} min)", js_num((tester_time.as_secs_f64() / 60.0).round()))
     } else {
         format!("the tester finished (exit {})", js_code(tester.exit_code))
     })

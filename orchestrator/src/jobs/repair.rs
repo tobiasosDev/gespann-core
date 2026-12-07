@@ -200,7 +200,7 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
     let cancelled = || cx.stopped();
     // Medium effort and 20 minutes: a repair adds one missing part and proves it with prepare and an HTTP
     // or data check; the tester then walks through the fixed copy in the same run.
-    let limit = REPAIR_LIMIT;
+    let limit = cx.within_job("repair.codex", REPAIR_LIMIT).await?;
     let r = agent_step(
         cx,
         b,

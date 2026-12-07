@@ -136,6 +136,8 @@ The orchestrator:
 | `MODEL_RELAY_BIND` | the address the relay listens on, when the default does not fit ([Tester model relay](#tester-model-relay)) |
 | `SANDBOX_TRUSTED_OWNER` | one GitHub login allowed to use shared SSH and custom Docker sandboxes, including sign-ins. A single explicit by-user route suffices when no shared provider is the default. The orchestrator remembers the login’s GitHub account ID the first time it serves that owner. Lite uses its local user |
 | `SANDBOX_ALLOW_UNSAFE_SHARING` | `1` allows multiple owners and fork PRs on shared providers. Use only on dedicated infrastructure with mutually trusted owners and code |
+| `RECIPE_MAX_MINUTES` | the longest a tester may run, whatever a recipe's `timeout` asks for; a larger recipe value is lowered to it and the run log says so. Default `120` ([Time limits](recipe.md#time-limits)) |
+| `JOB_MAX_MINUTES` | how long all prepare and agent steps of one job may take together, from the first of them; then the job stops testing and cleans up. Default `360` ([Time limits](recipe.md#time-limits)) |
 | `SSH_ALLOW_FORKS` | operator opt-in: `1` lets an `ssh` provider also test pull requests from forks. Off by default, because the `ssh` host keeps projects apart only by folder ([Pull requests from forks](#pull-requests-from-forks)) |
 
 Restarting or redeploying either service never loses a job. Every long step runs as a background process in the sandbox; when the orchestrator stops (a deploy, a crash), the next one picks each job up where it was and attaches to what still runs. While the UI is down, the orchestrator waits for it, up to 20 minutes per call; a longer outage can fail the job. A job taken over more than ten times fails instead of starting again.

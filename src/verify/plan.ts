@@ -92,6 +92,7 @@ export function renderPlan(r: Recipe): string {
   const t = r.trigger;
   return [
     `timeout ${r.timeout} min`,
+    ...(r.notes ?? []).map((n) => `note: ${n}`),
     `trigger: ${t.branches.length ? `PRs into ${t.branches.join(", ")}` : "any PR"}, ${t.paths.length} path pattern(s), ${t.ignore.length} ignored${t.label ? `, label ${t.label}` : ""}`,
     ...lines,
   ].join("\n");

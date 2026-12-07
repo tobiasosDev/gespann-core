@@ -623,6 +623,8 @@ test("CLI: verify recipe and verify prompt print exactly what the functions retu
   const ok = gespann(["verify", "recipe", "--recipe", "verify.yml"], dir);
   assert.equal(ok.status, 0, ok.stderr);
   assert.equal(ok.stdout, '{"ok":true,"timeout":30,"prompt":".gespann/tester.md"}\n');
+  const capped = spawnSync(process.execPath, [BIN, "verify", "recipe", "--recipe", "verify.yml"], { cwd: dir, encoding: "utf8", env: { ...process.env, RECIPE_MAX_MINUTES: "20" } });
+  assert.deepEqual(JSON.parse(capped.stdout), { ok: true, timeout: 20, prompt: ".gespann/tester.md", notes: ["timeout: 30 minutes is more than this instance allows; gespann uses 20 (RECIPE_MAX_MINUTES)"] });
   const bad = gespann(["verify", "recipe", "--recipe", "bad.yml"], dir);
   assert.equal(bad.status, 0);
   assert.equal(bad.stdout, `${recipeLine(join(dir, "bad.yml"))}\n`);

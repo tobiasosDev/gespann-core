@@ -79,6 +79,26 @@ impl Cx<'_> {
         self.ctx.pool.provider_of(self.sb()).is_some_and(|provider| provider.spec == "remote")
     }
 
+    /// The time `timeout` leaves the long step `key` within the job's clock (`JOB_MAX_MINUTES`). The clock starts
+    /// with the job's first prepare or agent step and is journaled, so a takeover keeps it. A step that already
+    /// started keeps its own start: its end is the earlier of its own timeout and the job's end. A step that has
+    /// not started gets what is left, and none once the job's time is up.
+    pub async fn within_job(&self, key: &str, timeout: Duration) -> Result<Duration> {
+        let max = self.ctx.cfg.job_max();
+        let end: String = self.jr.step(JOB_CLOCK, || async move {
+            Ok((chrono::Utc::now() + chrono::Duration::from_std(max).unwrap_or(chrono::Duration::MAX)).to_rfc3339())
+        }).await?;
+        let end = chrono::DateTime::parse_from_rfc3339(&end).map_err(|e| anyhow::anyhow!("journal step {JOB_CLOCK}: {e}"))?.with_timezone(&chrono::Utc);
+        let started = self.ctx.db.proc_get(self.job.id, key)?
+            .and_then(|p| chrono::DateTime::parse_from_rfc3339(&p.started).ok())
+            .map(|t| t.with_timezone(&chrono::Utc));
+        let left = (end - started.unwrap_or_else(chrono::Utc::now)).to_std().unwrap_or(Duration::ZERO);
+        if started.is_none() && left.is_zero() && !self.jr.step_done(key)? {
+            anyhow::bail!("the job reached its time limit of {} minutes (JOB_MAX_MINUTES)", max.as_secs() / 60);
+        }
+        Ok(timeout.min(left))
+    }
+
     /// The job was cancelled, or a newer push superseded its run: what it still runs stops, and it reports nothing.
     pub fn stopped(&self) -> bool {
         let db = &self.ctx.db;
@@ -86,6 +106,9 @@ impl Cx<'_> {
             || self.job.run_id.is_some_and(|id| db.run(id).ok().flatten().is_some_and(|r| r.status == "cancelled"))
     }
 }
+
+/// Journal key of the job's end (`Cx::within_job`).
+pub(crate) const JOB_CLOCK: &str = "job.clock";
 
 /// The first `n` characters (`slice(0, n)`).
 pub(crate) fn cut(s: &str, n: usize) -> String {
@@ -582,4 +605,76 @@ pub async fn sweep_sandboxes(ctx: &Ctx) {
 fn process_is_send(ctx: Arc<Ctx>, job: Job) {
     fn send<T: Send>(_: &T) {}
     send(&process(ctx, job));
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use crate::config::{Config, DockerConfig};
+    use crate::db::{now, Db, Proc};
+    use crate::sandbox::{docker::Docker, pool::Pool};
+    use crate::ui::Ui;
+    use crate::worker::Parallel;
+
+    fn ctx(job_max: f64) -> Result<(Ctx, i64)> {
+        let db = Db::memory()?;
+        db.with(|c| c.execute("insert into users (github_id, login, created) values (1, 'tester', ?)", [now()]))?;
+        db.with(|c| c.execute("insert into projects (owner_id, installation_id, repo, repo_id, default_branch, created) values (1, 1, 'test/project', 1, 'main', ?)", [now()]))?;
+        let job = db.enqueue(1, "setup", None)?;
+        db.claim_job(job, "worker")?;
+        let sb: Arc<dyn Sandboxes> = Arc::new(Docker::new(DockerConfig { image: "node:24".into(), home: "/home/test".into(), ..Default::default() }));
+        let cfg = Config { session_secret: "s".repeat(32), job_max: Some(job_max), ..Default::default() };
+        Ok((Ctx { db, pool: Pool::single(sb, Parallel { jobs: 1, why: "test".into() }), cfg, ui: Ui::new("http://localhost:1", "secret"), locks: Default::default(), refresh_backoff: Default::default() }, job))
+    }
+
+    fn cx<'a>(ctx: &'a Ctx, job: &'a Job) -> Cx<'a> {
+        let sb = ctx.pool.get(0).expect("one provider").sb.clone();
+        Cx { ctx, jr: Journal::new(ctx.db.clone(), job.id), job, sb, interval: Default::default(), stops: Default::default(), confirmed: Default::default(), late: Default::default() }
+    }
+
+    fn at(minutes_ago: i64) -> String {
+        (chrono::Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339()
+    }
+
+    #[tokio::test]
+    async fn every_long_step_ends_within_the_jobs_clock() -> Result<()> {
+        let (ctx, id) = ctx(60.0)?;
+        let job = ctx.db.job(id)?.expect("job");
+        let cx = cx(&ctx, &job);
+        let hour = Duration::from_secs(3600);
+        // The first step starts the clock: a two-hour tester gets the job's hour, a ten-minute step its own time.
+        let first = cx.within_job("a1.tester", 2 * hour).await?;
+        assert!(first <= hour && first > hour - Duration::from_secs(5), "{first:?}");
+        assert_eq!(cx.within_job("repair.codex", Duration::from_secs(600)).await?, Duration::from_secs(600));
+        // The clock is journaled: another worker taking the job over keeps its end.
+        let stored: String = ctx.db.step_get(id, JOB_CLOCK)?.map(|s| serde_json::from_str(&s)).transpose()?.expect("clock");
+        ctx.db.step_put(id, JOB_CLOCK, &serde_json::to_string(&at(-20))?)?;
+        assert_ne!(stored, at(-20));
+        let left = cx.within_job("a2.tester", 2 * hour).await?;
+        assert!(left <= Duration::from_secs(20 * 60 + 1) && left > Duration::from_secs(19 * 60), "{left:?}");
+        // A step that started 30 minutes ago keeps its start: its end is the job's end, 50 minutes after it started.
+        ctx.db.proc_put(id, "a2.prepare", &Proc { sandbox_id: "s".into(), pid: 1, started: at(30), acked: true })?;
+        let running = cx.within_job("a2.prepare", 2 * hour).await?;
+        assert!(running <= Duration::from_secs(50 * 60 + 1) && running > Duration::from_secs(49 * 60), "{running:?}");
+        // Once the job's time is up, no new step starts. One that runs ends at the job's end, counted from its
+        // own start (29 minutes after it, already past), so the journal stops it on its next look.
+        ctx.db.step_put(id, JOB_CLOCK, &serde_json::to_string(&at(1))?)?;
+        let err = cx.within_job("a3.tester", hour).await.unwrap_err().to_string();
+        assert!(err.contains("time limit of 60 minutes (JOB_MAX_MINUTES)"), "{err}");
+        let ending = cx.within_job("a2.prepare", hour).await?;
+        assert!(ending <= Duration::from_secs(29 * 60 + 1) && ending > Duration::from_secs(28 * 60), "{ending:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_recipe_timeout_above_the_maximum_is_clamped_with_a_note() {
+        use super::boxes::clamp_timeout;
+        assert_eq!(clamp_timeout(25.0, 120.0), (25.0, vec![]));
+        assert_eq!(clamp_timeout(120.0, 120.0), (120.0, vec![]));
+        let (t, notes) = clamp_timeout(10_000.0, 120.0);
+        assert_eq!(t, 120.0);
+        assert_eq!(notes, vec!["timeout: 10000 minutes is more than this instance allows; gespann uses 120 (RECIPE_MAX_MINUTES)".to_string()]);
+        assert_eq!(clamp_timeout(f64::INFINITY, 120.0).0, 25.0);
+        assert_eq!(clamp_timeout(-1.0, 10.0).0, 10.0);
+    }
 }

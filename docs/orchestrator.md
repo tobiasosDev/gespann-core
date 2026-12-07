@@ -180,7 +180,7 @@ prepares the environment (`auto_setup` skips projects with a `source`). The UI a
 
 ## In-sandbox CLI used by the orchestrator
 
-- `gespann verify recipe --recipe <file>` prints one JSON line: `{"ok":true,"timeout":<minutes>,"prompt":<path|null>}` or `{"ok":false,"error":"…"}`. Exit 0 either way.
+- `gespann verify recipe --recipe <file>` prints one JSON line: `{"ok":true,"timeout":<minutes>,"prompt":<path|null>}` or `{"ok":false,"error":"…"}`. Exit 0 either way. The timeout is at most `RECIPE_MAX_MINUTES` (the orchestrator passes its own, default 120); a recipe that asks for more gets the maximum and a `"notes":["…"]` entry that the job log repeats. The orchestrator clamps the answer again, since it comes from the sandbox.
 - `gespann verify prompt <tester|base|setup|repair|suggest|release> --input <file.json>` prints the prompt. The input
   matches the corresponding prompt type in `src/verify/prompt.ts`. Tester input uses
   `recipeFile` instead of an inline `recipe`.
