@@ -119,8 +119,8 @@ export function causeOf(run: Classifiable, others: Classifiable[]): Pick<Classif
   }
   const rerun = later.find((r) => r.head === run.head && passed(r));
   if (failed && rerun) return { cause: "false_alarm", evidence: `the same head passed on a rerun, run #${rerun.id}`, by: rerun.id };
-  if (failed && sameHead) return { cause: "unclear", evidence: `the same head passed before, in run #${sameHead.id}, and no rerun passed since` };
   if (!v || j?.problems?.length) return { cause: "other", evidence: j?.problems?.[0] ? `the run broke: ${firstLine(j.problems[0])}` : "the run broke: no verdict" };
+  if (failed && sameHead) return { cause: "unclear", evidence: `the same head passed before, in run #${sameHead.id}, and no rerun passed since` };
   return { cause: "unclear", evidence: later.length ? "no later run passed yet" : "no later run yet: no fix and no rerun" };
 }
 
