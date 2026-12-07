@@ -9,7 +9,6 @@ import { landing, Lockup, Logo, projectsBusy } from "./nav.tsx";
 import { LiteNewProject, NewProject } from "./pages/NewProject.tsx";
 import { Project } from "./pages/Project.tsx";
 import { Projects } from "./pages/Projects.tsx";
-import { Rate } from "./pages/Rate.tsx";
 import { Release, Releases } from "./pages/Releases.tsx";
 import { Report } from "./pages/Report.tsx";
 import { Run } from "./pages/Run.tsx";
@@ -105,11 +104,6 @@ function Signed({ me, path }: { me: Me; path: string }) {
     section = runProject ? { kind: "project", id: runProject, tab: "runs" } : { kind: "projects" };
     page = <Run key={m[1]} id={Number(m[1])} />;
     title = runStatus === 404 ? NOT_FOUND : pageTitle(run ? [changeLabel(run), run.title].filter(Boolean).join(" ") : `Run ${m[1]}`, run?.project.repo);
-  } else if (path === "/rate") {
-    section = { kind: "rate" };
-    const first = Number(new URLSearchParams(search).get("run"));
-    page = <Rate first={Number.isSafeInteger(first) && first > 0 ? first : null} />;
-    title = pageTitle("Rate checks");
   } else if (path === "/settings") {
     section = { kind: "settings" };
     page = <SettingsPage />;

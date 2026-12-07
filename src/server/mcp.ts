@@ -12,7 +12,6 @@ import { CLIP, conflictNote, FORK_FAKES, RECIPE_PATCH } from "./comment.ts";
 import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS } from "./db.ts";
 import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
-import { exportRatings } from "./ratings.ts";
 import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
 import { LiteError, liteProject, queueLite, readTarget, rereadTarget } from "./local.ts";
 
@@ -527,14 +526,6 @@ const TOOLS: Tool[] = [
       const shown = lines.slice(-tail - 1).join("\n");
       return { content: [{ type: "text", text: shown.trim() ? shown : `Run ${run.id} has no log (status ${run.status}).` }] };
     },
-  },
-  {
-    name: "list_ratings",
-    title: "List ratings",
-    description:
-      "How people rated the tester's checks on the Rate page, for evals of the test plan: per check good (had to be tested), bad (not needed or wrong) or neutral, with the check, its result and what the diff changed; item missing holds a note on what the tester should have checked. Yours, or everyone's with the admin token.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    call: (_a, v, d) => json({ ratings: exportRatings(d.db, "operator" in v ? undefined : v.userId) }),
   },
   {
     name: "rerun",

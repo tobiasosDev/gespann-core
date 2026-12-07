@@ -1,4 +1,4 @@
-import { BookOpen, ChartColumn, Check, ChevronRight, ChevronsUpDown, Eye, History, LayoutList, Link2, LogOut, Megaphone, Menu, Minus, Plus, Search, Settings, ThumbsUp, Wrench, X } from "lucide-react";
+import { BookOpen, ChartColumn, Check, ChevronRight, ChevronsUpDown, Eye, History, LayoutList, Link2, LogOut, Megaphone, Menu, Minus, Plus, Search, Settings, Wrench, X } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { api, type Attention, type Me, type ProjectRow } from "../api.ts";
 import { popLayer, pushLayer, useLayerOpen, usePath } from "../live.ts";
@@ -90,7 +90,7 @@ function SetupMark({ p }: { p: ProjectRow }) {
   return <Minus className="size-3 shrink-0 text-warn" strokeWidth={3.5} role="img" aria-label="needs attention" />;
 }
 
-export type Section = { kind: "projects" } | { kind: "new" } | { kind: "settings" } | { kind: "rate" } | { kind: "project"; id: number; tab: "runs" | "setup" | "releases" | "report" | null };
+export type Section = { kind: "projects" } | { kind: "new" } | { kind: "settings" } | { kind: "project"; id: number; tab: "runs" | "setup" | "releases" | "report" | null };
 
 type Tab = Extract<Section, { kind: "project" }>["tab"];
 
@@ -299,9 +299,6 @@ function ProjectsArea({ section, projects, failed, retry, attention }: Props & {
 function Footer({ me, section }: { me: Me; section: Section }) {
   return (
     <div className="space-y-0.5 border-t border-border pt-3">
-      <Item to="/rate" active={section.kind === "rate"} icon={<ThumbsUp className="size-4" />}>
-        Rate checks
-      </Item>
       <Item to="/settings" active={section.kind === "settings"} icon={<Settings className="size-4" />}>
         Settings
       </Item>
