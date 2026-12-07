@@ -111,11 +111,13 @@ impl Remote {
         let retry_status = read || method == Method::DELETE;
         loop {
             let mut req = self.http.request(method.clone(), self.url(path)).bearer_auth(&self.token);
+            // The proof signs these exact bytes, so the body goes as they are.
+            let bytes = body.map(serde_json::to_vec).transpose()?.unwrap_or_default();
             if let Some(secret) = &self.signing_secret {
-                req = req.header("x-gespann-assignment", crate::authority::proof(secret, &self.token, method.as_str(), path));
+                req = req.header("x-gespann-assignment", crate::authority::proof(secret, &self.token, method.as_str(), path, &bytes));
             }
-            if let Some(b) = body {
-                req = req.json(b);
+            if body.is_some() {
+                req = req.header(reqwest::header::CONTENT_TYPE, "application/json").body(bytes);
             }
             if let Some(seconds) = body.and_then(|b| b["timeoutSeconds"].as_u64()) {
                 req = req.timeout(Duration::from_secs(seconds.saturating_add(10).min(30 * 60)));

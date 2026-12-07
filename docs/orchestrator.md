@@ -264,7 +264,9 @@ Webhook deliveries for connected projects are stored before acknowledgement. Ord
 
 A saved verdict queues publication to GitHub in the same SQLite transaction. The web service retries a failed check or PR update without holding a sandbox. The web service stops after 12 attempts or when GitHub permanently rejects the update. If publication stopped while the run was queued, finishing the run starts a fresh set of attempts for its verdict. The run page shows the error so an operator can resolve it and rerun the test.
 
-Scoped requests carry a 30-second proof of their route and assignment. A job
+Scoped requests carry a 30-second proof of their route, assignment and body (the SHA-256 of the exact body
+bytes as a fifth element; the server checks it when present and still accepts an older worker's proof
+without it). A job
 must still own the lease for the target project or run. Queued publication and
 billing events use their own outbox assignment. Server and worker keep the same
 instance key. During a rolling server upgrade, leave existing credentials in

@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createApp, drainWebhooks } from "../src/server/app.ts";
+import { bodyHash, workerAssignment } from "../src/server/assignment.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { ModuleJobEnd, ServerModule } from "../src/server/extension.ts";
@@ -950,6 +951,33 @@ test("internal credentials are split by purpose and legacy retirement is explici
     assert.equal(await status(internalToken(SECRET), git, "POST"), legacy ? 200 : 401);
     t.db.sql.close();
   }
+});
+
+test("a worker's proof may bind the request body: old 4-element proofs still pass, a 5th element must match the body", async () => {
+  const control = "c".repeat(40);
+  const checkout = "x".repeat(40);
+  const t = setup({ env: { GESPANN_CONTROL_TOKEN: control, GESPANN_CHECKOUT_TOKEN: checkout, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: "0" } });
+  t.db.sql.exec("alter table jobs add column owner text");
+  const job = t.db.enqueue(t.p, "run", t.run);
+  t.db.sql.prepare("update jobs set owner='fixture', status='running', heartbeat=? where id=?").run(new Date().toISOString(), job);
+  t.db.updateRun(t.run, { check_run_id: 8, status: "running" });
+  const path = `/internal/runs/${t.run}/check`;
+  const send = async (signed: unknown[], body: string) => {
+    const payload = Buffer.from(JSON.stringify([["job", job, "fixture", 0], Math.floor(Date.now() / 1000) + 30, "POST", path, ...signed])).toString("base64url");
+    const tag = createHmac("sha256", SECRET).update(`gespann-request-v1:${control}:${payload}`).digest("hex");
+    const headers = { ...HOST, Authorization: `Bearer ${control}`, "x-gespann-assignment": `${payload}.${tag}`, "Content-Type": "application/json" };
+    return (await t.server.request(path, { method: "POST", headers, body })).status;
+  };
+  const body = JSON.stringify({ title: "Testing", summary: "the tester is working" });
+  assert.equal(await send([], body), 200, "an older worker's proof without the body hash");
+  assert.equal(await send([bodyHash(body)], body), 200, "the body the proof names");
+  assert.equal(t.gh.checks.at(-1)?.title, "Testing", "the route still reads the body the check hashed");
+  assert.equal(await send([bodyHash(body)], JSON.stringify({ title: "Other", summary: "x" })), 403, "another body under a seen proof");
+  assert.equal(await send([bodyHash(body).toUpperCase()], body), 403, "the hash is lowercase hex");
+  assert.equal(await send([bodyHash(body), "extra"], body), 403, "six elements");
+  assert.equal(bodyHash(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  assert.equal(workerAssignment(undefined, SECRET, control, "GET", path), null);
+  t.db.sql.close();
 });
 
 test("an internal run request cannot use another run's job ID", async () => {
