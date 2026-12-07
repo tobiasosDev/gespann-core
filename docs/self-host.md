@@ -95,6 +95,8 @@ docker run -d --name gespann-caddy --restart unless-stopped --network gespann \
 curl -fsS "$BASE_URL/healthz"
 ```
 
+For uptime monitoring, check `GET /healthz` (the UI process answers) and `GET /readyz` (200 when the database answers, the orchestrator's heartbeat is under a minute old and no running job's lease is more than 5 minutes old; otherwise 503). `/readyz` returns only those four yes/no values, so it can stay public, and it is cheap enough to call every 30 seconds.
+
 Continue to [GitHub App](#github-app) and [First tested PR](#first-tested-pr).
 
 Both services:
