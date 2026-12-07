@@ -115,6 +115,13 @@ setup:
       printf 'ACCEPTANCE_RICH_SETTINGS=%s\n' "$rich" >> "$GESPANN_ENV"
   - name: Configure the server module on supported revisions
     run: '"$GESPANN_PROJECT/copy.sh" server-module'
+  - name: Detect server module deletion hooks
+    run: |
+      deletion=0
+      if [ -n "$SERVER_MODULE" ] &&
+         grep -Fq 'deletingProject?' src/server/extension.ts 2>/dev/null &&
+         grep -Fq 'deletingUser?' src/server/extension.ts 2>/dev/null; then deletion=1; fi
+      printf 'ACCEPTANCE_MODULE_DELETION=%s\n' "$deletion" >> "$GESPANN_ENV"
   - name: Detect module sign-in support
     run: |
       signin=0
@@ -303,6 +310,11 @@ flags:
       printf '%s\n' 'Open Server module in the signed-in sidebar to inspect admit payloads and jobEnded records. Change fixture repository visibility and send signed webhooks at /fixture/github/visibility; see NOTES.md.'
     else
       printf '%s\n' 'Skip the server module checks on this revision.'
+    fi
+    if [ "$ACCEPTANCE_MODULE_DELETION" = 1 ]; then
+      printf '%s\n' 'Use Deletion controls on Server module to refuse project and account deletion independently. Try deleting through the demo project Setup and Settings, respectively, and confirm the refusal reasons and continued access. See NOTES.md.'
+    else
+      printf '%s\n' 'Skip server module deletion refusal checks on this revision.'
     fi
     if [ -n "$SERVER_MODULE" ] && grep -Fq '"/api/settings/sections"' src/server/app.ts 2>/dev/null; then
       printf '%s\n' 'Open /settings#fixture-plan and check the Fixture plan account section and its content.'

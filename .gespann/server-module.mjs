@@ -6,6 +6,10 @@ import { readOptional } from "./restart-state.mjs";
 const path = "/fixture/server-module";
 const label = "Server module";
 const refusal = "PR #42 was denied by the acceptance server module.";
+const deletionReasons = {
+  project: "Project deletion was refused by the acceptance server module.",
+  account: "Account deletion was refused by the acceptance server module.",
+};
 const testerCap = { jobs: 1, reason: "The acceptance fixture plan" };
 const escape = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
@@ -13,6 +17,7 @@ export default function acceptanceServerModule(env) {
   const origin = new URL(env.ACCEPTANCE_URL).origin;
   const queueSupported = env.ACCEPTANCE_MODULE_QUEUE === "1";
   const capSupported = env.ACCEPTANCE_JOB_CAP === "1";
+  const deletionSupported = env.ACCEPTANCE_MODULE_DELETION === "1";
   const richSettings = env.ACCEPTANCE_RICH_SETTINGS === "1";
   const stateFile = join(env.DATA_DIR, "fixture-server-module.json");
   const pending = new Map();
@@ -79,6 +84,8 @@ export default function acceptanceServerModule(env) {
     },
     priority: queueSupported ? (owner) => state.priorities?.[owner.login] ?? 0 : undefined,
     jobCap: capSupported ? (owner) => owner.login === "acceptance-tester" && state.capEnabled !== false ? testerCap : null : undefined,
+    deletingProject: deletionSupported ? () => state.refuseDeletion?.project ? deletionReasons.project : null : undefined,
+    deletingUser: deletionSupported ? () => state.refuseDeletion?.account ? deletionReasons.account : null : undefined,
     jobEnded: (end) => save({ ...state, jobs: [...state.jobs, end] }),
     routes(app, { user }) {
       app.post("/api/fixture-plan/:action", async (c) => {
@@ -149,6 +156,16 @@ export default function acceptanceServerModule(env) {
           <form method="post" action="${path}">
             <button name="cap" value="${capEnabled ? "disable" : "enable"}">${capEnabled ? "Disable" : "Enable"} owner cap</button>
           </form>` : ""}
+          ${deletionSupported ? `<h2>Deletion controls</h2>
+          ${Object.entries(deletionReasons).map(([target, reason]) => {
+            const refused = state.refuseDeletion?.[target] === true;
+            return `<p>${target === "project" ? "Project" : "Account"} deletion is currently ${refused ? "refused" : "allowed"}.</p>
+            <p>${reason}</p>
+            <form method="post" action="${path}">
+              <input type="hidden" name="deletion" value="${target}">
+              <button name="choice" value="${refused ? "allow" : "refuse"}">${refused ? "Allow" : "Refuse"} ${target} deletion</button>
+            </form>`;
+          }).join("")}` : ""}
           ${queueSupported ? `<h2>Queue controls</h2><p>Held runs return a five-second wait: Waiting for the acceptance fixture to admit this owner. Changes persist across app restarts. Refresh this page for records.</p>
           ${["acceptance-tester", "acceptance-guest"].map((login) => `<h3>${login}</h3><p>Runs are ${state.holds?.[login] ? "held" : "allowed"}; priority ${escape(state.priorities?.[login] ?? 0)}.</p>
           <form method="post" action="${path}"><input type="hidden" name="owner" value="${login}">
@@ -164,6 +181,13 @@ export default function acceptanceServerModule(env) {
       app.post(path, async (c) => {
         if (!user(c) || c.req.header("origin") !== origin) return c.text("Forbidden", 403);
         const form = await c.req.formData();
+        const deletion = form.get("deletion");
+        if (deletionSupported && typeof deletion === "string" && Object.hasOwn(deletionReasons, deletion)) {
+          const choice = form.get("choice");
+          if (choice !== "allow" && choice !== "refuse") return c.text("Unknown deletion choice", 400);
+          save({ ...state, refuseDeletion: { ...state.refuseDeletion, [deletion]: choice === "refuse" } });
+          return c.redirect(path, 303);
+        }
         const cap = form.get("cap");
         if (capSupported && (cap === "enable" || cap === "disable")) {
           save({ ...state, capEnabled: cap === "enable" });
