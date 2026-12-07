@@ -11,6 +11,7 @@ export * from "./ui/layout.tsx";
 export * from "./ui/media.tsx";
 export * from "./ui/outcome.tsx";
 export * from "./ui/states.tsx";
+export * from "./ui/stat.tsx";
 export * from "./ui/table.tsx";
 export * from "./ui/tabs.tsx";
 export * from "./ui/text.tsx";

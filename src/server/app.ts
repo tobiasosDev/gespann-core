@@ -28,6 +28,7 @@ import { type Config, type GithubApp, SIGN_IN_LIMITS } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User, WEBHOOK_KEEP_DAYS } from "./db.ts";
 import { attention } from "./attention.ts";
+import { overview, overviewWeeks } from "./overview.ts";
 import { RECORDED } from "./comment.ts";
 import { sizeOfFile } from "../verify/sizes.ts";
 import { approvedToTest, type ForkGate, forkGate, hostRefusal, isFork, maintainerNeeded, sameRepository, TEST, testCommand, type ScanNote, waitingCheck } from "./fork.ts";
@@ -321,7 +322,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (c.req.method !== "GET" && c.req.header("x-gespann") !== "1") throw new HttpError(403, "missing x-gespann header");
     const user = c.get("user");
     if (!user) throw new HttpError(401, "sign in first");
-    if (!liteUser && /^\/api\/(projects|repos|runs|releases|boxes)(?:\/|$)/.test(c.req.path)) {
+    if (!liteUser && /^\/api\/(projects|repos|runs|releases|boxes|overview)(?:\/|$)/.test(c.req.path)) {
       const result = await access(user, c.req.method !== "GET");
       if (result === "relink") throw new HttpError(401, "Sign in with GitHub again to check repository access.");
       if (result !== "ok") return c.json({ error: grantCheckMessage(user.id) }, 503);
@@ -799,6 +800,8 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   // The sidebar's "Needs a look": what wants a person now, across the user's projects (attention.ts).
   app.get("/api/attention", (c) => c.json(attention(db, me(c).id)));
+  // What gespann found across the user's projects, per week (overview.ts). Same projects as "Needs a look".
+  app.get("/api/overview", (c) => c.json(overview(db, db.projects(me(c).id), overviewWeeks(c.req.query("weeks")))));
 
   // Repositories come from what GitHub reported for this user at sign-in; installing the app on more
   // repositories sends the user through sign-in again (the app's setup URL), which refreshes the list.

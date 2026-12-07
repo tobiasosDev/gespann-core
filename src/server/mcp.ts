@@ -1,3 +1,4 @@
+import { MAX_OVERVIEW_WEEKS, OVERVIEW_WEEKS, overview as statsOf, overviewWeeks } from "./overview.ts";
 import { filterArtifact, filterEvidence } from "../verify/output.ts";
 import { managesAccess } from "./access-policy.ts";
 import { runSpans } from "./timings.ts";
@@ -69,7 +70,7 @@ export const MAX_RUNS_PER_HEAD = 3;
 const INSTRUCTIONS =
   "gespann tests pull requests in a production-near copy of the app and writes a verdict (PASS, FAIL, BLOCKED, SKIP) with checks, screenshots and a recording. " +
   `After you open or push to a pull request in a repository gespann tests, read the skill ${SKILL_URI} (resources/read) and follow it: wait for the result, fix what the tester found, then show the user the result with screenshots. ` +
-  "Start with get_run (repo + pr gives the newest run of a PR); its `issues` list what failed or blocked. For check_blocked or flag_untested in a repository with `.gespann/verify.yml` or repo test fixtures, update the recipe or fixture in the PR (read `recipe-patch.diff` with get_run_file when `recipe_patch` is present) rather than changing product code. An issue of kind pre_existing failed the same way on the base branch: it did not fail the run and is no fault of the PR, so fix it only when the PR is meant to. An issue of kind merge_conflict means the PR was not tested because its branch conflicts with the base: update the branch and resolve the conflicts yourself, then push. Otherwise do not rebase or merge the base just to catch up: every run merges the PR into its base branch as it is when the run starts. When the base got changes after a PASS that may affect the PR, use rerun. get_review returns the PR comment, get_run_file a screenshot (as an image) or the recording (as a link), get_run_log the job log. rerun tests the PR's current head again, e.g. after a run failed on something outside the PR or after you pushed a fix that did not start a run; it does nothing while a run of the PR is queued or running, and stops after " +
+  "Start with get_run (repo + pr gives the newest run of a PR); its `issues` list what failed or blocked. For check_blocked or flag_untested in a repository with `.gespann/verify.yml` or repo test fixtures, update the recipe or fixture in the PR (read `recipe-patch.diff` with get_run_file when `recipe_patch` is present) rather than changing product code. An issue of kind pre_existing failed the same way on the base branch: it did not fail the run and is no fault of the PR, so fix it only when the PR is meant to. An issue of kind merge_conflict means the PR was not tested because its branch conflicts with the base: update the branch and resolve the conflicts yourself, then push. Otherwise do not rebase or merge the base just to catch up: every run merges the PR into its base branch as it is when the run starts. When the base got changes after a PASS that may affect the PR, use rerun. get_review returns the PR comment, get_run_file a screenshot (as an image) or the recording (as a link), get_run_log the job log, get_stats what gespann found over the last weeks (real bugs, environment gaps, still failing) for one project or all. rerun tests the PR's current head again, e.g. after a run failed on something outside the PR or after you pushed a fix that did not start a run; it does nothing while a run of the PR is queued or running, and stops after " +
   `${MAX_RUNS_PER_HEAD} runs of the same head. A pull request from a fork is tested only after a maintainer comments \`/gespann test <full commit SHA of its head>\` on it, once per pushed head (the gespann/verify check names the exact command); rerun cannot start it, so tell the user instead. No tool cancels or approves anything. ` +
   "To set gespann up for a person or a repository it does not test yet, call setup_status and follow its `next` one step at a time (list_repos, add_project, connect_tester, prepare_project, start_pr_testing). connect_tester returns a link and a code: show both to the person. Never ask the person for a key or token in the chat; keys are pasted only in gespann's Settings or on the project page.";
 
@@ -396,6 +397,25 @@ const TOOLS: Tool[] = [
       const limit = Math.min(100, Math.max(1, Number(a.limit ?? 20) || 20));
       const runs = a.pr !== undefined ? d.db.runsOfPr(p.id, Number(a.pr), limit) : d.db.runs(p.id, limit);
       return json({ repo: p.repo, runs: runs.map((r) => runRow(d, r)) });
+    },
+  },
+  {
+    name: "get_stats",
+    title: "Get stats",
+    description:
+      "What gespann found over the last weeks (default 12, at most 52), for one project or all projects you can see: per week and per project the PRs tested, verdicts (PASS, FAIL, BLOCKED, SKIP), the cause of each FAIL and BLOCKED (real_bug: a later commit of the PR passed; environment_gap: the test copy lacked data, a service or a key; false_alarm: the same head passed on a rerun; other: the run broke; unclear: no evidence yet), FAIL verdicts no later run passed yet (still_failing), and the latest real bugs with their run. Use it to answer \"what did gespann find this month\". Report each share with its total (3 / 20) and the period, never as a bare percentage.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project: { type: "string", description: "project id or owner/repo; leave out for all projects" },
+        weeks: { type: "integer", minimum: 1, maximum: MAX_OVERVIEW_WEEKS, description: `default ${OVERVIEW_WEEKS}, this week included` },
+      },
+      additionalProperties: false,
+    },
+    call: (a, v, d) => {
+      const projects = a.project !== undefined ? [projectOf(d, v, a.project)] : visible(d, v);
+      const o = statsOf(d.db, projects, overviewWeeks(a.weeks));
+      return json({ ...o, latest_bugs: o.latest_bugs.map((b) => ({ ...b, url: `${d.baseUrl}${b.url}` })), how_counted: "https://github.com/tobiasosDev/gespann-core/blob/main/docs/measure.md" });
     },
   },
   {
@@ -840,7 +860,7 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
         protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
         capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, extensions: { "io.modelcontextprotocol/skills": {} } },
         serverInfo: { name: "gespann", title: "gespann", version: VERSION },
-        instructions: d.lite ? LITE_INSTRUCTIONS : canWrite ? INSTRUCTIONS : "Read pull request test results with get_run, get_review, get_run_file and get_run_log. This sign-in only has read access.",
+        instructions: d.lite ? LITE_INSTRUCTIONS : canWrite ? INSTRUCTIONS : "Read pull request test results with get_run, get_review, get_run_file and get_run_log, and what gespann found over the last weeks with get_stats. This sign-in only has read access.",
       });
     }
     case "ping":
