@@ -1,4 +1,4 @@
-import type { Db, Project, Run } from "./db.ts";
+import type { Db, OverviewRun, Project, Run } from "./db.ts";
 import { CAUSES, OUTCOMES, type Cause, type Outcome, causeOf, day, endedAs, judgedOf, weekOf, zero } from "./report.ts";
 
 /**
@@ -19,7 +19,7 @@ export interface Counts {
   verdicts: Record<Outcome, number> & { total: number };
   /** One cause per FAIL and BLOCKED verdict; they sum to FAIL + BLOCKED. */
   causes: Record<Cause, number>;
-  /** FAIL verdicts where the tester saw something not work and no later run of the PR passed yet, and the PRs they belong to. */
+  /** FAIL verdicts no later run of the PR passed yet, and the PRs they belong to. */
   still_failing: { verdicts: number; prs: number };
 }
 
@@ -50,7 +50,7 @@ export interface Overview {
   totals: Counts;
   /** Oldest first, one per week of the period, also weeks without a run. */
   by_week: (Counts & { week: string })[];
-  /** Projects with a run that ended in the period, most verdicts first. */
+  /** Every project counted, also those without a verdict in the period; most verdicts first. */
   by_project: (Counts & { id: number; repo: string })[];
   /** Real bugs found, newest first, at most 10. */
   latest_bugs: FoundBug[];
@@ -87,10 +87,10 @@ export function overview(db: Db, projects: Pick<Project, "id" | "repo">[], weeks
   const end = thisWeek + 7 * DAY;
   const fromIso = new Date(start).toISOString();
   const toIso = new Date(end).toISOString();
-  const repo = new Map(projects.map((p) => [p.id, p.repo]));
-  const all = db.runsOfPrsEndedIn([...repo.keys()], fromIso, toIso);
+  const projectRows = new Map(projects.map((p) => [p.id, { id: p.id, repo: p.repo, ...blank() }]));
+  const all = db.runsOfPrsEndedIn([...projectRows.keys()], fromIso, toIso);
 
-  const byPr = new Map<string, Run[]>();
+  const byPr = new Map<string, OverviewRun[]>();
   for (const r of all) {
     const k = `${r.project_id}:${r.pr}`;
     const list = byPr.get(k);
@@ -100,7 +100,6 @@ export function overview(db: Db, projects: Pick<Project, "id" | "repo">[], weeks
 
   const totals = blank();
   const weekRows = Array.from({ length: n }, (_, i) => ({ week: day(start + i * 7 * DAY), ...blank() }));
-  const projectRows = new Map<number, Counts & { id: number; repo: string }>();
   // PRs counted per row: a PR tested in two weeks counts once in the totals and once in each week.
   const prSets = new Map<Counts, Set<string>>();
   const failSets = new Map<Counts, Set<string>>();
@@ -118,8 +117,8 @@ export function overview(db: Db, projects: Pick<Project, "id" | "repo">[], weeks
     const as = endedAs(r);
     if (as === "error" || as === "conflict") continue;
     const w = weekRows[Math.floor((Date.parse(r.finished) - start) / (7 * DAY))];
-    let p = projectRows.get(r.project_id);
-    if (!p) projectRows.set(r.project_id, (p = { id: r.project_id, repo: repo.get(r.project_id) ?? "", ...blank() }));
+    const p = projectRows.get(r.project_id);
+    if (!p) continue;
     const rows = [totals, p, ...(w ? [w] : [])];
     const k = `${r.project_id}:${r.pr}`;
     for (const c of rows) {
@@ -128,11 +127,11 @@ export function overview(db: Db, projects: Pick<Project, "id" | "repo">[], weeks
       add(prSets, c, k);
     }
     if (as !== "FAIL" && as !== "BLOCKED") continue;
-    const later = (byPr.get(k) ?? []).filter((x) => x.id > r.id);
-    const cause = causeOf(r, later);
+    const others = (byPr.get(k) ?? []).filter((x) => x.id !== r.id);
+    const cause = causeOf(r, others);
     for (const c of rows) c.causes[cause.cause]++;
     const expected = failedExpectation(r);
-    if (as === "FAIL" && expected && !later.some((x) => endedAs(x) === "PASS")) {
+    if (as === "FAIL" && !others.some((x) => x.id > r.id && endedAs(x) === "PASS")) {
       for (const c of rows) {
         c.still_failing.verdicts++;
         add(failSets, c, k);
@@ -157,7 +156,7 @@ export function overview(db: Db, projects: Pick<Project, "id" | "repo">[], weeks
     weeks: n,
     from: day(start),
     to: day(end - DAY),
-    projects_counted: repo.size,
+    projects_counted: projectRows.size,
     runs,
     totals,
     by_week: weekRows,

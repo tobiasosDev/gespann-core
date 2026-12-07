@@ -310,7 +310,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (c.req.method !== "GET" && c.req.header("x-gespann") !== "1") throw new HttpError(403, "missing x-gespann header");
     const user = c.get("user");
     if (!user) throw new HttpError(401, "sign in first");
-    if (!liteUser && /^\/api\/(projects|repos|runs|releases|boxes)(?:\/|$)/.test(c.req.path)) {
+    if (!liteUser && /^\/api\/(projects|repos|runs|releases|boxes|overview)(?:\/|$)/.test(c.req.path)) {
       const result = await access(user, c.req.method !== "GET");
       if (result === "relink") throw new HttpError(401, "Sign in with GitHub again to check repository access.");
       if (result !== "ok") return c.json({ error: grantCheckMessage(user.id) }, 503);

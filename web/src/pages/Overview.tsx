@@ -69,7 +69,7 @@ export function Overview({ weeks }: { weeks: string | null }) {
         <>
           <div className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <StatTile label="Real bugs found" value={t.causes.real_bug} of={bad} note="of FAIL and BLOCKED; a later commit fixed each" />
-            <StatTile label="PRs tested" value={t.prs} note={`in ${plural(o.by_project.length, "project", "projects")}`} />
+            <StatTile label="PRs tested" value={t.prs} note={`in ${plural(o.by_project.filter((p) => p.verdicts.total).length, "project", "projects")}`} />
             <StatTile label="Verdicts" value={t.verdicts.total} note={`PASS ${t.verdicts.PASS}, FAIL ${t.verdicts.FAIL}, BLOCKED ${t.verdicts.BLOCKED}, SKIP ${t.verdicts.SKIP}`} />
             <StatTile label="Still failing" value={t.still_failing.verdicts} note={t.still_failing.verdicts ? `FAIL in ${plural(t.still_failing.prs, "PR", "PRs")}, no later run passed yet` : "every FAIL was fixed or passed on a rerun"} />
           </div>

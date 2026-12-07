@@ -91,20 +91,25 @@ export function endedAs(r: Pick<Run, "status" | "outcome" | "conflict">): Outcom
 }
 
 /** A SKIP says nothing observable changed: it never shows that a failed flow works. */
-const passed = (r: Run) => endedAs(r) === "PASS";
+const passed = (r: Classifiable) => endedAs(r) === "PASS";
+
+/** What `causeOf` reads of a run; the PR's other runs need no verdict. */
+export type Classifiable = Pick<Run, "id" | "head" | "status" | "outcome" | "conflict" | "verdict">;
 
 /**
- * The cause of one FAIL or BLOCKED verdict, from what gespann knows: its checks and the PR's later runs.
- * `later`: the PR's runs after this one, oldest first. In the order of docs/measure.md: real bug,
+ * The cause of one FAIL or BLOCKED verdict, from what gespann knows: its checks and the PR's other runs.
+ * `others`: the PR's other runs (not cancelled), oldest first; a real bug needs a later commit that
+ * passed while the same head never passed, before or after. In the order of docs/measure.md: real bug,
  * environment gap, false alarm, other; without evidence for any of them, `unclear`.
  */
-export function causeOf(run: Run, later: Run[]): Pick<Classified, "cause" | "evidence" | "by"> {
+export function causeOf(run: Classifiable, others: Classifiable[]): Pick<Classified, "cause" | "evidence" | "by"> {
+  const later = others.filter((r) => r.id > run.id);
   const j = judgedOf(run);
   const v = j?.verdict ?? null;
   const checks = v?.checks ?? [];
   const failed = checks.some((c) => c.result === "fail" && !c.pre_existing) || !!v?.goals?.some((g) => g.result === "missed") || !!v?.references?.some((r) => r.target && r.result === "missed");
   const blocked = checks.filter((c) => c.result === "blocked");
-  const sameHead = later.find((r) => r.head === run.head && passed(r));
+  const sameHead = others.find((r) => r.id !== run.id && r.head === run.head && passed(r));
   const fixedBy = later.find((r) => r.head !== run.head && passed(r));
   if (failed && fixedBy && !sameHead) return { cause: "real_bug", evidence: `a later commit fixed it: ${short(fixedBy.head)} passed in run #${fixedBy.id}`, by: fixedBy.id };
   if (blocked.length || v?.goals?.some((g) => g.result === "blocked")) {
@@ -145,8 +150,7 @@ export function weeklyReport(db: Db, p: Pick<Project, "id" | "repo">, week: stri
       verdicts.total++;
       prs.add(r.pr);
       if (as === "FAIL" || as === "BLOCKED") {
-        const later = all.filter((x) => x.pr === r.pr && x.id > r.id && x.status !== "cancelled");
-        const c = causeOf(r, later);
+        const c = causeOf(r, all.filter((x) => x.pr === r.pr && x.id !== r.id && x.status !== "cancelled"));
         causes[c.cause]++;
         const filter = db.evidence(r.id);
         items.push({ run: r.id, pr: r.pr, title: r.title && filter(r.title), head: r.head, outcome: as, ...c, evidence: filter(c.evidence) });
