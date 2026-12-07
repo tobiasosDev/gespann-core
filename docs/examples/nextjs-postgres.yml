@@ -21,7 +21,7 @@ setup:
 
 services:
   - name: web
-    run: npx next start --hostname 127.0.0.1 --port 3100 > "$GESPANN_WORK/web.log" 2>&1
+    run: npx next start --hostname 127.0.0.1 --port 3100
     ready: node -e 'fetch("http://127.0.0.1:3100").then(() => process.exit(0), () => process.exit(1))'
     readyTimeout: 120
 

@@ -21,15 +21,17 @@ setup:
 services:
   - name: web
     # Map the building blocks' variables to the names your app reads.
+    # AUTH_SECRET is a fresh random value that exists only in this sandbox.
     run: |
+      AUTH_SECRET="$(node -e 'console.log(require("node:crypto").randomBytes(32).toString("base64"))')" \
       AUTH_URL=http://127.0.0.1:3100 \
       AUTH_OIDC_ISSUER="$OAUTH_ISSUER" \
-      AUTH_OIDC_CLIENT_ID="$OAUTH_CLIENT_ID" \
-      AUTH_OIDC_CLIENT_SECRET="$OAUTH_CLIENT_SECRET" \
+      AUTH_OIDC_ID="$OAUTH_CLIENT_ID" \
+      AUTH_OIDC_SECRET="$OAUTH_CLIENT_SECRET" \
       EMAIL_SERVER="$SMTP_URL" \
       EMAIL_FROM=app@example.test \
       PORT=3100 HOSTNAME=127.0.0.1 \
-      npm start > "$GESPANN_WORK/web.log" 2>&1
+      npm start
     ready: node -e 'fetch("http://127.0.0.1:3100").then(() => process.exit(0), () => process.exit(1))'
     readyTimeout: 120
 

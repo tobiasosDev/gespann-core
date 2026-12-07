@@ -18,7 +18,7 @@ What you see, why, and what to do. The quoted texts are what gespann shows on th
 |---|---|---|
 | "A GitHub repository admin must add this project." | Only an admin of the GitHub repository can add it to gespann. | Ask a repository admin to add it. After that, anyone with write access can run tests. |
 | "Connect a tester" or "Waiting for a tester" on the project page | No tester is connected. The setup needs one to build the copy of your app. | The project owner connects a tester once in **Settings**. The setup then starts on its own. Others see "Waiting for the project owner to connect a tester." |
-| "Building a copy of your app" | The setup is running. The tester reads your repository and writes a recipe that starts a copy. | Wait. The app says this can take up to an hour; a setup agent stops after at most 120 minutes ([time limits](recipe.md#time-limits)). You can leave the page. |
+| "Building a copy of your app" | The setup is running. The tester reads your repository and writes a recipe that starts a copy. | Wait. The app says this can take up to an hour. The setup agent writes the recipe for at most 120 minutes; checking the copy afterwards takes extra time ([time limits](recipe.md#time-limits)). You can leave the page. |
 | "The setup failed" / "The copy of your app did not come up." | The recipe could not start your app, or the copy did not answer. | Select **See what broke**. The Environment section shows the step that broke and its log. Fix the cause (often a missing build step, env variable or outside service), then select **Prepare again**. The owner can also get a mail "The copy of your app could not be built" (on by default in **Settings**, needs mail delivery and an email address). |
 | "prepare the environment first" when you start testing | **Start testing pull requests** works only once the setup is ready. | Wait for the setup to finish, or fix it first. |
 
@@ -30,10 +30,11 @@ If your repository has its own `.gespann/verify.yml`, check it locally with `ges
 |---|---|---|
 | The PR is a draft | Ordinary drafts are skipped. | Mark it ready for review, or comment `/gespann test` to test the current head. |
 | No `gespann/verify` check at all | The PR does not match the project's branch, path or label rules, or testing is off for the project. | Check the target branches on the project page and `trigger` in the recipe. On a branch in the same repository, `/gespann test` starts a test anyway. |
-| SKIP: "the PR's other checks failed first (…); gespann tests once they pass" | gespann is the last check. It waits for your CI and does not test a PR whose CI failed. | Fix CI. When the failed checks report success on the same head, gespann tests again by itself. |
+| SKIP: "the PR's other checks failed first (…); gespann tests once they pass" | By default gespann waits for your CI and does not test a PR whose CI failed. | Fix CI. When the failed checks report success on the same head, gespann tests again by itself. |
 | SKIP: "could not read the PR's other checks for an hour (…)" | GitHub did not return the PR's other checks, for example during an outage or a rate limit. | Nothing. gespann looks again about once a minute and starts a new test once it can read them. |
 | "not started: … has no paid plan" (hosted) | Private repositories need a plan or a trial. | The owner chooses a plan in **Settings**. See [pricing](https://gespann.app/#pricing). |
-| "not started: … free jobs for this public repository are used this month" (hosted) | Public repositories get a monthly number of free jobs. | Wait for the next month, or choose a plan in **Settings**. |
+| "not started: … free jobs for this public repository are used this month" (hosted) | Public repositories get a monthly number of free Linux jobs. | Wait for the next month, or choose a plan in **Settings**. |
+| "not started: Mac jobs (iOS apps) need a plan" (hosted) | Free jobs cover Linux only, also for public repositories. | The owner chooses a plan in **Settings**. |
 
 ## A run is blocked
 
@@ -58,7 +59,7 @@ These runs end BLOCKED with "Could not test: …". The PR comment says gespann c
 | "Could not test: the tester stopped before it finished" | The tester agent stopped: a sign-in, quota or provider problem, or a time limit. | Read the reason on the run page. Sign-in and quota problems: see [below](#tester-sign-in-and-keys). Otherwise use **Rerun**. |
 | "Could not test: the tester wrote no usable report" | The tester ended without a valid `verdict.json`. | Use **Rerun**. If it happens again, the run log shows why. |
 | "Could not test: the test did not finish" | The run ended before the tester reported. | Use **Rerun**. |
-| The run log says the job reached its time limit | Every step of a run has an upper bound. | Make the setup faster, or lower the recipe's `timeout`: [time limits](recipe.md#time-limits). |
+| The run log says the job reached its time limit | All prepare and tester steps of one job together reached `JOB_MAX_MINUTES` (default 360, set by the operator). | Find the slow step in the run log and make it faster. The recipe's `timeout` bounds each prepare and tester step, not the whole job: [time limits](recipe.md#time-limits). |
 
 **Rerun** is on the run page. Your coding agent can call `rerun` over MCP. It does nothing while a run of the PR is queued or running, and stops after 3 runs of the same commit.
 
@@ -86,7 +87,7 @@ Keys are pasted only in **Settings** or on the project page, never in a chat.
 | "The approval held for an earlier commit only" | Each push to a fork PR needs a new approval. | Comment `/gespann test` again with the new head's SHA. |
 | "Waiting for a maintainer: the scan says this commit looks malicious" | gespann's scan found code that reaches for sign-ins or keys. | Read the flagged lines closely. Approve only with the command the check shows. |
 
-Your coding agent cannot start a fork test with `rerun`. Details: [pull requests from forks](../README.md#pull-requests-from-forks).
+Your coding agent's `rerun` tests a fork PR only after a maintainer approved its current commit SHA, once per pushed head. Details: [pull requests from forks](../README.md#pull-requests-from-forks).
 
 ## Merge conflicts
 

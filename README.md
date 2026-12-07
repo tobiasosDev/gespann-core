@@ -19,12 +19,12 @@ Most teams use the hosted service at [app.gespann.app](https://app.gespann.app).
 
 | Step | Who | How long | When it worked |
 |---|---|---|---|
-| 1. Sign in at [app.gespann.app](https://app.gespann.app) with GitHub. | anyone | a minute | The Projects page shows *Get your first verdict*. |
-| 2. Private repository: choose a plan or start a trial in **Settings**. Public repositories get free jobs each month. See [pricing](https://gespann.app/#pricing). | the person who adds the repository | a few minutes | **Settings** shows your plan. |
+| 1. Sign in at [app.gespann.app](https://app.gespann.app) with GitHub. | anyone | a minute | You land on *Add project*. **Projects** shows the checklist *Get your first verdict*. |
+| 2. Choose a plan in **Settings** for a private repository or a Mac (iOS) project. Your first plan starts with a trial: it needs a card and renews unless you cancel. Public repositories get free Linux jobs each month. Numbers: [pricing](https://gespann.app/#pricing). | the person who adds the repository | a few minutes | **Settings** shows your plan. |
 | 3. Connect a tester in **Settings**. Paste a key, or sign in with a device code: gespann starts a sign-in sandbox, shows a link and a code, and you confirm it in the browser. | each person who adds repositories | about a minute for the code; it expires after 15 minutes | The tester shows as connected. |
 | 4. Install the GitHub App on the account that owns the repository, and pick the repositories. | someone allowed to install GitHub Apps on that account | a minute | The checklist says *Installed on* that account. |
 | 5. Add a repository. | a GitHub admin of that repository | a minute | The setup starts on its own. |
-| 6. Wait for the setup. The tester reads the repository and writes a [recipe](docs/recipe.md) that starts a production-near copy of your app. A committed `.gespann/verify.yml` is used as it is. | nobody: it runs on its own | can take up to an hour, at most 120 minutes | The project page says *Ready to test*. |
+| 6. Wait for the setup. The tester reads the repository and writes a [recipe](docs/recipe.md) that starts a production-near copy of your app. A committed `.gespann/verify.yml` is used as it is. | nobody: it runs on its own | can take up to an hour. The setup agent writes the recipe for at most 120 minutes; checking the copy and stopping it can take longer. | The project page says *Ready to test*. |
 | 7. Select **Start testing pull requests** on the project page. | the project creator or a repository admin | a click | The next PR gets the check `gespann/verify`, with the verdict after several minutes. |
 | 8. Connect your coding agent over MCP: [Agents and MCP](#agents-and-mcp). | each developer | a minute | Your agent can call `get_run` for a PR. |
 
@@ -41,14 +41,14 @@ Once a project tests PRs, you rarely need to open the app.
 | What arrives | Where |
 |---|---|
 | The verdict PASS, FAIL, BLOCKED or SKIP | the check `gespann/verify` on the PR |
-| What the tester checked, with screenshots and a short video or GIF | a comment on the PR, updated for each new head |
+| What the tester checked, with screenshots and a short video or GIF | a comment on the PR, updated for each new head. On a public repository, a run with tracker issue goals shows only the outcome and issue titles there by default; open the run page for the proof. |
 | The result for your coding agent, to fix and show you | MCP (`get_run`), when the agent follows the `gespann` skill |
 | Mail when the setup fails or PRs repeatedly cannot be tested | your inbox; choose which mails in **Settings** |
-| The weekly report: PRs tested, verdicts, why runs failed or were blocked | the project's **Weekly report** page, and a Monday mail to the project owner |
+| The weekly report: PRs tested, verdicts, why runs failed or were blocked | the project's **Weekly report** page, and a Monday mail to the project owner for projects with tests or merged PRs that week (on by default, off in **Settings**) |
 
 **Solo developer.** Your coding agent opens a PR and waits for gespann. On FAIL it fixes the bug and pushes; on BLOCKED it fixes the recipe, not the product. Then it shows you the result with the tester's screenshots in the chat. You read that and merge.
 
-**Team lead.** Agents and developers open PRs. Before you merge, read the PR comment: what was tested, the screenshots, and whether a BLOCKED result is a gap in the test copy. Turn on the [merge gate](#what-you-get) to keep failed PRs in draft. Once a week, read the weekly report to see where the test copy still lacks something.
+**Team lead.** Agents and developers open PRs. Before you merge, read the PR comment (or the run page, where the comment withholds proof): what was tested, the screenshots, and whether a BLOCKED result is a gap in the test copy. Turn on the [merge gate](#what-you-get) to keep failed PRs in draft. Once a week, read the weekly report to see where the test copy still lacks something.
 
 ## Contents
 
@@ -199,7 +199,7 @@ Feature flags the PR touches are tested off and on.
 - **Merge gate:** PRs labeled `gespann` on selected branches stay in draft until the test passes or an authorized person releases them. Switching the merge gate off releases failed checks on open PRs and keeps the test results. How to release a held PR: [troubleshooting](docs/troubleshooting.md#the-merge-gate-holds-a-pr-as-draft).
 - **Runs page:** reopened PRs return to the active list. A periodic sync catches missed events.
 - **Run timing:** the run page shows where each attempt spent its time. The weekly report shows median and p90 push-to-verdict time.
-- **Weekly report:** the project's Weekly report page shows test activity, verdicts and why runs failed or were blocked, as described in [docs/measure.md](docs/measure.md). Monday emails need activity, configured mail delivery, and an owner who opts in and has an email address.
+- **Weekly report:** the project's Weekly report page shows test activity, verdicts and why runs failed or were blocked, as described in [docs/measure.md](docs/measure.md). Monday emails need activity, configured mail delivery, and an owner with an email address. They are on by default; the owner can turn them off in **Settings**.
 
 ### Release notes
 

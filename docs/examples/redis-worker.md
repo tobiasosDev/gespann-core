@@ -17,7 +17,7 @@ Create `.gespann/verify.md` with what the tester should know, for example:
 
 ```markdown
 Jobs run in the background. After an action that queues a job, wait up to a minute and reload
-the page before you judge the result. The worker log is in $GESPANN_WORK/worker.log.
+the page before you judge the result. The worker's output is in $GESPANN_WORK/worker.log.
 ```
 
 Check the recipe from the repository root:
@@ -28,5 +28,5 @@ gespann recipe
 
 It lists Postgres and Redis, the setup steps, both services and the environment. Commit the recipe and `verify.md` on your default branch.
 
-- If the worker stops during the test, the run says which service exited.
+- If the worker exits before it is ready or before the test starts, the run says which service exited and shows its last log lines. gespann does not watch for exits during the test.
 - A worker that needs an outside API (mail, payments, a model) gets a fake or an `access` entry: [service access](../access.md).

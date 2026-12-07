@@ -20,12 +20,12 @@ setup:
 
 services:
   - name: web
-    run: PORT=3100 HOST=127.0.0.1 npm start > "$GESPANN_WORK/web.log" 2>&1
+    run: PORT=3100 HOST=127.0.0.1 npm start
     ready: node -e 'fetch("http://127.0.0.1:3100").then(() => process.exit(0), () => process.exit(1))'
     readyTimeout: 120
   - name: worker
-    run: npm run worker > "$GESPANN_WORK/worker.log" 2>&1
-    # Wait for a line your worker prints once it listens on the queue.
+    run: npm run worker
+    # Wait for a line your worker prints once it listens. gespann writes its output to $GESPANN_WORK/worker.log.
     ready: grep -q "worker ready" "$GESPANN_WORK/worker.log"
 
 env:
