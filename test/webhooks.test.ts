@@ -189,7 +189,7 @@ test("a notice survives a restart between take and send, and is delivered afterw
 
 test("a failed read or delete keeps the notice and frees its slot for the next tick", async (t) => {
   t.mock.method(console, "error", () => {});
-  const f = noticeFixture(join(mkdtempSync(join(tmpdir(), "gespann-notice-")), "db.sqlite"));
+  const f = noticeFixture();
   f.fail(4);
   const r = receiver(204);
   const deps = { db: f.db, config: f.config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep };
