@@ -46,7 +46,6 @@ import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INF
 import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
 import { readPrState } from "./pulls.ts";
-import { exportRatings, invalid, nextToRate } from "./ratings.ts";
 import { bodyTooLarge, boundedBody, readBoundedBody } from "./request-body.ts";
 import { validWeek, weekOf, weeklyReport } from "./report.ts";
 import { pageCss, pageFonts } from "./page-style.ts";
@@ -319,8 +318,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   });
   const me = (c: Context<Env>) => c.get("user") as User;
   const resolveGrant = grantResolver(db, d.github);
-  /** `own`: the request writes only the person's own data about the project (a rating), so read access suffices for a write. */
-  const project = async (c: Context<Env>, required: ProjectRole = "read", id = c.req.param("id"), own = false): Promise<Project> => {
+  const project = async (c: Context<Env>, required: ProjectRole = "read", id = c.req.param("id")): Promise<Project> => {
     const repoId = db.project(Number(id))?.repo_id;
     if (repoId && (required !== "read" || !db.user(me(c).id)?.repos_outage)) {
       try {
@@ -333,7 +331,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const p = db.project(Number(id));
     const role = p && db.projectRole(me(c).id, p);
     if (!p || !role) throw new HttpError(404, "project not found");
-    if (required === "read" && !own && c.req.method !== "GET" && c.req.method !== "HEAD") throw new HttpError(403, "This project action has no write permission assigned.");
+    if (required === "read" && c.req.method !== "GET" && c.req.method !== "HEAD") throw new HttpError(403, "This project action has no write permission assigned.");
     if (required !== "read" && !permits(role, required)) throw new HttpError(403, roleNeeded[required]);
     return p;
   };
@@ -1153,28 +1151,6 @@ export function createApp(d: AppDeps): Hono<Env> {
     const notices = (run.status === "done" || run.status === "failed") && !run.media_cleared ? sizeVideoNotices(log, files) : [];
     return c.json(filterEvidence({ ...run, role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), history: runHistory(db, p, run), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting }, db.evidence(run.id)));
   });
-
-  // Rating the tester's checks: data for evals of the plan (src/server/ratings.ts).
-  app.get("/api/rate", (c) => {
-    const first = Number(c.req.query("run"));
-    return c.json(nextToRate(db, me(c).id, db.projects(me(c).id), Number.isSafeInteger(first) ? first : undefined));
-  });
-
-  app.post("/api/rate", async (c) => {
-    const b = await c.req.json<{ run?: unknown; item?: unknown; rating?: unknown; note?: unknown }>();
-    const run = db.run_(Number(b.run));
-    if (!run) throw new HttpError(404, "run not found");
-    await project(c, "read", String(run.project_id), true);
-    const item = String(b.item ?? "");
-    const rating = b.rating === undefined || b.rating === null ? null : String(b.rating);
-    const note = typeof b.note === "string" && b.note.trim() ? b.note.trim() : null;
-    const why = invalid(run, item, rating, note);
-    if (why) throw new HttpError(400, why);
-    db.rate(me(c).id, run.id, item, rating, note);
-    return c.json({ ok: true });
-  });
-
-  app.get("/api/ratings", (c) => c.json({ ratings: exportRatings(db, me(c).id) }));
 
   app.post("/api/runs/:id/rerun", async (c) => {
     const run = db.run_(Number(c.req.param("id")));

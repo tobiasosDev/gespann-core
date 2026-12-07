@@ -132,7 +132,7 @@ export interface Reference {
 export interface Verdict {
   verdict: VerdictKind;
   summary: string;
-  /** What a user can observe that the diff changes, 2 to 4 short lines; absent in older verdicts. Data for plan evals (src/server/ratings.ts). */
+  /** What a user can observe that the diff changes, 2 to 4 short lines; absent in older verdicts. */
   changes?: string[];
   checks: Check[];
   /** One per issue the PR resolves; absent when it links none. */

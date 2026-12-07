@@ -1011,14 +1011,6 @@ export function Run({ id }: { id: number }) {
             </div>
           ))}
         </dl>
-        {r.status === "done" && (v?.checks.length ?? 0) > 0 && (
-          <p className="mt-2 text-small print:hidden">
-            <Link to={`/rate?run=${r.id}`} className="font-medium underline underline-offset-2">
-              Rate these checks
-            </Link>
-            <span className="text-muted-foreground"> for evals of the test plan</span>
-          </p>
-        )}
         {r.files.some((f) => isImageName(f) || /\.(mp4|webm)$/i.test(f)) && <p className="mt-2 text-small text-muted-foreground">Screenshots and recordings can show credentials visible on the test screen.</p>}
       </div>
 

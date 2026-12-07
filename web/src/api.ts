@@ -593,25 +593,6 @@ export interface RunDetail extends RunRow {
   log: string;
 }
 
-/** The next run to rate on the Rate page (src/server/ratings.ts). */
-export interface RateRun {
-  run_id: number;
-  repo: string;
-  pr: number;
-  title: string | null;
-  outcome: Outcome | null;
-  changes: string[];
-  summary: string;
-  token: string;
-  cards: { item: string; expect: string; observed: string; result: Check["result"]; proof: string | null }[];
-  missing: boolean;
-}
-
-export interface RateNext {
-  run: RateRun | null;
-  left: number;
-}
-
 export interface RepoGroup {
   account: string;
   installation: number;
