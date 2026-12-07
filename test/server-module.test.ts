@@ -71,3 +71,37 @@ test("the module's Settings cards come from /api/settings/sections for the signe
   assert.equal(r.status, 200);
   assert.deepEqual(await r.json(), { sections: [], error: "plans could not load: store is down" });
 });
+
+test("the module hears of unexpected server errors (500) with path and user; other errors and its own failure change nothing", async () => {
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-module-")) });
+  const db = new Db(":memory:");
+  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
+  db.createSession("s".repeat(64), u.id);
+  const cookie = { Cookie: `gs=${"s".repeat(64)}` };
+  const github = () => {
+    throw new Error("no github");
+  };
+  const heard: { message: string; path: string; user: string | null }[] = [];
+  const module: ServerModule = {
+    name: "tracker",
+    routes: (app) => {
+      app.get("/boom", () => {
+        throw new Error("store is down");
+      });
+    },
+    serverError: (err, at) => void heard.push({ message: err.message, path: at.path, user: at.user?.login ?? null }),
+  };
+  const server = createApp({ config, db, github, githubReady: () => false, module });
+  assert.equal((await server.request("/boom", { headers: cookie })).status, 500);
+  assert.equal((await server.request("/boom")).status, 500);
+  assert.equal((await server.request("/api/settings/sections")).status, 401, "a 401 is no server error");
+  assert.deepEqual(heard, [
+    { message: "store is down", path: "/boom", user: "tobi" },
+    { message: "store is down", path: "/boom", user: null },
+  ]);
+
+  const failing = createApp({ config, db, github, githubReady: () => false, module: { ...module, serverError: () => { throw new Error("tracker down"); } } });
+  const r = await failing.request("/boom");
+  assert.equal(r.status, 500);
+  assert.deepEqual(await r.json(), { error: "store is down" });
+});
