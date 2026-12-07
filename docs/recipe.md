@@ -165,6 +165,8 @@ A check the copy cannot show is blocked, with what the copy lacks in its `fix`. 
 
 The tester never creates such data itself: it only tests, so a check it ran shows what a user sees.
 
+What a blocked run looks like and what to do about it: [troubleshooting](troubleshooting.md#a-run-is-blocked).
+
 ## Feature flags
 
 Before the tester starts, gespann reads the PR's diff for feature flags it adds, changes or removes: calls of the usual flag SDKs (PostHog, LaunchDarkly, Unleash, GrowthBook, Statsig, OpenFeature, Flipper, waffle) and of the common home-made helpers (`isFeatureEnabled("x")`), environment flags (`FEATURE_X`, `X_ENABLED`) and keys in a flag registry file. Tests and docs do not count. A key and its environment variable (`new-checkout`, `NEW_CHECKOUT_ENABLED`) are one flag. The list goes to the tester and to `$GESPANN_WORK/flag-changes.json`.
@@ -179,6 +181,8 @@ The tester tests a real feature flag on the same copy twice, off first:
 2. **On**: the change works.
 
 It switches the flag with `flags.switch` (it calls `gespann verify flag <key> on|off --work <work dir>`, which runs the command in the recipe's environment), on the `flags.admin` page, or the way the app does it. When it cannot, the checks of that state are blocked and gespann's repair adds a `switch` command to the recipe. `verdict.json` then holds one `flags` entry per flag (`{"flag","tested":true,"how"}`, or `{"flag","tested":false,"exception","why"}`), and those checks carry `"flag"` and `"state"`. The exception is `operator_setting`, `removed`, `no_user_impact`, or `not_a_flag` (the candidate is ordinary code). It counts only when `why` quotes, in backticks, one whole added or deleted line of the PR's diff that names the flag (spacing may differ; a removed flag is quoted from its deleted line). Part of a line, a file name or a sentence alone does not count; whether the quoted line means what `why` says is the tester's judgement. A found flag without an entry, or a tested one without a check off and on, rejects the verdict. A flag with `"tested": false` and no valid exception keeps the run from passing: a real failure stays FAIL, otherwise the run is BLOCKED (also when the tester wrote PASS or SKIP). The verdict lists such flags in `untestedFlags`, and the PR comment, the run page and MCP name each with the fix "add a flags.switch command to the recipe that switches <key> on the copy". gespann derives this from the final result, also after a repair round, so a later switch or a valid exception clears it. If git cannot read the PR's diff, the tester looks for flags in the code itself and the result notes that the scan failed. When a service gespann started exits while a switch command runs, or after it and before the next switch or the end of the test, the PR comment and the run page carry a note naming those services and when they exited: the two states may not have run against the same services, for instance a real service before the switch and its fake after it. gespann sees only that a process exited, not why, so the note never says the switch stopped it. Notes from a test before a repair round stay in the result, marked as the first test's. The note changes no result; gespann cannot tell from a process which dependencies the app used.
+
+An untested flag in the PR check and over MCP (`flag_untested`): [troubleshooting](troubleshooting.md#a-run-is-blocked).
 
 ## Commands
 

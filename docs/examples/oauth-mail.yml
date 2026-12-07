@@ -1,0 +1,39 @@
+version: 1
+timeout: 25
+
+trigger:
+  branches: [main]
+  paths: ["app/**", "src/**", "prisma/**", "package.json", "package-lock.json", ".gespann/**"]
+
+uses:
+  - postgres          # sets DATABASE_URL
+  - mail              # sets SMTP_HOST, SMTP_PORT, SMTP_URL, MAIL_UI
+  - oauth             # sets OAUTH_ISSUER, OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET
+
+setup:
+  - name: install
+    run: npm ci
+  - name: migrate
+    run: npm run db:migrate
+  - name: build
+    run: npm run build
+
+services:
+  - name: web
+    # Map the building blocks' variables to the names your app reads.
+    run: |
+      AUTH_URL=http://127.0.0.1:3100 \
+      AUTH_OIDC_ISSUER="$OAUTH_ISSUER" \
+      AUTH_OIDC_CLIENT_ID="$OAUTH_CLIENT_ID" \
+      AUTH_OIDC_CLIENT_SECRET="$OAUTH_CLIENT_SECRET" \
+      EMAIL_SERVER="$SMTP_URL" \
+      EMAIL_FROM=app@example.test \
+      PORT=3100 HOSTNAME=127.0.0.1 \
+      npm start > "$GESPANN_WORK/web.log" 2>&1
+    ready: node -e 'fetch("http://127.0.0.1:3100").then(() => process.exit(0), () => process.exit(1))'
+    readyTimeout: 120
+
+env:
+  up: echo "WEB_URL=http://127.0.0.1:3100" >> "$GESPANN_ENV"
+  down: "true"   # gespann stops the web service and removes the building blocks itself
+  url: $WEB_URL
