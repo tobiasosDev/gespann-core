@@ -248,7 +248,7 @@ function controls(response) {
       ${validations.length ? validations.map((id) => `<p>Base validation is paused after the release summary retest. Check the published result and the project recipe, then choose a validation result.</p>
         ${form(`setup-validation-pass&amp;id=${escapeHtml(id)}`, "Pass base validation")}
         ${form(`setup-validation-fail&amp;id=${escapeHtml(id)}`, "Fail base validation")}`).join("") : "<p>Test PR #52 from Runs. Reload this page after the retest publishes to choose the base validation result.</p>"}
-      <p><a href="/fixture/github/acceptance-fixture/gespann-demo/pull/52">Pull request #52</a> · <a href="/projects/1/runs">Demo project runs</a> · <a href="/projects/1/setup">Project Setup</a></p></section>` : ""}
+      <p><a href="/fixture/github/acceptance-fixture/gespann-demo/pull/52">Pull request #52</a> · <a href="/fixture/github/acceptance-fixture/gespann-demo/pull/56">Pull request #56 (repository recipe)</a> · <a href="/projects/1/runs">Demo project runs</a> · <a href="/projects/1/setup">Project Setup</a></p></section>` : ""}
     ${secondTrySupported && ready ? `<section><h2>PR #42 second try</h2>
       <p>${isMixedRetry(retryToken) ? "The mixed FAIL fixture is preparing the automatic retest."
         : retryIsPaused ? "The second Copy up is paused." : retryToken ? "Waiting for the second Copy up to pause."

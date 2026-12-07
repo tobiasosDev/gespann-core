@@ -20,6 +20,10 @@ async fn checkout(cx: &Cx<'_>, b: &Sbx, sha: &str) -> Result<CommandResult> {
 
 /// How long the agent may work on a repair.
 const REPAIR_LIMIT: Duration = Duration::from_secs(20 * 60);
+/// File name of the suggested unified diff when a repair fixes a repository recipe for one run.
+pub(crate) const RECIPE_PATCH: &str = "recipe-patch.diff";
+/// Cap suggested recipe patches so a runaway generated file cannot bloat run storage or PR comments.
+const MAX_PATCH_BYTES: usize = 256 * 1024;
 
 /// What a repair left for the second attempt.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +38,9 @@ pub(crate) struct Fixed {
     /// still the project's, so it never replaces a fix another run saved in the meantime.
     #[serde(default)]
     pub base: i64,
+    /// Unified diff rooted at `.gespann/` when the repair fixed a repository recipe for this run only.
+    #[serde(default)]
+    pub patch: Option<String>,
 }
 
 /// A blocked check that needs data only this PR's test needs (`"gap": "data"`), not a recipe change.
@@ -47,7 +54,7 @@ pub(crate) fn is_data_gap(g: &Value) -> bool {
 /// changed it too. When anything fails, the previous recipe comes back, so a bad fix never breaks later runs.
 /// Leaves the checkout at the PR merge. Every step that changes the sandbox runs once: after a
 /// takeover in the second attempt, none of them may touch its copy or checkout again.
-pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value]) -> Result<Option<Fixed>> {
+pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], from_repo: bool) -> Result<Option<Fixed>> {
     let sb = cx.sb();
     let backup = format!("{}/project.before-repair", b.gespann);
     let backup = &backup;
@@ -70,7 +77,7 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
         }
     };
     let mut saved = false;
-    let fixed = fix(cx, p, run, b, gaps, backup, &mut saved).await;
+    let fixed = fix(cx, p, run, b, gaps, backup, from_repo, &mut saved).await;
     let ok = match fixed {
         Ok(f) => Some(f),
         Err(e) => {
@@ -127,7 +134,8 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
     Ok(ok)
 }
 
-async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backup: &str, saved: &mut bool) -> Result<Fixed> {
+#[allow(clippy::too_many_arguments)]
+async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backup: &str, from_repo: bool, saved: &mut bool) -> Result<Fixed> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let data_dir = data_dir(b);
     let data_dir = &data_dir;
@@ -173,6 +181,9 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
             if wants_data {
                 input["dataDir"] = json!(data_dir);
                 input["base"] = json!(run.base);
+            }
+            if from_repo {
+                input["fromRepo"] = json!(true);
             }
             if crate::sandbox::Platform::parse(&p.platform) == crate::sandbox::Platform::Macos {
                 input["platform"] = json!("macos");
@@ -252,14 +263,43 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
     // With a setup gap the recipe is always checked and kept, also when only a file mode changed.
     if !wants_setup && data.is_some() {
         cx.log("the data for this test is set up for this run only; the recipe is unchanged; the test runs again");
-        return Ok(Fixed { data, keep: false, base });
+        return Ok(Fixed { data, keep: false, base, patch: None });
     }
     recipe_check(cx, b, &b.recipe).await?;
+    // A recipe from `.gespann/` in the repository changes through PRs only: never saved to the project DB.
+    // Instead, capture the unified diff rooted at `.gespann/` as a suggested patch (`recipe-patch.diff`) and
+    // run the second attempt on the repaired copy for this run only.
+    if from_repo {
+        let patch: Option<String> = if found.changed {
+            cx.jr
+                .step("repair.patch", || async move {
+                    let r = sb.exec(&b.id, &format!("git diff --no-index -- {} {}", q(backup), q(&b.project)), 60).await?;
+                    // `git diff --no-index` exits 1 when differences are found, 0 when identical.
+                    if r.timed_out || !matches!(r.exit_code, Some(0 | 1)) {
+                        return Ok(None);
+                    }
+                    let rewritten = rewrite_recipe_patch(&r.stdout, backup, &b.project);
+                    if rewritten.trim().is_empty() || rewritten.len() > MAX_PATCH_BYTES {
+                        return Ok(None);
+                    }
+                    Ok(Some(rewritten))
+                })
+                .await?
+        } else {
+            None
+        };
+        if patch.is_some() {
+            cx.note("repair.repo.patch", "the copy is fixed for this run only; the recipe comes from .gespann/ in the repository, so the diff is saved as recipe-patch.diff for a PR; the test runs again").await;
+        } else {
+            cx.note("repair.repo.local", "the copy is fixed for this run only; the recipe comes from .gespann/ in the repository and is not saved for the project; the test runs again").await;
+        }
+        return Ok(Fixed { data, keep: false, base, patch });
+    }
     // A fix made while a PR from a fork ran next to it is that PR's to influence: it serves this run and
     // is deleted with the run's sandbox, never kept for the project.
     if !publishes(run) {
         cx.note("repair.local", "the copy is fixed for this run only: a fix made while testing a PR from a fork is never kept for the project; the test runs again").await;
-        return Ok(Fixed { data, keep: false, base });
+        return Ok(Fixed { data, keep: false, base, patch: None });
     }
     // The fix as it is now, apart from the copy the tests run on: what is checked on the base branch and
     // kept later is exactly this, whatever runs in the sandbox until then.
@@ -275,7 +315,7 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
         })
         .await?;
     cx.log(&format!("the copy is fixed; the test runs again, then the fixed recipe is checked on {} before it is kept", run.base_ref));
-    Ok(Fixed { data, keep: true, base })
+    Ok(Fixed { data, keep: true, base, patch: None })
 }
 
 /// Where the repair keeps its fixed recipe (`<dir>/project`) until `keep_fixed` checks and saves it.
@@ -360,6 +400,28 @@ fn data_dir(b: &Sbx) -> String {
     format!("{}/run-data", b.gespann)
 }
 
+/// Rewrites `git diff --no-index -- <backup> <project>` header paths so the diff applies cleanly to `.gespann/`.
+pub(crate) fn rewrite_recipe_patch(raw: &str, backup: &str, project: &str) -> String {
+    let old_prefix = format!("{}/", backup.trim_matches('/'));
+    let new_prefix = format!("{}/", project.trim_matches('/'));
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split_inclusive('\n') {
+        let is_header = line.starts_with("diff --git ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("rename from ")
+            || line.starts_with("rename to ")
+            || line.starts_with("copy from ")
+            || line.starts_with("copy to ");
+        if is_header {
+            out.push_str(&line.replace(&old_prefix, ".gespann/").replace(&new_prefix, ".gespann/"));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// A repair becomes the project's recipe only from a run of a branch of the repository itself.
 fn publishes(run: &Run) -> bool {
     !run.fork
@@ -380,5 +442,31 @@ mod tests {
     fn a_repair_in_a_fork_run_is_never_published() {
         assert!(publishes(&Run::default()));
         assert!(!publishes(&Run { fork: true, ..Default::default() }));
+    }
+
+    #[test]
+    fn rewrites_no_index_diff_headers_to_dot_gespann() {
+        let raw = "\
+diff --git a/sb/gespann/project.before-repair/verify.yml b/sb/gespann/repo-recipe/verify.yml
+index 1111111..2222222 100644
+--- a/sb/gespann/project.before-repair/verify.yml
++++ b/sb/gespann/repo-recipe/verify.yml
+@@ -1 +1,2 @@
+ name: demo
++fake: /sb/gespann/repo-recipe/should-not-touch-body
+diff --git a/sb/gespann/repo-recipe/fake.sh b/sb/gespann/repo-recipe/fake.sh
+new file mode 100755
+--- /dev/null
++++ b/sb/gespann/repo-recipe/fake.sh
+@@ -0,0 +1 @@
++#!/bin/sh
+";
+        let got = rewrite_recipe_patch(raw, "/sb/gespann/project.before-repair", "/sb/gespann/repo-recipe");
+        assert!(got.contains("diff --git a/.gespann/verify.yml b/.gespann/verify.yml\n"));
+        assert!(got.contains("--- a/.gespann/verify.yml\n"));
+        assert!(got.contains("+++ b/.gespann/verify.yml\n"));
+        assert!(got.contains("diff --git a/.gespann/fake.sh b/.gespann/fake.sh\n"));
+        assert!(got.contains("+++ b/.gespann/fake.sh\n"));
+        assert!(got.contains("+fake: /sb/gespann/repo-recipe/should-not-touch-body\n"));
     }
 }

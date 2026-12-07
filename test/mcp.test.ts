@@ -797,3 +797,33 @@ test("MCP project writes respect the repository role even with a setup-enabled t
     }
   }
 });
+
+test("MCP get_run exposes recipe_patch and blocked gap, and get_run_file serves recipe-patch.diff", async () => {
+  const { db, dataDir, tobi, run, server, call } = setup(GH);
+  const { token } = db.createToken(tobi.id, "agent");
+  const patch = "diff --git a/.gespann/verify.yml b/.gespann/verify.yml\n--- a/.gespann/verify.yml\n+++ b/.gespann/verify.yml\n@@ -1 +1,2 @@\n name: demo\n+fake: true\n";
+  writeFileSync(join(dataDir, "runs", String(run), "recipe-patch.diff"), patch);
+  db.updateRun(run, {
+    status: "done",
+    outcome: "BLOCKED",
+    files: JSON.stringify(["recipe-patch.diff"]),
+    verdict: JSON.stringify({
+      outcome: "BLOCKED",
+      problems: [],
+      verdict: { verdict: "BLOCKED", summary: "s", checks: [{ expect: "Docs-only PR skips", observed: "no fixture", result: "blocked", fix: "Add docs-only demo PR", gap: "setup" }], proof: [] },
+    }),
+  });
+  const got = (await call(token, "get_run", { run_id: run })).structuredContent;
+  assert.equal(got.recipe_patch.file, "recipe-patch.diff");
+  assert.match(got.recipe_patch.url, /\/proof\/[0-9a-f]{32}\/recipe-patch\.diff$/);
+  assert.equal(got.issues[0].gap, "setup");
+
+  const file = await call(token, "get_run_file", { run_id: run, file: "recipe-patch.diff" });
+  assert.equal(file.content[0].text, patch);
+
+  const r = db.run_(run)!;
+  const httpRes = await server.request(`/proof/${r.token}/recipe-patch.diff`);
+  assert.equal(httpRes.status, 200);
+  assert.match(httpRes.headers.get("content-type") ?? "", /^text\/plain/);
+  assert.equal(await httpRes.text(), patch);
+});

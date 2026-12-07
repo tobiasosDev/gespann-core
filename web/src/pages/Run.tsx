@@ -1033,6 +1033,15 @@ export function Run({ id }: { id: number }) {
           Key rules from the pull request applied to this run: the worker that ran it is older than the server, so the pull request's own recipe decided which stored keys it used and where they went. This stays so until the worker is upgraded.
         </Notice>
       )}
+      {r.files.includes("recipe-patch.diff") && (
+        <Notice tone="info" className="mb-4">
+          gespann patched <Mono>.gespann/</Mono> for this run only to unblock a check. Review and apply{" "}
+          <a href={src("recipe-patch.diff")} target="_blank" rel="noreferrer" className="font-medium underline underline-offset-2">
+            recipe-patch.diff
+          </a>{" "}
+          in a PR to keep this fix in the repository.
+        </Notice>
+      )}
       {r.verdict?.decision && <DecisionCard decision={r.verdict.decision} />}
       {warnings.length > 0 && (
         <Card className="mb-6">

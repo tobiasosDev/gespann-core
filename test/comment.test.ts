@@ -197,3 +197,8 @@ test("a saved decision is the title and the reason; without one the comment read
   assert.equal(checkTitle(old), "Blocked: 1 of 2 checks");
   assert.doesNotMatch(renderComment(old), /Why it counts as failed/);
 });
+
+test("suggested recipe-patch.diff is linked in the PR comment when present", () => {
+  const body = renderComment(input({ outcome: "PASS", files: ["recipe-patch.diff"], judged: judged("PASS", [{ expect: "Mail sent", observed: "Sent", result: "pass" }]) }));
+  assert.match(body, /\*\*Suggested recipe patch:\*\*.*\[`recipe-patch\.diff`\]\(.*\/recipe-patch\.diff\)/);
+});

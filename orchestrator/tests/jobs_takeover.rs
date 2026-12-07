@@ -103,6 +103,8 @@ struct State {
     agent_bundles: Vec<i64>,
     /// The fetched target branch does not contain the target commit the server recorded for the run.
     target_rewritten: bool,
+    /// When set, `diff -rq` reports recipe changes and `git diff --no-index` returns this unified diff.
+    repair_diff: Option<String>,
 }
 
 #[derive(Default)]
@@ -274,8 +276,14 @@ impl Sandboxes for FakeSandboxes {
             }
         } else if (command.contains("test -f") && (command.contains("state.json") || (command.contains("/project/verify.yml") && self.state(|s| s.missing_saved_recipe))))
             || (command.contains("merge-base --is-ancestor") && self.state(|s| s.target_rewritten))
+            || (command.contains("diff -rq -x NOTES.md") && self.state(|s| s.repair_diff.is_some()))
         {
             CommandResult { exit_code: Some(1), ..ok("") }
+        } else if command.contains("git diff --no-index") {
+            match self.state(|s| s.repair_diff.clone()) {
+                Some(diff) => CommandResult { exit_code: Some(1), ..ok(&diff) },
+                None => ok(""),
+            }
         } else if command.contains("rev-parse --verify") {
             // main moved on since GitHub's base commit of the PR.
             ok(&format!("{}\n", "d".repeat(40)))
@@ -1553,6 +1561,14 @@ async fn a_repository_recipe_is_used_as_the_pr_has_it_and_the_repair_leaves_it_a
         s.gap = true;
         s.mixed = true;
         s.repo_recipe = true;
+        s.repair_diff = Some(format!(
+            "diff --git a{SB}/gespann/project.before-repair/verify.yml b{SB}/gespann/repo-recipe/verify.yml\n\
+             --- a{SB}/gespann/project.before-repair/verify.yml\n\
+             +++ b{SB}/gespann/repo-recipe/verify.yml\n\
+             @@ -1 +1,2 @@\n\
+              name: demo\n\
+             +fake: true\n"
+        ));
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
@@ -1560,22 +1576,26 @@ async fn a_repository_recipe_is_used_as_the_pr_has_it_and_the_repair_leaves_it_a
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
     let dir = format!("{SB}/gespann/repo-recipe");
     assert_eq!(w.sb.executed(&format!("cp -a .gespann/. '{dir}'/")), 1, "the PR's .gespann/ was copied once");
-    assert_eq!(w.sb.started(&format!("verify prepare --recipe {dir}/verify.yml ")), 1, "the copy came up with the PR's recipe: {log}");
+    assert_eq!(w.sb.started(&format!("verify prepare --recipe {dir}/verify.yml ")), 2, "the copy came up with the PR's recipe and retested after run-only repair: {log}");
     assert_eq!(w.sb.started("verify prepare --recipe /sb/1/gespann/project/verify.yml"), 0, "never with the saved one");
     // Nothing the run empties later holds the copied recipe (each attempt empties its run dir).
     let wiped: Vec<String> = w.sb.state(|s| s.execs.iter().filter_map(|c| c.strip_prefix("rm -rf ").map(|r| r.split_whitespace().next().unwrap_or("").trim_matches('\'').to_string())).collect());
     assert!(!wiped.is_empty(), "the attempts empty their dirs");
     assert!(wiped.iter().all(|w| !dir.starts_with(w.as_str())), "{wiped:?} would delete {dir}");
-    assert_eq!(w.sb.started("repair-prompt.txt"), 0, "no repair of a recipe from the repository: {log}");
+    assert_eq!(w.sb.started("repair-prompt.txt"), 1, "setup gap on repo recipe tries a run-only repair: {log}");
     assert!(log.contains("recipe: .gespann/verify.yml of this PR"), "{log}");
-    assert!(log.contains("so a PR fixes the copy there"), "{log}");
-    assert!(!log.contains("the videos wait until the copy is fixed"), "no repair follows, so the videos are made right away: {log}");
-    assert_eq!(w.sb.started("gespann-replay"), 1, "{log}");
+    assert!(log.contains("trying a run-only fix to suggest recipe-patch.diff"), "{log}");
+    assert_eq!(w.sb.executed("project.repaired"), 0, "never snapshots or keeps a repository recipe: {log}");
     assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 0, "the run does not save the PR recipe for the project");
+    let patch_path = std::path::Path::new(&w.ctx.cfg.data_dir).join("runs").join("1").join("recipe-patch.diff");
+    let patch = std::fs::read_to_string(&patch_path).expect("recipe-patch.diff written");
+    assert!(patch.contains("diff --git a/.gespann/verify.yml b/.gespann/verify.yml"), "{patch}");
+    let run_files: Vec<String> = serde_json::from_str(&w.ctx.db.run_result(1).unwrap().unwrap().1).unwrap();
+    assert!(run_files.iter().any(|f| f == "recipe-patch.diff"), "{run_files:?}");
     let (outcome, verdict) = result_of(&w);
-    assert_eq!(outcome.as_deref(), Some("FAIL"));
+    assert_eq!(outcome.as_deref(), Some("FAIL"), "first attempt failure still stands after retest");
     let results: Vec<&str> = verdict["verdict"]["checks"].as_array().unwrap().iter().map(|c| c["result"].as_str().unwrap()).collect();
-    assert_eq!(results, ["pass", "fail", "blocked"]);
+    assert!(results.contains(&"fail"), "{results:?}");
 }
 
 /// A run with the repository's own recipe whose first test was blocked on the given checks.
@@ -1630,21 +1650,42 @@ async fn a_repository_recipe_still_gets_data_for_this_run_and_its_recipe_is_neve
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_repository_recipe_leaves_its_setup_gaps_to_a_pr_and_repairs_only_the_data() {
-    let (w, log) = repo_recipe_run(serde_json::json!([setup_check()])).await;
-    assert!(log.contains("so a PR fixes the copy there"), "{log}");
-    assert_eq!(w.sb.started("repair-prompt.txt"), 0, "a setup gap alone starts no repair: {log}");
-    assert_eq!(w.sb.started("verify prepare --recipe"), 1, "no second test: {log}");
-    assert_eq!(result_of(&w).0.as_deref(), Some("BLOCKED"));
-
-    let (w, log) = repo_recipe_run(serde_json::json!([data_check(), setup_check()])).await;
-    assert!(log.contains("so a PR fixes the copy there"), "{log}");
+async fn a_repository_recipe_repairs_setup_gaps_for_the_run_only_and_emits_recipe_patch() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.repo_recipe = true;
+        s.repair_diff = Some(format!(
+            "diff --git a{SB}/gespann/project.before-repair/verify.yml b{SB}/gespann/repo-recipe/verify.yml\n\
+             --- a{SB}/gespann/project.before-repair/verify.yml\n\
+             +++ b{SB}/gespann/repo-recipe/verify.yml\n\
+             @@ -1 +1,2 @@\n\
+              name: demo\n\
+             +mail_fake: true\n"
+        ));
+        s.first = Some(serde_json::json!({
+            "verdict": {"verdict": "BLOCKED", "summary": "the copy lacked something", "checks": [data_check(), setup_check()], "proof": []},
+            "outcome": "BLOCKED", "problems": []
+        }));
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
+    assert!(log.contains("trying a run-only fix to suggest recipe-patch.diff"), "{log}");
     assert_eq!(w.sb.started("repair-prompt.txt"), 1, "{log}");
     let input = w.sb.state(|s| s.files.get(&format!("{SB}/gespann/repair-prompt.input.json")).map(|b| String::from_utf8_lossy(b).into_owned())).expect("the repair prompt's input");
     let input: serde_json::Value = serde_json::from_str(&input).unwrap();
-    assert_eq!(input["gaps"].as_array().unwrap().iter().map(|g| g["fix"].as_str().unwrap()).collect::<Vec<_>>(), [DATA_GAP], "the setup gap never reaches the repair");
-    assert_eq!(w.sb.executed("project.repaired"), 0, "{log}");
+    assert_eq!(input["fromRepo"], true, "{input}");
+    assert_eq!(input["gaps"].as_array().unwrap().len(), 2, "both data and setup gaps reach the run-only repair");
+    assert_eq!(w.sb.executed("project.repaired"), 0, "never keeps a repo recipe: {log}");
     assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 0);
+    assert_eq!(w.sb.started("verify prepare --recipe"), 2, "retests after repair: {log}");
+    let patch_path = std::path::Path::new(&w.ctx.cfg.data_dir).join("runs").join("1").join("recipe-patch.diff");
+    let patch = std::fs::read_to_string(&patch_path).expect("recipe-patch.diff written");
+    assert!(patch.contains("+++ b/.gespann/verify.yml"), "{patch}");
+    assert!(patch.contains("+mail_fake: true"), "{patch}");
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"), "{log}");
 }
 
 async fn assert_repair_checkout_failure(fault: &'static str, reason: &str) {

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync } from "n
 import { join } from "node:path";
 import { performancePr } from "./fixture-goal.mjs";
 import { smokeFiles } from "./fixture-ci.mjs";
-import { mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, setupReleaseFile, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
+import { mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repoRecipeRepairPr, setupReleaseFile, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
 import { quoteProxySupported, quoteRecordingDir, quoteScenarioFile, quoteScenarios } from "./fixture-quote.mjs";
 
 const stateDir = process.env.ACCEPTANCE_STATE_DIR ?? "/data";
@@ -170,16 +170,41 @@ function seedScenarioPulls(base, dataHead) {
       ])),
     },
   });
-  if (setupRepairSupported) scenarios.push({
-    ...setupRepairPr, files: { [setupReleaseFile]: JSON.stringify({ summary: releaseSummary }, null, 2) + "\n" },
-  });
+  if (setupRepairSupported) {
+    const releaseBody = JSON.stringify({ summary: releaseSummary }, null, 2) + "\n";
+    scenarios.push({ ...setupRepairPr, files: { [setupReleaseFile]: releaseBody } });
+    scenarios.push({
+      ...repoRecipeRepairPr,
+      files: {
+        [setupReleaseFile]: releaseBody,
+        ".gespann/verify.yml": readFileSync(new URL("./fixture-recipe.yml", import.meta.url), "utf8"),
+      },
+    });
+  }
   scenarios.push(performancePr);
   const root = git([...args, "ls-tree", base]);
   return Object.fromEntries(scenarios.map(({ number, title, files }) => {
     const ref = `refs/pull/${number}/head`;
     if (existsSync(join(demo, ref))) return [number, git([...args, "rev-parse", ref])];
-    const added = Object.entries(files).map(([file, body]) =>
-      `100644 blob ${git([...args, "hash-object", "-w", "--stdin"], body)}\t${file}`);
+    const nested = new Map();
+    const added = [];
+    for (const [file, body] of Object.entries(files)) {
+      const blob = git([...args, "hash-object", "-w", "--stdin"], body);
+      const slash = file.indexOf("/");
+      if (slash === -1) {
+        added.push(`100644 blob ${blob}\t${file}`);
+      } else {
+        const dir = file.slice(0, slash);
+        const name = file.slice(slash + 1);
+        const entries = nested.get(dir) ?? [];
+        entries.push(`100644 blob ${blob}\t${name}`);
+        nested.set(dir, entries);
+      }
+    }
+    for (const [dir, entries] of nested) {
+      const subTree = git([...args, "mktree"], [...entries, ""].join("\n"));
+      added.push(`040000 tree ${subTree}\t${dir}`);
+    }
     const tree = git([...args, "mktree"], [root, ...added, ""].join("\n"));
     const head = git([...args, "commit-tree", tree, "-p", base], title + "\n");
     git([...args, "update-ref", `refs/heads/demo-pr-${number}`, head]);
