@@ -14,6 +14,7 @@ import { startGateReconciliation } from "./gate.ts";
 import { startPrSync } from "./pulls.ts";
 import { startWeeklyReports } from "./report.ts";
 import { startMediaSweep } from "./retention.ts";
+import { startDeletionSweep } from "./deletion.ts";
 
 /**
  * `gespann serve`: the web service, its webhook and the internal API. Jobs and Codex sign-ins run in
@@ -60,6 +61,8 @@ export async function serve(): Promise<void> {
   publish();
   setInterval(publish, 10_000).unref();
   startWeeklyReports({ db, baseUrl: config.baseUrl, mailer });
+  // Deleted projects and accounts: their rows and files go once their jobs ended and sandboxes are gone.
+  startDeletionSweep({ db, config });
   if (!config.lite) startGateReconciliation({ db, github, baseUrl: config.baseUrl }, () => !!githubApp(config, db));
   if (!config.lite) startMediaSweep({ db, github, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });
   const server = listen({ fetch: app.fetch, port: config.port, hostname: config.bindHost }, (info) => {

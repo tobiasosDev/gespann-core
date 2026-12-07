@@ -39,6 +39,8 @@ export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 
 export interface User {
   id: number;
+  /** When the account was deleted; it then holds no name, login or key and goes with its last project (deleteUser). */
+  deleted?: string | null;
   github_id: number;
   login: string;
   name: string | null;
@@ -151,6 +153,8 @@ export interface Project {
   /** Building blocks the team chose on the Setup page, JSON `{"postgres":"use","mail":"own"}`; empty: the setup decides (docs/kits.md). */
   kits: string;
   created: string;
+  /** When someone deleted the project; null while it exists. A deleted project is gone for users and waits for its jobs to end (deletion.ts). */
+  deleted?: string | null;
 }
 
 export type Platform = "linux" | "macos";
@@ -675,6 +679,15 @@ export class Db {
     if (!pcols.has("target_images")) this.sql.exec("alter table projects add column target_images integer not null default 1");
     if (!pcols.has("tracker_policy")) this.sql.exec("alter table projects add column tracker_policy text");
     if (!pcols.has("kits")) this.sql.exec("alter table projects add column kits text not null default ''");
+    // Set when someone deleted the project (deletion.ts): it is gone for users at once, its rows and files go once its jobs ended.
+    if (!pcols.has("deleted")) this.sql.exec("alter table projects add column deleted text");
+    if (!cols.has("deleted")) this.sql.exec("alter table users add column deleted text");
+    this.sql.exec(`create trigger if not exists no_jobs_for_deleted_projects before insert on jobs
+      when exists (select 1 from projects where id = new.project_id and deleted is not null)
+      begin select raise(abort, 'the project was deleted'); end;
+      create trigger if not exists no_runs_for_deleted_projects before insert on runs
+      when exists (select 1 from projects where id = new.project_id and deleted is not null)
+      begin select raise(abort, 'the project was deleted'); end`);
     const tcols = new Set((this.sql.prepare("pragma table_info(api_tokens)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
       ["client", "text"],
@@ -1231,7 +1244,7 @@ export class Db {
    */
   projects(userId: number): Project[] {
     return this.all<Project>(
-      `select p.* from projects p where (p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r join users u on u.id = r.user_id where r.repo_id = p.repo_id and r.user_id = ? and ${readableGrants("u")})) order by p.repo`,
+      `select p.* from projects p where p.deleted is null and ((p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r join users u on u.id = r.user_id where r.repo_id = p.repo_id and r.user_id = ? and ${readableGrants("u")}))) order by p.repo`,
       userId,
       userId,
       ...readCutoffs(),
@@ -1239,7 +1252,7 @@ export class Db {
   }
 
   allProjects(): Project[] {
-    return this.all<Project>("select * from projects order by id");
+    return this.all<Project>("select * from projects where deleted is null order by id");
   }
 
   project(id: number): Project | undefined {
@@ -1248,7 +1261,7 @@ export class Db {
 
   /** The GitHub project of this repository; lite projects all have repo_id 0 and never match. */
   projectByRepoId(repoId: number): Project | undefined {
-    return this.one<Project>("select * from projects where repo_id = ? and source is null", repoId);
+    return this.one<Project>("select * from projects where repo_id = ? and source is null and deleted is null", repoId);
   }
 
   canSee(userId: number, p: Project): boolean {
@@ -1256,6 +1269,7 @@ export class Db {
   }
 
   projectRole(userId: number, p: Project): ProjectRole | null {
+    if (p.deleted) return null;
     if (p.source !== null) return p.owner_id === userId ? "manage" : null;
     const grant = this.one<{ role: ProjectRole | null }>(`select role from user_repos r join users u on u.id = r.user_id where user_id = ? and repo_id = ? and ${readableGrants("u")}`, userId, p.repo_id, ...readCutoffs());
     if (!grant) return null;
@@ -1264,7 +1278,7 @@ export class Db {
 
   /** The lite project of the git repository at this path. */
   projectBySource(source: string): Project | undefined {
-    return this.one<Project>("select * from projects where source = ?", source);
+    return this.one<Project>("select * from projects where source = ? and deleted is null", source);
   }
 
   /**
@@ -2377,6 +2391,160 @@ export class Db {
 
   deleteRelease(id: number): void {
     this.run("delete from releases where id = ?", id);
+  }
+
+  private hasTable(name: string): boolean {
+    return !!this.one("select 1 from sqlite_schema where type = 'table' and name = ?", name);
+  }
+
+  /**
+   * Deletes a project for its users at once (deletion.ts): it leaves every list, its PRs are no longer tested, its queued
+   * jobs and runs are cancelled (a running job sees its run or project gone and ends through its own teardown), the
+   * merge gate lets go of its PRs, its stored keys, alert streaks and report mails go and its published notes go offline.
+   * The rest goes with `purgeProject` once its jobs ended. The runs whose GitHub check must say they were cancelled are
+   * returned. False when the project is unknown or already deleted.
+   */
+  markProjectDeleted(id: number, reason: string): { runs: Run[] } | false {
+    return this.write(() => {
+      const at = now();
+      const marked = Number(this.sql.prepare("update projects set deleted = ?, active = 0 where id = ? and deleted is null").run(at, id).changes);
+      if (!marked) return false as const;
+      const runs = this.all<Run>(
+        "update runs set status = 'cancelled', finished = ?, error = ? where project_id = ? and status in ('queued', 'running') returning *",
+        at, reason, id,
+      );
+      this.run("update jobs set status = 'cancelled', finished = ? where project_id = ? and status = 'queued'", at, id);
+      // The gate releases held drafts and failed checks the way it does when someone turns it off.
+      const p = this.project(id);
+      if (p && p.source === null) {
+        this.run("update projects set gate = 0 where id = ?", id);
+        this.run("update pr_run_generations set generation = generation + 1 where project_id = ?", id);
+        this.requestGateRelease(id);
+      }
+      this.run("delete from project_access where project_id = ?", id);
+      this.run("delete from alert_streaks where project_id = ?", id);
+      this.run("delete from report_mails where project_id = ?", id);
+      this.run("update releases set published = null where project_id = ?", id);
+      return { runs };
+    });
+  }
+
+  /** The projects a user added and owns, not deleted. Deleting the account deletes them too. */
+  ownedProjects(userId: number): Project[] {
+    return this.all<Project>("select * from projects where owner_id = ? and deleted is null order by repo", userId);
+  }
+
+  /** A deleted project of this repository still waits for its jobs to end; the repository can be added again once it is gone. */
+  repoBeingDeleted(repoId: number, repo: string): boolean {
+    return !!this.one("select 1 from projects where deleted is not null and ((source is null and repo_id = ?) or repo = ?)", repoId, repo);
+  }
+
+  /** Deleted projects, oldest first. */
+  deletedProjects(): Project[] {
+    return this.all<Project>("select * from projects where deleted is not null order by deleted, id");
+  }
+
+  /**
+   * What a deleted project still waits for before `purgeProject` may remove it, in words for the log; empty when nothing.
+   * `jobs` and `sandboxes` are never skipped: a job still running or a sandbox not yet removed would be lost.
+   */
+  purgeBlockers(id: number): { jobs: number; sandboxes: number; billing: number; github: number } {
+    const n = (q: string, ...p: (string | number)[]) => this.one<{ n: number }>(q, ...p)?.n ?? 0;
+    return {
+      jobs: n("select count(*) n from jobs where project_id = ? and status in ('queued', 'running')", id),
+      sandboxes: n("select count(*) n from slots where project_id = ?", id)
+        + (this.hasTable("slot_cleanup") ? n("select count(*) n from slot_cleanup where project_id = ?", id) : 0),
+      // The server module still has to hear that a job ended (sandbox time).
+      billing: n("select count(*) n from jobs where project_id = ? and started is not null and finished is not null and ended_noted is null", id),
+      // Check runs still to complete on GitHub and drafts the gate still holds.
+      github: n("select count(*) n from run_publications q join runs r on r.id = q.run_id where r.project_id = ? and q.due != '9999'", id)
+        + n("select count(*) n from run_check_writes q join runs r on r.id = q.run_id where r.project_id = ?", id)
+        + n("select count(*) n from gate_check_writes q join runs r on r.id = q.run_id where r.project_id = ?", id)
+        + n("select count(*) n from gate_release_requests where project_id = ?", id),
+    };
+  }
+
+  /**
+   * Removes every row of a deleted project, in one transaction. Returns the runs and release notes whose folders under
+   * DATA_DIR go next, and the sandboxes whose rows were still there (only when `force`: they may still exist at the provider).
+   */
+  purgeProject(id: number): { runs: number[]; releases: number[]; sandboxes: string[] } | undefined {
+    return this.write(() => {
+      const p = this.one<Project>("select * from projects where id = ? and deleted is not null", id);
+      if (!p) return undefined;
+      const runs = this.all<{ id: number }>("select id from runs where project_id = ?", id).map((r) => r.id);
+      const jobs = this.all<{ id: number }>("select id from jobs where project_id = ?", id).map((j) => j.id);
+      const releases = this.all<{ id: number }>("select id from releases where project_id = ?", id).map((r) => r.id);
+      const sandboxes = this.all<{ sandbox_id: string }>("select sandbox_id from slots where project_id = ?", id).map((s) => s.sandbox_id);
+      const runList = JSON.stringify(runs);
+      const jobList = JSON.stringify(jobs);
+      const inRuns = "(select value from json_each(?))";
+      // Rows keyed to runs. Most cascade; the rest are named.
+      this.run(`delete from ratings where run_id in ${inRuns}`, runList);
+      this.run(`delete from webhook_deliveries where run_id in ${inRuns}`, runList);
+      for (const table of ["gate_check_writes", "run_publications", "run_check_writes", "run_spans", "run_clocks"]) {
+        this.run(`delete from ${table} where run_id in ${inRuns}`, runList);
+      }
+      // The orchestrator's rows keyed to jobs (its own tables, there only when it ran on this database).
+      for (const [table, column] of [["sandbox_intervals", "job_id"], ["job_steps", "job_id"], ["job_procs", "job_id"], ["model_grants", "job"], ["credential_writes", "job"], ["credential_leases", "job"]] as const) {
+        if (this.hasTable(table)) this.run(`delete from ${table} where ${column} in ${inRuns}`, jobList);
+      }
+      if (this.hasTable("outbox")) {
+        this.run(`delete from outbox where json_valid(payload) and (json_extract(payload, '$.jobId') in ${inRuns} or json_extract(payload, '$.runId') in ${inRuns})`, jobList, runList);
+      }
+      if (this.hasTable("slot_cleanup")) this.run("delete from slot_cleanup where project_id = ?", id);
+      this.run("delete from slots where project_id = ?", id);
+      this.run("delete from releases where project_id = ?", id);
+      this.run("delete from jobs where project_id = ?", id);
+      this.run("delete from runs where project_id = ?", id);
+      for (const table of ["holds", "pulls", "pr_run_generations", "pr_observed_times", "gate_release_requests", "alert_streaks", "project_access", "report_mails"]) {
+        this.run(`delete from ${table} where project_id = ?`, id);
+      }
+      // The CI state of the repository's commits: one project per repository, so it is this project's.
+      if (p.source === null && !this.one("select 1 from projects where repo_id = ? and id != ?", p.repo_id, id)) {
+        this.run("delete from ci_check_changes where repo_id = ?", p.repo_id);
+      }
+      this.run("delete from projects where id = ?", id);
+      // An account deleted while it still owned this project goes with its last project.
+      this.purgeDeletedUsers();
+      return { runs, releases, sandboxes };
+    });
+  }
+
+  /**
+   * Deletes a user's account (deletion.ts). The projects they own must be marked deleted before. Removes sign-ins (sessions,
+   * agent tokens and OAuth grants), linked sign-in methods, repository access, alert rules, ratings, and every key and
+   * setting on the user's row (GitHub token, agent keys and sign-ins, Linear and Jira keys, mail address). The row goes
+   * at once, or with the last of their projects when one still waits for its jobs; until then it holds no name, login or key.
+   */
+  deleteUser(userId: number): boolean {
+    return this.write(() => {
+      const user = this.user(userId);
+      if (!user || user.deleted) return false;
+      if (this.one("select 1 from projects where owner_id = ? and deleted is null", userId)) throw new Error("delete the user's projects first");
+      for (const table of ["sessions", "api_tokens", "oauth_grants", "sign_in_starts", "identities", "user_repos", "alert_rules", "ratings"]) {
+        this.run(`delete from ${table} where user_id = ?`, userId);
+      }
+      if (this.hasTable("login_renewals")) this.run("delete from login_renewals where user_id = ?", userId);
+      // Other projects remember who approved their key list or asked for a setup; the account is gone from them too.
+      this.run("update projects set access_by = null where access_by = ?", userId);
+      this.run("update projects set setup_request_by = null where setup_request_by = ?", userId);
+      this.run("update jobs set access_by = null where access_by = ?", userId);
+      this.run("update holds set access_owner = null where access_owner = ?", userId);
+      // Every other column back to its default: sealed keys, sign-ins, mail address, limits. A column added later is cleared too.
+      const keep = new Set(["id", "github_id", "login", "created", "deleted"]);
+      const cols = this.all<{ name: string; notnull: number; dflt_value: string | null }>("pragma table_info(users)").filter((c) => !keep.has(c.name));
+      const sets = cols.map((c) => `"${c.name}" = ${c.notnull && c.dflt_value !== null ? c.dflt_value : "null"}`);
+      // A negative GitHub id never matches a sign-in: signing in again starts a new account.
+      this.run(`update users set ${[...sets, "github_id = -id", "login = 'deleted'", "deleted = ?"].join(", ")} where id = ?`, now(), userId);
+      this.purgeDeletedUsers();
+      return true;
+    });
+  }
+
+  /** Removes deleted accounts that no project refers to any more. */
+  private purgeDeletedUsers(): void {
+    this.run("delete from users where deleted is not null and not exists (select 1 from projects where owner_id = users.id)");
   }
 
   runs(projectId: number, limit = 50): Run[] {

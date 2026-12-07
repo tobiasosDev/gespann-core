@@ -35,6 +35,7 @@ import { APPROVE, applyGate, approve, GATE_LABEL, gated, matchesPull, neutralize
 import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tracker-policy.ts";
 import { appManifest, CHECK_NAME, convertManifest, Github, githubUnavailable, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
+import { deleteAccount, deleteProject, DeletionRefused, STILL_DELETING } from "./deletion.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, servesMacos, unservedBy } from "./internal.ts";
 import { completeRead, publishRun, unreadCiSkip } from "./jobs.ts";
@@ -223,6 +224,7 @@ const WEBHOOK_BODY_BYTES = 4 * 1024 * 1024;
 
 export function createApp(d: AppDeps): Hono<Env> {
   const { config, db } = d;
+  const deletionDeps = { db, config, github: d.github, githubReady: d.githubReady, module: d.module };
   db.evidenceSeed = config.sessionSecret;
   db.openEvidenceSecret = (sealed) => openStoredSecret(config, sealed);
   const app = new Hono<Env>();
@@ -454,6 +456,30 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/api/logout", (c) => {
     const sid = c.get("session");
     if (sid) db.deleteSession(sid);
+    deleteCookie(c, "gs", { path: "/" });
+    return c.json({ ok: true });
+  });
+
+  // The account and the projects deleting it takes along (Settings → Delete account).
+  app.get("/api/account", (c) => {
+    const u = me(c);
+    return c.json({ login: u.login, projects: db.ownedProjects(u.id).map((p) => ({ id: p.id, repo: p.repo })), canDelete: !liteUser });
+  });
+
+  // Delete the signed-in account for good, with the projects it owns (deletion.ts). Only from a browser session, never
+  // with an agent's token; the person types their login and confirms the list of projects they saw.
+  app.post("/api/account/delete", async (c) => {
+    if (liteUser || !c.get("session")) throw new HttpError(403, "This instance has one local account. Delete its data folder to remove everything.");
+    const u = me(c);
+    const { confirm, projects } = await c.req.json<{ confirm?: unknown; projects?: unknown }>();
+    if (typeof confirm !== "string" || confirm.trim() !== u.login) throw new HttpError(400, `Type ${u.login} to confirm.`);
+    if (!Array.isArray(projects) || !projects.every((id) => Number.isSafeInteger(id))) throw new HttpError(400, "projects: the ids of the projects you own");
+    try {
+      await deleteAccount(deletionDeps, u, projects as number[]);
+    } catch (err) {
+      if (err instanceof DeletionRefused) throw new HttpError(409, err.message);
+      throw err;
+    }
     deleteCookie(c, "gs", { path: "/" });
     return c.json({ ok: true });
   });
@@ -807,6 +833,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!repo) throw new HttpError(404, "you have no access to that repository through the app");
     const existing = db.projectByRepoId(repo.repo_id);
     if (!existing && repo.role !== "manage") throw new HttpError(403, roleNeeded.add);
+    if (!existing && db.repoBeingDeleted(repo.repo_id, repo.full_name)) throw new HttpError(409, STILL_DELETING);
     const id = existing?.id ?? db.createProject({ owner_id: me(c).id, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
     // Adding the project asks for its first setup: recorded, so that setup's list counts as the owner's approval
     // (db.settleFirstSetup, docs/access.md#who-approves-the-list).
@@ -1131,6 +1158,20 @@ export function createApp(d: AppDeps): Hono<Env> {
     return c.json({ ok: true });
   });
 
+  // Delete a project for good (deletion.ts). The person types the repository's name; only a manager may.
+  app.post("/api/projects/:id/delete", async (c) => {
+    const p = await project(c, "manage");
+    const { confirm } = await c.req.json<{ confirm?: unknown }>();
+    if (typeof confirm !== "string" || confirm.trim() !== p.repo) throw new HttpError(400, `Type ${p.repo} to confirm.`);
+    try {
+      await deleteProject(deletionDeps, p, me(c).id);
+    } catch (err) {
+      if (err instanceof DeletionRefused) throw new HttpError(409, err.message);
+      throw err;
+    }
+    return c.json({ ok: true });
+  });
+
   app.post("/api/projects/:id/runs", async (c) => {
     const p = await project(c, "run");
     if (p.source) throw new HttpError(409, "a local repository is tested through the MCP tool verify");
@@ -1427,7 +1468,8 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!file || !/^[a-zA-Z0-9._-]+$/.test(file) || file === "." || file === "..") return c.text("Not found", 404);
     const p = db.project(run.project_id);
     const judged = run.verdict ? JSON.parse(run.verdict) as Judged : null;
-    if (!p) return c.text("Not found", 404);
+    // A deleted project's proof is gone at once, also behind links already posted on GitHub.
+    if (!p || p.deleted) return c.text("Not found", 404);
     const path = join(config.dataDir, "runs", String(run.id), file);
     const text = /\.(?:jsonl?|txt|log|diff)$/i.test(file);
     // The unguessable link is shareable for the media the PR comment embeds: the screenshots the verdict

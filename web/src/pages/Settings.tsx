@@ -8,6 +8,7 @@ import { KEPT, keptNote, placementLive, sandboxNote, withoutExpired } from "../p
 import { PageState } from "../components/states.tsx";
 import { Badge, Button, cn, Field, Fold, Input, LinkButton, List, ListRow, Loading, Log, Mono, Notice, PageHeader, RadioList, type RadioOption, StickyAside } from "../components/ui.tsx";
 import { MailSection } from "./Mail.tsx";
+import { DeleteAccount } from "../components/Delete.tsx";
 import { boxesLive, Sandboxes } from "./Sandboxes.tsx";
 
 const codexPending = (d: Settings) => d.codex.state === "pending" || d.keyAgents.some((a) => a.login?.state === "pending");
@@ -879,7 +880,7 @@ function SectionList({ groups, current }: { groups: { title: string; items: Item
 const Dot = ({ tone }: { tone: "info" | "warn" }) => <span className={cn("size-1.5 rounded-full", tone === "info" ? "bg-info" : "bg-warn")} aria-hidden="true" />;
 
 /** The built-in sections; a server module adds its own (`#plan`, …). */
-const BUILT_IN = ["agent", "access", "linear", "jira", "sandboxes", "mail"];
+const BUILT_IN = ["agent", "access", "linear", "jira", "sandboxes", "mail", "delete"];
 
 /** Settings: a list of sections, one open at a time. `/settings#<id>` opens one (`#plan`, `#sandboxes`, `#mail`, …); the agent opens by default. */
 export function SettingsPage() {
@@ -945,6 +946,7 @@ export function SettingsPage() {
       ],
     },
     { title: "Notifications", items: [{ id: "mail", title: "Mail", value: mail ? (!mail.sends ? "off" : mail.email ? undefined : "no address") : undefined }] },
+    { title: "Account", items: [{ id: "delete", title: "Delete account" }] },
   );
   const module = sections.find((s) => s.id === hash);
   const known = BUILT_IN.includes(hash) || !!module;
@@ -976,6 +978,8 @@ export function SettingsPage() {
             <JiraSection jira={data.jira} reload={reload} />
           ) : current === "mail" ? (
             <MailSection />
+          ) : current === "delete" ? (
+            <DeleteAccount />
           ) : module ? (
             <ModuleSection key={module.id} s={module} reload={modules.reload} />
           ) : (

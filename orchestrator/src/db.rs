@@ -493,7 +493,8 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
         tx.execute(&format!("update users set {request} = lower(hex(randomblob(16))), {progress} = null where {state} = 'pending' and {request} is null"), [])?;
     }
     add_columns(&tx, "slots", ["fork integer not null default 0"])?;
-    add_columns(&tx, "projects", ["source text"])?;
+    // `deleted`: set by the UI when someone deletes the project (src/server/deletion.ts).
+    add_columns(&tx, "projects", ["source text", "deleted text"])?;
     add_columns(&tx, "runs", ["ci_failed text"])?;
     // Jobs from before `acked` already confirmed every process they recorded.
     add_columns(&tx, "job_procs", ["acked integer not null default 1"])?;
@@ -591,6 +592,22 @@ impl Db {
 
     pub fn project(&self, id: i64) -> Result<Option<Project>> {
         self.with(|c| c.query_row("select * from projects where id = ?", [id], project_row).optional())
+    }
+    /// Someone deleted the project in the UI (`deleted` set), or its row is gone: its jobs stop and its sandboxes go.
+    pub fn project_deleted(&self, id: i64) -> Result<bool> {
+        self.with(|c| c.query_row(
+            "select not exists (select 1 from projects where id = ? and deleted is null)", [id], |r| r.get(0),
+        ))
+    }
+    /// An idle sandbox of a deleted project that no provider has (each one said so): only its row is left.
+    pub(crate) fn forget_deleted_slot(&self, slot: &Slot) -> Result<()> {
+        self.with(|c| c.execute(
+            "delete from slots as s where id = ? and sandbox_id = ? and provider is null
+             and exists (select 1 from projects p where p.id = s.project_id and p.deleted is not null)
+             and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running'))
+             and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id)",
+            rusqlite::params![slot.id, slot.sandbox_id],
+        ).map(|_| ()))
     }
     pub fn update_project(&self, id: i64, fields: Fields) -> Result<()> {
         self.with(|c| update(c, "projects", id, fields))
@@ -1342,10 +1359,12 @@ impl Db {
     pub fn own_fork_slot(&self, project_id: i64, job_id: i64) -> Result<Option<Slot>> {
         self.with(|c| c.query_row("select * from slots where project_id = ? and job_id = ? and fork = 1 order by id limit 1", [project_id, job_id], slot_row).optional())
     }
-    /// Fork sandboxes left by completed jobs before slots recorded their provider.
+    /// Fork sandboxes left by completed jobs before slots recorded their provider, and idle sandboxes of deleted
+    /// projects from before then.
     pub(crate) fn idle_legacy_fork_slots(&self) -> Result<Vec<Slot>> {
         self.with(|c| {
-            let mut st = c.prepare("select * from slots s where s.fork = 1 and s.provider is null
+            let mut st = c.prepare("select * from slots s where s.provider is null
+                and (s.fork = 1 or exists (select 1 from projects p where p.id = s.project_id and p.deleted is not null))
                 and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running'))
                 and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id) order by s.id")?;
             let rows = st.query_map([], slot_row)?;
@@ -1445,7 +1464,7 @@ impl Db {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
         let deleted = tx.execute("delete from slots as s where id = ? and provider is ? and sandbox_id = ?
-            and (provider = ? or (provider is null and fork = 1))
+            and (provider = ? or (provider is null and (fork = 1 or exists (select 1 from projects p where p.id = s.project_id and p.deleted is not null))))
             and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running'))
             and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id)",
             rusqlite::params![slot.id, slot.provider, slot.sandbox_id, provider],
@@ -1466,7 +1485,7 @@ impl Db {
             "insert into slot_cleanup (slot_id, sandbox_id, provider, scope, remove, next_try, project_id)
              select s.id, s.sandbox_id, ?1, ?2, 1, ?3, s.project_id from slots s
              where s.id = ?4 and s.provider is ?5 and s.sandbox_id = ?6
-               and (s.provider = ?2 or (s.provider is null and s.fork = 1))
+               and (s.provider = ?2 or (s.provider is null and (s.fork = 1 or exists (select 1 from projects p where p.id = s.project_id and p.deleted is not null))))
                and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running'))
              on conflict (slot_id, sandbox_id) do nothing",
             rusqlite::params![provider, scope, now(), slot.id, slot.provider, slot.sandbox_id],
@@ -2370,6 +2389,43 @@ mod tests {
         assert!(db.slot(slot.id).unwrap().is_none());
         assert!(db.orphan_creates("provider-b").unwrap().is_empty());
         assert_eq!(db.orphan_creates("provider-a").unwrap()[0].sandbox_id.as_deref(), Some("sandbox-a"));
+    }
+
+    #[test]
+    fn a_deleted_projects_idle_sandboxes_are_retired_and_its_running_one_waits() {
+        let db = Db::memory().unwrap();
+        let (_, p, _) = owner(&db, 1, "tester");
+        let (_, other, _) = owner(&db, 2, "other");
+        let busy_job = db.enqueue(p, "run", None).unwrap();
+        db.claim_job(busy_job, "worker").unwrap();
+        let busy = db.add_slot(p, "busy", busy_job).unwrap();
+        let idle_job = db.enqueue(p, "setup", None).unwrap();
+        let idle = db.add_slot(p, "idle", idle_job).unwrap();
+        db.end_job(idle_job, "done", None).unwrap();
+        let kept_job = db.enqueue(other, "setup", None).unwrap();
+        let kept = db.add_slot(other, "kept", kept_job).unwrap();
+        db.end_job(kept_job, "done", None).unwrap();
+        assert!(!db.project_deleted(p).unwrap());
+        assert!(db.idle_legacy_fork_slots().unwrap().is_empty(), "a live project's legacy slots stay");
+
+        db.with(|c| c.execute("update projects set deleted = '2026-12-07T00:00:00.000Z' where id = ?", [p])).unwrap();
+        assert!(db.project_deleted(p).unwrap());
+        assert!(!db.project_deleted(other).unwrap());
+        let legacy: Vec<_> = db.idle_legacy_fork_slots().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(legacy, vec![idle.id], "only the deleted project's idle sandbox is up for removal");
+        db.retire_slot(&busy, "provider-a").unwrap();
+        assert!(db.slot(busy.id).unwrap().is_some(), "a sandbox whose job still runs stays until the job ends");
+        db.retire_slot(&idle, "provider-a").unwrap();
+        assert!(db.slot(idle.id).unwrap().is_none());
+        assert_eq!(db.orphan_creates("provider-a").unwrap()[0].sandbox_id.as_deref(), Some("idle"), "the provider deletes it next");
+        db.retire_slot(&kept, "provider-a").unwrap();
+        assert!(db.slot(kept.id).unwrap().is_some(), "another project's sandbox stays");
+
+        db.end_job(busy_job, "cancelled", None).unwrap();
+        db.forget_deleted_slot(&busy).unwrap();
+        assert!(db.slot(busy.id).unwrap().is_none(), "a sandbox no provider has leaves only its row, which goes");
+        db.forget_deleted_slot(&kept).unwrap();
+        assert!(db.slot(kept.id).unwrap().is_some());
     }
 
     #[test]

@@ -470,6 +470,8 @@ The module runs in the UI; the orchestrator asks it through the UI's internal AP
 - `admit(job)` runs before a job takes a sandbox. Return a string and the job fails with `not started: <string>` (a PR gets a neutral check with that text); return null to let it start; return `{ waitMs, reason }` to put it back into the queue for that long (no sandbox time, its log says `waits for a sandbox start: <reason>`, the PR shows it waiting for a sandbox), after which it is asked again. `job` names the job (`jobId`), its `kind`, its project (`projectId`), the project's `owner` (`{ id, login }`), the `platform` its sandbox runs on (`linux` or `macos`), the repository (`repo`, `owner/name`) and whether that repository is `private` on GitHub. For `admit`, gespann asks GitHub for the repository's visibility as the job asks (one call per job, by repository id), so a repository that switched visibility counts as it is now; when GitHub does not answer within 10 s, `private` is true. `jobEnded` gets the value last seen.
 - `jobEnded(end)` runs after a job ended and gave its sandbox back, with its status and `seconds` from start to end (the sandbox time Settings shows), once per job. When it throws, the orchestrator tells it again later; it never fails the job.
 - `jobCap(owner)` caps how many jobs of an owner's projects run at once: return `{ jobs, reason }` or null for no cap. A job over the cap waits in the queue and starts when one of the owner's jobs ends; it does not fail. The UI asks every 10 s and writes the caps to the database, where the orchestrator reads them when it picks the next job; answer right away from memory, without a network call. Settings → Sandboxes lets the owner choose at most the cap and shows `<reason> allows <jobs> at once`. Without `jobCap`, or when it throws, there is no cap.
+- `deletingProject(project)` runs before a project is deleted, alone or with its owner's account. `project` is `{ id, repo, owner }`. Return a string to refuse with that message; nothing is deleted then. An error refuses too. Free what your module keeps for the project (warm sandboxes, usage caches) here.
+- `deletingUser(user)` runs before an account is deleted, before the hooks of the projects it owns. Return a string to refuse, e.g. "Cancel your plan first."; nothing is deleted then. Your module removes its own records of the user, as far as the law lets it.
 - `priority(owner)` orders the queue: jobs of owners with a higher number start first (default 0). Among owners of the same priority, the one with fewer running jobs goes first, so one owner's many queued jobs do not hold up everyone else's; then the oldest job. Asked and written to the database like `jobCap`.
 
 The log says `server module: <name>` at startup.
@@ -569,6 +571,30 @@ The project sandbox stops after every job, and the Codex sign-in or agent key is
 A sandbox whose cleanup fails stays out of the pool. On Docker and remote providers, the third cleanup attempt deletes a sandbox that still could not stop. Failed deletion stays recorded and retries with the original provider, with at most five minutes of backoff. Once deletion is confirmed, the next job can allocate a replacement.
 
 On SSH, jobs for the affected project wait while the worker retries cleanup. Other projects on the host keep running. On the third attempt, the worker terminates the sandbox's remaining process groups, retries any unconfirmed recipe teardown, and checks that the recorded service ports and the copy's local HTTP port are free. If cleanup still fails, queued and new jobs for that project fail. The run and PR check name the SSH configuration to check. The orchestrator logs the host and sandbox, including at startup if the host is still degraded. Clear leftover processes, containers and occupied ports, and fix any failing recipe teardown on that sandbox. The worker rechecks cleanup in the background. Start a new run once cleanup is confirmed. Removing or replacing the configured SSH host clears its old quarantine on restart. Clean up the old host separately.
+
+### Delete a project or an account
+
+A project's manager (its creator or a GitHub admin of the repository) deletes it at the end of **Project → Setup**, by typing the repository's name. A user deletes their account at **Settings → Delete account**, by typing their GitHub login; the projects they added are deleted in the same step, and the dialog lists them. Deleting an account works only from a browser session, never with an agent's token, and not on a Lite instance (delete its data folder instead). Both are final: gespann keeps no copy. The server logs one line per deletion with ids only (`project deleted`, `account deleted`, then `deleted project removed`).
+
+At once the project leaves every list and page, webhooks for its repository are ignored, and nothing new can be queued for it. Queued runs and jobs are cancelled. A running test ends through its normal teardown, so its sandbox is stopped and given back (the orchestrator sees the project deleted). Each cancelled run's `gespann/verify` check completes as *Cancelled* with "The project was deleted in gespann", and so does a check that waited for a maintainer. The merge gate is switched off, which releases drafts it held. Its stored keys, alert streaks and report mails go at once, and published release notes go offline.
+
+The rest goes when nothing runs any more: every minute the server removes deleted projects whose jobs ended and whose sandboxes the orchestrator removed (it retires a deleted project's idle sandboxes like a fork's). A check still to update on GitHub or a job end the server module has not heard yet holds this for up to an hour. A sandbox the orchestrator could not remove holds it for up to seven days; then the rows go and the log names the sandbox to remove at the provider by hand.
+
+| What | When the project is deleted |
+|---|---|
+| `projects` row | removed |
+| `runs` with verdicts, `jobs` with logs, `run_spans`, `run_clocks`, `run_publications`, `run_check_writes`, `gate_check_writes`, `ratings` of its runs, `webhook_deliveries` that started its runs | removed |
+| `holds`, `pulls`, `pr_run_generations`, `pr_observed_times`, `gate_release_requests` | removed |
+| `project_access` (stored keys and tester sign-ins), `alert_streaks`, `report_mails` | removed at once |
+| `releases` | offline at once, then removed |
+| `slots` | the orchestrator removes the sandboxes, then the rows go |
+| `ci_check_changes` of its repository | removed |
+| The orchestrator's rows of its jobs: `sandbox_intervals`, `job_steps`, `job_procs`, `model_grants`, `credential_writes`, `credential_leases`, `outbox`, `slot_cleanup` | removed |
+| `DATA_DIR/runs/<run>/` (screenshots, recordings, verdicts), `DATA_DIR/projects/<id>/` (setup proof, source bundles), `DATA_DIR/releases/<id>/` | removed |
+| Other `webhook_deliveries` of the repository | kept until the usual 30-day cleanup |
+| The GitHub App installation, checks and comments already posted on GitHub | kept; remove the app on GitHub, and `gespann/verify` from required checks, if gespann should stop for good |
+
+An account deletion removes the user's `sessions`, `api_tokens` (agent tokens and OAuth sign-ins), `oauth_grants`, `identities` (other sign-in methods), `user_repos`, `alert_rules`, `ratings`, `sign_in_starts` and the orchestrator's `login_renewals`, and clears every column of the `users` row: the GitHub token, agent keys and sign-ins, Linear and Jira keys, the mail address and limits. Other projects forget that the user approved their key list. The row itself goes at once, or with the last of their projects once that one is removed; until then it has no name, login or key, and signing in again starts a new account. `holds` of other projects keep the GitHub login of whoever approved a test with `/gespann test`, as GitHub keeps that comment.
 
 ### Pull requests from forks
 

@@ -91,6 +91,7 @@ const screens = [
   { name: "release", path: ({ releaseId }) => `/releases/${releaseId}`, ready: "Title", role: "textbox" },
   { name: "report", path: ({ projectId }) => `/projects/${projectId}/report?week=${mergedDay}`, ready: "Weekly report" },
   { name: "mail", path: () => "/settings#mail", ready: "Mail" },
+  { name: "delete-account", path: () => "/settings#delete", ready: /^Delete account/, role: "button" },
   { name: "public-notes", path: () => `/notes/${releaseToken}`, ready: releaseTitle, public: true, server: true },
   // The agent sign-in after Cancel: a page the server renders itself, reached by a form post.
   { name: "agent-cancelled", open: cancelAgentSignIn, ready: "Cancelled", server: true },

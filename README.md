@@ -168,6 +168,7 @@ Feature flags the PR touches are tested off and on.
 - **Merge gate:** PRs labeled `gespann` on selected branches stay in draft until the test passes or an authorized person releases them. Switching the merge gate off releases failed checks on open PRs and keeps the test results.
 - **Runs page:** reopened PRs return to the active list. A periodic sync catches missed events.
 - **Run timing:** the run page shows where each attempt spent its time. The weekly report shows median and p90 push-to-verdict time.
+- **Delete when you are done:** a project's manager deletes it at the end of Setup; you delete your account, with the projects you added, in Settings. Runs, recordings, keys and sign-ins go for good ([what is deleted](docs/self-host.md#delete-a-project-or-an-account)).
 - **Weekly report:** the project's Weekly report page shows test activity, verdicts and why runs failed or were blocked, as described in [docs/measure.md](docs/measure.md). Monday emails need activity, configured mail delivery, and an owner who opts in and has an email address.
 
 ### Release notes

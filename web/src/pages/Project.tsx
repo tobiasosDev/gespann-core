@@ -3,6 +3,7 @@ import { Check, CircleAlert, ExternalLink, Loader2, Play, Sparkles, Wrench, X } 
 import { useId, useState, type ReactNode } from "react";
 import { ago, api, attempt, type ProjectDetail } from "../api.ts";
 import { AccessCard } from "../components/Access.tsx";
+import { DeleteProject } from "../components/Delete.tsx";
 import { KitsCard } from "../components/Kits.tsx";
 import { PrRuns, RunsPanel } from "../components/PrRuns.tsx";
 import { ScreenSizes } from "../components/ScreenSizes.tsx";
@@ -630,6 +631,8 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
               )}
             </section>
           )}
+
+          {p.role === "manage" && <DeleteProject id={p.id} repo={p.repo} local={local} onDeleted={onChange} />}
         </>
       ) : (
         <>

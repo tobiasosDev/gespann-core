@@ -116,6 +116,8 @@ impl Ctx {
             };
             match owners.as_slice() {
                 [provider] => self.retire_idle_slot(&slot, provider, &self.sandbox_scope(provider))?,
+                // Every provider said it has no such sandbox: a deleted project's row is all that is left of it.
+                [] if !slot.fork && self.db.project_deleted(slot.project_id)? => self.db.forget_deleted_slot(&slot)?,
                 [] => {}
                 _ => {
                     let matches = owners.iter().map(|provider| provider.key()).collect::<Vec<_>>().join(", ");
@@ -138,12 +140,13 @@ impl Ctx {
         let scope = self.sandbox_scope(provider);
         let sb = provider.sb.as_ref();
         for slot in self.db.idle_slots_on(&scope)? {
-            let routed = if let Some(project) = self.db.project(slot.project_id)? {
-                self.provider_for(project.owner_id, Platform::parse(&project.platform))?
-            } else {
-                None
+            // A deleted project keeps no sandbox: its idle ones go like a fork's.
+            let deleted = self.db.project_deleted(slot.project_id)?;
+            let routed = match self.db.project(slot.project_id)? {
+                Some(project) if !deleted => self.provider_for(project.owner_id, Platform::parse(&project.platform))?,
+                _ => None,
             };
-            if slot.fork || routed.is_some_and(|p| self.sandbox_scope(p) != scope) {
+            if slot.fork || deleted || routed.is_some_and(|p| self.sandbox_scope(p) != scope) {
                 self.retire_idle_slot(&slot, provider, &scope)?;
             }
         }

@@ -1,4 +1,5 @@
 import { filterArtifact, filterEvidence } from "../verify/output.ts";
+import { STILL_DELETING } from "./deletion.ts";
 import { managesAccess } from "./access-policy.ts";
 import { runSpans } from "./timings.ts";
 import { retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
@@ -621,6 +622,7 @@ const TOOLS: Tool[] = [
       if (!repo) throw new ToolError(`the gespann GitHub App cannot reach ${JSON.stringify(String(a.repo ?? ""))} for you. ${installOf(d) ? `Install it on the repository: ${installOf(d)}. ` : ""}${REPOS_NOTE}`);
       const existing = d.db.projectByRepoId(repo.repo_id);
       if (!existing && repo.role !== "manage") throw new ToolError(roleNeeded.add);
+      if (!existing && d.db.repoBeingDeleted(repo.repo_id, repo.full_name)) throw new ToolError(STILL_DELETING);
       const id = existing?.id ?? d.db.createProject({ owner_id: user, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
       // Adding the project asks for its first setup: recorded, so its list counts as the owner's approval (docs/access.md).
       if (!existing) {

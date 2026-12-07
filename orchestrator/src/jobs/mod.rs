@@ -99,11 +99,13 @@ impl Cx<'_> {
         Ok(timeout.min(left))
     }
 
-    /// The job was cancelled, or a newer push superseded its run: what it still runs stops, and it reports nothing.
+    /// The job was cancelled, a newer push superseded its run, or someone deleted its project: what it still runs
+    /// stops, and it reports nothing.
     pub fn stopped(&self) -> bool {
         let db = &self.ctx.db;
         db.job(self.job.id).ok().flatten().is_some_and(|j| j.status == "cancelled")
             || self.job.run_id.is_some_and(|id| db.run(id).ok().flatten().is_some_and(|r| r.status == "cancelled"))
+            || db.project_deleted(self.job.project_id).unwrap_or(false)
     }
 }
 

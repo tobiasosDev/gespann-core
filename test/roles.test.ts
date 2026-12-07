@@ -13,7 +13,7 @@ import { grantResolver, githubRole, type ProjectRole } from "../src/server/roles
 
 const projectWrites = {
   manage: [
-    "/api/projects", ...["suggest", "suggestion/dismiss", "criteria", "viewports", "platform", "access/:name", "access/:name/remove", "branches", "setup", "active", "kits", "target-images", "gate"].map((action) => `/api/projects/:id/${action}`),
+    "/api/projects", ...["suggest", "suggestion/dismiss", "criteria", "viewports", "platform", "access/:name", "access/:name/remove", "branches", "setup", "active", "kits", "target-images", "gate", "delete"].map((action) => `/api/projects/:id/${action}`),
     "/api/releases/:rid/delete",
   ],
   run: ["/api/projects/:id/runs", "/api/runs/:id/rerun", "/api/projects/:id/releases", "/api/releases/:rid", "/api/releases/:rid/write", "/api/releases/:rid/publish"],
@@ -23,7 +23,7 @@ const projectWrites = {
 const ownerWrites = ["/api/projects/:id/tracker-policy", "/api/projects/:id/access-approve"];
 
 const personalWrites = [
-  "/api/logout", "/api/boxes/limit", "/api/tokens", "/api/tokens/:tid/revoke",
+  "/api/logout", "/api/account/delete", "/api/boxes/limit", "/api/tokens", "/api/tokens/:tid/revoke",
   ...["email", "email/cancel", "alerts", "linear", "linear/disconnect", "jira", "jira/disconnect", "codex/login", "codex/logout", "codex/model", "agent", "openrouter/key", "openrouter/logout", "openrouter/model", "agents/:agent/key", "agents/:agent/logout", "agents/:agent/login", "agents/:agent/model"].map((action) => `/api/settings/${action}`),
 ];
 

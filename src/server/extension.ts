@@ -38,6 +38,15 @@ export interface ModuleJobEnd extends ModuleJob {
   sandboxIntervals: { readyMs: number; elapsedMs: number | null }[];
 }
 
+/** A project as a server module sees it when it is deleted. */
+export interface ModuleProject {
+  id: number;
+  /** `owner/name`, or `local/<folder>` for a lite project. */
+  repo: string;
+  /** Who added the project. */
+  owner: ModuleUser;
+}
+
 /** A button in a summary or a table: it POSTs to `action` (a path under /api/) or opens `href` (https: or mailto: only). */
 export interface SettingsButton {
   label: string;
@@ -141,6 +150,16 @@ export interface ServerModule {
    * running jobs goes first, then the oldest job. Asked like `jobCap`: right away, no network.
    */
   priority?(owner: ModuleUser): number;
+  /**
+   * Before a project is deleted, alone or with its owner's account. A non-empty string refuses with that message, and so
+   * does an error; nothing is deleted then. After it answers, the project's runs, recipes, keys and files go for good.
+   */
+  deletingProject?(project: ModuleProject): Promise<string | null | void> | string | null | void;
+  /**
+   * Before a user's account is deleted, asked before the hooks of the projects they own. A non-empty string refuses with
+   * that message (e.g. "Cancel your plan first"), and so does an error; nothing is deleted then.
+   */
+  deletingUser?(user: ModuleUser): Promise<string | null | void> | string | null | void;
 }
 
 /** `admit`'s answer for a job that may start, but not yet. */
