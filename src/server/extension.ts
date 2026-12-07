@@ -2,6 +2,19 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Context, Hono } from "hono";
 
+/** What a module's routes get from the server to see who asks and what they may change. */
+export interface ModuleHelpers {
+  user(c: Context): ModuleUser | null;
+  /**
+   * The project with this id when the signed-in user holds `role` on it ("manage" unless set), checked like the
+   * server's own project routes: fresh repository grants, failing closed for changes. Otherwise throws an error
+   * the server answers with 401, 403, 404 or 503.
+   */
+  project(c: Context, id: string | number, role?: "read" | "run" | "manage"): Promise<{ id: number; repo: string }>;
+  /** The projects the user holds `role` on ("manage" unless set), by their current repository grants, e.g. for a Settings list. */
+  projects(userId: number, role?: "read" | "run" | "manage"): { id: number; repo: string }[];
+}
+
 /** A user as a server module sees it: the signed-in user, or the owner of a job's project. */
 export interface ModuleUser {
   id: number;
@@ -38,6 +51,23 @@ export interface ModuleJobEnd extends ModuleJob {
   sandboxIntervals: { readyMs: number; elapsedMs: number | null }[];
 }
 
+/** A finished run's outcome as `runEnded` gives it to a module; the same summary a project webhook sends (docs/webhooks.md). */
+export interface ModuleRunEnd {
+  projectId: number;
+  /** The project's repository, `owner/name`. */
+  repo: string;
+  runId: number;
+  outcome: "PASS" | "FAIL" | "BLOCKED" | "SKIP";
+  pr: { number: number; title: string | null; url: string | null };
+  /** The PR's head commit the run tested. */
+  head: string;
+  baseRef: string;
+  checks: { passed: number; failed: number; blocked: number; notApplicable: number };
+  /** What failed or was blocked, first things first; at most 10, each text at most 300 characters. Failures that also happen on the base branch are left out. */
+  issues: { kind: string; text: string }[];
+  runUrl: string;
+}
+
 /** A button in a summary or a table: it POSTs to `action` (a path under /api/) or opens `href` (https: or mailto: only). */
 export interface SettingsButton {
   label: string;
@@ -48,7 +78,7 @@ export interface SettingsButton {
 }
 
 /**
- * One line of a module's section on the Settings page. Text, meter, button and number lines that follow each other
+ * One line of a module's section on the Settings page. Text, meter, button, number and field lines that follow each other
  * share one bordered box; a summary and a table get a box of their own; a heading and a note stand outside any box.
  */
 export type SettingsRow =
@@ -59,6 +89,11 @@ export type SettingsRow =
   | { kind: "button"; label: string; action: string; primary?: boolean; danger?: boolean }
   /** A number field; its button POSTs `{ [name]: number }` to `action` (a path under /api/). */
   | { kind: "number"; label: string; name: string; value: number; min?: number; max?: number; step?: number; prefix?: string; button: string; action: string }
+  /**
+   * An empty text field; its button POSTs `{ [name]: string }` to `action` (a path under /api/). Never prefilled, so
+   * it suits a value the module keeps secret (a webhook address); the field empties once the action went through.
+   */
+  | { kind: "field"; label: string; name: string; placeholder?: string; type?: "text" | "url"; button: string; action: string }
   /** A box with a name in large type, a line under it, a button beside the name and a bar with a label left and right, e.g. the current plan. */
   | { kind: "summary"; title: string; text?: string; tone?: "warn" | "bad"; button?: SettingsButton; meter?: { value: number; max: number; label: string; aside?: string } }
   /** A table in a box, e.g. the plans to choose from. `current` shades a row; `tag` follows its first cell. */
@@ -132,7 +167,7 @@ export interface ServerModule {
   readonly name: string;
   /** Mounts the module's routes. They come before the web app, so they win over its client routes. */
   // The module brings its own route types.
-  routes?(app: Hono<any>, helpers: { user(c: Context): ModuleUser | null }): void;
+  routes?(app: Hono<any>, helpers: ModuleHelpers): void;
   /** Links in the sidebar, for signed-in users. A link to a page the module serves opens in the same tab. */
   readonly links?: { label: string; href: string }[];
   /** Cards on the Settings page for the signed-in user, above the instance's own. */
@@ -152,6 +187,14 @@ export interface ServerModule {
   sandboxReady?(jobId: number, readyMs: number): Promise<void> | void;
   /** After a job ended and gave its sandbox back. Errors are logged, never fail the job. */
   jobEnded?(end: ModuleJobEnd): Promise<void> | void;
+  /**
+   * Once per run that ended with an outcome (PASS, FAIL, BLOCKED, SKIP), for a module that notifies people (chat,
+   * tickets); also a run the PR's CI ended before any job ran. Not for runs without one (gespann broke off, merge
+   * conflict, cancelled). Awaited for up to two minutes (jobs.ts RUN_ENDED_MS) before the run leaves the notice
+   * queue, which holds at most 32 runs under way; the rest wait. At least once: after a restart in between it is
+   * called again. Errors are logged, not retried.
+   */
+  runEnded?(end: ModuleRunEnd): Promise<void> | void;
   /**
    * At most this many jobs of the owner's projects run at once; null for no cap. Asked while the worker
    * picks the next job, so it must answer right away (no network). A job over the cap waits in the queue.

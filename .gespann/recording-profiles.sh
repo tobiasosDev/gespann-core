@@ -146,6 +146,7 @@ case "$action" in
         --env "ACCEPTANCE_URL=$url" \
         --env "SERVER_MODULE=${SERVER_MODULE:-}" \
         --env "ACCEPTANCE_MODULE_FIRST_RUN=${ACCEPTANCE_MODULE_FIRST_RUN:-0}" \
+        --env "ACCEPTANCE_SETTINGS_FIELD=${ACCEPTANCE_SETTINGS_FIELD:-0}" \
         --env "ACCEPTANCE_MODULE_QUEUE=${ACCEPTANCE_MODULE_QUEUE:-0}" \
         --env "ACCEPTANCE_QUEUE_PROJECT=$([[ "$profile" == module-ssh || "${ACCEPTANCE_MODULE_QUEUE:-0}" == 1 ]] && printf 1 || printf 0)" \
         --env ACCEPTANCE_STATE_DIR=/fixture-state \

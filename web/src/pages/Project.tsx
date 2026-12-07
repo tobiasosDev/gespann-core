@@ -4,6 +4,7 @@ import { useId, useState, type ReactNode } from "react";
 import { ago, api, attempt, type ProjectDetail } from "../api.ts";
 import { AccessCard } from "../components/Access.tsx";
 import { KitsCard } from "../components/Kits.tsx";
+import { WebhookCard } from "../components/Webhook.tsx";
 import { PrRuns, RunsPanel } from "../components/PrRuns.tsx";
 import { ScreenSizes } from "../components/ScreenSizes.tsx";
 import { ShotList } from "../components/Shots.tsx";
@@ -567,69 +568,69 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
 
           <AccessCard projectId={p.id} entries={p.access} policy={p.access_policy} branch={p.default_branch} own={p.role === "manage"} approves={p.own} focus={new URLSearchParams(location.search).get("access")} onChange={reload} />
 
-          {((!local && p.own && p.trackerPolicy) || p.platform === "linux" || otherJobs.length > 0) && (
-            <section aria-labelledby="more-settings" className="space-y-3">
-              <h2 id="more-settings" className="text-body font-semibold">
-                More settings
-              </h2>
+          <section aria-labelledby="more-settings" className="space-y-3">
+            <h2 id="more-settings" className="text-body font-semibold">
+              More settings
+            </h2>
 
-              {!local && p.own && p.trackerPolicy && (
-                <Fold title="Tracker access" meta={trackerOpen ? "needs a look" : undefined} defaultOpen={trackerOpen}>
-                  <form
-                    key={JSON.stringify(p.trackerPolicy)}
-                    className="grid gap-4 p-4"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      setTrackerError(null);
-                      const data = new FormData(event.currentTarget);
-                      const keys = (name: string) => String(data.get(name) ?? "").trim().split(/[\s,]+/).filter(Boolean);
-                      void post("/tracker-policy", {
-                        linearTeams: keys("linearTeams"),
-                        jiraProjects: keys("jiraProjects"),
-                        confluenceSpaces: keys("confluenceSpaces"),
-                        publishDetails: data.has("publishDetails"),
-                      }).catch((err: Error) => setTrackerError(err.message));
-                    }}
-                  >
-                    <p className="text-body text-muted-foreground">Connect Linear or Jira in Settings. Add team, project or space keys to let this project read more issue context.</p>
-                    {p.hasLegacyJiraProjects && <p className="text-body text-muted-foreground">Jira project keys from recent runs before the upgrade are prefilled. Saving applies the keys listed below.</p>}
-                    <div className="grid gap-3 sm:grid-cols-3">
-                      <Field label="Linear team keys">
-                        <Input name="linearTeams" defaultValue={p.trackerPolicy.linearTeams.join(", ")} />
-                      </Field>
-                      <Field label="Jira project keys">
-                        <Input name="jiraProjects" defaultValue={p.trackerPolicy.jiraProjects.join(", ")} />
-                      </Field>
-                      <Field label="Confluence space keys">
-                        <Input name="confluenceSpaces" defaultValue={p.trackerPolicy.confluenceSpaces.join(", ")} />
-                      </Field>
-                    </div>
-                    <Checkbox name="publishDetails" defaultChecked={p.trackerPolicy.publishDetails} label="Publish tracker-based test details and proof on GitHub when the repository is public" />
-                    {trackerError && <Notice tone="bad">{trackerError}</Notice>}
-                    <Button type="submit" size="sm" variant="outline" className="justify-self-start" disabled={busy}>
-                      Save tracker access
-                    </Button>
-                  </form>
-                </Fold>
-              )}
+            {!local && p.own && p.trackerPolicy && (
+              <Fold title="Tracker access" meta={trackerOpen ? "needs a look" : undefined} defaultOpen={trackerOpen}>
+                <form
+                  key={JSON.stringify(p.trackerPolicy)}
+                  className="grid gap-4 p-4"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    setTrackerError(null);
+                    const data = new FormData(event.currentTarget);
+                    const keys = (name: string) => String(data.get(name) ?? "").trim().split(/[\s,]+/).filter(Boolean);
+                    void post("/tracker-policy", {
+                      linearTeams: keys("linearTeams"),
+                      jiraProjects: keys("jiraProjects"),
+                      confluenceSpaces: keys("confluenceSpaces"),
+                      publishDetails: data.has("publishDetails"),
+                    }).catch((err: Error) => setTrackerError(err.message));
+                  }}
+                >
+                  <p className="text-body text-muted-foreground">Connect Linear or Jira in Settings. Add team, project or space keys to let this project read more issue context.</p>
+                  {p.hasLegacyJiraProjects && <p className="text-body text-muted-foreground">Jira project keys from recent runs before the upgrade are prefilled. Saving applies the keys listed below.</p>}
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <Field label="Linear team keys">
+                      <Input name="linearTeams" defaultValue={p.trackerPolicy.linearTeams.join(", ")} />
+                    </Field>
+                    <Field label="Jira project keys">
+                      <Input name="jiraProjects" defaultValue={p.trackerPolicy.jiraProjects.join(", ")} />
+                    </Field>
+                    <Field label="Confluence space keys">
+                      <Input name="confluenceSpaces" defaultValue={p.trackerPolicy.confluenceSpaces.join(", ")} />
+                    </Field>
+                  </div>
+                  <Checkbox name="publishDetails" defaultChecked={p.trackerPolicy.publishDetails} label="Publish tracker-based test details and proof on GitHub when the repository is public" />
+                  {trackerError && <Notice tone="bad">{trackerError}</Notice>}
+                  <Button type="submit" size="sm" variant="outline" className="justify-self-start" disabled={busy}>
+                    Save tracker access
+                  </Button>
+                </form>
+              </Fold>
+            )}
 
-              {p.platform === "linux" && <KitsCard projectId={p.id} kits={p.kits} own={p.role === "manage"} open={hash === "kits"} onChange={reload} />}
+            <WebhookCard projectId={p.id} webhook={p.webhook} own={p.role === "manage"} open={hash === "webhook"} onChange={reload} />
 
-              {otherJobs.length > 0 && (
-                <Fold title="Jobs" meta={otherJobs.length === 1 ? "1 job" : `${otherJobs.length} jobs`}>
-                  {otherJobs.map((j) => (
-                    <div key={j.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-4 py-2 text-body last:border-0">
-                      <Mono className="w-10 text-muted-foreground">#{j.id}</Mono>
-                      <span className="w-14">{j.kind}</span>
-                      <JobStatus job={j} />
-                      <span className="min-w-0 flex-1 truncate text-muted-foreground">{j.error ?? ""}</span>
-                      <span className="text-muted-foreground">{ago(j.created)}</span>
-                    </div>
-                  ))}
-                </Fold>
-              )}
-            </section>
-          )}
+            {p.platform === "linux" && <KitsCard projectId={p.id} kits={p.kits} own={p.role === "manage"} open={hash === "kits"} onChange={reload} />}
+
+            {otherJobs.length > 0 && (
+              <Fold title="Jobs" meta={otherJobs.length === 1 ? "1 job" : `${otherJobs.length} jobs`}>
+                {otherJobs.map((j) => (
+                  <div key={j.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-4 py-2 text-body last:border-0">
+                    <Mono className="w-10 text-muted-foreground">#{j.id}</Mono>
+                    <span className="w-14">{j.kind}</span>
+                    <JobStatus job={j} />
+                    <span className="min-w-0 flex-1 truncate text-muted-foreground">{j.error ?? ""}</span>
+                    <span className="text-muted-foreground">{ago(j.created)}</span>
+                  </div>
+                ))}
+              </Fold>
+            )}
+          </section>
         </>
       ) : (
         <>

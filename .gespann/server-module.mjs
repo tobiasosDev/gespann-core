@@ -16,6 +16,8 @@ export default function acceptanceServerModule(env) {
   const capSupported = env.ACCEPTANCE_JOB_CAP === "1";
   const richSettings = env.ACCEPTANCE_RICH_SETTINGS === "1";
   const firstRunSupported = env.ACCEPTANCE_MODULE_FIRST_RUN === "1";
+  const fieldSupported = env.ACCEPTANCE_SETTINGS_FIELD === "1";
+  const runEndedSupported = !!env.ACCEPTANCE_WEBHOOK_URL;
   const stateFile = join(env.DATA_DIR, "fixture-server-module.json");
   const pending = new Map();
   const codes = new Map();
@@ -66,6 +68,10 @@ export default function acceptanceServerModule(env) {
         { kind: "button", label: "Reset fixture usage", action: "/api/fixture-plan/reset" },
         { kind: "number", label: "Fixture limit", name: "limit", value: limit, min: 1, max: 100, step: 1, prefix: "#", button: "Save limit", action: "/api/fixture-plan/limit" },
       ];
+      if (fieldSupported) rows.push({
+        kind: "field", label: "Fixture note", name: "note", placeholder: "Enter a fixture note",
+        type: "text", button: "Save note", action: "/api/fixture-plan/note",
+      });
       if (richSettings) rows.push(
         { kind: "summary", title: `${plan} plan`, text: "Local fixture subscription", button: { label: "Refresh usage", action: "/api/fixture-plan/refresh", primary: true }, meter: { value: used, max: limit, label: `${used} runs used`, aside: `${limit} runs available` } },
         { kind: "heading", text: "Choose a fixture plan" },
@@ -91,16 +97,20 @@ export default function acceptanceServerModule(env) {
     priority: queueSupported ? (owner) => state.priorities?.[owner.login] ?? 0 : undefined,
     jobCap: capSupported ? (owner) => owner.login === "acceptance-tester" && state.capEnabled !== false ? testerCap : null : undefined,
     jobEnded: (end) => save({ ...state, jobs: [...state.jobs, end] }),
+    runEnded: runEndedSupported ? (end) => save({ ...state, runs: [...(state.runs ?? []), end] }) : undefined,
     routes(app, { user }) {
       app.post("/api/fixture-plan/:action", async (c) => {
         const viewer = user(c);
         if (!viewer) return c.json({ error: "Sign in required" }, 401);
         const action = c.req.param("action");
+        const body = action === "limit" || (fieldSupported && action === "note") ? await c.req.json().catch(() => null) : null;
         const account = { ...(state.accounts?.[viewer.id] ?? {}) };
         if (action === "limit") {
-          const body = await c.req.json().catch(() => ({}));
-          if (!Number.isInteger(body.limit) || body.limit < 1 || body.limit > 100) return c.json({ error: "Limit must be an integer from 1 to 100." });
+          if (!Number.isInteger(body?.limit) || body.limit < 1 || body.limit > 100) return c.json({ error: "Limit must be an integer from 1 to 100." });
           account.limit = body.limit;
+        } else if (fieldSupported && action === "note") {
+          if (typeof body?.note !== "string") return c.json({ error: "Enter a fixture note." });
+          account.note = body.note;
         } else if (action === "reset") account.used = 0;
         else if (action === "refresh") account.used = 6;
         else if (action === "starter" || action === "team") account.plan = action === "team" ? "Team" : "Starter";
@@ -136,6 +146,8 @@ export default function acceptanceServerModule(env) {
         const viewer = user(c);
         if (!viewer) return c.redirect("/");
         const capEnabled = state.capEnabled !== false;
+        const note = state.accounts?.[viewer.id]?.note;
+        const runs = (state.runs ?? []).slice().reverse().map((end) => `<li><pre>${escape(JSON.stringify(end, null, 2))}</pre></li>`).join("");
         const admissions = (state.admissions ?? []).slice().reverse().map((job) => `<li><pre>${escape(JSON.stringify(job, null, 2))}</pre></li>`).join("");
         const rows = state.jobs.slice().reverse().map(({ jobId, kind, projectId, owner, repo, private: isPrivate, status, seconds, started, finished }) => `
           <tr><td>${escape(jobId)}</td><td>${escape(kind)}</td><td>${escape(projectId)}</td>
@@ -175,6 +187,8 @@ export default function acceptanceServerModule(env) {
           ${rows ? `<div class="records"><table aria-label="jobEnded records"><thead><tr><th>Job ID</th><th>Kind</th><th>Project ID</th>
           <th>Owner</th><th>Repository</th><th>Private</th><th>Status</th><th>Elapsed seconds</th><th>Started</th><th>Finished</th></tr></thead>
           <tbody>${rows}</tbody></table></div>` : "<p>No jobs have ended yet.</p>"}
+          ${runEndedSupported ? `<h2>runEnded records</h2>${runs ? `<ol>${runs}</ol>` : "<p>No runs have ended yet.</p>"}` : ""}
+          ${fieldSupported ? `<h2>Fixture note submission</h2>${note === undefined ? "<p>No note submitted yet.</p>" : `<pre>${escape(note)}</pre>`}` : ""}
           </main></body></html>`);
       });
       app.post(path, async (c) => {

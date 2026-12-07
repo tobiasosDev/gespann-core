@@ -45,6 +45,7 @@ import { LiteError, queueLite, rereadTarget } from "./local.ts";
 import { mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
 import { mountOAuth } from "./oauth.ts";
 import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INFO, KEY_AGENTS } from "./agentkeys.ts";
+import { DEFAULT_OUTCOMES, reachable, saveWebhook, testWebhook, WebhookBusy, WebhookError, type WebhookOutcome, webhookOutcomes, webhookUrl, webhookView } from "./webhooks.ts";
 import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
 import { readPrState } from "./pulls.ts";
@@ -214,8 +215,8 @@ function mcpDenied(c: Context, baseUrl: string, message: string, tokenSent: bool
 }
 
 class HttpError extends Error {
-  readonly status: 400 | 401 | 403 | 404 | 409;
-  constructor(status: 400 | 401 | 403 | 404 | 409, message: string) {
+  readonly status: 400 | 401 | 403 | 404 | 409 | 503;
+  constructor(status: 400 | 401 | 403 | 404 | 409 | 503, message: string) {
     super(message);
     this.status = status;
   }
@@ -314,6 +315,13 @@ export function createApp(d: AppDeps): Hono<Env> {
     return until ? `GitHub is limiting your account right now; try again after ${new Date(until).toISOString()}.` : GRANT_CHECK_MESSAGE;
   };
 
+  const requireAccess = async (user: User, write: boolean) => {
+    if (liteUser) return;
+    const result = await access(user, write);
+    if (result === "relink") throw new HttpError(401, "Sign in with GitHub again to check repository access.");
+    if (result !== "ok") throw new HttpError(503, grantCheckMessage(user.id));
+  };
+
   const setupAccessibleProjects = async (user: User) => {
     if (liteUser || await access(user, true) === "ok") db.autoSetup(user.id);
   };
@@ -324,11 +332,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (c.req.method !== "GET" && c.req.header("x-gespann") !== "1") throw new HttpError(403, "missing x-gespann header");
     const user = c.get("user");
     if (!user) throw new HttpError(401, "sign in first");
-    if (!liteUser && /^\/api\/(projects|repos|runs|releases|boxes|overview)(?:\/|$)/.test(c.req.path)) {
-      const result = await access(user, c.req.method !== "GET");
-      if (result === "relink") throw new HttpError(401, "Sign in with GitHub again to check repository access.");
-      if (result !== "ok") return c.json({ error: grantCheckMessage(user.id) }, 503);
-    }
+    if (/^\/api\/(projects|repos|runs|releases|boxes|overview)(?:\/|$)/.test(c.req.path)) await requireAccess(user, c.req.method !== "GET");
     return apiBody(c, next);
   });
   const me = (c: Context<Env>) => c.get("user") as User;
@@ -572,6 +576,9 @@ export function createApp(d: AppDeps): Hono<Env> {
     const m = d.module;
     if (!m?.settings) return c.json({ sections: [] });
     try {
+      // A section may list the user's projects (helpers.projects): wait for the same grant refresh the sidebar's
+      // /api/projects starts (one per user at a time, signin.ts), so an expired cache does not hide projects.
+      if (!liteUser) await access(me(c));
       return c.json({ sections: await m.settings({ id: me(c).id, login: me(c).login }) });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -958,6 +965,8 @@ export function createApp(d: AppDeps): Hono<Env> {
         ? "Jira is connected. To read issues without a Jira remote link, add their project keys in Setup → Tracker access → Jira project keys."
         : null,
       hasLegacyJiraProjects: legacyProjects.length > 0,
+      /** The outgoing webhook without its URL path or secret; null when there is none. */
+      webhook: webhookView(db.webhook(p.id)),
       runs: runRows(p.id, db.runs(p.id)),
       /** All of the project's runs by how they ended, so the list can say how many it does not show yet. */
       run_counts: db.runCounts(p.id),
@@ -1137,6 +1146,47 @@ export function createApp(d: AppDeps): Hono<Env> {
       throw new HttpError(400, (err as Error).message);
     }
     return c.json({ ok: true });
+  });
+
+  // The project's outgoing webhook (docs/webhooks.md). Its URL and secret are sealed; the secret is shown once, when it is made.
+  app.post("/api/projects/:id/webhook", async (c) => {
+    const body = await c.req.json<{ url?: unknown; outcomes?: unknown; newSecret?: unknown }>();
+    const p = await project(c, "manage");
+    const net = { fetchImpl: d.fetch, lookup: d.lookup, allowPrivate: config.webhookAllowPrivate };
+    const existing = db.webhook(p.id);
+    try {
+      const outcomes = body.outcomes === undefined && existing ? (JSON.parse(existing.outcomes) as WebhookOutcome[]) : webhookOutcomes(body.outcomes ?? DEFAULT_OUTCOMES);
+      let url: string;
+      if (body.url === undefined || body.url === "") {
+        if (!existing) throw new WebhookError("url: enter the address that receives the webhook");
+        url = openStoredSecret(config, existing.url);
+      } else {
+        url = webhookUrl(body.url, config.webhookAllowPrivate);
+        await reachable(url, net);
+      }
+      const secret = saveWebhook(db, config, p.id, url, outcomes, body.newSecret === true);
+      return c.json({ ok: true, ...(secret && { secret }) });
+    } catch (err) {
+      if (err instanceof WebhookError) throw new HttpError(400, err.message);
+      throw err;
+    }
+  });
+
+  app.post("/api/projects/:id/webhook/remove", async (c) => {
+    const p = await project(c, "manage");
+    db.deleteWebhook(p.id);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/projects/:id/webhook/test", async (c) => {
+    const p = await project(c, "manage");
+    if (!db.webhook(p.id)) throw new HttpError(409, "add a webhook first");
+    try {
+      return c.json({ result: await testWebhook({ db, config, fetch: d.fetch, lookup: d.lookup }, p) });
+    } catch (err) {
+      if (err instanceof WebhookBusy) return c.json({ error: err.message }, 429);
+      throw err;
+    }
   });
 
   app.post("/api/projects/:id/target-images", async (c) => {
@@ -1537,6 +1587,15 @@ export function createApp(d: AppDeps): Hono<Env> {
       const u = (c as Context<Env>).get("user");
       return u ? { id: u.id, login: u.login } : null;
     },
+    // The same checks as the project routes above: the /api/* access refresh, then the project's role.
+    project: async (c, id, role = "manage") => {
+      const u = (c as Context<Env>).get("user");
+      if (!u) throw new HttpError(401, "sign in first");
+      await requireAccess(u, role !== "read" || c.req.method !== "GET");
+      const p = await project(c as Context<Env>, role, String(id));
+      return { id: p.id, repo: p.repo };
+    },
+    projects: (userId, role = "manage") => db.projects(userId).filter((p) => permits(db.projectRole(userId, p), role)).map((p) => ({ id: p.id, repo: p.repo })),
   });
 
   // The React app: static assets, and index.html for every other GET so client routes work on reload.

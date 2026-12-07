@@ -107,11 +107,16 @@ const publicOnly: LookupFunction = (host, options, done) => {
   );
 };
 
-/** The hosted service's way to Jira: https whose connections only reach public addresses. */
+/**
+ * The hosted service's way to Jira and to project webhooks: https whose connections only reach public addresses.
+ * GET by default; a string body goes with the method the caller names. It never follows a redirect.
+ */
 export const publicFetch = ((url: string, init: RequestInit) =>
   new Promise<Response>((resolve, reject) => {
     const headers = Object.fromEntries(new Headers(init.headers).entries());
-    const req = httpsRequest(url, { method: "GET", headers, lookup: publicOnly, signal: init.signal ?? undefined }, (res) => {
+    if (typeof init.body === "string") headers["content-length"] = String(Buffer.byteLength(init.body));
+    if (init.body != null && typeof init.body !== "string") return reject(new TypeError("publicFetch sends string bodies only"));
+    const req = httpsRequest(url, { method: init.method ?? "GET", headers, lookup: publicOnly, signal: init.signal ?? undefined }, (res) => {
       try {
         const out = new Headers();
         for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) out.set(k, Array.isArray(v) ? v.join(", ") : v);
@@ -126,7 +131,7 @@ export const publicFetch = ((url: string, init: RequestInit) =>
       }
     });
     req.on("error", reject);
-    req.end();
+    req.end(init.body ?? undefined);
   })) as typeof fetch;
 
 /** Refuses a Jira URL the server may not call: on the hosted service only https to public addresses. */

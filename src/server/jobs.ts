@@ -5,7 +5,7 @@ import { alertJobEnded } from "./alerts.ts";
 import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import { type Db, type Job, MAX_PUBLICATION_ATTEMPTS, type Project, type Run } from "./db.ts";
-import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
+import { type AdmitWait, isWait, type ModuleRunEnd, type ServerModule } from "./extension.ts";
 import { acceptanceHistory, applyGate, approvedCheck, approvedHead, automaticTestAllowed, ciPageLimitBlocked, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, publishFailedCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
 import { GithubCiPageLimit, GithubError, GithubRateLimited, type CheckIdentity, type Github, isRateLimit, type LinkedIssue, type OtherChecks, rateLimitUntil } from "./github.ts";
 import type { Mailer } from "./mail.ts";
@@ -18,6 +18,7 @@ import { sweepSupersededMedia } from "./retention.ts";
 import { isRuntimeFile } from "../verify/plan.ts";
 import { parseRecipe } from "../verify/recipe.ts";
 import type { Judged } from "../verify/verdict.ts";
+import { runSummary, runWebhook, type WebhookDeps } from "./webhooks.ts";
 
 /**
  * The parts of a job that talk to GitHub or the server module. The orchestrator runs every job
@@ -698,6 +699,61 @@ export async function refusal(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: P
   } catch (err) {
     throw new Error(`${d.module.name} could not check this job: ${errText(err)}`);
   }
+}
+
+/** Runs this process announces at once; the rest wait in run_notices until one is done. */
+export const NOTICES_IN_FLIGHT = 32;
+/** Queued notices kept at most, e.g. while a receiver is down for days; older ones are dropped. */
+export const MAX_QUEUED_NOTICES = 5_000;
+/** How long the drain waits for a module's `runEnded` before it counts the run as announced. */
+export const RUN_ENDED_MS = 120_000;
+// Per open database, in this process: a notice under way is not taken again by the next tick
+const underWay = new WeakMap<Db, Set<number>>();
+
+/**
+ * Announces each run that ended with an outcome to the project webhook and the server module: from the outcome
+ * the database committed (trigger queue_run_notice), so a run CI ended before any job ran counts too. At least
+ * once: a notice leaves the queue only after the webhook's tries and the module's `runEnded` finished, so a restart
+ * in between sends it again. At most NOTICES_IN_FLIGHT at once; the rest wait for the next tick; only beyond
+ * MAX_QUEUED_NOTICES waiting are the oldest dropped. Resolves when the runs it took are done; the caller need not wait.
+ */
+export async function drainRunNotices(d: WebhookDeps & { module?: ServerModule | null; runEndedMs?: number }): Promise<void> {
+  const dropped = d.db.trimRunNotices(MAX_QUEUED_NOTICES);
+  if (dropped) console.error(JSON.stringify({ level: "error", at: "announce runs", message: `dropped the ${dropped} oldest run notices: more than ${MAX_QUEUED_NOTICES} were waiting` }));
+  let announcing = underWay.get(d.db);
+  if (!announcing) underWay.set(d.db, (announcing = new Set()));
+  const tasks: Promise<void>[] = [];
+  for (const id of d.db.pendingRunNotices(NOTICES_IN_FLIGHT - announcing.size, announcing)) {
+    announcing.add(id);
+    // The notice leaves the queue only when the announcement went through; a failed read or delete keeps it
+    // for the next tick. The slot is freed either way.
+    tasks.push(
+      announce(d, id)
+        .then(() => d.db.doneRunNotice(id))
+        .catch((err: unknown) => console.error(JSON.stringify({ level: "error", at: "announce runs", run: id, message: errText(err) })))
+        .finally(() => announcing!.delete(id)),
+    );
+  }
+  await Promise.all(tasks);
+}
+
+async function announce(d: WebhookDeps & { module?: ServerModule | null; runEndedMs?: number }, id: number): Promise<void> {
+  const run = d.db.run_(id);
+  const p = run && d.db.project(run.project_id);
+  const s = run && p && runSummary(run, p, d.config.baseUrl);
+  if (!run || !p || !s) return;
+  const fail = (at: string) => (err: unknown) => console.error(JSON.stringify({ level: "error", at, run: id, message: errText(err) }));
+  const work: Promise<unknown>[] = [runWebhook(d, p, run).catch(fail("webhook"))];
+  const m = d.module;
+  if (m?.runEnded) {
+    const { passed, failed, blocked, not_applicable: notApplicable } = s.checks;
+    const end: ModuleRunEnd = { projectId: p.id, repo: p.repo, runId: run.id, outcome: s.outcome, pr: s.pr, head: s.head, baseRef: s.base_ref, checks: { passed, failed, blocked, notApplicable }, issues: s.issues, runUrl: s.run_url };
+    const ms = d.runEndedMs ?? RUN_ENDED_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`did not finish within ${ms / 1000} s`)), ms)));
+    work.push(Promise.race([Promise.resolve().then(() => m.runEnded!(end)), late]).catch(fail(`${m.name} runEnded`)).finally(() => clearTimeout(timer)));
+  }
+  await Promise.all(work);
 }
 
 /** Tells the server module a job ended, with its sandbox time; once per job. */

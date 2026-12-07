@@ -8,7 +8,7 @@ import { AGENT_READY, Db } from "./db.ts";
 import { capFor, loadServerModule, priorityFor } from "./extension.ts";
 import { watchBeats } from "./internal.ts";
 import { Github } from "./github.ts";
-import { drainRunPublications } from "./jobs.ts";
+import { drainRunNotices, drainRunPublications } from "./jobs.ts";
 import { createMailer } from "./mail.ts";
 import { startGateReconciliation } from "./gate.ts";
 import { startPrSync } from "./pulls.ts";
@@ -53,6 +53,14 @@ export async function serve(): Promise<void> {
     replay();
     setInterval(replay, 5000).unref();
   }
+  // Runs that ended go to the project webhook and the server module (jobs.ts drainRunNotices), in lite too.
+  const announce = () => {
+    drainRunNotices({ db, config, module: serverModule }).catch((err: unknown) => {
+      console.error(JSON.stringify({ level: "error", at: "announce runs", message: (err as Error).message }));
+    });
+  };
+  announce();
+  setInterval(announce, 5000).unref();
   // Dates each orchestrator heartbeat by this server's clock, for what Settings promises (internal.ts).
   watchBeats(db);
   // The orchestrator cannot ask the server module: caps and priorities go into the database (every 10 s, plans change rarely).

@@ -76,6 +76,25 @@ test("release titles wrap on a phone and stay on one line with their date on a l
   }
 });
 
+test("the webhook part of Setup reads its last delivery from the server and never shows its address or secret", async ({ page, context, demo }) => {
+  await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
+  await page.goto(`${demo.baseURL}/projects/${demo.projectId}/setup#webhook`);
+  const part = page.locator("#webhook");
+  await expect(part.getByText("https://hooks.example.com/…", { exact: true })).toBeVisible();
+  const delivered = part.getByText(/^Last delivery .*: delivered, the receiver answered 204\.$/);
+  await expect(delivered).toBeVisible();
+  await expect(part.getByRole("button", { name: "Failed", pressed: true })).toBeVisible();
+  await expect(part.getByRole("button", { name: "Passed", pressed: false })).toBeVisible();
+  // Neither the URL's path nor the secret reaches the page.
+  expect(await page.content()).not.toMatch(/browser-fixture|whsec_/);
+  // "Send test" answers with its result, but the card shows what the reload says: the server's last delivery.
+  await page.route("**/webhook/test", (route) => route.fulfill({ json: { result: { at: new Date().toISOString(), event: "webhook.test", status: 500, ok: false, attempts: 1, error: "the receiver answered 500" } } }));
+  await part.getByRole("button", { name: "Send test" }).click();
+  await expect(part.getByRole("button", { name: "Send test" })).toBeEnabled();
+  await expect(delivered).toBeVisible();
+  await expect(part.getByText(/^Test /)).toHaveCount(0);
+});
+
 const widths = [375, 768, 1280, 1920];
 const themes = ["light", "dark"];
 const screens = [
@@ -83,7 +102,8 @@ const screens = [
   { name: "projects", path: () => "/projects", ready: /^acceptance-fixture\/gespann-demo /, role: "link" },
   { name: "first-run", path: () => "/projects", ready: "Get your first verdict", session: "newcomerSession" },
   { name: "new-project", path: () => "/projects/new", ready: "Add", role: "button" },
-  { name: "project", path: ({ projectId }) => `/projects/${projectId}/setup`, ready: "acceptance-fixture/gespann-demo" },
+  // Opens the Webhook part too, so its layout and contrast are checked with the rest of Setup.
+  { name: "project", path: ({ projectId }) => `/projects/${projectId}/setup#webhook`, ready: "acceptance-fixture/gespann-demo" },
   { name: "project-runs", path: ({ projectId }) => `/projects/${projectId}/runs`, ready: new RegExp(runTitle), role: "link" },
   { name: "run", path: ({ runId }) => `/runs/${runId}`, ready: `#41 ${runTitle}` },
   { name: "settings", path: () => "/settings", ready: "Agent" },

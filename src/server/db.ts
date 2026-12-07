@@ -215,6 +215,21 @@ export interface Slot {
  */
 export type AccessOrigin = "manager" | "first-setup" | "carried" | "carried-setup" | "carried-repair";
 
+export interface StoredWebhook {
+  project_id: number;
+  /** Sealed with SESSION_SECRET: the path often carries a token. */
+  url: string;
+  /** The URL's origin, shown on the Setup page. */
+  url_hint: string;
+  /** Sealed signing secret. */
+  secret: string;
+  /** JSON list of the outcomes that fire. */
+  outcomes: string;
+  created: string;
+  /** JSON (webhooks.ts DeliveryResult) of the last delivery; null before the first. */
+  last: string | null;
+}
+
 export interface Run {
   id: number;
   project_id: number;
@@ -391,6 +406,8 @@ create trigger if not exists ignore_duplicate_run_job before insert on jobs
   when new.kind = 'run' and new.run_id is not null
     and exists (select 1 from jobs where run_id = new.run_id and kind = 'run')
   begin select raise(ignore); end;
+-- A run that ended with an outcome, not yet announced to the project webhook and the server module (jobs.ts drainRunNotices).
+create table if not exists run_notices (run_id integer primary key references runs(id) on delete cascade);
 create table if not exists run_publications (
   run_id integer primary key references runs(id) on delete cascade,
   tries integer not null default 0, due text not null default '', error text);
@@ -453,6 +470,9 @@ create table if not exists identities (
 create table if not exists project_access (
   project_id integer not null references projects(id), name text not null,
   sealed text not null, hint text not null, updated text not null, primary key (project_id, name));
+create table if not exists project_webhooks (
+  project_id integer primary key references projects(id), url text not null, url_hint text not null,
+  secret text not null, outcomes text not null, created text not null, last text);
 create table if not exists releases (
   id integer primary key autoincrement, project_id integer not null references projects(id), token text not null unique,
   start_day text not null, end_day text not null, instructions text not null default '', content text not null,
@@ -740,6 +760,14 @@ export class Db {
             tries = case when due = '9999' then 0 else tries end,
             error = case when due = '9999' then null else error end,
             due = case when due = '9999' then '' else due end;
+      end`);
+    // Every run that ends with an outcome is announced once, whoever ended it: a finished job, or CI before any job ran.
+    this.sql.exec(`
+      drop trigger if exists queue_run_notice;
+      create trigger queue_run_notice after update of status on runs
+      when old.status != new.status and new.status = 'done' and new.outcome is not null
+      begin
+        insert into run_notices (run_id) values (new.id) on conflict do nothing;
       end`);
     // A CI skip's check gets its own check-only write, queued in the transaction that ends the run, whoever ends it:
     // the server for an older worker, or the worker under its job lease. A stale worker changes no run, so queues nothing.
@@ -1044,6 +1072,27 @@ export class Db {
   /** Forgets one key; true when there was one. */
   deleteAccessKey(projectId: number, name: string): boolean {
     return this.run("delete from project_access where project_id = ? and name = ?", projectId, name) > 0;
+  }
+
+  /** The project's outgoing webhook (webhooks.ts): URL and secret sealed, outcomes and the last delivery as JSON. */
+  webhook(projectId: number): StoredWebhook | undefined {
+    return this.one<StoredWebhook>("select * from project_webhooks where project_id = ?", projectId);
+  }
+
+  setWebhook(projectId: number, w: Pick<StoredWebhook, "url" | "url_hint" | "secret" | "outcomes">): void {
+    this.run(
+      `insert into project_webhooks (project_id, url, url_hint, secret, outcomes, created) values (?, ?, ?, ?, ?, ?)
+       on conflict(project_id) do update set url = excluded.url, url_hint = excluded.url_hint, secret = excluded.secret, outcomes = excluded.outcomes`,
+      projectId, w.url, w.url_hint, w.secret, w.outcomes, now(),
+    );
+  }
+
+  deleteWebhook(projectId: number): boolean {
+    return this.run("delete from project_webhooks where project_id = ?", projectId) > 0;
+  }
+
+  noteWebhookDelivery(projectId: number, last: string): void {
+    this.run("update project_webhooks set last = ? where project_id = ?", last, projectId);
   }
 
   /** Claims the mail with the negated job id, distinct from the old mailed flag (1). */
@@ -1771,6 +1820,25 @@ export class Db {
         select project_id, id, 'run', 'queued', created from runs r
         where status = 'queued' and not exists (select 1 from jobs where run_id = r.id)`);
     });
+  }
+
+  /** The oldest runs waiting to be announced, without the ones in `skip` (under way); they stay queued until `doneRunNotice`. */
+  pendingRunNotices(limit: number, skip: ReadonlySet<number> = new Set()): number[] {
+    if (limit <= 0) return [];
+    return this.all<{ run_id: number }>("select run_id from run_notices order by run_id limit ?", limit + skip.size)
+      .map((row) => row.run_id)
+      .filter((id) => !skip.has(id))
+      .slice(0, limit);
+  }
+
+  /** The run was announced (or given up on): it leaves the queue. */
+  doneRunNotice(runId: number): void {
+    this.sql.prepare("delete from run_notices where run_id = ?").run(runId);
+  }
+
+  /** Keeps the newest `max` notices and drops the older ones; returns how many it dropped. */
+  trimRunNotices(max: number): number {
+    return this.all<{ run_id: number }>("delete from run_notices where run_id not in (select run_id from run_notices order by run_id desc limit ?) returning run_id", max).length;
   }
 
   dueRunPublications(): number[] {

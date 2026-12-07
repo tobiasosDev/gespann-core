@@ -15,7 +15,7 @@ const KEY_CHECK = "session_secret_check";
 const REVOCATION = "browser_session_revocation_id";
 const CHECK_TEXT = "gespann instance secret";
 
-export function openStoredSecret(config: Config, sealed: string): string {
+export function openStoredSecret(config: Pick<Config, "sessionSecret" | "previousSessionSecret">, sealed: string): string {
   try {
     return open(config.sessionSecret, sealed);
   } catch (error) {
@@ -75,6 +75,7 @@ function scan(config: Config, db: Db, write: boolean, overrides: boolean, prefli
     changed += batches(db, "users", col, `${col} is not null`, (v) => rewrap(config, col, v), write, preflight);
   }
   changed += batches(db, "project_access", "sealed", "1", (v) => rewrap(config, "project access", v), write, preflight);
+  for (const col of ["url", "secret"]) changed += batches(db, "project_webhooks", col, "1", (v) => rewrap(config, `project webhook ${col}`, v), write, preflight);
   if (db.sql.prepare("select 1 from sqlite_master where type = 'table' and name = 'job_steps'").get()) {
     changed += batches(db, "job_steps", "result", "(key = 'output.credentials' or key glob 'output.checkout.*')", (v) => rewrap(config, "active job output filter", v), write, preflight);
   }
