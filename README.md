@@ -12,23 +12,54 @@ Optional alongside checks never hold up the verdict.
 
 ## Quick start
 
-1. Open [app.gespann.app](https://app.gespann.app) and sign in with GitHub.
-2. Connect your agent once in **Settings**.
-3. Add a repository.
-4. Once the environment is ready, select **Start testing** on the project page.
+Most teams use the hosted service at [app.gespann.app](https://app.gespann.app). Two agents take part, and they are not the same:
+
+- **The tester** is gespann's agent. It runs in a sandbox, on your own account (a ChatGPT plan, Claude Code, Copilot, Grok or an OpenRouter key), and clicks through each PR. You connect it once in **Settings**.
+- **Your coding agent** (for example Claude Code or Codex) writes the code. It reads gespann's results over MCP and fixes what the tester found. It never runs the tests itself.
+
+| Step | Who | How long | When it worked |
+|---|---|---|---|
+| 1. Sign in at [app.gespann.app](https://app.gespann.app) with GitHub. | anyone | a minute | You land on *Add project*. **Projects** shows the checklist *Get your first verdict*. |
+| 2. Choose a plan in **Settings** for a private repository or a Mac (iOS) project. Your first plan starts with a trial: it needs a card and renews unless you cancel. Public repositories get free Linux jobs each month. Numbers: [pricing](https://gespann.app/#pricing). | the person who adds the repository | a few minutes | **Settings** shows your plan. |
+| 3. Connect a tester in **Settings**. Paste a key, or sign in with a device code: gespann starts a sign-in sandbox, shows a link and a code, and you confirm it in the browser. | each person who adds repositories | about a minute for the code; it expires after 15 minutes | The tester shows as connected. |
+| 4. Install the GitHub App on the account that owns the repository, and pick the repositories. | someone allowed to install GitHub Apps on that account | a minute | The checklist says *Installed on* that account. |
+| 5. Add a repository. | a GitHub admin of that repository | a minute | The setup starts on its own. |
+| 6. Wait for the setup. The tester reads the repository and writes a [recipe](docs/recipe.md) that starts a production-near copy of your app. A committed `.gespann/verify.yml` is used as it is. | nobody: it runs on its own | can take up to an hour. The setup agent writes the recipe for at most 120 minutes; checking the copy and stopping it can take longer. | The project page says *Ready to test*. |
+| 7. Select **Start testing pull requests** on the project page. | the project creator or a repository admin | a click | The next PR gets the check `gespann/verify`, with the verdict after several minutes. |
+| 8. Connect your coding agent over MCP: [Agents and MCP](#agents-and-mcp). | each developer | a minute | Your agent can call `get_run` for a PR. |
 
 gespann then tests PRs that match the project's branch, path and label rules. Ordinary drafts are skipped, and [fork rules](#pull-requests-from-forks) also apply.
 
-Or let your coding agent do the setup: see [Agents and MCP](#agents-and-mcp).
+Or let your coding agent do steps 3 to 7: it asks you only for what needs your browser. See [Agents and MCP](#agents-and-mcp).
+
+Something did not work? See [troubleshooting](docs/troubleshooting.md).
+
+## Daily routine
+
+Once a project tests PRs, you rarely need to open the app.
+
+| What arrives | Where |
+|---|---|
+| The verdict PASS, FAIL, BLOCKED or SKIP | the check `gespann/verify` on the PR |
+| What the tester checked, with screenshots and a short video or GIF | a comment on the PR, updated for each new head. On a public repository, a run with tracker issue goals shows only the outcome and the linked issues' keys and titles there by default; open the run page for the proof. |
+| The result for your coding agent, to fix and show you | MCP (`get_run`), when the agent follows the `gespann` skill |
+| Mail when the setup fails or PRs repeatedly cannot be tested | your inbox; choose which mails in **Settings** |
+| The weekly report: PRs tested, verdicts, why runs failed or were blocked | the project's **Weekly report** page, and a Monday mail to the project owner for projects with tests or merged PRs that week (on by default, off in **Settings**) |
+
+**Solo developer.** Your coding agent opens a PR and waits for gespann. On FAIL it fixes the bug and pushes; on BLOCKED it fixes the recipe, not the product. Then it shows you the result with the tester's screenshots in the chat. You read that and merge.
+
+**Team lead.** Agents and developers open PRs. Before you merge, read the PR comment (or the run page, where the comment withholds proof): what was tested, the screenshots, and whether a BLOCKED result is a gap in the test copy. Turn on the [merge gate](#what-you-get) to keep failed PRs in draft. Once a week, read the weekly report to see where the test copy still lacks something.
 
 ## Contents
 
+- [Daily routine](#daily-routine)
 - [How it works](#how-it-works)
 - [When a PR is tested](#when-a-pr-is-tested)
 - [What the tester checks](#what-the-tester-checks)
 - [What you get](#what-you-get)
 - [Agents and MCP](#agents-and-mcp)
 - [Pull requests from forks](#pull-requests-from-forks)
+- [Troubleshooting](docs/troubleshooting.md)
 - [Lite: local, for individuals](#lite-local-for-individuals)
 - [CLI](#cli)
 - [Stop hook](#stop-hook)
@@ -165,11 +196,11 @@ Feature flags the PR touches are tested off and on.
 ## What you get
 
 - **Evidence:** when available, screenshots and a recording on the run page. The PR comment can also link to the recording or show a short GIF.
-- **Merge gate:** PRs labeled `gespann` on selected branches stay in draft until the test passes or an authorized person releases them. Switching the merge gate off releases failed checks on open PRs and keeps the test results.
+- **Merge gate:** PRs labeled `gespann` on selected branches stay in draft until the test passes or an authorized person releases them. Switching the merge gate off releases failed checks on open PRs and keeps the test results. How to release a held PR: [troubleshooting](docs/troubleshooting.md#the-merge-gate-holds-a-pr-as-draft).
 - **Runs page:** reopened PRs return to the active list. A periodic sync catches missed events.
 - **Run timing:** the run page shows where each attempt spent its time. The weekly report shows median and p90 push-to-verdict time.
 - **Webhook:** a project can send a signed JSON summary to your address when a run fails, is blocked or passes, to post it into chat or open a ticket: [docs/webhooks.md](docs/webhooks.md).
-- **Weekly report:** the project's Weekly report page shows test activity, verdicts and why runs failed or were blocked, as described in [docs/measure.md](docs/measure.md). Monday emails need activity, configured mail delivery, and an owner who opts in and has an email address.
+- **Weekly report:** the project's Weekly report page shows test activity, verdicts and why runs failed or were blocked, as described in [docs/measure.md](docs/measure.md). Monday emails need activity, configured mail delivery, and an owner with an email address. They are on by default; the owner can turn them off in **Settings**.
 
 ### Overview
 
@@ -231,7 +262,7 @@ Fork PRs are tested on [eligible sandbox providers](docs/self-host.md#pull-reque
 2. gespann scans the diff for code that reaches for sign-ins and keys, and shows the maintainer what to read closely.
 3. The maintainer comments `/gespann test <full commit SHA>`. The check shows the exact command. This approves exactly that commit.
 
-Fork runs never get the project's keys. They run in a fresh sandbox that is deleted afterwards, and outside services always run as fakes.
+Fork runs never get the project's keys. They run in a fresh sandbox that is deleted afterwards, and outside services always run as fakes. What the waiting check says: [troubleshooting](docs/troubleshooting.md#pull-requests-from-forks).
 
 Details: [docs/access.md](docs/access.md#pull-requests-from-forks).
 
@@ -284,7 +315,7 @@ At each stop, the hook runs gespann's stop checks. If a check returns a reason, 
 
 ## Examples and versions
 
-- Try the [static-site recipe](docs/examples/static-site.md) with Lite or a GitHub PR.
+- Example recipes: a [static site](docs/examples/static-site.md) to try with Lite or a GitHub PR, a [Next.js app with Postgres](docs/examples/nextjs-postgres.md), an [app with sign-in and mail](docs/examples/oauth-mail.md), and an [app with Redis and a background worker](docs/examples/redis-worker.md).
 - Changes by version: [changelog](CHANGELOG.md).
 - Up to `v0.2.0`, gespann was a rule loop (observe sessions, propose and approve versioned rules, measure them in a trial). That code is archived at the tag [`v0.2.0`](https://github.com/tobiasosDev/gespann-core/tree/v0.2.0). `gespann init` removes the hooks it installed.
 

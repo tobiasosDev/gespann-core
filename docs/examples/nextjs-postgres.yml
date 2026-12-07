@@ -1,0 +1,37 @@
+version: 1
+timeout: 25
+
+trigger:
+  branches: [main]
+  paths: ["app/**", "src/**", "prisma/**", "public/**", "package.json", "package-lock.json", "next.config.*", ".gespann/**"]
+  ignore: ["**/*.test.ts", "**/*.test.tsx"]
+
+uses:
+  - postgres: { version: 16 }   # sets DATABASE_URL
+
+setup:
+  - name: install
+    run: npm ci
+  - name: migrate
+    run: npx prisma migrate deploy
+  - name: seed
+    run: npm run db:seed
+  - name: build
+    run: npm run build
+
+services:
+  - name: web
+    run: npx next start --hostname 127.0.0.1 --port 3100
+    ready: node -e 'fetch("http://127.0.0.1:3100").then(() => process.exit(0), () => process.exit(1))'
+    readyTimeout: 120
+
+env:
+  up: echo "WEB_URL=http://127.0.0.1:3100" >> "$GESPANN_ENV"
+  down: "true"   # gespann stops the web service and removes the database itself
+  url: $WEB_URL
+
+login:
+  path: /login
+  user: demo@example.test
+  password: demo-on-the-copy-only
+  note: created by npm run db:seed
