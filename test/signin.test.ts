@@ -475,6 +475,7 @@ test("a GitHub read still running when the account is deleted does not make the 
   release();
   await late;
   assert.equal(db.userByGithubId(7), undefined, "no account with that GitHub user");
-  assert.equal(db.sql.prepare("select count(*) n from users").get()?.n, 0);
+  // Only the emptied row that keeps the newest id from being handed out again (id_holders) is left.
+  assert.deepEqual(db.sql.prepare("select id, login, github_id from users").all().map((r) => ({ ...r })), [{ id: user.id, login: "deleted", github_id: -user.id }]);
   assert.equal(db.sql.prepare("select count(*) n from user_repos").get()?.n, 0);
 });

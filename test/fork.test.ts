@@ -1095,3 +1095,19 @@ test("Lite leaves an unattributed recipe pending even when a run or repair saved
   assert.equal(db.settleFirstSetup(projectId), false);
   assert.equal(db.project(projectId)!.access_recipe, null);
 });
+
+test("a waiting check GitHub created while the project was being deleted is cancelled like the others", async () => {
+  const { db, gh, pushed, projectId, hold } = setup();
+  const create = gh.createCheck.bind(gh);
+  gh.createCheck = async (...args: Parameters<FakeGithub["createCheck"]>) => {
+    const id = await create(...args);
+    // The deletion commits while GitHub answers: its list of waiting checks does not have this one yet.
+    db.markProjectDeleted(projectId, "deleted");
+    return id;
+  };
+  await pushed();
+  assert.equal(gh.created.length, 1);
+  assert.deepEqual(db.deletionWork("wait_check").map((w) => [w.target, JSON.parse(w.payload).check]), [[projectId, 1]]);
+  assert.deepEqual(gh.updates, [], "it is not set to waiting afterwards");
+  assert.equal(hold()?.wait_check ?? null, null);
+});

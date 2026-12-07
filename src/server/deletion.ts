@@ -13,9 +13,11 @@ import { permits } from "./roles.ts";
  *
  * 1. The server module may refuse (`mayDeleteProject`, `mayDeleteUser`): read-only, nothing changes yet.
  * 2. One transaction checks again who may delete what and marks everything deleted. Either all of it commits or none.
- * 3. After the commit, what is left is recorded as deletion work and retried every minute until it is done: the
+ * 3. What is left is recorded as deletion work in that transaction and retried every minute until it is done: the
  *    module's cleanup (`projectDeleted`, `userDeleted`), checks to cancel on GitHub, job ends the module has not heard,
- *    and the folders under DATA_DIR. The rows go (`purgeDeleted`) once the project's jobs ended and its sandboxes are gone.
+ *    and the folders under DATA_DIR. Work a module hook owes names the hook and stays until that hook succeeded, also
+ *    while the server runs without the module. The rows go (`purgeDeleted`) once the project's jobs ended and its
+ *    sandboxes are gone.
  */
 export interface DeletionDeps {
   db: Db;
@@ -63,12 +65,12 @@ async function ask(module: ServerModule | null | undefined, at: string, call: ((
 }
 
 /** Marks the projects deleted and records the module's cleanup of each, inside the caller's transaction. */
-function markAll(db: Db, projects: Project[]): Map<Project, Run[]> {
+function markAll(d: DeletionDeps, projects: Project[]): Map<Project, Run[]> {
   const cancelled = new Map<Project, Run[]>();
   for (const p of projects) {
-    const marked = db.markProjectDeleted(p.id, DELETED_REASON);
+    const marked = d.db.markProjectDeleted(p.id, DELETED_REASON);
     if (!marked) continue;
-    db.addDeletionWork("project", p.id, JSON.stringify(moduleProject(db, p)));
+    if (d.module?.projectDeleted) d.db.addDeletionWork("project", p.id, JSON.stringify(moduleProject(d.db, p)), "projectDeleted");
     cancelled.set(p, marked.runs);
   }
   return cancelled;
@@ -94,7 +96,7 @@ export async function deleteProject(d: DeletionDeps, p: Project, by: number): Pr
     if (!now || now.deleted) return new Map<Project, Run[]>();
     const role = d.db.projectRole(by, now);
     if (!role || !permits(role, "manage")) throw new DeletionRefused("You no longer manage this project. Nothing was deleted.");
-    return markAll(d.db, [now]);
+    return markAll(d, [now]);
   });
   if (!cancelled.size) return;
   // No repository name or personal content: ids only.
@@ -121,15 +123,22 @@ export async function deleteAccount(d: DeletionDeps, user: User, projects: numbe
   if (!sameList(owned)) throw new DeletionRefused(CHANGED);
   const who: ModuleUser = { id: user.id, login: user.login };
   await ask(d.module, "mayDeleteUser", d.module?.mayDeleteUser && (() => d.module!.mayDeleteUser!(who)));
-  for (const p of owned) await ask(d.module, "mayDeleteProject", d.module?.mayDeleteProject && (() => d.module!.mayDeleteProject!(moduleProject(d.db, p))));
-  const cancelled = d.db.atomically(() => {
-    // A project added while the module was asked: nothing goes, the person checks the list again.
-    const now = d.db.ownedProjects(user.id);
-    if (!sameList(now)) throw new DeletionRefused(CHANGED);
-    const cancelled = markAll(d.db, now);
-    if (d.db.deleteUser(user.id)) d.db.addDeletionWork("user", user.id, JSON.stringify(who));
-    return cancelled;
-  });
+  let cancelled: Map<Project, Run[]>;
+  try {
+    for (const p of owned) await ask(d.module, "mayDeleteProject", d.module?.mayDeleteProject && (() => d.module!.mayDeleteProject!(moduleProject(d.db, p))));
+    cancelled = d.db.atomically(() => {
+      // A project added while the module was asked: nothing goes, the person checks the list again.
+      const now = d.db.ownedProjects(user.id);
+      if (!sameList(now)) throw new DeletionRefused(CHANGED);
+      const cancelled = markAll(d, now);
+      if (d.db.deleteUser(user.id) && d.module?.userDeleted) d.db.addDeletionWork("user", user.id, JSON.stringify(who), "userDeleted");
+      return cancelled;
+    });
+  } catch (err) {
+    // `mayDeleteUser` said yes, but nothing was deleted: the module lets go of what it held for the deletion.
+    await Promise.resolve(d.module?.userNotDeleted?.(who)).catch((e: unknown) => logError(`${d.module?.name} userNotDeleted`, e));
+    throw err;
+  }
   info({ message: "account deleted", user: user.id, projects: owned.length });
   afterCommit(d, cancelled);
   return { projects: owned.length };
@@ -145,7 +154,7 @@ export async function purgeDeleted(d: Pick<DeletionDeps, "db" | "config"> & Part
     if (left.sandboxes && !(age >= SANDBOX_GIVE_UP_MS)) continue;
     if ((left.billing || left.github) && !(age >= GIVE_UP_MS)) continue;
     // A job end the module has not taken yet stays as deletion work until it has (`deliverJobEnd`).
-    const gone = d.db.purgeProject(p.id, (jobs: Job[]) => jobs.map((j) => ({ job: j.id, payload: JSON.stringify(jobEndEvent(d, j, p)) })));
+    const gone = d.db.purgeProject(p.id, (jobs: Job[]) => d.module?.jobEnded ? jobs.map((j) => ({ job: j.id, payload: JSON.stringify(jobEndEvent(d, j, p)) })) : []);
     if (!gone) continue;
     if (gone.sandboxes.length) {
       console.warn(JSON.stringify({ level: "warn", message: "deleted project's sandboxes were never removed; remove them at the provider by hand", project: p.id, sandboxes: gone.sandboxes }));
@@ -153,6 +162,7 @@ export async function purgeDeleted(d: Pick<DeletionDeps, "db" | "config"> & Part
     info({ message: "deleted project removed", project: p.id, runs: gone.runs, releases: gone.releases });
     purged.push(p.id);
   }
+  d.db.releaseIdHolders();
   await runDeletionWork(d, at);
   return purged;
 }
@@ -194,29 +204,32 @@ async function deliverJobEnd(module: ServerModule, w: DeletionWork, db: Db): Pro
     const { event, legacyReadyMs } = JSON.parse(w.payload) as { event: ModuleJobEnd; legacyReadyMs?: number };
     if (legacyReadyMs !== undefined) await module.sandboxReady?.(w.target, legacyReadyMs);
     await module.jobEnded?.(event);
-    db.deletionDone(w.id);
+    db.deletionDone(w);
   });
 }
 
-/** One try of every piece of deletion work; what fails stays for the next minute. */
+/**
+ * One try of every piece of deletion work; what fails stays for the next minute. Work a module hook owes waits while
+ * the running server has no module with that hook (a start without it): it is never marked done without the hook.
+ */
 export async function runDeletionWork(d: Pick<DeletionDeps, "db" | "config"> & Partial<DeletionDeps>, at = Date.now()): Promise<void> {
   for (const w of d.db.deletionWork()) {
+    if (w.hook && !d.module?.[w.hook]) continue;
     try {
       switch (w.kind) {
         case "files":
           // Not while the project's rows are there: a running job may still write its folder.
-          if (d.db.project(w.target)) continue;
+          if (d.db.projectRowsLeft(w.target)) continue;
           removeUnderDataDir(d.config.dataDir, w.payload);
           break;
         case "project":
-          await d.module?.projectDeleted?.(JSON.parse(w.payload) as ModuleProject);
+          await d.module!.projectDeleted!(JSON.parse(w.payload) as ModuleProject);
           break;
         case "user":
-          await d.module?.userDeleted?.(JSON.parse(w.payload) as ModuleUser);
+          await d.module!.userDeleted!(JSON.parse(w.payload) as ModuleUser);
           break;
         case "job_end":
-          if (!d.module?.jobEnded) break;
-          await deliverJobEnd(d.module, w, d.db);
+          await deliverJobEnd(d.module!, w, d.db);
           continue;
         case "wait_check": {
           if (!d.github || !d.githubReady?.()) continue;
@@ -225,9 +238,9 @@ export async function runDeletionWork(d: Pick<DeletionDeps, "db" | "config"> & P
           break;
         }
       }
-      d.db.deletionDone(w.id);
+      d.db.deletionDone(w);
     } catch (err) {
-      d.db.deletionFailed(w.id, errText(err));
+      d.db.deletionFailed(w, errText(err));
       // Ids only; the work stays and is tried again.
       console.error(JSON.stringify({ level: "error", at: `deletion work ${w.kind}`, target: w.target, tries: w.tries + 1, since: w.created, ageMs: at - Date.parse(w.created), message: errText(err) }));
     }
@@ -235,6 +248,11 @@ export async function runDeletionWork(d: Pick<DeletionDeps, "db" | "config"> & P
 }
 
 export function startDeletionSweep(d: DeletionDeps): void {
+  const waiting = d.db.deletionWork().filter((w) => w.hook && !d.module?.[w.hook]);
+  if (waiting.length) {
+    // Ids only. The work stays until a server with that module runs again.
+    console.warn(JSON.stringify({ level: "warn", message: "deletion work waits for a server module hook this server does not have", hooks: [...new Set(waiting.map((w) => w.hook))], count: waiting.length }));
+  }
   const tick = () => void purgeDeleted(d).catch((err: unknown) => logError("purge deleted", err));
   tick();
   setInterval(tick, 60_000).unref();

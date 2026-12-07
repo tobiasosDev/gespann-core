@@ -439,39 +439,6 @@ fn add_columns<'a>(
     Ok(())
 }
 
-/// Ids that leave gespann are never handed out twice (src/server/db.ts ID_FLOOR_SCHEMA, the same SQL): each delete
-/// records the highest id it removed, inserts take one above it (`next_id`), and an insert below it fails.
-const ID_FLOOR_SCHEMA: &str = "
-create table if not exists id_floors (tbl text primary key, id integer not null);
-create trigger if not exists users_id_floor after delete on users begin
-  insert into id_floors (tbl, id) values ('users', old.id) on conflict (tbl) do update set id = max(id, excluded.id);
-end;
-create trigger if not exists users_id_fresh after insert on users
-  when new.id <= (select id from id_floors where tbl = 'users')
-  begin select raise(abort, 'id already used'); end;
-create trigger if not exists projects_id_floor after delete on projects begin
-  insert into id_floors (tbl, id) values ('projects', old.id) on conflict (tbl) do update set id = max(id, excluded.id);
-end;
-create trigger if not exists projects_id_fresh after insert on projects
-  when new.id <= (select id from id_floors where tbl = 'projects')
-  begin select raise(abort, 'id already used'); end;
-create trigger if not exists runs_id_floor after delete on runs begin
-  insert into id_floors (tbl, id) values ('runs', old.id) on conflict (tbl) do update set id = max(id, excluded.id);
-end;
-create trigger if not exists runs_id_fresh after insert on runs
-  when new.id <= (select id from id_floors where tbl = 'runs')
-  begin select raise(abort, 'id already used'); end;
-create trigger if not exists jobs_id_floor after delete on jobs begin
-  insert into id_floors (tbl, id) values ('jobs', old.id) on conflict (tbl) do update set id = max(id, excluded.id);
-end;
-create trigger if not exists jobs_id_fresh after insert on jobs
-  when new.id <= (select id from id_floors where tbl = 'jobs')
-  begin select raise(abort, 'id already used'); end;
-";
-
-/// SQL for a new job's id: above every id `jobs` ever held.
-const NEXT_JOB_ID: &str = "(select max(coalesce((select max(id) from jobs), 0), coalesce((select id from id_floors where tbl = 'jobs'), 0)) + 1)";
-
 /// Also installed by the server, so either deploy order captures old and new workers' writes.
 const ORCHESTRATOR_BEATS_SCHEMA: &str = "
 create table if not exists orchestrator_beats (
@@ -505,7 +472,6 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     }
     tx.execute_batch(OWN_SCHEMA)?;
     tx.execute_batch(ORCHESTRATOR_BEATS_SCHEMA)?;
-    tx.execute_batch(ID_FLOOR_SCHEMA)?;
     add_columns(&tx, "jobs", ["owner text"])?;
     add_columns(
         &tx,
@@ -530,6 +496,8 @@ fn ensure_own(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     add_columns(&tx, "slots", ["fork integer not null default 0"])?;
     // `deleted`: set by the UI when someone deletes the project (src/server/deletion.ts).
     add_columns(&tx, "projects", ["source text", "deleted text"])?;
+    // Reservations from before `project_id` name only their job: they keep its project before retirement clears the job.
+    tx.execute("update sandbox_creates set project_id = (select project_id from jobs where id = sandbox_creates.job_id) where project_id is null and job_id is not null", [])?;
     add_columns(&tx, "runs", ["ci_failed text"])?;
     // Jobs from before `acked` already confirmed every process they recorded.
     add_columns(&tx, "job_procs", ["acked integer not null default 1"])?;
@@ -803,7 +771,7 @@ impl Db {
     /// `enqueue`: a queued job; its id.
     pub fn enqueue(&self, project_id: i64, kind: &str, run_id: Option<i64>) -> Result<i64> {
         self.with(|c| {
-            c.execute(&format!("insert into jobs (id, project_id, kind, status, run_id, created) values ({NEXT_JOB_ID}, ?, ?, 'queued', ?, ?)"), rusqlite::params![project_id, kind, run_id, now()])?;
+            c.execute("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", rusqlite::params![project_id, kind, run_id, now()])?;
             Ok(c.last_insert_rowid())
         })
     }
@@ -816,13 +784,13 @@ impl Db {
                 return Ok(());
             }
             let ids = {
-                let mut st = c.prepare("select id from projects where owner_id = ? and setup = 'none' and source is null order by id")?;
+                let mut st = c.prepare("select id from projects where owner_id = ? and setup = 'none' and source is null and deleted is null order by id")?;
                 let ids = st.query_map([owner_id], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 ids
             };
             for id in ids {
                 c.execute("update projects set setup = 'queued', setup_error = null where id = ?", [id])?;
-                c.execute(&format!("insert into jobs (id, project_id, kind, status, run_id, created) values ({NEXT_JOB_ID}, ?, 'setup', 'queued', null, ?)"), rusqlite::params![id, now()])?;
+                c.execute("insert into jobs (project_id, kind, status, run_id, created) values (?, 'setup', 'queued', null, ?)", rusqlite::params![id, now()])?;
             }
             Ok(())
         })
@@ -1448,7 +1416,7 @@ impl Db {
 
     /// Releases the job's claim on an allocation while retaining the key for cleanup.
     pub(crate) fn retire_create(&self, key: &str) -> Result<()> {
-        self.with(|c| c.execute("update sandbox_creates set retired = 1, job_id = null where key = ?", [key]).map(|_| ()))
+        self.with(|c| c.execute("update sandbox_creates set retired = 1, project_id = coalesce(project_id, (select project_id from jobs where id = job_id)), job_id = null where key = ?", [key]).map(|_| ()))
     }
 
     pub(crate) fn retire_abandoned_logins(&self) -> Result<()> {
@@ -2468,21 +2436,6 @@ mod tests {
     }
 
     #[test]
-    fn a_deleted_jobs_id_is_never_handed_out_again() {
-        let db = Db::memory().unwrap();
-        let (_, p, _) = owner(&db, 1, "tester");
-        db.enqueue(p, "setup", None).unwrap();
-        let newest = db.enqueue(p, "setup", None).unwrap();
-        db.with(|c| c.execute("delete from jobs where id = ?", [newest])).unwrap();
-        let next = db.enqueue(p, "setup", None).unwrap();
-        assert!(next > newest, "job {next} must be new, {newest} was deleted");
-        db.with(|c| c.execute("delete from jobs where id = ?", [next])).unwrap();
-        // A build that still inserts without an id fails instead of reusing one.
-        let old = db.with(|c| c.execute("insert into jobs (project_id, kind, status, created) values (?, 'setup', 'queued', 'now')", [p]));
-        assert!(old.is_err());
-    }
-
-    #[test]
     fn a_retired_sandbox_remembers_its_project() {
         let db = Db::memory().unwrap();
         let (_, p, _) = owner(&db, 1, "tester");
@@ -2496,6 +2449,43 @@ mod tests {
         db.retire_slot(&idle, "provider-a").unwrap();
         let retired: Option<i64> = db.with(|c| c.query_row("select project_id from sandbox_creates where sandbox_id = 'idle'", [], |r| r.get(0))).unwrap();
         assert_eq!(retired, Some(p), "the server keeps the project's rows until the provider removed it");
+    }
+
+    #[test]
+    fn a_reservation_from_before_project_ids_keeps_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.sqlite");
+        let path = path.to_str().unwrap();
+        rusqlite::Connection::open(path).unwrap().execute_batch(include_str!("../../test/fixtures/db-740df4aa.sql")).unwrap();
+        let db = Db::open(path).unwrap();
+        let p = 1;
+        let job = db.enqueue(p, "setup", None).unwrap();
+        let (old, _) = db.reserve_create("provider-a", Some(job)).unwrap();
+        let (retiring, _) = db.reserve_create("provider-b", Some(job)).unwrap();
+        // As an orchestrator from before `project_id` left them.
+        db.with(|c| c.execute("update sandbox_creates set project_id = null", [])).unwrap();
+        db.retire_create(&retiring.key).unwrap();
+        drop(db);
+        let db = Db::open(path).unwrap();
+        for key in [&old.key, &retiring.key] {
+            let project: Option<i64> = db.with(|c| c.query_row("select project_id from sandbox_creates where key = ?", [key], |r| r.get(0))).unwrap();
+            assert_eq!(project, Some(p), "{key}");
+        }
+    }
+
+    #[test]
+    fn auto_setup_skips_a_deleted_project_and_still_queues_the_live_one() {
+        let db = Db::memory().unwrap();
+        let (u, deleted, live) = owner(&db, 1, "t");
+        // The server's guard (src/server/db.ts): a deleted project gets no job.
+        db.with(|c| c.execute_batch(&format!("create trigger no_jobs_for_deleted_projects before insert on jobs
+            when exists (select 1 from projects where id = new.project_id and deleted is not null)
+            begin select raise(abort, 'the project was deleted'); end;
+            update projects set deleted = 'now' where id = {deleted};"))).unwrap();
+        db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text("sealed"))]).unwrap();
+        db.auto_setup(u).unwrap();
+        assert_eq!(db.next_job().unwrap().map(|j| j.project_id), Some(live));
+        assert_eq!(db.project(deleted).unwrap().unwrap().setup, "none");
     }
 
     #[test]
@@ -2690,19 +2680,6 @@ mod tests {
         assert_eq!(db.project(p).unwrap().unwrap().source, None, "a GitHub project");
         db.update_project(p, &[("source", text("/home/me/shop"))]).unwrap();
         assert_eq!(db.project(p).unwrap().unwrap().source.as_deref(), Some("/home/me/shop"));
-    }
-
-    #[test]
-    fn a_database_from_before_deletion_never_reuses_a_job_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("g.sqlite");
-        let path = path.to_str().unwrap();
-        rusqlite::Connection::open(path).unwrap().execute_batch(include_str!("../../test/fixtures/db-740df4aa.sql")).unwrap();
-        let db = Db::open(path).unwrap();
-        let newest = db.enqueue(1, "setup", None).unwrap();
-        db.with(|c| c.execute("delete from jobs where id = ?", [newest])).unwrap();
-        let next = db.enqueue(1, "setup", None).unwrap();
-        assert!(next > newest, "job {next} must be new, {newest} was deleted");
     }
 
     #[test]

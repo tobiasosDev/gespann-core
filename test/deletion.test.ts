@@ -84,7 +84,7 @@ function seedProject(db: Db, dir: string, ownerId: number, repoId: number, name:
   return { id, run, job, rid, repo };
 }
 
-/** Every row in the database that belongs to a project, its runs or its jobs, per table. */
+/** Every row in the database that belongs to a project, its runs or its jobs, per table; an id holder (scrubbed) does not count. */
 function rowsOf(db: Db, p: { id: number; run: number; job: number; rid: number }): Record<string, number> {
   const out: Record<string, number> = {};
   const tables = db.sql.prepare("select name from sqlite_schema where type = 'table'").all() as { name: string }[];
@@ -98,7 +98,8 @@ function rowsOf(db: Db, p: { id: number; run: number; job: number; rid: number }
     if (name === "projects" || name === "runs" || name === "jobs" || name === "releases") where.push(`id = ${({ projects: p.id, runs: p.run, jobs: p.job, releases: p.rid } as Record<string, number>)[name]}`);
     if (name === "outbox") where.push(`json_extract(payload, '$.jobId') = ${p.job}`);
     if (!where.length) continue;
-    const n = (db.sql.prepare(`select count(*) n from "${name}" where ${where.join(" or ")}`).get() as { n: number }).n;
+    const holder = ["projects", "runs", "jobs"].includes(name) ? ` and id not in (select id from id_holders where tbl = '${name}')` : "";
+    const n = (db.sql.prepare(`select count(*) n from "${name}" where (${where.join(" or ")})${holder}`).get() as { n: number }).n;
     if (n) out[name] = n;
   }
   return out;
@@ -207,6 +208,23 @@ test("a running job ends cleanly: its run is cancelled, nothing new starts, and 
   assert.deepEqual(await purge(), [a.id]);
   assert.deepEqual(rowsOf(db, a), {});
   assert.equal(db.run_(running), undefined);
+  // The newest project, run and job keep only their id, so it is never handed out again; they go once newer rows exist.
+  assert.deepEqual(db.sql.prepare("select tbl, id from id_holders order by tbl").all().map((r) => ({ ...r })), [
+    { tbl: "jobs", id: setupJob }, { tbl: "projects", id: a.id }, { tbl: "runs", id: queuedRun },
+  ]);
+  const held = JSON.stringify([
+    db.sql.prepare("select * from projects where id = ?").get(a.id),
+    db.sql.prepare("select * from runs where id = ?").get(queuedRun),
+    db.sql.prepare("select * from jobs where id = ?").get(setupJob),
+  ]);
+  for (const kept of ["org/a", "d".repeat(32), "version: 1"]) assert.ok(!held.includes(kept), `${kept} is scrubbed`);
+  assert.equal(db.allProjects().length, 0);
+  assert.deepEqual(db.deletedProjects(), [], "a holder is not purged again");
+  const next = seedProject(db, dir, owner.id, 12, "b");
+  await purge();
+  assert.deepEqual(db.sql.prepare("select tbl, id from id_holders").all(), []);
+  assert.equal(db.sql.prepare("select count(*) n from projects where id = ?").get(a.id)?.n, 0);
+  assert.ok(next.id > a.id && next.run > queuedRun && next.job > setupJob);
 });
 
 test("a check still to publish holds the purge for an hour at most", async (t) => {
@@ -336,24 +354,38 @@ test("a deleted user's, project's, run's or job's id is never handed out again, 
   const job = db.enqueue(project, "run", run);
   await deleteAccount(deps, gone, [project]);
   await purgeDeleted(deps, Date.now() + 2 * 3600_000);
+  assert.equal(db.user(gone.id)?.login, "deleted", "the newest account keeps only its id");
+  assert.equal(db.run_(run)?.token, `purged-${run}`, "the newest run keeps only its id");
+  assert.deepEqual(db.projects(gone.id), []);
+
+  // A build from 740df4aa (a rollback, or the old container during a deploy) inserts without an id, as SQLite hands
+  // it out: the highest id plus one. It neither fails nor reuses an id.
+  const at = new Date().toISOString();
+  const ins = (q: string, ...p: (string | number | null)[]) => Number(db.sql.prepare(q).run(...p).lastInsertRowid);
+  const oldUser = ins("insert into users (github_id, login, name, avatar, created) values (?, ?, ?, ?, ?) on conflict(github_id) do update set login = excluded.login, name = excluded.name, avatar = excluded.avatar", 303, "next", null, null, at);
+  const oldProject = ins("insert into projects (owner_id, installation_id, repo, repo_id, default_branch, private, created) values (?, ?, ?, ?, ?, ?, ?)", oldUser, 9, "org/next", 79, "main", 1, at);
+  const oldRun = ins("insert into runs (project_id, pr, title, head, base, access_base, base_ref, status, token, created, fork, automatic, branch, summary) values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)", oldProject, 1, null, "h", "b", "b", "main", "n".repeat(32), at, 0, 0, null, null);
+  const oldJob = ins("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", oldProject, "setup", null, at);
+  assert.ok(oldUser > gone.id, `user ${oldUser} is new`);
+  assert.ok(oldProject > project, `project ${oldProject} is new`);
+  assert.ok(oldRun > run, `run ${oldRun} is new`);
+  assert.ok(oldJob > job, `job ${oldJob} is new`);
+  // Its startup queue repair, after the newest job was purged again.
+  const second = db.createProject({ owner_id: oldUser, installation_id: 9, repo: "org/second", repo_id: 80, default_branch: "main" });
+  const secondRun = db.createRun({ project_id: second, pr: 2, title: null, head: "h", base: "b", base_ref: "main", token: "s".repeat(32) });
+  const secondJob = db.enqueue(second, "setup");
+  db.markProjectDeleted(second, DELETED_REASON);
+  await purgeDeleted(deps, Date.now() + 2 * 3600_000);
+  db.sql.exec(`insert into jobs (project_id, run_id, kind, status, created)
+    select project_id, id, 'run', 'queued', created from runs r
+    where status = 'queued' and not exists (select 1 from jobs where run_id = r.id)`);
+  const repaired = (db.sql.prepare("select id from jobs where run_id = ?").get(oldRun) as { id: number }).id;
+  assert.ok(repaired > secondJob, `job ${repaired} is new, ${secondJob} was purged`);
+  assert.ok(secondRun > oldRun);
+  // Once newer rows exist, the held ones go.
+  await purgeDeleted(deps);
   assert.equal(db.user(gone.id), undefined);
   assert.equal(db.run_(run), undefined);
-
-  const next = db.upsertUser({ github_id: 303, login: "next", name: null, avatar: null });
-  const nextProject = db.createProject({ owner_id: next.id, installation_id: 9, repo: "org/next", repo_id: 79, default_branch: "main" });
-  const nextRun = db.createRun({ project_id: nextProject, pr: 1, title: null, head: "h", base: "b", base_ref: "main", token: "n".repeat(32) });
-  const nextJob = db.enqueue(nextProject, "run", nextRun);
-  assert.ok(next.id > gone.id, `user ${next.id} is new`);
-  assert.ok(nextProject > project, `project ${nextProject} is new`);
-  assert.ok(nextRun > run, `run ${nextRun} is new`);
-  assert.ok(nextJob > job, `job ${nextJob} is new`);
-  // A build that still inserts without an id fails instead of reusing one.
-  db.sql.prepare("delete from jobs where id = ?").run(nextJob);
-  assert.throws(() => db.sql.prepare("insert into jobs (project_id, kind, status, created) values (?, 'setup', 'queued', 'now')").run(nextProject), /id already used/);
-  // The run queue repair takes new ids too.
-  db.sql.prepare("delete from jobs where run_id = ?").run(nextRun);
-  db.recoverRunQueue();
-  assert.ok((db.sql.prepare("select id from jobs where run_id = ?").get(nextRun) as { id: number }).id > nextJob);
 });
 
 test("the module only checks before; a project added meanwhile stops the whole deletion; its cleanup runs after and is retried", async (t) => {
@@ -399,7 +431,7 @@ test("the module only checks before; a project added meanwhile stops the whole d
   assert.ok(calls.includes("user deleted owner"));
   assert.deepEqual(db.deletionWork("user").map((w) => [w.target, w.tries]), [[owner.id, 1]], "a failed cleanup stays");
   cleanupFails = false;
-  await runDeletionWork({ db, config });
+  await runDeletionWork({ db, config, module });
   assert.deepEqual(db.deletionWork("user"), [], "and is done on the next try");
   assert.deepEqual(db.deletionWork("project"), []);
   assert.ok(calls.includes("project deleted org/a") && calls.includes("project deleted org/c"));
@@ -511,4 +543,99 @@ test("periodic work skips a deleted project while it waits for the purge: no wee
   assert.equal(db.sql.prepare("select count(*) n from report_mails where project_id = ?").get(a.id)?.n, 1);
   assert.deepEqual(db.prsToSync().filter((x) => x.project_id === a.id), []);
   assert.deepEqual(db.ciRecoveryCandidates(0, 10).filter((r) => r.project_id === a.id), []);
+});
+
+test("two overlapping sweeps: a late answer for one user's cleanup never acknowledges another user's", async (t) => {
+  let release = () => {};
+  const gate = new Promise<void>((r) => { release = r; });
+  let slow = true;
+  const told: string[] = [];
+  const module: ServerModule = {
+    name: "billing",
+    userDeleted: async (u) => {
+      told.push(u.login);
+      if (slow) {
+        slow = false;
+        await gate;
+      }
+    },
+  };
+  const { db, config } = setup(t, module);
+  db.addDeletionWork("user", 1, JSON.stringify({ id: 1, login: "first" }), "userDeleted");
+  const older = runDeletionWork({ db, config, module });
+  await runDeletionWork({ db, config, module });
+  assert.deepEqual(db.deletionWork(), [], "the second sweep finished the first user's cleanup");
+  db.addDeletionWork("user", 2, JSON.stringify({ id: 2, login: "second" }), "userDeleted");
+  const pending = db.deletionWork();
+  release();
+  await older;
+  assert.deepEqual(db.deletionWork(), pending, "the older sweep's answer for the first user leaves the second user's work alone");
+  assert.notEqual(pending[0]?.id, 1, "a work id is never handed out twice");
+  await runDeletionWork({ db, config, module });
+  assert.deepEqual(told, ["first", "first", "second"]);
+  assert.deepEqual(db.deletionWork(), []);
+});
+
+test("a restart without the server module keeps the work its hooks owe and delivers it once the module is back", async (t) => {
+  let down = true;
+  const told: string[] = [];
+  const fail = () => { if (down) throw new Error("billing is down"); };
+  const module: ServerModule = {
+    name: "billing",
+    projectDeleted: (p) => { fail(); told.push(`project ${p.id}`); },
+    userDeleted: (u) => { fail(); told.push(`user ${u.id}`); },
+    jobEnded: (e) => { fail(); told.push(`job ${e.jobId}`); },
+  };
+  const { dir, db, config, app } = setup(t, module);
+  const owner = user(db, 1, "owner");
+  const a = seedProject(db, dir, owner.id, 11, "a");
+  db.sql.prepare("update jobs set ended_noted = null where id = ?").run(a.job);
+  const res = await app.request("/api/account/delete", { method: "POST", headers: owner.headers, body: JSON.stringify({ confirm: "owner", projects: [a.id] }) });
+  assert.equal(res.status, 200, await res.text());
+  assert.deepEqual(await purgeDeleted({ db, config, module }, Date.now() + 61 * 60_000), [a.id]);
+  const owed = () => db.deletionWork().filter((w) => w.hook).map((w) => [w.kind, w.target, w.hook]);
+  assert.deepEqual(owed(), [["project", a.id, "projectDeleted"], ["user", owner.id, "userDeleted"], ["job_end", a.job, "jobEnded"]]);
+
+  // The server starts without the module (e.g. without the hosted one): nothing it owes counts as done.
+  for (let i = 0; i < 3; i++) await purgeDeleted({ db, config }, Date.now() + 2 * 3600_000);
+  await runDeletionWork({ db, config, module: { name: "other" } });
+  assert.equal(owed().length, 3, "kept without the module");
+  assert.deepEqual(told, []);
+
+  down = false;
+  await runDeletionWork({ db, config, module });
+  assert.deepEqual(told.sort(), [`job ${a.job}`, `project ${a.id}`, `user ${owner.id}`]);
+  assert.deepEqual(owed(), []);
+});
+
+test("a sandbox reserved by an orchestrator from before project ids still holds the purge by its job", async (t) => {
+  const { dir, db, config, app } = setup(t);
+  const owner = user(db, 1, "owner");
+  const a = seedProject(db, dir, owner.id, 11, "a");
+  db.setRepos(owner.id, [{ ...a.repo, role: "manage" }]);
+  db.sql.exec(`drop table sandbox_creates;
+    create table sandbox_creates (key text primary key, provider text not null, job_id integer, sandbox_id text, created text not null,
+      retired integer not null default 0, cleanup_tries integer not null default 0, cleanup_after text);`);
+  db.sql.prepare("insert into sandbox_creates (key, provider, job_id, sandbox_id, created) values ('k1', 'boat', ?, 'sb-old', 'now')").run(a.job);
+  assert.equal((await remove(app, a.id, owner.headers, "org/a")).status, 200);
+  assert.deepEqual(await purgeDeleted({ db, config }, Date.now() + 2 * 3600_000), [], "its data may still be in that sandbox");
+  db.sql.exec("delete from sandbox_creates");
+  assert.deepEqual(await purgeDeleted({ db, config }, Date.now() + 2 * 3600_000), [a.id]);
+});
+
+test("when a deletion the module allowed is refused later, the module hears it and can let go of its hold", async (t) => {
+  const calls: string[] = [];
+  const module: ServerModule = {
+    name: "billing",
+    mayDeleteUser: (u) => { calls.push(`may ${u.login}`); return null; },
+    mayDeleteProject: () => "This project still has an open invoice.",
+    userNotDeleted: (u) => { calls.push(`not deleted ${u.login}`); },
+  };
+  const { dir, db, app } = setup(t, module);
+  const owner = user(db, 1, "owner");
+  const a = seedProject(db, dir, owner.id, 11, "a");
+  const res = await app.request("/api/account/delete", { method: "POST", headers: owner.headers, body: JSON.stringify({ confirm: "owner", projects: [a.id] }) });
+  assert.equal(res.status, 409);
+  assert.deepEqual(calls, ["may owner", "not deleted owner"]);
+  assert.equal(db.user(owner.id)?.login, "owner");
 });

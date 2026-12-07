@@ -359,7 +359,7 @@ impl Drop for Slot {
 /// The grant a token stands for, while its step runs.
 const ACTIVE: &str = "from model_grants g join jobs j on j.id = g.job join projects p on p.id = j.project_id
     where g.job = ?1 and g.step = ?2 and g.provider = ?3 and g.token_hash = ?4 and g.expires > unixepoch()
-    and j.status = 'running' and j.owner is not null
+    and j.status = 'running' and j.owner is not null and p.deleted is null
     and not exists (select 1 from runs r where r.id = j.run_id and r.status = 'cancelled')
     and not exists (select 1 from job_steps s where s.job_id = g.job and s.key in (g.launch, g.step || '.done'))";
 

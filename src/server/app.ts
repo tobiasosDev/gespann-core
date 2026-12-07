@@ -1822,11 +1822,18 @@ async function waitForMaintainer(d: AppDeps, p: Project, pr: RunSnapshot, fork: 
   const gh = d.github();
   const existing = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
   const check = existing ?? (await gh.createCheck(p.installation_id, p.repo, pr.head.sha, `${d.config.baseUrl}/projects/${p.id}`).catch((err: Error) => (logError("wait-check", err), null)));
-  d.db.writeRunChange(() => {
+  const deleted = d.db.writeRunChange(() => {
+    // The project was deleted while GitHub created the check: its deletion missed it, so it is cancelled like the others.
+    if (d.db.project(p.id)?.deleted !== null) {
+      if (check && check !== existing) d.db.addDeletionWork("wait_check", p.id, JSON.stringify({ installation: p.installation_id, repo: p.repo, check }));
+      return true;
+    }
     if (d.db.runGeneration(p.id, pr.number) === generation) {
       d.db.setHold(p.id, pr.number, { wait_head: pr.head.sha, wait_check: check });
     }
+    return false;
   });
+  if (deleted) return;
   // A head that waits for a maintainer is scanned first, so the maintainer sees what to read closely.
   const note = fork.waits === "maintainer" ? await scanFork(d, p, pr) : undefined;
   if (check) await gh.updateCheck(p.installation_id, p.repo, check, waitingCheck(fork, again, note)).catch((err: Error) => logError("wait-check", err));

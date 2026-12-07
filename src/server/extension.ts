@@ -167,6 +167,12 @@ export interface ServerModule {
   projectDeleted?(project: ModuleProject): Promise<void> | void;
   /** After an account's deletion committed: remove the module's records of the user. Retried like `projectDeleted`. */
   userDeleted?(user: ModuleUser): Promise<void> | void;
+  /**
+   * `mayDeleteUser` allowed the deletion, but it did not happen (a project's check refused it, the list of projects
+   * changed, or the database refused): let go of what the module holds for it, e.g. a stop on new purchases. Called
+   * once; when it throws, gespann logs it and the hold should run out on its own.
+   */
+  userNotDeleted?(user: ModuleUser): Promise<void> | void;
 }
 
 /** `admit`'s answer for a job that may start, but not yet. */

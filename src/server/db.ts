@@ -160,12 +160,16 @@ export interface Project {
 export type Platform = "linux" | "macos";
 
 export type DeletionWorkKind = "project" | "user" | "files" | "job_end" | "wait_check";
+/** The server module hook that owes a piece of deletion work (extension.ts). */
+export type DeletionHook = "projectDeleted" | "userDeleted" | "jobEnded";
 export interface DeletionWork {
   id: number;
   kind: DeletionWorkKind;
   /** The project (project, files, wait_check), user (user) or job (job_end). */
   target: number;
   payload: string;
+  /** The hook that must succeed before the work is done; null: the server does it itself. */
+  hook: DeletionHook | null;
   created: string;
   tries: number;
   error: string | null;
@@ -313,26 +317,6 @@ export const MAX_PUBLICATION_ATTEMPTS = 12;
 
 // Also installed by the orchestrator, so either deploy order captures old and new workers' writes.
 // The stamp changes on every write even if the worker's own clock repeats a timestamp.
-/**
- * Ids that leave gespann (run links, the server module's billing records, GitHub check texts) are never handed out
- * twice. SQLite gives a new row the highest id plus one, so deleting the newest user, project, run or job would hand its
- * id to the next one. Each delete records the highest id it removed in `id_floors`; inserts take an id above it
- * (`nextId`), and an insert that does not (an older build) fails instead of reusing the id. No table is rebuilt.
- * The orchestrator (orchestrator/src/db.rs ID_FLOOR_SCHEMA) installs the same, so either deploy order works.
- */
-export const ID_TABLES = ["users", "projects", "runs", "jobs"] as const;
-const ID_FLOOR_SCHEMA = `create table if not exists id_floors (tbl text primary key, id integer not null);
-${ID_TABLES.map((t) => `create trigger if not exists ${t}_id_floor after delete on ${t} begin
-  insert into id_floors (tbl, id) values ('${t}', old.id) on conflict (tbl) do update set id = max(id, excluded.id);
-end;
-create trigger if not exists ${t}_id_fresh after insert on ${t}
-  when new.id <= (select id from id_floors where tbl = '${t}')
-  begin select raise(abort, 'id already used'); end;`).join("\n")}`;
-
-/** SQL for the id of a new row of `table`: above every id it ever held. */
-const nextId = (table: (typeof ID_TABLES)[number]) =>
-  `(select max(coalesce((select max(id) from ${table}), 0), coalesce((select id from id_floors where tbl = '${table}'), 0)) + 1)`;
-
 const ORCHESTRATOR_BEATS_SCHEMA = `
 create table if not exists orchestrator_beats (
     instance text primary key, value text not null, stamp text not null default (lower(hex(randomblob(16))))
@@ -485,10 +469,15 @@ create index if not exists releases_project on releases(project_id, id);
 create table if not exists report_mails (
   project_id integer not null references projects(id), week text not null, sent text not null, primary key (project_id, week));
 -- What a deletion still owes after its rows are gone (deletion.ts): the server module's cleanup of a project or user,
--- folders under DATA_DIR, job ends the module has not heard, checks to cancel on GitHub. Kept until done.
+-- folders under DATA_DIR, job ends the module has not heard, checks to cancel on GitHub. Kept until done; \`hook\` names
+-- the server module hook that owes it (null: the server itself). Ids are never reused, so a late answer for one row
+-- never removes another.
 create table if not exists deletion_work (
-  id integer primary key, kind text not null, target integer not null, payload text not null,
+  id integer primary key autoincrement, kind text not null, target integer not null, payload text not null, hook text,
   created text not null, tries integer not null default 0, error text, unique (kind, target, payload));
+-- Rows a purge kept only because they held their table's highest id (Db.purgeProject): SQLite gives a new row the
+-- highest id plus one, also in an older build, so that id is never handed out again. Scrubbed; they go once a newer row exists.
+create table if not exists id_holders (tbl text not null, id integer not null, primary key (tbl, id));
 `;
 
 /** A key stored for one of a project's outside services: never the key, only its last characters. */
@@ -725,7 +714,6 @@ export class Db {
       create trigger if not exists no_runs_for_deleted_projects before insert on runs
       when exists (select 1 from projects where id = new.project_id and deleted is not null)
       begin select raise(abort, 'the project was deleted'); end`);
-    this.sql.exec(ID_FLOOR_SCHEMA);
     // A deleted account stays empty: a GitHub token refresh, a key check or a repository sync that was still running
     // when it was deleted writes nothing back (signin.ts, agentkeys.ts, the orchestrator's sign-ins).
     this.sql.exec(`create trigger if not exists deleted_users_stay_empty before update on users
@@ -1028,7 +1016,7 @@ export class Db {
 
   upsertUser(u: Omit<User, "id">): User {
     this.run(
-      `insert into users (id, github_id, login, name, avatar, created) values (${nextId("users")}, ?, ?, ?, ?, ?) on conflict(github_id) do update set login = excluded.login, name = excluded.name, avatar = excluded.avatar`,
+      "insert into users (github_id, login, name, avatar, created) values (?, ?, ?, ?, ?) on conflict(github_id) do update set login = excluded.login, name = excluded.name, avatar = excluded.avatar",
       u.github_id,
       u.login,
       u.name,
@@ -1342,7 +1330,7 @@ export class Db {
     let repo = base;
     for (let n = 2; this.one("select 1 from projects where repo = ?", repo); n++) repo = `${base}-${n}`;
     return this.run(
-      `insert into projects (id, owner_id, installation_id, repo, repo_id, default_branch, source, created, setup_request_by) values (${nextId("projects")}, ?, 0, ?, 0, ?, ?, ?, ?)`,
+      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, source, created, setup_request_by) values (?, 0, ?, 0, ?, ?, ?, ?)",
       p.owner_id,
       repo,
       p.default_branch,
@@ -1364,7 +1352,7 @@ export class Db {
   /** `private` defaults to true: a project counts as private until GitHub says the repository is public. */
   createProject(p: { owner_id: number; installation_id: number; repo: string; repo_id: number; default_branch: string; private?: boolean }): number {
     return this.run(
-      `insert into projects (id, owner_id, installation_id, repo, repo_id, default_branch, private, created) values (${nextId("projects")}, ?, ?, ?, ?, ?, ?, ?)`,
+      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, private, created) values (?, ?, ?, ?, ?, ?, ?)",
       p.owner_id,
       p.installation_id,
       p.repo,
@@ -1456,7 +1444,7 @@ export class Db {
   }
 
   enqueue(projectId: number, kind: JobKind, runId: number | null = null): number {
-    const id = this.run(`insert into jobs (id, project_id, kind, status, run_id, created) values (${nextId("jobs")}, ?, ?, 'queued', ?, ?)`, projectId, kind, runId, now());
+    const id = this.run("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", projectId, kind, runId, now());
     if (kind === "run" && runId !== null) return this.one<{ id: number }>("select id from jobs where run_id = ? and kind = 'run' order by id limit 1", runId)?.id ?? id;
     return id;
   }
@@ -1821,8 +1809,8 @@ export class Db {
         where r.status = 'queued' and p.source is null and r.check_run_id is null
           and not exists (select 1 from jobs where run_id = r.id)
         on conflict do nothing`);
-      this.run(`insert into jobs (id, project_id, run_id, kind, status, created)
-        select ${nextId("jobs")} + row_number() over (order by r.id) - 1, project_id, id, 'run', 'queued', created from runs r
+      this.run(`insert into jobs (project_id, run_id, kind, status, created)
+        select project_id, id, 'run', 'queued', created from runs r
         where status = 'queued' and not exists (select 1 from jobs where run_id = r.id)`);
     });
   }
@@ -1928,7 +1916,7 @@ export class Db {
   createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null }): number {
     const id = this.run(
       // `access_base` is the server's own record of the target the keys are decided against; the worker may move `base` on.
-      `insert into runs (id, project_id, pr, title, head, base, access_base, base_ref, status, token, created, fork, automatic, branch, summary) values (${nextId("runs")}, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)`,
+      "insert into runs (project_id, pr, title, head, base, access_base, base_ref, status, token, created, fork, automatic, branch, summary) values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
       r.project_id,
       r.pr,
       r.title,
@@ -2502,14 +2490,22 @@ export class Db {
     return !!this.one("select 1 from projects where deleted is not null and ((source is null and repo_id = ?) or repo = ?)", repoId, repo);
   }
 
-  /** Deleted projects, oldest first. */
-  deletedProjects(): Project[] {
-    return this.all<Project>("select * from projects where deleted is not null order by deleted, id");
+  /** Whether a project still has its rows (an id holder a purge kept does not count). */
+  projectRowsLeft(id: number): boolean {
+    return !!this.one("select 1 from projects where id = ? and id not in (select id from id_holders where tbl = 'projects')", id);
   }
 
-  /** Records work a deletion still owes (deletion.ts): kept until it is done, retried every minute. */
-  addDeletionWork(kind: DeletionWorkKind, target: number, payload: string): void {
-    this.run("insert into deletion_work (kind, target, payload, created) values (?, ?, ?, ?) on conflict do nothing", kind, target, payload, now());
+  /** Deleted projects still to purge, oldest first (not the id holders a purge kept). */
+  deletedProjects(): Project[] {
+    return this.all<Project>("select * from projects where deleted is not null and id not in (select id from id_holders where tbl = 'projects') order by deleted, id");
+  }
+
+  /**
+   * Records work a deletion still owes (deletion.ts): kept until it is done, retried every minute. `hook` names the
+   * server module hook that must succeed first; the work waits for it, also across a restart without that module.
+   */
+  addDeletionWork(kind: DeletionWorkKind, target: number, payload: string, hook: DeletionHook | null = null): void {
+    this.run("insert into deletion_work (kind, target, payload, hook, created) values (?, ?, ?, ?, ?) on conflict do nothing", kind, target, payload, hook, now());
   }
 
   deletionWork(kind?: DeletionWorkKind): DeletionWork[] {
@@ -2518,12 +2514,13 @@ export class Db {
       : this.all<DeletionWork>("select * from deletion_work order by id");
   }
 
-  deletionDone(id: number): void {
-    this.run("delete from deletion_work where id = ?", id);
+  /** This exact piece of work is done: its id (never reused) and its content must both match. */
+  deletionDone(w: DeletionWork): void {
+    this.run("delete from deletion_work where id = ? and kind = ? and target = ? and payload = ?", w.id, w.kind, w.target, w.payload);
   }
 
-  deletionFailed(id: number, error: string): void {
-    this.run("update deletion_work set tries = tries + 1, error = ? where id = ?", error.slice(0, 500), id);
+  deletionFailed(w: DeletionWork, error: string): void {
+    this.run("update deletion_work set tries = tries + 1, error = ? where id = ? and kind = ? and target = ? and payload = ?", error.slice(0, 500), w.id, w.kind, w.target, w.payload);
   }
 
   /** The job end a purge kept for the server module was told after all (jobs.ts): it is not told again. */
@@ -2537,10 +2534,12 @@ export class Db {
     if (this.hasTable("slot_cleanup")) {
       ids.push(...this.all<{ sandbox_id: string }>("select sandbox_id from slot_cleanup where project_id = ?", id).map((s) => s.sandbox_id));
     }
-    // A retired sandbox waits for the provider to remove it (orchestrator/src/db.rs retire_slot, reserve_create).
-    if (this.hasTable("sandbox_creates") && this.one("select 1 from pragma_table_info('sandbox_creates') where name = 'project_id'")) {
+    // A reserved or retired sandbox waits for the provider to remove it (orchestrator/src/db.rs reserve_create,
+    // retire_slot). An orchestrator from before `project_id` names only the job.
+    if (this.hasTable("sandbox_creates")) {
+      const byProject = this.one("select 1 from pragma_table_info('sandbox_creates') where name = 'project_id'") ? "project_id = ? or " : "";
       ids.push(...this.all<{ sandbox_id: string | null; key: string }>(
-        "select sandbox_id, key from sandbox_creates where project_id = ? or job_id in (select id from jobs where project_id = ?)", id, id,
+        `select sandbox_id, key from sandbox_creates where ${byProject}job_id in (select id from jobs where project_id = ?)`, ...(byProject ? [id, id] : [id]),
       ).map((c) => c.sandbox_id ?? c.key));
     }
     return ids;
@@ -2573,14 +2572,14 @@ export class Db {
    */
   purgeProject(id: number, jobEnds: (jobs: Job[]) => { job: number; payload: string }[] = () => []): { runs: number; releases: number; sandboxes: string[] } | undefined {
     return this.write(() => {
-      const p = this.one<Project>("select * from projects where id = ? and deleted is not null", id);
+      const p = this.one<Project>("select * from projects where id = ? and deleted is not null and id not in (select id from id_holders where tbl = 'projects')", id);
       if (!p) return undefined;
       const runs = this.all<{ id: number }>("select id from runs where project_id = ?", id).map((r) => r.id);
       const jobs = this.all<{ id: number }>("select id from jobs where project_id = ?", id).map((j) => j.id);
       const releases = this.all<{ id: number }>("select id from releases where project_id = ?", id).map((r) => r.id);
       const sandboxes = this.projectSandboxes(id);
       const unbilled = this.all<Job>("select * from jobs where project_id = ? and started is not null and finished is not null and ended_noted is null order by id", id);
-      for (const end of jobEnds(unbilled)) this.addDeletionWork("job_end", end.job, end.payload);
+      for (const end of jobEnds(unbilled)) this.addDeletionWork("job_end", end.job, end.payload, "jobEnded");
       for (const dir of [...runs.map((r) => `runs/${r}`), ...releases.map((r) => `releases/${r}`), `projects/${id}`]) {
         this.addDeletionWork("files", id, dir);
       }
@@ -2603,8 +2602,16 @@ export class Db {
       if (this.hasTable("slot_cleanup")) this.run("delete from slot_cleanup where project_id = ?", id);
       this.run("delete from slots where project_id = ?", id);
       this.run("delete from releases where project_id = ?", id);
-      this.run("delete from jobs where project_id = ?", id);
-      this.run("delete from runs where project_id = ?", id);
+      // A row holding its table's highest id stays, scrubbed, so that id is never handed out again (id_holders).
+      const top = (table: string) => this.one<{ id: number | null }>(`select max(id) id from ${table}`)?.id ?? null;
+      const topJob = top("jobs");
+      const topRun = top("runs");
+      const holdJob = topJob !== null && jobs.includes(topJob) ? topJob : null;
+      const holdRun = topRun !== null && runs.includes(topRun) ? topRun : null;
+      if (holdJob !== null) this.holdId("jobs", holdJob, ["project_id", "kind", "status", "created"], {});
+      this.run("delete from jobs where project_id = ? and id is not ?", id, holdJob);
+      if (holdRun !== null) this.holdId("runs", holdRun, ["project_id", "status", "created"], { pr: "0", head: "''", base: "''", base_ref: "''", token: "'purged-' || id" });
+      this.run("delete from runs where project_id = ? and id is not ?", id, holdRun);
       for (const table of ["holds", "pulls", "pr_run_generations", "pr_observed_times", "gate_release_requests", "alert_streaks", "project_access", "report_mails"]) {
         this.run(`delete from ${table} where project_id = ?`, id);
       }
@@ -2614,7 +2621,11 @@ export class Db {
       if (p.source === null && !this.one("select 1 from projects where repo_id = ? and id != ?", p.repo_id, id)) {
         this.run("delete from ci_check_changes where repo_id = ?", p.repo_id);
       }
-      this.run("delete from projects where id = ?", id);
+      if (holdJob !== null || holdRun !== null || top("projects") === id) {
+        this.holdId("projects", id, ["owner_id", "setup", "created", "deleted"], { installation_id: "0", repo: "'purged-' || id", repo_id: "-id", default_branch: "''" });
+      } else {
+        this.run("delete from projects where id = ?", id);
+      }
       // An account deleted while it still owned this project goes with its last project.
       this.purgeDeletedUsers();
       return { runs: runs.length, releases: releases.length, sandboxes };
@@ -2653,9 +2664,36 @@ export class Db {
     });
   }
 
-  /** Removes deleted accounts that no project refers to any more. */
+  /** Removes deleted accounts that no project refers to any more, but not the one holding the highest id (id_holders). */
   private purgeDeletedUsers(): void {
-    this.run("delete from users where deleted is not null and not exists (select 1 from projects where owner_id = users.id)");
+    this.run("delete from users where deleted is not null and not exists (select 1 from projects where owner_id = users.id) and id < (select max(id) from users)");
+  }
+
+  /**
+   * Keeps a purged row only for its id: every column but `keep` goes back to its default (null where it has none),
+   * `set` gives SQL for the original not-null columns. The row stays out of every list (its project is deleted).
+   */
+  private holdId(table: "jobs" | "runs" | "projects", id: number, keep: string[], set: Record<string, string>): void {
+    const cols = this.all<{ name: string; dflt_value: string | null }>(`pragma table_info(${table})`)
+      .filter((c) => c.name !== "id" && !keep.includes(c.name) && !(c.name in set));
+    const sets = [...cols.map((c) => `"${c.name}" = ${c.dflt_value ?? "null"}`), ...Object.entries(set).map(([k, v]) => `"${k}" = ${v}`)];
+    this.run(`update ${table} set ${sets.join(", ")} where id = ?`, id);
+    this.run("insert into id_holders (tbl, id) values (?, ?) on conflict do nothing", table, id);
+  }
+
+  /**
+   * Removes the id holders a purge kept once their table has a newer row: SQLite then hands out ids above that one.
+   * Jobs and runs first, then their projects, then deleted accounts no project refers to.
+   */
+  releaseIdHolders(): void {
+    this.write(() => {
+      for (const table of ["jobs", "runs", "projects"] as const) {
+        const unused = table === "projects" ? " and not exists (select 1 from jobs j where j.project_id = x.id) and not exists (select 1 from runs r where r.project_id = x.id)" : "";
+        this.run(`delete from ${table} as x where id in (select id from id_holders where tbl = '${table}') and id < (select max(id) from ${table})${unused}`);
+        this.run(`delete from id_holders where tbl = '${table}' and id not in (select id from ${table})`);
+      }
+      this.purgeDeletedUsers();
+    });
   }
 
   runs(projectId: number, limit = 50): Run[] {
