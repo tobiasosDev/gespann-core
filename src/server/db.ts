@@ -758,6 +758,7 @@ export class Db {
     ] as const) {
       if (!hcols.has(name)) this.sql.exec(`alter table holds add column ${name} ${def}`);
     }
+    this.hashSessions();
     const jcols = new Set((this.sql.prepare("pragma table_info(jobs)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
       ["restarts", "integer not null default 0"],
@@ -1047,8 +1048,22 @@ export class Db {
     this.run("update alert_streaks set mailed = 0 where project_id = ? and category = ? and mailed = ?", projectId, category, -jobId);
   }
 
+  /** Sessions are stored only as `sha256:` of the cookie's value; the cookie itself never touches the disk. */
   private sessionId(token: string): string {
-    return this.setting("session_hashes") === "1" ? `sha256:${tokenHash(token)}` : token;
+    return `sha256:${tokenHash(token)}`;
+  }
+
+  /**
+   * Rewrites sessions stored in plain text (before every instance hashed them) to their hash, at every start, so
+   * the browsers holding them stay signed in. `session_hashes` tells a server from before this change, still
+   * running during a rolling upgrade, to hash new sessions too.
+   */
+  private hashSessions(): void {
+    const plain = this.all<{ id: string }>("select id from sessions where id not like 'sha256:%'");
+    const rename = this.sql.prepare("update or ignore sessions set id = ? where id = ?");
+    for (const { id } of plain) rename.run(`sha256:${tokenHash(id)}`, id);
+    if (plain.length) this.run("delete from sessions where id not like 'sha256:%'");
+    if (this.setting("session_hashes") !== "1") this.setSetting("session_hashes", "1");
   }
 
   createSession(id: string, userId: number, days = 7): void {

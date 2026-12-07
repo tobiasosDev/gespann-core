@@ -652,7 +652,9 @@ An operator can immediately revoke a user’s browser sessions, MCP credentials 
    backup. The command checks every encrypted row with the active key before
    reporting completion. Restart the upgraded server and workers with the new
    key and remove the previous key. Check a stored tester login and GitHub App.
-5. Migration hashes existing and future browser session identifiers. To also
+5. Browser sessions are stored only as SHA-256 hashes of their cookie; every
+   start rewrites any stored in plain text by an older version, and they stay
+   signed in. To also
    revoke all browser sessions, OAuth codes, access tokens and refresh grants,
    set a fresh `BROWSER_SESSION_REVOCATION_ID` for the maintenance command.
    Personal API tokens remain valid and can be revoked individually in Settings.
