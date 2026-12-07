@@ -141,6 +141,11 @@ export interface ServerModule {
    * running jobs goes first, then the oldest job. Asked like `jobCap`: right away, no network.
    */
   priority?(owner: ModuleUser): number;
+  /**
+   * A request failed with an unexpected error (HTTP 500), e.g. to report it to an error tracker. `route` is the
+   * matched route pattern (`/proof/:token/*`), never the URL, which may carry a token. Must not throw or wait.
+   */
+  serverError?(err: Error, at: { route: string; user: ModuleUser | null }): void;
 }
 
 /** `admit`'s answer for a job that may start, but not yet. */

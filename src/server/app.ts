@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { html, raw } from "hono/html";
+import { routePath } from "hono/route";
 import { matchesTriggerPath, triggerByMetadata } from "../verify/plan.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { parseProgress } from "../verify/progress.ts";
@@ -37,7 +38,7 @@ import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tra
 import { appManifest, CHECK_NAME, convertManifest, Github, githubUnavailable, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
-import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, servesMacos, unservedBy } from "./internal.ts";
+import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, serverReadiness, servesMacos, unservedBy } from "./internal.ts";
 import { completeRead, publishRun, unreadCiSkip } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
@@ -250,6 +251,17 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   // The orchestrator's API comes first: it has its own token and needs no session.
   mountInternal(app, d);
+
+  // Readiness for monitors and load balancers: database, orchestrator heartbeat, no dead job lease. Only
+  // booleans, so it is safe to leave public. /healthz stays the liveness probe. Answered before the session
+  // lookup, which reads the database: a failing database must still get the four booleans.
+  if (!liteUser) {
+    app.get("/readyz", (c) => {
+      const r = serverReadiness(db);
+      c.header("Cache-Control", "no-store");
+      return c.json(r, r.ok ? 200 : 503);
+    });
+  }
 
   app.use("*", async (c, next) => {
     // Without sign-in, the Host header is what keeps other web pages out (DNS rebinding).
@@ -1529,7 +1541,15 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.onError((err, c) => {
     const status = err instanceof HttpError ? err.status : err instanceof StaleRunSnapshot ? 409 : err instanceof GrantCheckError ? 503 : 500;
-    if (status === 500) console.error(JSON.stringify({ level: "error", path: c.req.path, message: err.message }));
+    if (status === 500) {
+      console.error(JSON.stringify({ level: "error", path: c.req.path, message: err.message }));
+      const u = (c as Context<Env>).get("user");
+      try {
+        d.module?.serverError?.(err, { route: routePath(c), user: u ? { id: u.id, login: u.login } : null });
+      } catch (e) {
+        console.error(JSON.stringify({ level: "error", at: `${d.module?.name} serverError`, message: e instanceof Error ? e.message : String(e) }));
+      }
+    }
     return c.json({ error: err.message }, status);
   });
   return app;

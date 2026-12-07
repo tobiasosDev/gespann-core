@@ -1273,7 +1273,7 @@ impl Db {
     pub fn release_untracked(&self, owner: &str, live: &[i64]) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "update jobs set heartbeat = null, owner = null where owner = ? and status = 'running'
+                "update jobs set owner = null where owner = ? and status = 'running'
                  and id not in (select value from json_each(?))",
                 rusqlite::params![owner, serde_json::json!(live).to_string()],
             )
@@ -1281,9 +1281,10 @@ impl Db {
         })
     }
 
-    /// On shutdown: this owner's running jobs lose their lease, so the next orchestrator takes them at once.
+    /// On shutdown: this owner's running jobs lose their lease, so the next orchestrator takes them at once
+    /// (`owner is null` is stale). The heartbeat stays: the server's readiness dates the released lease by it.
     pub fn release_leases(&self, owner: &str) -> Result<()> {
-        self.with(|c| c.execute("update jobs set heartbeat = null, owner = null where owner = ? and status = 'running'", [owner]).map(|_| ()))
+        self.with(|c| c.execute("update jobs set owner = null where owner = ? and status = 'running'", [owner]).map(|_| ()))
     }
 
     // ---- slots
@@ -2022,6 +2023,8 @@ mod tests {
         db.release_leases("me").unwrap();
         let j = db.job(j1).unwrap().unwrap();
         assert_eq!((j.owner, j.status.as_str()), (None, "running"));
+        let beat = db.with(|c| c.query_row("select heartbeat from jobs where id = ?", [j1], |r| r.get::<_, Option<String>>(0))).unwrap();
+        assert!(beat.is_some(), "readiness dates a released lease by its last beat");
         assert_eq!(db.job(j2).unwrap().unwrap().owner.as_deref(), Some("other"));
         // Released: the next instance takes it at once, whatever the time.
         let before = ts(chrono::Utc::now() - chrono::Duration::seconds(60));
