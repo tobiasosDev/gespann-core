@@ -72,6 +72,40 @@ test("the module's Settings cards come from /api/settings/sections for the signe
   assert.deepEqual(await r.json(), { sections: [], error: "plans could not load: store is down" });
 });
 
+test("the module hears of unexpected server errors (500) with the route pattern, not the URL, and the user; other errors and its own failure change nothing", async () => {
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-module-")) });
+  const db = new Db(":memory:");
+  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
+  db.createSession("s".repeat(64), u.id);
+  const cookie = { Cookie: `gs=${"s".repeat(64)}` };
+  const github = () => {
+    throw new Error("no github");
+  };
+  const heard: { message: string; route: string; user: string | null }[] = [];
+  const module: ServerModule = {
+    name: "tracker",
+    routes: (app) => {
+      app.get("/boom/:secret", () => {
+        throw new Error("store is down");
+      });
+    },
+    serverError: (err, at) => void heard.push({ message: err.message, route: at.route, user: at.user?.login ?? null }),
+  };
+  const server = createApp({ config, db, github, githubReady: () => false, module });
+  assert.equal((await server.request("/boom/tok1", { headers: cookie })).status, 500);
+  assert.equal((await server.request("/boom/tok2")).status, 500);
+  assert.equal((await server.request("/api/settings/sections")).status, 401, "a 401 is no server error");
+  assert.deepEqual(heard, [
+    { message: "store is down", route: "/boom/:secret", user: "tobi" },
+    { message: "store is down", route: "/boom/:secret", user: null },
+  ]);
+
+  const failing = createApp({ config, db, github, githubReady: () => false, module: { ...module, serverError: () => { throw new Error("tracker down"); } } });
+  const r = await failing.request("/boom/tok3");
+  assert.equal(r.status, 500);
+  assert.deepEqual(await r.json(), { error: "store is down" });
+});
+
 test("the module's first-run steps come from /api/first-run without malformed ones; its support address shows in /api/me", async () => {
   const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-module-")) });
   const db = new Db(":memory:");
