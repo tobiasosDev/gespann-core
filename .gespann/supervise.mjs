@@ -14,6 +14,7 @@ import { isMixedRetry, mixedRetryPrefix, mixedRetrySupported, retryArmed, retryH
 import { armWriteFailure, clearWriteFailure, initializeWriteFailure, isWriteFailure } from "./fixture-write-failure.mjs";
 import { decideValidation, mixedRepairSupported, pausedValidations, restoreFailureFile, setupRepairSupported } from "./fixture-repair.mjs";
 import { generationFile, pausedJobFile, readOptional, releaseFile, sharedDisplayOnlyFile } from "./restart-state.mjs";
+import { startWebhookReceiver, webhookCapturesPath } from "./webhook-fixture.mjs";
 
 const appSocket = "/transport/app.sock";
 const controlSocket = "/transport/restart.sock";
@@ -33,6 +34,9 @@ const silentPrepareFile = join(process.env.ACCEPTANCE_STATE_DIR ?? process.env.D
 const silentPrepareSupported = process.env.ACCEPTANCE_SILENT_PREPARE === "1" && external;
 const sessionSecret = "gespann-acceptance-fixture-session-secret";
 const mailSupported = existsSync("/app/dist/server/mail.js");
+const webhookSupported = existsSync("/app/dist/server/webhooks.js");
+let webhookReceiver;
+let webhookAllowPrivate = false;
 let mailStalled = false;
 let generation = 0;
 let hold = false;
@@ -74,6 +78,9 @@ function startApp() {
   writeFileSync(generationFile, String(jobGeneration()));
   /** @type {NodeJS.ProcessEnv} */
   const env = { ...process.env, SESSION_SECRET: sessionSecret, ACCEPTANCE_APP_GENERATION: String(jobGeneration()) };
+  if (webhookAllowPrivate) env.WEBHOOK_ALLOW_PRIVATE = "1";
+  else delete env.WEBHOOK_ALLOW_PRIVATE;
+  if (webhookReceiver) env.ACCEPTANCE_WEBHOOK_URL = webhookReceiver.url;
   if (allowedUsers === undefined) delete env.ALLOWED_USERS;
   else env.ALLOWED_USERS = allowedUsers;
   const child = fork(join(import.meta.dirname, "serve.mjs"), [], { env, stdio: ["inherit", "inherit", "pipe", "ipc"] });
@@ -201,6 +208,12 @@ function controls(response) {
     form{display:inline-block;margin:0 0.75rem 0.75rem 0}button,input{font:inherit;padding:0.35rem 0.7rem}</style>
     <main><h1>Acceptance restart controls</h1><p>${status}</p>
     ${startupFailure?.error ? `<p role="alert">${escapeHtml(startupFailure.error)}</p>` : ""}
+    ${webhookReceiver ? `<section><h2>Project webhooks</h2>
+      <p>WEBHOOK_ALLOW_PRIVATE is ${webhookAllowPrivate ? "<code>1</code>" : "unset"}.</p>
+      <p>Receiver URL for Project Setup <code>${webhookReceiver.url}</code>. <a href="${webhookCapturesPath}">Inspect captured deliveries</a>.</p>
+      ${ready ? form(webhookAllowPrivate ? "webhook-private-off" : "webhook-private-on",
+        webhookAllowPrivate ? "Restart with WEBHOOK_ALLOW_PRIVATE unset" : "Restart with WEBHOOK_ALLOW_PRIVATE=1") : ""}
+      </section>` : ""}
     ${allowlistSupported ? `<section><h2>GitHub sign-in</h2>
       <p>ALLOWED_USERS is ${allowedUsers === undefined ? "unset" : `<code>${escapeHtml(JSON.stringify(allowedUsers))}</code>`}.</p>
       ${ready || startupFailure ? `<p>Enter a comma-separated list of GitHub logins. An empty field sets ALLOWED_USERS to an empty string.</p>
@@ -281,12 +294,24 @@ if (external) await initializeWriteFailure(fixtureDb);
 createServer(async (request, response) => {
   const url = new URL(request.url, origin);
   const action = url.searchParams.get("action");
-  if (url.pathname !== controlPath) {
+  if (url.pathname === webhookCapturesPath) {
+    if (!webhookReceiver) response.writeHead(404).end();
+    else if (request.method !== "GET") response.writeHead(405, { Allow: "GET" }).end();
+    else webhookReceiver.inspect(response);
+  } else if (url.pathname !== controlPath) {
     response.writeHead(404).end();
   } else if (request.method === "GET") {
     controls(response);
   } else if (request.method !== "POST" || request.headers.origin !== origin) {
     response.writeHead(403).end();
+  } else if (action === "webhook-private-on" || action === "webhook-private-off") {
+    if (!webhookReceiver || !ready) {
+      response.writeHead(409).end("The project webhook controls are unavailable.");
+      return;
+    }
+    webhookAllowPrivate = action === "webhook-private-on";
+    restartApp();
+    response.writeHead(303, { Location: controlPath }).end();
   } else if (["arm-restore-failure", "clear-restore-failure"].includes(action)) {
     if (!external || !ready || !mixedRepairSupported || process.env.CODEX_AUTH_JSON) {
       response.writeHead(409).end("Fixture repair restore failures are unavailable.");
@@ -422,4 +447,5 @@ if (mailSupported) {
 if (process.env.ACCEPTANCE_OPENROUTER === "1") await startOpenRouterFixture();
 if (quoteProxySupported) await startQuoteProvider();
 if (process.env.ACCEPTANCE_REMOTE_KIND) await startSandboxFixture();
+if (webhookSupported) webhookReceiver = await startWebhookReceiver();
 startApp();
